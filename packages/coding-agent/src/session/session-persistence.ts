@@ -279,7 +279,9 @@ function externalizeShellTrace(entry: FileEntry, blobStore: BlobStore): FileEntr
 /**
  * Turn each persisted `details.trace` ref in `entries` into an accessor that reads the trace from
  * its pack on first use, so loading a session does not read every bash trace it holds. A record
- * that is gone reads as no trace: the card draws the plain command.
+ * that is gone reads as no trace: the card draws the plain command. A loaded trace is held weakly:
+ * the card drawing it keeps it (and its restored visualization), and once nothing does, a later
+ * access reads it again, so a long session's drawn traces do not pile up in memory.
  */
 export function installLazyShellTraces(entries: readonly FileEntry[], blobStore: BlobStore): void {
 	for (const entry of entries) {
@@ -288,9 +290,9 @@ export function installLazyShellTraces(entries: readonly FileEntry[], blobStore:
 		if (!isRecord(details) || lazyShellTraces.has(details)) continue;
 		const ref = details.trace;
 		if (!isBlobPackRef(ref)) continue;
-		let loaded = false;
+		let gone = false;
 		let warned = false;
-		let trace: unknown;
+		let held: WeakRef<object> | undefined;
 		const unavailable = (error?: unknown): undefined => {
 			if (!warned) {
 				warned = true;
@@ -302,23 +304,30 @@ export function installLazyShellTraces(entries: readonly FileEntry[], blobStore:
 			return undefined;
 		};
 		// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
-		// on the next access; only a definite answer (the trace, or a record that is gone) is kept.
+		// on the next access; only a record that is gone or unreadable is given up on.
 		const get = (): unknown => {
-			if (loaded) return trace;
+			if (gone) return undefined;
+			const kept = held?.deref();
+			if (kept) return kept;
 			let data: Buffer | null;
 			try {
 				data = blobStore.getPackedSync(ref);
 			} catch (error) {
 				return unavailable(error);
 			}
-			loaded = true;
-			if (!data) return unavailable();
+			let trace: unknown;
 			try {
-				trace = JSON.parse(data.toString("utf8"));
+				trace = data && JSON.parse(data.toString("utf8"));
 			} catch (error) {
+				gone = true;
 				return unavailable(error);
 			}
-			if (isRecord(trace)) rememberShellTraceRef(blobStore, trace, ref);
+			if (!isRecord(trace)) {
+				gone = true;
+				return unavailable();
+			}
+			held = new WeakRef(trace);
+			rememberShellTraceRef(blobStore, trace, ref);
 			return trace;
 		};
 		Object.defineProperty(details, "trace", {

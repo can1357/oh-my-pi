@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as blobs from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const data = Buffer.from("image-bytes");
+const { BlobStore, blobPackPath, decodeBlobPackFrame, parseBlobPackRef } = blobs;
 
 describe("BlobStore", () => {
 	afterEach(() => vi.restoreAllMocks());
@@ -64,5 +66,103 @@ describe("BlobStore", () => {
 		fs.truncateSync(displayPath, 3);
 		store.putSync(data, { extension: "png" });
 		expect(fs.readFileSync(displayPath)).toEqual(data);
+	});
+});
+
+describe("blob packs", () => {
+	it("packs a record again when the pack holding its earlier copy was removed", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const first = store.putPackedSync(Buffer.from("same record"))!;
+			fs.rmSync(blobPackPath(dir, parseBlobPackRef(first)!.pack));
+			const second = store.putPackedSync(Buffer.from("same record"))!;
+			expect(second).not.toBe(first);
+			expect(store.getPackedSync(second)?.toString()).toBe("same record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("decodes a frame only up to the largest record size", () => {
+		const data = Buffer.alloc(16 * 1024 * 1024);
+		const frame = Bun.zstdCompressSync(data);
+		const hash = new Bun.SHA256().update(data).digest("hex");
+		expect(
+			decodeBlobPackFrame({ pack: "0123456789abcdef", offset: 8, length: frame.length, hash }, frame),
+		).toBeNull();
+	});
+
+	it("keeps an earlier restore's frame when a racing restore also found the new pack absent", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const first = source.putPackedSync(Buffer.from("first record"))!;
+			const second = source.putPackedSync(Buffer.from("second record"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			target.restorePackFrameSync(first, source.getPackFrameSync(first)!);
+			const exists = vi.spyOn(fs, "existsSync").mockReturnValue(false);
+			try {
+				target.restorePackFrameSync(second, source.getPackFrameSync(second)!);
+			} finally {
+				exists.mockRestore();
+			}
+			expect(target.getPackedSync(first)?.toString()).toBe("first record");
+			expect(target.getPackedSync(second)?.toString()).toBe("second record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not recreate a removed pack when the next record is new", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const removed = blobPackPath(dir, parseBlobPackRef(store.putPackedSync(Buffer.from("first record")))!.pack);
+			fs.rmSync(removed);
+			const next = store.putPackedSync(Buffer.from("second record"))!;
+			expect(fs.existsSync(removed)).toBe(false);
+			expect(store.getPackedSync(next)?.toString()).toBe("second record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a frame that differs from a stored record only where the record holds zero bytes", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const file = blobPackPath(dir, "0123456789abcdef");
+			const stored = Buffer.from(Array.from({ length: 64 }, (_, i) => (i % 2 ? 0x11 : 0)));
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, Buffer.concat([Buffer.from("OMPPACK1"), stored]));
+			const ref = `blobpack:0123456789abcdef:8:64:${"0".repeat(64)}`;
+			expect(store.canRestorePackFrameSync(ref, Buffer.from(stored.map(byte => byte || 0x22)))).toBe(false);
+			expect(store.canRestorePackFrameSync(ref, stored)).toBe(true);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects refs a writer never produces: past the rotation size or longer than the largest frame", () => {
+		const hash = "0".repeat(64);
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:8:64:${hash}`)).not.toBeNull();
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:${64 * 1024 * 1024}:64:${hash}`)).toBeNull();
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:8:${4 * 1024 * 1024 + 1}:${hash}`)).toBeNull();
+	});
+
+	it("refuses to restore a frame over different bytes of a local pack", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const ref = store.putPackedSync(Buffer.from("local record"))!;
+			const other = Buffer.alloc(parseBlobPackRef(ref)!.length, 0xab);
+			expect(store.canRestorePackFrameSync(ref, other)).toBe(false);
+			expect(() => store.restorePackFrameSync(ref, other)).toThrow(/overwrite/);
+			expect(store.getPackedSync(ref)?.toString()).toBe("local record");
+			expect(store.canRestorePackFrameSync(ref, store.getPackFrameSync(ref)!)).toBe(true);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
