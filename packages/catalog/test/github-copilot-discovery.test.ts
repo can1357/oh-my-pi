@@ -109,6 +109,66 @@ it("restores the generated 1M sibling's wire id and trusted API headers offline"
 	});
 });
 
+it("discovers enabled Copilot decision rows as judges on the judgment API their supported_endpoints name", async () => {
+	const decisions = (id: string, endpoint: string, extra: object = {}) => ({
+		id,
+		name: id,
+		supported_endpoints: [endpoint],
+		model_picker_enabled: false,
+		capabilities: { type: "decisions", supports: {}, limits: { max_context_window_tokens: 1_000_000 } },
+		...extra,
+	});
+	const specs = await host(
+		decisions("gpt-6-luna-decisions", "/v1/decisions"),
+		decisions("microsoft-decision-1-1", "/v1/systemone"),
+		decisions("acme-decisions-disabled", "/v1/decisions", { policy: { state: "disabled" } }),
+		decisions("acme-decisions-next", "/v1/unknown"),
+		{ id: "text-embedding-3-small", capabilities: { type: "embeddings" } },
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	// Judges keep the path-less host discovery used, like chat rows; the judge adds route prefixes per request.
+	expect(byId.get("gpt-6-luna-decisions")).toMatchObject({
+		api: "openai-decisions",
+		baseUrl: "https://api.githubcopilot.com",
+		kind: "judge",
+		supportsTools: false,
+		contextWindow: 1_000_000,
+		headers: { "Copilot-Integration-Id": "copilot-developer-cli" },
+	});
+	expect(byId.get("microsoft-decision-1-1")).toMatchObject({ api: "typesafe", kind: "judge" });
+	expect([...byId.keys()].sort()).toEqual(["gpt-6-luna-decisions", "microsoft-decision-1-1"]);
+});
+
+it("keeps advertised vision and an active promo on Copilot decision models", async () => {
+	const endsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+	const specs = await host(
+		{
+			id: "acme-decisions-vision",
+			name: "Acme Decisions Vision",
+			supported_endpoints: ["/v1/decisions"],
+			capabilities: { type: "decisions", supports: { vision: true } },
+			billing: {
+				token_prices: { batch_size: 1_000_000, default: { input_price: 100, output_price: 0 } },
+				promo: { discount_percent: 50, ends_at: endsAt },
+			},
+		},
+		{
+			id: "acme-decisions-text",
+			name: "Acme Decisions Text",
+			supported_endpoints: ["/v1/systemone"],
+			capabilities: { type: "decisions", supports: {} },
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	const vision = byId.get("acme-decisions-vision");
+	expect(vision?.input).toEqual(["text", "image"]);
+	// $1.00 per 1M input tokens at list price, billed at half until the promo ends.
+	expect(vision?.cost.input).toBe(0.5);
+	expect(byId.get("acme-decisions-text")?.input).toEqual(["text"]);
+});
+
 it("routes unreviewed Copilot models from supported_endpoints and derives reasoning/efforts from supports", async () => {
 	const specs = await host(
 		{
