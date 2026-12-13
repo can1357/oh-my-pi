@@ -211,6 +211,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | `enabledModels` | `[]` | Allow-list of models (supports path-scoped entries). |
 | `retry.modelFallback` | `true` | Allow retry recovery to move along `retry.fallbackChains`. |
 | `retry.fallbackChains` | `{}` | Ordered fallback targets per role, model, or provider wildcard. |
+| `retry.fallbackChainLint` | `false` | When `true`, warn at startup about a role chain a model or `provider/*` key shadows in session retries, and about a chain entry repeated in its walk. |
 | `retry.fallbackOn` | `any` | Which failures trigger fallback: `any`, `usage-limit`, or `except-usage-limit`. |
 | `retry.fallbackRevertPolicy` | `cooldown-expiry` | `cooldown-expiry` returns to the primary after cooldown; `never` stays on the fallback. |
 | `retry.rateLimitWalksChain` | `false` | When `true`, walk the fallback chain immediately on rate limits even for turns with model-signed thinking blocks. |

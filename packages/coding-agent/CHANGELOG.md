@@ -6,6 +6,7 @@
 
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
+- Enable `retry.fallbackChainLint` (off by default) to get a startup warning when a session will not walk a role's `retry.fallbackChains` entry because a model or `provider/*` key owns the role's model, or when a chain lists a model its walk already holds (the repeat is skipped at run time)
 
 ### Changed
 

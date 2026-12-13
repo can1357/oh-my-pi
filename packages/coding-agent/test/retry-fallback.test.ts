@@ -340,6 +340,131 @@ describe("retry fallback route validation", () => {
 	});
 });
 
+describe("retry fallback chain lint", () => {
+	const sonnet = getBundledModel("anthropic", "claude-sonnet-5-5");
+	const mini = getBundledModel("openai", "gpt-4o-mini");
+	if (!sonnet || !mini) throw new Error("Expected bundled Anthropic and OpenAI test models");
+	const flash = "amr/deepseek-v4.1-flash";
+	const ultra = "commandcode/deepseek-v4.1-flash-ultrafast";
+	const vibe = "mistral-vibe/devstral-3";
+	const glm = "opencode-go/glm-5";
+	const mythos = buildModel({
+		id: "claude-mythos-9",
+		name: "claude-mythos-9",
+		api: "devin-agent",
+		provider: "devin",
+		baseUrl: "https://server.codeium.com",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 64_000,
+		requestModelId: "claude-mythos-9-medium",
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Medium, Effort.High],
+			effortRouting: { [Effort.Medium]: "claude-mythos-9-medium", [Effort.High]: "claude-mythos-9-high" },
+			requiresEffort: true,
+		},
+	});
+	const models: Model[] = [
+		sonnet,
+		mini,
+		mythos,
+		{ ...mini, id: "test-judge", name: "Test Judge", kind: "judge" },
+		...[flash, ultra, vibe, glm].map(selector => {
+			const [provider, id] = selector.split("/");
+			return { ...sonnet, provider, id, name: id };
+		}),
+	];
+	const registry = {
+		getAll: (kind: ModelKind | "all" = "chat") =>
+			kind === "all" ? models : models.filter(model => (model.kind ?? "chat") === kind),
+		find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
+		hasProvider: (provider: string) => models.some(model => model.provider === provider),
+		getProviderModels: (provider: string) => models.filter(model => model.provider === provider),
+	};
+
+	function lint(
+		chains: Record<string, string[]>,
+		modelRoles: Record<string, string>,
+		{ enabled = true, pending }: { enabled?: boolean; pending?: string } = {},
+	): string[] {
+		const warnings: string[] = [];
+		validateRetryFallbackChains(
+			Settings.isolated({ "retry.fallbackChains": chains, "retry.fallbackChainLint": enabled, modelRoles }),
+			registry,
+			warning => warnings.push(warning),
+			{ isDiscoveryPending: provider => provider === pending },
+		);
+		return warnings;
+	}
+
+	// The operator's shape: a suffixless model key owns the role's primary, the role chain repeats
+	// that primary, and `default` lists one entry twice.
+	const operatorChains = {
+		[flash]: [vibe, ultra],
+		default: [`${flash}:max`, `${flash}:max`, glm],
+		m_flash: [ultra, vibe, glm, `${flash}:max`, `${ultra}:max`],
+	};
+	const operatorRoles = { default: vibe, m_flash: `${flash}:max` };
+	const operatorWarnings = [
+		`Fallback chain for role 'default' repeats a model already in its walk, skipped at run time: ${flash}:max`,
+		`Fallback chain for role 'm_flash' is not walked when its primary ${flash}:max fails in a session: model key '${flash}' owns that model`,
+		`Fallback chain for role 'm_flash' repeats a model already in its walk, skipped at run time: ${flash}:max`,
+	];
+
+	it("reports a shadowed role chain and repeated entries only when enabled", () => {
+		expect(lint(operatorChains, operatorRoles)).toEqual(operatorWarnings);
+		expect(lint(operatorChains, operatorRoles, { enabled: false })).toEqual([]);
+	});
+
+	it("names exact, wildcard and empty model keys that own a role's primary, but not for kind roles", () => {
+		const roles = { task: `${flash}:max`, judge: flash };
+		expect(lint({ [`${flash}:max`]: [vibe], task: [glm] }, roles)).toEqual([
+			`Fallback chain for role 'task' is not walked when its primary ${flash}:max fails in a session: model key '${flash}:max' owns that model`,
+		]);
+		expect(lint({ "amr/*": [vibe], task: [glm] }, roles)).toEqual([
+			`Fallback chain for role 'task' is not walked when its primary ${flash}:max fails in a session: wildcard key 'amr/*' owns that model`,
+		]);
+		expect(lint({ [flash]: [], task: [glm] }, roles)).toEqual([
+			`Fallback chain for role 'task' is not walked when its primary ${flash}:max fails in a session: model key '${flash}' owns that model, and its empty chain disables fallback`,
+		]);
+		// A role's empty chain disables fallback only while no model key owns its primary.
+		expect(lint({ [flash]: [vibe], task: [] }, roles)).toEqual([
+			`Fallback chain for role 'task' is not walked when its primary ${flash}:max fails in a session: model key '${flash}' owns that model, so the role's empty chain does not disable fallback`,
+		]);
+		expect(lint({ [flash]: [], task: [] }, roles)).toEqual([]);
+		// A key at another explicit effort does not own the primary, so the role chain still runs.
+		expect(lint({ [`${flash}:low`]: [vibe], task: [glm] }, roles)).toEqual([]);
+		expect(lint({ [flash]: [vibe], judge: ["openai/test-judge"] }, roles)).toEqual([]);
+	});
+
+	it("matches a role assigned an effort-tier id as the session reports its logical model", () => {
+		// The session runs `devin/claude-mythos-9:high`, which a key naming the wire id does not capture.
+		expect(
+			lint({ "devin/claude-mythos-9-high": [glm], task: [vibe] }, { task: "devin/claude-mythos-9-high" }),
+		).toEqual([]);
+		expect(lint({ "devin/claude-mythos-9": [glm], task: [vibe] }, { task: "devin/claude-mythos-9-high" })).toEqual([
+			"Fallback chain for role 'task' is not walked when its primary devin/claude-mythos-9-high fails in a session: model key 'devin/claude-mythos-9' owns that model",
+		]);
+	});
+
+	it("counts catalog respellings as repeats but not other efforts or other chains", () => {
+		expect(lint({ default: ["anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"] }, {})).toEqual([
+			"Fallback chain for role 'default' repeats a model already in its walk, skipped at run time: anthropic/claude-sonnet-5.5",
+		]);
+		expect(
+			lint({ task: [`${ultra}:high`, `${ultra}:low`, flash], default: [`${ultra}:high`] }, { task: `${flash}:max` }),
+		).toEqual([]);
+	});
+
+	it("defers both checks while a selector's provider discovery is pending", () => {
+		expect(lint(operatorChains, operatorRoles, { pending: "amr" })).toEqual([]);
+		expect(lint(operatorChains, operatorRoles)).toEqual(operatorWarnings);
+	});
+});
+
 describe("retry fallback kind-role validation", () => {
 	const chatModel = getBundledModel("openai", "gpt-4o-mini");
 	if (!chatModel) throw new Error("Expected bundled OpenAI test model");
