@@ -16,6 +16,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
+	TOOL_RESULT_ADDITIONAL_CONTEXT,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessageEventStream,
@@ -5678,6 +5679,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			cursorExecHandlers,
 			getCursorTools: () => (toolSession.toolCommands ? listToolCommands(toolSession.toolCommands) : []),
+			// Execution and approval already happened outside the registry. Only the
+			// result hook applies; Cursor's locally wrapped tools already ran it.
+			async onProviderToolResult(result, call) {
+				if (!extensionRunner.hasHandlers("tool_result")) return result;
+				const change = await extensionRunner.emitToolResult({
+					type: "tool_result",
+					toolCallId: call.id,
+					toolName: call.name,
+					input: call.arguments,
+					content: result.content,
+					details: result.details,
+					isError: result.isError,
+				});
+				if (!change) return result;
+				return {
+					...result,
+					content: change.content ?? result.content,
+					details: change.details ?? result.details,
+					isError: change.isError ?? result.isError,
+					[TOOL_RESULT_ADDITIONAL_CONTEXT]: change.additionalContext,
+				};
+			},
 			transformToolCallArguments,
 			prepareToolExecutionArguments,
 			transformToolResult,

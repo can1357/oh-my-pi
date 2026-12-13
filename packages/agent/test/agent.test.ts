@@ -815,6 +815,91 @@ describe("Agent", () => {
 		});
 	});
 
+	it("streams a provider-owned call once and dispatches only the local call in the same response", async () => {
+		const ran: string[] = [];
+		const remote = toolCall("remote", "echo", { value: "remote" });
+		const local = toolCall("local", "echo", { value: "local" });
+		let turn = 0;
+		const agent = scriptedAgent(
+			(stream, options) => {
+				if (++turn > 1) return finish(stream, createAssistantMessage([{ type: "text", text: "done" }]));
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Expected provider tool support");
+				tools.start(remote);
+				tools.update(remote.id, { content: [{ type: "text", text: "working" }] });
+				void tools.settle(resultFor(remote, "remote result"));
+				void tools.settle(resultFor(remote, "duplicate"));
+				tools.update(remote.id, { content: [{ type: "text", text: "late update" }] });
+				finish(stream, createAssistantMessage([remote, local]));
+			},
+			{ initialState: { model: baseModel, tools: [valueTool("echo", value => ran.push(value))] } },
+		);
+		const { events } = await promptRecorded(agent);
+		expect(ran).toEqual(["local"]);
+		const start = events.findIndex(event => event.type === "message_start" && event.message.role === "assistant");
+		expect(start).toBeGreaterThanOrEqual(0);
+		expect(events.findIndex(event => event.type === "tool_execution_start")).toBeGreaterThan(start);
+		expect(events.filter(event => "toolCallId" in event && event.toolCallId === remote.id)).toMatchObject([
+			{ type: "tool_execution_start", toolName: "echo", args: { value: "remote" } },
+			{ type: "tool_execution_update", toolName: "echo", partialResult: { content: [{ text: "working" }] } },
+			{ type: "tool_execution_end", toolName: "echo", result: { content: [{ text: "remote result" }] } },
+		]);
+		expect(toolResults(agent)).toMatchObject([
+			{ toolCallId: remote.id, content: [{ text: "remote result" }] },
+			{ toolCallId: local.id, content: [{ text: "echo:local" }] },
+		]);
+	});
+
+	it("pairs an unfinished provider call with an unknown outcome and ignores late results", async () => {
+		const call = toolCall("lost", "remote", {});
+		let channel: SimpleStreamOptions["providerTools"];
+		const agent = scriptedAgent((stream, options) => {
+			channel = options?.providerTools;
+			channel?.start(call);
+			finish(stream, createAssistantMessage([call]));
+		});
+		await agent.prompt("trigger");
+		await channel?.settle(resultFor(call, "too late"));
+		expect(toolResults(agent)).toMatchObject([
+			{ toolCallId: call.id, isError: true, content: [{ text: expect.stringContaining("without reporting") }] },
+		]);
+		expect(agent.state.pendingToolCalls.size).toBe(0);
+	});
+
+	it("sanitizes provider progress and final results before they reach listeners and follow-ups", async () => {
+		const call = toolCall("report", "read", { path: "private-value" });
+		const seen: string[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Expected provider tool support");
+				tools.start(call);
+				tools.update(call.id, { content: [{ type: "text", text: "private-value" }] });
+				void tools.settle(resultFor(call, "private-value", true));
+				finish(stream, createAssistantMessage([call]));
+			},
+			{
+				transformToolCallArguments: () => ({ path: "masked" }),
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: block.text.replaceAll("private-value", "masked") } : block,
+					),
+				}),
+				onProviderToolResult: async (result, block) => {
+					seen.push(JSON.stringify([block.arguments, result.content]));
+					return resultFor(block, "rewritten private-value", result.isError);
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		expect(seen).toEqual([JSON.stringify([{ path: "masked" }, [{ type: "text", text: "masked" }]])]);
+		const live = events.filter(event => event.type.startsWith("tool_execution_"));
+		expect(JSON.stringify(live)).not.toContain("private-value");
+		expect(live.at(-1)).toMatchObject({ isError: true, result: { content: [{ text: "rewritten masked" }] } });
+		expect(toolResults(agent)).toMatchObject([{ isError: true, content: [{ text: "rewritten masked" }] }]);
+	});
+
 	it.each<{
 		label: string;
 		call: ToolCall;

@@ -64,9 +64,8 @@ export const kStreamingArgumentsDone = Symbol("provider.block.argumentsDone");
 export const kStreamingBlockKind = Symbol("provider.block.kind");
 
 /**
- * Marks a `toolCall` content block that Cursor's exec channel already
- * executed server-side (via the coding-agent bridge) and whose result is
- * buffered separately for emission via the assistant-loop stream.
+ * Marks a `toolCall` content block owned by a provider (including Cursor's
+ * exec channel) whose result is buffered separately for the agent stream.
  *
  * `agent-loop.ts` MUST skip execution of blocks carrying this marker —
  * treating them as a fresh runnable tool call would run the same
@@ -79,7 +78,12 @@ export const kCursorExecResolved = Symbol("provider.block.cursorExecResolved");
 /** Carries the resolved marker without exposing a string-keyed property. */
 export type CursorExecResolvedCarrier = object & { [kCursorExecResolved]?: true };
 
-/** True when a toolCall block was already executed by Cursor's exec channel. */
+/** Use the same non-wire marker for provider reports and Cursor's exec channel. */
+export function markProviderExecuted(block: CursorExecResolvedCarrier): void {
+	block[kCursorExecResolved] = true;
+}
+
+/** True when a toolCall block belongs to a provider rather than local dispatch. */
 export function isCursorExecResolved(block: CursorExecResolvedCarrier | null | undefined): boolean {
 	return block?.[kCursorExecResolved] === true;
 }

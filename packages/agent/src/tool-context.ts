@@ -1,5 +1,15 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { AgentMessage, AgentToolCallingOptions } from "./types";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { AgentEvent, AgentMessage, AgentToolCallingOptions } from "./types";
+
+/** End a provider-owned card under the name that opened it, without dispatching the tool. */
+export function providerToolEndEvent(message: ToolResultMessage): Extract<AgentEvent, { type: "tool_execution_end" }> {
+	const { toolCallId, toolName, details, isError } = message;
+	const content = message.content.map(part =>
+		part.type === "text" ? { ...part, text: sanitizeText(part.text) } : part,
+	);
+	return { type: "tool_execution_end", toolCallId, toolName, result: { content, details }, isError };
+}
 
 /**
  * Symbol-keyed carrier for passive context reported by a tool executed outside

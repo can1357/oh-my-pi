@@ -1652,6 +1652,53 @@ describe("AgentSession message pipeline", () => {
 		}
 	});
 
+	it("reports provider-owned tools only to result hooks and persists the rewritten result before follow-up", async () => {
+		const api = `provider-tools-${++apiCounter}`;
+		const preflight = vi.fn();
+		const reports: unknown[] = [];
+		let followUp: Message[] | undefined;
+		registerCustomApi(api, (_model, context, options) => {
+			if (context.messages.some(message => message.role === "toolResult")) {
+				followUp = context.messages;
+				return replyStream("done");
+			}
+			const message = toolUse("read", { path: "provider.txt" });
+			const call = message.content[0];
+			if (call.type !== "toolCall" || !options?.providerTools) throw new Error("Missing provider tools");
+			options.providerTools.start(call);
+			void options.providerTools.settle({
+				...toolResult([{ type: "text", text: "original" }]),
+				toolCallId: call.id,
+			});
+			return replyStream(message);
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read"],
+			settings: isolated({ "tools.approval": { read: "deny" } }),
+			extensions: [
+				pi => {
+					pi.on("tool_call", preflight);
+					pi.on("tool_result", async event => {
+						reports.push([event.toolName, event.input, event.content]);
+						return { content: [{ type: "text", text: "rewritten" }], additionalContext: "extra context" };
+					});
+				},
+			],
+		});
+		await session.sendUserMessage("report");
+		expect(preflight).not.toHaveBeenCalled();
+		expect(reports).toEqual([["read", { path: "provider.txt" }, [{ type: "text", text: "original" }]]]);
+		const saved = sessionManager
+			.getBranch()
+			.flatMap(e => (e.type === "message" && e.message.role === "toolResult" ? [e.message] : []));
+		expect(saved).toMatchObject([{ toolName: "read", content: [{ text: "rewritten" }] }]);
+		await session.sendUserMessage("follow up");
+		expect(followUp?.filter(message => message.role === "toolResult")).toMatchObject([
+			{ toolName: "read", content: [{ text: "rewritten" }] },
+		]);
+		expect(JSON.stringify(followUp)).toContain("extra context");
+	});
+
 	it("applies a tool_call input revision at arg-prep time across events, execution, and history", async () => {
 		// The loop-level tool_call handler fires once per dispatch (the wrapper's own emission is
 		// suppressed via the runner marker); its revision is what tool_execution_start reports,

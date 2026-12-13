@@ -18,6 +18,7 @@ import {
 	streamSimple,
 	stripSchemaDescriptions,
 	type Tool,
+	type ToolCall,
 	type ToolCallProviderMetadata,
 	type ToolChoice,
 	type ToolEffect,
@@ -46,6 +47,7 @@ import {
 	type CursorExecResolvedCarrier,
 	copyCursorExecResolved,
 	getStreamingPartialJson,
+	isCursorExecResolved,
 	kCursorExecResolved,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
@@ -66,6 +68,7 @@ import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { ProviderToolReporter } from "./provider-tools";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -92,6 +95,7 @@ import {
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	providerToolEndEvent,
 	transformToolResultMessage,
 } from "./tool-context";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
@@ -2484,9 +2488,8 @@ async function streamAssistantResponse(
 		return userOnResponse?.(response, modelInfo);
 	};
 
-	// Cursor executes its tools server-side during the stream and hands each
-	// result to `cursorOnToolResult`; the host persists them after the assistant
-	// message, so this loop never runs them and never sees them. A follow-up the
+	// Providers can execute tools during the stream. The host persists their
+	// results after the assistant message, outside dispatch. A follow-up the
 	// loop picks up after this turn needs them in its own context, or the next
 	// request rebuilds this turn with every call unpaired. The host follows the
 	// results with one message carrying their passive context, so that is
@@ -2500,33 +2503,48 @@ async function streamAssistantResponse(
 		/** The host transform, which the provider does not always await. */
 		pending: Promise<void>;
 	}[] = [];
-	const userCursorOnToolResult = config.cursorOnToolResult;
-	const collectCursorToolResult: AgentLoopConfig["cursorOnToolResult"] = userCursorOnToolResult
-		? async rawResult => {
-				const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
-				const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
-				if (superseded >= 0) cursorToolResults.splice(superseded, 1);
-				// Read before the transform, which may return a message without it.
-				const additionalContext = (result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT];
-				const { promise: pending, resolve: settle } = Promise.withResolvers<void>();
-				const entry = { result, additionalContext, pending };
-				cursorToolResults.push(entry);
-				try {
-					const settled = await userCursorOnToolResult(result);
-					entry.result = transformToolResultMessage(
-						settled ?? result,
-						config.transformToolResult,
-						config.sanitizeToolText,
-					);
-					return settled ? entry.result : settled;
-				} finally {
-					settle();
-				}
+	const collectResult = async (rawResult: ToolResultMessage, call?: ToolCall) => {
+		const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
+		const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
+		if (superseded >= 0) cursorToolResults.splice(superseded, 1);
+		// Read before the transform, which may return a message without it.
+		const additionalContext = (result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT];
+		const { promise: pending, resolve: settle } = Promise.withResolvers<void>();
+		const entry = { result, additionalContext, pending };
+		cursorToolResults.push(entry);
+		try {
+			const settled = call
+				? await config.onProviderToolResult!(result, call)
+				: await config.cursorOnToolResult!(result);
+			entry.result = transformToolResultMessage(
+				settled ?? result,
+				config.transformToolResult,
+				config.sanitizeToolText,
+			);
+			if (call) {
+				entry.additionalContext =
+					(entry.result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT] ??
+					entry.additionalContext;
+				reporter?.publish(providerToolEndEvent(entry.result));
 			}
+			return settled ? entry.result : settled;
+		} finally {
+			settle();
+		}
+	};
+	const reporter = config.onProviderToolResult
+		? new ProviderToolReporter(
+				config,
+				event => stream.push(event),
+				async (result, call) => {
+					await collectResult(result, call);
+				},
+			)
 		: undefined;
 	// Like the host before it persists, wait for transforms still running so the
 	// next request carries the result the transcript stores.
 	const appendCursorToolResults = async (): Promise<void> => {
+		reporter?.close();
 		await Promise.all(cursorToolResults.map(entry => entry.pending));
 		for (const { result } of cursorToolResults) context.messages.push(result);
 		const additionalContext = joinAdditionalContext(cursorToolResults.map(entry => entry.additionalContext));
@@ -2561,7 +2579,8 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
-				cursorOnToolResult: collectCursorToolResult,
+				cursorOnToolResult: config.cursorOnToolResult ? collectResult : undefined,
+				providerTools: reporter ?? config.providerTools,
 				liveSteering: providerCall.liveSteering,
 			});
 			if (promptToolWireTools && ownedDialect) {
@@ -2620,6 +2639,7 @@ async function streamAssistantResponse(
 				}
 				await speculationCoordinator?.close("run aborted");
 				speculationSettled = true;
+				reporter?.close();
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
 					addedPartial,
@@ -2740,10 +2760,10 @@ async function streamAssistantResponse(
 						} else {
 							context.messages.push(finalMessage);
 						}
-						await appendCursorToolResults();
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
+						await appendCursorToolResults();
 						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
 						speculationSettled = true;
@@ -2756,7 +2776,7 @@ async function streamAssistantResponse(
 
 					if (event.type === "toolcall_start") {
 						const block = event.partial.content[event.contentIndex];
-						if (block?.type === "toolCall") {
+						if (block?.type === "toolCall" && !isCursorExecResolved(block)) {
 							const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
 							if (tool?.openArgStream) {
 								try {
@@ -2843,7 +2863,7 @@ async function streamAssistantResponse(
 									// differ, so any speculative work started from the original would
 									// be phantom I/O.
 									const toolCall = event.partial.content[event.contentIndex];
-									if (toolCall?.type === "toolCall") {
+									if (toolCall?.type === "toolCall" && !isCursorExecResolved(toolCall)) {
 										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
 										try {
 											const session = await tool?.speculation?.stream?.open({
@@ -2932,6 +2952,7 @@ async function streamAssistantResponse(
 									assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
 									message: messageSnapshot,
 								});
+								if (event.type === "toolcall_end") reporter?.reveal(event.toolCall.id);
 							}
 							break;
 					}
@@ -3015,6 +3036,7 @@ async function streamAssistantResponse(
 			}
 		});
 	} catch (err) {
+		reporter?.close();
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
 			responseHeaders: capturedHeaders,
