@@ -1128,7 +1128,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: Settings.init({ cwd, agentDir }) */
+	/**
+	 * Settings instance. Default: a {@link Settings.cloneForCwd} of `Settings.init({ cwd, agentDir })` per
+	 * session, so a session's model preset binding never reaches another session in the process.
+	 */
 	settings?: Settings;
 	/**
 	 * Legacy alias for `settings`. Older Pi extensions pass SettingsManager.create(...)
@@ -2109,7 +2112,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const settings = await (options.settings ??
 		options.settingsManager ??
-		logger.time("settings", Settings.init, { cwd, agentDir }));
+		logger.time("settings", async () => (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)));
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
