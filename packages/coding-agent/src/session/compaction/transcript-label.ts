@@ -1,6 +1,8 @@
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import {
 	compactionLabel,
+	compactionSummaryLabel,
 	formatIdleCompactionLabel,
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	isIdleCompactionMarkerInfo,
@@ -22,6 +24,7 @@ interface LabelEntry {
 	readonly details?: unknown;
 	readonly data?: unknown;
 	readonly method?: unknown;
+	readonly idle?: IdleCompactionInfo;
 }
 
 /** A recorded reduction is visible in the tree; deltas written before markers existed remain bookkeeping. */
@@ -35,7 +38,7 @@ export function shakeDeltaMarker(entry: LabelEntry) {
 
 /** Heading for a stored compaction or handoff. Old shake deltas without a marker remain bookkeeping. */
 export function compactionEntryLabel(entry: LabelEntry, symbols?: Symbols): string | undefined {
-	if (entry.type === "compaction") return compactionLabel(entry.method, "done", symbols);
+	if (entry.type === "compaction") return compactionSummaryLabel(entry, symbols);
 	if (entry.type === "custom_message") {
 		if (entry.customType === "handoff") return compactionLabel("handoff", "done", symbols);
 		if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)

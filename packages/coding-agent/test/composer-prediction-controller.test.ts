@@ -12,11 +12,11 @@ import {
 } from "@opentelemetry/sdk-metrics";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import { ComposerPredictionController } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
 import {
-	ComposerPredictionController,
 	parseComposerPrediction,
 	parseComposerPredictions,
-} from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
+} from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";

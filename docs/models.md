@@ -1169,7 +1169,7 @@ Fields only affect APIs whose resolved compatibility record declares them:
 Request shaping:
 
 - `supportsStore` — emit `store: false` on requests. Default: auto (off for non-standard endpoints).
-- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto.
+- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto. On `openai-responses`, GPT-6.2 and later send `developer` items regardless; turn that off with `uncachedInstructions: false`.
 - `supportsMultipleSystemMessages` — preserve separate leading system/developer messages instead of coalescing them. Default: auto (known OpenAI-compatible hosted APIs preserve; strict-template/local hosts coalesce).
 - `supportsUsageInStreaming` — send `stream_options: { include_usage: true }` to receive token usage on streaming responses. Default: auto (normally on, off for Cerebras hosts).
 - `maxTokensField` — `"max_completion_tokens"` or `"max_tokens"`. Default: auto.
@@ -1194,6 +1194,7 @@ Request shaping:
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
 - `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
+- `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
 Image handling:

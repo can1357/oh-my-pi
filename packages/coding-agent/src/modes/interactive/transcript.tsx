@@ -102,6 +102,7 @@ import type {
 	ToolCallSpec,
 	TranscriptEntry,
 } from "../types";
+import type { UsageItem } from "../view-model/overlays/usage-row";
 
 /** The view's display flags, as signals every block reads. */
 export interface DisplayFlags {
@@ -130,6 +131,8 @@ export interface DisplayFlags {
 	readonly mcpMarkdown: Signal<boolean>;
 	/** `read.toolResultPreview`. */
 	readonly readPreview: Signal<boolean>;
+	/** The usage facts replies show (`display.usage.*`). */
+	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -490,6 +493,7 @@ export class TranscriptPresenter {
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
+			usageItems: display.usageItems,
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
