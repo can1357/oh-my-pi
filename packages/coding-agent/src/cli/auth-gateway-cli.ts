@@ -765,12 +765,30 @@ async function probeOneModel(
  * errors so a stale catalog entry doesn't masquerade as a bad credential.
  * Stops as soon as one model returns a successful response (the credential
  * authenticated against at least one model in the catalog).
+ *
+ * `configuredModel` returns the model as the user's config routes it. A
+ * bundled candidate whose configured endpoint differs is never sent the
+ * credential: a proxy-scoped key must not reach the canonical host.
  */
-export function createStrictCompletionProbe(): CompletionProbe {
+export function createStrictCompletionProbe(options?: {
+	configuredModel?: (model: Model<Api>) => Model<Api> | undefined;
+}): CompletionProbe {
 	return async (input: CompletionProbeInput): Promise<CredentialCompletionResult> => {
-		const candidates = pickProbeCandidates(input.provider).slice(0, STRICT_PROBE_MAX_CANDIDATES);
-		if (candidates.length === 0) {
+		const bundled = pickProbeCandidates(input.provider);
+		if (bundled.length === 0) {
 			return { ok: null, reason: `no bearer-compatible probe model bundled for provider ${input.provider}` };
+		}
+		const configuredModel = options?.configuredModel;
+		const candidates = (
+			configuredModel
+				? bundled.filter(model => (configuredModel(model)?.baseUrl ?? model.baseUrl) === model.baseUrl)
+				: bundled
+		).slice(0, STRICT_PROBE_MAX_CANDIDATES);
+		if (candidates.length === 0) {
+			return {
+				ok: null,
+				reason: `provider ${input.provider} is configured with its own endpoint; chat probe skipped`,
+			};
 		}
 		const apiKey = composeProbeApiKey(input.provider, input.credential);
 		const oauthIdentity =

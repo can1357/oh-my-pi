@@ -141,6 +141,26 @@ describe("omp usage check", () => {
 		expect(exitCode).toBe(1);
 	});
 
+	it("--strict never sends a credential to the bundled host of a provider routed elsewhere in models.yml", async () => {
+		await Bun.write(
+			`${tempDir.path()}/models.yml`,
+			"providers:\n  openai:\n    baseUrl: http://127.0.0.1:9/proxy/v1\n",
+		);
+		const complete = vi.fn<typeof ai.completeSimple>();
+		const { rows, exitCode } = await check(
+			async storage => {
+				vi.spyOn(ai, "completeSimple").mockImplementation(complete);
+				await storage.credentials.set("openai", { type: "api_key", key: "sk-proxy-scoped" });
+			},
+			{ strict: true },
+		);
+		expect(complete).not.toHaveBeenCalled();
+		expect(rows).toEqual([
+			"  unknown  [chat: skip] id=  1 api_key (api key) — no usage probe configured for provider openai; chat: provider openai is configured with its own endpoint; chat probe skipped",
+		]);
+		expect(exitCode).toBe(0);
+	});
+
 	it("--json prints every result and exits 1 when one fails", async () => {
 		const { text, exitCode } = await check(seedPool, { json: true });
 		const parsed = JSON.parse(text) as { strict: boolean; credentials: ai.CredentialHealthResult[] };
