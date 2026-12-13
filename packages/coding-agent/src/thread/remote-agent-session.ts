@@ -258,10 +258,14 @@ export interface RemoteAgentSessionInit {
 	readonly retainHome?: () => () => void;
 }
 
-/** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
+/**
+ * Content-addressed blob store shared by every session of this process (the worker writes to the same
+ * directory), rebound when the agent directory changes.
+ */
 let sharedBlobs: BlobStore | undefined;
 function blobs(): BlobStore {
-	sharedBlobs ??= new BlobStore(getBlobsDir());
+	const dir = getBlobsDir();
+	if (sharedBlobs?.dir !== dir) sharedBlobs = new BlobStore(dir);
 	return sharedBlobs;
 }
 

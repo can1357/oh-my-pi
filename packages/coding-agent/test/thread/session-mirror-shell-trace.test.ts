@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { installLazyShellTraces } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { toWireData } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
-import { getBlobsDir, isRecord } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isRecord, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -74,4 +75,21 @@ it("reads the traces of the messages a worker mirror opens with", () => {
 	});
 	const opened = remote.messages[0] as { details: { trace: unknown } };
 	expect(opened.details.trace).toEqual(trace);
+});
+
+it("reads a mirror's traces from the blob store of the current agent dir", () => {
+	const init = {
+		key: "remote-1",
+		home: "home-1" as never,
+		agentId: "agent-1",
+		state: { isStreaming: false, runStartedAt: undefined, pendingToolCalls: [], thinkingLevel: "off" } as never,
+		host: undefined,
+	};
+	// A mirror opened before the agent dir changes binds the shared store to the earlier dir.
+	new RemoteAgentSession({ ...init, messages: [] });
+	setAgentDir(path.join(dirs.dir, "other-agent"));
+	const ref = new BlobStore(getBlobsDir()).putPackedSync(Buffer.from(JSON.stringify(trace)))!;
+	const message = { role: "toolResult", toolCallId: "c", toolName: "bash", content: [], details: { trace: ref } };
+	const remote = new RemoteAgentSession({ ...init, messages: [message as never] });
+	expect((remote.messages[0] as { details: { trace: unknown } }).details.trace).toEqual(trace);
 });
