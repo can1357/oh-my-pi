@@ -442,3 +442,21 @@ test("the chart painter shades an area under every column of its line", () => {
 		dispose();
 	});
 });
+
+test("the chart painter prints byte scatter ticks to the decimals their span needs", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const points = [0, 1, 2, 3].map(at => ({
+			x: Math.round((2 + at / 1000) * 2 ** 30),
+			y: Math.round((4.01 + at / 100) * 2 ** 20),
+		}));
+		const node = (<chart kind="scatter" points={points} xUnit="B" yUnit="B" />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		const ticks = rows.filter(row => row.includes("┤")).map(row => row.slice(0, row.indexOf("┤")).trim());
+		expect([ticks[0], ticks[2]]).toEqual(["4.04MB", "4.01MB"]);
+		expect(new Set(ticks).size).toBe(3);
+		expect(rows.at(-1)!.trim().split(/\s+/)).toEqual(["2.000GB", "2.003GB"]);
+		dispose();
+	});
+});

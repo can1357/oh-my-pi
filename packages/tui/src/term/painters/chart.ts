@@ -281,10 +281,11 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
  */
 function valueText(value: number, unit: string | undefined, step?: number): string {
 	const size = Math.abs(value);
-	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them, and a tick between
-	// them (`10 ** 2.5` on a log axis) in whole bytes.
+	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them, a tick between
+	// them (`10 ** 2.5` on a log axis) in whole bytes, and ticks closer than a tenth of their unit to the decimals
+	// that tell them apart (`4.01MB`, `4.02MB`).
 	if (unit === "B") {
-		const bytes = formatBytes(Math.round(size));
+		const bytes = byteText(size, step);
 		return value < 0 ? `−${bytes}` : bytes;
 	}
 	const figure = figureText(size, step);
@@ -293,6 +294,21 @@ function valueText(value: number, unit: string | undefined, step?: number): stri
 	const shown = plain(unit);
 	if (/^[$€£¥]/.test(shown)) return digits.startsWith("−") ? `−${shown}${digits.slice(1)}` : `${shown}${digits}`;
 	return /^[%×°]/.test(shown) ? `${digits}${shown}` : `${digits} ${shown}`;
+}
+
+/** `size` bytes (zero or above) as {@link valueText} writes them, ticks `step` apart told apart. */
+function byteText(size: number, step: number | undefined): string {
+	const whole = Math.round(size);
+	const text = formatBytes(whole);
+	if (step === undefined || whole < 1024) return text;
+	// Above a kibibyte `formatBytes` writes one decimal of `KB`, `MB` or `GB`; closer ticks take the decimals their step
+	// needs, unless they run past the fifteen significant digits a double holds (as in {@link figureText}).
+	const suffix = text.slice(-2);
+	const scale = 1024 ** ("KMG".indexOf(suffix[0]!) + 1);
+	const scaled = size / scale;
+	const places = -Math.floor(Math.log10(step / scale));
+	if (places <= 1 || places + Math.floor(Math.log10(scaled)) > 14) return text;
+	return `${scaled.toFixed(places)}${suffix}`;
 }
 
 /** `size` (zero or above) as {@link valueText} writes it, ticks `step` apart told apart. */
