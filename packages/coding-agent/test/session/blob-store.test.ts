@@ -165,4 +165,37 @@ describe("blob packs", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not write a frame while another restore of the same pack holds its lock", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const ref = source.putPackedSync(Buffer.from("record"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			const pack = blobPackPath(target.dir, parseBlobPackRef(ref)!.pack);
+			fs.mkdirSync(`${pack}.lock`, { recursive: true });
+			expect(() => target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!)).toThrow(/another process/);
+			expect(fs.existsSync(pack)).toBe(false);
+			fs.rmdirSync(`${pack}.lock`);
+			target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			expect(target.getPackedSync(ref)?.toString()).toBe("record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refreshes an old pack's mtime when a restore finds its frame already there", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const ref = store.putPackedSync(Buffer.from("record"))!;
+			const pack = blobPackPath(dir, parseBlobPackRef(ref)!.pack);
+			const old = new Date(Date.now() - 24 * 60 * 60 * 1000);
+			fs.utimesSync(pack, old, old);
+			store.restorePackFrameSync(ref, store.getPackFrameSync(ref)!);
+			expect(fs.statSync(pack).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

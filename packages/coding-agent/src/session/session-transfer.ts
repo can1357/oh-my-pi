@@ -321,6 +321,17 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
 				if (relative.endsWith(".jsonl")) collectBlobRefs(bytes.toString("utf8"), refs);
+				else if (relative.endsWith(".jsonl.gz")) {
+					// A compressed child transcript travels as is; its refs still need their blobs and frames.
+					try {
+						collectBlobRefs(TEXT_DECODER.decode(Bun.gunzipSync(bytes)), refs);
+					} catch (error) {
+						logger.warn("Packing a child transcript that does not decompress", {
+							relative,
+							error: String(error),
+						});
+					}
+				}
 			}
 		}
 

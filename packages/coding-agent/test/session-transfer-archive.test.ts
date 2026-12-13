@@ -131,6 +131,25 @@ describe("omp session pack/unpack archive", () => {
 		expect(await new BlobStore(getBlobsDir()).has(frameHash)).toBe(false);
 	});
 
+	it("carries the pack records a gzip-compressed child transcript references", async () => {
+		const child = await writeBashSession(dirs.cwd);
+		const parent = SessionManager.create(dirs.cwd);
+		parent.appendMessage({ role: "user", content: "delegate", timestamp: 1 });
+		parent.appendMessage(makeAssistantMessage());
+		await parent.flush();
+		const source = parent.getSessionFile()!;
+		await parent.close();
+		const childArchive = path.join(source.slice(0, -".jsonl".length), "0-Child.jsonl.gz");
+		await Bun.write(childArchive, Bun.gzipSync(await Bun.file(child.source).bytes()));
+
+		const archive = path.join(dirs.dir, "out", "gz-child.tar");
+		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
+		fs.mkdirSync(cloudCwd(), { recursive: true });
+		setAgentDir(path.join(dirs.dir, "cloud-agent"));
+		await unpackSession(archive, { cwd: cloudCwd() });
+		expect(new BlobStore(getBlobsDir()).getPackedSync(child.packRef)?.toString()).toBe(JSON.stringify(TRACE));
+	});
+
 	it("packs a session without pack records as a version 1 archive", async () => {
 		const session = SessionManager.create(dirs.cwd);
 		session.appendMessage({ role: "user", content: "hi", timestamp: 1 });

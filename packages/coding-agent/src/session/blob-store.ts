@@ -277,6 +277,41 @@ function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
 	}
 }
 
+/** How long a restore waits for another restore of the same pack. */
+const PACK_RESTORE_LOCK_WAIT_MS = 2_000;
+/** A restore lock older than this was left by a killed process; a restore takes seconds at most. */
+const PACK_RESTORE_LOCK_STALE_MS = 30_000;
+
+/**
+ * Run `restore` holding `<pack>.lock`, a directory whose creation is atomic, so restores of one pack
+ * (in any process) check and write one at a time. Appending writers never touch a pack they did
+ * not create, so they need no lock.
+ */
+function withPackRestoreLockSync(pack: string, restore: () => void): void {
+	const lock = `${pack}.lock`;
+	const deadline = Date.now() + PACK_RESTORE_LOCK_WAIT_MS;
+	for (;;) {
+		try {
+			fs.mkdirSync(lock);
+			break;
+		} catch (err) {
+			if (!isEexist(err)) throw err;
+		}
+		const held = fs.statSync(lock, { throwIfNoEntry: false });
+		if (held && Date.now() - held.mtimeMs > PACK_RESTORE_LOCK_STALE_MS) {
+			fs.rmSync(lock, { recursive: true, force: true });
+			continue;
+		}
+		if (Date.now() >= deadline) throw new Error(`Blob pack ${pack} is being restored by another process`);
+		Bun.sleepSync(10);
+	}
+	try {
+		restore();
+	} finally {
+		fs.rmSync(lock, { recursive: true, force: true });
+	}
+}
+
 export class BlobStore {
 	constructor(readonly dir: string) {}
 
@@ -490,35 +525,44 @@ export class BlobStore {
 
 	/**
 	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
-	 * The caller verified it with {@link decodeBlobPackFrame} and {@link canRestorePackFrameSync}.
-	 * A pack holding the same bytes there already is left alone; the gap a frame past the end of a
-	 * recreated pack leaves stays a hole.
+	 * The caller verified it with {@link decodeBlobPackFrame}. The check against the local pack
+	 * ({@link canRestorePackFrameSync}) and the write run under the pack's restore lock, so two
+	 * unpacks naming the same range cannot both pass the check and overwrite each other. A pack
+	 * holding the same bytes there already only gets its mtime refreshed, as {@link putSync}
+	 * refreshes a reused blob, so `omp gc` keeps it until the unpacked journal references it; the
+	 * gap a frame past the end of a recreated pack leaves stays a hole.
 	 */
 	restorePackFrameSync(ref: string, frame: Uint8Array): void {
 		const parsed = parseBlobPackRef(ref);
-		if (!parsed || !this.canRestorePackFrameSync(ref, frame)) {
-			throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
-		}
-		const existing = this.#readPackFrame(parsed);
-		if (existing?.equals(frame)) return;
+		if (!parsed) throw new Error(`Invalid blob pack ref ${ref}`);
 		const file = blobPackPath(this.dir, parsed.pack);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
-		// Created exclusively: two restores into one new pack must not truncate each other's frames.
-		let fd: number;
-		try {
-			fd = fs.openSync(file, "wx");
-		} catch (err) {
-			if (!isEexist(err)) throw err;
-			fd = fs.openSync(file, "r+");
-		}
-		try {
-			fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
-			for (let written = 0; written < frame.length;) {
-				written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+		withPackRestoreLockSync(file, () => {
+			if (!this.canRestorePackFrameSync(ref, frame)) {
+				throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
 			}
-		} finally {
-			fs.closeSync(fd);
-		}
+			if (this.#readPackFrame(parsed)?.equals(frame)) {
+				const now = new Date();
+				fs.utimesSync(file, now, now);
+				return;
+			}
+			// Created exclusively: two restores into one new pack must not truncate each other's frames.
+			let fd: number;
+			try {
+				fd = fs.openSync(file, "wx");
+			} catch (err) {
+				if (!isEexist(err)) throw err;
+				fd = fs.openSync(file, "r+");
+			}
+			try {
+				fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
+				for (let written = 0; written < frame.length;) {
+					written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+				}
+			} finally {
+				fs.closeSync(fd);
+			}
+		});
 	}
 
 	#readPackFrame(parsed: BlobPackRef): Buffer | null {
