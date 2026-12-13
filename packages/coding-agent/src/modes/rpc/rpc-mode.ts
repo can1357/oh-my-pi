@@ -13,6 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
@@ -628,16 +629,10 @@ export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
 	readonly #deps: RpcInputFrameDeps;
-	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
 
-	constructor(options: {
-		deps: RpcInputFrameDeps;
-		afterSerialCommand?: () => Promise<void>;
-		acceptInput?: (command: RpcCommand) => void;
-	}) {
+	constructor(options: { deps: RpcInputFrameDeps; acceptInput?: (command: RpcCommand) => void }) {
 		this.#deps = options.deps;
-		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
 	}
 
@@ -684,8 +679,6 @@ export class RpcInputDispatcher {
 		} catch (err: unknown) {
 			const message = err instanceof Error ? err.message : String(err);
 			this.#deps.output(this.#deps.errorResponse(command.id, command.type, message));
-		} finally {
-			await this.#afterSerialCommand?.();
 		}
 	}
 }
@@ -697,11 +690,8 @@ export class RpcInputDispatcher {
  * not exit while a background-dispatched command (`bash`, `predict_word`,
  * `prompt` or `steer_subagent`, see
  * {@link dispatchRpcInputFrame}) still owes the client a response frame. The
- * coordinator tracks those tasks, re-checks the shutdown request whenever one
- * settles (covering a shutdown requested mid-command with no follow-up client
- * frame), and drains every tracked task before invoking `performShutdown`.
- * The shutdown sequence is latched so concurrent triggers (input loop and
- * settling tasks) run it exactly once.
+ * coordinator tracks those tasks and drains them before invoking `performShutdown`.
+ * A request from outside the dispatcher can enter the same latched shutdown path.
  */
 export class RpcShutdownCoordinator {
 	#tasks = new Set<Promise<void>>();
@@ -1863,8 +1853,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
 
-	// Shutdown request flag (wrapped in object to allow mutation with const)
-	const shutdownState = { requested: false };
+	const shutdownState: { requested: boolean; wake?: () => void } = { requested: false };
 
 	/**
 	 * Extension UI context that uses the RPC protocol.
@@ -2152,8 +2141,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
 		},
 		onShutdown: () => {
+			if (shutdownState.requested) return;
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			shutdownState.wake?.();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2197,9 +2188,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// only the session and session infrastructure, plus no-op shims for the
 	// interactive chrome it repaints on room events. Context usage comes from
 	// the shared session accounting (session.getContextUsage) — the same source
-	// the get_state command reports — so guests see real numbers. Startup is
-	// complete once extensions and the goal controller are reconciled above,
-	// so guests with control access may drive the session immediately.
+	// the get_state command reports — so guests see real numbers.
 	const collabCtx: CollabModeContext = {
 		session,
 		sessionManager: session.sessionManager,
@@ -2236,6 +2225,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	);
 
+	const closeOutput = async (): Promise<void> => {
+		// Prompt results are deferred one macrotask behind their command responses.
+		await setImmediate();
+		await outputWriter.close();
+	};
+
 	/**
 	 * Dispose the session, then end the process. A store failure still latched
 	 * at dispose makes `dispose()` reject, and the `notice` frame it emits is
@@ -2265,7 +2260,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
-			await outputWriter.close();
+			await closeOutput();
 			try {
 				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
 			} catch {
@@ -2275,7 +2270,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
-		await outputWriter.close();
+		await closeOutput();
 		process.exit(0);
 	};
 
@@ -2358,6 +2353,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// it leads to, come before session_settled. Released before a returned prompt is dispatched.
 				const releaseSettle = settleWatcher.hold();
 				try {
+					// Builtins such as /retry schedule a run without going through prompt admission.
+					promptResults.claimRun(ticket);
 					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
 						session,
 						sessionManager: session.sessionManager,
@@ -2452,8 +2449,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
-				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
-				// cannot start its run ahead of the prompt's event-stream position.
+				// Keep the ticket even when the input hook cancels admission: the client is owed a result.
 				const ticket = promptResults.begin(id);
 				try {
 					// Ack after admission, including hooks and skill image preparation, so a
@@ -3407,13 +3403,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return withSessionChange(() => handleCommandImpl(command));
 	};
 
-	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
-	// process while a background-dispatched bash still owes the client its
-	// response frame. The coordinator drains tracked tasks before exiting and
-	// re-checks the request as each task settles.
+	// Guest turns have no RPC command completion to wake deferred shutdown.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
 		performShutdown: async () => {
+			await inputDispatcher.drain();
+			// A serial command may have started background work while the serial queue drained.
+			await shutdownCoordinator.drain();
+			await session.waitForIdle();
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
 			// the process exits. dispose() also emits `session_shutdown`, so we
@@ -3436,7 +3433,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
-		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => inputGate.accept(command),
 	});
 
@@ -3450,6 +3446,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	// Guest Stop must be able to invalidate prompts received during startup.
 	collabController.startupComplete();
+	shutdownState.wake = () => {
+		void shutdownCoordinator.checkShutdownRequested();
+	};
+	if (shutdownState.requested) shutdownState.wake();
 	await inputRead;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
@@ -3466,11 +3466,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	if (session.isBackgroundCompacting) session.abortCompaction("RPC client disconnected");
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();
-	// Dispose the main session before exiting so the browser reaper and other
-	// bounded teardown run on the stdin-EOF path too (#5643). Idempotent: a
-	// prior pi.shutdown() through the coordinator makes this await settle
-	// immediately. Returned rather than awaited: `runRpcMode` is typed
-	// `Promise<never>`, and only returning the `Promise<never>` keeps this end
-	// point unreachable for the compiler.
+	await shutdownCoordinator.checkShutdownRequested();
 	return disposeAndExit();
 }

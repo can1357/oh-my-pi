@@ -111,6 +111,7 @@ type RawRpc = {
 	response: (id: string) => Promise<void>;
 	held: (message: string) => Promise<void>;
 	finish: (...ids: string[]) => Promise<void>;
+	exited: Promise<number>;
 	seen: WireFrame[];
 	guest?: RawGuest;
 };
@@ -121,7 +122,13 @@ async function withRawRpc(
 		holdFirstSetup = false,
 		collabRelayUrl,
 		holdCommandDiscovery = false,
-	}: { holdFirstSetup?: boolean; collabRelayUrl?: string; holdCommandDiscovery?: boolean } = {},
+		shutdownOnTurnEnd = false,
+	}: {
+		holdFirstSetup?: boolean;
+		collabRelayUrl?: string;
+		holdCommandDiscovery?: boolean;
+		shutdownOnTurnEnd?: boolean;
+	} = {},
 ): Promise<void> {
 	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
 	const child = Bun.spawn(
@@ -130,6 +137,7 @@ async function withRawRpc(
 			path.join(import.meta.dir, "fixtures", "prompt-drop-rpc-agent.ts"),
 			...(holdFirstSetup ? ["hold-first-setup"] : []),
 			...(holdCommandDiscovery ? ["hold-command-discovery"] : []),
+			...(shutdownOnTurnEnd ? ["shutdown-on-turn-end"] : []),
 		],
 		{
 			cwd: dir.path(),
@@ -205,7 +213,7 @@ async function withRawRpc(
 			const { url } = await resolveCollabHostLink(String(child.pid), "control", registry);
 			guest = await withTimeout(joinWelcomed(url), WAIT_MS, "Collab guest did not receive welcome");
 		}
-		await run({ send, until, response, held, finish, seen, guest });
+		await run({ send, until, response, held, finish, exited: child.exited, seen, guest });
 	} catch (cause) {
 		const trace = seen.map(({ type, id, command, success, status, agentInvoked, message }) => ({
 			type,
@@ -362,6 +370,73 @@ describe("RPC prompt_result for a dropped prompt", () => {
 			relay.stop();
 		}
 	}, 45_000);
+
+	test("reports the RPC turn's result after a guest turn finishes during its input hook", async () => {
+		const relay = startLocalRelay();
+		try {
+			await withRawRpc(
+				async rpc => {
+					const guest = rpc.guest;
+					if (!guest) throw new Error("Missing Collab guest");
+					await rpc.send({ type: "prompt", id: "P", message: "hold-input-until-end: start a long turn" });
+					await rpc.held("input held");
+					guest.send({ t: "prompt", text: "guest turn" });
+					await rpc.response("P");
+					await rpc.until(
+						"RPC turn to start after the guest",
+						() => rpc.seen.filter(frame => frame.type === "turn_start").length >= 2,
+					);
+					await rpc.send({ type: "abort", id: "stop" });
+					await rpc.response("stop");
+					await rpc.finish("P");
+					const [guestEnd, rpcEnd] = rpc.seen.filter(frame => frame.type === "agent_end");
+					expect(guestEnd).toMatchObject({
+						messages: expect.arrayContaining([
+							expect.objectContaining({ role: "assistant", stopReason: "stop" }),
+						]),
+					});
+					expect(rpcEnd).toMatchObject({
+						messages: expect.arrayContaining([
+							expect.objectContaining({ role: "assistant", stopReason: "aborted" }),
+						]),
+					});
+					expectWireResult(rpc.seen, "P", "aborted");
+				},
+				{ collabRelayUrl: relay.url },
+			);
+		} finally {
+			relay.stop();
+		}
+	}, 45_000);
+
+	test.each(["guest", "RPC"])(
+		"exits with stdin open when a %s turn's agent_end hook requests shutdown",
+		async source => {
+			const relay = source === "guest" ? startLocalRelay() : undefined;
+			try {
+				await withRawRpc(
+					async rpc => {
+						if (rpc.guest) {
+							rpc.guest.send({ t: "prompt", text: "guest turn" });
+						} else {
+							await rpc.send({ type: "prompt", id: "P", message: "RPC turn" });
+							await rpc.response("P");
+							await rpc.until("last prompt result", () =>
+								rpc.seen.some(frame => frame.type === "prompt_result"),
+							);
+							expectWireResult(rpc.seen, "P", "completed");
+						}
+						await rpc.until("turn to end", () => rpc.seen.some(frame => frame.type === "agent_end"));
+						expect(await withTimeout(rpc.exited, WAIT_MS, "Extension-triggered shutdown did not exit")).toBe(0);
+					},
+					{ collabRelayUrl: relay?.url, shutdownOnTurnEnd: true },
+				);
+			} finally {
+				relay?.stop();
+			}
+		},
+		45_000,
+	);
 
 	test("reports the cost cap error when turn setup refuses the prompt after a side run", async () => {
 		await withRawRpc(async rpc => {

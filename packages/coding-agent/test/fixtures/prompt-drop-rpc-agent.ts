@@ -89,9 +89,13 @@ const extension = await loadExtensionFromFactory(
 				});
 			});
 		}
+		if (Bun.argv.includes("shutdown-on-turn-end")) {
+			pi.on("agent_end", (_event, ctx) => ctx.shutdown());
+		}
 		pi.on("input", async (event, ctx) => {
-			if (event.text.startsWith("hold-input:")) {
-				const release = nextStart.promise;
+			const holdUntilEnd = event.text.startsWith("hold-input-until-end:");
+			if (holdUntilEnd || event.text.startsWith("hold-input:")) {
+				const release = holdUntilEnd ? nextEnd.promise : nextStart.promise;
 				ctx.ui.notify("input held");
 				await release;
 			} else if (event.text.startsWith("hold-setup:")) {
