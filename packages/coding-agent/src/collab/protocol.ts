@@ -171,20 +171,18 @@ export function encodeSnapshotChunk(entryJsons: readonly string[], final: boolea
 // ═══════════════════════════════════════════════════════════════════════════
 
 function normalizeCollabWebBaseUrl(relayUrl: string, webUrl?: string): string {
+	const normalized = normalizeRelayOrigin(relayUrl);
+	if ("error" in normalized) throw new Error(normalized.error);
+	const { origin } = normalized;
+	const secureRelay = origin.startsWith("wss://");
+	// An HTTPS viewer cannot make a plaintext LAN WebSocket safe to open.
+	if (!secureRelay && !isLocalRelayHostname(new URL(origin).hostname)) {
+		throw new Error("Browser Collab requires wss:// for non-local relays");
+	}
+
 	const explicitWebUrl = webUrl?.trim();
 	if (!explicitWebUrl) {
-		const normalized = normalizeRelayOrigin(relayUrl);
-		if ("error" in normalized) throw new Error(normalized.error);
-		if (normalized.origin.startsWith("wss://")) return `https://${normalized.origin.slice("wss://".length)}`;
-		// Plain ws:// is allowed for loopback and private-network relays (the
-		// payload is E2E-encrypted), but the browser page is NOT: a non-loopback
-		// http:// origin is not a secure context (crypto.subtle is unavailable)
-		// and would serve the key-carrying fragment over plaintext. Hosts on such
-		// relays still share the ws:// collab link for terminal joins.
-		if (!isLocalRelayHostname(new URL(normalized.origin).hostname)) {
-			throw new Error("no secure browser origin for a non-local ws:// relay - set collab.webUrl to an https:// page");
-		}
-		return `http://${normalized.origin.slice("ws://".length)}`;
+		return secureRelay ? `https://${origin.slice("wss://".length)}` : `http://${origin.slice("ws://".length)}`;
 	}
 
 	let url: URL;

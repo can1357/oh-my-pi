@@ -128,11 +128,19 @@ describe("collab link format", () => {
 		[" https://web.example/ ", "https://web.example/#", DEFAULT_RELAY_URL],
 		["https://web.example:8443/collab///", "https://web.example:8443/collab/#", DEFAULT_RELAY_URL],
 		["http://localhost:5173/app/", "http://localhost:5173/app/#", DEFAULT_RELAY_URL],
+		["https://web.example", "https://web.example/#ws://127.0.0.1:7475/r/", "ws://127.0.0.1:7475"],
 	])("normalizes the explicit web UI origin %p", (webUrl, prefix, relay) => {
 		const webLink = formatCollabWebLink(relay, roomId, key, undefined, webUrl);
 		expect(webLink.startsWith(prefix)).toBe(true);
 		expect(parsed(webLink).wsUrl).toBe(`${relay}/r/${roomId}`);
 	});
+
+	it.each([undefined, "https://web.example", "http://localhost:5173"])(
+		"requires a secure LAN relay for browser links with webUrl %p",
+		webUrl => {
+			expect(() => formatCollabWebLink("ws://10.0.0.5:7466", roomId, key, undefined, webUrl)).toThrow("wss://");
+		},
+	);
 
 	it.each([
 		["ftp://web.example", "collab.webUrl must start with http:// or https://"],

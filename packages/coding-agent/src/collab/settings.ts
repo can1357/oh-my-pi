@@ -27,7 +27,7 @@ export const cfgCollabWebUrl = register({
 		group: "Collab",
 		label: "Web UI URL",
 		description:
-			"Browser UI used by /collab links; empty derives from collab.relayUrl; explicit http:// is localhost-only",
+			"Browser UI used by /collab links; empty derives from collab.relayUrl. Plain HTTP pages and plain WebSocket relays are browser-compatible only on localhost.",
 	},
 });
 

@@ -22,7 +22,7 @@ import { CollabHost, CollabHostStoppedError } from "@oh-my-pi/pi-coding-agent/co
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { cfgCollabAutoStart } from "@oh-my-pi/pi-coding-agent/collab/settings";
+import { cfgCollabAutoStart, cfgCollabRpcAutoStart } from "@oh-my-pi/pi-coding-agent/collab/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -758,32 +758,25 @@ describe("CollabController", () => {
 		expect(ctx.collabHost).toBeUndefined();
 	});
 
-	it("keeps an explicit autoStart access sticky across session rotation (rpc policy)", async () => {
-		// Interactive setting is off, but the mode passed its own opt-in: the room
-		// must reopen after /new with the mode's policy, not the interactive one.
-		const { ctx, state } = makeControllerContext({ autoStart: "off" });
-		controller = new CollabController(ctx);
-		controller.autoStart("control");
-		await settled(1);
-		const first = ctx.collabHost;
-		expect(first).toBeDefined();
-		switchSession(state);
-		await settled(2);
-		expect(ctx.collabHost).toBeDefined();
-		expect(ctx.collabHost).not.toBe(first);
-		expect(await hosts()).toMatchObject([{ instanceId: controller.instanceId, generation: 2, access: "control" }]);
-	});
+	it.each([
+		["control", "off"],
+		["control", "view"],
+		["off", "control"],
+		["off", "off"],
+	] as const)("applies RPC auto-start changes from %s to %s on session rotation", async (initial, next) => {
+		const { ctx, state } = makeControllerContext({ autoStart: initial === "off" ? "control" : "off" });
+		cfgCollabRpcAutoStart.override(state.settings, initial);
+		controller = new CollabController(ctx, () => cfgCollabRpcAutoStart.get(state.settings));
+		controller.autoStart();
+		await controller.idle();
+		expect((await hosts()).map(room => room.access)).toEqual(initial === "off" ? [] : [initial]);
 
-	it("explicit autoStart 'off' suppresses hosting even when the interactive setting says control", async () => {
-		const { ctx, state } = makeControllerContext({ autoStart: "control" });
-		controller = new CollabController(ctx);
-		controller.autoStart("off");
-		await controller.idle();
-		expect(ctx.collabHost).toBeUndefined();
+		cfgCollabRpcAutoStart.override(state.settings, next);
 		switchSession(state);
 		await controller.idle();
-		expect(ctx.collabHost).toBeUndefined();
-		expect(publishSpy).toHaveBeenCalledTimes(0);
+		expect((await hosts()).map(({ sessionId, access }) => ({ sessionId, access }))).toEqual(
+			next === "off" ? [] : [{ sessionId: state.sessionId, access: next }],
+		);
 	});
 
 	it("rechecks guest ownership after waiting for a session transition", async () => {

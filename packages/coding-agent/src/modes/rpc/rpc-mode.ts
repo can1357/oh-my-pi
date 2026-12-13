@@ -2198,8 +2198,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		updatePendingMessagesDisplay: () => {},
 	};
-	const collabController = new CollabController(collabCtx);
-	collabController.autoStart(cfgCollabRpcAutoStart.get(session.settings));
+	const collabController = new CollabController(collabCtx, () => cfgCollabRpcAutoStart.get(session.settings));
+	collabController.autoStart();
 	collabController.startupComplete();
 
 	// Discriminates a store failure from any other dispose rejection below.
