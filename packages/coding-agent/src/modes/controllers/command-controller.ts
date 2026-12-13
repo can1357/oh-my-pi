@@ -26,6 +26,8 @@ import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
+import { cfgShellBackendSelection } from "../../exec/settings";
+import { isInteractivePowerShellEligible } from "../../exec/shell-backend";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
 import { shareSession } from "../../export/share";
@@ -126,6 +128,7 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
+import { cfgPowerShellEnabled } from "../../tools/settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
@@ -2075,8 +2078,16 @@ export class CommandController {
 	}
 
 	async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
+		const usePowerShell = isInteractivePowerShellEligible(
+			cfgShellBackendSelection.get(this.ctx.settings),
+			cfgPowerShellEnabled.get(this.ctx.settings),
+		);
 		const isDeferred = this.ctx.session.isStreaming;
-		const shouldPersistCwd = isPersistentShellCdCommand(command);
+		const shouldPersistCwd = !usePowerShell && isPersistentShellCdCommand(command);
+		if (usePowerShell) {
+			await this.#executePowerShellCommand(command, excludeFromContext, isDeferred);
+			return;
+		}
 		if (isDeferred && shouldPersistCwd) {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before changing directories.");
 			return;
@@ -2086,6 +2097,44 @@ export class CommandController {
 			await this.#withSessionMove(() => this.#executeBashCommand(command, excludeFromContext, isDeferred, true));
 		} else {
 			await this.#executeBashCommand(command, excludeFromContext, isDeferred, false);
+		}
+	}
+
+	async #executePowerShellCommand(command: string, excludeFromContext: boolean, isDeferred: boolean): Promise<void> {
+		const run = new ExecRun({
+			kind: "bash",
+			source: command,
+			excluded: excludeFromContext,
+		});
+		run.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.bashRun = run;
+		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
+		try {
+			const result = await this.ctx.session.executePowerShell(command, chunk => run.appendOutput(chunk), {
+				excludeFromContext,
+				onRecorded: message => presentation.record(message),
+			});
+			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			run.setComplete(result.exitCode, result.cancelled, {
+				output: result.output,
+				truncation: meta?.truncation,
+				artifactError: meta?.artifactError,
+			});
+			try {
+				await this.#applyBashResultCwd(result);
+			} catch (error) {
+				this.ctx.showError(
+					`PowerShell command completed, but OMP failed to update its working directory: ${
+						error instanceof Error ? error.message : "Unknown error"
+					}`,
+				);
+			}
+		} catch (error) {
+			run.setComplete(undefined, false);
+			this.ctx.showError(`PowerShell command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+		} finally {
+			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
+			this.ctx.statusLine.refreshVcs();
 		}
 	}
 

@@ -1199,6 +1199,29 @@ export class RpcClient {
 	}
 
 	/**
+	 * Execute a PowerShell command, optionally keeping its output out of model context.
+	 * Excluded commands require an explicitly advertised runtime capability.
+	 */
+	async powershell(command: string, options?: { excludeFromContext?: boolean }): Promise<BashResult> {
+		if (options?.excludeFromContext === true && !this.#supportsBashExcludeFromContext) {
+			throw new Error("RPC runtime does not support powershell context exclusion");
+		}
+		const response = await this.#send({
+			type: "powershell",
+			command,
+			excludeFromContext: options?.excludeFromContext,
+		});
+		return this.#getData(response);
+	}
+
+	/**
+	 * Abort running PowerShell command.
+	 */
+	async abortPowerShell(): Promise<void> {
+		await this.#send({ type: "abort_powershell" });
+	}
+
+	/**
 	 * Get session statistics.
 	 */
 	async getSessionStats(): Promise<SessionStats> {

@@ -218,9 +218,12 @@ import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
+import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
+import { findPowerShellSkillBlocks } from "../extensibility/powershell-skill-blocks";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
+	type LoadedSkillPrompt,
 	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
@@ -303,7 +306,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -435,6 +438,13 @@ import {
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
 import {
+	type PowerShellExecuteOptions,
+	type PowerShellResult,
+	PowerShellRunner,
+	type PowerShellRunnerHost,
+	type PowerShellSessionTransition,
+} from "./powershell-runner";
+import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
 	isSuccessfulCheckpointEntry,
@@ -470,6 +480,7 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
+import { callSessionTool } from "../eval/js/tool-bridge";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -666,6 +677,11 @@ import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-q
 export * from "./agent-session-events";
 export * from "./agent-session-types";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
+
+interface ShellSessionTransition {
+	bash: BashSessionTransition;
+	powershell: PowerShellSessionTransition;
+}
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
@@ -1496,6 +1512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#toolChoiceQueue = new ToolChoiceQueue();
 
 	readonly #bash: BashRunner;
+	readonly #powershell: PowerShellRunner;
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
@@ -2706,6 +2723,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 		};
 		this.#bash = new BashRunner(bashHost);
+		const powerShellHost: PowerShellRunnerHost = {
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			settings: this.settings,
+			extensionRunner: () => this.#extensionRunner,
+			isStreaming: () => this.isStreaming,
+		};
+		this.#powershell = new PowerShellRunner(powerShellHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
 		const evalHost: EvalRunnerHost = {
 			agent: this.agent,
@@ -4088,12 +4113,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#evalToolSession?.timedPromotion !== false;
 	}
 
+	#beginShellTransition(options?: { persistDetached?: boolean }): ShellSessionTransition {
+		return {
+			bash: this.#bash.beginSessionTransition(options),
+			powershell: this.#powershell.beginSessionTransition(options),
+		};
+	}
+
+	#markShellTransition(transition: ShellSessionTransition): void {
+		this.#bash.markSessionTransition(transition.bash);
+		this.#powershell.markSessionTransition(transition.powershell);
+	}
+
+	#settleShellTransition(transition: ShellSessionTransition, committed: boolean): void {
+		this.#bash.finishSessionTransition(transition.bash, committed);
+		this.#powershell.finishSessionTransition(transition.powershell, committed);
+	}
+
 	/** Only a committed change of session identity retires its leftovers; scan while its shells still hold them. */
-	async #finishBashTransition(transition: BashSessionTransition, committed: boolean): Promise<void> {
-		if (committed && transition.oldSessionId !== this.sessionManager.getSessionId()) {
-			await this.#leftoverProcesses.reap(transition.oldSessionId);
+	async #finishShellTransition(transition: ShellSessionTransition, committed: boolean): Promise<void> {
+		try {
+			if (committed && transition.bash.oldSessionId !== this.sessionManager.getSessionId()) {
+				await this.#leftoverProcesses.reap(transition.bash.oldSessionId);
+			}
+		} finally {
+			this.#settleShellTransition(transition, committed);
 		}
-		this.#bash.finishSessionTransition(transition, committed);
 	}
 
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
@@ -11492,6 +11537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
+			await this.#powershell.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
@@ -13699,7 +13745,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		input: SkillPromptInput,
 	): Promise<BuiltSkillPromptMessage> {
 		const loaded = await loadSkillPrompt(skill, this);
-		return this.renderUserSkillPrompt(loaded.skill, input, loaded.body);
+		return this.renderUserSkillPrompt(loaded.skill, input, loaded.body, loaded.powerShellSource);
+	}
+
+	async #expandPowerShellSkill(
+		name: string,
+		source: NonNullable<LoadedSkillPrompt["powerShellSource"]>,
+		fallbackBody: string,
+		isCurrent?: () => boolean | Promise<boolean>,
+	): Promise<string> {
+		const blocks = findPowerShellSkillBlocks(source.body);
+		if (!blocks.length) return fallbackBody;
+		const tools = this.#evalToolSession;
+		const tool = this.getToolForEvalBridge("powershell");
+		if (!tools || !tool) throw new ToolError(`Skill ${name} requires the native PowerShell tool`);
+
+		const context = tools.getToolContext?.();
+		const { approvalMode, userPolicies } = resolveApprovalFromContext(context ?? { settings: this.settings });
+		const restrictions = approvalRestrictions(this.settings, tools.cwd);
+		for (const block of blocks) {
+			const decision = resolveApproval(
+				tool,
+				{ command: block.command },
+				approvalMode,
+				userPolicies,
+				undefined,
+				restrictions,
+				context,
+			);
+			if (decision.policy !== "allow") {
+				throw new ToolError(`PowerShell command in skill ${name} requires prior approval (${decision.policy})`);
+			}
+		}
+
+		const sessionId = this.sessionId;
+		const controller = new AbortController();
+		this.#commandAbortControllers.add(controller);
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+		try {
+			const pieces: string[] = [];
+			let offset = 0;
+			let budget = 32_768;
+			const appendSource = (end: number) => {
+				const part = source.body.slice(offset, end);
+				pieces.push(source.pluginRoot === undefined ? part : substitutePluginRoot(part, source.pluginRoot));
+			};
+			for (const block of blocks) {
+				if (sessionId !== this.sessionId || (isCurrent && !(await isCurrent()))) throw new PromptDroppedError();
+				signal.throwIfAborted();
+				const result = await callSessionTool("powershell", { command: block.command }, { session: tools, signal });
+				if (sessionId !== this.sessionId || (isCurrent && !(await isCurrent()))) throw new PromptDroppedError();
+				signal.throwIfAborted();
+				const text =
+					typeof result === "string"
+						? result
+						: "text" in result && typeof result.text === "string"
+							? result.text
+							: "";
+				if (typeof result !== "string" && "hasError" in result && result.hasError) {
+					throw new ToolError(`PowerShell command in skill ${name} failed\n${text.slice(0, 1024)}`);
+				}
+				appendSource(block.start);
+				const kept = text.slice(0, budget);
+				pieces.push(kept);
+				if (kept.length < text.length) pieces.push("\n[PowerShell skill output truncated]\n");
+				budget -= kept.length;
+				offset = block.end;
+			}
+			appendSource(source.body.length);
+			return pieces.join("");
+		} finally {
+			this.#commandAbortControllers.delete(controller);
+		}
 	}
 
 	/** Render an already-loaded skill only after the invoking submission is still current. */
@@ -13707,6 +13824,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		skill: Pick<Skill, "name" | "filePath" | "baseDir">,
 		input: SkillPromptInput,
 		body: string,
+		powerShellSource?: LoadedSkillPrompt["powerShellSource"],
+		isCurrent?: () => boolean | Promise<boolean>,
 	): Promise<BuiltSkillPromptMessage> {
 		const sessionId = this.sessionId;
 		const authored = input.richText ?? input.prompt;
@@ -13719,6 +13838,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			input.prompt !== undefined && parseSkillInvocation(input.prompt, input.richText)?.args !== input.args;
 		const args = split && !separate ? undefined : await this.#prepareUserInput(input.args, input.argsRichText, true);
 		if (sessionId !== this.sessionId) throw new PromptDroppedError();
+		if (powerShellSource) body = await this.#expandPowerShellSkill(skill.name, powerShellSource, body, isCurrent);
 		const argsRichText = args?.richText ?? (separate ? undefined : split?.argsRichText);
 		const obfuscator = this.#obfuscator;
 		return renderSkillPromptMessage(
@@ -14553,6 +14673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				manualCompactionCleanup = this.#maintenance.abortCompaction(options?.reason);
 			}
 			this.abortBash();
+			this.abortPowerShell();
 			this.abortEval();
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
@@ -14665,8 +14786,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.resetColdCompactionState();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		this.#flushExcludedRows();
-		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
+		const shellTransition = this.#beginShellTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
 		try {
 			advisorRecordersDetached = true;
@@ -14693,14 +14815,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
 				this.#recordActivation();
-				this.#bash.markSessionTransition(bashTransition);
+				this.#markShellTransition(shellTransition);
 				// The new session owns the transcript from here, so the previous
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
+				await this.#finishShellTransition(shellTransition, sessionTransitioned);
 			}
 			// The new session is committed: the outgoing session's UI goes now, so a later step that
 			// throws cannot leave it on the new session, and before the hooks below register the new one's.
@@ -14804,6 +14926,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Write pending bash output and every session entry to the session file, as {@link fork} does before copying it. */
 	async flushToDisk(): Promise<void> {
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		this.#flushExcludedRows();
 		await this.sessionManager.flush();
 	}
@@ -14868,7 +14991,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
 			// stop and settle in-flight advisors before muting their feeds.
 			await this.#advisors.drainAndDetachRecorders();
-			const bashTransition = this.#bash.beginSessionTransition();
+			const shellTransition = this.#beginShellTransition();
 
 			// Fork the session (creates new session file with same entries)
 			let forkResult: { oldSessionFile: string; newSessionFile: string } | undefined;
@@ -14878,15 +15001,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (previousSessionFile) this.#promptGeneration++;
 				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
 			} catch (error) {
-				this.#bash.finishSessionTransition(bashTransition, false);
+				this.#settleShellTransition(shellTransition, false);
 				throw error;
 			}
 			if (!forkResult) {
-				this.#bash.finishSessionTransition(bashTransition, false);
+				this.#settleShellTransition(shellTransition, false);
 				return false;
 			}
-			this.#bash.markSessionTransition(bashTransition);
-			await this.#finishBashTransition(bashTransition, true);
+			this.#markShellTransition(shellTransition);
+			await this.#finishShellTransition(shellTransition, true);
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -16154,6 +16277,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	// =========================================================================
+	// PowerShell Execution
+	// =========================================================================
+
+	get powerShellState() {
+		return this.#powershell.state;
+	}
+
+	executePowerShell(
+		command: string,
+		onChunk?: (chunk: string) => void,
+		options?: PowerShellExecuteOptions,
+	): Promise<PowerShellResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.executePowerShell(command, onChunk, options));
+		return this.#powershell.executePowerShell(command, onChunk, options);
+	}
+
+	recordPowerShellResult(command: string, result: PowerShellResult, options?: { excludeFromContext?: boolean }): void {
+		this.#powershell.recordPowerShellResult(command, result, options);
+	}
+
+	abortPowerShell(): void {
+		this.#powershell.abort();
+	}
+
+	get isPowerShellRunning(): boolean {
+		return this.#powershell.isRunning;
+	}
+
+	get hasPendingPowerShellMessages(): boolean {
+		return this.#powershell.hasPendingMessages;
+	}
+
+	// =========================================================================
 	// User-Initiated Python Execution
 	// =========================================================================
 
@@ -16769,12 +16926,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#sessionBeforeSwitchReconciler?.();
 
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		this.#flushExcludedRows();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
-		const bashTransition = this.#bash.beginSessionTransition();
+		const shellTransition = this.#beginShellTransition();
 		// Only same-session reloads compare against the prior context to detect
 		// rollback edits (`#didSessionMessagesChange` below). Building it for a
 		// different-session switch is a pure waste — and on huge pre-fix sessions
@@ -16856,7 +17014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
 			await this.sessionManager.setSessionFile(sessionPath);
-			this.#bash.markSessionTransition(bashTransition);
+			this.#markShellTransition(shellTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
@@ -17082,7 +17240,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
-			await this.#finishBashTransition(bashTransition, true);
+			await this.#finishShellTransition(shellTransition, true);
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -17175,13 +17333,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// (the one the rollback restored above, wherever a switch started since holds it), so another
 					// process can claim the session now, not only once this one is torn down.
 					this.sessionManager.giveUpSessionClaim(previousSessionState.sessionId);
-					this.#bash.finishSessionTransition(bashTransition, false);
+					this.#settleShellTransition(shellTransition, false);
 					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
 					const original = error instanceof Error ? error.message : String(error);
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
 				}
 			}
-			this.#bash.finishSessionTransition(bashTransition, false);
+			this.#settleShellTransition(shellTransition, false);
 			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
 			throw error;
 		}
@@ -17288,6 +17446,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		this.#flushExcludedRows();
 		// Flush pending writes before branching
 		await this.sessionManager.flush();
@@ -17303,7 +17462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
-		const bashTransition = this.#bash.beginSessionTransition();
+		const shellTransition = this.#beginShellTransition();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
@@ -17347,11 +17506,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
-				this.#bash.markSessionTransition(bashTransition);
+				this.#markShellTransition(shellTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
+				await this.#finishShellTransition(shellTransition, sessionTransitioned);
 			}
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
@@ -17453,8 +17612,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		await this.sessionManager.flush();
-		const bashTransition = this.#bash.beginSessionTransition();
+		const shellTransition = this.#beginShellTransition();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
@@ -17475,11 +17635,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
-				this.#bash.markSessionTransition(bashTransition);
+				this.#markShellTransition(shellTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
+				await this.#finishShellTransition(shellTransition, sessionTransitioned);
 			}
 
 			this.#prunedTerminalFailure = undefined;
@@ -17589,6 +17749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		await this.#bash.flushPending();
+		await this.#powershell.flushPending();
 		this.#flushExcludedRows();
 		const oldLeafId = this.sessionManager.getLeafId();
 
@@ -17841,7 +18002,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
-		const bashTransition = this.#bash.beginSessionTransition();
+		const shellTransition = this.#beginShellTransition();
 		let summaryEntry: BranchSummaryEntry | undefined;
 		let branchTransitioned = false;
 		try {
@@ -17859,11 +18020,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				this.sessionManager.branch(newLeafId);
 			}
-			this.#bash.markSessionTransition(bashTransition);
+			this.#markShellTransition(shellTransition);
 			branchTransitioned = true;
 			this.#prunedTerminalFailure = undefined;
 		} finally {
-			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
+			this.#settleShellTransition(shellTransition, branchTransitioned);
 		}
 
 		// Update agent state — build display context to populate agent messages.

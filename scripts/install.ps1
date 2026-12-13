@@ -136,83 +136,9 @@ function Test-GitInstalled {
     }
 }
 
-function Find-BashShell {
-    # Check Git Bash first (most common on Windows)
-    $gitBash = "C:\Program Files\Git\bin\bash.exe"
-    if (Test-Path $gitBash) {
-        return $gitBash
-    }
-
-    # Check bash.exe on PATH (Cygwin, MSYS2, WSL)
-    try {
-        $bashCmd = Get-Command bash.exe -ErrorAction Stop
-        return $bashCmd.Source
-    } catch {
-        return $null
-    }
-}
-
-function Configure-BashShell {
-    try {
-        $settingsDir = Join-Path $env:USERPROFILE ".omp\agent"
-        $settingsFile = Join-Path $settingsDir "settings.json"
-
-        # Check if settings.json already has a shellPath configured
-        if (Test-Path $settingsFile) {
-            try {
-                $existingSettings = Get-Content $settingsFile -Raw | ConvertFrom-Json
-                if ($existingSettings.shellPath) {
-                    Write-Host "Bash shell already configured: $($existingSettings.shellPath)" -ForegroundColor Cyan
-                    return
-                }
-            } catch {
-                # Invalid JSON, we'll overwrite it
-            }
-        }
-
-        $bashPath = Find-BashShell
-
-        if ($bashPath) {
-            Write-Host "Found bash shell: $bashPath" -ForegroundColor Cyan
-
-            # Create settings directory if needed
-            if (-not (Test-Path $settingsDir)) {
-                New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
-            }
-
-            # Read existing settings or create new. ConvertFrom-Json -AsHashtable
-            # requires PowerShell 6+; build the hashtable manually so Windows
-            # PowerShell 5.1 merges instead of clobbering existing settings.
-            $settings = @{}
-            if (Test-Path $settingsFile) {
-                try {
-                    $parsed = Get-Content $settingsFile -Raw | ConvertFrom-Json
-                    foreach ($prop in $parsed.PSObject.Properties) {
-                        $settings[$prop.Name] = $prop.Value
-                    }
-                } catch {
-                    $settings = @{}
-                }
-            }
-
-            # Set shellPath
-            $settings["shellPath"] = $bashPath
-
-            # Write settings
-            $settings | ConvertTo-Json -Depth 10 | Set-Content $settingsFile -Encoding UTF8
-            Write-Host "[OK] Configured shell path in $settingsFile" -ForegroundColor Green
-        } else {
-            Write-Host ""
-            Write-Host "No bash shell found - OMP will use its built-in shell." -ForegroundColor Cyan
-            Write-Host "  For shell snapshots and interactive terminals, install Git for Windows:" -ForegroundColor Cyan
-            Write-Host "    https://git-scm.com/download/win" -ForegroundColor Cyan
-            Write-Host "  Or set a custom path in:" -ForegroundColor Cyan
-            Write-Host "    $settingsFile" -ForegroundColor Cyan
-            Write-Host '    { "shellPath": "C:\\path\\to\\bash.exe" }' -ForegroundColor Cyan
-        }
-    } catch {
-        Write-Host "[WARN] Could not configure bash shell: $_" -ForegroundColor Yellow
-    }
+function Write-ShellBackendNotice {
+    Write-Host "Shell: without an explicit setting, OMP auto-detects native PowerShell (pwsh first, then Windows PowerShell 5.1)." -ForegroundColor Cyan
+    Write-Host "       This installer does not write shellPath; existing shell settings are preserved." -ForegroundColor Cyan
 }
 
 function Install-Bun {
@@ -274,7 +200,7 @@ function Install-ViaBun {
     Write-Host ""
     Write-Host "[OK] Installed omp via bun" -ForegroundColor Green
 
-    Configure-BashShell
+    Write-ShellBackendNotice
 
     Write-Host "Run 'omp' to get started!"
 }
@@ -438,7 +364,7 @@ function Install-Binary {
         [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
     }
 
-    Configure-BashShell
+    Write-ShellBackendNotice
 
     # An omp earlier on PATH (a previous `bun install -g`, Scoop, ...) keeps
     # winning over this install: $InstallDir is appended to PATH, not prepended.

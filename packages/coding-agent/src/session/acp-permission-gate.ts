@@ -6,6 +6,7 @@ import type { ClientBridgePermissionOption } from "./client-bridge";
 /** Tools that require user permission before execution when an ACP client is connected. */
 export const PERMISSION_REQUIRED_TOOLS: Record<string, true> = {
 	bash: true,
+	powershell: true,
 	edit: true,
 	delete: true,
 	move: true,
@@ -53,6 +54,11 @@ export function getPermissionIntent(
 	if (toolName === "bash") {
 		const command = stringProperty(input, "command")?.slice(0, 80);
 		return { toolName, title: command || toolName, cacheKey: toolName };
+	}
+	if (toolName === "powershell") {
+		const command = stringProperty(input, "command")?.slice(0, 80);
+		const digest = Bun.CryptoHasher.hash("sha256", JSON.stringify(input), "hex");
+		return { toolName, title: command ? `PowerShell: ${command}` : "PowerShell", cacheKey: `${toolName}:${digest}` };
 	}
 	if (toolName === "delete") {
 		const filePath = stringProperty(input, "path");

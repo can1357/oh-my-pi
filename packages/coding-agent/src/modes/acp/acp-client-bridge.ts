@@ -24,6 +24,13 @@ import type {
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
 
+/**
+ * Exact initialize `clientCapabilities._meta` key through which an ACP client
+ * opts in to sharing the agent's Windows filesystem. Reverse-DNS form per ACP
+ * extension rules.
+ */
+export const ACP_SHARED_WINDOWS_FILESYSTEM_META_KEY = "sh.omp/sharedWindowsFilesystem";
+
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
 	sessionId: string,
@@ -33,6 +40,8 @@ export function createAcpClientBridge(
 		readTextFile: clientCapabilities?.fs?.readTextFile === true,
 		writeTextFile: clientCapabilities?.fs?.writeTextFile === true,
 		terminal: clientCapabilities?.terminal === true,
+		sharedWindowsFilesystem:
+			process.platform === "win32" && clientCapabilities?._meta?.[ACP_SHARED_WINDOWS_FILESYSTEM_META_KEY] === true,
 		// Permission requests are always usable on the connection; gating is
 		// the agent's policy choice rather than a client capability.
 		requestPermission: true,

@@ -747,6 +747,39 @@ it("lets the computer display sleep while the ACP client asks the user for permi
 	expect(releases).toEqual([1, 2]);
 });
 
+it("asks ACP for a PowerShell command independently of a saved Bash approval", async () => {
+	const bash = makeFakeTool("bash");
+	const powershell = makeFakeTool("powershell");
+	powershell.approval = "exec";
+	const bridge = makeBridge(selected("allow_always"));
+	const record = bridge.requestPermission!;
+	bridge.requestPermission = async (call, ...args) => {
+		if (call.toolName === "bash") return record(call, ...args);
+		bridge.requests.push(call);
+		return selected("reject_once");
+	};
+	await gate([bash, powershell], bridge);
+	const command = "echo shared-probe";
+	await run("bash", { command });
+	await expect(run("powershell", { command })).rejects.toThrow(/rejected by user/);
+	expect(bridge.requests.map(call => call.toolName)).toEqual(["bash", "powershell"]);
+	expect(bridge.requests[1]).toMatchObject({ kind: "execute", rawInput: { command } });
+	expect(powershell.executeCalls).toBe(0);
+});
+
+it("keeps the inherited Bash denial under explicit ACP auto-approval", async () => {
+	const powershell = makeFakeTool("powershell");
+	powershell.approval = "exec";
+	const bridge = makeBridge();
+	await gate([powershell], bridge, {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { bash: "deny", powershell: "allow" },
+	});
+	await expect(run("powershell", { command: "Write-Output safe-probe" })).rejects.toThrow(/blocked by user policy/);
+	expect(bridge.requests).toHaveLength(0);
+	expect(powershell.executeCalls).toBe(0);
+});
+
 it("setClientBridge gates already-active tools; bash requests carry execute metadata and command content", async () => {
 	const bashTool = makeFakeTool("bash");
 	const bridge = makeBridge();

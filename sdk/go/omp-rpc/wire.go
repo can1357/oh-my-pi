@@ -8866,6 +8866,24 @@ func (c Commands) AbortBash(ctx context.Context) error {
 	return c.call(ctx, "abort_bash", nil, 0, nil)
 }
 
+// PowershellCommand holds the parameters of "powershell".
+type PowershellCommand struct {
+	Command            string `json:"command"`
+	ExcludeFromContext *bool  `json:"excludeFromContext,omitempty"`
+}
+
+// Powershell sends "powershell": Run a PowerShell command; supported only on Windows. Shares the shell result shape of `bash`.
+func (c Commands) Powershell(ctx context.Context, p PowershellCommand) (BashResult, error) {
+	var out BashResult
+	err := c.call(ctx, "powershell", p, 0, &out)
+	return out, err
+}
+
+// AbortPowershell sends "abort_powershell": Abort the running PowerShell command.
+func (c Commands) AbortPowershell(ctx context.Context) error {
+	return c.call(ctx, "abort_powershell", nil, 0, nil)
+}
+
 // GetSessionStats sends "get_session_stats": Session statistics.
 func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 	var out SessionStats

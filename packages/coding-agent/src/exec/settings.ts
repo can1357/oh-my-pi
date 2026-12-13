@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, operatorValue, register, type SettingValueOf } from "../config/registry";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
 export interface BashInterceptorRule {
@@ -23,7 +23,33 @@ export interface BashApprovalPatternRule {
 	env?: string[];
 }
 
+/** One typed PowerShell approval pattern rule (`powershell.patterns`). */
+export interface PowerShellApprovalPatternRule {
+	match: string;
+	action: BashPatternApproval;
+}
+
+/** PowerShell pattern entry: legacy string deny rule, or a typed action rule. */
+export type PowerShellPatternRule = string | PowerShellApprovalPatternRule;
+
+const POWER_SHELL_PATTERN_ACTIONS: ReadonlySet<BashPatternApproval> = new Set(["allow", "deny", "prompt"]);
+
+/** Whether `entry` is a valid string or typed `powershell.patterns` rule. */
+export function isPowerShellPatternRule(entry: unknown): entry is PowerShellPatternRule {
+	if (typeof entry === "string") return entry.trim().length > 0;
+	if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+	const rule = entry as PowerShellApprovalPatternRule;
+	return (
+		typeof rule.match === "string" &&
+		rule.match.trim().length > 0 &&
+		typeof rule.action === "string" &&
+		POWER_SHELL_PATTERN_ACTIONS.has(rule.action)
+	);
+}
+
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
+
+const EMPTY_POWER_SHELL_PATTERNS: PowerShellPatternRule[] = [];
 
 const EMPTY_STRING_ARRAY: string[] = [];
 
@@ -112,6 +138,101 @@ export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 ];
 
 export const cfgShellPath = register({ id: "shellPath", type: "string", default: undefined });
+
+export type ShellDefaultBackend = "auto" | "powershell" | "bash" | "configured";
+
+/** Shell backend selected for local command execution. No runtime entry point consumes this yet. */
+export const cfgShellDefault = register({
+	id: "shell.default",
+	type: "enum",
+	values: ["auto", "powershell", "bash", "configured"] as const,
+	default: "auto",
+});
+
+export type ShellPowerShellEditionSetting = "auto" | "7" | "5.1";
+
+/** PowerShell edition requested for local native Windows execution. */
+export const cfgShellPowerShellEdition = register({
+	id: "shell.powerShell.edition",
+	type: "enum",
+	values: ["auto", "7", "5.1"] as const,
+	default: "auto",
+});
+
+export const cfgShellPowerShellMaintainProjectWorkingDirectory = register({
+	id: "shell.powerShell.maintainProjectWorkingDirectory",
+	type: "boolean",
+	default: false,
+	env: {
+		name: "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+		parse: raw => (raw === "1" ? true : undefined),
+		fallback: true,
+	},
+});
+
+function validatePowerShellPatterns(raw: unknown): void {
+	if (!Array.isArray(raw)) return;
+	for (const entry of raw) {
+		if (!isPowerShellPatternRule(entry)) {
+			throw new Error(
+				'powershell.patterns entries must be non-empty strings or objects with a non-empty match string and action "allow", "deny", or "prompt"',
+			);
+		}
+	}
+}
+
+/**
+ * Native PowerShell command approval patterns. String entries and typed `deny` rules are AST
+ * wildcard hard denies; typed `allow`/`prompt` rules compare the complete command source exactly.
+ * Only `*` wildcards are supported for denies. Operator-only because project settings must not
+ * redefine the operator's command execution policy.
+ */
+export const cfgPowerShellPatterns = register({
+	id: "powershell.patterns",
+	type: "array",
+	default: EMPTY_POWER_SHELL_PATTERNS,
+	merge: "prepend",
+	validate: validatePowerShellPatterns,
+});
+
+/** Operator-facing value of {@link cfgPowerShellPatterns}; project settings cannot set this. */
+export const cfgOperatorPowerShellPatterns = operatorValue(cfgPowerShellPatterns);
+
+function validatePowerShellAllowedDirectories(raw: unknown): void {
+	if (!Array.isArray(raw)) return;
+	for (const entry of raw) {
+		if (typeof entry !== "string" || entry.trim().length === 0) {
+			throw new Error("shell.powerShell.allowedDirectories entries must be non-empty strings");
+		}
+	}
+}
+
+/**
+ * Additional working-directory roots approved for PowerShell cwd persistence; they never filter
+ * executable discovery. Empty means no additional roots beyond the session's workspace roots.
+ * Operator-only because project settings must not widen where the operator allows the PowerShell
+ * session cwd to persist.
+ */
+export const cfgShellPowerShellAllowedDirectories = register({
+	id: "shell.powerShell.allowedDirectories",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	validate: validatePowerShellAllowedDirectories,
+});
+
+/** Operator-facing value of {@link cfgShellPowerShellAllowedDirectories}; project settings cannot set this. */
+export const cfgOperatorShellPowerShellAllowedDirectories = operatorValue(cfgShellPowerShellAllowedDirectories);
+
+/** Effective shell-backend selection plus operator PowerShell cwd-persistence roots for the session runner. */
+export const cfgShellBackendSelection = combine({
+	default: cfgShellDefault,
+	shellPath: cfgShellPath,
+	powerShellEdition: cfgShellPowerShellEdition,
+	powerShellAllowedDirectories: cfgOperatorShellPowerShellAllowedDirectories,
+});
+
+/** Effective shell selection and operator PowerShell cwd-persistence roots ({@link cfgShellBackendSelection}). */
+export type ShellBackendSelectionSettings = SettingValueOf<typeof cfgShellBackendSelection>;
 
 /** Pi shell command prefix forwarded to legacy extensions; OMP's native shell does not apply it. */
 export const cfgLegacyShellCommandPrefix = register({ id: "shellCommandPrefix", type: "string", default: undefined });

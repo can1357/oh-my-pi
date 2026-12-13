@@ -36,12 +36,15 @@ import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
+import { cfgShellBackendSelection } from "../../exec/settings";
+import { isInteractivePowerShellEligible } from "../../exec/shell-backend";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
+import { cfgPowerShellEnabled } from "../../tools/settings";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
@@ -1258,6 +1261,8 @@ export class InputController {
 			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
+		} else if (this.ctx.session.isPowerShellRunning) {
+			this.ctx.session.abortPowerShell();
 		} else if (this.ctx.isBashMode) {
 			this.ctx.composer.setText("");
 			this.ctx.isBashMode = false;
@@ -1848,9 +1853,15 @@ export class InputController {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
-					if (this.ctx.session.isBashRunning) {
+					if (this.ctx.session.isBashRunning || this.ctx.session.isPowerShellRunning) {
+						const shellLabel = isInteractivePowerShellEligible(
+							cfgShellBackendSelection.get(this.ctx.settings),
+							cfgPowerShellEnabled.get(this.ctx.settings),
+						)
+							? "PowerShell"
+							: "bash";
 						this.ctx.showWarning(
-							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
+							`A ${shellLabel} command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
 						this.ctx.composer.setText(text);
 						return;

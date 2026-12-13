@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as powerShellExecutor from "@oh-my-pi/pi-coding-agent/exec/powershell-executor";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
@@ -386,6 +387,51 @@ describe("AgentSession bash session ownership", () => {
 				{ role: "bashExecution", command: "old-session-command", output: "old-output" },
 			]);
 		},
+	);
+
+	it.skipIf(!isWindows)("records a late PowerShell result in the session it started in", async () => {
+		const originalFile = await createSeededSession();
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const command = "Write-Output 'old-output'";
+		vi.spyOn(powerShellExecutor, "executePowerShell").mockImplementation(async () => {
+			started.resolve();
+			await finish.promise;
+			return { ...bashResult, timedOut: false };
+		});
+		const running = session.executePowerShell(command);
+		try {
+			await Promise.race([
+				started.promise,
+				running.then(() => {
+					throw new Error("PowerShell completed before entering the executor");
+				}),
+			]);
+			await session.newSession();
+		} finally {
+			finish.resolve();
+			await running;
+		}
+		expect(hasBashMessage(command)).toBe(false);
+		const original = await openSession(originalFile);
+		expect(findBashEntry(original.getBranch(), command)).toMatchObject({
+			message: { role: "bashExecution", command, output: "old-output" },
+		});
+	});
+
+	it.skipIf(!isWindows)(
+		"keeps explicitly persisted PowerShell variables out of a replacement session",
+		async () => {
+			await createSeededSession();
+			const assignment = await session.executePowerShell("Set-OmpEnvironment OMP_TEST_SESSION_ISOLATION 'old'");
+			expect(assignment.exitCode).toBe(0);
+			const command = "[Console]::WriteLine('[' + $env:OMP_TEST_SESSION_ISOLATION + ']')";
+			expect((await session.executePowerShell(command)).output.trim()).toBe("[old]");
+
+			await session.newSession();
+			expect((await session.executePowerShell(command)).output.trim()).toBe("[]");
+		},
+		20_000,
 	);
 
 	it.each([false, true])("starts a fresh shell when it returns to a session it left (pending=%p)", async pending => {

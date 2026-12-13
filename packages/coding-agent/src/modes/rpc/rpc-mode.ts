@@ -363,7 +363,15 @@ export async function dispatchRpcSkillPrompt(input: {
 	// only after the in-flight submission survives the currentness check.
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
 	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
-	const built = await input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	const built = loaded.powerShellSource
+		? await input.session.renderUserSkillPrompt(
+				loaded.skill,
+				invocation,
+				loaded.body,
+				loaded.powerShellSource,
+				input.isCurrent,
+			)
+		: await input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
 	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
 	// A drop or failure before admission still resolves this wait: the watcher
 	// reports it separately as a prompt_result.
@@ -460,6 +468,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
  */
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
+	"powershell",
 	"predict_word",
 	"live_start",
 	"live_connect",
@@ -614,7 +623,7 @@ export class RpcUserInputGate {
 }
 
 /** Starts prompts, steers, follow-ups, `steer_subagent` and `handoff` after earlier ordinary commands, without
- * awaiting admission. Control frames, `bash` and `predict_word` dispatch immediately (see
+ * awaiting admission. Control frames, `bash`, `powershell` and `predict_word` dispatch immediately (see
  * dispatchRpcInputFrame). `acceptInput` runs synchronously in {@link dispatch}, before the
  * handler is queued, so an abort can invalidate a frame that has not started yet. */
 export class RpcInputDispatcher {
@@ -640,7 +649,7 @@ export class RpcInputDispatcher {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
-			// Bash and predict_word retain their immediate side channel. Prompts,
+			// Bash, powershell and predict_word retain their immediate side channel. Prompts,
 			// steers, follow-ups, steer_subagent and handoff start through the serial tail,
 			// but dispatchRpcInputFrame doesn't await their responses.
 			if (BACKGROUND_COMMANDS.has(command.type)) {
@@ -3104,6 +3113,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort_bash": {
 				session.abortBash();
 				return success(id, "abort_bash");
+			}
+
+			case "powershell": {
+				// Reject rather than coerce: a falsy non-boolean such as `null` would silently share the output.
+				if (command.excludeFromContext !== undefined && typeof command.excludeFromContext !== "boolean") {
+					return error(id, "powershell", "excludeFromContext must be a boolean");
+				}
+				// The PowerShell runner itself refuses non-Windows hosts; the throw surfaces as this command's error response.
+				const result = await session.executePowerShell(command.command, undefined, {
+					excludeFromContext: command.excludeFromContext,
+				});
+				return success(id, "powershell", result);
+			}
+
+			case "abort_powershell": {
+				session.abortPowerShell();
+				return success(id, "abort_powershell");
 			}
 
 			// =================================================================

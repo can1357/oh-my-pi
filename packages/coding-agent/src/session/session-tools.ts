@@ -1464,19 +1464,19 @@ export class SessionTools {
 	 * Only wraps tools whose name is in PERMISSION_REQUIRED_TOOLS and only when
 	 * the bridge exposes `requestPermission`. No-ops for all other cases.
 	 *
-	 * Bash follows its own approval resolution, including pattern allows, denials,
-	 * and critical overrides. The schema's implicit yolo default retains ACP's
-	 * client permission gate for unmatched bash commands; explicitly selecting
-	 * yolo opts out. Other tools keep their existing ACP gate behavior.
+	 * Shell tools resolve their tool policy before ACP can launch them. With the
+	 * implicit yolo default, ACP still prompts for unmatched commands. Explicit
+	 * yolo permits unmatched commands and continues to enforce configured rules.
 	 */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		const bridge = this.#host.clientBridge();
 		// Match the capability+method gating pattern used by read/write/bash.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
 		if (PERMISSION_REQUIRED_TOOLS[tool.name] !== true) return tool;
+		const shellCommand = tool.name === "bash" || tool.name === "powershell";
 		// Default-config ACP sessions still ask for executable calls even though
 		// the schema defaults to yolo; explicit yolo is an intentional opt-in.
-		if (tool.name !== "bash" && this.#isExplicitAutoApproveMode()) {
+		if (!shellCommand && this.#isExplicitAutoApproveMode()) {
 			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.#host.settings);
 			const toolPolicy = userPolicies[tool.name];
 			if (!toolPolicy || toolPolicy === "allow") return tool;
@@ -1510,7 +1510,7 @@ export class SessionTools {
 						ctx,
 					);
 					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
-					if (target.name === "bash") {
+					if (shellCommand) {
 						if (acpResolved.policy === "allow") {
 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 						}
@@ -1526,7 +1526,7 @@ export class SessionTools {
 					// persisted ACP grant; inner handlers may mutate `args` in place.
 					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
 					const command =
-						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
+						shellCommand && args && typeof args === "object" && !Array.isArray(args)
 							? stringProperty(args, "command")
 							: undefined;
 					const commandContent = command
@@ -1685,7 +1685,7 @@ export class SessionTools {
 										toolCallId,
 										toolName: target.name,
 										title: permissionIntent.title,
-										...(target.name === "bash" ? { kind: "execute" } : {}),
+										...(shellCommand ? { kind: "execute" } : {}),
 										status: "pending",
 										rawInput: args,
 										...(commandContent ? { content: commandContent } : {}),

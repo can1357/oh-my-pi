@@ -1968,6 +1968,11 @@ export interface BashParams {
 	excludeFromContext?: boolean;
 }
 
+export interface PowershellParams {
+	command: string;
+	excludeFromContext?: boolean;
+}
+
 export interface GetSessionLeaseParams {
 	sessionIds: string[];
 }
@@ -2163,6 +2168,8 @@ export interface RpcWireCommands {
 	abort_retry: { params: undefined; result: undefined };
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
+	powershell: { params: PowershellParams; result: BashResult };
+	abort_powershell: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };

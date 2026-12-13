@@ -1005,22 +1005,128 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 		argsRichText?: readonly RichTextPart[];
 	};
 
-/** Read a skill's instruction body before rendering user-provided arguments. */
-export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
+type SkillPromptContent = Pick<LoadedSkillPrompt, "body" | "shell" | "powerShellSource">;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function shellString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const shell = value.trim();
+	return shell ? shell : undefined;
+}
+
+function stripYamlComment(value: string): string {
+	let quote: '"' | "'" | undefined;
+	for (let index = 0; index < value.length; index += 1) {
+		const character = value[index];
+		if (quote === "'") {
+			if (character === "'") {
+				if (value[index + 1] === "'") index += 1;
+				else quote = undefined;
+			}
+			continue;
+		}
+		if (quote === '"') {
+			if (character === "\\") index += 1;
+			else if (character === '"') quote = undefined;
+			continue;
+		}
+		if (character === '"' || character === "'") quote = character;
+		else if (character === "#" && (index === 0 || /\s/.test(value[index - 1] ?? ""))) return value.slice(0, index);
+	}
+	return value;
+}
+
+function parseShellScalar(value: string): string | undefined {
+	const scalar = stripYamlComment(value).trim();
+	if (!scalar) return undefined;
+	if (scalar.length >= 2 && scalar.startsWith("'") && scalar.endsWith("'")) {
+		return scalar.slice(1, -1).replaceAll("''", "'");
+	}
+	if (scalar.length >= 2 && scalar.startsWith('"') && scalar.endsWith('"')) {
+		try {
+			const parsed: unknown = JSON.parse(scalar);
+			return typeof parsed === "string" ? parsed : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	if (/^(?:true|false|null|~)$/i.test(scalar)) return undefined;
+	if (/^[-+]?(?:\d+|\d*\.\d+)(?:e[-+]?\d+)?$/i.test(scalar)) return undefined;
+	if (/^[[{}|>&*!]/.test(scalar)) return undefined;
+	return scalar;
+}
+
+function shellFromYamlLines(lines: readonly string[]): string | undefined {
+	for (const line of lines) {
+		if (/^\s/.test(line)) continue;
+		const match = /^shell\s*:\s*(.*)$/.exec(line);
+		if (match) return parseShellScalar(match[1] ?? "");
+	}
+	return undefined;
+}
+
+function shellFromMarkdownFrontmatter(content: string): string | undefined {
+	const lines = content.split(/\r?\n/);
+	if (!/^---\s*$/.test((lines[0] ?? "").replace(/^\uFEFF/, ""))) return undefined;
+	for (let index = 1; index < lines.length; index += 1) {
+		if (/^(?:---|\.\.\.)\s*$/.test(lines[index] ?? "")) return shellFromYamlLines(lines.slice(1, index));
+	}
+	return undefined;
+}
+
+function shellFromParsedFrontmatter(parsed: unknown): string | undefined {
+	const root = asRecord(parsed);
+	if (!root) return undefined;
+	const direct = shellString(root.shell);
+	if (direct) return direct;
+	for (const key of ["data", "attributes", "metadata", "frontmatter"] as const) {
+		const nested = asRecord(root[key]);
+		const shell = shellString(nested?.shell);
+		if (shell) return shell;
+	}
+	return undefined;
+}
+
+async function readSkillPromptContent(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<SkillPromptContent> {
 	const content = await Bun.file(skill.filePath).text();
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
 	// diagnostics to the loader, which already parsed this frontmatter.
-	let body = parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
+	const parsed = parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" });
+	const sourceBody = parsed.body.trim();
 	// Claude Code parity (#20165): plugin skills resolve ${CLAUDE_PLUGIN_ROOT} /
 	// ${OMP_PLUGIN_ROOT} in the Markdown body when the content is loaded.
-	if (skill.pluginRoot !== undefined) body = substitutePluginRoot(body, skill.pluginRoot);
-	return body;
+	const body = skill.pluginRoot === undefined ? sourceBody : substitutePluginRoot(sourceBody, skill.pluginRoot);
+	const shell = shellFromParsedFrontmatter(parsed) ?? shellFromMarkdownFrontmatter(content);
+	return {
+		body,
+		...(shell === undefined ? {} : { shell }),
+		...(shell === "powershell" ? { powerShellSource: { body: sourceBody, pluginRoot: skill.pluginRoot } } : {}),
+	};
+}
+
+/** Read a skill's instruction body before rendering user-provided arguments. */
+export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
+	return (await readSkillPromptContent(skill)).body;
 }
 
 /** A skill's instruction body and the skill it was read from. */
 export interface LoadedSkillPrompt {
 	skill: Pick<Skill, "name" | "filePath" | "baseDir">;
 	body: string;
+	shell?: string;
+	powerShellSource?: { body: string; pluginRoot?: string };
+}
+
+function loadedSkillPrompt(
+	skill: Pick<Skill, "name" | "filePath" | "baseDir">,
+	content: SkillPromptContent,
+): LoadedSkillPrompt {
+	return { skill, ...content };
 }
 
 /**
@@ -1044,12 +1150,12 @@ export async function loadSkillPrompt(
 		skill = current;
 	}
 	try {
-		return { skill, body: await loadSkillPromptBody(skill) };
+		return loadedSkillPrompt(skill, await readSkillPromptContent(skill));
 	} catch (error) {
 		if (!host || !isEnoent(error)) throw error;
 		const fresh = await findRediscoveredSkill(skill, host);
 		if (!fresh || fresh.filePath === skill.filePath) throw error;
-		return { skill: fresh, body: await loadSkillPromptBody(fresh) };
+		return loadedSkillPrompt(fresh, await readSkillPromptContent(fresh));
 	}
 }
 

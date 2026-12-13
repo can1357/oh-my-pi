@@ -309,6 +309,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "BashResult",
 	},
 	{ name: "abort_bash", doc: "Abort the running shell command." },
+	{
+		name: "powershell",
+		doc: "Run a PowerShell command; supported only on Windows. Shares the shell result shape of `bash`.",
+		params: { command: "string", "excludeFromContext?": "boolean" },
+		result: "BashResult",
+	},
+	{ name: "abort_powershell", doc: "Abort the running PowerShell command." },
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{

@@ -79,6 +79,47 @@ export function isPowerShell(shell: string): boolean {
 	return basename === "powershell.exe" || basename === "powershell" || basename === "pwsh.exe" || basename === "pwsh";
 }
 
+export type WindowsPowerShellEdition = "auto" | "7" | "5.1";
+
+function windowsPathValue(env: Record<string, string | undefined>): string | undefined {
+	if (env.PATH !== undefined) return env.PATH;
+	for (const key of Object.keys(env)) {
+		if (key.toLowerCase() === "path") return env[key];
+	}
+	return undefined;
+}
+
+function resolveOnPath(names: string[], env: Record<string, string | undefined>): string | undefined {
+	const searchPath = windowsPathValue(env);
+	if (searchPath === undefined) return undefined;
+	for (const name of names) {
+		const resolved = $which(name, { PATH: searchPath });
+		if (resolved) return resolved;
+	}
+	return undefined;
+}
+
+function resolvePwshOnPath(env: Record<string, string | undefined>): string | undefined {
+	return resolveOnPath(["pwsh", "pwsh.exe"], env);
+}
+
+function resolveWindowsPowerShell51(env: Record<string, string | undefined>): string | undefined {
+	const powerShellOnPath = resolveOnPath(["powershell", "powershell.exe"], env);
+	if (powerShellOnPath) return powerShellOnPath;
+	const systemRoot = env.SystemRoot || env.windir || "C:\\Windows";
+	const canonical = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	return fs.existsSync(canonical) ? canonical : undefined;
+}
+
+export function resolveWindowsPowerShell(
+	edition: WindowsPowerShellEdition = "auto",
+	env: Record<string, string | undefined> = Bun.env,
+): string | undefined {
+	if (edition === "7") return resolvePwshOnPath(env);
+	if (edition === "5.1") return resolveWindowsPowerShell51(env);
+	return resolvePwshOnPath(env) ?? resolveWindowsPowerShell51(env);
+}
+
 const POSIX_SHELL_PATTERN = /(?:^|[\\/])(?:sh|bash|dash|ash|ksh|zsh)(?:\.exe)?$/i;
 
 /** Whether the executable is a known shell whose command language uses POSIX quoting. */

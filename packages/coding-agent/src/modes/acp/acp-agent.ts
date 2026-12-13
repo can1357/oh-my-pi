@@ -3590,7 +3590,7 @@ export class AcpAgent implements Agent {
 			uiContext,
 			"rpc",
 		);
-		await extensionRunner.emit({ type: "session_start" });
+		await record.session.powerShellState.emitSessionStart(event => extensionRunner.emit(event));
 		record.extensionsConfigured = true;
 	}
 

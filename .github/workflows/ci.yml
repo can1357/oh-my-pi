@@ -733,6 +733,110 @@ jobs:
               OMP_INSTALL_TEST_SKIP_NATIVE_BUILD: "1"
            run: bun run ci:test:install-methods
 
+   # Native Windows execution gets its own host: the PowerShell tests must run
+   # real pwsh and Windows PowerShell 5.1 processes, not their Linux skip path.
+   # native_addons_cross intentionally stays non-PR (cross toolchain/cache job):
+   # non-PR runs consume its source-matched win32 artifact, while PRs build the
+   # same host addon from source through the local Cargo/N-API path against the
+   # image's VS Build Tools. The composite artifact installer is bash-only, so
+   # non-PR staging is explicit pwsh.
+   test_windows_powershell:
+      name: Test Windows PowerShell integration
+      runs-on: windows-2025
+      needs: [native_addons_cross]
+      if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.native_addons_cross.result == 'success') }}
+      timeout-minutes: 30
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - name: Install dependencies
+           shell: pwsh
+           run: bun install --frozen-lockfile
+         - name: Download win32 native addon artifact
+           if: github.event_name != 'pull_request'
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: native-addons
+              path: ${{ runner.temp }}/omp-native-artifacts
+         - name: Install win32 native addon artifact
+           if: github.event_name != 'pull_request'
+           shell: pwsh
+           run: |
+              bun scripts/bazel-natives.ts win32-x64 --source "$env:RUNNER_TEMP/omp-native-artifacts"
+              if ($LASTEXITCODE -ne 0) { throw "win32 native artifact installation failed" }
+         - name: Fetch locked Cargo dependencies
+           if: github.event_name == 'pull_request'
+           shell: pwsh
+           run: |
+              cargo fetch --locked --target x86_64-pc-windows-msvc
+              if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
+         - name: Build win32 host native addon
+           if: github.event_name == 'pull_request'
+           shell: pwsh
+           run: |
+              bun scripts/bazel-natives.ts host
+              if ($LASTEXITCODE -ne 0) { throw "win32 host native build failed" }
+         - name: Verify real PowerShell hosts and fallback
+           shell: pwsh
+           run: |
+              $pwshCommand = Get-Command pwsh -ErrorAction Stop
+              $powerShellOnPath = Get-Command powershell -ErrorAction Stop
+              $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+              if (-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)) {
+                throw "Windows PowerShell 5.1 was not found at $windowsPowerShell"
+              }
+              $pwshVersion = (& $pwshCommand.Source -NoProfile -Command '$PSVersionTable.PSVersion.ToString()') | Select-Object -First 1
+              $windowsPowerShellVersion = (& $windowsPowerShell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()') | Select-Object -First 1
+              $powerShellOnPathVersion = (& $powerShellOnPath.Source -NoProfile -Command '$PSVersionTable.PSVersion.ToString()') | Select-Object -First 1
+              if (-not "$pwshVersion".StartsWith('7.')) { throw "pwsh did not report PowerShell 7: $pwshVersion" }
+              if (-not "$windowsPowerShellVersion".StartsWith('5.')) { throw "canonical Windows PowerShell did not report 5.x: $windowsPowerShellVersion" }
+              if (-not "$powerShellOnPathVersion".StartsWith('5.')) { throw "powershell on PATH did not report 5.x: $powerShellOnPathVersion" }
+              Write-Host "pwsh: $($pwshCommand.Source) ($pwshVersion)"
+              Write-Host "Windows PowerShell: $windowsPowerShell ($windowsPowerShellVersion); on PATH as $($powerShellOnPath.Source) ($powerShellOnPathVersion)"
+
+              $bun = (Get-Command bun -ErrorAction Stop).Source
+              $previousPath = $env:Path
+              try {
+                $env:Path = ''
+                $fallback = & $bun -e 'import { resolveWindowsPowerShell } from "@oh-my-pi/pi-utils/procmgr"; const resolved = resolveWindowsPowerShell("auto"); if (!resolved) process.exit(2); console.log(resolved);'
+              } finally {
+                $env:Path = $previousPath
+              }
+              if ($LASTEXITCODE -ne 0) { throw "PowerShell auto-detection did not fall back with PATH hidden" }
+              $fallback = "$fallback".Trim()
+              if (-not $fallback.ToLowerInvariant().EndsWith('\powershell.exe')) {
+                throw "PowerShell auto-detection fallback resolved an unexpected executable: $fallback"
+              }
+              Write-Host "Auto-detection fallback with PATH hidden: $fallback"
+         - name: Parse and smoke installer with pwsh
+           shell: pwsh
+           run: |
+              pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install-tests/powershell.ps1
+              if ($LASTEXITCODE -ne 0) { throw "installer fixture failed under pwsh" }
+         - name: Parse and smoke installer with Windows PowerShell 5.1
+           shell: pwsh
+           run: |
+              $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+              & $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File scripts/install-tests/powershell.ps1
+              if ($LASTEXITCODE -ne 0) { throw "installer fixture failed under Windows PowerShell 5.1" }
+         - name: Run PowerShell tests
+           shell: pwsh
+           run: |
+              bun test packages/coding-agent/test/agent-session-acp-permission.test.ts packages/coding-agent/test/exec-command.test.ts packages/coding-agent/test/powershell-analysis.test.ts packages/coding-agent/test/powershell-environment.test.ts packages/coding-agent/test/powershell-executor.test.ts packages/coding-agent/test/powershell-session.test.ts packages/coding-agent/test/powershell-model-pty.test.ts packages/coding-agent/test/powershell-managed-service.test.ts packages/coding-agent/test/powershell-acp-terminal.test.ts packages/coding-agent/test/shell-backend.test.ts packages/coding-agent/test/shell-cli-powershell.test.ts packages/coding-agent/test/rpc-powershell.test.ts packages/coding-agent/test/tools/approval.test.ts packages/utils/test/procmgr.test.ts
+              if ($LASTEXITCODE -ne 0) { throw "PowerShell tests failed" }
+         - name: Run skill tests on Windows
+           shell: pwsh
+           run: |
+              bun test packages/coding-agent/test/skill-prompt-message.test.ts packages/coding-agent/test/rpc-skill-command.test.ts packages/coding-agent/test/sdk-skills.test.ts packages/coding-agent/test/agent-session-skill-image.test.ts packages/coding-agent/test/powershell-skill-runtime.test.ts
+              if ($LASTEXITCODE -ne 0) { throw "Windows skill tests failed" }
+         - name: Run PowerShell hook and approval tests
+           shell: pwsh
+           run: |
+              bun test packages/coding-agent/test/claude-powershell-hooks.test.ts packages/coding-agent/test/discovery/claude-command-hooks.test.ts packages/coding-agent/test/powershell-approval.test.ts
+              if ($LASTEXITCODE -ne 0) { throw "PowerShell hook and approval tests failed" }
+
    # Aggregates every validation job so publish-side release jobs gate on one
    # result. Binary BUILDS deliberately do not wait for this gate — they run
    # in parallel with the test fan-out and only publishing is held back.
@@ -749,8 +853,25 @@ jobs:
          needs.test_coding_agent_runtime.result == 'success' &&
          needs.test_coding_agent_native.result == 'success' &&
          needs.test_smoke.result == 'success' && needs.check.result == 'success' &&
-         needs.install_methods.result == 'success' }}
-      needs: [release_metadata, check, rust_validate, native_addons, native_addons_cross, test_workspace, test_coding_agent_singleton, test_ts_native, test_coding_agent_ui, test_coding_agent_runtime, test_coding_agent_native, test_smoke, install_methods]
+         needs.install_methods.result == 'success' &&
+         needs.test_windows_powershell.result == 'success' }}
+      needs:
+         [
+            release_metadata,
+            check,
+            rust_validate,
+            native_addons,
+            native_addons_cross,
+            test_workspace,
+            test_coding_agent_singleton,
+            test_ts_native,
+            test_coding_agent_ui,
+            test_coding_agent_runtime,
+            test_coding_agent_native,
+            test_smoke,
+            install_methods,
+            test_windows_powershell,
+         ]
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

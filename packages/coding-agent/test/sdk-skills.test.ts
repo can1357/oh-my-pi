@@ -110,7 +110,11 @@ describe("createAgentSession skills option", () => {
 		writeSkill(path.join(projectSkills, "test-skill"), "test-skill");
 		const externalSkillDir = path.join(tempDir, "external-symlinked-skill");
 		writeSkill(externalSkillDir, "symlinked-skill");
-		fs.symlinkSync(externalSkillDir, path.join(projectSkills, "symlinked-skill-link"), "dir");
+		fs.symlinkSync(
+			externalSkillDir,
+			path.join(projectSkills, "symlinked-skill-link"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		originalHome = process.env.HOME;
 		tempHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sdk-home-"));
 		process.env.HOME = tempHomeDir;

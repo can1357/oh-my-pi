@@ -3996,6 +3996,19 @@ class WireClient:
         params: dict[str, object] = {}
         self._command("abort_bash", params)
 
+    def powershell(self, command: str, *, exclude_from_context: bool | None = None) -> BashResult:
+        """Run a PowerShell command; supported only on Windows. Shares the shell result shape of `bash`."""
+        params: dict[str, object] = {}
+        params["command"] = command
+        if exclude_from_context is not None:
+            params["excludeFromContext"] = exclude_from_context
+        return parse_bash_result(self._command("powershell", params), "powershell")
+
+    def abort_powershell(self) -> None:
+        """Abort the running PowerShell command."""
+        params: dict[str, object] = {}
+        self._command("abort_powershell", params)
+
     def get_session_stats(self) -> SessionStats:
         """Session statistics."""
         params: dict[str, object] = {}

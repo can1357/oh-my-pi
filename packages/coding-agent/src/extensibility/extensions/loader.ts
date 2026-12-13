@@ -25,6 +25,7 @@ import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
+import { sessionStartEnvironmentFileChildEnv } from "../../exec/powershell-hook-environment";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
@@ -34,6 +35,7 @@ import { NATIVE_TODO_BACKEND } from "../../tools/settings";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
+import { loadClaudePowerShellHooks } from "./claude-powershell-hooks";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
@@ -423,7 +425,8 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	exec(command: string, args: string[], options?: ExecOptions) {
-		return execCommand(command, args, options?.cwd ?? this.cwd, options);
+		const env = sessionStartEnvironmentFileChildEnv(options?.env);
+		return execCommand(command, args, options?.cwd ?? this.cwd, env ? { ...options, env } : options);
 	}
 
 	getActiveTools(): string[] {
@@ -535,6 +538,10 @@ async function runExtensionFactory(
 export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
+		if (path.extname(resolvedPath).toLowerCase() === ".json") {
+			const factory = await loadClaudePowerShellHooks(resolvedPath);
+			return { path: extensionPath, factory, resolvedPath, error: null };
+		}
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 

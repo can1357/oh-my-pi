@@ -501,7 +501,7 @@ export class ExtensionUiController {
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
-		await extensionRunner.emit({ type: "session_start" });
+		await session.powerShellState.emitSessionStart(event => extensionRunner.emit(event));
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */

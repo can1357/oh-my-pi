@@ -7,6 +7,7 @@ import * as zod from "@oh-my-pi/omptype/zod";
 import { logger } from "@oh-my-pi/pi-utils";
 import { hookCapability } from "../../capability/hook";
 import type { Hook } from "../../discovery";
+import { sessionStartEnvironmentFileChildEnv } from "../../exec/powershell-hook-environment";
 import { loadCapability } from "../../discovery";
 import { getCodingAgentApi } from "../host-api";
 import type { CustomMessagePayload } from "../../session/messages";
@@ -118,7 +119,8 @@ async function createHookAPI(
 			commands.set(name, { name, ...options });
 		},
 		exec(command: string, args: string[], options?: ExecOptions) {
-			return execCommand(command, args, options?.cwd ?? cwd, options);
+			const env = sessionStartEnvironmentFileChildEnv(options?.env);
+			return execCommand(command, args, options?.cwd ?? cwd, env ? { ...options, env } : options);
 		},
 		logger,
 		typebox,

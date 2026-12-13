@@ -16,6 +16,12 @@ export interface ClientBridgeCapabilities {
 	writeTextFile?: boolean;
 	/** Client implements the `terminal/*` family. */
 	terminal?: boolean;
+	/**
+	 * Client explicitly declared that it runs on the agent's Windows filesystem.
+	 * The exact ACP opt-in is initialize `clientCapabilities._meta["sh.omp/sharedWindowsFilesystem"] === true`.
+	 * Terminal/filesystem support alone never implies this: either can be remote.
+	 */
+	sharedWindowsFilesystem?: boolean;
 	/** Client implements `session/request_permission`. */
 	requestPermission?: boolean;
 }

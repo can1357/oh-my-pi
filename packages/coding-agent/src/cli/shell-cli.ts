@@ -1,32 +1,64 @@
 /**
  * Shell CLI command handlers.
  *
- * Handles `omp shell` subcommand for testing the native embedded bash engine.
+ * Handles `omp shell` subcommand for the embedded bash console and native interactive shells.
  */
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { isPowerShell } from "@oh-my-pi/pi-utils/procmgr";
 import { Settings } from "../config/settings";
 import { buildMinimizerOptions } from "../exec/bash-executor";
-import { cfgShellMinimizer } from "../exec/settings";
+import { powerShellChildEnvironment, respectsPowerShellExecutionPolicy } from "../exec/exec";
+import { cfgShellBackendSelection, cfgShellMinimizer, type ShellDefaultBackend } from "../exec/settings";
+import { resolveShellBackend } from "../exec/shell-backend";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 
 export interface ShellCommandArgs {
 	cwd?: string;
 	timeoutMs?: number;
 	noSnapshot?: boolean;
+	backend?: ShellDefaultBackend;
 }
 
-export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
-	if (!process.stdin.isTTY) {
-		process.stderr.write("Error: shell console requires an interactive TTY.\n");
-		process.exit(1);
-	}
+export function powerShellInteractiveArgs(env: Record<string, string | undefined> = Bun.env): string[] {
+	const args = ["-NoLogo"];
+	if (env.PI_BASH_NO_LOGIN || env.CLAUDE_BASH_NO_LOGIN) args.push("-NoProfile");
+	if (!respectsPowerShellExecutionPolicy(env)) args.push("-ExecutionPolicy", "Bypass");
+	return args;
+}
 
-	const cwd = cmd.cwd ? path.resolve(cmd.cwd) : getProjectDir();
-	const settings = await Settings.init({ cwd });
+async function runInheritedShell(
+	application: string,
+	args: string[],
+	cwd: string,
+	env?: Record<string, string>,
+): Promise<void> {
+	const ignoreSigint = () => {};
+	process.on("SIGINT", ignoreSigint);
+	try {
+		const child = Bun.spawn([application, ...args], {
+			cwd,
+			stdin: "inherit",
+			stdout: "inherit",
+			stderr: "inherit",
+			env: powerShellChildEnvironment(application, env ?? Bun.env),
+		});
+		process.exitCode = await child.exited;
+	} finally {
+		process.off("SIGINT", ignoreSigint);
+	}
+}
+
+async function runConfiguredShell(settings: Settings, shellPath: string, cwd: string): Promise<void> {
+	const { env: shellEnv } = settings.getShellConfig();
+	const args = isPowerShell(shellPath) ? powerShellInteractiveArgs(shellEnv) : [];
+	await runInheritedShell(shellPath, args, cwd, shellEnv);
+}
+
+async function runBashShellCommand(cmd: ShellCommandArgs, cwd: string, settings: Settings): Promise<void> {
 	const { shell, env: shellEnv } = settings.getShellConfig();
 	const snapshotPath = cmd.noSnapshot || !shell.includes("bash") ? null : await getOrCreateSnapshot(shell, shellEnv);
 	const minimizer = buildMinimizerOptions(cfgShellMinimizer.get(settings));
@@ -131,4 +163,27 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 		process.off("SIGINT", interruptHandler);
 		rl.close();
 	}
+}
+
+export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
+	if (!process.stdin.isTTY) {
+		process.stderr.write("Error: shell console requires an interactive TTY.\n");
+		process.exit(1);
+	}
+
+	const cwd = cmd.cwd ? path.resolve(cmd.cwd) : getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const selection = cfgShellBackendSelection.get(settings);
+	const resolution = resolveShellBackend(cmd.backend ? { ...selection, default: cmd.backend } : selection);
+	if (resolution.status === "unavailable") throw new Error(resolution.message);
+
+	if (resolution.backend === "powershell") {
+		await runInheritedShell(resolution.shellPath, powerShellInteractiveArgs(), cwd);
+		return;
+	}
+	if (resolution.backend === "configured") {
+		await runConfiguredShell(settings, resolution.shellPath, cwd);
+		return;
+	}
+	await runBashShellCommand(cmd, cwd, settings);
 }

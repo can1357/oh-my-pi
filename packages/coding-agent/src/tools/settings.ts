@@ -1327,6 +1327,19 @@ export const cfgToolsAbortOnFabricatedResult = register({
 	},
 });
 
+export const cfgPowerShellEnabled = register({
+	id: "powershell.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "shell",
+		group: "PowerShell",
+		label: "PowerShell",
+		description:
+			"Enable the native PowerShell tool on Windows for model and interactive ! commands. Standalone `omp shell` backend selection is separate: auto can use PowerShell, while explicit shellPath and bash selection remain authoritative.",
+	},
+});
+
 export const cfgToolsMaxTimeout = register({
 	id: "tools.maxTimeout",
 	type: "number",
@@ -1558,6 +1571,7 @@ export const cfgBuiltinToolGates = combine({
 	astGrep: cfgAstGrepEnabled,
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
+	powershell: cfgPowerShellEnabled,
 	checkpoint: cfgCheckpointEnabled,
 	contextManagement: cfgCompactionExperimentalContextManagement,
 	debug: cfgDebugEnabled,

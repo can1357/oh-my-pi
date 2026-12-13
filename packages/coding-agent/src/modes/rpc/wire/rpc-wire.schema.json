@@ -606,6 +606,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "powershell",
+				"doc": "Run a PowerShell command; supported only on Windows. Shares the shell result shape of `bash`.",
+				"params": "PowershellParams",
+				"result": "BashResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "abort_powershell",
+				"doc": "Abort the running PowerShell command.",
+				"params": null,
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_session_stats",
 				"doc": "Session statistics.",
 				"params": null,
@@ -7363,6 +7385,20 @@
 			]
 		},
 		"BashParams": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"excludeFromContext": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"command"
+			]
+		},
+		"PowershellParams": {
 			"type": "object",
 			"properties": {
 				"command": {

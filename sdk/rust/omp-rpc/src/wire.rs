@@ -5917,6 +5917,13 @@ pub struct BashParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowershellParams {
+	pub command: String,
+	#[serde(rename = "excludeFromContext", default, skip_serializing_if = "Option::is_none")]
+	pub exclude_from_context: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseParams {
 	#[serde(rename = "sessionIds")]
 	pub session_ids: Vec<String>,
@@ -7495,6 +7502,39 @@ pub struct AbortBashCommand {}
 
 impl Command for AbortBashCommand {
 	const NAME: &'static str = "abort_bash";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Run a PowerShell command; supported only on Windows. Shares the shell result shape of `bash`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowershellCommand {
+	pub command: String,
+	#[serde(rename = "excludeFromContext", default, skip_serializing_if = "Option::is_none")]
+	pub exclude_from_context: Option<bool>,
+}
+
+impl Command for PowershellCommand {
+	const NAME: &'static str = "powershell";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = BashResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<BashResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Abort the running PowerShell command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AbortPowershellCommand {}
+
+impl Command for AbortPowershellCommand {
+	const NAME: &'static str = "abort_powershell";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 

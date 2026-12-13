@@ -20,6 +20,10 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "../daemon/protocol";
+import { isPowerShell } from "@oh-my-pi/pi-utils/procmgr";
+import { POWERSHELL_ENV_JOURNAL_VARIABLE, powerShellEnvironmentValueError } from "../exec/powershell-environment";
+import powerShellEnvironmentScript from "../exec/powershell-environment.ps1" with { type: "text" };
+import type { ResolvedPowerShellEdition } from "../exec/shell-backend";
 import { shellProcessCommand } from "../exec/shell-process";
 import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
@@ -39,6 +43,17 @@ export interface ServiceReady {
 	host?: string;
 	timeout?: number;
 }
+
+/** Native PowerShell runtime selected and prepared by the service caller. */
+export interface PowerShellServiceBackend {
+	/** Edition the executable was resolved for: PowerShell 7 (`pwsh`) or Windows PowerShell 5.1. */
+	edition: ResolvedPowerShellEdition;
+	/** Native PowerShell parser executable, already resolved by the caller. */
+	executable: string;
+	/** Fully filtered base environment for the native child. `ServiceStart.env` overlays it. */
+	env: Record<string, string>;
+}
+
 export interface ServiceStart {
 	name: string;
 	command: string;
@@ -47,17 +62,20 @@ export interface ServiceStart {
 	ready?: ServiceReady;
 	/** Regex; each output line it matches is reported to the owning session while the service runs. */
 	notify?: string;
-	/** Overlay on the configured shell env; wins over it. */
+	/** Overlay on the configured shell env (or on `powerShell.env`); wins over it. */
 	env?: Record<string, string>;
 	/**
 	 * Script the service's shell sources first: the mounts behind the URL paths its command may
 	 * name (`local://…`, a URL `cwd`), then the functions and aliases of the session starting it.
 	 */
 	seed?: string;
+	/** Native PowerShell backend for `command`; absent keeps the existing Bash shell-process launch. */
+	powerShell?: PowerShellServiceBackend;
 }
 
 /** The script a service's shell sources, beside the daemon's other per-service files. */
 const SERVICE_SEED_FILE = "shell.sh";
+const SERVICE_TRUSTED_PRELUDE_FILE = "trusted-prelude.ps1data";
 
 const serviceStateKey = Symbol("ownedServices");
 interface OwnedService {
@@ -102,13 +120,17 @@ function serviceFilesDir(scope: UnitScope, name: string): string {
 	return path.join(daemonDir(), "services", scopeHash, name);
 }
 
-/** Write the script `name`'s shell sources at each start, where a daemon-side relaunch finds it again. */
-async function writeServiceSeed(scope: UnitScope, name: string, seed: string): Promise<string> {
+async function writeServiceFile(scope: UnitScope, name: string, fileName: string, content: string): Promise<string> {
 	const dir = serviceFilesDir(scope, name);
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-	const file = path.join(dir, SERVICE_SEED_FILE);
-	await fs.writeFile(file, seed, { mode: 0o600 });
+	const file = path.join(dir, fileName);
+	await fs.writeFile(file, content, { mode: 0o600 });
 	return file;
+}
+
+/** Write the script `name`'s shell sources at each start, where a daemon-side relaunch finds it again. */
+function writeServiceSeed(scope: UnitScope, name: string, seed: string): Promise<string> {
+	return writeServiceFile(scope, name, SERVICE_SEED_FILE, seed);
 }
 
 export function hasLiveOwnedService(session: ToolSession): boolean {
@@ -402,6 +424,123 @@ function serviceDirectory(cwd: string | undefined, sessionCwd: string): string {
 	return path.isAbsolute(requested) ? requested : resolveToCwd(requested, sessionCwd);
 }
 
+const WINDOWS_COMMAND_LINE_CHARS = 32_767;
+const POWERSHELL_RESPECT_EXECUTION_POLICY = "OMP_POWERSHELL_RESPECT_EXECUTION_POLICY";
+
+function powerShellEnvironmentValue(env: Record<string, string>, name: string): string | undefined {
+	const folded = name.toUpperCase();
+	for (const [key, value] of Object.entries(env)) {
+		if (key.toUpperCase() === folded) return value;
+	}
+	return undefined;
+}
+
+function powerShellExecutableEdition(executable: string): ResolvedPowerShellEdition | undefined {
+	const basename = executable.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
+	if (basename === "pwsh" || basename === "pwsh.exe") return "7";
+	if (basename === "powershell" || basename === "powershell.exe") return "5.1";
+	return undefined;
+}
+
+function validatePowerShellEnvironment(env: Record<string, string>, label: string): void {
+	if (typeof env !== "object" || env === null || Array.isArray(env)) throw new ToolError(`${label} must be an object`);
+	for (const [name, value] of Object.entries(env)) {
+		if (name.length === 0 || name.includes("\0")) {
+			throw new ToolError(`${label} entry names must be non-empty and must not contain NUL`);
+		}
+		const valueError = powerShellEnvironmentValueError(value);
+		if (valueError) throw new ToolError(`${label} entry ${JSON.stringify(name)} value ${valueError}`);
+	}
+}
+
+function validatePowerShellServiceBackend(backend: PowerShellServiceBackend): void {
+	if (typeof backend !== "object" || backend === null) throw new ToolError("powerShell must be an object");
+	if (backend.edition !== "7" && backend.edition !== "5.1") {
+		throw new ToolError('powerShell.edition must be "7" or "5.1"');
+	}
+	if (typeof backend.executable !== "string" || !isPowerShell(backend.executable)) {
+		throw new ToolError("powerShell.executable must be a pwsh or powershell executable");
+	}
+	if (powerShellExecutableEdition(backend.executable) !== backend.edition) {
+		throw new ToolError("powerShell.edition does not match powerShell.executable");
+	}
+	validatePowerShellEnvironment(backend.env, "powerShell.env");
+}
+
+function mergePowerShellServiceEnv(
+	base: Record<string, string>,
+	overlay: Record<string, string> | undefined,
+): Record<string, string> {
+	const slots = new Map<string, [name: string, value: string]>();
+	for (const [name, value] of Object.entries(base)) slots.set(name.toUpperCase(), [name, value]);
+	if (overlay) {
+		for (const [name, value] of Object.entries(overlay)) slots.set(name.toUpperCase(), [name, value]);
+	}
+	return Object.fromEntries(slots.values());
+}
+
+/**
+ * PowerShell source of one inline service launch. The caller's command is data
+ * in the launcher's UTF-16LE/base64 payload, so neither the service command nor
+ * the inline launcher needs shell quoting or a temporary script the daemon could
+ * not keep alive for a restart.
+ */
+function powerShellServiceLauncher(command: string, trustedPreludePath?: string): string {
+	const encodedCommand = Buffer.from(command, "utf16le").toString("base64");
+	const encodedPreludePath =
+		trustedPreludePath === undefined ? undefined : Buffer.from(trustedPreludePath, "utf16le").toString("base64");
+	return [
+		"$utf8 = [System.Text.UTF8Encoding]::new($false)",
+		"try { [Console]::InputEncoding = $utf8 } catch {}",
+		"try { [Console]::OutputEncoding = $utf8 } catch {}",
+		"$OutputEncoding = $utf8",
+		"if ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1) { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8' }",
+		...(encodedPreludePath === undefined
+			? []
+			: [
+					`$ompServicePreludePath = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String('${encodedPreludePath}'))`,
+					"$ompServicePrelude = [System.IO.File]::ReadAllText($ompServicePreludePath, $utf8)",
+					"$ompServicePreludeScript = [System.Management.Automation.ScriptBlock]::Create($ompServicePrelude)",
+					". $ompServicePreludeScript",
+				]),
+		`$ompServiceCommand = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String('${encodedCommand}'))`,
+		"$ompServiceScript = [System.Management.Automation.ScriptBlock]::Create($ompServiceCommand)",
+		"& $ompServiceScript",
+		"$ompServiceSuccess = $?",
+		"if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
+		"if (-not $ompServiceSuccess) { exit 1 }",
+	].join("\n");
+}
+
+/** Conservative serialized argv length, including a separator and quoting slack for every element. */
+function nativeCommandLineChars(argv: readonly string[]): number {
+	return argv.reduce((chars, argument) => chars + argument.length + 3, 1);
+}
+
+/** Native argv shared by PowerShell 7 and Windows PowerShell 5.1 service processes. */
+function powerShellServiceCommand(
+	command: string,
+	executable: string,
+	env: Record<string, string>,
+	trustedPreludePath?: string,
+): { application: string; args: string[] } {
+	const argv = [
+		executable,
+		"-NoLogo",
+		"-NoProfile",
+		"-NonInteractive",
+		...(powerShellEnvironmentValue(env, POWERSHELL_RESPECT_EXECUTION_POLICY) === "1"
+			? []
+			: ["-ExecutionPolicy", "Bypass"]),
+		"-Command",
+		powerShellServiceLauncher(command, trustedPreludePath),
+	];
+	if (nativeCommandLineChars(argv) > WINDOWS_COMMAND_LINE_CHARS) {
+		throw new ToolError("PowerShell service command is too long for a native inline launch");
+	}
+	return { application: executable, args: argv.slice(1) };
+}
+
 /**
  * Start a session-owned service and wait for its requested readiness condition.
  * `readyInterrupt` ends only the readiness wait, after the daemon acknowledged
@@ -435,18 +574,38 @@ export async function startService(
 	}
 	if (params.notify) compileNotifyPattern(params.notify);
 	const scope = await sessionScope(session);
-	const shell = session.settings.getShellConfig();
-	// The service is a shell process: the bash tool's shell, with omp's utilities and the mounts
-	// its script makes. A URL directory is entered by that shell; the process starts on the host.
 	const urlCwd = params.cwd !== undefined && isUrlPath(params.cwd) ? params.cwd : undefined;
-	const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
-	const proc: ProcSpec = {
-		...shellProcessCommand({
+	let launch: Pick<ProcSpec, "application" | "args" | "env">;
+	if (params.powerShell) {
+		if (process.platform !== "win32") throw new ToolError("PowerShell services are supported only on Windows.");
+		if (urlCwd !== undefined || params.seed !== undefined) {
+			throw new ToolError(
+				"PowerShell services require a filesystem working directory and PowerShell command source.",
+			);
+		}
+		validatePowerShellServiceBackend(params.powerShell);
+		if (params.env !== undefined) validatePowerShellEnvironment(params.env, "env");
+		const env = mergePowerShellServiceEnv(params.powerShell.env, params.env);
+		const trustedPreludePath =
+			powerShellEnvironmentValue(env, POWERSHELL_ENV_JOURNAL_VARIABLE) === undefined
+				? undefined
+				: await writeServiceFile(scope, params.name, SERVICE_TRUSTED_PRELUDE_FILE, powerShellEnvironmentScript);
+		launch = {
+			...powerShellServiceCommand(params.command, params.powerShell.executable, env, trustedPreludePath),
+			env,
+		};
+	} else {
+		const shell = session.settings.getShellConfig();
+		const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
+		const invocation = shellProcessCommand({
 			command: `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`,
 			source,
 			cwd: urlCwd,
-		}),
-		env: { ...shell.env, ...params.env },
+		});
+		launch = { ...invocation, env: { ...shell.env, ...params.env } };
+	}
+	const proc: ProcSpec = {
+		...launch,
 		cwd: serviceDirectory(urlCwd === undefined ? params.cwd : undefined, session.cwd),
 		pty: params.pty ?? true,
 		ready: ready

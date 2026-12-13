@@ -33,6 +33,11 @@ declare module "*.sh" {
 	export default content;
 }
 
+declare module "*.ps1" {
+	const content: string;
+	export default content;
+}
+
 declare module "*.applescript" {
 	const content: string;
 	export default content;

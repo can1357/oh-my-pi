@@ -194,6 +194,41 @@ describe("legacy (pre-rename) tool names", () => {
 		});
 	});
 
+	it("uses bash as the powershell legacy key for restrictive policies in auto-approval modes", () => {
+		const powershell = tool("powershell", "write");
+		for (const mode of ["write", "yolo"] as const) {
+			expect(resolveApproval(powershell, {}, mode, { bash: "deny" })).toMatchObject({
+				policy: "deny",
+				source: "user",
+				policyKey: "bash",
+			});
+			expect(resolveApproval(powershell, {}, mode, { bash: "prompt" })).toMatchObject({
+				policy: "prompt",
+				source: "user",
+				policyKey: "bash",
+			});
+		}
+	});
+
+	it("does not inherit a bash allow for powershell, and applies the most restrictive bash or native policy", () => {
+		const powershell = tool("powershell", "write");
+		expect(resolveApproval(powershell, {}, "always-ask", { bash: "allow" }).policy).toBe("prompt");
+		for (const powershellPolicy of ["prompt", "allow"] as const) {
+			expect(resolveApproval(powershell, {}, "yolo", { bash: "deny", powershell: powershellPolicy })).toMatchObject({
+				policy: "deny",
+				policyKey: "bash",
+			});
+		}
+		expect(resolveApproval(powershell, {}, "yolo", { bash: "prompt", powershell: "allow" })).toMatchObject({
+			policy: "prompt",
+			policyKey: "bash",
+		});
+		expect(resolveApproval(powershell, {}, "yolo", { bash: "prompt", powershell: "deny" })).toMatchObject({
+			policy: "deny",
+			policyKey: "powershell",
+		});
+	});
+
 	it("ignores legacyName for tools whose mint did not change", () => {
 		const unchanged = { ...tool("mcp__puppeteer_screenshot", "write"), legacyName: "mcp__puppeteer_screenshot" };
 		expect(resolveApproval(unchanged, {}, "yolo", { mcp__puppeteer_screenshot: "deny" }).policy).toBe("deny");

@@ -34,6 +34,11 @@ import type { ReadToolDetails } from "../tools/details/read";
 /** Fired on initial session load */
 export interface SessionStartEvent {
 	type: "session_start";
+	/**
+	 * Session-private UTF-8 JSONL file for one-shot PowerShell environment records.
+	 * Present only for the initial emission when native PowerShell execution is enabled on Windows.
+	 */
+	powerShellEnvironmentFile?: string;
 }
 
 /** Fired before switching to another session (can be cancelled) */

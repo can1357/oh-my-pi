@@ -3,7 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "../src/dirs";
-import { getShellArgs, getShellConfig, isPosixShell, resolveWindowsShell } from "../src/procmgr";
+import {
+	getShellArgs,
+	getShellConfig,
+	isPosixShell,
+	resolveWindowsPowerShell,
+	resolveWindowsShell,
+} from "../src/procmgr";
 
 describe("getShellConfig", () => {
 	it("directs invalid custom shell paths to the canonical config file", () => {
@@ -150,6 +156,117 @@ it.each([
 	["/bin/bash", { PI_BASH_NO_LOGIN: "1" }, ["-c"]],
 ] as const)("builds the invocation arguments for %s (%j)", (shell, env, args) => {
 	expect(getShellArgs(shell, env)).toEqual([...args]);
+});
+
+describe("resolveWindowsPowerShell", () => {
+	const tempDirs: string[] = [];
+
+	afterEach(() => {
+		for (const dir of tempDirs.splice(0)) {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	function makeTempDir(prefix: string): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+		tempDirs.push(dir);
+		return dir;
+	}
+
+	function writeExecutable(filePath: string): void {
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, "");
+		if (process.platform !== "win32") fs.chmodSync(filePath, 0o755);
+	}
+
+	function setupPowerShellPath(binaries: string[]): { bin: string; systemRoot: string } {
+		const bin = makeTempDir("omp-pwsh-bin-");
+		const systemRoot = makeTempDir("omp-pwsh-root-");
+		for (const binary of binaries) writeExecutable(path.join(bin, binary));
+		return { bin, systemRoot };
+	}
+
+	function canonicalPowerShell(systemRoot: string): string {
+		return path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	}
+
+	function powerShellEnv(bin: string, systemRoot: string, pathKey: "PATH" | "Path" | "path" = "PATH") {
+		return { SystemRoot: systemRoot, [pathKey]: bin };
+	}
+
+	function withPath<T>(pathValue: string, run: () => T): T {
+		const pathKeys = Object.keys(process.env).filter(key => key.toLowerCase() === "path");
+		const originalEntries = pathKeys.map(key => [key, process.env[key]] as const);
+		for (const key of pathKeys) delete process.env[key];
+		process.env.PATH = pathValue;
+		try {
+			return run();
+		} finally {
+			delete process.env.PATH;
+			for (const [key, value] of originalEntries) {
+				if (value === undefined) {
+					delete process.env[key];
+				} else {
+					process.env[key] = value;
+				}
+			}
+		}
+	}
+
+	it("prefers pwsh ahead of powershell in auto", () => {
+		const { bin, systemRoot } = setupPowerShellPath(["pwsh.exe", "powershell.exe"]);
+		const pwsh = path.join(bin, "pwsh.exe");
+		expect(resolveWindowsPowerShell("auto", powerShellEnv(bin, systemRoot))).toBe(pwsh);
+	});
+
+	it("uses the explicit environment PATH with Windows casing instead of the host PATH", () => {
+		const explicit = setupPowerShellPath(["pwsh.exe"]);
+		const host = setupPowerShellPath(["powershell.exe"]);
+		const pwsh = path.join(explicit.bin, "pwsh.exe");
+		withPath(host.bin, () => {
+			expect(resolveWindowsPowerShell("auto", powerShellEnv(explicit.bin, explicit.systemRoot, "Path"))).toBe(pwsh);
+			expect(process.env.PATH).toBe(host.bin);
+		});
+	});
+
+	it("falls back to powershell ahead of the canonical location in auto when pwsh is absent", () => {
+		const { bin, systemRoot } = setupPowerShellPath(["powershell.exe"]);
+		writeExecutable(canonicalPowerShell(systemRoot));
+		const powerShell = path.join(bin, "powershell.exe");
+		expect(resolveWindowsPowerShell("auto", powerShellEnv(bin, systemRoot))).toBe(powerShell);
+	});
+
+	it.each([["auto"], ["5.1"]] as const)(
+		"uses the canonical Windows PowerShell location for %s when powershell is not on PATH",
+		edition => {
+			const { bin, systemRoot } = setupPowerShellPath([]);
+			const canonical = canonicalPowerShell(systemRoot);
+			writeExecutable(canonical);
+			expect(resolveWindowsPowerShell(edition, powerShellEnv(bin, systemRoot))).toBe(canonical);
+		},
+	);
+
+	it.each([
+		["7", "pwsh.exe"],
+		["5.1", "powershell.exe"],
+	] as const)("resolves explicit edition %s from its own executable", (edition, binary) => {
+		const { bin, systemRoot } = setupPowerShellPath([binary]);
+		expect(resolveWindowsPowerShell(edition, powerShellEnv(bin, systemRoot))).toBe(path.join(bin, binary));
+	});
+
+	it.each([
+		["7", "powershell.exe"],
+		["5.1", "pwsh.exe"],
+	] as const)("does not resolve explicit edition %s from the other edition", (edition, binary) => {
+		const { bin, systemRoot } = setupPowerShellPath([binary]);
+		expect(resolveWindowsPowerShell(edition, powerShellEnv(bin, systemRoot))).toBeUndefined();
+	});
+
+	it("does not resolve explicit edition 7 from canonical Windows PowerShell", () => {
+		const { bin, systemRoot } = setupPowerShellPath([]);
+		writeExecutable(canonicalPowerShell(systemRoot));
+		expect(resolveWindowsPowerShell("7", powerShellEnv(bin, systemRoot))).toBeUndefined();
+	});
 });
 
 describe("resolveWindowsShell", () => {

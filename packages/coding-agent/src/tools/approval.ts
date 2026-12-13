@@ -453,17 +453,30 @@ function resolvePolicy(
 	// Fail-closed: only `deny`/`prompt` carry over from the old key, so a
 	// forgotten restrictive policy keeps protecting the renamed tool, while a
 	// stale `allow` cannot mask a `deny` another user sets under the new name.
+	let legacyName = typeof tool.legacyName === "string" && tool.legacyName !== tool.name ? tool.legacyName : undefined;
+	if (legacyName === undefined && tool.name === "powershell") {
+		legacyName = "bash";
+	}
+	const powershellBashFallback = tool.name === "powershell" && legacyName === "bash";
 	const legacyPolicy =
-		userPolicy === undefined &&
-		typeof tool.legacyName === "string" &&
-		tool.legacyName !== tool.name &&
-		Object.hasOwn(userConfig, tool.legacyName)
-			? normalizePolicy(userConfig[tool.legacyName])
+		(userPolicy === undefined || powershellBashFallback) &&
+		legacyName !== undefined &&
+		Object.hasOwn(userConfig, legacyName)
+			? normalizePolicy(userConfig[legacyName])
 			: undefined;
 	const inheritedPolicy = legacyPolicy === "deny" || legacyPolicy === "prompt" ? legacyPolicy : undefined;
-	const inheritedPolicyKey = inheritedPolicy !== undefined ? tool.legacyName : undefined;
-	const combinedUserPolicy = userPolicy ?? inheritedPolicy;
-	const combinedUserPolicyKey = userPolicy !== undefined ? tool.name : inheritedPolicyKey;
+	const inheritedPolicyKey = inheritedPolicy !== undefined ? legacyName : undefined;
+	const policyRestrictiveness: Record<ApprovalPolicy, number> = { allow: 0, prompt: 1, deny: 2 };
+	const inheritRestrictivePolicy =
+		inheritedPolicy !== undefined &&
+		(userPolicy === undefined ||
+			(powershellBashFallback && policyRestrictiveness[inheritedPolicy] > policyRestrictiveness[userPolicy]));
+	let combinedUserPolicy = userPolicy;
+	let combinedUserPolicyKey = userPolicy !== undefined ? tool.name : undefined;
+	if (inheritRestrictivePolicy) {
+		combinedUserPolicy = inheritedPolicy;
+		combinedUserPolicyKey = inheritedPolicyKey;
+	}
 
 	if (decision.policy === "deny") {
 		return {
@@ -479,6 +492,15 @@ function resolvePolicy(
 			policy: "deny",
 			tier: decision.tier,
 			override: decision.override,
+			source: "user",
+			...(combinedUserPolicyKey ? { policyKey: combinedUserPolicyKey } : {}),
+		};
+	}
+	if (tool.name === "powershell" && decision.policy === "allow" && combinedUserPolicy === "prompt") {
+		return {
+			policy: "prompt",
+			tier: decision.tier,
+			override: false,
 			source: "user",
 			...(combinedUserPolicyKey ? { policyKey: combinedUserPolicyKey } : {}),
 		};

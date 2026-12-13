@@ -987,6 +987,8 @@ export interface ExtensionContext {
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
 	mode: ExtensionMode;
+	/** Cooperative cancellation for the currently running handler; undefined outside handler dispatch. */
+	signal?: AbortSignal;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 	/** Get the `/context` breakdown by category, plus free space and auto-compaction buffer. */

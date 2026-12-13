@@ -60,6 +60,7 @@ import {
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import { POWERSHELL_ACP_LAUNCH_ARG, runPowerShellAcpLaunch } from "./exec/powershell-acp-launch";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
@@ -542,6 +543,10 @@ export async function runCli(argv: string[]): Promise<void> {
 		// Command boundary: only shell processes load the engine entry here.
 		const { runShellProcess } = await import("./exec/shell-process-worker");
 		await runShellProcess(argv.slice(1));
+	}
+	if (argv[0] === POWERSHELL_ACP_LAUNCH_ARG) {
+		process.exitCode = await runPowerShellAcpLaunch(argv.slice(1));
+		return;
 	}
 	let resolvedArgv = argv;
 	try {
