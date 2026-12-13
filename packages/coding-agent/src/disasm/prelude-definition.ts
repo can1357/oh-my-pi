@@ -272,7 +272,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 					throw new ToolError("Comment scope is only supported by Binary Ninja.");
 				if (backend === "binja" && !db.info.scopedComments)
 					throw new ToolError(
-						"This Binary Ninja worker cannot isolate comment scopes. Save your work, restart the updated daemon and reopen the database.",
+						"This Binary Ninja worker cannot isolate comment scopes. Save and close all handles to this database (or stop its unit with omp ps stop <id>), then reopen it with the updated daemon.",
 					);
 				return db.request<unknown>(
 					"comment",

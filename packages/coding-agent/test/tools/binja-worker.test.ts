@@ -5,12 +5,18 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { binjaPythonDir, locateBinjaInstall } from "@oh-my-pi/pi-coding-agent/binja/install";
 import { BINJA_PROBE, BINJA_PROBE_TIMEOUT_MS, buildBinjaEnv } from "@oh-my-pi/pi-coding-agent/binja/runtime";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DISASM_BACKENDS, type WorkerRuntime } from "@oh-my-pi/pi-coding-agent/disasm/backend";
+import { createDsmPrelude, releaseDsmReferences } from "@oh-my-pi/pi-coding-agent/disasm/prelude-definition";
 import type { DatabaseLocation } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { DisasmWorker, type WorkerRequestOptions } from "@oh-my-pi/pi-coding-agent/disasm/supervisor";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { acquireFileLock, TempDir } from "@oh-my-pi/pi-utils";
-import { waitFor } from "../fixtures/daemon-harness";
+import { acquireFileLock, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { toolSession } from "../helpers/tcodingagen12";
 
 const BACKEND = DISASM_BACKENDS.binja;
 /** A small dynamically linked ELF: analysis takes well under a second. */
@@ -365,6 +371,53 @@ missing`;
 			expect((await exec(worker, "bv.write(bv.start + 0x40, b'\\x90')")).error).toBeNull();
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
 			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"preserves entry documentation when both JS and Python eval write a local note at the entry",
+		async () => {
+			await using daemon = await IsolatedDaemon.create();
+			const previous = getAgentDir();
+			const sessionId = `binja-scopes-${crypto.randomUUID()}`;
+			const session = toolSession({
+				cwd: tmp.path(),
+				settings: Settings.isolated({ "disassembler.backend": "binja", "binja.python": runtime?.pythonPath }),
+			});
+			const prelude = createDsmPrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const readEntry = JSON.stringify("f = func('_start'); (f.comment, f.get_comment_at(f.start))");
+			await Bun.write(tmp.join("sample"), Bun.file(INPUT));
+			setAgentDir(daemon.dir);
+			try {
+				const js = await executeJs(
+					`const db = await dsm.open("sample");
+try {
+    await db.comment("_start", "documentation");
+    await db.comment("_start", "JS note", { scope: "local" });
+    print((await db.exec(${readEntry})).value);
+} finally { await db.close(); }`,
+					{ cwd: session.cwd, sessionId, session },
+				);
+				expect(js.exitCode, js.output).toBe(0);
+				expect(js.output).toContain("('documentation', 'JS note')");
+				const py = await executePython(
+					`db = await dsm.open("sample")
+try:
+    await db.comment("_start", "Python note", scope="local")
+    print((await db.exec(${readEntry}))["value"])
+finally:
+    await db.close()`,
+					{ cwd: session.cwd, sessionId, toolSession: session, kernelMode: "per-call" },
+				);
+				expect(py.exitCode, py.output).toBe(0);
+				expect(py.output).toContain("('documentation', 'Python note')");
+			} finally {
+				setAgentDir(previous);
+				await releaseDsmReferences(session);
+				await resetVmContext(sessionId);
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
