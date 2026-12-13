@@ -15,7 +15,7 @@ import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageIte
 import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
-import { cfgTaskPerCallModelAllow } from "../task/settings";
+import { cfgTaskIsolationEnabled, cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
@@ -41,6 +41,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	autolearnActive: whenSettings(s => cfgAutolearnEnabled.get(s) === true),
 	autoThinkingActive: whenSettings(s => cfgDefaultThinkingLevel.get(s) === "auto"),
 	usageAwareFallbackEnabled: whenSettings(s => cfgRetryUsageAwareFallback.get(s) === true),
+	taskIsolationEnabled: whenSettings(s => cfgTaskIsolationEnabled.get(s)),
 	planModeEnabled: whenSettings(s => cfgPlanEnabled.get(s)),
 	planAutosaveEnabled: whenSettings(s => cfgPlanEnabled.get(s) && cfgPlanAutosave.get(s)),
 	// These editors write the global layer; hide them so a project-supplied list is never promoted to global.
