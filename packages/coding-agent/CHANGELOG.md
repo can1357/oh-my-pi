@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Fixed `--print` mode hanging on exit instead of printing the final error line when stderr cannot take the write; the drain wait now also settles when the stream errors or closes ([#14825](https://github.com/can1357/oh-my-pi/pull/14825) by [@jchanghong023](https://github.com/jchanghong023)).
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
@@ -606,7 +607,6 @@
 - Fixed "Background job limit reached" not saying which agents hold the running jobs: it now lists them with a count each ([#21834](https://github.com/can1357/oh-my-pi/pull/21834) by [@itskaism](https://github.com/itskaism))
 - Fixed the shared browser's start error showing Chrome's "Failed to create a ProcessSingleton" output when another browser, such as an older omp version's shared browser, still holds the project's browser profile; the error now names that browser and its pid (not on Windows) ([#21847](https://github.com/can1357/oh-my-pi/pull/21847) by [@tuschla](https://github.com/tuschla))
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
-- Fixed `--print` mode hanging on exit instead of printing the final error line when stderr cannot take the write; the drain wait now also settles when the stream errors or closes ([#14825](https://github.com/can1357/oh-my-pi/pull/14825) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.4.5] - 2026-12-05
 
