@@ -1,9 +1,9 @@
 //! Syntax highlighting using syntect.
 //!
 //! Provides ANSI-colored output for code blocks. Takes theme colors as input
-//! and maps syntect scopes to 11 semantic categories:
+//! and maps syntect scopes to semantic categories:
 //! - comment, keyword, function, variable, string, number, type, operator,
-//!   punctuation, inserted, deleted
+//!   punctuation, inserted, deleted, language constant
 
 use std::{
 	cell::RefCell,
@@ -52,10 +52,11 @@ struct ScopeMatchers {
 	string:             Scope,
 	constant_character: Scope,
 
-	// Number (index 5)
-	constant_numeric: Scope,
-	constant_integer: Scope,
-	constant:         Scope,
+	// Numbers (index 5) and named language constants (index 11)
+	constant_numeric:  Scope,
+	constant_integer:  Scope,
+	constant_language: Scope,
+	constant:          Scope,
 
 	// Keyword (index 1)
 	keyword:          Scope,
@@ -105,6 +106,7 @@ impl ScopeMatchers {
 			constant_character:    Scope::new("constant.character").unwrap(),
 			constant_numeric:      Scope::new("constant.numeric").unwrap(),
 			constant_integer:      Scope::new("constant.integer").unwrap(),
+			constant_language:     Scope::new("constant.language").unwrap(),
 			constant:              Scope::new("constant").unwrap(),
 			keyword:               Scope::new("keyword").unwrap(),
 			storage_type:          Scope::new("storage.type").unwrap(),
@@ -173,6 +175,9 @@ pub struct HighlightColors {
 	/// ANSI color for diff deleted lines.
 	#[napi(ts_type = "string")]
 	pub deleted:     Option<Color>,
+	/// ANSI color for named language constants. Defaults to the number color.
+	#[napi(ts_type = "string")]
+	pub constant:    Option<Color>,
 }
 
 /// Language alias mappings: (aliases, target syntax name), checked before the
@@ -327,7 +332,10 @@ fn compute_scope_color(s: Scope) -> usize {
 		return 3;
 	}
 
-	// Generic constant -> number (index 5)
+	// Match named language constants before the generic numeric fallback.
+	if m.constant_language.is_prefix_of(s) {
+		return 11;
+	}
 	if m.constant.is_prefix_of(s) {
 		return 5;
 	}
@@ -389,7 +397,8 @@ pub fn highlight_code(
 }
 
 /// Color palette as array for quick indexing.
-fn palette(colors: &HighlightColors) -> [&str; 11] {
+fn palette(colors: &HighlightColors) -> [&str; 12] {
+	let constant = colors.constant.as_deref().unwrap_or(&colors.number);
 	[
 		&*colors.comment,                         // 0
 		&*colors.keyword,                         // 1
@@ -402,6 +411,7 @@ fn palette(colors: &HighlightColors) -> [&str; 11] {
 		&*colors.punctuation,                     // 8
 		colors.inserted.as_deref().unwrap_or(""), // 9
 		colors.deleted.as_deref().unwrap_or(""),  // 10
+		constant,                                 // 11
 	]
 }
 
@@ -430,7 +440,7 @@ fn highlight_into(
 	ss: &SyntaxSet,
 	parse_state: &mut ParseState,
 	scope_stack: &mut ScopeStack,
-	palette: &[&str; 11],
+	palette: &[&str; 12],
 	result: &mut String,
 ) {
 	for line in syntect::util::LinesWithEndings::from(code) {
@@ -788,6 +798,7 @@ mod tests {
 			punctuation: Color::new("<p>").unwrap(),
 			inserted:    None,
 			deleted:     None,
+			constant:    None,
 		}
 	}
 
@@ -917,7 +928,7 @@ mod tests {
 
 		let code = r#"package BsvSmoke;
 `define WIDTH 8
-typedef enum { Idle, Running } State deriving (Bits, Eq);
+typedef enum { ADD, Sub } Op deriving (Bits, Eq);
 interface Counter;
   method Maybe#(Bit#(`WIDTH)) value;
 endinterface
@@ -933,17 +944,24 @@ module mkBsvSmoke(Counter);
 endmodule
 endpackage
 "#;
-		let out = highlight_code_impl(code, Some("bsv"), &test_colors());
+		let mut colors = test_colors();
+		colors.constant = Some(Color::new("<const>").unwrap());
+		let out = highlight_code_impl(code, Some("bsv"), &colors);
 		for token in [
 			"<k>package",
+			"<k>`define",
+			"<const>WIDTH",
+			"<const>`WIDTH",
+			"<k>enum",
+			"<const>ADD",
+			"<const>Sub",
+			"<t>Op",
 			"<k>synthesize",
 			"<t>mkBsvSmoke",
 			"<t>Maybe",
-			"<n>`WIDTH",
-			"<n>Idle",
 			"<k>rule",
 			"<f>tick",
-			"<n>True",
+			"<const>True",
 			"<k>let",
 			"<v>next",
 			"<o><-",
@@ -954,7 +972,7 @@ endpackage
 			"<c>// ready",
 			"<k>endrule",
 			"<f>value",
-			"<n>Valid",
+			"<const>Valid",
 		] {
 			assert!(out.contains(token), "missing BSV token {token}: {out}");
 		}
@@ -974,7 +992,8 @@ endmethod
 "#;
 		let fenced = highlight_code_impl(markdown, Some("markdown"), &test_colors());
 		assert!(fenced.contains("<k>rule"), "Markdown BSV fence lost keyword highlighting: {fenced}");
-		assert!(fenced.contains("<n>True"), "Markdown BSV fence lost literal highlighting: {fenced}");
+		// Older native clients only supply a number color.
+		assert!(fenced.contains("<n>True"), "missing fallback for named constants: {fenced}");
 		assert!(
 			fenced.contains("<f>alternate"),
 			"Markdown Bluespec fence lost method styling: {fenced}"

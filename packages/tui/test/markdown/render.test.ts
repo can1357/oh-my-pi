@@ -9,7 +9,7 @@ import {
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
 import { setJamoWidth, visibleWidth } from "../../src/text/width";
-import { loadThemeSync } from "../../src/theme";
+import { createTheme, loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
 const render = (source: string, width: number, options: Partial<MarkdownOptions> = {}): string[] =>
@@ -202,13 +202,31 @@ describe("styles", () => {
 		expect(cells("```madeup\nconst a = 1;\n```")[1]![2]!.fg).toBe("");
 	});
 
-	it.each(["bsv", "bluespec"])("keeps %s rule names, types and assignments distinct in fences", lang => {
-		const line = 'rule tick; Bit#(8) count = 1; $display("ok"); endrule // step';
-		const row = cells(`\`\`\`${lang}\n${line}\n\`\`\``, 80)[1]!;
-		const text = row.map(cell => cell.ch).join("");
-		const colors = ["rule", "tick", "Bit", "count", "=", "1", "ok", "//"].map(token => row[text.indexOf(token)]!.fg);
-		expect(colors).not.toContain("");
-		expect(new Set(colors).size).toBe(colors.length);
+	it.each(["bsv", "bluespec"])("keeps %s named constants distinct from sized integers in fences", lang => {
+		const palette = createTheme({ ...theme.json, colors: { ...theme.json.colors, syntaxConstant: "#ef95ee" } });
+		const source = [
+			`\`\`\`${lang}`,
+			"typedef enum { ADD, Sub } Op;",
+			`rule tick (True); Bit#(8) count = 8'd1; $display("ok"); endrule // step`,
+			"```",
+		].join("\n");
+		const [, declaration, rule] = cells(source, 90, { theme: palette });
+		const text = rule!.map(cell => cell.ch).join("");
+		for (const [token, key] of [
+			["rule", "syntaxKeyword"],
+			["tick", "syntaxFunction"],
+			["True", "syntaxConstant"],
+			["Bit", "syntaxType"],
+			["count", "syntaxVariable"],
+			["=", "syntaxOperator"],
+			["8'd1", "syntaxNumber"],
+			["ok", "syntaxString"],
+			["//", "syntaxComment"],
+		] as const) {
+			expect(rule![text.indexOf(token)]!.fg).toBe(palette.hex(key).toLowerCase());
+		}
+		const enumText = declaration!.map(cell => cell.ch).join("");
+		expect(declaration![enumText.indexOf("ADD")]!.fg).toBe(palette.hex("syntaxConstant"));
 	});
 
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {

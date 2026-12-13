@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added Bluespec SystemVerilog highlighting for `.bsv` files and `bsv` / `bluespec` Markdown fences, with distinct colors for rules, types, variables and operators ([#22745](https://github.com/can1357/oh-my-pi/pull/22745) by [@Joon515](https://github.com/Joon515)).
+- Added Bluespec SystemVerilog highlighting for `.bsv` files and `bsv` / `bluespec` Markdown fences, with an optional `constant` color for named literals ([#22745](https://github.com/can1357/oh-my-pi/pull/22745) by [@Joon515](https://github.com/Joon515)).
 
 ## [19.6.0] - 2026-12-12
 

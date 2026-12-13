@@ -29,6 +29,7 @@ const TOKEN_KEYS = [
 	"syntaxPunctuation",
 	"toolDiffAdded",
 	"toolDiffRemoved",
+	"syntaxConstant",
 ] as const;
 
 const sentinel = (index: number): string => `\x1b[38;5;${index + 1}m`;
@@ -45,6 +46,7 @@ const SENTINELS: HighlightColors = {
 	punctuation: sentinel(8),
 	inserted: sentinel(9),
 	deleted: sentinel(10),
+	constant: sentinel(11),
 };
 
 /** One row of highlighted code. */

@@ -46,6 +46,7 @@ export const FOREGROUND_KEYS = [
 	"syntaxVariable",
 	"syntaxString",
 	"syntaxNumber",
+	"syntaxConstant",
 	"syntaxType",
 	"syntaxOperator",
 	"syntaxPunctuation",
@@ -103,7 +104,8 @@ export function isForegroundKey(key: string): key is ForegroundKey {
 }
 
 /**
- * Tokens a theme may leave out. `thinkingMax` falls back to `thinkingXhigh`,
+ * Tokens a theme may leave out. `syntaxConstant` falls back to `syntaxNumber`,
+ * `thinkingMax` to `thinkingXhigh`,
  * `thinkingPersistent` and `btwMode` to `accent`, `mdExtensionLink` is derived from `mdLink` and
  * `text`, the rest paint in the terminal default.
  */
@@ -111,6 +113,7 @@ export const OPTIONAL_KEYS: Readonly<Record<string, true>> = {
 	assistantMessageText: true,
 	btwMode: true,
 	mdExtensionLink: true,
+	syntaxConstant: true,
 	thinkingMax: true,
 	thinkingPersistent: true,
 	subagent1: true,

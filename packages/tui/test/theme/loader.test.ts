@@ -113,6 +113,35 @@ describe("custom themes", () => {
 		expect(theme.fg("btwMode", "x")).toBe(theme.fg("accent", "x"));
 	});
 
+	it("paints constants with the resolved number color in older themes", async () => {
+		const json = darkJson();
+		json.vars = { ...json.vars, literal: "#123456" };
+		json.colors.syntaxNumber = "literal";
+		delete json.colors.syntaxConstant;
+		await writeCustom("legacy", json);
+		const theme = await loadTheme("legacy");
+		expect(theme.fg("syntaxConstant", "True")).toBe("\x1b[38;2;18;52;86mTrue\x1b[39m");
+	});
+
+	it("inherits the terminal default when numeric literals use it", async () => {
+		const json = darkJson();
+		json.colors.syntaxNumber = "";
+		delete json.colors.syntaxConstant;
+		await writeCustom("default-literals", json);
+		const theme = await loadTheme("default-literals");
+		expect(theme.fg("syntaxConstant", "True")).toBe("\x1b[39mTrue\x1b[39m");
+	});
+
+	it("paints constants independently of numeric literals when overridden", async () => {
+		const json = darkJson();
+		json.colors.syntaxNumber = 244;
+		json.colors.syntaxConstant = "#123456";
+		await writeCustom("constants", json);
+		const theme = await loadTheme("constants");
+		expect(theme.fg("syntaxConstant", "True")).toBe("\x1b[38;2;18;52;86mTrue\x1b[39m");
+		expect(theme.fg("syntaxNumber", "8'd1")).toBe("\x1b[38;5;244m8'd1\x1b[39m");
+	});
+
 	it("rejects missing and circular variable references", async () => {
 		const missing = darkJson();
 		missing.colors.accent = "nowhere";
