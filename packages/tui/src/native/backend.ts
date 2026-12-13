@@ -13,6 +13,8 @@
  * {@link RESYNC_INTERVAL_MS}.
  *
  * Frames: large reconciliations go out as ordered, byte-bounded batches.
+ * Subtree adds and primary text can be split; an indivisible non-text prop
+ * (for example a canvas) larger than the budget still travels on its own.
  * Each batch spends a credit and gets its own sequence number. Changes made
  * while blocked coalesce behind the unsent ops. If the oldest frame stays
  * unanswered for {@link STALLED_ACK_MS}, the credits reset (one warning per stall).
@@ -30,7 +32,15 @@
  * terminal and reports `edit` events), then to `options.onKey`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-pi/pi-wire";
+import {
+	TSP_TEXT_KINDS,
+	type TspEvent,
+	type TspFrame,
+	type TspNode,
+	type TspOp,
+	type TspOpen,
+	type TspStylesheet,
+} from "@oh-my-pi/pi-wire";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
@@ -61,6 +71,60 @@ interface PendingOps {
 	readonly ops: TspOp[];
 	start: number;
 	overflow: { readonly json: string; readonly bytes: number } | undefined;
+}
+
+/**
+ * An op that won't fit even in an empty frame. Expand only that op, in place,
+ * so eviction, ack pacing and late settle/focus ops keep their usual ordering.
+ * The writer measures each piece again, including JSON escapes and its envelope.
+ */
+function splitFrameOp(ops: TspOp[], at: number): boolean {
+	const op = ops[at]!;
+	if (op[0] === "add") {
+		const [, , parent, before, node] = op;
+		const children = node.c;
+		if (children?.length) {
+			// Add the shell first, then append children in document order. Do not
+			// spread an unbounded child list onto the JavaScript call stack.
+			ops.length += children.length;
+			ops.copyWithin(at + 1 + children.length, at + 1, ops.length - children.length);
+			ops[at] = ["add", node.id, parent, before, { ...node, c: undefined }];
+			for (const child of children) ops[++at] = ["add", child.id, node.id, null, child];
+			return true;
+		}
+		const props = node.p;
+		if (
+			props &&
+			"text" in props &&
+			typeof props.text === "string" &&
+			props.text &&
+			TSP_TEXT_KINDS.some(k => k === node.k)
+		) {
+			const shell: TspNode = { ...node };
+			shell.p = { ...props, text: "" };
+			ops[at] = ["add", node.id, parent, before, shell];
+			ops.splice(at + 1, 0, ["text", node.id, "append", props.text]);
+			return true;
+		}
+		return false;
+	}
+	if (op[0] !== "text" && op[0] !== "splice") return false;
+	const text = op[0] === "text" ? op[3] : op[4];
+	let cut = Math.floor(text.length / 2);
+	if (cut === 0) return false;
+	if (text.codePointAt(cut - 1)! > 0xffff) cut++;
+	if (cut === text.length) return false;
+	const first = text.slice(0, cut);
+	const rest = text.slice(cut);
+	if (op[0] === "text") {
+		ops[at] = ["text", op[1], op[2], first];
+		ops.splice(at + 1, 0, ["text", op[1], "append", rest]);
+	} else {
+		// Delete only once; insert subsequent pieces before the retained suffix.
+		ops[at] = ["splice", op[1], op[2], op[3], first];
+		ops.splice(at + 1, 0, ["splice", op[1], op[2] + cut, 0, rest]);
+	}
+	return true;
 }
 
 /** Options of a {@link NativeBackend}. */
@@ -404,7 +468,6 @@ export class NativeBackend {
 			this.#resyncAt = this.#clock!.now();
 			logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
 			this.#pending = undefined;
-			this.#unacked = []; // The lost frame will never be acknowledged.
 			reconciler.resync();
 		}
 		const openedAfter = this.#openedAfter;
@@ -441,20 +504,22 @@ export class NativeBackend {
 		const { ops, start } = pending;
 		const s = ++this.#seq;
 		let body = `${this.#framePrefix}${s},"ops":[`;
-		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
+		const overhead = Buffer.byteLength(body) + 2; // Closing `]}`.
+		let bytes = overhead;
 		let end = start;
-		for (; end < ops.length; end++) {
+		while (end < ops.length) {
 			const json = pending.overflow?.json ?? stringifyTspOp(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
-			// A wire op is indivisible; send an oversized op by itself.
+			pending.overflow = undefined;
+			if (overhead + size > MAX_FRAME_BYTES && splitFrameOp(ops, end)) continue;
 			if (separator && bytes + 1 + size > MAX_FRAME_BYTES) {
 				pending.overflow = { json, bytes: size };
 				break;
 			}
-			pending.overflow = undefined;
 			body += separator + json;
 			bytes += separator.length + size;
+			end++;
 		}
 		pending.start = end;
 		if (end === ops.length) this.#pending = undefined;
@@ -514,7 +579,8 @@ export class NativeBackend {
 			this.#waitingForDrain = true;
 			return false;
 		}
-		if (this.#resyncPending) return true;
+		// An unscoped error may belong to a different surface or verb. Only
+		// an ack or the usual stall timeout can release our outstanding credits.
 		// Let retention events from one batch reach us before continuing a split reconciliation.
 		const credits = this.#pending ? 1 : this.#connection!.credits;
 		if (this.#unacked.length < credits) return true;
@@ -535,7 +601,7 @@ export class NativeBackend {
 		}
 		let wait = STALLED_ACK_MS - waited;
 		// A split reconciliation still waits for its retention events, input or not.
-		if (this.#inputPending && !this.#pending) {
+		if (this.#inputPending && !this.#pending && !this.#resyncPending) {
 			// An echo counts only the frames younger than INPUT_STALLED_ACK_MS against
 			// `credits + INPUT_OVERDRAFT`. `#unacked` is in send order: the frame that
 			// many from the newest decides.

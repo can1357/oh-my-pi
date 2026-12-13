@@ -105,8 +105,13 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
 
 describe("ProcessTerminalInput lifecycle", () => {
 	it("waits for the shutdown fence and trailing replies after a slow Tern flush", async () => {
-		const h = await started({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
+		const h = setup({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
+		const starting = h.input.start();
+		h.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		h.settle();
+		await starting;
 		h.feed(DA1); // Settle the width probe before issuing the shutdown fence.
+		h.received.length = 0; // Only input delivered during handoff counts.
 		const gate = Promise.withResolvers<void>();
 		const draining = h.input.drainInput(() => gate.promise).then(() => h.input.stop());
 		h.clock.advance(1500);
