@@ -87,6 +87,31 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
 });
 
+it("recovers a capped notebook mismatch by reading the suggested cell range", async () => {
+	const source = Array.from({ length: 42 }, (_, i) => `x = ${i + 1}\n`);
+	const notebook = {
+		cells: [{ cell_type: "code", metadata: {}, source, outputs: [], execution_count: null }],
+		metadata: {},
+		nbformat: 4,
+		nbformat_minor: 5,
+	};
+	const original = JSON.stringify(notebook);
+	const file = await write("book.ipynb", original);
+	const op = "PUT 2.=42:\n+x = 0\n";
+	const rejected = await editTool.execute("edit", { input: `[book.ipynb]\n${op}` });
+	expect(rejected.isError).toBe(true);
+	expect(await Bun.file(file).text()).toBe(original);
+	const selector = /Read `([^`]+)`/.exec(textOutput(rejected))?.[1];
+	expect(selector).toBe("book.ipynb:2-42");
+	const rows = await read(selector!);
+	expect(rows).toContain("2:x = 1\n");
+	expect(rows).toContain("42:x = 41\n");
+	const retry = await editTool.execute("retry", { input: `${headerOf(rows)}\n${op}` });
+	expect(retry.isError).not.toBe(true);
+	const saved = (await Bun.file(file).json()) as typeof notebook;
+	expect(saved.cells[0].source).toEqual(["x = 0\n", "x = 42\n"]);
+});
+
 // Regression: grep printed a cross-line match as one row numbered by its first line, so the continuation line
 // had no `N:` prefix, the guard rejected edits anchored on it, and a `...` gap split it from its context.
 describe("grep → edit seen-line guard", () => {

@@ -2,12 +2,14 @@ Edit existing files; create with `write`. Known line or block? `read` its range 
 
 Copy `[PATH#TAG]` (4 hex) from latest read/grep/edit. Batch disjoint ops using original line numbers per file:
 ```
+*** Begin Patch
 [a.ts#1A2B]
 PUT 3:
 +    return x;
 [plan.md#3C4D]
 PUT >2:
 +- item
+*** End Patch
 ```
 `PUT N:` replace one line; `PUT N.=M:` inclusive range; `PUT N*:` block. `PUT <N:`/`PUT >N:` insert before/after; `PUT >$:` append. `PUT >N*:` after block, not inside; insert before closing brace for inside.
 `CUT N`/`CUT N.=M`/`CUT N*` delete and capture. Move: `CUT 3* @x` then `PUT <8 @x`. Paste uses ` @name` instead of colon/body. Names persist; anonymous only at gaps in this call. `REM` delete file; `MV DEST` rename last (quote spaces).

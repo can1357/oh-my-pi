@@ -7,7 +7,7 @@ use super::{
 		HL_CUT_KEYWORD, HL_FILE_HASH_EXAMPLES, HL_GAP_AFTER, HL_GAP_BEFORE, HL_HEADER_COLON,
 		HL_PAYLOAD_REPLACE, HL_PUT_KEYWORD,
 	},
-	messages::{format_context_rows, json_quote, retry_context},
+	messages::{format_context_rows, json_quote, retry_context, retry_selector},
 };
 use crate::{
 	error::{EditError, Rejection},
@@ -136,10 +136,10 @@ fn render_mismatch(details: &MismatchDetails<impl AsRef<str>>) -> (String, BTree
 			&& let Some(path) = &details.path
 		{
 			let tag = &details.actual_file_hash;
-			let ranges = format_line_runs(&centers).replace(", ", ",");
+			let selector = retry_selector(path, &format_line_runs(&centers), true);
 			return format!(
-				"The current file hashes to #{tag}. Read `{path}:{ranges}:raw` before retrying; \
-				 verify the targets and use current numbers under [{path}#{tag}]."
+				"The current file hashes to #{tag}. Read `{path}:{selector}` before retrying; verify \
+				 the targets and use current numbers under [{path}#{tag}]."
 			);
 		}
 		current_tag_advice(&details.actual_file_hash, offer_resend)

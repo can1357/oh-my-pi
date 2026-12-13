@@ -252,6 +252,25 @@ async fn final_preview_cannot_grant_the_model_unseen_lines() {
 }
 
 #[tokio::test]
+async fn tail_cut_keeps_the_last_surviving_row_unless_the_file_is_empty() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = "one\ntwo\nthree\n";
+	workspace.write("a.txt", text);
+	let mut tag = workspace.snapshot("a.txt", text, Some(&[1, 2, 3]));
+	let writer = common::DiskWriter::default();
+	for (cut, expected, preview) in [("3", "one\ntwo\n", "\n2:two"), ("1.=2", "", "")] {
+		let result = workspace
+			.apply_json(&json!({"input": format!("[a.txt#{tag}]\nCUT {cut}")}), &writer)
+			.await
+			.expect("cut tail");
+		tag = response_tag(&result.text);
+		assert_eq!(result.text, format!("[a.txt#{tag}]{preview}"));
+		assert_eq!(workspace.read("a.txt").as_deref(), Some(expected));
+	}
+}
+
+#[tokio::test]
 async fn compact_reply_skips_only_known_context_and_preserves_full_diff() {
 	let mut workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.config.enforce_seen_lines = true;

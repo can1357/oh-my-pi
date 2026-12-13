@@ -756,6 +756,7 @@ pub(crate) fn build_edit_preview(
 	let mut removed_lines = 0_usize;
 	let mut formatted = Vec::new();
 	let mut added_run = Vec::new();
+	let mut last_omitted = None;
 
 	for line in diff.split('\n') {
 		let Some(parsed) = parse_compact_diff_line(line) else {
@@ -782,6 +783,7 @@ pub(crate) fn build_edit_preview(
 					&& let Ok(number) = u32::try_from(parsed.line_number)
 					&& known.contains(&number)
 				{
+					last_omitted = Some(parsed);
 					append_preview_line(&mut formatted, PREVIEW_ELISION_MARKER);
 					continue;
 				}
@@ -798,6 +800,13 @@ pub(crate) fn build_edit_preview(
 		.is_some_and(|line| line == PREVIEW_ELISION_MARKER)
 	{
 		formatted.pop();
+	}
+	// A tail cut has no shifted context to show the new end of the file.
+	if formatted.is_empty()
+		&& removed_lines > 0
+		&& let Some(row) = last_omitted
+	{
+		formatted.push(format!("{}:{}", row.line_number, row.content));
 	}
 	CompactDiffPreview { preview: formatted.join("\n"), added_lines, removed_lines }
 }

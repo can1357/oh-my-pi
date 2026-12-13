@@ -1,9 +1,11 @@
 Edit existing files; create with `write`. Copy `[PATH#TAG]` (4 hex) from latest `read`/`grep`/edit. Batch disjoint ops per file using original numbers.
 
 ```text
+*** Begin Patch
 [file.txt#A1B2]
 PUT 3:
 +replacement
+*** End Patch
 ```
 
 - `PUT N:` replace line; `PUT N.=M:` inclusive range; `PUT N*:` block.

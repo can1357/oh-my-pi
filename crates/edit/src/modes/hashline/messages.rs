@@ -4,10 +4,12 @@
 use std::{
 	collections::{BTreeSet, HashSet},
 	fmt::Write,
+	path::Path,
 };
 
 use super::format::format_numbered_line;
 pub use super::types::BlockSpan;
+use crate::notebook::is_notebook_path;
 
 const HL_FILE_PREFIX: &str = "[";
 const HL_FILE_SUFFIX: &str = "]";
@@ -982,13 +984,22 @@ fn format_line_ranges(lines: &[u32]) -> String {
 	parts.join(", ")
 }
 
+/// Raw notebook reads address the backing JSON, not the editable cell lines.
+pub(super) fn retry_selector(path: &str, ranges: &str, raw: bool) -> String {
+	let mut selector = ranges.replace(", ", ",");
+	if raw && !is_notebook_path(Path::new(path)) {
+		selector.push_str(":raw");
+	}
+	selector
+}
+
 /// A wide unseen anchor cannot be safely promoted by a column-capped reveal.
 pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(unseen_lines);
-	let selector = ranges.replace(", ", ",");
+	let selector = retry_selector(section_path, &ranges, true);
 	format!(
 		"This edit anchors to lines {ranges} of {section_path} that were not fully displayed. Read \
-		 `{section_path}:{selector}:raw` for their full content, then re-issue the edit."
+		 `{section_path}:{selector}` for their full content, then re-issue the edit."
 	)
 }
 
@@ -997,11 +1008,11 @@ pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> St
 /// cut.
 pub fn unverified_wide_lines_message(section_path: &str, wide_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(wide_lines);
-	let selector = ranges.replace(", ", ",");
+	let selector = retry_selector(section_path, &ranges, true);
 	format!(
 		"This edit anchors to lines {ranges} of {section_path}, which exceed the display column \
-		 cap, and no retained read shows them in full. Read `{section_path}:{selector}:raw` for \
-		 their full content, then re-issue the edit."
+		 cap, and no retained read shows them in full. Read `{section_path}:{selector}` for their \
+		 full content, then re-issue the edit."
 	)
 }
 
@@ -1021,9 +1032,8 @@ pub fn unseen_lines_message(
 	let header =
 		format!("Edit rejected: anchors to lines {ranges} never displayed by {section_header}.");
 	if rows.is_empty() {
-		let selector = ranges.replace(", ", ",");
-		let raw = if raw { ":raw" } else { "" };
-		return format!("{header} Read `{section_path}:{selector}{raw}` before retrying.");
+		let selector = retry_selector(section_path, &ranges, raw);
+		return format!("{header} Read `{section_path}:{selector}` before retrying.");
 	}
 	let preview = rows.join("\n");
 	format!(
@@ -1049,15 +1059,14 @@ pub fn stale_unseen_lines_message(
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
 	let live_ranges = format_line_ranges(live_lines);
-	let selector = live_ranges.replace(", ", ",");
-	let raw = if raw { ":raw" } else { "" };
+	let selector = retry_selector(section_path, &live_ranges, raw);
 	let live_header =
 		format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{live_tag}{HL_FILE_SUFFIX}");
 	format!(
 		"This edit anchors to lines {ranges} of {section_path} that \
 		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed in \
 		 full. The file has changed since that tag: those lines are now lines {live_ranges}, under \
-		 {live_header}. Read `{section_path}:{selector}{raw}` first, then re-issue the edit under \
+		 {live_header}. Read `{section_path}:{selector}` first, then re-issue the edit under \
 		 {live_header} with current line numbers."
 	)
 }
