@@ -96,6 +96,11 @@ describe("Persistent turn controls", () => {
 			prefix(clone.transform(followUp, model, { ...persistent, sessionId: "clone" }, start, start + 2 * hour)),
 		).toEqual(sent.messages);
 
+		// A side request after a branch switch, before the next main turn, replays the still-anchored controls.
+		const switched: Context = { messages: [first.messages[0]!, user(start + 7_000), user(start + 8_000)] };
+		const side = mode.replaySideTurn(switched, 2, model, "root");
+		expect(side.messages.slice(0, 2)).toEqual([first.messages[0]!, sent.messages[1]!]);
+
 		// A cut fork keeps the controls its remaining history still anchors.
 		const cut = new PersistentThinking({ root: true });
 		cut.inherit(mode, "root");
