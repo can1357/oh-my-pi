@@ -444,18 +444,21 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
-	it("drops the adoption when a release starts, as a release that is not part of a dispose does", async () => {
+	it("stays the global manager until the dispose with the latest deadline ends", async () => {
 		const stub = gatedSessionStub();
-		const ref = registerIdleSub("Plain-Sub", stub.session);
-		const onRelease = vi.fn(async () => {});
-		lifecycle.adopt("Plain-Sub", { idleTtlMs: 0, onRelease }, ref);
+		const ref = registerIdleSub("Held-Global-Sub", stub.session);
+		lifecycle.adopt("Held-Global-Sub", { idleTtlMs: 0, onRelease: async () => {} }, ref);
 
-		const releasing = lifecycle.release("Plain-Sub");
-		await stub.disposing.promise;
-		expect(lifecycle.has("Plain-Sub")).toBe(false);
+		const early = lifecycle.dispose(Date.now());
+		const later = lifecycle.dispose(Date.now() + 30_000);
+		await early;
+		// The held adoption is still asked through `global()` while the later dispose drains.
+		expect(AgentLifecycleManager.global()).toBe(lifecycle);
+		expect(AgentLifecycleManager.global().has("Held-Global-Sub")).toBe(true);
+
 		stub.finish.resolve();
-		await releasing;
-		expect(onRelease).toHaveBeenCalledTimes(1);
+		await later;
+		expect(AgentLifecycleManager.global()).not.toBe(lifecycle);
 	});
 
 	// An isolation run that finishes while a dispose releases its agent asks `has()` whether the workspace cleanup is

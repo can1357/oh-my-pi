@@ -128,10 +128,10 @@ interface AdoptedAgent {
 	/**
 	 * The teardown hold: set while a release a dispose started (its sweep, or an adopt landing after it) runs the
 	 * hook. The adoption stays in the map until the hook settles so {@link AgentLifecycleApi.has} keeps answering
-	 * true: a disposing manager stays the global one until its dispose ends, so an isolation run still finishing
-	 * asks it, and must not delete the workspace before the hook captures it. Safe to hold because a disposed
-	 * manager refuses revivals and no longer hears registry events. Every other release drops the adoption at its
-	 * start. Manager paths treat a held adoption as no longer adopted.
+	 * true: a disposing manager stays the global one until its latest dispose ends, so an isolation run still
+	 * finishing asks it, and must not delete the workspace before the hook captures it. Safe to hold because a
+	 * disposed manager refuses revivals and no longer hears registry events. Every other release drops the
+	 * adoption at its start. A second release, a park and a later sweep leave a held adoption to its release.
 	 */
 	releasing?: true;
 }
@@ -916,7 +916,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+		// Only the dispose with the latest deadline retires the global: until then, held adoptions are still asked here.
+		if (AgentLifecycleManager.#global === this && deadlineAt === this.#teardownAt) {
+			AgentLifecycleManager.#global = undefined;
+		}
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {

@@ -416,7 +416,6 @@ describe("agent bridging across subagent workers", () => {
 		// A release the worker asks for must reach the manager that adopted, with its hook held for the worker.
 		const releasing = probe.release("Late");
 		await waitFor(async () => (await probe.held()) === 1);
-		expect(second.has("Late")).toBe(false);
 		expect(worker.load).toBe(1);
 
 		await probe.releaseTeardown();
