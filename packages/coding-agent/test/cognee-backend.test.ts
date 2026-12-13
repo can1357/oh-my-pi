@@ -14,6 +14,7 @@ import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall"
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import {
+	cfgCogneeApiKey,
 	cfgCogneeApiUrl,
 	cfgCogneeAutoCapture,
 	cfgCogneeAutoRecall,
@@ -1059,5 +1060,148 @@ describe("cogneeBackend", () => {
 		} finally {
 			await temp.remove();
 		}
+	});
+
+	it("does not hand off pending captures when apiUrl or apiKey changes to another server or tenant", async () => {
+		const serverB = startFakeCognee();
+		const temp = TempDir.createSync("cognee-handoff-scope-");
+		try {
+			server.respond("POST /api/v1/remember/entry", req => {
+				if (req.headers["x-api-key"] === "tenant-a-key") {
+					return Response.json({ detail: "Temporary overload" }, { status: 503 });
+				}
+				return Response.json({ status: "session_stored", entry_type: "qa", entry_id: "qa-tenant-b" });
+			});
+
+			const projectDir = temp.join("repo");
+			await fs.mkdir(projectDir, { recursive: true });
+
+			// Case A: switching cognee.apiUrl must not flush server A's pending turns to server B.
+			const settingsA = Settings.isolated();
+			cfgMemoryBackend.set(settingsA, "cognee");
+			cfgCogneeApiUrl.set(settingsA, server.url);
+			cfgCogneeApiKey.set(settingsA, "tenant-a-key");
+			const sessionA = makeFakeSession({ sessionId: "handoff-url", cwd: projectDir, settings: settingsA });
+			const hostA = {
+				agent: { sessionId: "handoff-url" },
+				settings: settingsA,
+				modelRegistry: {},
+				isDisposed: () => false,
+				cwd: () => projectDir,
+				addDisposer: () => {},
+				emitNotice: () => {},
+				memoryBackendSession: () => sessionA,
+				getHindsightSessionState: () => undefined,
+				setHindsightSessionState: () => undefined,
+				getMnemopiSessionState: () => undefined,
+				takeMnemopiSessionState: () => undefined,
+				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+				refreshBaseSystemPrompt: async () => {},
+				replaceMemoryTools: async () => {},
+			} as unknown as SessionMemoryHost;
+			const memoryA = new SessionMemory(hostA, { memoryEnabled: true, memoryAgentDir: temp.path() });
+			await memoryA.applyMemoryBackend();
+
+			sessionA.entries.push(
+				{ role: "user", text: "Server A secret turn" },
+				{ role: "assistant", text: "Server A answer" },
+			);
+			sessionA.emit({ type: "agent_end", messages: [] });
+			await getCogneeSessionState(sessionA as never)!.flushCaptured();
+			expect(getCogneeSessionState(sessionA as never)?.pendingEntries).toBe(1);
+
+			cfgCogneeApiUrl.set(settingsA, serverB.url);
+			await memoryA.transition;
+			await getCogneeSessionState(sessionA as never)!.flushCaptured();
+			expect(serverB.requests.filter(req => req.path === "/api/v1/remember/entry")).toHaveLength(0);
+
+			// Case B: switching cognee.apiKey on the same server must not flush tenant A's pending turns under tenant B.
+			const settingsB = Settings.isolated();
+			cfgMemoryBackend.set(settingsB, "cognee");
+			cfgCogneeApiUrl.set(settingsB, server.url);
+			cfgCogneeApiKey.set(settingsB, "tenant-a-key");
+			const sessionB = makeFakeSession({ sessionId: "handoff-key", cwd: projectDir, settings: settingsB });
+			const hostB = {
+				agent: { sessionId: "handoff-key" },
+				settings: settingsB,
+				modelRegistry: {},
+				isDisposed: () => false,
+				cwd: () => projectDir,
+				addDisposer: () => {},
+				emitNotice: () => {},
+				memoryBackendSession: () => sessionB,
+				getHindsightSessionState: () => undefined,
+				setHindsightSessionState: () => undefined,
+				getMnemopiSessionState: () => undefined,
+				takeMnemopiSessionState: () => undefined,
+				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+				refreshBaseSystemPrompt: async () => {},
+				replaceMemoryTools: async () => {},
+			} as unknown as SessionMemoryHost;
+			const memoryB = new SessionMemory(hostB, { memoryEnabled: true, memoryAgentDir: temp.path() });
+			await memoryB.applyMemoryBackend();
+
+			sessionB.entries.push(
+				{ role: "user", text: "Tenant A secret turn" },
+				{ role: "assistant", text: "Tenant A answer" },
+			);
+			sessionB.emit({ type: "agent_end", messages: [] });
+			await getCogneeSessionState(sessionB as never)!.flushCaptured();
+			expect(getCogneeSessionState(sessionB as never)?.pendingEntries).toBe(1);
+
+			cfgCogneeApiKey.set(settingsB, "tenant-b-key");
+			await memoryB.transition;
+			await getCogneeSessionState(sessionB as never)!.flushCaptured();
+			expect(
+				server.requests.filter(
+					req => req.path === "/api/v1/remember/entry" && req.headers["x-api-key"] === "tenant-b-key",
+				),
+			).toHaveLength(0);
+		} finally {
+			serverB.close();
+			await temp.remove();
+		}
+	});
+
+	it("excludes pre-start history on inactive sibling branches after navigating to them", async () => {
+		const settings = cogneeSettings();
+		const session = makeFakeSession({
+			sessionId: "resumed-siblings",
+			settings,
+			entries: [
+				{ id: "u1", role: "user", text: "Shared root question" },
+				{ id: "a1", role: "assistant", text: "Shared root answer" },
+				{ id: "u_old_sib", role: "user", text: "Pre-start sibling question" },
+				{ id: "a_old_sib", role: "assistant", text: "Pre-start sibling answer" },
+				{ id: "u_active", role: "user", text: "Pre-start active question" },
+				{ id: "a_active", role: "assistant", text: "Pre-start active answer" },
+			],
+		});
+		// At startup, only u_active/a_active is on the active branch; u_old_sib/a_old_sib is an inactive sibling.
+		session.setActiveBranch(["u1", "a1", "u_active", "a_active"]);
+		await cogneeBackend.start({
+			session: session as never,
+			settings,
+			modelRegistry: {} as never,
+			agentDir: "/tmp",
+			taskDepth: 0,
+		});
+		const state = getCogneeSessionState(session as never)!;
+
+		// Navigate /tree to the pre-start sibling branch and complete a new turn there.
+		session.entries.push(
+			{ id: "u_new", role: "user", text: "New question after tree switch" },
+			{ id: "a_new", role: "assistant", text: "New answer after tree switch" },
+		);
+		session.setActiveBranch(["u1", "a1", "u_old_sib", "a_old_sib", "u_new", "a_new"]);
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+
+		const entryCalls = server.requests.filter(req => req.path === "/api/v1/remember/entry");
+		expect(entryCalls).toHaveLength(1);
+		expect((entryCalls[0]!.json as { entry: { question: string; answer: string } }).entry).toMatchObject({
+			question: "New question after tree switch",
+			answer: "New answer after tree switch",
+		});
 	});
 });

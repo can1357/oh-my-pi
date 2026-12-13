@@ -88,7 +88,7 @@ interface QueuedEntry {
 interface CaptureHandoff {
 	key: string;
 	pending: QueuedEntry[];
-	capturedByUserEntryId: Map<string, Map<string, number>>;
+	capturedAssistantChars: Map<string, number>;
 	sessionsWithEntries: Set<string>;
 	unimprovedSessions: Set<string>;
 }
@@ -187,7 +187,7 @@ export class CogneeSessionState {
 	hasRecalledForFirstTurn: boolean;
 
 	#generation = 0;
-	#capturedByUserEntryId = new Map<string, Map<string, number>>();
+	#capturedAssistantChars = new Map<string, number>();
 	#pendingQueue: QueuedEntry[] = [];
 	#inFlightEntry: QueuedEntry | undefined;
 	#overflowWarned = false;
@@ -217,9 +217,14 @@ export class CogneeSessionState {
 		}
 	}
 
-	/** Identifies the capture stream: the same session writing to the same dataset. */
+	/** Identifies the capture stream: the same session, server, credential, and write dataset. */
 	#captureHandoffKey(): string {
-		return JSON.stringify([this.sessionId, this.scope.datasetName]);
+		return JSON.stringify([
+			this.sessionId,
+			this.config.apiUrl,
+			Bun.hash(this.config.apiKey ?? "").toString(16),
+			this.scope.datasetName,
+		]);
 	}
 
 	#stashCaptureHandoff(): void {
@@ -227,7 +232,7 @@ export class CogneeSessionState {
 		stashedCaptureHandoffs.set(this.session, {
 			key: this.#captureHandoffKey(),
 			pending,
-			capturedByUserEntryId: this.#capturedByUserEntryId,
+			capturedAssistantChars: this.#capturedAssistantChars,
 			sessionsWithEntries: this.#sessionsWithEntries,
 			unimprovedSessions: this.#unimprovedSessions,
 		});
@@ -237,7 +242,7 @@ export class CogneeSessionState {
 
 	#adoptCaptureHandoff(handoff: CaptureHandoff): void {
 		this.#pendingQueue = handoff.pending;
-		this.#capturedByUserEntryId = handoff.capturedByUserEntryId;
+		this.#capturedAssistantChars = handoff.capturedAssistantChars;
 		this.#sessionsWithEntries = handoff.sessionsWithEntries;
 		this.#unimprovedSessions = handoff.unimprovedSessions;
 	}
@@ -648,14 +653,13 @@ export class CogneeSessionState {
 	}
 
 	#setCaptureBaseline(): void {
-		this.#capturedByUserEntryId.clear();
-		for (const turn of this.#currentBranchTurns()) {
-			if (turn.assistantParts.length === 0) continue;
-			const captured = new Map<string, number>();
-			for (const part of turn.assistantParts) {
-				captured.set(part.entryId, part.text.length);
+		this.#capturedAssistantChars.clear();
+		for (const entry of this.session.sessionManager.getEntries()) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const text = extractAssistantText(entry.message as AssistantMessage);
+			if (hasSubstantiveContent(text)) {
+				this.#capturedAssistantChars.set(entry.id, text.length);
 			}
-			this.#capturedByUserEntryId.set(turn.userEntryId, captured);
 		}
 	}
 
@@ -672,20 +676,15 @@ export class CogneeSessionState {
 		const payloads: ConversationPayload[] = [];
 
 		for (const turn of turns) {
-			let captured = this.#capturedByUserEntryId.get(turn.userEntryId);
 			const newTexts: string[] = [];
 			let latestTime: string | undefined;
 			for (const part of turn.assistantParts) {
-				const prevLen = captured?.get(part.entryId) ?? 0;
+				const prevLen = this.#capturedAssistantChars.get(part.entryId) ?? 0;
 				if (part.text.length > prevLen) {
 					newTexts.push(part.text.slice(prevLen));
 					if (part.timestamp !== undefined) latestTime = part.timestamp;
 				}
-				if (!captured) {
-					captured = new Map();
-					this.#capturedByUserEntryId.set(turn.userEntryId, captured);
-				}
-				captured.set(part.entryId, part.text.length);
+				this.#capturedAssistantChars.set(part.entryId, part.text.length);
 			}
 			if (newTexts.length > 0) {
 				payloads.push({
