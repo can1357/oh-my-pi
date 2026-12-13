@@ -324,3 +324,111 @@ async def test_comment_on_closed_duplicate_gets_no_reopen_reply(db, settings, mo
     )
 
     assert posted == []
+
+
+async def test_comment_on_abandoned_open_issue_does_not_ask_to_reopen(db, settings, monkeypatch):
+    """`abort_task` finalizes the row as `abandoned` while the issue stays open;
+    the canned "reopen" reply would be a dead end, so point at the maintainer path."""
+
+    async def _resolve(github, payload):
+        return _repo_and_issue(github, payload)
+
+    monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve)
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="abandoned")
+    posted: list[str] = []
+
+    async def _post(_repo, _number, body):
+        posted.append(body)
+
+    async def _get_issue(_repo, _number):
+        return _repo_and_issue(SimpleNamespace(), {})[1]  # open
+
+    payload = {"comment": {"id": 9, "body": "any update?", "user": {"login": "alice"}}}
+    await tasks.handle_comment(
+        settings=settings,
+        db=db,
+        github=SimpleNamespace(post_comment=_post, get_issue=_get_issue),
+        sandbox=SimpleNamespace(),
+        git_transport=SimpleNamespace(),
+        payload=payload,
+        delivery_id="d3",
+    )
+
+    assert len(posted) == 1
+    # Contract: never send an open issue's reporter down the reopen path, and
+    # only offer a route that actually exists (a maintainer restarting the bot).
+    assert "reopen" not in posted[0].lower()
+    assert "maintainer" in posted[0].lower()
+
+
+async def test_comment_on_closed_issue_directs_to_reopen(db, settings, monkeypatch):
+    """A genuinely closed issue keeps the reopen instruction."""
+
+    async def _resolve(github, payload):
+        return _repo_and_issue(github, payload)
+
+    monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve)
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="abandoned")
+    posted: list[str] = []
+
+    async def _post(_repo, _number, body):
+        posted.append(body)
+
+    async def _get_issue(_repo, _number):
+        return IssueInfo(
+            repo="octo/widget",
+            number=1,
+            title="crash",
+            body="b",
+            state="closed",
+            author="alice",
+            labels=(),
+            is_pull_request=False,
+        )
+
+    payload = {"comment": {"id": 10, "body": "any update?", "user": {"login": "alice"}}}
+    await tasks.handle_comment(
+        settings=settings,
+        db=db,
+        github=SimpleNamespace(post_comment=_post, get_issue=_get_issue),
+        sandbox=SimpleNamespace(),
+        git_transport=SimpleNamespace(),
+        payload=payload,
+        delivery_id="d4",
+    )
+
+    # Contract: the closed-issue reply directs the reader to reopen.
+    assert len(posted) == 1
+    assert "reopen" in posted[0].lower()
+    assert "maintainer" not in posted[0].lower()
+
+
+async def test_comment_uses_live_issue_state_over_stale_payload(db, settings, monkeypatch):
+    """The queued payload can be stale: a reopened issue must not be told to reopen."""
+
+    async def _resolve(github, payload):
+        return _repo_and_issue(github, payload)  # payload says open
+
+    monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve)
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="closed")
+    posted: list[str] = []
+
+    async def _post(_repo, _number, body):
+        posted.append(body)
+
+    async def _get_issue(_repo, _number):
+        return _repo_and_issue(SimpleNamespace(), {})[1]  # live read: open
+
+    payload = {"comment": {"id": 11, "body": "still broken", "user": {"login": "alice"}}}
+    await tasks.handle_comment(
+        settings=settings,
+        db=db,
+        github=SimpleNamespace(post_comment=_post, get_issue=_get_issue),
+        sandbox=SimpleNamespace(),
+        git_transport=SimpleNamespace(),
+        payload=payload,
+        delivery_id="d5",
+    )
+
+    assert len(posted) == 1
+    assert "reopen" not in posted[0].lower()
