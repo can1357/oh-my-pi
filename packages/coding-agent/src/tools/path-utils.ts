@@ -268,14 +268,21 @@ export async function probeLiteralPathExists(filePath: string, cwd: string): Pro
 export async function splitPathAndSelPreferringLiteral(
 	rawPath: string,
 	cwd: string,
+	statFs?: SearchScopeStatFs,
 ): Promise<{ path: string; sel?: string }> {
 	const strict = splitPathAndSel(rawPath);
 	if (strict.sel === undefined) return strict;
-	const probe = await probeLiteralPathExists(rawPath, cwd);
+	const probe = statFs
+		? await probeStatFsLiteralExists(rawPath, cwd, statFs)
+		: await probeLiteralPathExists(rawPath, cwd);
 	if (probe === "exists" || (probe === "unknown" && process.platform !== "win32")) return { path: rawPath };
 	const unfolded = splitPathAndSel(rawPath, { foldListColons: false });
-	if (unfolded.path !== strict.path && (await probeLiteralPathExists(unfolded.path, cwd)) === "exists")
-		return unfolded;
+	if (unfolded.path !== strict.path) {
+		const unfoldedProbe = statFs
+			? await probeStatFsLiteralExists(unfolded.path, cwd, statFs)
+			: await probeLiteralPathExists(unfolded.path, cwd);
+		if (unfoldedProbe === "exists") return unfolded;
+	}
 	return strict;
 }
 
@@ -752,7 +759,7 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 	return probeInternalUrlTarget(peeledUrl, filesystem);
 }
 
-async function probeStatFsLiteralExists(
+export async function probeStatFsLiteralExists(
 	filePath: string,
 	cwd: string,
 	statFs: SearchScopeStatFs,

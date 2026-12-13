@@ -229,8 +229,9 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 				term: { look: "glob", result: true, error: message } satisfies GlobTerm,
 			});
 		}
+		const rev = details?.rev ?? args?.rev;
 		const head = (meta: TspText[], extra?: Partial<ToolHead>): ToolHead => ({
-			...globHead(target, meta),
+			...globHead(target, rev ? [...meta, `rev:${rev}`] : meta),
 			...extra,
 		});
 		const scoped = target !== "";

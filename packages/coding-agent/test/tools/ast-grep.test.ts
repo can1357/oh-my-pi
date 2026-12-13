@@ -14,6 +14,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createGitRevFixture } from "../helpers/git-rev";
 import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
 let tempDir: string;
@@ -249,21 +250,13 @@ describe("ast_grep display output", () => {
 
 describe("ast_grep with rev", () => {
 	it("matches AST patterns on another branch and rejects invalid rev or URLs", async () => {
-		const runGit = (...args: string[]) => {
-			const proc = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
-			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
-		};
-		runGit("init", "-b", "main");
-		runGit("config", "user.name", "Test User");
-		runGit("config", "user.email", "test@example.com");
-		await Bun.write(path.join(tempDir, "README.md"), "# Main\n");
-		runGit("add", "README.md");
-		runGit("commit", "-m", "initial");
-		runGit("checkout", "-b", "feat/unified-selector");
-		await Bun.write(path.join(tempDir, "feature.ts"), "export const feature = 1;\n");
-		runGit("add", "feature.ts");
-		runGit("commit", "-m", "feature");
-		runGit("checkout", "main");
+		const fixture = await createGitRevFixture(tempDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/unified-selector");
+		await fixture.commit({
+			files: { "feature.ts": "export const feature = 1;\n" },
+			message: "feature",
+		});
+		await fixture.checkout("main");
 
 		const tool = await createGrep();
 		const res = await tool({ pat: "export const $NAME = $VAL", rev: "feat/unified-selector" });
@@ -280,22 +273,13 @@ describe("ast_grep with rev", () => {
 	});
 
 	it("rejects delimited internal URLs like src;local://notes.md when rev is set", async () => {
-		const runGit = (...args: string[]) => {
-			const proc = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
-			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
-		};
-		runGit("init", "-b", "main");
-		runGit("config", "user.name", "Test User");
-		runGit("config", "user.email", "test@example.com");
-		await fs.mkdir(path.join(tempDir, "src"), { recursive: true });
-		await Bun.write(path.join(tempDir, "src/index.ts"), "export const a = 1;\n");
-		runGit("add", ".");
-		runGit("commit", "-m", "initial");
-		runGit("checkout", "-b", "feat/delimited-url");
-		await Bun.write(path.join(tempDir, "src/feat.ts"), "export const b = 2;\n");
-		runGit("add", ".");
-		runGit("commit", "-m", "feat");
-		runGit("checkout", "main");
+		const fixture = await createGitRevFixture(tempDir, { "src/index.ts": "export const a = 1;\n" });
+		await fixture.checkoutNewBranch("feat/delimited-url");
+		await fixture.commit({
+			files: { "src/feat.ts": "export const b = 2;\n" },
+			message: "feat",
+		});
+		await fixture.checkout("main");
 
 		const tool = await createGrep();
 		await expect(

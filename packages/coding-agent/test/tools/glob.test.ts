@@ -10,8 +10,8 @@ import type { ToolSession } from "../../src/tools";
 import { GlobTool, type GlobToolInput } from "../../src/tools/glob";
 import { findUniqueWorkspaceSuffixWithGlobForTest } from "../../src/tools/path-utils";
 import { ToolAbortError, ToolError } from "../../src/tools/tool-errors";
-import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createGitRevFixture } from "../helpers/git-rev";
 
 type GlobOptions = ConstructorParameters<typeof GlobTool>[1];
 
@@ -337,22 +337,13 @@ describe("GlobTool with rev", () => {
 	test("globs files from another branch while absent on disk and rejects invalid rev/URLs", async () => {
 		using dir = TempDir.createSync("glob-rev-");
 		const repoDir = dir.join("repo");
-		await fs.mkdir(repoDir, { recursive: true });
-		const runGit = (...args: string[]) => {
-			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
-			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
-		};
-		runGit("init", "-b", "main");
-		runGit("config", "user.name", "Test User");
-		runGit("config", "user.email", "test@example.com");
-		await Bun.write(path.join(repoDir, "README.md"), "# Main\n");
-		runGit("add", "README.md");
-		runGit("commit", "-m", "initial");
-		runGit("checkout", "-b", "feat/unified-selector");
-		await Bun.write(path.join(repoDir, "feature.ts"), "export const feature = 1;\n");
-		runGit("add", "feature.ts");
-		runGit("commit", "-m", "feature");
-		runGit("checkout", "main");
+		const fixture = await createGitRevFixture(repoDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/unified-selector");
+		await fixture.commit({
+			files: { "feature.ts": "export const feature = 1;\n" },
+			message: "feature",
+		});
+		await fixture.checkout("main");
 
 		const session: ToolSession = {
 			cwd: repoDir,
@@ -377,25 +368,17 @@ describe("GlobTool with rev", () => {
 	test("globs inside a committed symlink directory and symlink file at rev", async () => {
 		using dir = TempDir.createSync("glob-rev-symlink-");
 		const repoDir = dir.join("repo");
-		await fs.mkdir(repoDir, { recursive: true });
-		const runGit = (...args: string[]) => {
-			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
-			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
-		};
-		runGit("init", "-b", "main");
-		runGit("config", "user.name", "Test User");
-		runGit("config", "user.email", "test@example.com");
-		await Bun.write(path.join(repoDir, "README.md"), "# Main\n");
-		runGit("add", "README.md");
-		runGit("commit", "-m", "initial");
-		runGit("checkout", "-b", "feat/symlinks");
-		await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
-		await Bun.write(path.join(repoDir, "src/target.ts"), "export const x = 1;\n");
-		await fs.symlink("src", path.join(repoDir, "link_dir"));
-		await fs.symlink("src/target.ts", path.join(repoDir, "link_file.ts"));
-		runGit("add", ".");
-		runGit("commit", "-m", "symlinks");
-		runGit("checkout", "main");
+		const fixture = await createGitRevFixture(repoDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/symlinks");
+		await fixture.commit({
+			files: { "src/target.ts": "export const x = 1;\n" },
+			symlinks: {
+				link_dir: "src",
+				"link_file.ts": "src/target.ts",
+			},
+			message: "symlinks",
+		});
+		await fixture.checkout("main");
 
 		const session: ToolSession = {
 			cwd: repoDir,

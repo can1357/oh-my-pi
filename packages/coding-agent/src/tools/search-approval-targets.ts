@@ -1,11 +1,13 @@
 /** `always-ask-cached` keys for search tools, so a search cannot leak what a `read` of the same path prompts for. */
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { shortenPath } from "../utils/render-utils";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
+import { approvalRevKey, approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
+import { resolveHistoricalApprovalTargetSync } from "./git-rev";
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** List delimiters the execution-side path parser splits a root on. */
@@ -84,10 +86,14 @@ function searchRootApprovalKey(root: string, cwd: string, recursive: boolean, re
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
 	if (rev !== undefined) {
-		const absolute = resolveToCwd(root, cwd);
-		const directoryKey = approvalDirectoryKey(absolute);
+		const resolved = resolveHistoricalApprovalTargetSync(cwd, rev, root, { followFinal: true });
+		if (!resolved) return undefined;
+		if (resolved.kind === "file") {
+			return approvalRevKey(rev, resolved.key);
+		}
+		const directoryKey = resolved.key.endsWith(path.sep) ? resolved.key : `${resolved.key}${path.sep}`;
 		const baseKey = recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
-		return `git-rev://${encodeURIComponent(rev)}/${baseKey}`;
+		return approvalRevKey(rev, baseKey);
 	}
 	try {
 		const absolute = resolveToCwd(root, cwd);

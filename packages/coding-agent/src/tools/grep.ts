@@ -13,7 +13,7 @@ import {
 	grep,
 	notebookToEditableText,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isEnotdir, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	type ArchiveReader,
@@ -25,7 +25,7 @@ import { normalizeToLF } from "../edit/normalize";
 import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
-import { InternalUrlFilesystem, UrlFsError } from "../internal-urls/url-filesystem";
+import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import grepDescription from "../prompts/tools/grep.md" with { type: "text" };
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
@@ -33,7 +33,7 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
-import { rejectNonLocalPathsForRev, resolveGitRev } from "./git-rev";
+import { rejectNonLocalPathsForRev, resolveGitRev, resolveHistoricalApprovalTargetSync } from "./git-rev";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
@@ -49,6 +49,7 @@ import {
 	parseSearchPath,
 	probeLiteralPathExists,
 	probeLiteralPathExistsSync,
+	probeStatFsLiteralExists,
 	relativeSearchResultPath,
 	resolveReadPath,
 	resolveSearchResultPath,
@@ -209,78 +210,41 @@ async function parsePathSpecs(
 	const specs: GrepPathSpec[] = [];
 	const router = InternalUrlRouter.instance();
 	for (const entry of rawEntries) {
-		if (statFs) {
-			rejectNonLocalPathsForRev([entry]);
-			const strictSplit = splitPathAndSel(entry);
-			let literalExists = false;
-			if (strictSplit.sel !== undefined) {
-				try {
-					await statFs.stat(resolveToCwd(entry, cwd));
-					literalExists = true;
-				} catch {
-					literalExists = false;
-				}
-			}
-			let clean = entry;
-			let ranges: [LineRange, ...LineRange[]] | undefined;
-			if (!literalExists && strictSplit.sel !== undefined) {
-				const parsed = parseLineRanges(strictSplit.sel);
-				if (!parsed) {
+		if (!statFs) {
+			// Internal URLs (single-slash aliases included) use the router's splitter,
+			// which peels selector-shaped tails only for schemes declaring line
+			// selectors and leaves opaque server-defined URIs intact. Unlike filesystem paths, their
+			// verbatim/index display modes (`raw`, `conflicts`) carry no meaning for
+			// content search, so we accept them — searching the whole resource — and
+			// still honor any embedded line range as a match filter.
+			const internalSplit = router.split(entry);
+			if (internalSplit.sel !== undefined) {
+				// Reject selectors read's parseSel would reject (`:1-1:1-2`, `:conflicts:1-1`)
+				// plus read-only tails (`:-10`) instead of silently widening the search or
+				// dropping a chunk.
+				if (!isReadSelectorGrammar(internalSplit.sel)) {
 					throw new ToolError(
-						`path entry "${entry}" — only line-range selectors like ":50-100" are supported (no ":raw"/":conflicts")`,
+						`path entry "${entry}" has an invalid selector ":${internalSplit.sel}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
 					);
 				}
-				if (hasGlobPathChars(strictSplit.path)) {
-					let globLiteralExists = false;
-					try {
-						await statFs.stat(resolveToCwd(strictSplit.path, cwd));
-						globLiteralExists = true;
-					} catch {
-						globLiteralExists = false;
-					}
-					if (!globLiteralExists) {
-						throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
-					}
+				const ranges = selectorLineRanges(internalSplit.sel);
+				if (ranges && router.isGlob(internalSplit.path)) {
+					throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
 				}
-				clean = strictSplit.path;
-				ranges = parsed;
+				specs.push({ original: entry, clean: internalSplit.path, ranges });
+				continue;
 			}
-			specs.push({ original: entry, clean, literalFilesystemMatch: literalExists, ranges });
-			continue;
 		}
-		// Internal URLs (single-slash aliases included) use the router's splitter,
-		// which peels selector-shaped tails only for schemes declaring line
-		// selectors and leaves opaque server-defined URIs intact. Unlike filesystem paths, their
-		// verbatim/index display modes (`raw`, `conflicts`) carry no meaning for
-		// content search, so we accept them — searching the whole resource — and
-		// still honor any embedded line range as a match filter.
-		const internalSplit = router.split(entry);
-		if (internalSplit.sel !== undefined) {
-			// Reject selectors read's parseSel would reject (`:1-1:1-2`, `:conflicts:1-1`)
-			// plus read-only tails (`:-10`) instead of silently widening the search or
-			// dropping a chunk.
-			if (!isReadSelectorGrammar(internalSplit.sel)) {
-				throw new ToolError(
-					`path entry "${entry}" has an invalid selector ":${internalSplit.sel}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
-				);
-			}
-			const ranges = selectorLineRanges(internalSplit.sel);
-			if (ranges && router.isGlob(internalSplit.path)) {
-				throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
-			}
-			specs.push({ original: entry, clean: internalSplit.path, ranges });
-			continue;
-		}
-		// Prefer a literal filesystem match when one exists — a real file named
-		// `test:1-2` (or `www.example.com:raw`) outranks the selector
+		// Prefer a literal filesystem/tree match when one exists — a real file
+		// named `test:1-2` (or `www.example.com:raw`) outranks the selector
 		// interpretation (issue #4618).
 		const strictSplit = splitPathAndSel(entry);
-		const split = await splitPathAndSelPreferringLiteral(entry, cwd);
+		const split = await splitPathAndSelPreferringLiteral(entry, cwd, statFs);
 		const literalFilesystemMatch = strictSplit.sel !== undefined && split.sel === undefined;
 		// External URLs are fetched, not opened from disk, so their display
 		// selectors follow the read tool's URL grammar (`:raw` reaches the
 		// fetch) instead of the filesystem line-range grammar.
-		const externalUrlSpec = literalFilesystemMatch ? null : parseExternalUrlSpec(entry);
+		const externalUrlSpec = statFs || literalFilesystemMatch ? null : parseExternalUrlSpec(entry);
 		if (externalUrlSpec) {
 			specs.push({
 				original: entry,
@@ -290,7 +254,7 @@ async function parsePathSpecs(
 			});
 			continue;
 		}
-		let clean = literalFilesystemMatch ? await resolveReadPath(entry, cwd) : entry;
+		let clean = literalFilesystemMatch ? (statFs ? entry : await resolveReadPath(entry, cwd)) : entry;
 		let ranges: [LineRange, ...LineRange[]] | undefined;
 		if (!literalFilesystemMatch && split.sel) {
 			const parsed = parseLineRanges(split.sel);
@@ -299,7 +263,12 @@ async function parsePathSpecs(
 					`path entry "${entry}" — only line-range selectors like ":50-100" are supported (no ":raw"/":conflicts")`,
 				);
 			}
-			if (hasGlobPathChars(split.path) && (await probeLiteralPathExists(split.path, cwd)) === "missing") {
+			const globLiteralMissing = hasGlobPathChars(split.path)
+				? (statFs
+						? await probeStatFsLiteralExists(split.path, cwd, statFs)
+						: await probeLiteralPathExists(split.path, cwd)) === "missing"
+				: false;
+			if (globLiteralMissing) {
 				throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
 			}
 			clean = split.path;
@@ -531,20 +500,8 @@ function isExclusionEntry(entry: string, cwd: string): boolean {
 async function isExclusionEntryForScope(entry: string, cwd: string, statFs?: SearchScopeStatFs): Promise<boolean> {
 	if (!entry.startsWith("!")) return false;
 	if (!statFs) return isExclusionEntry(entry, cwd);
-	const split = splitPathAndSel(entry);
-	const isMissing = async (candidate: string): Promise<boolean> => {
-		try {
-			await statFs.stat(resolveToCwd(candidate, cwd));
-			return false;
-		} catch (err) {
-			return isEnoent(err) || isEnotdir(err) || (err instanceof UrlFsError && err.code === "ENOENT");
-		}
-	};
-	if (split.sel !== undefined) {
-		if (!(await isMissing(entry))) return false;
-		return isMissing(split.path);
-	}
-	return isMissing(entry);
+	const split = await splitPathAndSelPreferringLiteral(entry, cwd, statFs);
+	return (await probeStatFsLiteralExists(split.path, cwd, statFs)) === "missing";
 }
 
 /** One exclusion with Windows separators and trailing separators normalized away. */
@@ -635,19 +592,33 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { path?: string | string[]; paths?: string | string[]; rev?: string } | null | undefined;
 		const cwd = this.session.cwd;
-		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
 		const roots = toPathList(a?.path ?? a?.paths);
-		const exclusionParts = (list: string) =>
-			approvalRootCandidates(list)
-				.slice(1)
-				.filter(part => isExclusionEntry(part, cwd));
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
+		const splitBase = (entry: string) => {
+			const split = splitPathAndSel(entry);
+			if (
+				rev !== undefined &&
+				split.sel !== undefined &&
+				resolveHistoricalApprovalTargetSync(cwd, rev, entry, { followFinal: true })?.kind !== "unknown"
+			) {
+				return parseSearchPath(entry).basePath;
+			}
+			return parseSearchPath(split.path).basePath;
+		};
+		// At a git revision, a `!`-prefixed entry may not exist in that revision even when a literal
+		// `!`-prefixed file exists in the current worktree; conservatively classify `!`-prefixed entries
+		// as exclusions so the historical cwd fallback is always keyed.
+		const isExclusion = (entry: string) => (rev !== undefined ? entry.startsWith("!") : isExclusionEntry(entry, cwd));
+		const exclusionParts = (list: string) => approvalRootCandidates(list).slice(1).filter(isExclusion);
 		// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
 		// it is a real path (execution then searches it literally); its other parts key as usual.
 		const skipCandidate = (candidate: string, wholeList: boolean) =>
 			wholeList
 				? exclusionParts(candidate).length > 0 &&
-					probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
-				: isExclusionEntry(candidate, cwd);
+					(rev !== undefined ||
+						probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) ===
+							"missing")
+				: isExclusion(candidate);
 		// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
 		// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
 		// any exclusion in a list keys cwd too: over-keying only adds a prompt, under-keying auto-allows a
@@ -655,11 +626,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		const hasExclusion = roots.some(root => {
 			const list = normalizePathLikeInput(root);
 			return (
-				isExclusionEntry(list, cwd) ||
-				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
+				isExclusion(list) || list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusion(part))
 			);
 		});
-		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
 		return searchApprovalCacheTargets(hasExclusion ? [...roots, "."] : roots, cwd, splitBase, {
 			skipCandidate,
 			rev,
@@ -1273,7 +1242,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// even a prefix of (rare mmap failures), but cannot name them.
 				const oversizedScanNote =
 					!oversizedNote && skippedOversizedCount > 0
-						? `Skipped ${skippedOversizedCount} unreadable large file(s); target them directly with \`read\``
+						? gitRev
+							? `Skipped ${skippedOversizedCount} unreadable large file(s) (exceeds 32MB blob limit)`
+							: `Skipped ${skippedOversizedCount} unreadable large file(s); target them directly with \`read\``
 						: undefined;
 				// Binary files are skipped unless named; native lists only those whose content matches.
 				const binaryMatchPaths = binaryMatches.map(filePath =>

@@ -25,13 +25,11 @@
 
 - Added `VcsGitRepo.logCommits` for structured Git history queries with commit range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` to inspect Git tree entries, list directories, and read file contents without checking out a revision ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+- Added `gitTree` support to native `grep`, `glob`, and `astGrep` to search committed Git trees directly without checking them out ([#22499](https://github.com/can1357/oh-my-pi/pull/22499) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
 - `VcsDiffOptions.maxBytes` now limits the rendered patch, while `maxInputBytes` limits the size of file contents before rendering. Use `skipLargeFiles` to omit oversized files from the diff ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
-- Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
-- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
-- Added `GitTreeFileSystem` (`gitTree` option) to `grep`, `glob`, and `astGrep` for searching historical git revisions in-process ([#22499](https://github.com/can1357/oh-my-pi/pull/22499) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
 

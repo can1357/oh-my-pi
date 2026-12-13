@@ -8,6 +8,9 @@ import { resolveToCwd } from "./path-utils";
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
 
+/** Key prefix for a search at a git revision: no working-tree grant matches it. */
+const APPROVAL_REV_PREFIX = "git-rev://";
+
 /** Private IPv4 ranges as `[first octet, second octet low, high]`; 224+ (multicast, reserved) is private too. */
 const PRIVATE_IPV4: readonly (readonly [number, number, number])[] = [
 	[0, 0, 255],
@@ -60,11 +63,12 @@ export function isApprovalPublicUrl(url: string): boolean {
 
 /** Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. */
 export function approvalTargetNamesFile(target: string): boolean {
-	if (target.startsWith(APPROVAL_TREE_SEARCH_PREFIX)) return false;
+	const unwrapped = approvalRevPathKey(target) ?? target;
+	if (unwrapped.startsWith(APPROVAL_TREE_SEARCH_PREFIX)) return false;
 	const router = InternalUrlRouter.instance();
-	if (router.canHandle(router.normalize(target)) || isReadableUrlPath(target)) return false;
+	if (router.canHandle(router.normalize(unwrapped)) || isReadableUrlPath(unwrapped)) return false;
 	try {
-		return !fs.statSync(target).isDirectory();
+		return !fs.statSync(unwrapped).isDirectory();
 	} catch {
 		return true;
 	}
@@ -130,4 +134,17 @@ export async function approvalFolderListing(
 	const total = scanned.length;
 	const entries = scanned.slice(0, limit);
 	return { entries, rest: total - entries.length, folders, files: total - folders, total, truncated };
+}
+
+/** Cache key for searching a path's key at `rev`: a grant covers that path at that revision only. */
+export function approvalRevKey(rev: string, key: string): string {
+	return `${APPROVAL_REV_PREFIX}${encodeURIComponent(rev)}/${key}`;
+}
+
+/** The path key a revision key was minted from, or `undefined` when the key is not a revision key. */
+export function approvalRevPathKey(key: string): string | undefined {
+	if (!key.startsWith(APPROVAL_REV_PREFIX)) return undefined;
+	// The revision is URI-encoded, so the first `/` after the prefix ends it.
+	const slash = key.indexOf("/", APPROVAL_REV_PREFIX.length);
+	return slash === -1 ? undefined : key.slice(slash + 1);
 }

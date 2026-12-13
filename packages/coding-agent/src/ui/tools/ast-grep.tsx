@@ -170,12 +170,15 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 			...linksOf(details),
 		};
 		const scopeFact = details?.scopePath ? `in ${details.scopePath}` : undefined;
+		const rev = details?.rev ?? args?.rev;
+		const revFact = rev ? `rev:${rev}` : undefined;
 		const issues = <ParseIssues errors={parseErrors} total={details?.parseErrorsTotal} />;
 		if (matchCount === 0) {
 			return {
 				label: headSpans(
 					pattern,
 					scopeFact,
+					revFact,
 					"0 matches",
 					filesSearched > 0 ? `searched ${filesSearched}` : undefined,
 				),
@@ -195,6 +198,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 		const label = headSpans(
 			pattern,
 			scopeFact,
+			revFact,
 			countText(matchCount, "match"),
 			countText(fileCount, "file"),
 			`searched ${filesSearched}`,
