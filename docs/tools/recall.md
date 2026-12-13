@@ -107,6 +107,7 @@ When no matches exist:
    - `hindsight.recallBudget = "mid"`
    - `hindsight.recallMaxTokens = 1024`
    - `hindsight.recallTypes = ["world", "experience"]`
+   - `hindsight.recallMinScores = {}` (optional score floors: `semantic`, `keyword`, `reranker`, `final`; empty/unset omits `min_scores`. Enabling a floor forwards `min_scores` without a compatibility fallback and requires a Hindsight server that supports `min_scores` — confirmed on 1.3.1; older servers that reject it will fail recall.)
    - `hindsight.recallTimeoutMs = 30_000`
 - Mnemopi recall settings:
    - `mnemopi.recallLimit = 8` (runtime-clamped to at least 1)

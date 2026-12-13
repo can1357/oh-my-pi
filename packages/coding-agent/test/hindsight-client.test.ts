@@ -39,3 +39,22 @@ it.each([
 		expect(offsets).toEqual([...expectedOffsets]);
 	},
 );
+
+it("serializes configured recall score floors including explicit zero as min_scores and omits when unset", async () => {
+	const bodies: string[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((_input, init) => {
+			bodies.push(String(init?.body ?? ""));
+			return Response.json({});
+		}),
+	);
+
+	await client().recall("omp", "What did we decide?", { minScores: { final: 0, reranker: 0.2 } });
+	await client().recall("omp", "What did we decide?");
+
+	expect(JSON.parse(bodies[0] ?? "{}")).toMatchObject({
+		query: "What did we decide?",
+		min_scores: { final: 0, reranker: 0.2 },
+	});
+	expect(JSON.parse(bodies[1] ?? "{}")).not.toHaveProperty("min_scores");
+});
