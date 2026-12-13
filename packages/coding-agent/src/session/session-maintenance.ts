@@ -66,7 +66,6 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
@@ -636,6 +635,8 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
+	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
 	resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void;
 	resetPlanReference(): void;
@@ -4870,6 +4871,10 @@ export class SessionMaintenance {
 			// inside compact() via resolveCompactionEffort so unsupported-effort models
 			// (xai-oauth/grok-build) don't trip requireSupportedEffort.
 			thinkingLevel: this.#host.thinkingLevel(),
+			...this.#host.conversationReasoningPolicy(candidate),
+			liveEffort: modelsAreEqual(candidate, this.#host.model())
+				? { effort: this.#host.agent.state.thinkingLevel }
+				: undefined,
 			tools: this.#host.agent.state.tools,
 			sessionId: this.#host.sessionId(),
 			// Explicit cache keys only (never a sessionId fallback): V2
@@ -7425,9 +7430,17 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
-									// The default transport, wrapped so every provider attempt is journaled.
+									// The session's side transport, as manual compaction uses: the live turns'
+									// per-request settings (thinking budgets, Kimi format, offline mode, credential
+									// redaction), so a native request re-issuing the turn matches its cached prefix.
+									// Wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
+										const stream = await this.#host.sideStreamFn(
+											requestModel,
+											requestContext,
+											requestOptions,
+										);
+										const message = await stream.result();
 										journal?.(message);
 										return message;
 									},

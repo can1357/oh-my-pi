@@ -113,6 +113,7 @@ import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
 import {
 	createCodexProviderSessionState,
 	getCodexProviderSessionState,
+	peekCodexProviderSessionState,
 	resetCodexWebSocketAppendState,
 } from "./openai-codex-state";
 export { setCodexAttestationProvider } from "./openai-codex-attestation";
@@ -1505,6 +1506,9 @@ function applyCodexStableEffort(
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
 		options?.forkEffortControls,
+		options?.parentProviderSessionState
+			? peekCodexProviderSessionState(options.parentProviderSessionState)?.effortControls
+			: providerState.effortControls,
 	);
 	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {

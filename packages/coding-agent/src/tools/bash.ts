@@ -642,8 +642,6 @@ interface ManagedBashJobHandle {
 	notices: readonly string[];
 	/** Hand the call's card to the job: later frames carry `details.async` and the last one settles it. */
 	background: () => void;
-	/** Text the run wrote to `out://` while the call was in the foreground, oldest first. */
-	replies: readonly string[];
 	/** Tool command dispatches of the run so far, in invocation order. */
 	toolCommands: () => ToolCommandDispatch[];
 }
@@ -720,7 +718,7 @@ class TerminalSnapshotDecoder {
 }
 
 /**
- * Records handler answers to a command's URL writes (`> proc://<id>/kill`, `> out://`) as
+ * Records handler answers to a command's URL writes (`> proc://<id>/kill`) as
  * result notices: the shell itself shows only an errno for a refused write.
  */
 function noticeUrlWrites(notices: string[]): (report: UrlWriteReport) => void {
@@ -1192,8 +1190,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	/**
 	 * URL filesystem for one embedded-shell run: this session's context, cancelled by the run's own
-	 * signal. Without `onReply`/`onWrite` the run's writes to `out://` and other handler-written URLs
-	 * are refused.
+	 * signal. Without `onWrite` the run's writes to handler-written URLs are refused.
 	 */
 	#urlFilesystem(
 		signal: AbortSignal | undefined,
@@ -1442,8 +1439,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			requestedTimeoutSec?: number;
 			notices?: readonly string[];
 			wallTimeMs?: number;
-			/** Text the run wrote to `out://`. */
-			replies?: readonly string[];
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
 			/** Tool command dispatches of the run, in invocation order. */
@@ -1518,7 +1513,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			details.exitCode = exitCode;
 		}
 		if (outputIncomplete) details.outputIncomplete = true;
-		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
@@ -1633,7 +1627,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices?: readonly string[];
 			/** Why the call left the foreground early; see {@link formatBackgroundNotice}. */
 			reason?: string;
-			replies?: readonly string[];
 			trace?: ShellTrace;
 			toolCommands?: readonly ToolCommandDispatch[];
 		} = {},
@@ -1643,7 +1636,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 		const trace = options.trace && persistedShellTrace(options.trace);
 		if (trace) details.trace = trace;
-		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (timeoutSec === undefined) {
 			details.timeoutDisabled = true;
@@ -1732,33 +1724,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let backgrounded = false;
 		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
 		const notices = [...(options.notices ?? [])];
-		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
 		let liveTrace: ShellTrace | undefined;
-		// While the call waits on the run, every frame of its card carries the replies so far and the
-		// transcript draws the new ones. A backgrounded job's frames carry none: the call's result already did.
 		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
-		const withReplies = (details: BashProgressDetails): BashProgressDetails => {
+		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
 			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
-			const withCommands = {
+			return {
 				...withTrace,
 				...toolCommandRecorder.details(),
 				...(withTrace.access === undefined ? access.access(toolCommandRecorder.list()) : {}),
 			};
-			return !backgrounded && replies.length > 0 ? { ...withCommands, replies: [...replies] } : withCommands;
-		};
-		// Replies reach the user only while the call waits on the run: once it returns, nothing draws them.
-		const onReply = (text: string): void => {
-			if (backgrounded) {
-				throw new ToolError("out:// replies reach the user only while the command runs in the foreground.");
-			}
-			replies.push(text);
-			options.onUpdate?.({
-				content: [{ type: "text", text: latestText }],
-				details: withReplies(latestProgressDetails ?? {}),
-			});
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
 		// run while the call still waits on it; once backgrounded the run just waits for the user.
@@ -1792,7 +1769,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withReplies(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
 					});
 					await reported;
 				};
@@ -1853,7 +1830,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							runSignal,
 							{
 								tier: options.approvalTier,
-								onReply,
 								onWrite: noticeUrlWrites(notices),
 								toolCallId: options.toolCallId,
 							},
@@ -1921,7 +1897,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						requestedTimeoutSec: options.requestedTimeoutSec,
 						notices,
 						wallTimeMs,
-						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
 						toolCommands: toolCommandRecorder.list(),
 						access,
@@ -1997,7 +1972,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			background: () => {
 				backgrounded = true;
 			},
-			replies,
 			toolCommands: () => toolCommandRecorder.list(),
 		};
 	}
@@ -2388,7 +2362,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
 				reason,
-				replies: job.replies,
 				trace: job.getLatestTrace(),
 				toolCommands: job.toolCommands(),
 			});
@@ -2724,8 +2697,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
 		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
 		const commandSignal = toolCommandSignal(signal);
-		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
-		const replies: string[] = [];
+		// Each frame of the card repeats the latest preview.
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
@@ -2735,7 +2707,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
-							...(replies.length > 0 ? { replies: [...replies] } : {}),
 							...(trace ? { trace } : {}),
 							...toolCommandRecorder.details(),
 							...access.access(toolCommandRecorder.list()),
@@ -2782,10 +2753,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						signal,
 						{
 							tier: approvalTier,
-							onReply: text => {
-								replies.push(text);
-								emitFrame?.();
-							},
 							onWrite: noticeUrlWrites(pendingNotices),
 							toolCallId,
 						},
@@ -2850,7 +2817,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			requestedTimeoutSec,
 			notices: pendingNotices,
 			wallTimeMs,
-			replies,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
 			sanitizeOutput,
