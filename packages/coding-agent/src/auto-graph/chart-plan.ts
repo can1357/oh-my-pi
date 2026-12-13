@@ -590,13 +590,19 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 		(kind === "month" || kind === "quarter" || kind === "half") &&
 		!measures.some(column => STEP_YEAR.test(column.header));
 	const forward = backs === 0 || (yearless && backs === 1 && positions.at(-1)! <= positions[0]!);
-	// Each row draws its whole line: a row with fewer than two numbers would drop out of the chart with its notes,
-	// and an `a–b` interval has no one point on it.
+	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, and every
+	// cell is blank or a plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`
+	// or a note beside the number would vanish from the line, where the table's other charts show them.
 	const whole = rows.every(row => {
 		const cells = measures.map(column => column.cells[row]);
 		return (
 			cells.filter(isNumber).length >= 2 &&
-			cells.every(cell => !isNumber(cell) || (cell.upper === undefined && sameChartUnit(cell, first)))
+			cells.every(
+				cell =>
+					!cell ||
+					cell.kind === "missing" ||
+					(isNumber(cell) && cell.fit === "pure" && sameChartUnit(cell, first)),
+			)
 		);
 	});
 	return run && forward && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD

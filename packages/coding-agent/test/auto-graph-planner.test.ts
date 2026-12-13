@@ -108,7 +108,7 @@ describe("local guess", () => {
 		expect(lines(header, latency)).toBe(false);
 	});
 
-	it("keeps period tables with an interval or a mostly missing row in their previous chart", () => {
+	it("keeps period tables whose cells hold more than a line shows in their previous chart", () => {
 		const lines = (rows: string[][]) => {
 			const plan = planChart(analyzeTable(["Product", "Q1", "Q2", "Q3", "Q4"], rows));
 			return plan?.kind === "line" && plan.transpose;
@@ -120,7 +120,10 @@ describe("local guess", () => {
 		];
 		expect(lines([["North", "60", "50", "40", "10–100"], ...products])).toBe(false);
 		expect(lines([...products, ["Flaky", "80", "TIMEOUT", "TIMEOUT", "TIMEOUT"]])).toBe(false);
+		expect(lines([...products, ["Flaky", "80", "90", "TIMEOUT", "TIMEOUT"]])).toBe(false);
+		expect(lines([["North", "60", "50 ± 30", "40", "45"], ...products])).toBe(false);
 		expect(lines(products)).toBe(true);
+		expect(lines([...products, ["Late", "n/a", "45", "50", "55"]])).toBe(true);
 	});
 
 	it("draws period lines only through cells of one unit and steps of one kind", () => {
