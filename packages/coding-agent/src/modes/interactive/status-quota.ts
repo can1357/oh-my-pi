@@ -8,6 +8,7 @@
  * and untiered groups outrank tiered ones.
  */
 import { resolveUsedFraction, RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import { remainingPercentFromUsed } from "../controllers/usage-column-layout";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusAccountQuota, StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -237,7 +238,7 @@ function accountQuotasOf(
 		if (usedFractions.length === 0) continue;
 		const worstUsed = Math.max(...usedFractions);
 		const usedPercent = Math.max(0, Math.round(worstUsed * 100));
-		const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - worstUsed) * 100)));
+		const remainingPercent = remainingPercentFromUsed(worstUsed);
 		const exhausted = matchingLimits.some(limit => limit.status === "exhausted") || worstUsed >= 1;
 		const resetTimes = matchingLimits
 			.map(limit => limit.window?.resetsAt)

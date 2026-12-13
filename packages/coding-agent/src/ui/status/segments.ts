@@ -578,9 +578,9 @@ function formatStatusAccountLabel(
 			return peerAt > 0 && peerClean.slice(0, peerAt) === local;
 		});
 		const short = hasDuplicateLocal ? clean : local;
-		return short.length > 16 ? `${short.slice(0, 15)}…` : short;
+		return truncateToWidth(short, 16);
 	}
-	return clean.length > 12 ? `${clean.slice(0, 11)}…` : clean;
+	return truncateToWidth(clean, 12);
 }
 
 function appendResetCreditsGroup(

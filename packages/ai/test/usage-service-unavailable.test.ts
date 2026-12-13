@@ -131,6 +131,40 @@ describe("UsageService unavailableDetail (#22437)", () => {
 		reopenStore.deleteCachePrefix("usage_cache:");
 		const recovered = await second.usage.reports({ provider: "google-ai-ultra" });
 		expect(recovered).toHaveLength(1);
-		expect(second.usage.unavailableDetail?.("google-ai-ultra", row!.id)).toBeUndefined();
+		expect(second.usage.unavailableDetail("google-ai-ultra", row!.id)).toBeUndefined();
+	});
+
+	it("propagates unavailableDetail from a broker-backed store hook", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ultra-broker-unavailable-"));
+		tempDirs.add(dir);
+		const baseStore = new SqliteAuthCredentialStore(new Database(path.join(dir, "auth.db")));
+		const brokerDetail = {
+			code: "empty-payload" as const,
+			httpStatus: 200,
+			reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+		};
+		let rowId = -1;
+		const brokerStore = Object.assign(baseStore, {
+			fetchUsageReports: async () => [],
+			getUsageReport: async () => null,
+			getUsageUnavailableDetail: (provider: string, credentialId: number) =>
+				provider === "google-ai-ultra" && credentialId === rowId ? brokerDetail : undefined,
+		});
+		const storage = new AuthStorage(brokerStore, {
+			usageProviderResolver: provider => (provider === "google-ai-ultra" ? googleAiUltraUsageProvider : undefined),
+		});
+		liveStorages.add(storage);
+		await storage.credentials.set("google-ai-ultra", {
+			type: "oauth",
+			access: "ya29.broker",
+			refresh: "refresh-broker",
+			expires: Date.now() + 3_600_000,
+			email: "broker@example.com",
+			accountId: "ultra-broker-1",
+		});
+		rowId = storage.credentials.list("google-ai-ultra")[0]!.id;
+		const reports = await storage.usage.reports({ provider: "google-ai-ultra" });
+		expect(reports).toEqual([]);
+		expect(storage.usage.unavailableDetail("google-ai-ultra", rowId)).toEqual(brokerDetail);
 	});
 });

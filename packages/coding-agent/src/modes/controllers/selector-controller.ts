@@ -92,7 +92,6 @@ import {
 	accountIdentityLabel,
 	collectStoredAccounts,
 	collectUnreportedAccounts,
-	formatUsageUnavailableReason,
 	selectReportableAccounts,
 	usageAuthRejectedHint,
 } from "../../slash-commands/helpers/usage-accounts";
@@ -597,11 +596,11 @@ export class SelectorController {
 			);
 			const unavailableAccounts = collectUnreportedAccounts(reports, accounts).map(account => {
 				const rejectedHint = usageAuthRejectedHint(account);
-				const reason = rejectedHint ?? formatUsageUnavailableReason(account.usageUnavailable);
 				const detail = rejectedHint ? undefined : account.usageUnavailable;
 				return {
 					provider: account.provider,
-					label: [accountIdentityLabel(account), reason].filter(Boolean).join(" — "),
+					label: accountIdentityLabel(account),
+					...(rejectedHint ? { reason: rejectedHint } : {}),
 					...(detail ? { detail } : {}),
 				};
 			});

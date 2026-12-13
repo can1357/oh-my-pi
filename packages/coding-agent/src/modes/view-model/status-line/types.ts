@@ -5,7 +5,7 @@ import type {
 	StatusLinePreset,
 	StatusLineSegmentId,
 	StatusLineSeparatorStyle,
-	UsageAccountLabelMode,
+	UsageSegmentSchemaOptions,
 } from "../../../config/status-line-schema";
 
 /** Context-window occupancy shown by the status line and exposed to extensions. */
@@ -41,12 +41,7 @@ export interface StatusLineSegmentOptions {
 	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
 	/** `showResetCredits: false` drops the saved-reset badge (`✦ 2 exp 12d 5h`), keeping the quota windows. */
-	usage?: {
-		showResetCredits?: boolean;
-		multiAccount?: boolean;
-		maxAccounts?: number;
-		accountLabel?: UsageAccountLabelMode;
-	};
+	usage?: UsageSegmentSchemaOptions;
 }
 
 export interface StatusLineSettings {

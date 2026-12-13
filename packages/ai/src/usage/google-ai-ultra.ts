@@ -70,9 +70,9 @@ async function fetchGoogleAiUltraUsage(params: UsageFetchParams, ctx: UsageFetch
 		}
 		if (!isRecord(body)) {
 			ctx.onUnavailable?.({
-				code: "empty-payload",
+				code: "parse-error",
 				httpStatus: response.status,
-				reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+				reason: "Unexpected quota payload shape",
 			});
 			return null;
 		}

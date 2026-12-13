@@ -4,6 +4,7 @@ import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { collectUnreportedAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -279,4 +280,34 @@ describe("SelectorController.showUsageDashboard auth-rejection deduplication", (
 			model.close();
 		},
 	);
+
+	it("does not report an account as unavailable when a lastGood report is still served after a transient failure", () => {
+		const reports: UsageReport[] = [
+			{
+				provider: "openai-codex",
+				fetchedAt: Date.now(),
+				limits: [
+					{
+						id: "primary",
+						label: "5-hour",
+						scope: { provider: "openai-codex", accountId: "acct-1", windowId: "5h" },
+						window: { id: "5h", label: "5-hour" },
+						amount: { used: 30, limit: 100, usedFraction: 0.3, unit: "percent" },
+						status: "ok",
+					},
+				],
+				metadata: { email: "alice@example.com", accountId: "acct-1" },
+			},
+		];
+		const accounts = [
+			{
+				provider: "openai-codex",
+				type: "oauth" as const,
+				email: "alice@example.com",
+				accountId: "acct-1",
+				usageUnavailable: { code: "network-error" as const, reason: "ECONNRESET" },
+			},
+		];
+		expect(collectUnreportedAccounts(reports, accounts)).toEqual([]);
+	});
 });

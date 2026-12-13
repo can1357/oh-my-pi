@@ -25,7 +25,7 @@ import {
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
-import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
+import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport, UsageUnavailableDetail } from "../usage";
 import { raceSignal } from "../auth/abort";
 import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
@@ -223,6 +223,7 @@ interface UsageCacheEntry {
 	 * outages don't turn every ranking pass into a broker retry storm.
 	 */
 	reports: UsageReport[] | null;
+	unavailableDetails?: Record<string, UsageUnavailableDetail>;
 	fetchedAt: number;
 }
 
@@ -1450,6 +1451,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * The broker caches each credential independently; the short client TTL
 	 * also folds sequential consumers into one broker round-trip.
 	 */
+	getUsageUnavailableDetail(provider: Provider, credentialId: number): UsageUnavailableDetail | undefined {
+		const now = Date.now();
+		const key = `${provider}:${credentialId}`;
+		const scoped = this.#usageCache.get(provider);
+		if (scoped && now - scoped.fetchedAt < USAGE_CACHE_TTL_MS && scoped.unavailableDetails?.[key]) {
+			return scoped.unavailableDetails[key];
+		}
+		const aggregate = this.#usageCache.get(undefined);
+		if (aggregate && now - aggregate.fetchedAt < USAGE_CACHE_TTL_MS && aggregate.unavailableDetails?.[key]) {
+			return aggregate.unavailableDetails[key];
+		}
+		return undefined;
+	}
+
 	async getUsageReport(
 		provider: Provider,
 		credential: OAuthCredential,
@@ -1606,7 +1621,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// Keep it scoped locally; a scoped response is never an aggregate cache.
 				const reports =
 					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
-				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
+				this.#usageCache.set(provider, {
+					reports,
+					...(body.unavailableDetails ? { unavailableDetails: body.unavailableDetails } : {}),
+					fetchedAt: Date.now(),
+				});
 				return reports;
 			})
 			.catch(error => {

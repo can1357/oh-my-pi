@@ -299,6 +299,12 @@ const arkUsageReportSchema = type({
 	"raw?": "unknown",
 });
 
+const usageUnavailableDetailSchema = type({
+	code: "'empty-payload' | 'http-error' | 'network-error' | 'auth-rejected' | 'parse-error' | 'unsupported'",
+	"httpStatus?": "number",
+	reason: "string",
+});
+
 /**
  * Broker `/v1/usage` response. Reports are full {@link UsageReport}s minus the
  * heavy provider-specific `raw` field (the server strips it before send) — we
@@ -308,6 +314,7 @@ const arkUsageReportSchema = type({
 export const usageResponseSchema: Type<UsageResponse, unknown> = type({
 	generatedAt: "number",
 	reports: arkUsageReportSchema.array(),
+	"unavailableDetails?": { "[string]": usageUnavailableDetailSchema },
 });
 
 const usageHistoryEntrySchema = type({

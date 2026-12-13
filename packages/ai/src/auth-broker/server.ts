@@ -14,6 +14,7 @@ import { type Type, type } from "@oh-my-pi/omptype";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
+import type { UsageUnavailableDetail } from "../usage";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
@@ -904,8 +905,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							const { raw: _raw, ...rest } = report;
 							trimmed.push(rest);
 						}
+						const unavailableDetails: Record<string, UsageUnavailableDetail> = {};
+						for (const entry of opts.storage.credentials.snapshot().credentials) {
+							if (provider && entry.provider !== provider) continue;
+							if (authPolicyFor(entry.provider)?.deviceBound) continue;
+							const detail = opts.storage.usage.unavailableDetail(entry.provider, entry.id);
+							if (detail) unavailableDetails[`${entry.provider}:${entry.id}`] = detail;
+						}
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
-						return json(200, { generatedAt: Date.now(), reports: trimmed });
+						return json(200, {
+							generatedAt: Date.now(),
+							reports: trimmed,
+							...(Object.keys(unavailableDetails).length > 0 ? { unavailableDetails } : {}),
+						});
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });

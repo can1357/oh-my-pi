@@ -295,7 +295,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		},
 		"usage.authRejection": (storage, provider, credentialId) => storage.usage.authRejection(provider, credentialId),
 		"usage.unavailableDetail": (storage, provider, credentialId) =>
-			storage.usage.unavailableDetail?.(provider, credentialId),
+			storage.usage.unavailableDetail(provider, credentialId),
 		"usage.reportingModelIds": (storage, provider, modelIds, reports) =>
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>

@@ -1079,7 +1079,7 @@ The `usage` segment (included in `full` and `nerd`, or add it to either segment 
 
 The segment stays hidden when there is nothing it can display. Local llama.cpp does not supply an account quota report, and GitHub Copilot's monthly billing figures are not shown in the status line. Use `/usage` to see the Copilot figures available for your account.
 
-When the account has saved resets, `usage` also shows a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. A usage-limit refusal with a retry-after can show how many stored accounts are blocked for the active model and when the first becomes available: `limited 1/2 (10h 42m)`.
+When the account has saved resets, `usage` also shows a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. A usage-limit refusal with a retry-after can show how many stored accounts are blocked for the active model and when the first becomes available: `limited 1/2 (10h 42m)`. Set `statusLine.segmentOptions.usage.multiAccount: true` to show per-account remaining percentages when multiple accounts report for the active provider (`*acct1:82% acct2:45% +1`); `maxAccounts` caps the inline count (default `3`, `0` shows only `+N`) and `accountLabel` selects `short` (default), `email`, or `index`.
 
 The `pi` segment tags the brand with the active named profile (`π-work`; see [Profiles](config-usage.md#profiles)). Set `statusLine.segmentOptions.pi.showProfile: false` to hide the tag.
 

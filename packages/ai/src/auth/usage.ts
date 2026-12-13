@@ -134,18 +134,20 @@ type UncachedUsageOutcome =
 	| { readonly report: UsageReport; readonly status?: never; readonly detail?: never }
 	| { readonly report?: never; readonly status: 401 | 403 | null; readonly detail?: UsageUnavailableDetail };
 
-const USAGE_UNAVAILABLE_CODES = new Set<UsageUnavailableCode>([
-	"empty-payload",
-	"http-error",
-	"network-error",
-	"auth-rejected",
-	"parse-error",
-	"unsupported",
-]);
+function isUsageUnavailableCode(value: unknown): value is UsageUnavailableCode {
+	return (
+		value === "empty-payload" ||
+		value === "http-error" ||
+		value === "network-error" ||
+		value === "auth-rejected" ||
+		value === "parse-error" ||
+		value === "unsupported"
+	);
+}
 
 function isUsageUnavailableDetail(value: unknown): value is UsageUnavailableDetail {
 	if (!isRecord(value)) return false;
-	if (typeof value.code !== "string" || !USAGE_UNAVAILABLE_CODES.has(value.code as UsageUnavailableCode)) return false;
+	if (!isUsageUnavailableCode(value.code)) return false;
 	if (value.httpStatus !== undefined && typeof value.httpStatus !== "number") return false;
 	return typeof value.reason === "string";
 }
@@ -217,10 +219,14 @@ export class UsageService implements UsageApi {
 
 	unavailableDetail(provider: Provider, credentialId: number): UsageUnavailableDetail | undefined {
 		const key = this.#rowFailureKeys.get(`${provider}:${credentialId}`);
-		if (!key) return undefined;
-		const failure = this.#deps.cache.get<CachedFailureValue>(key);
-		if (!failure || failure.expiresAt <= Date.now()) return undefined;
-		return parseCachedFailureValue(failure.value).detail;
+		if (key) {
+			const failure = this.#deps.cache.get<CachedFailureValue>(key);
+			if (failure && failure.expiresAt > Date.now()) {
+				const detail = parseCachedFailureValue(failure.value).detail;
+				if (detail) return detail;
+			}
+		}
+		return this.#deps.store.getUsageUnavailableDetail?.(provider, credentialId);
 	}
 
 	/** Whether OAuth usage can be fetched via a provider or the store hook. */

@@ -57,7 +57,7 @@ export function formatUsageUnavailableReason(detail: UsageUnavailableDetail | un
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
 	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
-		const usageUnavailable = authStorage.usage.unavailableDetail?.(provider, id);
+		const usageUnavailable = authStorage.usage.unavailableDetail(provider, id);
 		return {
 			provider,
 			type: credential.type,
@@ -140,12 +140,7 @@ export function collectUnreportedAccounts(
 	}
 	return accounts.filter(account => {
 		const providerReports = byProvider.get(account.provider) ?? [];
-		if (
-			account.usageAuthRejected !== undefined ||
-			account.usageUnavailable !== undefined ||
-			providerReports.length === 0
-		)
-			return true;
+		if (account.usageAuthRejected !== undefined || providerReports.length === 0) return true;
 		if (account.type === "api_key") return false;
 		// Org-decisive attribution when EITHER side carries an org (Anthropic
 		// multi-subscription): two orgs share every other identifier, so an

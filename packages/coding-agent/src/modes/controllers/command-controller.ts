@@ -14,7 +14,6 @@ import {
 	resolveUsedFraction,
 	type UsageLimit,
 	type UsageReport,
-	type UsageUnavailableDetail,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
 import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
@@ -2848,7 +2847,7 @@ export function renderUsageReports(
 	availableWidth: number,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
-	unavailableAccounts: readonly (UnavailableUsageAccount & { detail?: UsageUnavailableDetail })[] = [],
+	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
 ): string {
 	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];
@@ -2954,14 +2953,11 @@ export function renderUsageReports(
 		for (const account of unavailableAccounts) {
 			if (account.provider !== provider) continue;
 			const label = replaceTabs(sanitizeText(account.label.replace(/[\r\n]+/g, " ")));
-			const detailText = formatUsageUnavailableReason(account.detail);
-			if (detailText && label.endsWith(` — ${detailText}`)) {
-				lines.push(`  ${uiTheme.fg("dim", truncateToWidth(label, availableWidth - 2))}`);
-				continue;
-			}
 			const reasonText =
-				detailText ?? (provider === "google-ai-ultra" ? usageUnavailable(provider) : "usage unavailable");
-			const status = ` — ${reasonText}`;
+				account.reason ??
+				formatUsageUnavailableReason(account.detail) ??
+				(provider === "google-ai-ultra" ? usageUnavailable(provider) : "usage unavailable");
+			const status = ` — ${replaceTabs(sanitizeText(reasonText.replace(/[\r\n]+/g, " ")))}`;
 			const boundedLabel = truncateToWidth(label, Math.max(0, availableWidth - 2 - visibleWidth(status)));
 			lines.push(`  ${uiTheme.fg("dim", truncateToWidth(`${boundedLabel}${status}`, availableWidth - 2))}`);
 		}

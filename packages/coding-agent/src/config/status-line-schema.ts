@@ -63,9 +63,7 @@ export const STATUS_LINE_SEPARATOR_VALUES = [
 
 export type StatusLineSeparatorStyle = (typeof STATUS_LINE_SEPARATOR_VALUES)[number];
 
-export const USAGE_ACCOUNT_LABEL_VALUES = ["short", "email", "index"] as const;
-
-export type UsageAccountLabelMode = (typeof USAGE_ACCOUNT_LABEL_VALUES)[number];
+export type UsageAccountLabelMode = "short" | "email" | "index";
 
 export interface UsageSegmentSchemaOptions {
 	showResetCredits?: boolean;

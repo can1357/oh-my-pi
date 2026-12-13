@@ -11,6 +11,18 @@ export interface UsageColumnChunk<T> {
 	readonly columnWidth: number;
 }
 
+/** Clamped integer remaining percentage (`0..100`) from a used fraction (`0..1`). */
+export function remainingPercentFromUsed(usedFraction: number): number {
+	return Math.max(0, Math.min(100, Math.round((1 - usedFraction) * 100)));
+}
+
+/** Clamped integer remaining percentage (`0..100`) for a usage limit, or `undefined` when unresolved. */
+export function remainingPercent(limit: UsageLimit): number | undefined {
+	const used = resolveUsedFraction(limit);
+	if (used === undefined || !Number.isFinite(used)) return undefined;
+	return remainingPercentFromUsed(used);
+}
+
 /**
  * Format an inline remaining-percentage tag for a single usage column (`"82% left"`
  * or compact `"82%"` when narrow). Returns `undefined` for limits without a
@@ -19,18 +31,16 @@ export interface UsageColumnChunk<T> {
  */
 export function formatRemainingPercentTag(limit: UsageLimit, columnWidth: number): string | undefined {
 	if (isUsedOnlyAbsoluteAmount(limit) || isRemainingOnlyAbsoluteAmount(limit)) return undefined;
-	const used = resolveUsedFraction(limit);
-	if (used === undefined || !Number.isFinite(used)) return undefined;
+	const remainingPct = remainingPercent(limit);
+	if (remainingPct === undefined) return undefined;
 	if (columnWidth < 9) return undefined;
-	const remainingPct = Math.max(0, Math.min(100, Math.round((1 - used) * 100)));
 	return columnWidth < READABLE_COLUMN_WIDTH_MIN ? `${remainingPct}%` : `${remainingPct}% left`;
 }
 
 /** Semantic theme color for an account's remaining percentage tag (`<=10%` error, `<=30%` warning, else success). */
 export function remainingPercentColor(limit: UsageLimit): "error" | "warning" | "success" {
-	const used = resolveUsedFraction(limit);
-	if (used === undefined || !Number.isFinite(used)) return "success";
-	const remainingPct = Math.max(0, Math.min(100, Math.round((1 - used) * 100)));
+	const remainingPct = remainingPercent(limit);
+	if (remainingPct === undefined) return "success";
 	if (isCriticalAllowance(limit) || remainingPct <= 10) return "error";
 	if (remainingPct <= 30) return "warning";
 	return "success";

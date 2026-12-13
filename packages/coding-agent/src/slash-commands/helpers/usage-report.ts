@@ -1,4 +1,5 @@
 import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
+import { remainingPercent } from "../../modes/controllers/usage-column-layout";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
@@ -147,10 +148,7 @@ function renderUsageReports(
 				const allowance = formatAllowance(limit);
 				const title = formatLimitTitle(limit);
 				const usedFraction = resolveUsedFraction(limit);
-				const remainingPct =
-					usedFraction !== undefined && Number.isFinite(usedFraction)
-						? Math.max(0, Math.min(100, Math.round((1 - usedFraction) * 100)))
-						: undefined;
+				const remainingPct = remainingPercent(limit);
 				const bar = renderAsciiBar(usedFraction, { showPercent: !allowance });
 				const barLine = remainingPct === undefined ? `  ${bar}` : `  ${bar} (${remainingPct}% left)`;
 				lines.push(

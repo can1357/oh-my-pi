@@ -8,6 +8,7 @@ import type {
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 	UsageReport,
+	UsageUnavailableDetail,
 } from "../usage";
 import type {
 	AuthCredential,
@@ -231,6 +232,8 @@ export interface CredentialUpstream {
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
+	/** Optional store hook returning the broker's active unavailable detail for a stored credential. */
+	getUsageUnavailableDetail?(provider: Provider, credentialId: number): UsageUnavailableDetail | undefined;
 	/**
 	 * Whether {@link getUsageReport}, {@link fetchUsageReports}, and
 	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
