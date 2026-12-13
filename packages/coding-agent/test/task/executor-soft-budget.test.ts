@@ -301,7 +301,7 @@ describe("runSubprocess soft request budget", () => {
 		["a free-running turn", false],
 	])("under %s, a sibling's result landing after the completing yield keeps the run delivered", async (_, forced) => {
 		// Key 1 reached the tool last and completed the pool, but key 2's slower `tool_result` hook
-		// delivers its open-batch result after it.
+		// delivers its non-completing result after it.
 		const fake = scoutSession((handle, index) => {
 			if (forced && index === 1) {
 				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));

@@ -1773,6 +1773,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let activeSession: AgentSession | null = null;
 	let completionProbeStarted = false;
 	let yieldCalled = false;
+	/** The yield that set {@link yieldCalled} completed a workpool batch. */
+	let yieldCompletedPool = false;
 	/**
 	 * Ids of yield calls announced (by their assistant message or their start) whose result has not
 	 * landed. A message can carry several, so the budget check stays deferred until the last one ends.
@@ -2261,10 +2263,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
 			const endsRun = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
-			// A sibling of the call that completed a workpool batch can deliver its open-batch result
-			// later (a slow `tool_result` hook): keep its data, but it does not reopen the ended run.
-			if (yieldCalled && !endsRun) return;
+			// A sibling of the call that completed a workpool batch can deliver its own, non-completing
+			// result later (a slow `tool_result` hook): keep its data, but it does not reopen the batch.
+			// Any other section after a terminal yield still reopens the run, so reminders ask for a fresh one.
+			if (yieldCalled && yieldCompletedPool && !endsRun) return;
 			yieldCalled = endsRun;
+			yieldCompletedPool = endsRun && item?.complete === true;
 			yieldFailed = item?.status === "aborted";
 			if (yieldCalled) {
 				pendingYieldCalls.clear();
