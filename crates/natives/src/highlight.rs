@@ -909,11 +909,6 @@ mod tests {
 		assert_eq!(chunked, whole);
 	}
 
-	/// Regression (#15008): `pwsh` fences resolve to PowerShell and keep their
-	/// colors across lines: a command continued after `|` is not painted as a
-	/// string, text after a `{0:N2}` placeholder stays string, and a
-	/// C#-looking here-string body still parses (an unresolved embedded
-	/// grammar fails the line, which renders uncolored).
 	#[test]
 	fn highlights_bsv_files_and_fences() {
 		assert!(get_supported_languages().contains(&"BSV".to_string()));
@@ -926,7 +921,8 @@ interface BsvSmokeIfc;
 endinterface
 module mkBsvSmoke(BsvSmokeIfc);
   rule tick;
-    UInt#(8) value = 8'd42;
+    Bool active = True;
+    Maybe#(Bit#(8)) value = tagged Valid 8'd42;
     $display("tick", value); // ready
   endrule
 endmodule
@@ -935,12 +931,41 @@ endpackage
 		let out = highlight_code_impl(code, Some("bsv"), &test_colors());
 		assert!(out.contains("<k>package"), "package keyword lost highlighting: {out}");
 		assert!(out.contains("<k>rule"), "BSV rule keyword lost highlighting: {out}");
-		assert!(out.contains("<t>UInt"), "BSV type lost highlighting: {out}");
+		assert!(out.contains("<t>Maybe"), "BSV type lost highlighting: {out}");
+		assert!(out.contains("<n>True"), "BSV boolean literal lost highlighting: {out}");
+		assert!(out.contains("<n>Valid"), "tagged-union constructor lost highlighting: {out}");
+		assert!(out.contains("<f>tick"), "method name lost function highlighting: {out}");
 		assert!(out.contains("<n>8'd42"), "sized BSV literal lost highlighting: {out}");
 		assert!(out.contains("<s>tick"), "string lost highlighting: {out}");
 		assert!(out.contains("<c>// ready"), "line comment lost highlighting: {out}");
+
+		let markdown = r#"# BSV examples
+
+```bsv
+rule tick;
+  Bool active = True;
+endrule
+```
+
+```bluespec
+method Action alternate();
+endmethod
+```
+"#;
+		let fenced = highlight_code_impl(markdown, Some("markdown"), &test_colors());
+		assert!(fenced.contains("<k>rule"), "Markdown BSV fence lost keyword highlighting: {fenced}");
+		assert!(fenced.contains("<n>True"), "Markdown BSV fence lost literal highlighting: {fenced}");
+		assert!(
+			fenced.contains("<f>alternate"),
+			"Markdown Bluespec fence lost method highlighting: {fenced}"
+		);
 	}
 
+	/// Regression (#15008): `pwsh` fences resolve to PowerShell and keep their
+	/// colors across lines: a command continued after `|` is not painted as a
+	/// string, text after a `{0:N2}` placeholder stays string, and a
+	/// C#-looking here-string body still parses (an unresolved embedded
+	/// grammar fails the line, which renders uncolored).
 	#[test]
 	fn highlights_multiline_pwsh_fences() {
 		let code = "Get-ChildItem |\n  Where-Object { $_.Length -gt 1 }\n\"{0:N2} total\" -f \

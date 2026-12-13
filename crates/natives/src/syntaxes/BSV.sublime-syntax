@@ -15,9 +15,9 @@ contexts:
     - include: strings
     - include: package-declarations
     - include: declarations
-    - include: types
     - include: keywords
     - include: constants
+    - include: types
     - include: numbers
     - include: calls
     - include: operators
@@ -61,10 +61,14 @@ contexts:
         2: entity.name.namespace.bsv
 
   declarations:
-    - match: '\b(module|interface|function|method|rule|typeclass)\s+({{ident}})'
+    - match: '\b(module|interface|rule|typeclass)\s+({{ident}})'
       captures:
         1: keyword.declaration.bsv
         2: entity.name.type.bsv
+    - match: '\b(function|method)\s+(?:{{ident}}(?:#\([^)]*\))?\s+)?({{ident}})'
+      captures:
+        1: keyword.declaration.bsv
+        2: entity.name.function.bsv
     - match: '\b(typedef|type)\s+(struct|enum|union|tagged)\b'
       captures:
         1: keyword.declaration.bsv
@@ -79,13 +83,13 @@ contexts:
       scope: entity.name.type.bsv
 
   keywords:
-    - match: '\b(?:action|endaction|actionvalue|endactionvalue|ancestor|deriving|endinstance|let|matches|match|method|endmethod|par|endpar|powered_by|provisos|rule|endrule|rules|endrules|seq|endseq|schedule|typeclass|endtypeclass|clock|reset|noreset|no_reset|valueof|valueOf|clocked_by|reset_by|default_clock|default_reset|output_clock|output_reset|input_clock|input_reset|dependencies|determines|same_family|numeric|import|export|package|endpackage|module|endmodule|interface|endinterface|function|endfunction|typedef|struct|union|enum|tagged|primitive|endprimitive|instance|endinstance|return|type|end)\b'
+    - match: '\b(?:action|endaction|actionvalue|endactionvalue|ancestor|deriving|endinstance|let|matches|match|method|endmethod|par|endpar|powered_by|provisos|rule|endrule|rules|endrules|seq|endseq|schedule|typeclass|endtypeclass|clock|reset|noreset|no_reset|valueof|valueOf|clocked_by|reset_by|default_clock|default_reset|output_clock|output_reset|input_clock|input_reset|dependencies|determines|same_family|numeric|import|export|package|endpackage|module|endmodule|interface|endinterface|function|endfunction|typedef|struct|union|enum|tagged|primitive|endprimitive|instance|return|type|end)\b'
       scope: keyword.control.bsv
-    - match: '\b(?:if|else|case|casex|casez|endcase|for|while|repeat|forever|begin|end|break|continue|par|seq|return|default|let)\b'
+    - match: '\b(?:if|else|case|casex|casez|endcase|for|while|repeat|forever|begin|end|break|continue|default)\b'
       scope: keyword.control.flow.bsv
 
   constants:
-    - match: '\b(?:True|False|true|false|Invalid|Valid|tagged)\b'
+    - match: '\b(?:True|False|true|false|Invalid|Valid)\b'
       scope: constant.language.bsv
 
   numbers:
