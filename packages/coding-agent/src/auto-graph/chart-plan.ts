@@ -653,6 +653,16 @@ function stepRun(
 	const forward =
 		placed.length === positions.length &&
 		(backs === 0 || (yearless && backs === 1 && stepOrder(placed.at(-1)!, placed[0]!) <= 0));
+	// The lines space their steps evenly, so the steps must be: `2020 | 2021 | 2030 | 2031` would draw a steady rise
+	// as a surge. Calendar months and dates vary a little (28 to 31 days), so gaps within a quarter of each other
+	// pass; versions have no distance between them.
+	const gaps: number[] = [];
+	for (let at = 1; at < placed.length; at++) {
+		const from = placed[at - 1];
+		const to = placed[at];
+		if (typeof from === "number" && typeof to === "number") gaps.push(yearless ? (to - from + 12) % 12 : to - from);
+	}
+	const even = gaps.length === 0 || Math.max(...gaps) <= 1.25 * Math.min(...gaps);
 	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, none without
 	// a number beside it (a lone sample between blanks is a dot a long line may not draw), and every cell blank or a
 	// plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`, a bound (`<140`)
@@ -670,7 +680,7 @@ function stepRun(
 			)
 		);
 	});
-	return run && forward && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD
+	return run && forward && even && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD
 		? measures
 		: undefined;
 }

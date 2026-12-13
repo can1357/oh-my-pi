@@ -165,7 +165,11 @@ describe("local guess", () => {
 			["North", "100", "120", "200", "220"],
 			["South", "90", "110", "180", "200"],
 		];
-		expect(lines(["Region", "Q1 2025", "Q2 2025", "Q1 2026", "Q2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "Q3 2025", "Q4 2025", "Q1 2026", "Q2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "Q1 2025", "Q2 2025", "Q1 2026", "Q2 2026"], sales)).toBe(false);
+		expect(lines(["Region", "2020", "2021", "2030", "2031"], sales)).toBe(false);
+		const monthly = ["2026-01-01", "2026-02-01", "2026-03-01", "2026-04-01"];
+		expect(lines(["Region", ...monthly], sales)).toBe(true);
 		expect(lines(["Region", "March", "April", "May", "June"], sales)).toBe(true);
 		expect(lines(["Region", "Market 1", "Market 2", "Market 3", "Market 4"], sales)).toBe(false);
 		const yearOnYear = sales.map(([name, a, b, c, d]) => [name!, a!, c!, b!, d!]);
@@ -178,7 +182,7 @@ describe("local guess", () => {
 		const iso = ["2026-01-01 Revenue", "2026-01-02 Revenue", "2026-01-03 Revenue", "2026-01-04 Revenue"];
 		expect(lines(["Region", ...iso], sales)).toBe(true);
 		expect(lines(["Region", iso[0]!, iso[2]!, iso[1]!, iso[3]!], sales)).toBe(false);
-		const hours = ["00:00", "12:00", "18:00", "23:00"].map(time => `2026-01-01 ${time} Revenue`);
+		const hours = ["00:00", "06:00", "12:00", "18:00"].map(time => `2026-01-01 ${time} Revenue`);
 		expect(lines(["Region", ...hours], sales)).toBe(true);
 		expect(lines(["Region", hours[0]!, hours[2]!, hours[1]!, hours[3]!], sales)).toBe(false);
 		const versions = ["v19.6.0", "v19.6.1", "v19.6.2", "v19.6.10"];
