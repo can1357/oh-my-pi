@@ -6,6 +6,10 @@
 
 - Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options. ([#22727](https://github.com/can1357/oh-my-pi/pull/22727) by [@simonbunge](https://github.com/simonbunge))
 
+### Fixed
+
+- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
