@@ -310,4 +310,23 @@ describe("blob packs", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("reads a restored pack's whole sidecar once while later restores fill its holes", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const refs = Array.from({ length: 20 }, (_, i) => source.putPackedSync(Buffer.from(`record ${i}`))!);
+			const target = new BlobStore(path.join(dir, "target"));
+			// The last record first leaves every earlier one a hole to fill.
+			target.restorePackFrameSync(refs.at(-1)!, source.getPackFrameSync(refs.at(-1)!)!);
+			const reads = vi.spyOn(fs, "readFileSync");
+			for (const ref of refs.slice(0, -1)) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			const sidecarReads = reads.mock.calls.filter(([file]) => String(file).endsWith(".restored")).length;
+			expect(sidecarReads).toBeLessThanOrEqual(1);
+			for (const [i, ref] of refs.entries()) expect(target.getPackedSync(ref)?.toString()).toBe(`record ${i}`);
+		} finally {
+			vi.restoreAllMocks();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

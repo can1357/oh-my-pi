@@ -603,13 +603,12 @@ async function collectPackCandidates(blobDir: string): Promise<{ packs: PackCand
 }
 
 /**
- * Delete an unreferenced pack unless a writer used it after the scan. The sweep holds the pack's
- * lock, the one appends and restores take, so no restore checks or writes the pack (or its
- * restored-ranges sidecar) meanwhile; a pack whose lock is held is left for a later sweep. A writer
- * appends without creating the file, and refreshes the mtime of a pack whose record it reuses, so
- * the pack is moved to a staging name first: a write that landed before the move shows on the moved
- * file, which goes back; one after it finds the path gone and starts a new pack. The lock file
- * itself stays, since a waiting process may already hold it open. Returns whether the pack was deleted.
+ * Delete an unreferenced pack unless a writer used it after the scan ({@link reclaimStaged}: a writer
+ * appends without creating the file, and refreshes the mtime of a pack whose record it reuses). The
+ * sweep holds the pack's lock, the one appends and restores take, so no restore checks or writes the
+ * pack (or its restored-ranges sidecar) meanwhile; a pack whose lock is held is left for a later
+ * sweep. The lock file itself stays, since a waiting process may already hold it open. Returns
+ * whether the pack was deleted.
  */
 async function deletePackCandidate(
 	pack: PackCandidate,
@@ -619,19 +618,7 @@ async function deletePackCandidate(
 	const lock = tryAcquireFileLock(pack.path);
 	if (!lock) return false;
 	try {
-		const moved = blobStagingPath(pack.path);
-		try {
-			await fs.rename(pack.path, moved);
-		} catch (error) {
-			if (codeOf(error) !== "ENOENT") result.errors.push(`${pack.path}: ${errorMessage(error)}`);
-			return false;
-		}
-		const stat = await statIfPresent(moved);
-		if (stat && stat.mtimeMs > deleteBeforeMs) {
-			await restoreReusedBlob(moved, pack.path, result);
-			return false;
-		}
-		if (stat) await unlinkBlobFile(moved, result);
+		if (!(await reclaimStaged(pack.path, deleteBeforeMs, result))) return false;
 		// The restored-ranges sidecar describes this pack only; a restore recreating it starts a new one.
 		await fs.rm(`${pack.path}.restored`, { force: true });
 		return true;
@@ -683,13 +670,34 @@ async function unlinkBlobFile(file: string, result: BlobGcResult): Promise<void>
 }
 
 /**
- * Delete an unreferenced candidate unless a put reused its blob after the
- * candidate scan. `BlobStore.put` refreshes an old reused blob's mtime before
- * its new reference reaches a session file, and rewrites the blob when that
- * touch finds the path gone. The canonical file is therefore moved to a
- * staging name first: a touch that landed before the move shows on the moved
- * file, which goes back; one that lands after misses the path, so the put
- * writes the blob again. Returns whether the candidate was deleted.
+ * Delete `file` unless a writer used it after the candidate scan. Writers refresh an old reused
+ * file's mtime before their new reference reaches a session file, and write the file again (a blob)
+ * or move on (a pack) when that touch finds the path gone. The file is therefore moved to a staging
+ * name first: a touch that landed before the move shows on the moved file, which goes back; one that
+ * lands after misses the path. Returns false when the file was kept or could not be moved.
+ */
+async function reclaimStaged(file: string, deleteBeforeMs: number, result: BlobGcResult): Promise<boolean> {
+	const moved = blobStagingPath(file);
+	try {
+		await fs.rename(file, moved);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return true;
+		result.errors.push(`${file}: ${errorMessage(error)}`);
+		return false;
+	}
+	const stat = await statIfPresent(moved);
+	if (stat && stat.mtimeMs > deleteBeforeMs) {
+		await restoreReusedBlob(moved, file, result);
+		return false;
+	}
+	if (stat) await unlinkBlobFile(moved, result);
+	return true;
+}
+
+/**
+ * Delete an unreferenced candidate unless a put reused its blob after the candidate scan: the
+ * canonical file goes through {@link reclaimStaged}, then its typed sidecars. Returns whether the
+ * candidate was deleted.
  */
 async function deleteBlobCandidate(
 	candidate: BlobCandidate,
@@ -697,25 +705,10 @@ async function deleteBlobCandidate(
 	result: BlobGcResult,
 ): Promise<boolean> {
 	const canonical = candidate.paths.find(file => path.basename(file) === candidate.hash);
-	const files = candidate.paths.filter(file => file !== canonical);
-	if (canonical) {
-		const moved = blobStagingPath(canonical);
-		try {
-			await fs.rename(canonical, moved);
-		} catch (error) {
-			if (codeOf(error) !== "ENOENT") {
-				result.errors.push(`${canonical}: ${errorMessage(error)}`);
-				return false;
-			}
-		}
-		const stat = await statIfPresent(moved);
-		if (stat && stat.mtimeMs > deleteBeforeMs) {
-			await restoreReusedBlob(moved, canonical, result);
-			return false;
-		}
-		if (stat) files.unshift(moved);
+	if (canonical && !(await reclaimStaged(canonical, deleteBeforeMs, result))) return false;
+	for (const file of candidate.paths) {
+		if (file !== canonical) await unlinkBlobFile(file, result);
 	}
-	for (const file of files) await unlinkBlobFile(file, result);
 	return true;
 }
 

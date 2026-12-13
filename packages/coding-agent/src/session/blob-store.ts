@@ -294,7 +294,20 @@ interface RestoredExtents {
 /** Parsed sidecars by path, with the size and mtime they were parsed at; a sidecar only grows by appends. */
 const restoredExtentsCache = new Map<string, RestoredExtents & { size: number; mtimeMs: number }>();
 
-/** The restored records of a pack that restores created; undefined for a pack a writer filled. */
+function addRestoredExtents(into: RestoredExtents, text: string): void {
+	for (const line of text.split("\n")) {
+		const [offset, length] = line.split(" ").map(Number);
+		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) continue;
+		into.extents.push({ offset, length });
+		into.keys.add(`${offset} ${length}`);
+	}
+}
+
+/**
+ * The restored records of a pack that restores created; undefined for a pack a writer filled. A
+ * sidecar that grew since it was parsed has only its appended rows read; one that shrank (recreated
+ * with its pack) is parsed again.
+ */
 function readRestoredExtents(pack: string): RestoredExtents | undefined {
 	const sidecar = restoredExtentsPath(pack);
 	const stat = fs.statSync(sidecar, { throwIfNoEntry: false });
@@ -304,18 +317,23 @@ function readRestoredExtents(pack: string): RestoredExtents | undefined {
 	}
 	const cached = restoredExtentsCache.get(sidecar);
 	if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached;
-	const parsed = {
-		extents: [] as RestoredExtents["extents"],
-		keys: new Set<string>(),
-		size: stat.size,
-		mtimeMs: stat.mtimeMs,
-	};
-	for (const line of fs.readFileSync(sidecar, "utf8").split("\n")) {
-		const [offset, length] = line.split(" ").map(Number);
-		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) continue;
-		parsed.extents.push({ offset, length });
-		parsed.keys.add(`${offset} ${length}`);
+	if (cached && stat.size > cached.size) {
+		const appended = Buffer.alloc(stat.size - cached.size);
+		const fd = fs.openSync(sidecar, "r");
+		try {
+			addRestoredExtents(
+				cached,
+				appended.toString("utf8", 0, fs.readSync(fd, appended, 0, appended.length, cached.size)),
+			);
+		} finally {
+			fs.closeSync(fd);
+		}
+		cached.size = stat.size;
+		cached.mtimeMs = stat.mtimeMs;
+		return cached;
 	}
+	const parsed = { extents: [], keys: new Set<string>(), size: stat.size, mtimeMs: stat.mtimeMs };
+	addRestoredExtents(parsed, fs.readFileSync(sidecar, "utf8"));
 	restoredExtentsCache.set(sidecar, parsed);
 	return parsed;
 }
