@@ -97,17 +97,41 @@ export function getZeroRateLimitHeader(headers: HeadersLike): string | undefined
 	return undefined;
 }
 
-/** Response headers on `error`, or on the nearest cause that has them. A repeated cause stops the walk. */
+function readErrorField(value: object, key: string): unknown {
+	try {
+		return Reflect.get(value, key);
+	} catch {
+		return undefined;
+	}
+}
+
+function readableHeaders(value: unknown): HeadersLike {
+	try {
+		return extractHeaders(value);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Response headers on `error`, or on the nearest cause that has them. A repeated cause stops the walk.
+ * A throwing accessor is treated as absent so inspection cannot reject the caller.
+ */
 export function getHeadersFromError(error: unknown): HeadersLike {
 	const seen = new Set<object>();
-	let current = error;
+	let current: unknown = error;
 	while (current && typeof current === "object") {
 		if (seen.has(current)) return undefined;
 		seen.add(current);
-		const record = current as { headers?: unknown; response?: { headers?: unknown }; cause?: unknown };
-		const direct = extractHeaders(record.headers) ?? extractHeaders(record.response?.headers);
+		let direct = readableHeaders(readErrorField(current, "headers"));
+		if (!direct) {
+			const response = readErrorField(current, "response");
+			const responseHeaders =
+				response !== null && typeof response === "object" ? readErrorField(response, "headers") : undefined;
+			direct = readableHeaders(responseHeaders);
+		}
 		if (direct) return direct;
-		current = record.cause;
+		current = readErrorField(current, "cause");
 	}
 	return undefined;
 }

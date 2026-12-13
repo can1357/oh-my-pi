@@ -51,17 +51,8 @@ function hasFinalResult(
 
 function providerErrorFromSettledMessage(message: AssistantMessage): unknown {
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
-	if (message.errorStatus !== undefined) {
-		return { status: message.errorStatus };
-	}
-	if (message.errorId !== undefined && message.errorId >= 100 && message.errorId <= 599) {
-		return { status: message.errorId };
-	}
-	if (message.stopReason === "error" && message.errorMessage) {
-		const inferred = AIError.status({ message: message.errorMessage });
-		if (inferred !== undefined) return { status: inferred };
-	}
-	return undefined;
+	const httpStatus = AIError.statusFromAssistantError(message, { rawId: true, skipAbortedMessage: true });
+	return httpStatus === undefined ? undefined : { status: httpStatus };
 }
 
 /**

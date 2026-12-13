@@ -632,6 +632,26 @@ function statusInternal(error: unknown, depth: number): number | undefined {
 	return undefined;
 }
 
+/**
+ * HTTP status on an assistant error: explicit `errorStatus`, else a status named in `errorMessage`.
+ * `rawId` also accepts a raw 100-599 `errorId`. `skipAbortedMessage` keeps a cancellation label such as
+ * "Stopped after HTTP 404" from becoming a status.
+ */
+export function statusFromAssistantError(
+	message: Pick<AssistantMessage, "errorStatus" | "errorId" | "errorMessage" | "stopReason">,
+	opts?: { rawId?: boolean; skipAbortedMessage?: boolean },
+): number | undefined {
+	if (message.errorStatus !== undefined) return message.errorStatus;
+	if (opts?.rawId === true) {
+		const rawId = message.errorId;
+		if (typeof rawId === "number" && rawId >= 100 && rawId <= 599) return rawId;
+	}
+	if (!message.errorMessage || (opts?.skipAbortedMessage === true && message.stopReason === "aborted")) {
+		return undefined;
+	}
+	return status({ message: message.errorMessage });
+}
+
 export function isStreamReadErrorText(text: string): boolean {
 	return STREAM_READ_ERROR_PATTERN.test(text);
 }

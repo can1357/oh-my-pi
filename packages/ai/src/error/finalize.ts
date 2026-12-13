@@ -92,7 +92,7 @@ function isCallerCancellationError(
  * to `abort()` (e.g. "Interrupted by user"), generic text for a bare caller
  * abort, or the formatted error. Caller-supplied reasons are classified from
  * their original value so attached flags survive even with empty display text,
- * and classification/formatting errors fall back so the stream always settles.
+ * and classification, formatting, and header-inspection errors fall back so the stream always settles.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -172,14 +172,18 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	// A server or gateway that answered `x-should-retry: false` already ruled out
 	// replaying this transient failure: spend the model's retry budget so turn
 	// recovery walks the fallback chain instead (#22735). Usage limits stay with
-	// credential rotation, which sends a different request.
-	if (
-		is(finalId, Flag.Transient) &&
-		!is(finalId, Flag.UsageLimit) &&
-		getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false
-	) {
-		finalId = addFlag(finalId, Flag.RetriesExhausted);
+	// credential rotation, which sends a different request. A throwing headers
+	// accessor must not reject finalization: the stream still has to settle.
+	let headerDeniesRetry = false;
+	if (is(finalId, Flag.Transient) && !is(finalId, Flag.UsageLimit)) {
+		try {
+			headerDeniesRetry =
+				getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false;
+		} catch {
+			headerDeniesRetry = false;
+		}
 	}
+	if (headerDeniesRetry) finalId = addFlag(finalId, Flag.RetriesExhausted);
 
 	return {
 		id: finalId,

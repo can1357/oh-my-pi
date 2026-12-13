@@ -239,6 +239,61 @@ describe("register-builtins lazy streams", () => {
 		});
 	}, 15_000);
 
+	it("finishes a built-in stream when an error hides its response headers", async () => {
+		function hide(error: Error, key: "headers" | "response", read: () => unknown): Error {
+			Object.defineProperty(error, key, { get: read });
+			return error;
+		}
+
+		async function settle(error: Error): Promise<AssistantMessage> {
+			setBedrockProviderModule({
+				streamBedrock() {
+					return {
+						async *[Symbol.asyncIterator]() {
+							yield { type: "start", partial: message("stop") } as const;
+							throw error;
+						},
+					} as unknown as AssistantMessageEventStream;
+				},
+			});
+			const result = await Promise.race([
+				streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: 60_000 }).result(),
+				Bun.sleep(1_000).then(() => "timeout" as const),
+			]);
+			expect(result).not.toBe("timeout");
+			if (result === "timeout") throw new Error("built-in stream stayed pending when error header lookup threw");
+			return result;
+		}
+
+		const exploded = () => {
+			throw new Error("headers getter exploded");
+		};
+		const bare = await settle(hide(new Error("fetch failed"), "headers", exploded));
+		expect(bare.stopReason).toBe("error");
+		expect(bare.errorMessage).toBe("fetch failed");
+		expect(bare.errorStatus).toBeUndefined();
+		expect(AIError.is(bare.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(bare.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
+
+		const inner = new Error("upstream");
+		Object.assign(inner, { headers: { "x-should-retry": "false" } });
+		const headed = await settle(hide(new Error("fetch failed", { cause: inner }), "headers", exploded));
+		expect(headed.stopReason).toBe("error");
+		expect(headed.errorMessage).toBe("fetch failed");
+		expect(AIError.is(headed.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(headed.errorId, AIError.Flag.RetriesExhausted)).toBe(true);
+
+		const responseHidden = await settle(
+			hide(new Error("fetch failed", { cause: inner }), "response", () => ({
+				get headers() {
+					throw new Error("response headers getter exploded");
+				},
+			})),
+		);
+		expect(responseHidden.stopReason).toBe("error");
+		expect(AIError.is(responseHidden.errorId, AIError.Flag.RetriesExhausted)).toBe(true);
+	});
+
 	it.each(["per-call option", "model compatibility"] as const)(
 		"classifies a retryable stall driven by %s",
 		async source => {
