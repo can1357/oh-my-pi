@@ -519,10 +519,12 @@ function stepHeader(header: string): boolean {
 /**
  * The measures when they are {@link MIN_LINE_ROWS} or more step columns ({@link stepHeader}) of one quantity (a
  * line through the columns needs as many points as one down the rows), totals and averages left out
- * (`Q1 | Q2 | Q3 | Q4 | Total`), whose `rows` share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each
- * other: `Revenue 120` beside `Customers 4500` are metrics of their own); undefined otherwise.
+ * (`Q1 | Q2 | Q3 | Q4 | Total`), beside 2 to {@link MAX_LINES} `rows` that share one scale (typical sizes within
+ * {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
+ * undefined otherwise.
  */
 function stepRun(measures: readonly TableColumn[], rows: readonly number[]): TableColumn[] | undefined {
+	if (rows.length < 2 || rows.length > MAX_LINES) return undefined;
 	const steps = measures.filter(column => !AGGREGATE.test(column.header));
 	const first = steps[0];
 	if (!first || steps.length < MIN_LINE_ROWS) return undefined;
@@ -1071,7 +1073,7 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
 	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
 	// own, where a heatmap's one hue or bars grouped by step hid each row's trend.
-	const steps = label && !order && rows.length >= 2 && rows.length <= MAX_LINES ? stepRun(measures, rows) : undefined;
+	const steps = label && !order ? stepRun(measures, rows) : undefined;
 	if (steps) return plan("line", steps, true);
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
@@ -1789,7 +1791,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
 	// the columns are the ordered steps (`Jul | Aug | Sep` beside named rows), each row is a line through them when
-	// the rows share one scale ({@link stepRun}), else a panel across them.
+	// a few rows share one scale ({@link stepRun}), else a panel across them.
 	// Fewer than {@link MIN_LINE_ROWS} ordered rows draw a bend the table already states.
 	const ordered = (plan.kind === "line" || plan.kind === "scatter") && orderedRows(table, label);
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;

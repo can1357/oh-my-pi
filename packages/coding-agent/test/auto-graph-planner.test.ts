@@ -394,7 +394,7 @@ describe("candidateCharts", () => {
 		expect(has(drawn(quarters, { metrics: yes(score) }), "Line chart: one line per row")).toBe(offered);
 	});
 
-	it("draws a picked line across period columns through each row only while the rows share a scale", () => {
+	it("draws a picked line across period columns through each row only while a few rows share a scale", () => {
 		const picked = (rows: string[][]) => {
 			const { table, guess } = request(rows);
 			return buildChart(table, { ...guess, kind: "line", transpose: false })?.kind;
@@ -410,6 +410,10 @@ describe("candidateCharts", () => {
 				["Customers", "4500", "4700", "5200", "5600"],
 				["NPS", "42", "44", "41", "47"],
 			]),
+		).toBe("multiples");
+		const products = ["Widgets", "Gadgets", "Gizmos", "Doohickeys", "Sprockets", "Cogs", "Levers"];
+		expect(
+			picked([header, ...products.map((name, i) => [name, `${8 + i}`, `${10 + i}`, `${12 + i}`, `${14 + i}`])]),
 		).toBe("multiples");
 	});
 
