@@ -21,23 +21,23 @@ export type ModelTagsSettings = Record<string, ModelTagDef>;
 
 /**
  * One saved model preset (`modelPresets.<name>`): the role assignments and default thinking level
- * captured by `/modelpreset save` or the model hub, re-applied as a whole by `/modelpreset switch`.
+ * captured by `/modelpreset save` or the model hub. A session on it takes these over `modelRoles`;
+ * a `null` role is unset even where config assigns it, and roles the preset leaves out come from config.
  */
 export interface ModelPreset {
-	modelRoles: Record<string, string>;
+	modelRoles: Record<string, string | null>;
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }
 
 /**
- * The model preset a session is on, recorded in its session file. Attached (`preset` alone), its roles
- * and thinking level come from `modelPresets.<preset>` as it is now. Detached by a role edit not saved
- * back, it holds its own `roles` and `defaultThinkingLevel`; `preset` then only names where they came from.
+ * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
+ * now, under `roles`, the session's own role edits (`null` unsets a role) not yet saved back with
+ * `/modelpreset save`.
  */
 export interface SessionModelPreset {
 	preset: string;
-	roles?: Record<string, string>;
-	defaultThinkingLevel?: ModelPreset["defaultThinkingLevel"];
+	roles?: Record<string, string | null>;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];

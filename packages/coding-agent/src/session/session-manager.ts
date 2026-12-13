@@ -4685,8 +4685,8 @@ export class SessionManager {
 	getModelPreset(): SessionModelPreset | undefined {
 		const entry = this.getBranch().findLast(candidate => candidate.type === "model_preset");
 		if (!entry) return undefined;
-		const { preset, roles, defaultThinkingLevel } = entry;
-		return { preset, roles, defaultThinkingLevel };
+		const { preset, roles } = entry;
+		return { preset, roles };
 	}
 
 	/** Read the latest sampling snapshot, even after moving to another conversation branch. */

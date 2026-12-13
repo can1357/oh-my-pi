@@ -17865,6 +17865,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
+		this.#recordModelPreset();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({

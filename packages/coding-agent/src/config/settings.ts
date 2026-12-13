@@ -616,6 +616,21 @@ function modelRoleValueFromUnknown(value: unknown): string | undefined {
 	return entries.length === value.length ? entries.join(",") : undefined;
 }
 
+/** Copy the role selectors of `roles` into `target`, keeping `null` (role unset) and dropping malformed values. */
+function copyPresetModelRoles(roles: unknown, target: Record<string, string | null>): void {
+	if (!isRecord(roles)) return;
+	for (const role in roles) {
+		if (!Object.hasOwn(roles, role)) continue;
+		const value = roles[role];
+		if (value === null) {
+			target[role] = null;
+			continue;
+		}
+		const modelId = modelRoleValueFromUnknown(value);
+		if (modelId !== undefined) target[role] = modelId;
+	}
+}
+
 /** Receives the setting whose effective value changed (see {@link Settings.onEffectiveChange}). */
 type SettingChangeListener = (setting: AnySetting) => void;
 
@@ -1041,7 +1056,8 @@ export class Settings {
 
 	/**
 	 * Global, `--config` and runtime layers merged over an overlay parent's, skipping every project layer.
-	 * A session preset only a project config defines resolves to nothing here, so it routes but never grants.
+	 * A session preset only a project config defines resolves to nothing here, so only the session's own
+	 * role edits on it grant: its preset roles route but never grant.
 	 */
 	#operatorLayers(): RawSettings {
 		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} });
@@ -2312,20 +2328,22 @@ export class Settings {
 
 	/**
 	 * Report which layer actually supplies the effective model role across
-	 * full merge precedence (runtime override → config overlay → project →
-	 * global → default). Unlike {@link getModelRoleSource}, this accounts
-	 * for runtime and config-overlay layers and detects ownership by key
-	 * presence rather than normalized value, so a `null` tombstone in the
-	 * overlay or runtime layer correctly blocks lower layers. A session
-	 * model preset decides every role below the runtime layer. The project
-	 * layer is checked through {@link projectLayerForMerge} because a
-	 * project null is a cleared value (falls back to global), not a
-	 * tombstone.
+	 * full merge precedence (runtime override → config overlay → session
+	 * model preset → project → global → default). Unlike
+	 * {@link getModelRoleSource}, this accounts for runtime, config-overlay
+	 * and session-preset layers and detects ownership by key presence rather
+	 * than normalized value, so a `null` tombstone in the overlay, runtime
+	 * or preset layer correctly blocks lower layers. A role the session
+	 * preset sets reports as `runtime`: it lasts as long as the session.
+	 * The project layer is checked through {@link projectLayerForMerge}
+	 * because a project null is a cleared value (falls back to global), not
+	 * a tombstone.
 	 */
 	getModelRoleProvenance(role: ModelRole | string): SettingProvenance {
 		if (this.#modelRoleLayerOwns(this.#overrides, role)) return "runtime";
-		if (this.#sessionPresetValues(this.#ownLayers())) return "runtime";
 		if (this.#modelRoleLayerOwns(this.#configOverlay, role)) return "overlay";
+		const preset = this.#sessionPresetValues(this.#ownLayers(), this.#sessionModelPreset);
+		if (preset && Object.hasOwn(preset.modelRoles, role)) return "runtime";
 		if (this.#modelRoleLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
 		if (this.#modelRoleLayerOwns(this.#global, role)) return "global";
 		return this.#parent?.getModelRoleProvenance(role) ?? "default";
@@ -2417,10 +2435,11 @@ export class Settings {
 	}
 
 	/**
-	 * Bind these settings to the model preset of the session they serve. Above every config
-	 * layer, its roles replace `modelRoles` whole and its thinking level `defaultThinkingLevel`:
-	 * an attached preset's as `modelPresets.<name>` defines them now (a later edit reaches the
-	 * session), a detached one's from the snapshot it holds. Runtime overrides (`--smol`) still win.
+	 * Bind these settings to the model preset of the session they serve. Over the project and
+	 * global config, below the `--config` overlay and runtime overrides (`--smol`): the preset's
+	 * roles, as `modelPresets.<name>` defines them now (a later edit reaches the session), then the
+	 * session's own role edits; a `null` role is unset. Roles neither sets come from `modelRoles`.
+	 * The preset's `defaultThinkingLevel`, when it has one, replaces the configured one.
 	 */
 	setSessionModelPreset(preset: SessionModelPreset | undefined): void {
 		const previous = this.#snapshot();
@@ -2429,22 +2448,43 @@ export class Settings {
 		this.#fireChangesSince(previous);
 	}
 
-	/** Roles and default thinking level the session model preset supplies over `layers`; none when unbound or gone. */
+	/**
+	 * Read-only view of these settings with the session put on `preset` and its runtime role
+	 * overrides dropped, as `/modelpreset switch` does; these settings stay as they are.
+	 */
+	previewSessionModelPreset(preset: SessionModelPreset): Settings {
+		const overrides = { ...this.#overrides };
+		delete overrides.modelRoles;
+		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
+		view.#storage = this.#storage;
+		view.#global = this.#mergeOverParent(this.#mergeOwnLayers({ ...this.#ownLayers(), overrides }, preset));
+		view.#rebuildMerged();
+		return view;
+	}
+
+	/** Drop the runtime override (a launch flag such as `--smol`) of `role`, so the layers below decide it. */
+	clearModelRoleOverride(role: string): void {
+		this.#savedRuntimeModelRoleOverrides.delete(role);
+		this.#updateRuntimeModelRoleOverride(role, undefined);
+	}
+
+	/**
+	 * Roles and default thinking level session preset `preset` supplies over `layers`: the preset's,
+	 * from the highest layer owning its name, under the session's own role edits. None when unbound,
+	 * or when `layers` lack the preset and the session holds no edits of its own.
+	 */
 	#sessionPresetValues(
 		layers: OwnLayers,
-	): { modelRoles: Record<string, string>; defaultThinkingLevel: unknown } | undefined {
-		const preset = this.#sessionModelPreset;
+		preset: SessionModelPreset | undefined,
+	): { modelRoles: Record<string, string | null>; defaultThinkingLevel: unknown } | undefined {
 		if (!preset) return undefined;
-		if (preset.roles) return { modelRoles: preset.roles, defaultThinkingLevel: preset.defaultThinkingLevel };
 		const entry = this.#ownedModelPresetIn(layers, preset.preset)?.entry;
-		if (!isRecord(entry) || !isRecord(entry.modelRoles)) return undefined;
-		const modelRoles: Record<string, string> = {};
-		for (const role in entry.modelRoles) {
-			if (!Object.hasOwn(entry.modelRoles, role)) continue;
-			const modelId = modelRoleValueFromUnknown(entry.modelRoles[role]);
-			if (modelId !== undefined) modelRoles[role] = modelId;
-		}
-		return { modelRoles, defaultThinkingLevel: entry.defaultThinkingLevel };
+		const base = isRecord(entry) && isRecord(entry.modelRoles) ? entry : undefined;
+		if (!base && !preset.roles) return undefined;
+		const modelRoles: Record<string, string | null> = {};
+		copyPresetModelRoles(base?.modelRoles, modelRoles);
+		copyPresetModelRoles(preset.roles, modelRoles);
+		return { modelRoles, defaultThinkingLevel: base?.defaultThinkingLevel };
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────
@@ -4566,20 +4606,21 @@ export class Settings {
 		};
 	}
 
-	/** `layers` (global, project, `--config` overlay, runtime) merged in precedence order. */
-	#mergeOwnLayers(layers: OwnLayers): RawSettings {
+	/** `layers` (global, project, session model `preset`, `--config` overlay, runtime) merged in precedence order. */
+	#mergeOwnLayers(layers: OwnLayers, preset: SessionModelPreset | undefined = this.#sessionModelPreset): RawSettings {
 		let merged = this.#deepMerge(this.#deepMerge({}, layers.global), projectLayerForMerge(layers.project), {
 			arrays: "layer",
 		});
-		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
-		const preset = this.#sessionPresetValues(layers);
-		if (preset) {
-			// `merged` is a fresh object: replacing its keys leaves the layers untouched.
-			merged.modelRoles = preset.modelRoles;
-			if (cfgDefaultThinkingLevel.accepts(preset.defaultThinkingLevel)) {
-				merged.defaultThinkingLevel = preset.defaultThinkingLevel;
+		const presetValues = this.#sessionPresetValues(layers, preset);
+		if (presetValues) {
+			// `merged` is a fresh object and the role record is rebuilt, never edited: the layers stay untouched.
+			const configRoles = merged.modelRoles;
+			merged.modelRoles = { ...(isRecord(configRoles) ? configRoles : {}), ...presetValues.modelRoles };
+			if (cfgDefaultThinkingLevel.accepts(presetValues.defaultThinkingLevel)) {
+				merged.defaultThinkingLevel = presetValues.defaultThinkingLevel;
 			}
 		}
+		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
 		return this.#deepMerge(merged, layers.overrides);
 	}
 

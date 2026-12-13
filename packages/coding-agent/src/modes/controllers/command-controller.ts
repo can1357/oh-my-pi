@@ -25,7 +25,7 @@ import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-ut
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
-import { detachedModelPresetWarning } from "../../config/model-presets";
+import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -1609,7 +1609,7 @@ export class CommandController {
 					: `Session forked`,
 			),
 		);
-		const modelPresetWarning = detachedModelPresetWarning(this.ctx.settings);
+		const modelPresetWarning = unsavedModelPresetWarning(this.ctx.settings);
 		if (modelPresetWarning) this.ctx.showWarning(modelPresetWarning);
 	}
 

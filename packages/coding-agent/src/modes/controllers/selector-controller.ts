@@ -24,12 +24,13 @@ import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
 	applyModelPreset,
-	detachedModelPresetWarning,
 	editSessionModelRole,
 	formatModelPresetSwitch,
 	modelPresetSaveOutcome,
 	roleModelCandidates,
 	saveModelPreset,
+	sessionModelPresetInEffect,
+	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -377,10 +378,13 @@ export class SelectorController {
 	 * loading) and the request is handled. A menu another overlay covers is
 	 * raised over it with its state intact.
 	 */
-	/** Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the chrome. */
-	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined): void {
+	/**
+	 * Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the
+	 * chrome. With `persistAuto`, an `auto` pick also becomes the configured `defaultThinkingLevel`.
+	 */
+	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined, persistAuto = true): void {
 		if (isAuto) {
-			this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
+			this.ctx.session.setThinkingLevel(AUTO_THINKING, persistAuto);
 		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
 			this.ctx.session.setThinkingLevel(concreteThinking);
 		}
@@ -1135,10 +1139,10 @@ export class SelectorController {
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
 				try {
-					if (this.ctx.settings.sessionModelPreset) {
-						// A session on a model preset keeps the edit to itself, detached from the
-						// preset until `/modelpreset save` writes its roles back.
-						let roleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
+					if (sessionModelPresetInEffect(this.ctx.settings)) {
+						// A session on a model preset keeps the edit to itself until `/modelpreset save`
+						// writes it back. An `auto` pick stays on the role's selector, so it never
+						// reaches the shared `defaultThinkingLevel`.
 						if (role === "default") {
 							const isAuto = thinkingLevel === AUTO_THINKING;
 							const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
@@ -1148,10 +1152,14 @@ export class SelectorController {
 								persist: false,
 							});
 							if (!switched) return false;
-							roleValue = formatModelSelectorValue(selectorValue, concreteThinking);
-							this.#applyPickedThinking(isAuto, concreteThinking);
+							this.#applyPickedThinking(isAuto, concreteThinking, false);
 						}
-						editSessionModelRole(this.ctx.settings, this.ctx.session, role, roleValue);
+						editSessionModelRole(
+							this.ctx.settings,
+							this.ctx.session,
+							role,
+							formatModelSelectorValue(selectorValue, thinkingLevel),
+						);
 						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
 							`${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id} (this session)`,
@@ -1899,7 +1907,7 @@ export class SelectorController {
 							}
 						: undefined,
 				);
-				this.#warnDetachedModelPreset();
+				this.#warnUnsavedModelPreset();
 			}
 		} catch (error) {
 			done();
@@ -2002,12 +2010,12 @@ export class SelectorController {
 		this.ctx.showStatus(
 			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
 		);
-		this.#warnDetachedModelPreset();
+		this.#warnUnsavedModelPreset();
 	}
 
 	/** After a resume, fork or rewind: warn when the session is on unsaved role edits to its preset. */
-	#warnDetachedModelPreset(): void {
-		const warning = detachedModelPresetWarning(this.ctx.settings);
+	#warnUnsavedModelPreset(): void {
+		const warning = unsavedModelPresetWarning(this.ctx.settings);
 		if (warning) this.ctx.showWarning(warning);
 	}
 
@@ -2464,7 +2472,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
-		this.#warnDetachedModelPreset();
+		this.#warnUnsavedModelPreset();
 		return true;
 	}
 
