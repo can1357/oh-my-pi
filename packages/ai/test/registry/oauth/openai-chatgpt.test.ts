@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { loginOpenAIChatGPT, signOutOpenAIChatGPT } from "../../../src/registry/oauth/openai-chatgpt";
 import { saveChatGPTRegistration } from "../../../src/registry/oauth/openai-chatgpt-state";
@@ -155,7 +155,11 @@ describe("ChatGPT OAuth login", () => {
 			"/auth/callback",
 		]);
 		expect(redirect.origin).toBe(new URL(authorization.launchUrl!).origin);
-		expect(await sendCallback(authorization)).toHaveProperty("status", 200);
+		const response = await sendCallback(authorization);
+		expect(response.status).toBe(200);
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+		expect(await response.text()).not.toContain("client_id");
 		await expect(attempt.login).resolves.toMatchObject({
 			access: "access",
 			refresh: "refresh",
@@ -165,6 +169,8 @@ describe("ChatGPT OAuth login", () => {
 			email: EMAIL,
 		});
 		expect(manualSignal?.aborted).toBe(true);
+		const token = fx.requests.find(request => request.url.href === TOKEN)!;
+		expect(new URLSearchParams(String(token.init?.body)).get("client_id")).toBe(CLIENT_ID);
 	});
 
 	test("persists its host identity before browser authorization and registration only after verification", async () => {
@@ -206,7 +212,29 @@ describe("ChatGPT OAuth login", () => {
 			},
 		});
 		expect(credential.clientId).toBe(CLIENT_ID);
+		const token = fx.requests.find(request => request.url.href === TOKEN)!;
+		expect(new URLSearchParams(String(token.init?.body)).get("client_id")).toBe(CLIENT_ID);
 		await expect(fetch(authUrl!.searchParams.get("redirect_uri")!)).rejects.toBeInstanceOf(Error);
+	});
+
+	test("falls back when Bun reports a busy preferred port only in its message", async () => {
+		const serve = Bun.serve;
+		const spy = spyOn(Bun, "serve").mockImplementation(((options: Parameters<typeof Bun.serve>[0]) => {
+			if ("port" in options && options.port === 1455)
+				throw new Error("Failed to start server. Is port 1455 in use?");
+			return serve(options);
+		}) as typeof Bun.serve);
+		try {
+			const fx = await oauthFixture();
+			const attempt = beginLogin(fx);
+			const authorization = await attempt.authorization();
+			const redirect = new URL(new URL(authorization.url).searchParams.get("redirect_uri")!);
+			expect(redirect.port).not.toBe("1455");
+			expect((await sendCallback(authorization)).status).toBe(200);
+			await expect(attempt.login).resolves.toMatchObject({ clientId: CLIENT_ID });
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	test("rejects duplicate callback fields", async () => {
@@ -280,8 +308,18 @@ describe("ChatGPT OAuth login", () => {
 		const attempt = beginLogin(fx, { onPrompt: async () => "1" }, { activeCredentials: [active] });
 		const authorization = await attempt.authorization();
 		expect(authorization.url).toBe(authorization.launchUrl!);
+		expect(JSON.stringify(authorization)).not.toContain("secret-token");
+		expect(new URL(authorization.launchUrl!).pathname).toMatch(/^\/launch\/[A-Za-z0-9_-]+$/);
+		const publicLaunch = await fetch(new URL("/launch", authorization.launchUrl!), { redirect: "manual" });
+		expect(publicLaunch.status).toBe(404);
+		expect(publicLaunch.headers.get("location")).toBeNull();
+		expect(await publicLaunch.text()).not.toContain("secret-token");
+		expect(publicLaunch.headers.get("cache-control")).toBe("no-store");
+		expect(publicLaunch.headers.get("referrer-policy")).toBe("no-referrer");
 		const launch = await fetch(authorization.launchUrl!, { redirect: "manual" });
 		expect(launch.status).toBe(302);
+		expect(launch.headers.get("cache-control")).toBe("no-store");
+		expect(launch.headers.get("referrer-policy")).toBe("no-referrer");
 		const location = launch.headers.get("location")!;
 		expect(location).toContain("id_token_hint=secret-token");
 		const url = new URL(location);

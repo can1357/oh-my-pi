@@ -747,11 +747,12 @@ export class KeyCascade implements KeysApi {
 	 */
 	describe(provider: string, sessionId?: string): string | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		if (this.#deps.overrides.runtimeKey(provider) !== undefined) {
+		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
+		if (!restricted && this.#deps.overrides.runtimeKey(provider) !== undefined) {
 			return "runtime override (--api-key)";
 		}
 		if (this.#deps.overrides.configKey(provider) !== undefined) {
-			return "config override (models.yml)";
+			return restricted ? undefined : "config override (models.yml)";
 		}
 
 		const baseLabel = this.#deps.sourceLabel ?? "local store";
@@ -763,7 +764,12 @@ export class KeyCascade implements KeysApi {
 		): string | undefined => {
 			const typed = stored
 				.map((entry, index) => ({ entry, index }))
-				.filter(({ entry }) => entry.credential.type === type && (filter?.(entry.credential) ?? true));
+				.filter(
+					({ entry }) =>
+						entry.credential.type === type &&
+						(!restricted || this.#deps.affinity.allows(provider, sessionId, entry.credential)) &&
+						(filter?.(entry.credential) ?? true),
+				);
 			if (typed.length === 0) return undefined;
 			const sticky = session?.type === type ? typed.find(entry => entry.index === session.index) : undefined;
 			const chosen = sticky?.entry ?? typed[0].entry;
@@ -778,6 +784,7 @@ export class KeyCascade implements KeysApi {
 		// Deliberate login credentials win; then an explicit env var; then a stored static api_key.
 		const oauthSource = describeStored("oauth");
 		if (oauthSource) return oauthSource;
+		if (restricted) return undefined;
 		const loginApiKeySource = describeStored(
 			"api_key",
 			credential =>

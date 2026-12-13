@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
+import { OAuthCallbackFlow } from "./callback-server";
 import { type ChatGPTRegistration, loadOrCreateHostId, saveChatGPTRegistration } from "./openai-chatgpt-state";
 import {
 	AUTH_ISSUER,
@@ -23,7 +24,7 @@ const CALLBACK_HOST = "127.0.0.1";
 const CALLBACK_TIMEOUT_MS = 300_000;
 const CALLBACK_HEADERS = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
 
-type Callback = { code: string; clientId: string };
+type Callback = { code: string; state: string; clientId: string };
 type AuthorizationAttempt = { state: string; nonce: string; challenge: string };
 type LoginOptions = { activeCredentials?: readonly OAuthCredentials[]; callbackTimeoutMs?: number };
 export type ChatGPTLoginController = OAuthController & { chatGPTActiveCredentials?: readonly OAuthCredentials[] };
@@ -96,7 +97,7 @@ function parseAuthorizationCallback(input: string, redirectUri: string, state: s
 	if (!issuedId?.trim() || issuedId.trim() !== issuedId || issuedId === DYNAMIC_CLIENT_ID) {
 		throw invalidCallback("ChatGPT authorization did not return an issued client ID.");
 	}
-	return { code, clientId: issuedId };
+	return { code, state, clientId: issuedId };
 }
 
 async function authorize(
@@ -105,87 +106,47 @@ async function authorize(
 	clientId: string | undefined,
 	idTokenHint: string | undefined,
 	timeoutMs: number,
-): Promise<Callback & { redirectUri: string; verifier: string; nonce: string }> {
-	const state = randomBytes(32).toString("base64url");
+	onIssuedClientId: (clientId: string) => void,
+): Promise<ChatGPTCredentials> {
 	const nonce = randomBytes(32).toString("base64url");
 	const { verifier, challenge } = await generatePKCE();
-	const launchPath = `/launch/${randomBytes(32).toString("base64url")}`;
-	if (ctrl.signal?.aborted) throw new AIError.LoginCancelledError();
-	const callback = Promise.withResolvers<Callback>();
-	const attemptAbort = new AbortController();
-	const timeout = AbortSignal.timeout(timeoutMs);
-	const signal = AbortSignal.any(
-		ctrl.signal ? [ctrl.signal, timeout, attemptAbort.signal] : [timeout, attemptAbort.signal],
-	);
-	let origin: string;
-	let redirectUri: string;
-	let authUrl: string;
-	const serve = (port: number) =>
-		Bun.serve({
-			port,
-			hostname: CALLBACK_HOST,
-			reusePort: false,
-			fetch(request) {
-				const url = new URL(request.url);
-				if (request.method !== "GET" || url.origin !== origin) {
-					return new Response(null, { status: 404, headers: CALLBACK_HEADERS });
-				}
-				if (url.pathname === launchPath) {
-					return new Response(null, { status: 302, headers: { ...CALLBACK_HEADERS, Location: authUrl } });
-				}
-				if (url.pathname !== CALLBACK_PATH) return new Response(null, { status: 404, headers: CALLBACK_HEADERS });
-				// A forged local request must not be able to cancel a legitimate attempt.
-				if (!matchesState(url, state))
-					return new Response("Invalid sign-in state.", { status: 400, headers: CALLBACK_HEADERS });
-				try {
-					callback.resolve(parseAuthorizationCallback(url.href, redirectUri, state, clientId));
-					return new Response("Authorization received. Return to Oh My Pi to finish sign-in.", {
-						headers: CALLBACK_HEADERS,
-					});
-				} catch (error) {
-					callback.reject(error);
-					return new Response("Authorization failed. Return to Oh My Pi.", {
-						status: 400,
-						headers: CALLBACK_HEADERS,
-					});
-				}
-			},
-		});
-	let server: Bun.Server<undefined>;
-	try {
-		server = serve(1455);
-	} catch (error) {
-		if (!(error instanceof Error && "code" in error && error.code === "EADDRINUSE")) throw error;
-		server = serve(0);
-	}
-	try {
-		origin = `http://${CALLBACK_HOST}:${server.port}`;
-		redirectUri = `${origin}${CALLBACK_PATH}`;
-		authUrl = buildAuthorizationUrl({ state, nonce, challenge }, redirectUri, hostId, clientId, idTokenHint);
-		const launchUrl = `${origin}${launchPath}`;
-		// Keep ID tokens out of terminal and RPC authorization transcripts.
-		ctrl.onAuth?.({ url: idTokenHint ? launchUrl : authUrl, launchUrl });
-		const requestManual = ctrl.onManualCodeInput;
-		const pending = requestManual
-			? Promise.race([
-					callback.promise,
-					untilAborted(signal, () => requestManual(signal)).then(input =>
-						parseAuthorizationCallback(input, redirectUri, state, clientId),
-					),
-				])
-			: callback.promise;
-		const result = await untilAborted(signal, pending);
-		return { ...result, redirectUri, verifier, nonce };
-	} catch (error) {
-		if (ctrl.signal?.aborted) throw new AIError.LoginCancelledError();
-		if (timeout.aborted) {
-			throw new AIError.OAuthError("ChatGPT authorization timed out.", { provider: PROVIDER_ID, kind: "timeout" });
+	class ChatGPTCallbackFlow extends OAuthCallbackFlow<Callback, ChatGPTCredentials> {
+		constructor() {
+			super(ctrl, {
+				preferredPort: 1455,
+				callbackPath: CALLBACK_PATH,
+				callbackHostname: CALLBACK_HOST,
+				timeoutMs,
+				launchMode: idTokenHint ? "private-redacted" : "private",
+				callbackHeaders: CALLBACK_HEADERS,
+				timeoutError: () =>
+					new AIError.OAuthError("ChatGPT authorization timed out.", { provider: PROVIDER_ID, kind: "timeout" }),
+				parseCallback: (input, redirectUri, state, source) => {
+					if (source === "browser" && !matchesState(new URL(input), state)) return null;
+					return parseAuthorizationCallback(input, redirectUri, state, clientId);
+				},
+			});
 		}
-		throw error;
-	} finally {
-		attemptAbort.abort();
-		await server.stop();
+
+		override generateState(): string {
+			return randomBytes(32).toString("base64url");
+		}
+
+		async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string }> {
+			return { url: buildAuthorizationUrl({ state, nonce, challenge }, redirectUri, hostId, clientId, idTokenHint) };
+		}
+
+		async exchangeToken(
+			_code: string,
+			_state: string,
+			redirectUri: string,
+			callback: Callback,
+		): Promise<ChatGPTCredentials> {
+			onIssuedClientId(callback.clientId);
+			return exchangeAuthorizationCode({ ...callback, redirectUri, verifier, nonce }, ctrl);
+		}
 	}
+	return new ChatGPTCallbackFlow().login();
 }
 
 async function selectRegistration(ctrl: OAuthController, registrations: readonly ChatGPTRegistration[]) {
@@ -222,11 +183,18 @@ export async function loginOpenAIChatGPT(
 		)?.idToken;
 	let clientId = selected?.clientId;
 	for (let attempt = 0; ; attempt++) {
-		const callback = await authorize(ctrl, hostId, clientId, hint, options.callbackTimeoutMs ?? CALLBACK_TIMEOUT_MS);
-		clientId = callback.clientId;
 		let credential: ChatGPTCredentials;
 		try {
-			credential = await exchangeAuthorizationCode(callback, ctrl);
+			credential = await authorize(
+				ctrl,
+				hostId,
+				clientId,
+				hint,
+				options.callbackTimeoutMs ?? CALLBACK_TIMEOUT_MS,
+				id => {
+					clientId = id;
+				},
+			);
 		} catch (error) {
 			if (attempt === 0 && error instanceof AIError.OAuthError && error.code === "invalid_grant") continue;
 			throw error;

@@ -138,6 +138,7 @@ it("native login selects exactly one stored registration and never falls back af
 		apiKey: "oaiapp_second-access",
 		credentialId: id,
 	});
+	expect(auth.keys.describe(provider, session)).toContain(`oauth #${id}`);
 	expect(await auth.keys.peek(provider)).toBe("oaiapp_second-access");
 
 	const quota = new ProviderHttpError("ChatGPT usage limit reached", 429);
@@ -179,6 +180,8 @@ it("native login selects exactly one stored registration and never falls back af
 	expect(store.listAuthCredentials(provider).map(row => row.id)).toEqual([accounts[0]!.credentialId]);
 	expect(await store.listDisabledCredentials(provider)).toEqual([]);
 	auth.keys.setRuntime(provider, "metered-api-key");
+	expect(auth.keys.describe(provider, session)).toBeUndefined();
+	expect(auth.keys.describe(provider)).toBeUndefined();
 	expect(await auth.keys.peek(provider)).toBeUndefined();
 	await expect(auth.keys.getWithCredential(provider, session)).rejects.toThrow(
 		"Run /login openai-chatgpt to reconnect",
