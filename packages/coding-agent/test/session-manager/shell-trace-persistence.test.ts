@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BlobStore, blobPackPath, parseBlobPackRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import {
+	BlobStore,
+	blobPackPath,
+	decodeBlobPackFrame,
+	parseBlobPackRef,
+} from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -39,8 +44,8 @@ describe("bash shell trace persistence", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	/** A closed session holding one bash result with {@link trace}. */
-	async function writeSession(): Promise<string> {
+	/** A closed session holding one bash result with {@link trace}; `compacted` puts it behind a compaction's kept point. */
+	async function writeSession(compacted = false): Promise<string> {
 		const session = SessionManager.create(tempDir, sessionDir);
 		session.appendMessage({ role: "user", content: "run it", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
@@ -53,6 +58,11 @@ describe("bash shell trace persistence", () => {
 			isError: false,
 			timestamp: 2,
 		});
+		if (compacted) {
+			const keptId = session.appendMessage({ role: "user", content: "next", timestamp: 3 });
+			session.appendMessage(makeAssistantMessage());
+			session.appendCompaction("summary", undefined, keptId, 1000);
+		}
 		await session.flush();
 		await session.close();
 		return session.getSessionFile()!;
@@ -97,6 +107,21 @@ describe("bash shell trace persistence", () => {
 		expect(traceOf(resumed.getEntries())).toEqual(trace);
 		await resumed.close();
 	});
+
+	it("opens and rewrites a session with a compacted-away trace without reading or repacking it", async () => {
+		const sessionFile = await writeSession(true);
+		const refs = () => fs.readFileSync(sessionFile, "utf8").match(/blobpack:[^"]+/g);
+		const before = refs();
+		expect(before).toHaveLength(1);
+		const reads = vi.spyOn(BlobStore.prototype, "getPackedSync");
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		expect(reads).not.toHaveBeenCalled();
+		await resumed.rewriteEntries();
+		expect(reads).not.toHaveBeenCalled();
+		expect(refs()).toEqual(before);
+		expect(traceOf(resumed.getEntries())).toEqual(trace);
+		await resumed.close();
+	});
 });
 
 describe("blob packs", () => {
@@ -109,6 +134,36 @@ describe("blob packs", () => {
 			const second = store.putPackedSync(Buffer.from("same record"))!;
 			expect(second).not.toBe(first);
 			expect(store.getPackedSync(second)?.toString()).toBe("same record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("decodes a frame only up to the largest record size", () => {
+		const data = Buffer.alloc(16 * 1024 * 1024);
+		const frame = Bun.zstdCompressSync(data);
+		const hash = new Bun.SHA256().update(data).digest("hex");
+		expect(
+			decodeBlobPackFrame({ pack: "0123456789abcdef", offset: 8, length: frame.length, hash }, frame),
+		).toBeNull();
+	});
+
+	it("keeps an earlier restore's frame when a racing restore also found the new pack absent", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const first = source.putPackedSync(Buffer.from("first record"))!;
+			const second = source.putPackedSync(Buffer.from("second record"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			target.restorePackFrameSync(first, source.getPackFrameSync(first)!);
+			const exists = vi.spyOn(fs, "existsSync").mockReturnValue(false);
+			try {
+				target.restorePackFrameSync(second, source.getPackFrameSync(second)!);
+			} finally {
+				exists.mockRestore();
+			}
+			expect(target.getPackedSync(first)?.toString()).toBe("first record");
+			expect(target.getPackedSync(second)?.toString()).toBe("second record");
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}

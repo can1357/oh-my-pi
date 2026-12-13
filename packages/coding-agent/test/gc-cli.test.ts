@@ -311,6 +311,28 @@ describe("runGcCommand blob sweep", () => {
 	});
 
 	test.each([
+		{ when: "right before the sweep moves it", intercept: "rename" },
+		{ when: "right before the sweep deletes it", intercept: "unlink" },
+	])("--apply never leaves a ref into an orphan pack a writer reused $when", async ({ intercept }) => {
+		const store = new BlobStore(getBlobsDir(root));
+		const data = Buffer.from(`reused-${intercept}`);
+		const pack = parseBlobPackRef(store.putPackedSync(data))!.pack;
+		await agePath(blobPackPath(getBlobsDir(root), pack));
+		// A writer reuses the record for a line it is about to write, after gc listed the pack as an old orphan.
+		let reusedRef: string | undefined;
+		const reuse = (target: string) => {
+			if (reusedRef === undefined && path.basename(target).includes(pack)) reusedRef = store.putPackedSync(data);
+		};
+		if (intercept === "rename") beforeRename(reuse);
+		else beforeUnlink(reuse);
+
+		await blobGc();
+
+		expect(reusedRef).toBeDefined();
+		expect(store.getPackedSync(reusedRef!)?.toString()).toBe(data.toString());
+	});
+
+	test.each([
 		{
 			when: "after the sweep scanned it as an old orphan",
 			intercept: "rename",

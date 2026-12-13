@@ -2,6 +2,7 @@ import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import {
 	BLOB_HASH_RE,
 	BLOB_PREFIX,
@@ -196,6 +197,8 @@ const BLOB_PACK_ROTATE_BYTES = 64 * 1024 * 1024;
 const BLOB_PACK_ZSTD_LEVEL = 3;
 /** Largest frame a pack takes or a ref may name; a persisted shell trace is capped near 1.3 MiB before compression. */
 const BLOB_PACK_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+/** Largest record a pack takes or a frame may decompress to; a persisted shell trace stays far below this. */
+const BLOB_PACK_MAX_RECORD_BYTES = 8 * 1024 * 1024;
 
 export interface BlobPackRef {
 	pack: string;
@@ -218,11 +221,15 @@ export function parseBlobPackRef(value: unknown): BlobPackRef | null {
 	return { pack: match[1]!, offset, length, hash: match[4]! };
 }
 
-/** The record bytes of a stored pack frame; null unless it decompresses to the ref's sha256. */
+/**
+ * The record bytes of a stored pack frame; null unless it decompresses, within the largest record size,
+ * to the ref's sha256. The bound holds during decompression, so a small frame from an archive cannot
+ * expand into an allocation of any size.
+ */
 export function decodeBlobPackFrame(ref: BlobPackRef, frame: Uint8Array): Buffer | null {
 	let data: Buffer;
 	try {
-		data = Buffer.from(Bun.zstdDecompressSync(frame));
+		data = zlib.zstdDecompressSync(frame, { maxOutputLength: BLOB_PACK_MAX_RECORD_BYTES });
 	} catch {
 		return null;
 	}
@@ -386,13 +393,14 @@ export class BlobStore {
 
 	/**
 	 * Store `data` as one zstd frame appended to this store's current pack and return its
-	 * `blobpack:` reference, or undefined when the compressed record exceeds the largest frame
-	 * a ref may name. Packs hold many small records in a few files, where
+	 * `blobpack:` reference, or undefined when the record or its frame is larger than a ref may
+	 * name (the caller keeps it inline). Packs hold many small records in a few files, where
 	 * {@link putSync} would write one file per record. Returns once the frame is in the
 	 * kernel page cache, so a session line written afterwards never references bytes
 	 * that are not there.
 	 */
 	putPackedSync(data: Buffer): string | undefined {
+		if (data.length > BLOB_PACK_MAX_RECORD_BYTES) return undefined;
 		const hash = blobHash(data, undefined);
 		let frame: Uint8Array | undefined;
 		// A second attempt only follows a pack that `omp gc` removed under this writer.
@@ -467,7 +475,10 @@ export class BlobStore {
 		try {
 			const header = Buffer.alloc(BLOB_PACK_MAGIC.length);
 			const headerBytes = fs.readSync(fd, header, 0, header.length, 0);
-			if (!header.subarray(0, headerBytes).equals(BLOB_PACK_MAGIC.subarray(0, headerBytes))) return false;
+			// A header still all zeros belongs to a pack another restore has created and not headed yet.
+			for (let i = 0; i < headerBytes; i++) {
+				if (header[i] !== 0 && header[i] !== BLOB_PACK_MAGIC[i]) return false;
+			}
 			const existing = Buffer.alloc(parsed.length);
 			const read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
 			for (let i = 0; i < read; i++) {
@@ -494,7 +505,14 @@ export class BlobStore {
 		if (existing?.equals(frame)) return;
 		const file = blobPackPath(this.dir, parsed.pack);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
-		const fd = fs.openSync(file, fs.existsSync(file) ? "r+" : "w+");
+		// Created exclusively: two restores into one new pack must not truncate each other's frames.
+		let fd: number;
+		try {
+			fd = fs.openSync(file, "wx");
+		} catch (err) {
+			if (!isEexist(err)) throw err;
+			fd = fs.openSync(file, "r+");
+		}
 		try {
 			fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
 			for (let written = 0; written < frame.length;) {

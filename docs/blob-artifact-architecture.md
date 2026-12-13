@@ -39,9 +39,10 @@ Small records that would otherwise become thousands of files (persisted bash she
 - file path: `<blobsDir>/packs/<snowflake>.zpack`, an 8-byte `OMPPACK1` header followed by one zstd frame per record; a writer starts a new pack past 64 MiB
 - reference string stored in entries: `blobpack:<pack>:<offset>:<length>:<sha256>`, where the hash is of the decompressed record; a frame that does not decompress to it reads as missing
 - a record identical to one already in the writer's current pack reuses its ref
-- `omp gc --blobs` deletes a pack only when no transcript references any record in it and it is older than the write grace
+- `omp gc --blobs` deletes a pack only when no transcript references any record in it and it is older than the write grace; it first moves the pack to a staging name and puts it back when a writer appended to it or reused one of its records in the meantime (writers never recreate a missing pack)
 - `omp session pack` carries each referenced frame as a `blobs/<sha256-of-frame>` member mapped by `manifest.blobPackFrames` (archive version 2, written only when the session has pack refs); `omp session unpack` writes each frame back at its ref's offset, and refuses the whole archive before writing anything when a local pack holds other bytes in that range
-- a ref whose offset is at or past the rotation size, or whose frame is longer than 4 MiB, is rejected as malformed; a record whose compressed frame would exceed 4 MiB is not packed (a shell trace then stays inline)
+- a ref whose offset is at or past the rotation size, or whose frame is longer than 4 MiB, is rejected as malformed; a frame is decompressed only up to 8 MiB, and a record larger than that, or whose frame would exceed 4 MiB, is not packed (a shell trace then stays inline)
+- a tool result whose `details.trace` still loads from a pack is not moved to the session's cold store, so the trace is neither read back nor packed again
 
 ## Artifact boundary (session-local)
 

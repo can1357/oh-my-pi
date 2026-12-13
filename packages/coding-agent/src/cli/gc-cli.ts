@@ -567,24 +567,61 @@ interface PackCandidate {
 	mtimeMs: number;
 }
 
-/** Blob packs (`<blobDir>/packs/<name>.zpack`), each referenced as a whole. */
-async function collectPackCandidates(blobDir: string): Promise<PackCandidate[]> {
+/** Matches the staging name {@link deletePackCandidate} moves a pack to. */
+const PACK_STAGING_RE = /^\.[0-9a-f]{16}\.zpack\.[0-9a-f]{16}\.tmp$/;
+
+/**
+ * Blob packs (`<blobDir>/packs/<name>.zpack`), each referenced as a whole, and staging copies a
+ * killed sweep left behind.
+ */
+async function collectPackCandidates(blobDir: string): Promise<{ packs: PackCandidate[]; staging: BlobStagingFile[] }> {
+	const packsDir = path.join(blobDir, BLOB_PACKS_DIR);
 	let entries: string[];
 	try {
-		entries = await fs.readdir(path.join(blobDir, BLOB_PACKS_DIR));
+		entries = await fs.readdir(packsDir);
 	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
+		if (codeOf(error) === "ENOENT") return { packs: [], staging: [] };
 		throw error;
 	}
 	const packs: PackCandidate[] = [];
+	const staging: BlobStagingFile[] = [];
 	for (const entry of entries) {
 		const name = entry.match(BLOB_PACK_FILE_RE)?.[1];
-		if (!name) continue;
-		const file = path.join(blobDir, BLOB_PACKS_DIR, entry);
+		if (!name && !PACK_STAGING_RE.test(entry)) continue;
+		const file = path.join(packsDir, entry);
 		const stat = await statIfPresent(file);
-		if (stat?.isFile()) packs.push({ name, path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		if (!stat?.isFile()) continue;
+		if (name) packs.push({ name, path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		else staging.push({ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
 	}
-	return packs;
+	return { packs, staging };
+}
+
+/**
+ * Delete an unreferenced pack unless a writer used it after the scan. A writer appends without
+ * creating the file, and refreshes the mtime of a pack whose record it reuses, so the pack is moved
+ * to a staging name first: a write that landed before the move shows on the moved file, which goes
+ * back; one after it finds the path gone and starts a new pack. Returns whether the pack was deleted.
+ */
+async function deletePackCandidate(
+	pack: PackCandidate,
+	deleteBeforeMs: number,
+	result: BlobGcResult,
+): Promise<boolean> {
+	const moved = blobStagingPath(pack.path);
+	try {
+		await fs.rename(pack.path, moved);
+	} catch (error) {
+		if (codeOf(error) !== "ENOENT") result.errors.push(`${pack.path}: ${errorMessage(error)}`);
+		return false;
+	}
+	const stat = await statIfPresent(moved);
+	if (stat && stat.mtimeMs > deleteBeforeMs) {
+		await restoreReusedBlob(moved, pack.path, result);
+		return false;
+	}
+	if (stat) await unlinkBlobFile(moved, result);
+	return true;
 }
 
 async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {
@@ -698,7 +735,7 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	}
 	const referenced = await collectReferencedBlobHashes(defaultRoots, [...exactSessionFiles.values()], options.track);
 	const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
-	const packs = await collectPackCandidates(blobDir);
+	const { packs, staging: packStaging } = await collectPackCandidates(blobDir);
 	const result: BlobGcResult = {
 		referenced: referenced.hashes.size + referenced.packs.size,
 		candidates: candidates.length + packs.length,
@@ -720,18 +757,13 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	for (const pack of packs) {
 		if (referenced.packs.has(pack.name)) continue;
 		if (pack.mtimeMs > deleteBeforeMs) continue;
-		if (options.apply) {
-			// A writer that appended since the listing keeps its pack; its new reference may not be on disk yet.
-			const current = await statIfPresent(pack.path);
-			if (!current || current.mtimeMs > deleteBeforeMs) continue;
-			await unlinkBlobFile(pack.path, result);
-		}
+		if (options.apply && !(await deletePackCandidate(pack, deleteBeforeMs, result))) continue;
 		result.wouldDelete += 1;
 		result.bytes += pack.bytes;
 	}
-	// A live write renames its staging file away within milliseconds; one past
-	// the grace was left by a killed or crashed writer and nothing will claim it.
-	for (const file of staging) {
+	// A live write renames its staging file away within milliseconds, and a sweep restores or deletes a
+	// staged pack at once; one past the grace was left by a killed process and nothing will claim it.
+	for (const file of [...staging, ...packStaging]) {
 		if (file.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDelete += 1;
 		result.bytes += file.bytes;
