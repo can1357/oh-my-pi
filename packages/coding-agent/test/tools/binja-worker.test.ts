@@ -116,6 +116,13 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 		const src = tmp.join("src");
 		await Bun.write(path.join(src, "dep.c"), "int dep_fn(int x) { return x * 3; }\n");
 		await Bun.write(path.join(src, "dep.map"), "DEP_1 { global: dep_fn; local: *; };\n");
+		// This translation unit's static dep_fn cannot satisfy fix.c's import.
+		await Bun.write(
+			path.join(src, "local.c"),
+			`static int dep_fn(int x) { return x - 3; }
+int local_use(int x) { return dep_fn(x); }
+`,
+		);
 		await Bun.write(
 			path.join(src, "fix.c"),
 			`#include <stdio.h>
@@ -132,10 +139,10 @@ int api(const char *s) { return helper(dep_fn(puts(s))); }
 		}
 		// The import slot is reached by a call from direct and by a bare jump from tail.
 		await $`${cc} -shared -fPIC -O0 -Wl,--version-script=dep.map -o libdep.so dep.c`.cwd(src).quiet();
-		await $`${cc} -c -fPIC -O0 -o fix.o fix.c`.cwd(src).quiet();
+		await $`${cc} -c -fPIC -O0 fix.c local.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O0 -fno-plt -o direct.o direct.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O2 -fno-plt -fcf-protection=none -o tail.o tail.c`.cwd(src).quiet();
-		await $`${cc} -shared -o libfix.so fix.o direct.o tail.o -L. -ldep`.cwd(src).quiet();
+		await $`${cc} -shared -o libfix.so fix.o local.o direct.o tail.o -L. -ldep`.cwd(src).quiet();
 		return path.join(src, "libfix.so");
 	}
 
@@ -481,6 +488,60 @@ func(a).comment, func(b).comment, func('main').name`,
 	);
 
 	it.skipIf(!cc)(
+		"keeps a static definition distinct from a same-named import when editing by name",
+		async () => {
+			const { worker } = await store(await buildLibrary());
+			const targets = await exec(
+				worker,
+				`targets = [ea for ea, name in functions('^dep_fn$')]
+print(', '.join(hex(ea) for ea in targets))
+sorted(callers(ea) for ea in targets)`,
+			);
+			expect(targets.value).toBe("[['api'], ['local_use']]");
+			await expect(worker.request("comment", { target: "dep_fn", text: "ambiguous" })).rejects.toThrow(
+				targets.output.trim(),
+			);
+			expect((await exec(worker, "[func(ea).comment for ea in targets]")).value).toBe("['', '']");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"protects the interior of typed data even in executable code and allows unclaimed code there",
+		async () => {
+			const { worker } = await store(await buildLibrary());
+			const setup = await exec(
+				worker,
+				`f = func('local_use')
+start = f.start
+bv.remove_user_function(f)
+wait_analysis()
+set_type(start, 'uint32_t')
+inside = start + 1
+assert bv.is_offset_executable(inside) and bv.is_offset_code_semantics(inside)
+assert not bv.get_functions_containing(inside) and bv.get_string_at(inside) is None
+assert bv.get_data_var_at(inside).address == start
+print(hex(inside))`,
+			);
+			expect(setup.error).toBeNull();
+			await expect(worker.request("make_function", { target: setup.output.trim() })).rejects.toThrow(/data.*force/);
+			const restored = await exec(
+				worker,
+				`assert bv.get_function_at(inside) is None
+bv.undefine_user_data_var(start)
+wait_analysis()
+assert bv.get_function_at(start) is None
+make_function(start)['ea'] == hex(start) and bv.get_function_at(start).start == start`,
+			);
+			expect(restored.error).toBeNull();
+			expect(restored.value).toBe("True");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
 		"resolves imports and distinguishes calls through the PLT and import slot",
 		async () => {
 			const library = await buildLibrary();
@@ -489,7 +550,9 @@ func(a).comment, func(b).comment, func('main').name`,
 			const imports = await view(worker, "imports");
 			const names = imports.split("\n").map(line => line.replace(/^0x[0-9a-f]+ {2}/, ""));
 			expect(names).toContain("puts");
-			expect((await exec(worker, `imports('^puts$')`)).value).toContain("'puts'");
+			const bare = await exec(worker, `imports('^puts$')`);
+			expect(bare.value).toContain("'puts'");
+			expect((await exec(worker, `imports('^!puts$')`)).value).toBe(bare.value);
 			// Binary Ninja also keeps the import as `dep_fn@DEP_1`.
 			expect(names.filter(name => name.startsWith("dep_fn"))).toEqual(["dep_fn"]);
 			// The PLT entry of the library's own `helper` is typed as an import.

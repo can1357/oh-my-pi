@@ -273,7 +273,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 					throw new ToolError("Forced function creation is only supported by Binary Ninja.");
 				if (backend === "binja" && !db.info.guardedFunctionCreation)
 					throw new ToolError(
-						"This Binary Ninja worker cannot check function placement. Save your work, restart the updated daemon and reopen the database.",
+						"This Binary Ninja worker cannot check function placement. Save and close all handles to this database (or stop its unit with omp ps stop <id>), then reopen it with the updated daemon.",
 					);
 				return db.request<unknown>("make_function", { target: params.target, force: params.force }, options);
 			case "save":
