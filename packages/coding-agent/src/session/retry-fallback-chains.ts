@@ -371,17 +371,19 @@ export function validateRetryFallbackChains(
  * Reports chains the resolver walks differently than they read
  * (`retry.fallbackChainLint`): a role chain whose primary a model or wildcard
  * key owns, and entries the effective chain drops as repeats. Both checks call
- * the resolver's own key match and entry identity on the selector a session
- * running the role's model reports, so a warning names only what the walk does.
- * A suffixless primary is matched at no explicit effort, so a key for one effort
- * is not reported. Role-chain helpers (`resolveRoleChain`) read the role key
- * directly and are not covered; kind roles resolve that way and are skipped. A
- * key whose selectors await provider discovery is left to the post-discovery
- * re-run.
+ * the resolver's own key match and entry identity. The shadow check resolves the
+ * role value as session startup does (`resolveModelRoleValue`: aliases, inferred
+ * wire-tier efforts) and asks which key owns the selector a session on that
+ * model reports; a role assigned an ordered list is skipped, since the entry a
+ * session starts on depends on the credentials it finds. A suffixless primary
+ * is matched at no explicit effort, so a key for one effort is not reported.
+ * Role-chain helpers (`resolveRoleChain`) read the role key directly and are not
+ * covered; kind roles resolve that way and are skipped. A key whose selectors
+ * await provider discovery is left to the post-discovery re-run.
  */
 function lintRetryFallbackChains(
 	settings: Settings,
-	modelRegistry: Pick<ModelRegistry, "find" | "hasProvider">,
+	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels">,
 	configuredChains: RetryFallbackChains,
 	report: (message: string) => void,
 	isDiscoveryPending: (provider: string) => boolean,
@@ -391,6 +393,7 @@ function lintRetryFallbackChains(
 		getModelRole: role => settings.getModelRole(role),
 		modelLookup: modelRegistry,
 	};
+	let catalog: Model[] | undefined;
 	for (const key in configuredChains) {
 		const chain = configuredChains[key];
 		const isModelKey = isRetryFallbackModelKey(key);
@@ -403,13 +406,22 @@ function lintRetryFallbackChains(
 			if (parsed) entries.push(parsed);
 		}
 		const primaryPending = primary !== undefined && isDiscoveryPending(primary.provider);
-		if (!isModelKey && primary && !primaryPending) {
-			// A session reports the resolved model's id (an effort-tier alias names its logical model).
-			const model = resolveRoutedModelSelector(modelRegistry, primary.raw)?.model;
-			const live = model
-				? formatModelSelectorValue(formatModelStringWithRouting(model), primary.thinkingLevel)
-				: primary.raw;
-			const owner = resolveRetryFallbackChainKey(context, live, model, key);
+		const patterns = isModelKey ? [] : resolveConfiguredModelPatterns(settings.getModelRole(key), settings);
+		const role =
+			patterns.length === 1
+				? resolveModelRoleValue(
+						patterns[0],
+						providerScopedPool(modelRegistry, patterns) ?? (catalog ??= modelRegistry.getAll()),
+						{ settings },
+					)
+				: undefined;
+		const roleProvider =
+			role && (role.model?.provider ?? parseRetryFallbackSelector(patterns[0], modelRegistry)?.provider);
+		const rolePending = roleProvider !== undefined && isDiscoveryPending(roleProvider);
+		if (role?.model && !rolePending) {
+			// The selector a session on the role's model reports: logical id, effort a wire-tier id implies.
+			const live = formatModelSelectorValue(formatModelStringWithRouting(role.model), role.thinkingLevel);
+			const owner = resolveRetryFallbackChainKey(context, live, role.model, key);
 			const ownerDisables = owner !== undefined && context.chains[owner]?.length === 0;
 			// Two empty chains both disable fallback, so the shadowing changes nothing.
 			if (owner && isRetryFallbackModelKey(owner) && (chain.length > 0 || !ownerDisables)) {
@@ -421,7 +433,7 @@ function lintRetryFallbackChains(
 							? ", and its empty chain disables fallback"
 							: "";
 				report(
-					`Fallback chain for role '${key}' is not walked when its primary ${primary.raw} fails in a session: ${ownerKind} key '${owner}' owns that model${effect}`,
+					`Fallback chain for role '${key}' is not walked when its primary ${live} fails in a session: ${ownerKind} key '${owner}' owns that model${effect}`,
 				);
 			}
 		}

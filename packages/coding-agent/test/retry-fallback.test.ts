@@ -446,8 +446,39 @@ describe("retry fallback chain lint", () => {
 			lint({ "devin/claude-mythos-9-high": [glm], task: [vibe] }, { task: "devin/claude-mythos-9-high" }),
 		).toEqual([]);
 		expect(lint({ "devin/claude-mythos-9": [glm], task: [vibe] }, { task: "devin/claude-mythos-9-high" })).toEqual([
-			"Fallback chain for role 'task' is not walked when its primary devin/claude-mythos-9-high fails in a session: model key 'devin/claude-mythos-9' owns that model",
+			"Fallback chain for role 'task' is not walked when its primary devin/claude-mythos-9:high fails in a session: model key 'devin/claude-mythos-9' owns that model",
 		]);
+	});
+
+	it("takes the effort-specific key an effort-tier id implies over an empty provider wildcard", () => {
+		expect(
+			lint(
+				{ "devin/claude-mythos-9:high": [glm], "devin/*": [], task: [vibe] },
+				{ task: "devin/claude-mythos-9-high" },
+			),
+		).toEqual([
+			"Fallback chain for role 'task' is not walked when its primary devin/claude-mythos-9:high fails in a session: model key 'devin/claude-mythos-9:high' owns that model",
+		]);
+	});
+
+	it("resolves a role alias like session startup", () => {
+		expect(
+			lint(
+				{ "anthropic/claude-sonnet-5-5": ["openai/gpt-4o-mini"], default: [glm] },
+				{ default: "@slow", slow: "anthropic/claude-sonnet-5-5" },
+			),
+		).toEqual([
+			"Fallback chain for role 'default' is not walked when its primary anthropic/claude-sonnet-5-5 fails in a session: model key 'anthropic/claude-sonnet-5-5' owns that model",
+		]);
+	});
+
+	it("skips a role assigned an ordered list, whose starting model depends on credentials", () => {
+		expect(
+			lint(
+				{ "anthropic/*": ["openai/gpt-4o-mini"], default: [glm] },
+				{ default: "anthropic/claude-sonnet-5-5,openai/gpt-4o-mini" },
+			),
+		).toEqual([]);
 	});
 
 	it("counts catalog respellings as repeats but not other efforts or other chains", () => {
