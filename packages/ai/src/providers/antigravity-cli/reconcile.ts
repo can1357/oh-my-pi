@@ -205,6 +205,11 @@ function carriesAnswer(result: ToolResultMessage, call?: ToolCall): boolean {
 	);
 }
 
+/** The agent loop executes complete calls under both end_turn and tool_use. */
+function canHavePendingCalls(message: AssistantMessage): boolean {
+	return message.stopReason === "stop" || message.stopReason === "toolUse";
+}
+
 /** Pair in transcript order. A future provider switch must not change the owner of an earlier result. */
 function replayGroups(messages: readonly Message[], split: number, hasRequest: boolean): ReplayGroup[] {
 	const calls = new ToolCallIndex<{ group: ReplayGroup; call: ToolCall }>();
@@ -251,7 +256,7 @@ function replayGroups(messages: readonly Message[], split: number, hasRequest: b
 		}
 		group.indices.push(index);
 		// A side question can arrive after one native sibling has completed but before the next one returns.
-		if (message.stopReason === "toolUse" && index === split - 1 && split < messages.length && group.results)
+		if (canHavePendingCalls(message) && index === split - 1 && split < messages.length && group.results)
 			group.required = true;
 		for (const call of message.content) {
 			if (call.type === "toolCall") calls.add(message.api, call.id, { group, call });
@@ -307,12 +312,7 @@ function selectReplay(
 					projected.add(index);
 				}
 				minimum = pinned?.size === answered?.size ? parts[index] : (projectReply(message, pinned) ?? parts[index]);
-				if (
-					full &&
-					message.stopReason === "toolUse" &&
-					group.indices.at(-1) === split - 1 &&
-					split < replay.length
-				) {
+				if (full && canHavePendingCalls(message) && group.indices.at(-1) === split - 1 && split < replay.length) {
 					const content = message.content.filter(
 						part =>
 							part.type === "text" ||

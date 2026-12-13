@@ -683,11 +683,14 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(sent).not.toContain(big);
 	});
 
-	it("labels the pending read a side question refers to without claiming it completed", () => {
-		const pending = assistantMessage([
-			{ type: "text", text: "Checking settings." },
-			{ type: "toolCall", name: "read", id: "current", arguments: { path: "settings/invoices.toml" } },
-		]);
+	it.each(["stop", "toolUse"] as const)("labels a pending read under %s without claiming it completed", stopReason => {
+		const pending = assistantMessage(
+			[
+				{ type: "text", text: "Checking settings." },
+				{ type: "toolCall", name: "read", id: "current", arguments: { path: "settings/invoices.toml" } },
+			],
+			{ stopReason },
+		);
 		const sent = texts(replayPrompt([...turns(1, 160_000), user("Check settings"), pending, user("Which file?")]));
 		expect(sent).toContain("Checking settings.");
 		expect(sent.some(text => text.startsWith("<pending_tool_call ") && text.includes("settings/invoices.toml"))).toBe(
@@ -909,15 +912,21 @@ describe("antigravity-cli replayPrompt", () => {
 		).toThrow(/required context.*prompt was not sent/);
 	});
 
-	it.each(["native", "single reply"] as const)(
-		"identifies the pending file without relabelling a completed sibling in a %s batch",
-		shape => {
+	it.each([
+		["native", "toolUse"],
+		["native", "stop"],
+		["single reply", "toolUse"],
+		["single reply", "stop"],
+	] as const)(
+		"identifies the pending file without relabelling a completed sibling in a %s batch under %s",
+		(shape, stopReason) => {
 			const first = { type: "toolCall" as const, name: "read", id: "one", arguments: { path: "finished.txt" } };
 			const second = { ...first, id: "two", arguments: { path: "important-config.json" } };
 			const completed = toolResultMessage(first.id, "CI passed");
 			const step = (call: typeof first) =>
 				assistantMessage([call], {
 					api: "antigravity-acp",
+					stopReason,
 					providerPayload: {
 						type: "antigravityCli",
 						conversationId: "session",
@@ -928,7 +937,7 @@ describe("antigravity-cli replayPrompt", () => {
 			const batch =
 				shape === "native"
 					? [step(first), completed, step(second)]
-					: [assistantMessage([first, second]), completed];
+					: [assistantMessage([first, second], { stopReason }), completed];
 			const sent = texts(
 				replayPrompt([
 					user("Inspect"),
