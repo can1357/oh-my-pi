@@ -83,7 +83,6 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	UsageReport,
-	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -593,7 +592,8 @@ import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
+import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
@@ -1586,6 +1586,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
+	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -5603,6 +5604,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
+					this.#promptPreludes.get(message),
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -11262,7 +11264,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
 					referenced,
 				);
-				return notice ? [...additional, notice] : additional;
+				if (!notice) return additional;
+				// Unlike a queued companion, a catch-up announcement follows the delivered batch.
+				// Rewinding the next user prompt must not take that announcement with it.
+				this.#promptPreludes.set(notice, false);
+				return [...additional, notice];
 			},
 		};
 	}
@@ -11747,6 +11753,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// (issue #1246) still clear it for re-injection on the next turn.
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
+			}
+			if (isUserTurn || isUserQueuedMessage(message)) {
+				for (const prelude of messages) {
+					if (prelude === message) break;
+					this.#promptPreludes.set(prelude, true);
+				}
 			}
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
@@ -17369,17 +17381,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Invalid entry ID for branching");
 		}
 
-		const selectedText = userTurnDraft(selectedEntry) ?? "";
-		const request = transcriptEntryMessage(selectedEntry);
-		const selectedImages =
-			request && (request.role === "user" || request.role === "custom")
-				? this.#extractUserMessageImages(request.content)
-				: [];
-		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
+		const draft = userTurnForRewind(this.sessionManager, selectedEntry);
+		const sourceId = this.sessionManager.getSessionId();
+		const sourceDir = this.sessionManager.getArtifactsDir();
+		const completed = await this.#branchIntoNewSession("branch", entryId, draft.parentId, {
 			copyArtifacts: true,
 			trigger: "rewind",
 		});
-		return { selectedText, selectedImages, cancelled: !completed };
+		if (completed && draft.images.length) {
+			await carryDraftImageFiles(
+				draft.images,
+				{ getSessionId: () => sourceId, getArtifactsDir: () => sourceDir },
+				this.sessionManager,
+			);
+		}
+		return { selectedText: draft.text, selectedImages: draft.images, cancelled: !completed };
 	}
 
 	/**
@@ -17787,14 +17803,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// data) — fall through to a plain leaf move so navigation still works.
 		}
 
-		// Collect entries to summarize (from old leaf to common ancestor). For an
-		// `ask` re-answer completion, the branch point is `targetEntry.parentId`
-		// (the new sibling toolResult lands there, not on `targetId`) — anchor
-		// the collection there too, or the old answer entry is neither on the
-		// new branch nor included in the summary (chatgpt-codex review on
-		// #5895).
-		const summaryAnchorId =
-			options.reanswerAskResult !== undefined && targetIsAskResult && targetEntry.parentId !== null
+		const draft = targetIsUserRequest ? userTurnForRewind(this.sessionManager, targetEntry) : undefined;
+		// Summarize from the actual branch point, including a request taken back into the editor,
+		// a cut assistant copy branching off its parent, or an ask result replaced by a sibling.
+		const summaryAnchorId = draft
+			? draft.parentId
+			: cutMessage || (options.reanswerAskResult !== undefined && targetIsAskResult)
 				? targetEntry.parentId
 				: landingId;
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
@@ -17923,18 +17937,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
 
-		if (targetIsUserRequest) {
+		if (draft) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
-			// (null if root), the draft the user typed goes back to the editor with its images.
-			newLeafId = targetEntry.parentId;
-			editorText = userTurnDraft(targetEntry);
-			const request = transcriptEntryMessage(targetEntry);
-			editorRichText = request ? readMessageRichText(request) : undefined;
-			const targetImages =
-				request && (request.role === "user" || request.role === "custom")
-					? this.#extractUserMessageImages(request.content)
-					: [];
-			if (targetImages.length > 0) editorImages = targetImages;
+			// before its first prelude (null if root), draft goes back to the editor with its images.
+			newLeafId = draft.parentId;
+			editorText = draft.text;
+			editorRichText = draft.richText;
+			if (draft.images.length > 0) editorImages = draft.images;
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -18008,6 +18017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
+		this.#clearSessionScopedToolState({ sameSession: true });
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
@@ -18168,15 +18178,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				.join("");
 		}
 		return "";
-	}
-
-	/** Image parts of a stored user request, in submission order — index N-1 backs the
-	 *  `[Image #N]` marker in the message text, so restoring them alongside the text keeps
-	 *  positional markers resolvable on resubmit. */
-	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
-		if (!Array.isArray(content)) return [];
-		const blocks: readonly UserContentBlock[] = content;
-		return blocks.filter((c): c is ImageContent => c.type === "image");
 	}
 
 	/**
