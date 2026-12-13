@@ -301,6 +301,7 @@ import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
+	type SkillVisibilitySnapshot,
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
@@ -944,6 +945,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** @internal Restore a parked subagent's live and rendered skill visibility. */
+	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
@@ -4753,6 +4756,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolNames,
 			tools,
 			toolCommands,
+			hiddenSkillNames,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			let activeRepoContext = initialActiveRepoContext;
@@ -4971,7 +4975,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
-				hiddenSkills: session?.hiddenSkillNames,
+				hiddenSkills: hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -5206,6 +5210,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			initialToolNames,
 			toolRegistry,
 			toolSession.toolCommands,
+			options.initialSkillVisibility?.promptHiddenNames,
 		);
 
 		const promptTemplates = await promptTemplatesPromise;
@@ -6002,6 +6007,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
@@ -6896,7 +6902,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// install that backend's per-session state first so the capture turn's
 		// `learn` tool observes the same initialized state as normal memory tools.
 		// Other sessions keep memory startup in the background to preserve the
-		// existing startup profile.
+		// existing startup profile; it runs in the session's memory transition
+		// queue, so a prompt sent before it finishes (`omp -p`, RPC) waits for the
+		// backend's state instead of skipping first-turn recall (#22729).
 		//
 		// The controller is installed for every top-level session and gates each
 		// stop on the live `autolearn.enabled`, so enabling or disabling it
@@ -6905,10 +6913,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// tools per run. The subscription lives for the session's lifetime; the
 		// reference is intentionally discarded (the listener retains it).
 		if (!restrictToolNames) {
+			const memoryStartup = logger.time("startMemoryStartupTask", () =>
+				session.startMemoryBackend(startMemoryBackend),
+			);
 			if (cfgAutolearnEnabled.get(settings) && taskDepth === 0) {
-				await logger.time("startMemoryStartupTask", startMemoryBackend);
+				await memoryStartup;
 			} else {
-				void logger.time("startMemoryStartupTask", startMemoryBackend);
+				void memoryStartup;
 			}
 			if (taskDepth === 0) {
 				new AutoLearnController({

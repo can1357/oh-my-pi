@@ -254,6 +254,7 @@ export class Reconciler {
 	#ops: TspOp[] = [];
 	#late: TspOp[] = [];
 	#removed: Rec[] = [];
+	readonly #settles: Rec[] = [];
 	#blobs = new Set<string>();
 
 	constructor(surface: Surface, root: string, env: NativeEnvironment, onDirty: () => void) {
@@ -285,6 +286,7 @@ export class Reconciler {
 		this.#ops = [];
 		this.#late = [];
 		this.#removed = [];
+		this.#settles.length = 0;
 		this.#blobs = new Set();
 		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
 		this.#staleRegions = [];
@@ -327,6 +329,9 @@ export class Reconciler {
 			ops.push(["del", rec.id]);
 			this.#release(rec);
 		}
+		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
+		// a block deleted this frame takes none.
+		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -1034,7 +1039,7 @@ export class Reconciler {
 	 */
 	#settle(rec: Rec): void {
 		rec.settled = true;
-		if (this.#env.hasFeature("settle")) this.#late.push(["settle", rec.id]);
+		if (this.#env.hasFeature("settle")) this.#settles.push(rec);
 		const drop = (r: Rec): void => {
 			r.stop?.();
 			r.stop = null;

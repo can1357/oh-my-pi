@@ -3,6 +3,7 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -353,6 +354,8 @@ export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, Se
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
+	/** Idle cause belongs to the summary, not a second display message. */
+	idle?: IdleCompactionInfo;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {

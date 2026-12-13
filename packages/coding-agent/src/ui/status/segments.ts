@@ -325,6 +325,17 @@ function modeSeg(input: SegInput): SegView | null {
 			"agents",
 		);
 	}
+	if (facts.precise) {
+		return view(
+			input,
+			[span("Precise", nativeAccent(input, "accent"))],
+			[
+				{ icon: "precise", s: accent },
+				{ t: "Precise", s: accent },
+			],
+			"precise",
+		);
+	}
 	const loop = facts.loop;
 	if (loop) {
 		const paused = loop.state === "paused";

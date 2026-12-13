@@ -18,6 +18,7 @@ import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
+import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { BtwNote } from "../../ui/overlays/panels/btw-note";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
@@ -135,6 +136,8 @@ export class BtwController {
 	readonly #awaitingExtensions = new Set<string>();
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
+
+	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
@@ -676,6 +679,8 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
+			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
+			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -775,7 +780,9 @@ export class BtwController {
 	#mountInline(request: BtwRequest): void {
 		this.ctx.shell.dock.slot("btw").set(() =>
 			BtwPanel({
-				question: request.question,
+				question: btwQuestionText(request),
+				images: request.images,
+				showImages: this.#showImages,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -909,6 +916,7 @@ export class BtwController {
 			() =>
 				BtwNote({
 					record: note.record,
+					showImages: this.#showImages,
 					folded: note.folded,
 					active: () => this.#focus() === id,
 					revision: note.revision,

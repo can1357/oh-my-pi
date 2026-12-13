@@ -239,9 +239,10 @@ pub struct HoldOptions {
 
 /// Where focus ended after a takeover input call.
 ///
-/// Input calls resolve to it on macOS and Windows when they took over, as
-/// the window server reports it; other backends and background delivery
-/// resolve to `null`.
+/// Input calls resolve to it on macOS, Windows and X11 when they took over, as
+/// the window server (on X11, the window manager's active window) reports it;
+/// an X11 window manager that names no active window, other backends and
+/// background delivery resolve to `null`.
 #[napi(object)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopFocusReturn {

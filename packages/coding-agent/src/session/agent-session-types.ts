@@ -58,7 +58,7 @@ import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
-import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
+import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
@@ -298,6 +298,11 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
+	/**
+	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
+	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
+	 */
+	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
 	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */

@@ -28,13 +28,14 @@ import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import {
 	cfgSymbolPreset,
-	cfgDisplayShowTokenUsage,
+	cfgDisplayCacheMissMarker,
 	cfgThemeDark,
 	cfgTerminalShowProgress,
 	cfgSetupVersion,
 	cfgStatusLineLeftSegments,
 	cfgComposerPredictionTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
@@ -213,14 +214,34 @@ const migrationCases: MigrationCase[] = [
 	[
 		{ display: { hideToolActivity: true } },
 		{ "display.toolActivity": "hidden" },
-		{ display: { toolActivity: "hidden", showTokenUsage: true } },
+		{ display: { toolActivity: "hidden", cacheMissMarker: true } },
 	],
 	[
 		{ display: { hideToolActivity: false } },
 		{ "display.toolActivity": "detailed" },
-		{ display: { toolActivity: "detailed", showTokenUsage: true } },
+		{ display: { toolActivity: "detailed", cacheMissMarker: true } },
 	],
 	['"display.hideToolActivity": true\ndisplay:\n  toolActivity: concise\n', { "display.toolActivity": "concise" }],
+	// The turn footer always showed; the old toggles added the request row's metrics and its Δ.
+	[
+		{ display: { showTokenUsage: true, showTurnTime: true } },
+		// Request cost and duration never showed before, so they do not migrate on.
+		{
+			"display.usage.items": [
+				...USAGE_ITEMS.filter(
+					item => item !== "request.delta" && item !== "request.cost" && item !== "request.duration",
+				),
+				"request.delta",
+			],
+		},
+	],
+	[{ display: { showTokenUsage: false, showTurnTime: true } }, { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
+	// Quoted-dotted `false` too: it must still override a lower layer's migrated `true`.
+	['"display.showTokenUsage": false\n', { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
+	[
+		'"display.showTokenUsage": true\ndisplay:\n  usage:\n    items: [request.rate]\n',
+		{ "display.usage.items": ["request.rate"] },
+	],
 	[{ search: { enabled: false, contextBefore: 2, contextAfter: 5 } }, grep],
 	[{ "search.enabled": false, "search.contextBefore": 2, "search.contextAfter": 5 }, grep],
 	[
@@ -347,7 +368,7 @@ describe("Settings", () => {
 	const brokenBackups = (dir: string) => fs.readdirSync(dir).filter(name => name.startsWith("config.yml.broken-"));
 	/** Touches an unrelated key so the (migrated) tree is written back, then returns config.yml. */
 	const saveTouched = async (settings: Settings) => {
-		cfgDisplayShowTokenUsage.set(settings, true);
+		cfgDisplayCacheMissMarker.set(settings, true);
 		await settings.flush();
 		return readSettings();
 	};
@@ -951,13 +972,13 @@ describe("Settings", () => {
 	describe("get()", () => {
 		it("resolves overrides, schema defaults, and falsey values", () => {
 			const isolated = Settings.isolated({
-				"display.showTokenUsage": false,
+				"display.cacheMissMarker": false,
 				setupVersion: 0,
 				shellPath: "",
 				enabledModels: [],
 			});
 
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
 			expect(cfgSetupVersion.get(isolated)).toBe(0);
 			expect(cfgShellPath.get(isolated)).toBe("");
 			expect(cfgEnabledModels.get(isolated)).toEqual([]);
@@ -976,13 +997,13 @@ describe("Settings", () => {
 		it("invalidates cached resolved values after set, override, and clearOverride", () => {
 			const isolated = Settings.isolated();
 
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
-			cfgDisplayShowTokenUsage.set(isolated, true);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(true);
-			cfgDisplayShowTokenUsage.override(isolated, false);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
-			cfgDisplayShowTokenUsage.clearOverride(isolated);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(true);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
+			cfgDisplayCacheMissMarker.set(isolated, true);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(true);
+			cfgDisplayCacheMissMarker.override(isolated, false);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
+			cfgDisplayCacheMissMarker.clearOverride(isolated);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(true);
 		});
 
 		it("isolates mutable defaults between instances and from the schema", () => {
@@ -1424,7 +1445,7 @@ describe("Settings", () => {
 
 			expect(fs.readFileSync(markerPath, "utf8")).toBe("0.40.0");
 			expect("lastChangelogVersion" in onDisk).toBe(false);
-			expect((onDisk.display as Record<string, unknown>).showTokenUsage).toBe(true);
+			expect((onDisk.display as Record<string, unknown>).cacheMissMarker).toBe(true);
 
 			fs.writeFileSync(markerPath, "0.41.0");
 			await writeSettings({ lastChangelogVersion: "0.40.0" });

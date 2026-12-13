@@ -31,6 +31,7 @@ import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
 import { bodySpans, paintPresenterRows } from "../figures/presented";
 import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
+import { isActive } from "./frame";
 import { lookFor, type ToolProps, toolProps } from "./look";
 
 /** `cx` with some fields replaced (its getters keep reading the paint environment). */
@@ -258,8 +259,10 @@ function paintLook(node: UiNode, cx: PaintContext): Block {
 
 function paintLookRows(node: UiNode, cx: PaintContext): Block {
 	const look = lookFor(node);
-	// A look that does not animate draws its still frame in the transcript (its spinner never ticks there).
-	const still = look.animated || look.clocked ? cx : withContext(cx, { reduceMotion: true, spinnerInterval: 0 });
+	// An animated look ticks only while its call is pending or running; settled, or a look that does
+	// not animate, draws its still frame in the transcript (its spinner never ticks there).
+	const moves = look.clocked || (look.animated && isActive(toolProps(node)));
+	const still = moves ? cx : withContext(cx, { reduceMotion: true, spinnerInterval: 0 });
 	if (look.boxed) {
 		const inner = look.paint(node, withContext(still, { width: Math.max(1, cx.width - 2) }));
 		if (inner.rows.length === 0) return EMPTY_BLOCK;

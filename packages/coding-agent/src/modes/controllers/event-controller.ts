@@ -24,7 +24,6 @@ import {
 	isSilentAbort,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
-	isUserTurnInitiator,
 	readQueueChipText,
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
@@ -82,21 +81,21 @@ import { reportProgramResume } from "../../utils/program-resume";
 import {
 	cfgCompletionNotify,
 	cfgDisplayCacheMissMarker,
-	cfgDisplayShowTokenUsage,
-	cfgDisplayShowTurnTime,
 	cfgDisplayStepSummaries,
 	cfgDisplaySmoothStreaming,
 	cfgErrorNotify,
 	cfgTerminalShowImages,
 	cfgTerminalShowProgress,
+	usageItems,
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { displaceableBy } from "../utils/displaceable";
-import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
+import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -110,7 +109,7 @@ export interface GuestHostActivity {
 export interface ParkedAnchors {
 	/** The turn's live `todo` snapshot, taken unsealed. */
 	readonly todo: PendingTool | undefined;
-	readonly turnStartedAt: number | undefined;
+	/** The turn's clock and partial totals. */
 	readonly turnUsage: TurnUsageTally;
 	readonly backgroundCallIds: readonly string[];
 	/** Omit these blocks (and their pending handles): the focus restore redraws the request or live reply. */
@@ -355,11 +354,9 @@ export class EventController {
 	#closedReadGroups = new Set<PendingTool>();
 	/** Edit-like cards still computing the diff preview an approval dialog waits for, by call id. */
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
-	/** Timestamp of the current turn's user prompt; drives the usage row's prompt→yield delta. */
-	#turnStartedAt: number | undefined = undefined;
-	/** The running turn's token and cost totals, shown under its last answer on a TSP terminal. */
+	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
 	#turnUsage = new TurnUsageTally();
-	/** When the last completed run ended; stale `#turnStartedAt` anchors are cleared against it. */
+	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
 	// already seen in the current streaming message. A newly appearing one breaks
@@ -1750,7 +1747,6 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
-		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
@@ -1897,13 +1893,7 @@ export class EventController {
 		// earlier prompt. Normal user turns reseed via message_start before
 		// agent_start; retries of the same turn keep the anchor because it still
 		// postdates the last completed run.
-		if (
-			this.#turnStartedAt !== undefined &&
-			this.#lastAgentEndAt !== undefined &&
-			this.#turnStartedAt < this.#lastAgentEndAt
-		) {
-			this.#turnStartedAt = undefined;
-		}
+		this.#turnUsage.dropStaleStart(this.#lastAgentEndAt);
 		this.#clearApprovalPreviewGates();
 		// A session that started on a plan model has had no switch to announce it.
 		this.ctx.showActiveModelNotice();
@@ -1976,13 +1966,8 @@ export class EventController {
 			}
 			this.#renderedCustomMessages.add(signature);
 			this.#resetReadGroup();
-			// A directly-invoked `/skill:` or writable-collab custom prompt is the
-			// run's initiating message (user attribution): seed the prompt→yield
-			// delta from it, the same as a user message.
-			if (event.message.role === "custom" && isUserTurnInitiator(event.message)) {
-				this.#turnStartedAt = event.message.timestamp;
-				this.#turnUsage.reset();
-			}
+			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
+			this.#turnUsage.observe(event.message);
 			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
 			if (
 				event.message.role === "custom" &&
@@ -2011,12 +1996,8 @@ export class EventController {
 			}
 		} else if (event.message.role === "user") {
 			vocalizer.clear();
-			// Only genuinely user-attributed prompts anchor the delta; a mid-run
-			// agent-attributed `user` message (advisor tool-loop redirect) must not.
-			if (event.message.attribution !== "agent") {
-				this.#turnStartedAt = event.message.timestamp;
-				this.#turnUsage.reset();
-			}
+			// A user-attributed prompt starts the turn's clock; an advisor's redirect does not.
+			this.#turnUsage.observe(event.message);
 			const userText = textContent(event.message.content);
 			const imageBlocks =
 				typeof event.message.content === "string"
@@ -2069,13 +2050,8 @@ export class EventController {
 			// queued follow-up drained inside the current run — plan approval, /goal)
 			// starts fresh work without a new agent_start: clear the preceding user
 			// prompt's anchor so its rows don't inherit the old turn's span.
-			if (event.message.synthetic) {
-				// A deliberate operator action (`.`, `c` continue shortcut) is the
-				// turn's own prompt: anchor the delta to it instead of clearing.
-				if (event.message.userInitiated) this.#turnStartedAt = event.message.timestamp;
-				else this.#turnStartedAt = undefined;
-				this.#turnUsage.reset();
-			}
+			// A deliberate operator action (`.`, `c` continue shortcut) is the turn's own prompt.
+			this.#turnUsage.observe(event.message);
 		} else if (event.message.role === "fileMention") {
 			this.#resetReadGroup();
 			this.ctx.addMessageToChat(event.message);
@@ -2363,7 +2339,6 @@ export class EventController {
 		this.#streamBlocks = new Set();
 		return {
 			todo,
-			turnStartedAt: this.#turnStartedAt,
 			turnUsage,
 			backgroundCallIds: [...this.#backgroundCallIds],
 			transientBlocks,
@@ -2380,10 +2355,11 @@ export class EventController {
 		this.inheritTurnUsage(anchors.turnUsage);
 		if (this.ctx.viewSession.isStreaming) {
 			this.inheritDisplaceableTodo(anchors.todo);
-			this.inheritTurnStart(anchors.turnStartedAt);
 			this.#readToolCallArgs = anchors.readArgs;
 			this.#readToolCallAssistantComponents = anchors.readAssistants;
 		} else {
+			// An idle view hands no clock on to the next run, as an idle replay does.
+			anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 			anchors.todo?.seal();
 		}
 		this.markBackgroundCalls(anchors.backgroundCallIds);
@@ -2395,18 +2371,9 @@ export class EventController {
 	}
 
 	/**
-	 * Adopt the rebuild's replayed user-prompt timestamp so a still-running turn
-	 * keeps its prompt→yield delta. Focus attach and mid-turn rebuilds reset the
-	 * controller's turn start before replaying entries; without the handoff the
-	 * in-flight assistant `message_end` would render the usage row without the
-	 * elapsed figure. Mirrors {@link inheritDisplaceableTodo}. Drops the
-	 * candidate when the rebuild saw no user message.
+	 * Install the open turn's tally after replay: its clock keeps a still-running turn's prompt→yield
+	 * delta, and only persisted assistant messages have contributed to its totals.
 	 */
-	inheritTurnStart(turnStartedAt: number | undefined): void {
-		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
-	}
-
-	/** Install the open turn's tally after replay; only persisted assistant messages have contributed. */
 	inheritTurnUsage(tally: TurnUsageTally): void {
 		this.#turnUsage = tally;
 	}
@@ -2870,39 +2837,23 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+			const turnUsage = this.#turnUsage.add(event.message);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
-			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
+			const request = assistantUsageIsBilled(event.message.usage)
+				? requestUsage(event.message, this.#turnUsage.startedAt, usageItems(settings))
+				: undefined;
+			// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
+			if (request && usageMetrics(request).length > 0) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
-				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
-					? turnElapsedMs(this.#turnStartedAt, event.message)
-					: undefined;
 				const usageAttached =
-					readCallIds !== undefined &&
-					(this.#lastReadGroup?.group?.attachUsage(
-						readCallIds,
-						event.message.usage,
-						event.message.duration,
-						event.message.ttft,
-						event.message.timestamp,
-						turnElapsed,
-					) ??
-						false);
+					readCallIds !== undefined && (this.#lastReadGroup?.group?.attachUsage(readCallIds, request) ?? false);
 				if (!usageAttached) {
 					this.#resetReadGroup();
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
-					const { usage, duration, ttft, timestamp } = event.message;
 					const summary = signal<string | undefined>(undefined);
-					presentUsageRow(this.ctx, {
-						usage,
-						durationMs: duration,
-						ttftMs: ttft,
-						timestamp,
-						turnElapsedMs: turnElapsed,
-						summary,
-					});
-					this.#stepCaption = { timestamp, summary };
+					presentUsageRow(this.ctx, { ...request, summary });
+					this.#stepCaption = { timestamp: event.message.timestamp, summary };
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);

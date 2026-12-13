@@ -689,6 +689,10 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
 	const direct = extractToolLocations(details, cwd);
+	const detailsLine = "firstChangedLine" in details ? details.firstChangedLine : undefined;
+	if (typeof detailsLine === "number" && detailsLine > 0) {
+		for (const location of direct) location.line = detailsLine;
+	}
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
@@ -708,6 +712,13 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);
+		if (typeof entry === "object" && entry !== null && "firstChangedLine" in entry) {
+			const entryLine = entry.firstChangedLine;
+			if (typeof entryLine === "number" && entryLine > 0) {
+				locations.push({ path, line: entryLine });
+				continue;
+			}
+		}
 		locations.push({ path });
 	}
 	return locations;

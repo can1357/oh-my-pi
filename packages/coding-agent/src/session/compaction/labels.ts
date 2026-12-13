@@ -1,3 +1,4 @@
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils/format";
 import type { CompactionMethod } from "./types";
@@ -24,7 +25,7 @@ export function isCompactionMethod(value: unknown): value is CompactionMethod {
 export const IDLE_COMPACTION_MARKER_MESSAGE_TYPE = "idle-compaction-marker";
 
 /** When idle maintenance compacted the session. */
-export type IdleCompactionTrigger = "idle-timer" | "cold-resume" | "model-switch";
+export type IdleCompactionTrigger = IdleCompactionInfo["trigger"];
 
 /** Token accounting and method selected for the marker. */
 export interface IdleCompactionMarkerInfo {
@@ -82,6 +83,21 @@ export function compactionLabel(
 	}
 }
 
+function fallbackLabel(method: unknown, fallbackFrom: unknown): string {
+	return isCompactionMethod(fallbackFrom) && fallbackFrom !== method
+		? ` · fallback from ${COMPACTION_LABELS[fallbackFrom].pending}`
+		: "";
+}
+
+/** The expandable divider carries the reason and fallback for idle passes that produced a summary. */
+export function compactionSummaryLabel(
+	summary: { method?: unknown; idle?: IdleCompactionInfo },
+	symbols?: Pick<SymbolSet, "symbol">,
+): string {
+	const { method, idle } = summary;
+	return compactionLabel(method, "done", symbols, idle?.trigger) + fallbackLabel(method, idle?.fallbackFrom);
+}
+
 /** Completed divider with the best available token count and any distinct method that fell back. */
 export function formatIdleCompactionLabel(info: IdleCompactionMarkerInfo, symbols?: Pick<SymbolSet, "symbol">): string {
 	const { trigger, method, fallbackFrom, tokensBefore, tokensAfter, tokensFreed } = info;
@@ -91,7 +107,5 @@ export function formatIdleCompactionLabel(info: IdleCompactionMarkerInfo, symbol
 		delta = `${formatNumber(tokensBefore)} → ${formatNumber(tokensAfter)} tokens`;
 	else if (tokensFreed !== undefined && tokensFreed > 0) delta = `${formatNumber(tokensFreed)} tokens freed`;
 	else delta = `${formatNumber(tokensBefore)} tokens`;
-	const fallback =
-		fallbackFrom && fallbackFrom !== method ? ` · fallback from ${COMPACTION_LABELS[fallbackFrom].pending}` : "";
-	return `${action} · ${delta}${fallback}`;
+	return `${action} · ${delta}${fallbackLabel(method, fallbackFrom)}`;
 }

@@ -25,6 +25,9 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
 import { ReadGroup, ReadGroupBlock, type ReadPresenter, type ReadResult } from "../../../src/ui/transcript/read-group";
+import { USAGE_ITEMS } from "../../../src/modes/view-model/overlays/usage-row";
+
+const ALL_USAGE = new Set(USAGE_ITEMS);
 import { nativeShell } from "../../helpers/native-shell";
 
 // This file publishes corpus themes as the active theme; put the previous one back for later files.
@@ -55,8 +58,17 @@ const STEPS: Record<string, (group: ReadGroup) => void> = {
 	"read b args": group => group.updateArgs({ path: "/abs/README.md" }, "b"),
 	"read c args": group => group.updateArgs({ path: "src/a.ts:40-50" }, "c"),
 	"usage attached": group => {
-		if (group.entries().some(entry => entry.id === "x")) group.attachUsage(["x"], USAGE, 100);
-		else group.attachUsage(["a", "c"], USAGE, 1200, 300, 0, 5000);
+		if (group.entries().some(entry => entry.id === "x"))
+			group.attachUsage(["x"], { usage: USAGE, durationMs: 100, items: ALL_USAGE });
+		else
+			group.attachUsage(["a", "c"], {
+				usage: USAGE,
+				durationMs: 1200,
+				ttftMs: 300,
+				timestamp: 0,
+				turnElapsedMs: 5000,
+				items: ALL_USAGE,
+			});
 	},
 	"read b markdown result": group =>
 		group.updateResult(result("# Title\n\nbody text", { contentType: "text/markdown" }), false, "b"),

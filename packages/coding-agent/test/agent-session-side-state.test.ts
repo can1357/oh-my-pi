@@ -1,13 +1,14 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
 
 /** A completed Responses stream that answers "Answer". */
-function response(id: string): Response {
+function response(id: string, inputTransformations?: ProviderInputTransformation[]): Response {
 	const message = { type: "message", id: `msg_${id}`, role: "assistant" };
 	const events = [
 		{ type: "response.output_item.added", item: { ...message, status: "in_progress", content: [] } },
@@ -18,7 +19,12 @@ function response(id: string): Response {
 		},
 		{
 			type: "response.completed",
-			response: { id, status: "completed", usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 } },
+			response: {
+				id,
+				status: "completed",
+				usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 },
+				input_transformations: inputTransformations,
+			},
 		},
 	];
 	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -82,6 +88,24 @@ describe("one-shot side request state", () => {
 		const chains = () => (session.providerSessionState.get("openai-responses:openai") as ResponsesState).chains.size;
 		return { session, bodies, main, chains };
 	}
+
+	it("attributes an ephemeral provider warning to the child session, not the caller", async () => {
+		const { session: parent } = harness.create();
+		const removed = { type: "remove", id: "rs_completion_probe", reason: "prefix_mismatch" };
+		const { session: child } = rig(() => response("resp_probe", [removed]));
+		const warnings: logger.LogEvent[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.level === "warn" && event.message.includes("API removed reasoning items")) warnings.push(event);
+		});
+		try {
+			await logger.withContext({ sessionId: parent.sessionId }, () =>
+				child.runEphemeralTurn({ promptText: "How far along is the task?", purpose: "task-completion-probe" }),
+			);
+		} finally {
+			unregister();
+		}
+		expect(warnings).toMatchObject([{ context: { sessionId: child.sessionId, transformations: [removed] } }]);
+	});
 
 	it("releases completed one-shot histories while preserving main and reusable side response chains", async () => {
 		const { session, bodies, main, chains } = rig();
