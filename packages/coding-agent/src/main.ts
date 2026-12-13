@@ -2252,7 +2252,7 @@ export async function runRootCommand(
 				}
 				return preparedModel;
 			};
-			// Pre-session picker search spend is bounded locally; no session exists yet to journal against.
+			// Pre-session `--search` / `Alt+S` judge/smol spend is intentionally un-gated and not carried into the resumed session's CostGate.
 			const pickerCostGate = new CostGate(settingsInstance, 0, () => {});
 			const selectSessionImpl =
 				deps.selectSession ??

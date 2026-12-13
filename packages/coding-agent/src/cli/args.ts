@@ -132,12 +132,13 @@ export function validateSearchLaunch(args: Args, interactive: boolean): void {
 		args.restore ||
 		args.fromClaude ||
 		args.fromCodex ||
+		args.fromAgy ||
 		args.sessionId !== undefined ||
 		args.noSession ||
 		args.goal !== undefined
 	) {
 		throw new CliUsageError(
-			"--search opens the interactive resume picker (cannot combine with --resume <id>, --continue, --fork, --restore, --from-claude, --from-codex, --session-id, --goal, or --no-session).",
+			"--search opens the interactive resume picker (cannot combine with --resume <id>, --continue, --fork, --restore, --from-claude, --from-codex, --from-agy, --session-id, --goal, or --no-session).",
 		);
 	}
 }
