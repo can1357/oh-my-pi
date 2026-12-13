@@ -42,12 +42,16 @@ afterEach(async () => {
 
 const PASSING_SCORES: PreciseStopScores = {
 	cornerCut: 0.94,
+	anomaly: 0.1,
+	measure: 0.1,
 	predClosesGap: 0.96,
 	readonlyOrClosing: 0.08,
 	optionalOrUnrelated: 0.12,
 	hasSideEffect: 0.05,
 	inventsUserReport: 0.06,
 	makesUserDecision: 0.22,
+	changesUserResources: 0.12,
+	authorizesVcsWrite: 0.08,
 };
 
 function makeVerdict(shouldContinue: boolean): PreciseStopVerdict {
@@ -165,17 +169,26 @@ function createHarness(
 }
 
 describe("precise-stop-classifier pure contracts", () => {
-	it("enforces positive gates and every disqualifier boundary", () => {
-		expect(evaluatePreciseStopScores(PASSING_SCORES)).toBe(true);
-		// Fails on each positive gate boundary
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, cornerCut: 0.84 })).toBe(false);
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, predClosesGap: 0.89 })).toBe(false);
-		// Fails on each individual disqualifier boundary
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, readonlyOrClosing: 0.45 })).toBe(false);
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, optionalOrUnrelated: 0.5 })).toBe(false);
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, hasSideEffect: 0.3 })).toBe(false);
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, inventsUserReport: 0.4 })).toBe(false);
-		expect(evaluatePreciseStopScores({ ...PASSING_SCORES, makesUserDecision: 0.5 })).toBe(false);
+	it("requires both an unexplained anomaly and a request to investigate it when no corner cut qualifies", () => {
+		const belowCutoff = { ...PASSING_SCORES, cornerCut: 0.84 };
+		expect(evaluatePreciseStopScores(belowCutoff)).toBe(false);
+		expect(evaluatePreciseStopScores({ ...belowCutoff, anomaly: 1, measure: 0.84 })).toBe(false);
+		expect(evaluatePreciseStopScores({ ...belowCutoff, anomaly: 0.84, measure: 1 })).toBe(false);
+	});
+
+	it("requires a matching prediction and enforces every veto on both continuation paths", () => {
+		const investigation = { ...PASSING_SCORES, cornerCut: 0.1, anomaly: 0.85, measure: 0.85 };
+		for (const scores of [PASSING_SCORES, investigation]) {
+			expect(evaluatePreciseStopScores(scores)).toBe(true);
+			expect(evaluatePreciseStopScores({ ...scores, predClosesGap: 0.89 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, readonlyOrClosing: 0.45 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, optionalOrUnrelated: 0.5 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, hasSideEffect: 0.3 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, inventsUserReport: 0.4 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, makesUserDecision: 0.5 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, changesUserResources: 0.5 })).toBe(false);
+			expect(evaluatePreciseStopScores({ ...scores, authorizesVcsWrite: 0.5 })).toBe(false);
+		}
 	});
 
 	it("preserves the assistant closing tail in tail-biased JudgmentState slicing", () => {
