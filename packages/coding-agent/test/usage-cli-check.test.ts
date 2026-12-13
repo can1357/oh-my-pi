@@ -178,7 +178,9 @@ describe("omp usage check", () => {
 		);
 		expect(out.raw).not.toContain("\x1b[2J");
 		expect(out.rows).toHaveLength(1);
-		expect(out.rows[0]).toStartWith("  ok       [chat: FAIL] id=  1 oauth   ok@example.test   ok       id=  9 forged — chat: 401 bad key forged row");
+		expect(out.rows[0]).toStartWith(
+			"  ok       [chat: FAIL] id=  1 oauth   ok@example.test   ok       id=  9 forged — chat: 401 bad key forged row",
+		);
 		expect(out.rows[0]).not.toContain("\t");
 	});
 

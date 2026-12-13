@@ -147,12 +147,10 @@ describe("AuthStorage.health.check", () => {
 			}),
 			configValueResolver: async config => (config === "ref:echo" ? "sk-echoed-secret-1234" : config),
 		});
-		const completionProbe = vi
-			.fn<CompletionProbe>()
-			.mockImplementation(async ({ credential }) => ({
-				ok: false,
-				reason: `rejected Bearer ${credential.type === "api_key" ? credential.apiKey : credential.accessToken}`,
-			}));
+		const completionProbe = vi.fn<CompletionProbe>().mockImplementation(async ({ credential }) => ({
+			ok: false,
+			reason: `rejected Bearer ${credential.type === "api_key" ? credential.apiKey : credential.accessToken}`,
+		}));
 		const [result] = await auth.health.check({ completionProbe });
 		expect(result.reason).toBe("401: key [credential redacted] is invalid");
 		expect(result.completion?.reason).toBe("rejected Bearer [credential redacted]");
