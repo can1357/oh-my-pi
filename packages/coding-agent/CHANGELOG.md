@@ -11,6 +11,7 @@
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
+- Settings → Tasks hides the apply, merge, and commit options when isolated subagents are disabled ([#22635](https://github.com/can1357/oh-my-pi/issues/22635), [#22751](https://github.com/can1357/oh-my-pi/pull/22751) by [@holny](https://github.com/holny)).
 
 ## [19.6.0] - 2026-12-12
 
@@ -26,7 +27,6 @@
 ### Changed
 
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
-- Settings → Tasks hides the apply, merge, and commit options when isolated subagents are disabled ([#22635](https://github.com/can1357/oh-my-pi/issues/22635), [#22751](https://github.com/can1357/oh-my-pi/pull/22751) by [@holny](https://github.com/holny)).
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
