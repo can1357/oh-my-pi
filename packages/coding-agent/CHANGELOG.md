@@ -5,15 +5,26 @@
 ### Added
 
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Replies can now use callouts (`:::note`, `:::warning`, `:::insight`, …), folded details, tabs, columns, card grids, step timelines, stat tiles and trees; `[INFERENCE]` marks render as a pill, `path:line` references as clickable chips, and `diff` fences with per-line colors
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
+- In Tern, clicking a pasted text's label (`📄 #3`) in a sent message opens the whole text in Tern's editor
+- Opt in with `wait.watchdog: true` to stop the main agent sitting in a long `wait` while you hear nothing: after 3 minutes of only waiting, the wait ends and tells the agent to act when a job has printed nothing for 5 minutes, a subagent has made no request for 5 minutes, you have heard nothing for 10 minutes, or finished results are being held back
 
 ### Changed
 
 - Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Subagents now edit one shared tree and leave building to the main agent, which builds and validates once per wave instead of every subagent building in its own checkout; the main agent acts on each finished result instead of waiting for the rest
+- A file a bash command or eval cell moves (`mv`, a rename) now shows as one `Move a → b` row instead of a delete of the old path and a write of the new one
 
 ### Fixed
 
 - `/mcp enable` and `/mcp disable` now switch a discovered MCP server without copying it into your config, and a server held on or off by `disabledServers` or `enabledServers` actually changes ([#20079](https://github.com/can1357/oh-my-pi/pull/20079) by [@eggpeat](https://github.com/eggpeat))
+- Fixed Tern slowing down as a session grows: a tool call streaming after a finished run of compact tool rows no longer resends the whole run on every update, and an update or a new block no longer goes over the whole transcript.
+- Forking or navigating into a tool-call batch now follows the active branch's recorded results without crossing context boundaries or picking later sibling answers (off the active branch it follows the newest answer) ([#22813](https://github.com/can1357/oh-my-pi/pull/22813) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Rewinding or branching a user prompt now drops its hidden prelude notices (attachment source paths, magic keywords, eager task reminders), restores original attachment source metadata on the draft, and includes the rewound prompt in a `/tree` branch summary (root rewinds included); `history://` turn cutoffs also keep attachment notices with the prompt that supplied them ([#22814](https://github.com/can1357/oh-my-pi/pull/22814) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- A message sent while the agent is running after a model switch now gets the compaction the composer shows (e.g. shake) before it goes out, instead of reaching the new model over its context window and falling back to other compaction methods
+- Automatic compaction no longer tries the provider's server-side compaction when the history is already larger than the model's context window, which always failed with "prompt is too long"
+- A request with images that is over the model's context window is no longer sent a second time with the images inlined before compaction can recover
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Approving a session-only `cfg://modelRoles` change no longer also approves the models of untouched roles that a project config or project-defined model preset assigns.
 - Saving a `defaultThinkingLevel` or role through `cfg://…/save` that the session's model preset decides now reports it as an unsaved preset edit (keep it with `/modelpreset save`) instead of claiming it was saved to the global config.
@@ -44,6 +55,7 @@
 - Native compaction now keeps native reasoning off under External Thinking (the earlier fix never reached the request), sends the conversation's own reasoning effort instead of defaulting to high, and automatic native compaction uses your thinking budgets, so it reuses the conversation's prompt cache.
 - Auto-learn captures replay the conversation's mid-session effort changes on GPT-6 Codex models, keeping its cached prefix.
 - In Persistent mode, `/fork`, cut forks and `/tan` clones keep resending the controls the conversation was sent with, so their first request reuses its prompt cache.
+- Sessions no longer get renamed to "Rewrite scheduler webhook signatures" (or another example title from the title prompt) after a todo replan: a generated title that copies a prompt example is discarded and the current title kept.
 
 ## [19.6.0] - 2026-12-12
 

@@ -81,6 +81,8 @@ interface MarkdownToken {
 	codeBlockStyle?: string;
 	tokens?: MarkdownToken[];
 	items?: MarkdownToken[];
+	/** A rich block's (`directive`) title. */
+	titleTokens?: MarkdownToken[];
 }
 
 /**
@@ -162,7 +164,11 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 			}
 			if (token.type === "list") walk(token.items, top);
 			else if (token.type === "list_item") walk(token.tokens, top);
-			else walk(token.tokens, false);
+			else if (token.type === "directive") {
+				// A rich block's code is the reply's own, as in a list item; its title holds only inline text.
+				walk(token.titleTokens, false);
+				walk(token.tokens, top);
+			} else walk(token.tokens, false);
 		}
 	};
 	walk(lexMarkdown(text) as unknown as MarkdownToken[], true);

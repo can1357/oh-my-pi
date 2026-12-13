@@ -20,10 +20,10 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
-import { type Accessor, batch, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, type JSXNode, type Signal, signal, structural } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
 import { usageMetrics } from "../overlays/panels/usage-row";
@@ -968,23 +968,87 @@ function Preview(props: { readonly entry: ReadEntry; readonly group: ReadGroup }
 
 interface GroupNodeProps {
 	readonly group: ReadGroup;
-	readonly entries: readonly ReadEntry[];
+	/** The reads drawn: a change redraws the node in place. */
+	readonly entries: Accessor<readonly ReadEntry[]>;
 	readonly nodeKey?: string;
-	readonly hidden?: boolean;
-	/** A presenter's compact presentation of the (single) read. */
-	readonly compact?: CompactRow;
+	readonly hidden?: Accessor<boolean | undefined>;
+	/** A presenter's compact presentation of the (single) read; given for a compact read only. */
+	readonly compact?: Accessor<CompactRow | undefined>;
 	/** The (single) read's concise row. */
-	readonly activityLine?: HubRecentLine;
+	readonly activityLine?: Accessor<HubRecentLine | undefined>;
 	readonly onToggle: (collapsed: boolean) => void;
+}
+
+/** The `tool` props a read node shows (everything but children); see {@link groupView}. */
+interface GroupToolProps {
+	readonly status: TspCardStatus;
+	readonly collapsible: boolean;
+	readonly collapsed?: boolean;
+	readonly preview?: TspToolProps["preview"];
+	readonly at?: number;
+	readonly target: TspText;
+	readonly targetKind: "path" | "text";
+	readonly href?: string;
+	readonly hovercard?: TspPropNode;
+	readonly meta?: TspText[];
+	readonly badges?: { text: string; tone: TspTone }[];
+	readonly tone?: TspTone;
+	readonly hidden?: boolean;
+	readonly term: ReadGroupTerm;
 }
 
 /**
  * The reads as one inline `tool`: one file heads `Read path:13-36` (a
  * failure's message after it); several `Read a.ts, b.rs` over a row per file
- * and a section per previewed read.
+ * and a section per previewed read. The node stays across updates of its
+ * reads; only its props and body follow them.
  */
 function GroupNode(props: GroupNodeProps): JSXNode {
-	const { group, entries } = props;
+	const { group } = props;
+	const view = computed(() => {
+		group.track();
+		return groupView(group, props.entries(), props.compact?.(), props.activityLine?.(), props.hidden?.());
+	});
+	const prop =
+		<K extends keyof GroupToolProps>(name: K): Accessor<GroupToolProps[K]> =>
+		() =>
+			view().props[name];
+	return (
+		<tool
+			key={props.nodeKey}
+			name="read"
+			title="Read"
+			status={prop("status")}
+			frame="inline"
+			collapsible={prop("collapsible")}
+			collapsed={prop("collapsed")}
+			preview={prop("preview")}
+			role="omp.tool.read"
+			at={prop("at")}
+			target={prop("target")}
+			targetKind={prop("targetKind")}
+			href={prop("href")}
+			hovercard={prop("hovercard")}
+			meta={prop("meta")}
+			badges={prop("badges")}
+			tone={prop("tone")}
+			hidden={prop("hidden")}
+			term={prop("term")}
+			onToggle={props.onToggle}
+		>
+			{() => view().body}
+		</tool>
+	);
+}
+
+/** What a read node shows for `entries` now: its `tool` props and body. */
+function groupView(
+	group: ReadGroup,
+	entries: readonly ReadEntry[],
+	compact: CompactRow | undefined,
+	activityLine: HubRecentLine | undefined,
+	hidden: boolean | undefined,
+): { props: GroupToolProps; body: JSXNode } {
 	const rows = group.rows(entries);
 	const status = group.status(entries);
 	const previews = entries.filter(entry => entry.status !== "error" && group.previews(entry));
@@ -1070,63 +1134,46 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			if (own) body.push(<UsageText usage={own} nodeKey={`u${entry.id}`} />);
 		}
 	}
-	const compact = props.compact;
-	const term = groupTerm(group, entries, compact, props.activityLine);
+	const term = groupTerm(group, entries, compact, activityLine);
+	const shared = {
+		status,
+		at: entries[0]?.timestamp,
+		meta: head.meta,
+		badges: head.badges,
+		tone: status === "error" ? ("error" as const) : undefined,
+		hidden,
+		term,
+	};
 	if (compact) {
 		const compactRows = compact.rows ?? [];
-		return (
-			<tool
-				key={props.nodeKey}
-				name="read"
-				title="Read"
-				status={status}
-				frame="inline"
-				collapsible
-				collapsed
-				role="omp.tool.read"
-				at={entries[0]?.timestamp}
-				target={compact.label ?? head.target}
-				targetKind={compact.label !== undefined ? "text" : head.targetKind}
-				href={compact.label !== undefined ? undefined : head.href}
-				hovercard={compact.label !== undefined ? undefined : head.peek}
-				meta={head.meta}
-				badges={head.badges}
-				preview={compactRows.length > 0 ? { lines: compactRows.length } : "none"}
-				tone={status === "error" ? "error" : undefined}
-				hidden={props.hidden}
-				term={term}
-				onToggle={props.onToggle}
-			>
-				{compactRows.length > 0 ? <text spans={presenterRows(compactRows)} wrap="none" /> : body}
-			</tool>
-		);
+		const labelled = compact.label !== undefined;
+		return {
+			props: {
+				...shared,
+				collapsible: true,
+				collapsed: true,
+				preview: compactRows.length > 0 ? { lines: compactRows.length } : "none",
+				target: compact.label ?? head.target,
+				targetKind: labelled ? "text" : head.targetKind,
+				href: labelled ? undefined : head.href,
+				hovercard: labelled ? undefined : head.peek,
+			},
+			body: compactRows.length > 0 ? <text spans={presenterRows(compactRows)} wrap="none" /> : body,
+		};
 	}
-	return (
-		<tool
-			key={props.nodeKey}
-			name="read"
-			title="Read"
-			status={status}
-			frame="inline"
-			collapsible={collapsible}
-			collapsed={collapsible ? !entries.some(entry => entry.expanded) : undefined}
-			preview={collapsible ? TRIMMED_BODY_PREVIEW : undefined}
-			role="omp.tool.read"
-			at={entries[0]?.timestamp}
-			target={head.target}
-			targetKind={head.targetKind}
-			href={head.href}
-			hovercard={head.peek}
-			meta={head.meta}
-			badges={head.badges}
-			tone={status === "error" ? "error" : undefined}
-			hidden={props.hidden}
-			term={term}
-			onToggle={props.onToggle}
-		>
-			{body}
-		</tool>
-	);
+	return {
+		props: {
+			...shared,
+			collapsible,
+			collapsed: collapsible ? !entries.some(entry => entry.expanded) : undefined,
+			preview: collapsible ? TRIMMED_BODY_PREVIEW : undefined,
+			target: head.target,
+			targetKind: head.targetKind,
+			href: head.href,
+			hovercard: head.peek,
+		},
+		body,
+	};
 }
 
 /** The terminal facts of `entries` drawn as one group (or one compact read). */
@@ -1216,44 +1263,84 @@ function readActivityLine(group: ReadGroup, entry: ReadEntry): HubRecentLine {
 	});
 }
 
-/** The group's block: one `tool` when every read draws in full, else a column of compact reads and the full group. */
+/**
+ * The shape of a group's block: which nodes it draws. `group`: one node for
+ * every read (all full, or all hidden); `column`: a node per compact read and
+ * one for the full reads, at the first full read. Which reads a full node
+ * holds is not shape: a read joining it redraws the node in place.
+ */
+type ReadLayout =
+	| { readonly kind: "group"; readonly hidden: boolean }
+	| { readonly kind: "column"; readonly slots: readonly ReadSlot[] };
+type ReadSlot = { readonly kind: "full" } | { readonly kind: "compact"; readonly id: string };
+
+function readLayout(entries: readonly ReadEntry[], shown: readonly ToolPresentation[]): ReadLayout {
+	if (shown.every(presentation => presentation === "full")) return { kind: "group", hidden: false };
+	if (shown.every(presentation => presentation === "hidden")) return { kind: "group", hidden: true };
+	const slots: ReadSlot[] = [];
+	let fullDrawn = false;
+	entries.forEach((entry, i) => {
+		const presentation = shown[i]!;
+		if (presentation === "hidden") return;
+		if (presentation !== "full") slots.push({ kind: "compact", id: entry.id });
+		else if (!fullDrawn) {
+			fullDrawn = true;
+			slots.push({ kind: "full" });
+		}
+	});
+	return { kind: "column", slots };
+}
+
+/**
+ * The group's block: one `tool` when every read draws in full, else a column of compact reads and the full group.
+ * Its nodes are rebuilt only when that shape changes; a read's args, result or presenter row streaming in redraws
+ * its node in place.
+ */
 export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<JSXNode> {
 	const { group } = props;
-	return computed(() => {
-		group.track();
-		const entries = group.entries();
-		const hidden = !group.activityVisible() ? true : undefined;
-		const toggle = (key: string) => (collapsed: boolean) => group.toggle(key, collapsed);
-		const shown = entries.map(entry => group.presentation(entry));
-		const full = entries.filter((_, i) => shown[i] === "full");
-		if (full.length === entries.length)
-			return <GroupNode group={group} entries={full} hidden={hidden} onToggle={toggle("")} />;
-		const visible = entries.filter((_, i) => shown[i] !== "hidden");
-		if (visible.length === 0) return <GroupNode group={group} entries={entries} hidden onToggle={toggle("")} />;
-		const children: JSXNode[] = [];
-		let fullDrawn = false;
-		entries.forEach((entry, i) => {
-			const presentation = shown[i]!;
-			if (presentation === "hidden") return;
-			if (presentation !== "full") {
-				const spec = typeof presentation === "object" ? presentation.compact : {};
-				children.push(
-					<GroupNode
-						group={group}
-						entries={[entry]}
-						nodeKey={`c${entry.id}`}
-						compact={spec}
-						{...(presentation === "concise" ? { activityLine: readActivityLine(group, entry) } : {})}
-						onToggle={toggle(`c${entry.id}`)}
-					/>,
-				);
-			} else if (!fullDrawn) {
-				fullDrawn = true;
-				children.push(<GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} />);
-			}
+	const shown = computed(() => group.entries().map(entry => group.presentation(entry)));
+	const layout = structural(() => readLayout(group.entries(), shown()), { equals: Bun.deepEquals });
+	const toggle = (key: string) => (collapsed: boolean) => group.toggle(key, collapsed);
+	const full = computed(() => group.entries().filter((_, i) => shown()[i] === "full"));
+	const hidden = (): boolean | undefined => (!group.activityVisible() ? true : undefined);
+	return structural(() => {
+		const plan = layout();
+		if (plan.kind === "group")
+			return (
+				<GroupNode
+					group={group}
+					entries={group.entries}
+					hidden={plan.hidden ? () => true : hidden}
+					onToggle={toggle("")}
+				/>
+			);
+		const children = plan.slots.map(slot => {
+			if (slot.kind === "full")
+				return <GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} />;
+			// Undefined once the read left the group: the next layout drops this node.
+			const presentation = (): ToolPresentation | undefined =>
+				shown()[group.entries().findIndex(entry => entry.id === slot.id)];
+			const entries = computed(() => group.entries().filter(entry => entry.id === slot.id));
+			return (
+				<GroupNode
+					group={group}
+					entries={entries}
+					nodeKey={`c${slot.id}`}
+					compact={() => {
+						const current = presentation();
+						if (current === undefined) return undefined;
+						return typeof current === "object" ? current.compact : {};
+					}}
+					activityLine={() => {
+						const entry = entries()[0];
+						return entry && presentation() === "concise" ? readActivityLine(group, entry) : undefined;
+					}}
+					onToggle={toggle(`c${slot.id}`)}
+				/>
+			);
 		});
 		return (
-			<col role="omp.tool.read" at={entries[0]?.timestamp} hidden={hidden}>
+			<col role="omp.tool.read" at={() => group.entries()[0]?.timestamp} hidden={hidden}>
 				{children}
 			</col>
 		);
