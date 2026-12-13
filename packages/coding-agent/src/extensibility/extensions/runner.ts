@@ -875,6 +875,11 @@ export class ExtensionRunner {
 		this.#todoActions = actions;
 	}
 
+	/** Sample before dispatch: a replacement tool can commit after delegating to the native todo. */
+	get todoCommitRevision(): number {
+		return this.#todoCommitRevision;
+	}
+
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
 	}
@@ -2744,10 +2749,10 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		agent?: ExtensionAgentIdentity,
+		todoRevision = this.#todoCommitRevision,
 	): Promise<ToolResultEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
 		const currentEvent: ToolResultEvent = { ...event };
-		const todoRevision = this.#todoCommitRevision;
 		let modified = false;
 		const contexts: string[] = [];
 
@@ -2783,13 +2788,15 @@ export class ExtensionRunner {
 			}
 		}
 
-		// A handler's edit is journaled immediately, before the loop emits this result. Keep the
-		// tool's own snapshot on its card, but don't replay it over the newer edit.
+		// An executor or result hook can journal a newer edit before this result lands.
+		// A commit *before* invokeTool is different: the native mutation is then current
+		// and its result must still be persisted, including by the eval bridge.
 		if (
 			event.toolName === "todo" &&
 			todoRevision !== this.#todoCommitRevision &&
 			isRecord(currentEvent.details) &&
-			currentEvent.details.op !== "view"
+			currentEvent.details.op !== "view" &&
+			!Bun.deepEquals(currentEvent.details.phases, this.#todoActions?.getTodoPhases())
 		) {
 			currentEvent.details = { ...currentEvent.details, superseded: true };
 			modified = true;

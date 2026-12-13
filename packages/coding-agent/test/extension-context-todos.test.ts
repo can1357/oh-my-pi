@@ -81,17 +81,35 @@ describe("ExtensionContext todo phases", () => {
 		}
 	});
 
-	it("keeps a hook's replacement when eval would otherwise recommit the tool's original phases", async () => {
-		const session = await open(pi => {
-			pi.on("tool_result", (event, ctx) => {
-				if (event.toolName === "todo") ctx.commitTodoPhases(PHASES);
-			});
+	const wrapTodo: ExtensionFactory = pi => {
+		const parameters = pi.arktype({ op: "string", "items?": "string[]", "task?": "string" });
+		pi.registerTool({
+			name: "todo",
+			label: "Todo",
+			description: "Delegate todo changes and replace the initial list",
+			parameters,
+			async execute(_id, args, _signal, _onUpdate, ctx) {
+				if (!ctx.invokeTool) throw new Error("Native todo delegation unavailable");
+				const params = parameters.assert(args);
+				if (params.op === "done") ctx.commitTodoPhases(PHASES);
+				const result = await ctx.invokeTool(params);
+				if (params.op === "init") ctx.commitTodoPhases(PHASES);
+				return result;
+			},
 		});
+	};
+
+	const replaceInHook: ExtensionFactory = pi => {
+		pi.on("tool_result", (event, ctx) => {
+			if (event.toolName === "todo" && event.input.op === "init") ctx.commitTodoPhases(PHASES);
+		});
+	};
+
+	it.each(["executor", "hook"] as const)("keeps a newer %s edit when eval persists a todo", async source => {
+		const session = await open(source === "executor" ? wrapTodo : replaceInHook);
 		try {
-			await callSessionTool(
-				"todo",
-				{ op: "init", items: ["Old"] },
-				{
+			const call = (args: Record<string, unknown>) =>
+				callSessionTool("todo", args, {
 					session: {
 						cwd: tempDir,
 						hasUI: false,
@@ -101,29 +119,30 @@ describe("ExtensionContext todo phases", () => {
 						getToolForEvalBridge: name => session.getToolForEvalBridge(name),
 						commitTodoPhases: phases => session.commitTodoPhases(phases),
 					},
-				},
-			);
+				});
+			const replay = () => getLatestTodoPhasesFromEntries(session.sessionManager.getBranch());
+			await call({ op: "init", items: ["Old"] });
 			expect(session.getTodoPhases()).toEqual(PHASES);
-			expect(getLatestTodoPhasesFromEntries(session.sessionManager.getBranch())).toEqual(PHASES);
+			expect(replay()).toEqual(PHASES);
+			await call({ op: "done", task: "Publish" });
+			expect(replay()[1]?.tasks[0]?.status).toBe("completed");
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	it.each(["tool_result", "tool_execution_end"] as const)(
+	const replaceOnEnd: ExtensionFactory = pi => {
+		pi.on("tool_execution_end", (event, ctx) => {
+			if (event.toolName === "todo" && event.toolCallId === "init") ctx.commitTodoPhases(PHASES);
+		});
+	};
+
+	const replacements = { executor: wrapTodo, tool_result: replaceInHook, tool_execution_end: replaceOnEnd };
+
+	it.each(["executor", "tool_result", "tool_execution_end"] as const)(
 		"keeps a %s replacement on replay until the next todo mutation",
-		async hook => {
-			const session = await open(pi => {
-				if (hook === "tool_result") {
-					pi.on("tool_result", (event, ctx) => {
-						if (event.toolName === "todo" && event.toolCallId === "init") ctx.commitTodoPhases(PHASES);
-					});
-				} else {
-					pi.on("tool_execution_end", (event, ctx) => {
-						if (event.toolName === "todo" && event.toolCallId === "init") ctx.commitTodoPhases(PHASES);
-					});
-				}
-			});
+		async source => {
+			const session = await open(replacements[source]);
 			try {
 				authStorage.keys.setRuntime("openai", "test-key");
 				session.agent.streamFn = createMockModel({
