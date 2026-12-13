@@ -168,6 +168,12 @@ describe("local guess", () => {
 		const iso = ["2026-01-01 Revenue", "2026-01-02 Revenue", "2026-01-03 Revenue", "2026-01-04 Revenue"];
 		expect(lines(["Region", ...iso], sales)).toBe(true);
 		expect(lines(["Region", iso[0]!, iso[2]!, iso[1]!, iso[3]!], sales)).toBe(false);
+		const hours = ["00:00", "12:00", "18:00", "23:00"].map(time => `2026-01-01 ${time} Revenue`);
+		expect(lines(["Region", ...hours], sales)).toBe(true);
+		expect(lines(["Region", hours[0]!, hours[2]!, hours[1]!, hours[3]!], sales)).toBe(false);
+		const versions = ["v19.6.0", "v19.6.1", "v19.6.2", "v19.6.10"];
+		expect(lines(["Region", ...versions], sales)).toBe(true);
+		expect(lines(["Region", versions[0]!, versions[2]!, versions[1]!, versions[3]!], sales)).toBe(false);
 	});
 
 	it("keeps rows a status column badges in a chart of the rows", () => {

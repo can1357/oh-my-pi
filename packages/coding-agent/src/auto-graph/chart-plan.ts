@@ -1,3 +1,4 @@
+import { compareVersions } from "@oh-my-pi/pi-utils";
 import {
 	type Cell,
 	cellStatus,
@@ -538,15 +539,21 @@ const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
 
 /**
  * Where a header of step `kind` ({@link stepKind}) falls: its month, quarter or half as a month of the year it
- * writes (`Q1 2026` after `Q4 2025`), its date, its year, or its run's number; undefined when it writes nothing
- * to place it by.
+ * writes (`Q1 2026` after `Q4 2025`), its date, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
+ * its run's number; undefined when it writes nothing to place it by.
  */
-function stepPosition(header: string, kind: string): number | undefined {
+function stepPosition(header: string, kind: string): number | string | undefined {
 	if (kind === "date") {
-		// The date alone, or its first word where a measure follows it (`2026-01-02 Revenue`).
-		const time = Date.parse(header) || Date.parse(header.split(/\s/)[0]!);
-		return Number.isFinite(time) ? time : undefined;
+		// The longest leading words that read as a date, so a measure after it keeps its time of day
+		// (`2026-01-02 18:00 Revenue`).
+		const words = header.split(/\s+/);
+		for (let end = words.length; end > 0; end--) {
+			const time = Date.parse(words.slice(0, end).join(" "));
+			if (Number.isFinite(time)) return time;
+		}
+		return undefined;
 	}
+	if (kind === "v" || kind === "version") return /\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?/i.exec(header)?.[0];
 	const year = STEP_YEAR.exec(header);
 	const months = year ? 12 * Number(year[1] ?? `20${year[2]}`) : 0;
 	if (kind === "year") return year ? months : undefined;
@@ -561,6 +568,11 @@ function stepPosition(header: string, kind: string): number | undefined {
 	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(header[1]) - 1);
 	const run = /\d+(?:\.\d+)?/.exec(header);
 	return run ? Number(run[0]) : undefined;
+}
+
+/** How step position `a` ({@link stepPosition}) falls against `b`: negative before it, positive after it. */
+function stepOrder(a: number | string, b: number | string): number {
+	return typeof a === "string" ? compareVersions(a, String(b)) : a - Number(b);
 }
 
 /**
@@ -593,12 +605,13 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 	// the next (`Nov | Dec | Jan | Feb`).
 	const positions = measures.map(column => stepPosition(column.header, kind));
 	const placed = positions.filter(position => position !== undefined);
-	const backs = placed.filter((position, at) => at > 0 && position < placed[at - 1]!).length;
+	const backs = placed.filter((position, at) => at > 0 && stepOrder(position, placed[at - 1]!) < 0).length;
 	const yearless =
 		(kind === "month" || kind === "quarter" || kind === "half") &&
 		!measures.some(column => STEP_YEAR.test(column.header));
 	const forward =
-		placed.length === positions.length && (backs === 0 || (yearless && backs === 1 && placed.at(-1)! <= placed[0]!));
+		placed.length === positions.length &&
+		(backs === 0 || (yearless && backs === 1 && stepOrder(placed.at(-1)!, placed[0]!) <= 0));
 	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, none without
 	// a number beside it (a lone sample between blanks is a dot a long line may not draw), and every cell blank or a
 	// plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`, a bound (`<140`)
