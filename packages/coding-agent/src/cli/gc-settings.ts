@@ -10,6 +10,8 @@ export const cfgGcArchive = register({ id: "gc.archive", type: "boolean", defaul
 
 export const cfgGcWal = register({ id: "gc.wal", type: "boolean", default: true });
 
+export const cfgGcSnapshots = register({ id: "gc.snapshots", type: "boolean", default: true });
+
 export const cfgGcColdArchiveAfterDays = register({ id: "gc.coldArchiveAfterDays", type: "number", default: 30 });
 
 export const cfgGcRetainNewestGlobal = register({ id: "gc.retainNewestGlobal", type: "number", default: 20 });
