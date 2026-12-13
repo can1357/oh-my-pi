@@ -722,6 +722,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "up":
 				moveActivity(-1);
 				return true;
+			case "home":
+				moveActivity(-activityRows.length);
+				return true;
+			case "end":
+				moveActivity(activityRows.length);
+				return true;
 			case "enter": {
 				const row = activityRows[selectedActivity];
 				if (row) openChat(row.agentId, row.entryId);
@@ -783,6 +789,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "k":
 			case "up":
 				moveRow(-1);
+				return true;
+			case "home":
+				moveRow(-rows.length);
+				return true;
+			case "end":
+				moveRow(rows.length);
 				return true;
 			case "enter": {
 				const ref = rows[selectedRow];

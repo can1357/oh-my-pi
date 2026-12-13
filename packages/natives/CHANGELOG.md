@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [19.6.0] - 2026-12-12
+
+### Changed
+
+- `spawnBreakaway` now also works on Linux and macOS: it double-forks so the child is reparented away from the calling process ([#22618](https://github.com/can1357/oh-my-pi/issues/22618))
+
+### Fixed
+
+- Fixed Linux `press()` and `setValue` acting on a disabled control (or reporting success while nothing ran), and `press()` running a Qt control in a hidden part of its window; these now throw `AxFailed` with nothing sent ([#22650](https://github.com/can1357/oh-my-pi/pull/22650) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed X11 takeovers always reporting focus as unconfirmed; the result now says whether focus returned to your window ([#22651](https://github.com/can1357/oh-my-pi/pull/22651) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `press()` and background `el.click()` acting on a web page's control behind its window's sheet outside Chromium-based apps; they now refuse with nothing sent ([#22654](https://github.com/can1357/oh-my-pi/pull/22654) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS background drags whose outcome nothing reads back (such as a middle-button drag) returning a plain success; the result now says so ([#22655](https://github.com/can1357/oh-my-pi/pull/22655) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `setValue` and `type` into a field named by its own content (such as a spreadsheet's Name Box) throwing `AxUnconfirmed` after a correct write ([#22658](https://github.com/can1357/oh-my-pi/pull/22658) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `setValue` writing a native text field or combo box whose top-level window is disabled (behind a modal dialog) and returning success; it now throws `InputFailed` with nothing written ([#22660](https://github.com/can1357/oh-my-pi/pull/22660) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed built-in `rm -f` silently ignoring errors other than nonexistent names, such as `Permission denied`, and `rm` without `-f` reporting every failed lookup as `No such file or directory`. `rm -r` no longer empties a directory swapped in while it runs ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell hanging when a subshell ends on an error message, such as `( : ${x:?unset} )`, while its stderr cannot accept output right away ([#22561](https://github.com/can1357/oh-my-pi/pull/22561) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
@@ -2465,69 +2482,4 @@
 - Removed `src/bindings.ts` and `src/index.ts` entry points
 - Removed `src/search-db.ts` and `src/search-db-types.ts`
 
-## [13.16.1] - 2026-03-27
-
-### Added
-
-- Exported `SearchDb` class from main package entry point for direct instantiation
-- Added `SearchDb` class for stateful shared search database instances to improve performance across multiple search operations
-- Added optional `db` parameter to `grep()`, `glob()`, and `fuzzyFind()` functions to enable database-backed searching
-
-### Changed
-
-- Updated `grep()`, `glob()`, and `fuzzyFind()` function signatures to accept optional `db` parameter for database-backed searching
-
-## [13.12.0] - 2026-03-14
-
-### Breaking Changes
-
-- Changed `abort()` method signature: removed optional `reason` parameter and changed return type from `void` to `Promise<void>`
-
-## [13.4.0] - 2026-03-01
-
-### Breaking Changes
-
-- Changed `AstFindOptions.pattern` to `patterns` (now accepts array of strings instead of single string)
-- Replaced `AstReplaceOptions.pattern` and `rewrite` with single `rewrites` option (Record<string, string>)
-
-### Added
-
-- `astGrep` now accepts multiple patterns in a single call; results from all patterns are merged and sorted by file path then position before offset/limit are applied
-- `astEdit` now accepts a `rewrites` map (`Record<string, string>`) and applies all patterns per file in a single pass, compiling them once upfront
-- Result ordering in `astGrep` is now deterministic: sorted by path, line, column using `BTreeSet`/`BTreeMap`
-
-## [13.3.8] - 2026-02-28
-
-### Added
-
-- Added `astFind()` function for structural code search using AST patterns with support for language-specific matching, selectors, and meta-variable extraction
-- Added `astReplace()` function for structural code rewriting with dry-run mode, replacement limits, and parse error handling
-- Added `./ast` export path for accessing AST search and rewrite functionality
-
-## [12.18.0] - 2026-02-21
-
-### Changed
-
-- Replaced custom `TextDecoder` usage with native `toString('utf-8')` for buffer decoding
-- Replaced custom debug logging with structured `logger.time()` calls for startup performance tracking
-
-## [12.17.1] - 2026-02-21
-
-### Added
-
-- Expanded package exports to support subpath imports for clipboard, glob, grep, highlight, html, image, keys, ps, pty, shell, text, and work modules
-- Added wildcard export patterns (`./*`) for all submodules to enable flexible import paths
-
-### Changed
-
-- Updated package description to clarify native bindings for grep, clipboard, image processing, syntax highlighting, PTY, and shell operations
-- Expanded package keywords to include clipboard, image, pty, shell, and syntax-highlighting for better discoverability
-- Added README.md to package distribution files
-
-## [12.10.0] - 2026-02-18
-
-### Changed
-
-- Updated addon filename resolution to include default filename fallback in both modern and baseline variant paths
-
-Older entries are archived in [packages/natives/CHANGELOG.md@94fbf2c7320b](https://github.com/can1357/oh-my-pi/blob/94fbf2c7320ba90ba377387f5263388a89307d7c/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@f60496f40d41](https://github.com/can1357/oh-my-pi/blob/f60496f40d4137c5029cdf82a767744b0d2adbbf/packages/natives/CHANGELOG.md).
