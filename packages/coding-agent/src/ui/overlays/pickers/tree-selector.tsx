@@ -111,6 +111,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	model_usage: true,
 	thinking_level_change: true,
 	service_tier_change: true,
+	model_preset: true,
 	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
@@ -216,6 +217,12 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [{ t: modelUsageLabel(record), s: "dim" }];
 		case "thinking_level_change":
 			return [{ t: `[thinking: ${String(record.thinkingLevel ?? "off")}]`, s: "dim" }];
+		case "model_preset": {
+			if (record.preset === null) return [{ t: "[model preset: none]", s: "dim" }];
+			const name = sanitizeTreeField(String(record.preset));
+			const modified = record.roles !== undefined || record.defaultThinkingLevel !== undefined;
+			return [{ t: `[model preset: ${name}${modified ? " (modified)" : ""}]`, s: "dim" }];
+		}
 		case "custom": {
 			const action = compactionEntryLabel(record, currentTheme().symbols);
 			return action

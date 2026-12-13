@@ -5,6 +5,9 @@
 ### Fixed
 
 - Long Tern sessions now pace transcript redraws on slow terminals and wait for late replies before returning to the shell ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
+- Fixed resuming a session in Tern uploading images Tern already holds.
+- Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
 
 ## [19.6.0] - 2026-12-12
 
