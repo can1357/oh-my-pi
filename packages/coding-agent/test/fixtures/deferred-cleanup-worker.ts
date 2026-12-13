@@ -50,8 +50,8 @@ port.on("message", (message: unknown) => {
 		link.handle("boot", async () => {});
 		link.handle("ping", nonce => nonce);
 		link.handle("runSubprocess", request => {
-			request.options.onCleanupDeferred?.(new Promise<void>(() => {}));
-			return new Promise(() => {});
+			request.options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+			return Promise.withResolvers<never>().promise;
 		});
 		const ready: SubagentWorkerReady = { type: "subagent-worker-ready" };
 		port.postMessage(ready);
