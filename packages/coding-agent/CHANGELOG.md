@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Subagents in a workpool no longer lose items after their last reminder: the run stays open until every item is submitted, so items sent in one message, or one per message on providers that cannot send several at once, are all kept, and a key whose result an extension turned into an error can be resent while the batch is still open. A workpool subagent's run is no longer reported as unfinished when one item's result lands after the item that completed the batch ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
@@ -52,7 +53,6 @@
 
 ### Fixed
 
-- Subagents in a workpool no longer lose items after their last reminder: the run stays open until every item is submitted, so items sent in one message, or one per message on providers that cannot send several at once, are all kept, and a key whose result an extension turned into an error can be resent while the batch is still open. A workpool subagent's run is no longer reported as unfinished when one item's result lands after the item that completed the batch ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
 - With `memory.backend: mnemopi`, `omp -p` and RPC prompts sent right after startup now carry auto-recalled memories, and `recall` in that first turn no longer reports an uninitialised backend ([#22729](https://github.com/can1357/oh-my-pi/issues/22729))
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
