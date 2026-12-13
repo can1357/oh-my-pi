@@ -31,6 +31,8 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
+	/** An external host that opted in to waiting for finite-deadline jobs. */
+	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
@@ -76,6 +78,7 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
+		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 	};
 }
@@ -253,7 +256,11 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		const holdsRun = launch.lifecycle === "interactive" && (launch.strictScope || launch.timeout.kind === "finite");
+		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
+		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
+		const holdsRun =
+			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
+			(launch.strictScope || launch.timeout.kind === "finite");
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;

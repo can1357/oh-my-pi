@@ -446,10 +446,12 @@ impl Session {
 				.as_ref()
 				.map_or_else(|| format!("[{header_path}]"), |tag| format!("[{header_path}#{tag}]"));
 			let text = format_file_text(&file, &header);
-			if let (Some(key), Some(tag)) = (provenance, &response_tag) {
+			if let Some(key) = provenance {
 				let seen_lines = seen_lines_from_body(&text);
 				if !seen_lines.is_empty() {
-					self.store.record_seen_lines(&key, tag, &seen_lines);
+					self
+						.store
+						.record_seen_lines_for_content(&key, &file.after, seen_lines);
 				}
 			}
 			let parse_regressed = file.op != FileOp::Delete

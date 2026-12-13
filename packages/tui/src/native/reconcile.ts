@@ -254,6 +254,7 @@ export class Reconciler {
 	#ops: TspOp[] = [];
 	#late: TspOp[] = [];
 	#removed: Rec[] = [];
+	readonly #settles: Rec[] = [];
 	#blobs = new Set<string>();
 
 	constructor(surface: Surface, root: string, env: NativeEnvironment, onDirty: () => void) {
@@ -285,6 +286,7 @@ export class Reconciler {
 		this.#ops = [];
 		this.#late = [];
 		this.#removed = [];
+		this.#settles.length = 0;
 		this.#blobs = new Set();
 		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
 		this.#staleRegions = [];
@@ -327,6 +329,9 @@ export class Reconciler {
 			ops.push(["del", rec.id]);
 			this.#release(rec);
 		}
+		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
+		// a block deleted this frame takes none.
+		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -561,10 +566,9 @@ export class Reconciler {
 		return out;
 	}
 
-	#visit(rec: Rec): void {
+	#visit(rec: Rec, next?: Rec): void {
 		if (rec.dirty && rec.settled && rec.parent === this.#main) {
-			const before = this.#main.kids[this.#main.kids.indexOf(rec) + 1]?.id ?? null;
-			this.#republish(rec, this.#main, before);
+			this.#republish(rec, this.#main, next?.id ?? null);
 			return;
 		}
 		if (rec.dirty) {
@@ -576,7 +580,10 @@ export class Reconciler {
 		}
 		if (rec.childDirty) {
 			rec.childDirty = false;
-			for (const kid of rec.kids) if (kid.dirty || kid.childDirty) this.#visit(kid);
+			for (let i = 0; i < rec.kids.length; i++) {
+				const kid = rec.kids[i]!;
+				if (kid.dirty || kid.childDirty) this.#visit(kid, rec.kids[i + 1]);
+			}
 		}
 		if (rec.hoisting) this.#gatherHoists(rec);
 		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) this.#settle(rec);
@@ -799,9 +806,11 @@ export class Reconciler {
 		const renewing = rec === this.#main && this.#renewing;
 		if (renewing) this.#renewing = false;
 		let vacant: Map<string, Rec> | undefined;
+		let claimed: Set<Rec | undefined> | undefined;
 		for (const kid of renewing ? NO_RECORDS : old) {
-			if (kid.node?.disposed && kid.parent === rec && !slots.includes(kid))
-				(vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
+			if (!kid.node?.disposed || kid.parent !== rec) continue;
+			claimed ??= new Set(slots);
+			if (!claimed.has(kid)) (vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
 		}
 		for (let i = 0; i < placements.length; i++) {
 			const placement = placements[i]!;
@@ -1030,7 +1039,7 @@ export class Reconciler {
 	 */
 	#settle(rec: Rec): void {
 		rec.settled = true;
-		if (this.#env.hasFeature("settle")) this.#late.push(["settle", rec.id]);
+		if (this.#env.hasFeature("settle")) this.#settles.push(rec);
 		const drop = (r: Rec): void => {
 			r.stop?.();
 			r.stop = null;

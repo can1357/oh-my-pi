@@ -129,7 +129,7 @@ function jobManager(initial: AsyncJob[] = []) {
 	};
 }
 
-function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, ObservableSession> } = {}) {
+function fleet(overrides: Partial<FleetThreadsHost<ToolCall>> & { sessions?: Map<string, ObservableSession> } = {}) {
 	const items = signal<readonly TrayItem[]>([]);
 	const fleetJobs = signal<readonly TrayJob[]>([]);
 	const rows: FleetRow[] = [];
@@ -147,12 +147,13 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 			},
 		},
 		jobs: () => undefined,
-		transcript: () => undefined,
-		toolCalls: () => [],
+		transcript: () => [],
+		toolCall: call => call,
 		receipts: () => true,
 		record: row => rows.push(row),
 		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
+		isTangent: () => false,
 		now: () => 10_000,
 		...overrides,
 	});
@@ -184,7 +185,7 @@ describe("unfolded agents", () => {
 				},
 			],
 		]);
-		const { threads, items } = fleet({ sessions, toolCalls: () => [card] });
+		const { threads, items } = fleet({ sessions, transcript: () => [card] });
 		items.set([agentItem("UxPhone", "running")]);
 		card.setRenderContext({ fleet: threads satisfies FleetView });
 		createRoot(dispose => {
@@ -220,7 +221,7 @@ describe("unfolded agents", () => {
 	});
 
 	it("find nothing to unfold when no card here spawned the agent", () => {
-		const { threads } = fleet({ toolCalls: () => [taskCall("call-1", ["UxDialogs"])] });
+		const { threads } = fleet({ transcript: () => [taskCall("call-1", ["UxDialogs"])] });
 		expect(threads.open("UxCharts")).toBe(false);
 	});
 
@@ -228,7 +229,7 @@ describe("unfolded agents", () => {
 		const card = new ToolCall({ id: "call-2", name: "bash", args: { command: "cargo build --release" } });
 		card.updateResult({ content: [{ type: "text", text: "" }], details: { async: { jobId: "bg_7" } } }, false);
 		const jobs = jobManager([job("bg_7", "running")]);
-		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		const { threads } = fleet({ transcript: () => [card], jobs: () => jobs.manager });
 		expect(threads.open("bg_7")).toBe(true);
 		expect(card.thread()).toMatchObject({ reveal: 1 });
 		expect(card.thread()?.buttons.map(button => button.act)).toEqual(["tray.stop=bg_7", "agent.fold=bg_7"]);
@@ -244,7 +245,7 @@ describe("unfolded agents", () => {
 	it("unfold a background subagent's job as the agent", () => {
 		const card = taskCall("call-3", ["UxMenus"]);
 		const jobs = jobManager([job("task-9", "running", { type: "task", agentId: "UxMenus" })]);
-		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		const { threads } = fleet({ transcript: () => [card], jobs: () => jobs.manager });
 		expect(threads.open("task-9")).toBe(true);
 		expect(threads.thread("UxMenus")).toBeDefined();
 	});
@@ -295,7 +296,12 @@ describe("wait cards", () => {
 		const { threads } = fleet({ jobs: () => jobs.manager });
 		const card = waitCall(
 			[
-				snapshot("bg_1", "bash", "completed", { label: "cargo test", resultText: "test result: ok", exitCode: 0 }),
+				snapshot("bg_1", "bash", "completed", {
+					label: "cargo nextest run ...",
+					step: "just tern-shots",
+					resultText: "test result: ok",
+					exitCode: 0,
+				}),
 				snapshot("bg_2", "bash", "running", { label: "cargo build" }),
 				snapshot("Charts-2", "task", "running", { agentUrlId: "Charts" }),
 			],
@@ -306,6 +312,7 @@ describe("wait cards", () => {
 			const body = () => card.view()?.body;
 			const tile = (id: string) => byRole(body(), "omp.job.tile").find(node => tileId(node) === id)!;
 			const output = () => byRole(body(), "omp.wait.output").map(node => propsOf(node).text);
+			const command = () => byRole(body(), "omp.wait.command").map(node => propsOf(node).text);
 
 			// A subagent's tile and an agent row go on to the transcript, which opens the agent's chat.
 			expect(act(tile("Charts-2"))).toBe("fleet.open=Charts");
@@ -316,11 +323,13 @@ describe("wait cards", () => {
 			expect(output()).toEqual([]);
 			click(tile("bg_1"));
 			expect(output()).toEqual(["test result: ok"]);
+			expect(command()).toEqual(["just tern-shots"]);
 			expect(propsOf(tile("bg_1")).mark).toBe("pick");
 
 			// Another tile moves the console; a running job's output follows the manager.
 			click(tile("bg_2"));
 			expect(output()).toEqual(["compiling 3/9"]);
+			expect(command()).toEqual([]);
 			expect(propsOf(tile("bg_1")).mark).toBeUndefined();
 			jobs.set([job("bg_2", "running", { progressText: "compiling 3/9\ncompiling 9/9" })]);
 			expect(output()).toEqual(["compiling 3/9\ncompiling 9/9"]);
@@ -416,20 +425,26 @@ describe("mention marks", () => {
 	});
 
 	it("re-ask the tray when the shown transcript changes, where a thread unfolds", () => {
-		const transcript = signal(0);
-		let unfolds = false;
+		const transcript = signal<readonly ToolCall[]>([]);
 		const { threads, items } = fleet({
 			transcript,
-			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(ref => canOpenThread(ref) || unfolds)),
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(canOpenThread)),
 		});
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {
 			const marks = computed(() => threads.marks("UxSettings finished the page"));
 			expect(marks()).toBeUndefined();
 			// The view swapped to a transcript holding its card.
-			unfolds = true;
-			transcript.set(1);
+			const card = taskCall("call-1", ["UxSettings"]);
+			transcript.set([card]);
 			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
+			card.updateResult({ content: [], details: { results: [], progress: [] } }, false);
+			expect(marks()).toBeUndefined();
+			const next = taskCall("call-2", ["UxSettings"]);
+			transcript.set([next, card]);
+			expect(threads.canOpen("UxSettings")).toBe(true);
+			transcript.set([card]);
+			expect(threads.canOpen("UxSettings")).toBe(false);
 			dispose();
 		});
 	});

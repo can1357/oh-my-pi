@@ -9,21 +9,32 @@ export const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
 
 /** Every debug tool: its id (the subcommand), menu label and description. */
 export const DEBUG_TOOLS = [
-	{ id: "open-artifacts", label: "Open: artifact folder", detail: "Open session artifacts in file manager" },
+	{
+		id: "open-artifacts",
+		label: "Open: artifact folder",
+		detail: "Open session artifacts in file manager",
+		inline: true,
+	},
 	{ id: "performance", label: "Report: performance issue", detail: "Profile CPU, reproduce, then bundle" },
 	{ id: "work", label: "Profile: work scheduling", detail: "Open flamegraph of last 30s" },
 	{ id: "dump", label: "Report: dump session", detail: "Create report bundle immediately" },
 	{ id: "memory", label: "Report: memory issue", detail: "Memory statistics + bundle" },
-	{ id: "logs", label: "View: recent logs", detail: "Show last 50 log entries" },
-	{ id: "system", label: "View: system info", detail: "Show environment details" },
-	{ id: "terminal", label: "View: terminal state", detail: "Subprotocols, geometry, scrollback strategy" },
+	{ id: "logs", label: "View: recent logs", detail: "Show last 50 log entries", inline: true },
+	{ id: "system", label: "View: system info", detail: "Show environment details", inline: true },
+	{
+		id: "terminal",
+		label: "View: terminal state",
+		detail: "Subprotocols, geometry, scrollback strategy",
+		inline: true,
+	},
 	{ id: "protocols", label: "Test: terminal protocols", detail: "Styling, links, text sizing, graphics, notify" },
 	{
 		id: "request",
+		inline: true,
 		label: "View: live provider requests",
 		detail: "Every agent's current request: phase, timing, retries and headers",
 	},
-	{ id: "raw-sse", label: "View: raw SSE stream", detail: "Show live provider SSE frames" },
+	{ id: "raw-sse", label: "View: raw SSE stream", detail: "Show live provider SSE frames", inline: true },
 	{
 		id: "remote-debugger",
 		label: "Start: JS remote debugger",

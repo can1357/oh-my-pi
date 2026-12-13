@@ -663,7 +663,7 @@ describe("spotlight holdout", () => {
 });
 
 describe("spotlight whole reads", () => {
-	it("shows Markdown and bounded line ranges up to ~3k chars as plain does, but cuts longer and open-ended ranges", async () => {
+	it("shows short Markdown, instruction docs, and bounded/raw ranges up to ~3k chars whole, but cuts wider ranges, wide :raw, and long docs", async () => {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
 		const plain = await plainSession();
 		// Every line is past the 400-character cap a cut read applies; any range of a few of them is past ~3k.
@@ -672,23 +672,33 @@ describe("spotlight whole reads", () => {
 		for (const { session } of [shaped, plain]) {
 			await Bun.write(path.join(session.cwd, "wide.ts"), wide);
 			await Bun.write(path.join(session.cwd, "wide.md"), wide);
+			await Bun.write(path.join(session.cwd, "AGENTS.md"), wide);
+			await Bun.write(path.join(session.cwd, "narrow.md"), narrow);
 			await Bun.write(path.join(session.cwd, "narrow.ts"), narrow);
 		}
 		const read = async ({ session }: { session: ToolSession }, target: string) =>
 			resultText(await new ReadTool(session).execute("r1", { path: target }));
 
 		for (const target of [
-			"wide.md",
-			"wide.md:1-10,20-30",
+			"AGENTS.md",
+			"narrow.md",
 			"narrow.ts:5-40",
 			"narrow.ts:5+30",
 			"narrow.ts:1-10,20-30",
-			"wide.ts:raw:5-40",
+			"narrow.ts:raw:5-40",
+			"wide.ts:raw:5-5",
 			"narrow.ts:-20",
 		]) {
 			expect(await read(shaped, target)).toBe(await read(plain, target));
 		}
-		for (const target of ["wide.ts:5-40", "wide.ts:1-10,20-30", "wide.ts:-20", "wide.ts:5-"]) {
+		for (const target of [
+			"wide.md",
+			"wide.ts:5-40",
+			"wide.ts:1-10,20-30",
+			"wide.ts:raw:5-40",
+			"wide.ts:-20",
+			"wide.ts:5-",
+		]) {
 			expect(await read(shaped, target)).not.toBe(await read(plain, target));
 		}
 	});
@@ -724,17 +734,31 @@ describe("spotlight raw reads and path lists", () => {
 		return { shaped, plain };
 	}
 
-	it("returns a `:raw` read's bytes, also when repeated, and journals it as a raw read", async () => {
+	it("returns short and single-line `:raw` reads verbatim, but shapes wide multi-line local `:raw` without capping line width", async () => {
 		const { shaped, plain } = await sessions();
 		const tool = new ReadTool(shaped.session);
 
-		expect(resultText(await tool.execute("r1", { path: "raw.py:raw" }))).toBe(SOURCE);
-		expect(resultText(await tool.execute("r2", { path: "raw.py:raw" }))).toBe(SOURCE);
-		const ranged = await tool.execute("r3", { path: "raw.py:20-140:raw" });
-		const plainRanged = await new ReadTool(plain.session).execute("r3", { path: "raw.py:20-140:raw" });
-		expect(resultText(ranged)).toBe(resultText(plainRanged));
+		// Short `:raw` (≤3k) and single-line wide `:raw:N-N` bypass shaping completely.
+		const shortRaw = await tool.execute("r1", { path: "narrow.ts:5-40:raw" });
+		const plainShort = await new ReadTool(plain.session).execute("r1", { path: "narrow.ts:5-40:raw" });
+		expect(resultText(shortRaw)).toBe(resultText(plainShort));
+
+		const oneLine = await tool.execute("r2", { path: "wide.ts:raw:5-5" });
+		const plainOneLine = await new ReadTool(plain.session).execute("r2", { path: "wide.ts:raw:5-5" });
+		expect(resultText(oneLine)).toBe(resultText(plainOneLine));
+
+		// Wide multi-line local `:raw` (>3k) is windowed (not outlined or column-capped).
+		const wideRaw = await tool.execute("r3", { path: "wide.ts:raw" });
+		const wideText = resultText(wideRaw);
+		expect(wideText.length).toBeLessThan(WIDE.length);
+		expect(wideText).toContain(`const row0 = "${"0".repeat(600)}";`);
+		expect(wideText).not.toContain("chars: line");
+
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
-		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads)).toEqual([1, 1, 1]);
+		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 0]);
+		expect(journal[2]?.steps).toContain("window");
+		expect(journal[2]?.steps).not.toContain("lines");
+		expect(journal[2]?.steps).not.toContain("outline");
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
@@ -756,23 +780,22 @@ describe("spotlight raw reads and path lists", () => {
 
 	it("shapes each part of a path list on its own, as one call with one journal entry and one windowed trace", async () => {
 		const { shaped, plain } = await sessions();
-		const target = "raw.py;raw.py:raw;narrow.ts:5-40;b.txt";
+		const target = "raw.py;narrow.ts:raw:1-20;narrow.ts:5-40;b.txt";
 		const plainRead = async (path: string) => resultText(await new ReadTool(plain.session).execute("p", { path }));
 
 		const result = await new ReadTool(shaped.session).execute("list", { path: target });
 		const text = resultText(result);
 
-		// The `:raw` part and the bounded range stay as their own reads show them; the whole source file is outlined.
-		expect(text).toContain(SOURCE);
+		// Short `:raw` and bounded range stay whole; the whole source file is outlined.
+		expect(text).toContain(await plainRead("narrow.ts:raw:1-20"));
 		expect(text).toContain(await plainRead("narrow.ts:5-40"));
 		expect(text.length).toBeLessThan((await plainRead(target)).length);
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => entry.toolCallId)).toEqual(["list"]);
 		expect(journal[0]?.steps).toContain("outline");
 		expect(journal[0]?.stats).toMatchObject({ rawReads: 1, wholeReads: 1 });
-		// Each part is its own window of the original; the `:raw` part has no file window.
 		const windows = spotlightDetails(result.details)?.original?.windows;
-		expect(windows?.map(window => window.path)).toEqual(["raw.py", undefined, "narrow.ts", "b.txt"]);
+		expect(windows?.map(window => window.path)).toEqual(["raw.py", "narrow.ts", "narrow.ts", "b.txt"]);
 	});
 
 	it("keeps the trace's line map on the lines the model saw when a part carries a repeat-read hint", async () => {
@@ -801,12 +824,12 @@ describe("spotlight raw reads and path lists", () => {
 
 	it("leaves a path list no part of which is cut as its parts read, with no original", async () => {
 		const { shaped, plain } = await sessions();
-		for (const { session } of [shaped, plain]) await Bun.write(path.join(session.cwd, "wide.md"), WIDE);
+		for (const { session } of [shaped, plain]) await Bun.write(path.join(session.cwd, "short.md"), NARROW);
 
-		const result = await new ReadTool(shaped.session).execute("list", { path: "narrow.ts:5-40;wide.md" });
+		const result = await new ReadTool(shaped.session).execute("list", { path: "narrow.ts:5-40;short.md" });
 
 		expect(resultText(result)).toBe(
-			resultText(await new ReadTool(plain.session).execute("list", { path: "narrow.ts:5-40;wide.md" })),
+			resultText(await new ReadTool(plain.session).execute("list", { path: "narrow.ts:5-40;short.md" })),
 		);
 		expect(spotlightDetails(result.details)?.original).toBeUndefined();
 		expect(entries(shaped.manager, SPOTLIGHT_ENTRY.shape).map(entry => entry.toolCallId)).toEqual(["list"]);
@@ -1362,6 +1385,18 @@ describe("spotlight shaping of any tool", () => {
 		const afterCompaction = await agentCall(next, run, "t3");
 
 		expect(resultText(afterCompaction)).toBe(NEXT_BOARD);
+	});
+
+	it("does not collapse rows from a pruned result when the rest of the context stays in place", async () => {
+		const run = await experimentSession(ranked());
+		const context: Message[] = [{ role: "user", content: "triage the board", timestamp: 0 }, call("t1")];
+		run.session.getContextMessages = () => context;
+		context.push(shown("t1", await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1")), call("t2"));
+		const status = await agentCall(fakeTool("board", "status unavailable"), run, "t2");
+
+		context[2] = shown("t1", { content: [{ type: "text", text: "[result pruned]" }] });
+		context.push(shown("t2", status), call("t3"));
+		expect(resultText(await agentCall(fakeTool("board", NEXT_BOARD), run, "t3"))).toBe(NEXT_BOARD);
 	});
 
 	it("counts a sibling call's result of the same turn as seen before it lands in the context", async () => {

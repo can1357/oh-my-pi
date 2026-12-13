@@ -28,7 +28,16 @@ import {
 	shapesItself,
 } from "../types";
 import { lineIndex, matchLine } from "./align";
-import { isPageBack, isTestRun, namesSource, printsFiles, runsAgent, runsProgram, SOURCE_PATH } from "./command";
+import {
+	isPageBack,
+	isSearch,
+	isTestRun,
+	namesSource,
+	printsFiles,
+	runsAgent,
+	runsProgram,
+	SOURCE_PATH,
+} from "./command";
 import { foldBashDocs, foldReadDoc } from "./docs";
 import { shapeDumpOutput, shapeDumpRead } from "./dumps";
 import { AGAIN_CHARS, indentOfFirst, MARKER, norm, WITNESS_CHARS, words } from "./lines";
@@ -102,6 +111,10 @@ const SEEN_MARGIN = 80;
 const INTENT_LINES = 6;
 /** The valve's budget: a cut result shows about this many characters. */
 const WINDOW_BUDGET = 3_000;
+/** Budget and trigger for low-clawback search/listing outputs (`grep`, `find`, `glob`, bash `rg`/`grep`/`find`). */
+const SEARCH_WINDOW_BUDGET = 2_000;
+const SEARCH_VALVE_OVER = 2_600;
+const SEARCH_TOOLS = new Set(["grep", "find", "glob"]);
 /** A result holding at least this many lines a cut hid before is the agent asking again: shown whole. */
 const REASK_LINES = 3;
 /** The valve: a result over this many characters is cut to {@link WINDOW_BUDGET}. */
@@ -114,13 +127,14 @@ const PROGRAM_SCALE = 2;
  */
 const EXEMPT_MAX = 12_000;
 /**
- * A source `read` is shown whole up to this size; a longer one is outlined (bodies the conversation names stay open),
- * and a range the agent chose is then cut against the call's intent like any long result, so the agent asks for the
- * lines it needs instead of a wide window.
+ * A source `read` is shown whole up to this size; a longer whole-file read is outlined (bodies the conversation names
+ * stay open), while a longer ranged or `:raw` read is cut against the call's intent without double-stacking an outline.
  */
 const READ_WHOLE = 3_000;
 /** An outlined whole-file read longer than this is cut to the window like any long result. */
-const OUTLINE_WHOLE = 6_000;
+const OUTLINE_WHOLE = 9_000;
+/** Ordinary Markdown reads stay whole up to this size; longer ones fold to relevant sections via {@link foldReadDoc}. */
+const DOC_WHOLE = 6_000;
 /**
  * A result of a tool without steps of its own this short, in characters and lines, passes whole (under every size
  * the steps act on) but for runs of lines already seen that pay for their marker ({@link SHORT_SEEN_RUN}).
@@ -132,6 +146,8 @@ const SHORT_LINES = 40;
  * footers a cut adds, and the reads back they invite, outweigh the saving.
  */
 export const MIN_SAVED_TOKENS = 100;
+/** Higher floor for `read` window/outline cuts: small read cuts trigger re-reads that outweigh minor token savings. */
+const READ_MIN_SAVED_TOKENS = 250;
 /** Lines longer than this keep their first {@link LINE_KEEP} characters. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
@@ -140,25 +156,50 @@ const NP_SCALAR = /np\.(?:float|int|uint)\d*\(([-+\d.e]+|nan|inf)\)/g;
 /** The verbatim-copy pointer at the end of a compaction header, dropped when the valve cuts the result again. */
 const VERBATIM = /[;,]\s*verbatim(?: copy)?: \S+\]$/;
 /**
- * Targets shown whole besides page-backs: text the agent or its subagents wrote (`agent://`, `local://`) and
- * instructions it must follow (`skill://`, `rule://`).
+ * Targets shown whole on first read (and seen-collapsed only if reloaded): text the agent or its subagents wrote
+ * (`agent://`, `local://`) and instructions it must follow (`skill://`, `rule://`).
  */
 const WHOLE_READ = /^(?:agent|local|skill|rule):\/\//i;
+/** Project/skill instruction Markdown files: kept whole on first read, seen-collapsed only if reloaded. */
+const INSTRUCTION_DOC = /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL|CONTRIBUTING)\.md$/i;
 /** A `read` of one pull request or issue (`pr://7`, `issue://owner/repo/7?comments=0`), not a listing or a PR's diff. */
 const THREAD_READ = /^(?:pr|issue):\/\/(?:[^?#]*\/)?(?<!diff\/)\d+(?:[?#].*)?$/i;
 
 /**
- * Whether a result is shown whole besides page-backs and `:raw` reads: a {@link WHOLE_READ} target, or a `read` of
- * Markdown or of line ranges that all end (`file.ts:120-180`, `:5+30`, `:1-10,40-60`, `:-30`): the agent named the
- * lines it wants, and cuts of them were mostly read back. An open-ended range (`:120`, `:120-`) pages the file and is
- * shaped.
+ * Whether a `:raw` read bypasses shaping completely: short verbatim snippets (≤ {@link READ_WHOLE}), single-line wide
+ * reads (`:raw:N-N`, zero newlines), or raw HTTP/HTTPS fetches. Wider multi-line local `:raw` reads still run through
+ * seen-collapse and the Spotlight valve (without outlining or column-capping) so `:raw` cannot act as an unlimited
+ * bypass, while narrow recoveries/re-asks still come back whole.
  */
-function isWholeRead(input: ShapeInput): boolean {
+function isRawBypass(input: ShapeInput): boolean {
+	if (input.raw !== true) return false;
+	if (input.text.length <= READ_WHOLE) return true;
+	if (countNewlines(input.text) === 0) return true;
+	return /^https?:\/\//i.test((input.path ?? "").trim());
+}
+
+/**
+ * Whether a result is kept whole on first read and only seen-collapsed on repeat: {@link WHOLE_READ} targets and
+ * instruction Markdown files (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, …).
+ */
+function isSeenOnlyRead(input: ShapeInput): boolean {
 	const target = input.path ?? "";
 	if (WHOLE_READ.test(target)) return true;
 	if (input.tool !== "read") return false;
+	const { path: file } = splitPathAndSel(target.trim());
+	return INSTRUCTION_DOC.test(file);
+}
+
+/**
+ * Whether a `read` is shown whole besides page-backs, bypassed `:raw` reads, and seen-only targets: ordinary Markdown
+ * up to {@link DOC_WHOLE} characters, or bounded line ranges that all end (`file.ts:120-180`, `:5+30`, `:1-10,40-60`,
+ * `:-30`) up to {@link READ_WHOLE} characters. Open-ended ranges (`:120`, `:120-`) page the file and are shaped.
+ */
+function isWholeRead(input: ShapeInput): boolean {
+	if (input.tool !== "read") return false;
+	const target = input.path ?? "";
 	const { path: file, sel } = splitPathAndSel(target.trim());
-	if (isMarkdownPath(file)) return true;
+	if (isMarkdownPath(file)) return input.text.length <= DOC_WHOLE;
 	if (input.text.length > READ_WHOLE) return false;
 	try {
 		const parsed = parseSel(sel);
@@ -209,14 +250,21 @@ async function base(run: Run, subject: Subject): Promise<Base> {
 	if (input.read) {
 		let recovery = false;
 		if (SOURCE_PATH.test(input.read.path)) {
-			const o = await outlineRead(run, READ_WHOLE);
-			if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
-			recovery = o.recovery;
+			if (input.raw) {
+				// Wide `:raw` reads skip outlining (verbatim lines) and go straight to seen-collapse + Spotlight window.
+				recovery = await trackReadRecovery(run);
+			} else {
+				const o = await outlineRead(run, READ_WHOLE);
+				if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
+				recovery = o.recovery;
+			}
 		}
-		const doc = await foldReadDoc(run);
-		if (doc) return { view: doc, steps: ["docs"], recovery };
-		const dump = await shapeDumpRead(run);
-		if (dump) return { view: dump, steps: ["dump"], recovery };
+		if (!input.raw) {
+			const doc = await foldReadDoc(run);
+			if (doc) return { view: doc, steps: ["docs"], recovery };
+			const dump = await shapeDumpRead(run);
+			if (dump) return { view: dump, steps: ["dump"], recovery };
+		}
 		return { view: subject.view, steps: [], recovery };
 	}
 	const command = input.command ?? "";
@@ -406,7 +454,7 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 /** Qualify passages by their witnessed pairs, then charge one marker per contiguous omission. */
 function payingRuns(run: Run, view: View, minRun: number, keep: readonly boolean[]): boolean[] {
 	const { lines } = view;
-	const mask = witnessedRuns(lines, run.state.seen, minRun, keep);
+	const mask = witnessedRuns(lines, run.state.context, run.state.provisional, minRun, keep);
 	for (let i = 0; i < lines.length;) {
 		if (!mask[i]) {
 			i++;
@@ -484,7 +532,8 @@ async function shapeSubject(
 	const keep = seenKeeps(run, lines);
 	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
 	if (short && !witnessed.includes(true)) return { view, steps };
-	const width = lines.map(l => (!short && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	const capLines = !short && !input.raw;
+	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -513,15 +562,24 @@ async function shapeSubject(
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
 	const diff = isDiff(input.read?.lines ?? lines);
-	// Lines the agent picked (a range it read, source it printed through the shell) are whole only up to a read's size.
+	const search =
+		!input.read &&
+		!program &&
+		!report &&
+		!diff &&
+		(SEARCH_TOOLS.has(input.tool) || (input.tool === "bash" && isSearch(command)));
+	// Clean outlines/docs stay intact up to OUTLINE_WHOLE (avoiding outline+window clawbacks on both whole and ranged
+	// source reads); unoutlined picked ranges, wide `:raw` reads, and shell-printed source stay whole up to READ_WHOLE.
 	const exemptMax =
-		input.read?.selected || (sourceRead && !input.read)
-			? READ_WHOLE
-			: input.read && folded
-				? OUTLINE_WHOLE
+		input.read && folded
+			? OUTLINE_WHOLE
+			: input.read?.selected || input.raw || (sourceRead && !input.read)
+				? READ_WHOLE
 				: EXEMPT_MAX;
 	const exempt = ((folded || sourceRead || report || diff) && shown <= exemptMax) || isGrid(lines);
-	const cut = !short && !exempt && shown > VALVE_OVER * scale * (program ? PROGRAM_SCALE : 1);
+	const valveOver = search ? SEARCH_VALVE_OVER : VALVE_OVER * scale * (program ? PROGRAM_SCALE : 1);
+	const windowBudget = search ? SEARCH_WINDOW_BUDGET : WINDOW_BUDGET * scale;
+	const cut = !short && !exempt && shown > valveOver;
 	// Scalars unwrapped above no longer equal their base lines; the view's own lines still do.
 	const origin = viewOrigin(run, b.view) ?? alignedTo(run, b.view.lines);
 	// Why the valve shows or hides each line; undefined: shown, as the base layers decided.
@@ -560,7 +618,7 @@ async function shapeSubject(
 		lines.forEach((_, i) => {
 			if (namedBody(i)) bodies += width[i] + 1;
 		});
-		const budget = Math.min(Math.max(EXEMPT_MAX, WINDOW_BUDGET * scale), WINDOW_BUDGET * scale + bodies);
+		const budget = Math.min(Math.max(EXEMPT_MAX, windowBudget), windowBudget + bodies);
 		const peaks =
 			spot && !uniform && (!b.view.scores || !source?.length) ? peakLines(lines, witnessed, spot, order) : undefined;
 		const chosen = frameLines(width, lines, witnessed, scores, {
@@ -593,7 +651,7 @@ async function shapeSubject(
 		const reason = why[i];
 		return reason === undefined || reasonShows(reason);
 	};
-	const capped = !short && lines.some((l, i) => show(i) && l.length > MAX_LINE);
+	const capped = capLines && lines.some((l, i) => show(i) && l.length > MAX_LINE);
 	if (!cut && !capped && !witnessed.includes(true)) {
 		return { view: unwrapped ? { lines, spans } : b.view, steps };
 	}
@@ -625,7 +683,7 @@ async function shapeSubject(
 	for (let i = 0; i < lines.length;) {
 		if (show(i)) {
 			const l = lines[i];
-			if (!short && l.length > MAX_LINE) {
+			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
 				out.push(
 					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
@@ -771,12 +829,14 @@ export async function shapeBlock(
 	// Another tool's command is its arguments as JSON, which may name an artifact in passing: its `path` decides.
 	const target = shapesItself(input.tool) ? (input.command ?? input.path) : input.path;
 	const pageBack = isPageBack(target ?? "");
-	const rawRead = !pageBack && input.raw === true;
-	const wholeRead = !pageBack && !rawRead && isWholeRead(input);
+	const rawRead = !pageBack && isRawBypass(input);
+	const seenOnly = !pageBack && !rawRead && isSeenOnlyRead(input);
+	const wholeRead = !pageBack && !rawRead && !seenOnly && isWholeRead(input);
+	const shortChars = SEARCH_TOOLS.has(input.tool) ? SEARCH_VALVE_OVER : SHORT_CHARS;
 	const short =
 		!pageBack &&
 		!shapesItself(input.tool) &&
-		input.text.length <= SHORT_CHARS &&
+		input.text.length <= shortChars &&
 		countNewlines(input.text) < SHORT_LINES;
 	const subject = pageBack || rawRead || wholeRead ? undefined : subjectOf(input);
 	const own = subject ? (input.read?.lines ?? subject.view.lines) : [];
@@ -807,13 +867,14 @@ export async function shapeBlock(
 			run,
 			subject,
 			Math.min(input.text.length, plain?.text.length ?? input.text.length),
-			short ? "short" : "full",
+			short || seenOnly ? "short" : "full",
 		);
 		if (input.text.length <= EXEMPT_MAX && cuts.previous && overlaps(run.collapsed, cuts.previous, 0.5)) {
 			bump(run, "reasks");
 		} else {
 			steps = shaped.steps;
 			if (steps.length) text = subject.before + shaped.view.lines.join("\n") + subject.after;
+			else if (seenOnly) bump(run, "wholeReads");
 		}
 	} else if (input.read) bump(run, "unlocated");
 	if (!subject && input.read && state.folded.size) await trackReadRecovery(run);
@@ -822,12 +883,14 @@ export async function shapeBlock(
 		text = `[exit code ${input.exitCode}]\n${text}`;
 	}
 	let outTokens = text === input.text ? inTokens : countTokens(text.replaceAll(PENDING_COPY, COUNTED_COPY));
+	const minSaved =
+		input.tool === "read" && (steps.includes("window") || steps.includes("outline"))
+			? READ_MIN_SAVED_TOKENS
+			: MIN_SAVED_TOKENS;
 	let capped = false;
-	if (inTokens - outTokens >= MIN_SAVED_TOKENS) {
+	if (inTokens - outTokens >= minSaved) {
 		capped =
-			plain !== undefined &&
-			plain.tokens - outTokens < MIN_SAVED_TOKENS &&
-			!(plain.widthCut && text.length <= VALVE_OVER);
+			plain !== undefined && plain.tokens - outTokens < minSaved && !(plain.widthCut && text.length <= VALVE_OVER);
 		if (capped) {
 			bump(run, "plainCapped");
 			steps.push("plain-cap");

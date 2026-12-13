@@ -73,7 +73,7 @@ function createModelRegistryStub(key = "key") {
 }
 
 function isolated(overrides: Record<string, unknown> = {}): Settings {
-	return Settings.isolated({ "compaction.enabled": false, ...overrides });
+	return Settings.isolated({ "compaction.enabled": false, "compaction.idleEnabled": false, ...overrides });
 }
 
 function testModel(spec: Partial<ModelSpec<Api>> & { api: Api }): Model<Api> {
@@ -823,7 +823,9 @@ describe("AgentSession message pipeline", () => {
 
 		expect(contexts).toHaveLength(1);
 		const outboundImages = contexts[0]!.messages
-			.flatMap(message => (typeof message.content === "string" ? [] : message.content))
+			.flatMap((message): readonly { type: string }[] =>
+				typeof message.content === "string" ? [] : message.content,
+			)
 			.filter((part): part is ImageContent => part.type === "image");
 		expect(outboundImages).toHaveLength(1);
 		expect(outboundImages[0]!.mimeType).not.toBe("image/webp");
@@ -1382,12 +1384,17 @@ describe("AgentSession message pipeline", () => {
 		const requestOnSseEvent = vi.fn();
 		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
 		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
-		session.prepareSimpleStreamOptions({}).onSseEvent?.({
-			event: "content_block_delta",
-			data,
-			raw: ["event: content_block_delta", `data: ${data}`],
-		});
-		const captured = session.rawSseDebugBuffer.toRawText();
+		const model = testModel({ api: "anthropic-messages" });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.(
+			{
+				event: "content_block_delta",
+				requestId: "req_masked",
+				data,
+				raw: ["event: content_block_delta", `data: ${data}`],
+			},
+			model,
+		);
+		const captured = session.rawSseDebugBuffer.toRequestText(model.provider, "req_masked");
 		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
 		expect(captured).not.toContain(secret);
 		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);

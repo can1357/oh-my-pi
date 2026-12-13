@@ -217,7 +217,7 @@ function Configure-BashShell {
 
 function Install-Bun {
     Write-Host "Installing bun..."
-    Invoke-Native { irm bun.sh/install.ps1 | iex }
+    Invoke-Native { irm https://bun.sh/install.ps1 | iex }
     # Refresh PATH
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "User") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     Assert-BunVersion $MinimumBunVersion
@@ -289,7 +289,7 @@ $StencilReleaseKeyExponent = "AQAB"
 # release with a signed manifest when that release ships (a placeholder until
 # then: nothing older is signed); after that scripts/release.ts raises it to the
 # newest release of an earlier minor line whenever it cuts a stable one.
-$OmpVersionFloor = "19.4.11"
+$OmpVersionFloor = "19.5.1"
 
 # The body of $Uri, read into memory and refused once it exceeds $Limit bytes,
 # so a hostile server cannot stream an unbounded file before the signature check.

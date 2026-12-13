@@ -3,6 +3,7 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -233,12 +234,12 @@ export type JudgmentRecordAnswer =
 
 /**
  * A native judgment as journaled on its {@link ModelUsageEntry}. No prompt text is written: the
- * judgment answer cache (`judgment-cache.db`) keeps the state once under `states.id` and each
- * question's rendered instructions under `oracle(state, name)`, so `state` plus a question id
- * recovers the whole query.
+ * judgment answer cache (`judgment-cache.db`) keeps the compressed state under `judgment_state.hash`.
+ * Each answer links its state and model to the rendered question's instructions and criteria.
+ * Once all those answers age out of their questions' sample windows, the hash may no longer resolve.
  */
 export interface JudgmentRecord {
-	/** `sha256` of the canonical state (and image digests): the cache's `states.id`. */
+	/** Hex `sha256` of the canonical state (and image digests): the cache's `judgment_state.hash`. */
 	state: string;
 	/** Answers the request produced, by question id; empty when it failed. */
 	answers: Record<string, JudgmentRecordAnswer>;
@@ -353,6 +354,8 @@ export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, Se
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
+	/** Idle cause belongs to the summary, not a second display message. */
+	idle?: IdleCompactionInfo;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {
@@ -446,6 +449,11 @@ export interface PersistedSessionInit {
 	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
+	/**
+	 * Shared `context` of the `task` call that spawned it. Only the system prompt carries it, so the
+	 * agent's view shows it above the transcript. Absent when the spawn had none, or on older files.
+	 */
+	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
@@ -626,4 +634,11 @@ export interface UsageStatistics {
 	aiuNano: number;
 	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
 	aiuUnknownCalls: number;
+}
+
+/** Prompt-cache token counters for a session's own assistant turns in the active transcript window. */
+export interface AssistantCacheStatistics {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
 }

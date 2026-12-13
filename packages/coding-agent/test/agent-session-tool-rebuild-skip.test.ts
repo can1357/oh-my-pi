@@ -164,6 +164,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		prefixBound?: boolean;
 		/** Built-in tools registered and active from the start. */
 		extraTools?: AgentTool[];
+		/** Rebuild reports a tool catalog of the active tools, projected after `rebuild` resolves, like inline descriptors. */
+		toolCatalog?: boolean;
 	}
 
 	function newSession(options: SessionOptions = {}) {
@@ -247,6 +249,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				rebuildCount++;
 				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
 				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (options.toolCatalog) {
+					const rendered = toolNames.flatMap(name => {
+						const tool = tools.get(name);
+						return tool ? [[name, tool] as const] : [];
+					});
+					const toolCatalog = {
+						text: "catalog",
+						tools: new Map(
+							rendered.map(([name, tool]) => [
+								name,
+								{ name, description: tool.description, parameters: tool.parameters, examples: tool.examples },
+							]),
+						),
+					};
+					return { systemPrompt: [base, ...append], toolCatalog };
+				}
 				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
 				return {
@@ -1199,6 +1217,32 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
 		await session.prompt("turn 3");
 		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
+
+	it("re-renders the catalog against the metadata a rebuild rendered, not what it read before rendering", async () => {
+		let timeout = 30;
+		const probe = basicTool("probe", "Probe");
+		Object.defineProperty(probe, "description", { get: () => `probe timeout=${timeout}` });
+		const { session, rebuilds } = newSession({
+			extraTools: [probe],
+			toolCatalog: true,
+			// A setting flips while the prompt renders, as a settings write landing mid-rebuild.
+			rebuild: names => {
+				timeout = 60;
+				return `tools:${names.join(",")}`;
+			},
+		});
+		await session.refreshBaseSystemPrompt();
+		expect(rebuilds()).toBe(1);
+
+		// Reverted before the queued catalog check runs: the committed catalog still shows 60.
+		timeout = 30;
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
+
+		// The re-render committed what it rendered; nothing changed since.
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
 	});
 
 	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {

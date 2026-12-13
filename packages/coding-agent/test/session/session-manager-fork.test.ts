@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent, TextContent, Usage } from "@oh-my-pi/pi-ai";
+import type { Usage } from "@oh-my-pi/pi-ai";
 import { isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	collectPendingToolCalls,
@@ -124,8 +124,8 @@ function findToolResult(entries: SessionEntry[], toolCallId: string) {
 	return entry.message;
 }
 
-const hasText = (content: (TextContent | ImageContent)[], text: string) =>
-	content.some(block => block.type === "text" && block.text.includes(text));
+const hasText = (content: ReadonlyArray<{ type: string; text?: string }>, text: string) =>
+	content.some(block => block.type === "text" && typeof block.text === "string" && block.text.includes(text));
 const hasSyntheticResult = (entries: SessionEntry[]) =>
 	entries.some(entry => entry.type === "message" && isSyntheticToolResultMessage(entry.message));
 

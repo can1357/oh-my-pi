@@ -45,9 +45,10 @@ export const SEARCH_PROVIDER_LABELS = {
 /** Id of a search implementation; see {@link SEARCH_PROVIDER_LABELS}. */
 export type SearchProviderId = keyof typeof SEARCH_PROVIDER_LABELS;
 
-/** Label for a provider id; ids from older transcripts fall back to the raw id. */
-export function getSearchProviderLabel(id: SearchProviderId): string {
-	return SEARCH_PROVIDER_LABELS[id] ?? id;
+/** Label for a provider id or search family; ids from older transcripts and unknown families fall back to the raw id. */
+export function getSearchProviderLabel(id: string): string {
+	const labels: Readonly<Record<string, string>> = SEARCH_PROVIDER_LABELS;
+	return Object.hasOwn(labels, id) ? labels[id]! : id;
 }
 
 /** Source returned by search (all providers) */
