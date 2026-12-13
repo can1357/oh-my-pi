@@ -10,7 +10,7 @@ import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { isMap, isScalar, parseDocument } from "yaml";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { icoLargestImage } from "../utils/ico";
 import { squareImagePng } from "../utils/image-resize";
 

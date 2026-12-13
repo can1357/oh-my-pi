@@ -12,6 +12,7 @@ import type { AccountPolicies } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { OAuthRefresher } from "./refresh";
 import type { CredentialSelector } from "./select";
+import { registrationIdentityHash } from "./sqlite-credential-store";
 import type {
 	AuthAccountPolicy,
 	AuthApiKeyOptions,
@@ -363,11 +364,14 @@ export class OAuthAccounts implements OAuthApi {
 				? this.#deps.pool.entries(provider)[sessionCredential.index]?.id
 				: undefined;
 		const activeLastUsedAtMs = activeCredentialId !== undefined ? sessionCredential?.lastUsedAtMs : undefined;
+		const selectedRegistration = registrationHookFor(provider) !== undefined;
 		return this.#getStoredOAuthSelections(provider).map((selection, position) => {
-			const active = registrationHookFor(provider)
+			const pinned = selection.credentialId === activeCredentialId;
+			const active = selectedRegistration
 				? this.#deps.affinity.allows(provider, sessionId, selection.credential)
-				: selection.credentialId === activeCredentialId;
+				: pinned;
 			return {
+				...(selectedRegistration ? { pinned } : {}),
 				position,
 				credentialId: selection.credentialId,
 				accountId: selection.credential.accountId,
@@ -450,6 +454,8 @@ export class OAuthAccounts implements OAuthApi {
 		const preferred = this.#deps.affinity.activeOAuth(provider, sessionId);
 		if (!preferred) return undefined;
 		const identity: OAuthAccountIdentity = {};
+		const registrationHash = registrationIdentityHash(provider, preferred);
+		if (registrationHash) identity.registrationHash = registrationHash;
 		if (typeof preferred.accountId === "string" && preferred.accountId.length > 0) {
 			identity.accountId = preferred.accountId;
 		}
@@ -465,7 +471,14 @@ export class OAuthAccounts implements OAuthApi {
 		if (typeof preferred.orgName === "string" && preferred.orgName.length > 0) {
 			identity.orgName = preferred.orgName;
 		}
-		if (!identity.accountId && !identity.email && !identity.projectId && !identity.orgId) return undefined;
+		if (
+			!identity.accountId &&
+			!identity.email &&
+			!identity.projectId &&
+			!identity.orgId &&
+			!identity.registrationHash
+		)
+			return undefined;
 		return identity;
 	}
 

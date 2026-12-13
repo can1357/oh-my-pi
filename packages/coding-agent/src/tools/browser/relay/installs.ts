@@ -9,7 +9,7 @@ import {
 	VERSION,
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
-import { writeFileAtomically } from "../../../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import {
 	defaultRelayExtensionDir,
 	extensionIdForPath,

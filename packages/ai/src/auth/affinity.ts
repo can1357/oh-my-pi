@@ -7,7 +7,7 @@ import type { AuthCredential, OAuthCredential, SessionRestrictionLease, Sessions
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
-import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
+import { registrationIdentityHash, resolveCredentialIdentityKey } from "./sqlite-credential-store";
 
 /** Prefix for persisted session-to-credential affinity. */
 export const SESSION_STICKY_CACHE_PREFIX = "session:sticky:";
@@ -118,7 +118,7 @@ export class SessionAffinity implements SessionsApi {
 				if (
 					pin.index < 0 ||
 					pin.registrationIdentity === undefined ||
-					resolveCredentialIdentityKey(provider, credential) !== pin.registrationIdentity
+					!this.#matchesRegistration(provider, credential, pin.registrationIdentity)
 				) {
 					return false;
 				}
@@ -131,6 +131,12 @@ export class SessionAffinity implements SessionsApi {
 		if (credential.type !== "oauth") return false;
 		const identityKey = resolveCredentialIdentityKey(provider, credential);
 		return identityKey !== null && allowed.has(identityKey);
+	}
+
+	#matchesRegistration(provider: string, credential: AuthCredential, identity: string): boolean {
+		return identity.startsWith("hash:")
+			? registrationIdentityHash(provider, credential) === identity.slice(5)
+			: resolveCredentialIdentityKey(provider, credential) === identity;
 	}
 
 	/** Whether the stored row at `index` may serve `sessionId` (see {@link allows}). */
@@ -311,11 +317,11 @@ export class SessionAffinity implements SessionsApi {
 				live.index = -1;
 				return live;
 			}
-			if (live.credentialId === undefined) return live;
+			if (live.credentialId === undefined && live.registrationIdentity === undefined) return live;
 			const stored = this.#pool.entries(provider);
 			const actualIndex = stored.findIndex(entry =>
 				live.registrationIdentity !== undefined
-					? resolveCredentialIdentityKey(provider, entry.credential) === live.registrationIdentity
+					? this.#matchesRegistration(provider, entry.credential, live.registrationIdentity)
 					: entry.id === live.credentialId,
 			);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
@@ -341,11 +347,11 @@ export class SessionAffinity implements SessionsApi {
 					return val;
 				}
 
-				if (val.credentialId !== undefined) {
+				if (val.credentialId !== undefined || val.registrationIdentity !== undefined) {
 					const stored = this.#pool.entries(provider);
 					const actualIndex = stored.findIndex(entry =>
 						val.registrationIdentity !== undefined
-							? resolveCredentialIdentityKey(provider, entry.credential) === val.registrationIdentity
+							? this.#matchesRegistration(provider, entry.credential, val.registrationIdentity)
 							: entry.id === val.credentialId,
 					);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
@@ -376,7 +382,7 @@ export class SessionAffinity implements SessionsApi {
 					...(val.explicit === true ? { explicit: true } : {}),
 					...(val.pinGeneration === undefined ? {} : { pinGeneration: val.pinGeneration }),
 				};
-				if (typeof val.lastUsedAtMs === "number") {
+				if (val.credentialId !== undefined && typeof val.lastUsedAtMs === "number") {
 					SessionAffinity.#sessionsFor(this.#persistedSticky, provider).set(sessionId, {
 						type: val.type,
 						credentialId: val.credentialId,
@@ -461,16 +467,50 @@ export class SessionAffinity implements SessionsApi {
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean {
+	pin(
+		provider: string,
+		sessionId: string,
+		credential: number | { registrationHash: string; restoredAtMs: number },
+		options?: { restoredAtMs?: number },
+	): boolean {
+		if (typeof credential !== "number") {
+			return this.#restoreRegistration(provider, sessionId, credential.registrationHash, credential.restoredAtMs);
+		}
 		if (!sessionId || this.#overrides.suppressesOAuth(provider, this.isRestricted(provider, sessionId))) {
 			return false;
 		}
 		const stored = this.#pool.entries(provider);
-		const index = stored.findIndex(entry => entry.id === credentialId);
+		const index = stored.findIndex(entry => entry.id === credential);
 		const target = stored[index];
 		if (target?.credential.type !== "oauth" || !this.allows(provider, sessionId, target.credential)) return false;
 		const restoredAtMs = options?.restoredAtMs;
 		this.record(provider, sessionId, "oauth", index, restoredAtMs, restoredAtMs === undefined);
+		return true;
+	}
+
+	#restoreRegistration(provider: string, sessionId: string, hash: string, restoredAtMs: number): boolean {
+		if (!sessionId || !registrationHookFor(provider) || this.#lookup(provider, sessionId)) return false;
+		const identity = `hash:${hash}`;
+		const entries = this.#pool.entries(provider);
+		const index = entries.findIndex(entry => this.#matchesRegistration(provider, entry.credential, identity));
+		const target = entries[index];
+		const pin: SessionCredential = {
+			type: "oauth",
+			index,
+			credentialId: target?.id,
+			registrationIdentity: identity,
+			lastUsedAtMs: restoredAtMs,
+		};
+		SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, pin);
+		try {
+			this.#store.setCache(
+				`${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`,
+				JSON.stringify(pin),
+				Math.floor(restoredAtMs / 1000) + SESSION_STICKY_TTL_SEC,
+			);
+		} catch (err) {
+			logger.debug("Failed to write session sticky credential to persistent store cache", { err });
+		}
 		return true;
 	}
 

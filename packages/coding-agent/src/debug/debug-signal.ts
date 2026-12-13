@@ -17,7 +17,7 @@ import { formatBytes, getReportsDir, isEnoent, logger, withTimeout } from "@oh-m
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { existingSubagentWorkerPool } from "../thread/subagent-worker";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { cpuProfileToFolded, renderCpuProfile } from "../utils/cpuprofile";
 import {
 	type DebugAction,

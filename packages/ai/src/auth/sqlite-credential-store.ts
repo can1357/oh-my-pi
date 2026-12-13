@@ -281,6 +281,13 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
 	return null;
 }
 
+/** Privacy-preserving stable identifier for a selected OIDC registration. */
+export function registrationIdentityHash(provider: string, credential: AuthCredential): string | undefined {
+	if (authPolicyFor(provider)?.oauthIdentity !== "oidc-registration") return undefined;
+	const key = resolveCredentialIdentityKey(provider, credential);
+	return key === null ? undefined : new Bun.CryptoHasher("sha256").update(`${provider}\0${key}`).digest("hex");
+}
+
 /**
  * Identity key of a credential: the `identityKey` that broker snapshots carry
  * and that broker account pools and `sessions.restrict` match, such as

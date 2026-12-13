@@ -633,6 +633,8 @@ export interface OAuthAccessFailure {
  * key usage on it.
  */
 export interface OAuthAccountIdentity {
+	/** Hash of the stable OIDC registration identity, when applicable. */
+	registrationHash?: string;
 	accountId?: string;
 	email?: string;
 	projectId?: string;
@@ -655,6 +657,8 @@ export type OAuthAccessResolution = ({ ok: true; apiKey: string } & OAuthAccess)
  * selector accepted by {@link AuthStorage.oauth.accessById}.
  */
 export interface OAuthAccountSummary {
+	/** Whether this account actually has session affinity, rather than being the profile default. */
+	pinned?: boolean;
 	position: number;
 	credentialId: number;
 	accountId?: string;
@@ -1347,8 +1351,15 @@ export interface SessionsApi {
 	 * persisted session, backdated to its last use, so it keeps the provider's
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
+	 * A registration hash instead restores the exact saved registration, even
+	 * when it is unavailable. In that case no other account can serve the session.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean;
+	pin(
+		provider: string,
+		sessionId: string,
+		target: number | { registrationHash: string; restoredAtMs: number },
+		options?: { restoredAtMs?: number },
+	): boolean;
 	/**
 	 * Copy stored credential affinities from one live session to another.
 	 *

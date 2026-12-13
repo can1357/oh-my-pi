@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir, isEnoent, isRecord, withFileLock } from "@oh-my-pi/pi-utils";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import * as AIError from "../../error";
 import type { OAuthCredentials } from "./types";
 
@@ -92,16 +93,6 @@ async function readState(file: string): Promise<ChatGPTState | undefined> {
 	}
 }
 
-async function writeState(file: string, state: ChatGPTState): Promise<void> {
-	const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-	try {
-		await fs.promises.writeFile(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600, flag: "wx" });
-		await fs.promises.rename(temporary, file);
-	} finally {
-		await fs.promises.rm(temporary, { force: true }).catch(() => {});
-	}
-}
-
 async function updateState(update?: (state: ChatGPTState) => void): Promise<ChatGPTState> {
 	const file = path.join(getAgentDir(), STATE_FILENAME);
 	await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -109,7 +100,7 @@ async function updateState(update?: (state: ChatGPTState) => void): Promise<Chat
 		const previous = await readState(file);
 		const state = previous ?? emptyState();
 		update?.(state);
-		if (!previous || update) await writeState(file, state);
+		if (!previous || update) await writeFileAtomically(file, JSON.stringify(state));
 		return state;
 	});
 }

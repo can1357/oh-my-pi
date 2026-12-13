@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { resolveRestartCmd } from "../../../subprocess/worker-client";
-import { writeFileAtomically } from "../../../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
 import { chromiumUserDataDirs } from "./chromium-profiles";
 import { NATIVE_HOST } from "./protocol";

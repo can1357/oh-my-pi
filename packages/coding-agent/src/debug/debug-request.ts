@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { getDebugSignalDir, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isSameProcess, processStartTime } from "../daemon/children";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import type * as DebugSignal from "./debug-signal";
 
 /** Actions a live process runs on SIGUSR2. */

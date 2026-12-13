@@ -11,7 +11,7 @@ import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
 import type { ToolSession } from "../src/tools";
 import { MemoryRetainTool } from "../src/tools/memory-retain";
-import * as atomicFile from "../src/utils/atomic-file";
+import * as atomicFile from "@oh-my-pi/pi-utils/atomic-file";
 
 interface WireItem {
 	document_id: string;

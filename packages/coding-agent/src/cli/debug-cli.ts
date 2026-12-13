@@ -16,7 +16,7 @@ import {
 	parseDebugResult,
 	validateProfileSeconds,
 } from "../debug/debug-request";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 
 /** Wait for a non-profile action, and beyond the window for `profile`, when `--timeout` is not given. */
 const DEFAULT_TIMEOUT_SECONDS = 60;

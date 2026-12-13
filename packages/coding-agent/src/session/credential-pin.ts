@@ -17,11 +17,14 @@
  * stick or re-rank.
  */
 
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+
 import type { AuthStorage } from "./auth-storage";
 import type { SessionManager } from "./session-manager";
 
 /** Account fields shared by `OAuthAccountIdentity` and `OAuthAccountSummary`. */
 interface CredentialPinIdentity {
+	registrationHash?: string;
 	accountId?: string;
 	email?: string;
 	projectId?: string;
@@ -42,6 +45,7 @@ interface CredentialPinIdentity {
  * Returns `undefined` when the identity carries no account key at all.
  */
 export function credentialPinHash(provider: string, identity: CredentialPinIdentity): string | undefined {
+	if (identity.registrationHash) return identity.registrationHash;
 	if (!identity.accountId && !identity.email) return undefined;
 	const key = [
 		provider,
@@ -85,6 +89,12 @@ export function recordCredentialPin(
  */
 export function seedCredentialPins(authStorage: AuthStorage, sessionManager: SessionManager, sessionId: string): void {
 	for (const [provider, pin] of sessionManager.getCredentialPins()) {
+		// A legacy account/email digest cannot distinguish OIDC registrations.
+		// Treat it as a missing registration rather than borrowing the current default.
+		if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
+			authStorage.sessions.pin(provider, sessionId, { registrationHash: pin.hash, restoredAtMs: pin.lastUsedAt });
+			continue;
+		}
 		const accounts = authStorage.oauth.accounts(provider, sessionId);
 		if (accounts.length === 0) continue;
 		const match = accounts.find(account => credentialPinHash(provider, account) === pin.hash);
