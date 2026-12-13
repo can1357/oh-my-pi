@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes.
+- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes ([#22748](https://github.com/can1357/oh-my-pi/pull/22748) by [@m4ul3r](https://github.com/m4ul3r)).
 
 ## [19.6.0] - 2026-12-12
 
