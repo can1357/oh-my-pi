@@ -223,6 +223,8 @@ function serveManager(
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
+		freezeProjectJobs: (manager, ownerId) => manager.freezeProjectJobs(ownerId),
+		thawProjectJobs: (manager, ownerId) => manager.thawProjectJobs(ownerId),
 		availableSlots: manager => manager.availableSlots,
 		latestGeneration: manager => manager.latestGeneration,
 		retireShellJob: (manager, id, generation) => manager.retireShellJob(id, generation),

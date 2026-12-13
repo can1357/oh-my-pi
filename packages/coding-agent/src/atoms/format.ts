@@ -17,7 +17,7 @@ import { formatWireXmlTag, modelAgentRefNumber, type WireReferenceKind } from ".
 
 export type AtomSymbols = (key: string) => string;
 type FileLink = { readonly path: string; readonly line?: number };
-type Media = Extract<RichTextAtom, { type: "image" | "video" }>;
+type Media = Extract<RichTextAtom, { type: "image" | "video" | "audio" }>;
 type Model = Extract<RichTextAtom, { type: "model" }>;
 
 export interface AtomChip {
@@ -33,7 +33,7 @@ export interface AtomChip {
 const PALETTE = ["#ffb366", "#7dcfff", "#bd93f9", "#69dc9e", "#ff8dbc", "#f0df78"] as const;
 
 export function chipColor(kind: Media["type"] | "paste", n: number): string {
-	const offset = kind === "image" ? -1 : kind === "video" ? 1 : 2;
+	const offset = kind === "image" ? -1 : kind === "video" ? 1 : kind === "audio" ? 3 : 2;
 	return PALETTE[(((n + offset) % PALETTE.length) + PALETTE.length) % PALETTE.length]!;
 }
 
@@ -83,6 +83,16 @@ export function formatAtomChip(atom: RichTextAtom, symbols: AtomSymbols = themeS
 				link: atom.link ? { path: atom.link } : undefined,
 			};
 		}
+		case "audio": {
+			const number = atom.ref ?? atom.n;
+			return {
+				label: numberedChipLabel(symbols("chip.audio"), number),
+				style: "accent strong",
+				fg: chipColor("audio", number),
+				plainCopy: "",
+				link: atom.link ? { path: atom.link } : undefined,
+			};
+		}
 		case "paste": {
 			const number = atom.ref ?? atom.n;
 			return {
@@ -126,6 +136,7 @@ function atomPlainCopy(atom: RichTextAtom): string {
 			return atom.ephemeral || !atom.id ? "" : `@s:${atom.id}`;
 		case "image":
 		case "video":
+		case "audio":
 			return "";
 		case "paste":
 			return richTextToPlainCopy(atom.content);
@@ -271,6 +282,13 @@ export function richTextToLlmText(rich: RichText, context: RichTextLlmContext = 
 				text += formatWireXmlTag("VID", { id: String(ref), size, path: sourcePath });
 				break;
 			}
+			case "audio": {
+				const ref = part.ref ?? part.n;
+				const duration = part.duration !== undefined ? `${Math.round(part.duration)}s` : undefined;
+				const sourcePath = resolveMediaPath ? resolveMediaPath(part) : part.link;
+				text += formatWireXmlTag("AUD", { id: String(ref), duration, path: sourcePath });
+				break;
+			}
 			case "paste": {
 				const content = richTextToLlmText(part.content, context);
 				text += part.wrapped ? formatWireXmlTag("ATT", { id: String(part.ref ?? part.n) }, content) : content;
@@ -301,7 +319,7 @@ export interface ProviderWireResolver {
 	resolveAtom(kind: Exclude<WireReferenceKind, "SEC">, n: number): RichTextAtom | undefined;
 }
 
-const WIRE_BODY_RE = /^(IMG|VID|ATT|MDL|SEC)([1-9][0-9]*)$/;
+const WIRE_BODY_RE = /^(IMG|VID|AUD|ATT|MDL|SEC)([1-9][0-9]*)$/;
 
 /** Mask keyed secret tokens and resolve session-bound `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references. */
 export function richTextFromProviderText(

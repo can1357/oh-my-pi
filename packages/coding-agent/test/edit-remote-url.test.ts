@@ -185,7 +185,8 @@ describe("edit on a remote handler-written URL", () => {
 			getSessionFile: () => path.join(dir.path(), "session.jsonl"),
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => path.join(dir.path(), "artifacts"),
-			settings: Settings.isolated(),
+			// Reads tag remote files and number their lines only in hashline display mode.
+			settings: Settings.isolated({ "edit.mode": "hashline" }),
 		} as unknown as ToolSession;
 		const read = async (target: string) => text(await new ReadTool(session).execute("read", { path: target }));
 		const edit = (mode: EditMode) => new EditTool(session, mode);
@@ -387,6 +388,36 @@ describe("edit on a remote handler-written URL", () => {
 		expect(remote.io).toEqual([]);
 		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe(initial);
 		expect(await Bun.file(local).text()).toBe("one\n");
+	});
+
+	it("updates a remote file when its raw replacement quotes an Add File header for the same URL", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		const literal = `*** Add File: ${url}\n*** Edit File: ${url}.old\n@@:open ${url}.quoted`;
+		remote.files.set(path, "before\n");
+		const args = {
+			input: `@@:open ${JSON.stringify(url)}\n@@:find\nbefore\n@@:rep\n*** Add File: ${url}\n*** Edit File: ${url}.old\n\\@@:open ${url}.quoted`,
+		};
+		const tool = edit("sloppy");
+		const previews = await streamPreview(tool, "raw-remote", args);
+		expect(previews.map(file => file.notice)).toEqual([DEFERRED]);
+		await tool.execute("raw-remote", args);
+		expect(remote.files.get(path)).toBe(`${literal}\n`);
+	});
+	it("never resolves remote paths smuggled under a retired sloppy opener", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		remote.files.set(path, "before\n");
+		const args = {
+			input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter`,
+		};
+		const tool = edit("sloppy");
+		expect(tool.matcherPaths(args)).toBeUndefined();
+		expect((await tool.execute("retired", args)).isError).toBe(true);
+		expect(remote.io).toEqual([]);
+		expect(remote.files.get(path)).toBe("before\n");
 	});
 
 	it("never previews against a mirror read for a URL that resolved to another destination", async () => {

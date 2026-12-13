@@ -15,6 +15,19 @@ import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage } from "../types";
 
+/** Last-resort text on Responses hosts that reject empty reasoning items (#10690). */
+export const SYNTHETIC_REASONING_REPLAY_PLACEHOLDER = "reasoning unavailable";
+
+/** Dot and ellipsis fillers that some chat templates put in otherwise empty fields. */
+export function isDotPlaceholder(text: string): boolean {
+	return /^[.\s…]*$/u.test(text);
+}
+
+/** A wire filler alone must not claim the thinking channel or make a thinking panel visible. */
+export function isReasoningPlaceholder(text: string): boolean {
+	return isDotPlaceholder(text) || text.trim() === SYNTHETIC_REASONING_REPLAY_PLACEHOLDER;
+}
+
 /** `thinkingSignature` marking thinking decoded from Mistral typed content parts. */
 export const MISTRAL_CONTENT_PARTS_SIGNATURE = "mistral-content-parts";
 

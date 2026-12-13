@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../src/session/session-manager.ts");
 
@@ -81,6 +82,7 @@ describe("SessionManager.renameSessionTitle", () => {
 	});
 
 	it("a second process holding the file blocks the rename", async () => {
+		await using daemon = await IsolatedDaemon.running();
 		using tempDir = TempDir.createSync("omp-rename-session-title-held-");
 		const sessionFile = await createSession(tempDir);
 

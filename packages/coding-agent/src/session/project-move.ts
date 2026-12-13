@@ -1,8 +1,9 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
+	errorMessage,
 	type FileLockHandle,
 	getComposerCacheDbPath,
 	getCustomSessionFilesDir,
@@ -23,12 +24,10 @@ import { mapWithConcurrencyLimit } from "../task/parallel";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
-import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
+import { ProjectMoveBroker } from "./project-move-broker";
+import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 
-interface Rename {
-	from: string;
-	to: string;
-}
+type Rename = ProjectPathMove;
 
 type MapPath = (value: string) => string;
 
@@ -56,6 +55,15 @@ async function list(dir: string): Promise<fs.Dirent[]> {
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
 		return [];
+	}
+}
+
+/** Whether `file` itself is a symlink; a path that cannot be read is not. */
+function isSymlink(file: string): boolean {
+	try {
+		return fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+	} catch {
+		return false;
 	}
 }
 
@@ -179,6 +187,21 @@ async function readPointer(file: string): Promise<{ text: string; stat: fs.Stats
 	}
 }
 
+interface Pointer {
+	file: string;
+	text: string;
+	stat: fs.Stats;
+}
+
+/** Read every pointer in `dir` and hand it to `visit`, many at a time: a registry holds one small file per session. */
+async function forEachPointer(dir: string, visit: (pointer: Pointer) => Promise<void> | void): Promise<void> {
+	const entries = (await list(dir)).filter(entry => entry.isFile() && !entry.name.startsWith("."));
+	await mapWithConcurrencyLimit(entries, 16, async entry => {
+		const file = path.join(dir, entry.name);
+		await visit({ file, ...(await readPointer(file)) });
+	});
+}
+
 async function collectPointers(
 	journals: Map<string, Journal>,
 	rebase: MapPath,
@@ -186,13 +209,10 @@ async function collectPointers(
 ): Promise<TextEdit[]> {
 	const edits: TextEdit[] = [];
 	const custom = getCustomSessionFilesDir();
-	for (const marker of await list(custom)) {
-		if (!marker.isFile() || marker.name.startsWith(".")) continue;
-		const file = path.join(custom, marker.name);
-		const { text: stored, stat } = await readPointer(file);
-		const session = stored.trim();
+	await forEachPointer(custom, async ({ file, text, stat }) => {
+		const session = text.trim();
 		// Marker text is untrusted: a NUL byte cannot name any file.
-		if (!path.isAbsolute(session) || session.includes("\0")) continue;
+		if (!path.isAbsolute(session) || session.includes("\0")) return;
 		const target = moveFile(session);
 		if (target !== session) edits.push({ file, target: path.join(custom, hashPath(target)), text: target, stat });
 		if (!journals.has(session) && (await lstat(session))?.isFile()) {
@@ -201,22 +221,18 @@ async function collectPointers(
 			if (journal && typeof cwd === "string" && (rebase(cwd) !== cwd || target !== session))
 				journals.set(session, journal);
 		}
-	}
-	const terminal = getTerminalSessionsDir();
-	for (const pointer of await list(terminal)) {
-		if (!pointer.isFile() || pointer.name.startsWith(".")) continue;
-		const file = path.join(terminal, pointer.name);
-		const { text: raw, stat } = await readPointer(file);
+	});
+	await forEachPointer(getTerminalSessionsDir(), ({ file, text: raw, stat }) => {
 		const crumb = parseTerminalBreadcrumb(raw);
-		if (!crumb) continue;
+		if (!crumb) return;
 		const cwd = rebase(crumb.cwd);
 		const resolved = path.resolve(crumb.cwd, crumb.sessionFile);
 		const moved = moveFile(resolved);
-		if (cwd === crumb.cwd && moved === resolved) continue;
+		if (cwd === crumb.cwd && moved === resolved) return;
 		const session = path.isAbsolute(crumb.sessionFile) ? moved : path.relative(cwd, moved);
 		const [, , ...extra] = raw.split("\n");
 		edits.push({ file, target: file, text: [cwd, session, ...extra].join("\n"), stat });
-	}
+	});
 	return edits;
 }
 
@@ -356,55 +372,146 @@ interface IndexFile {
 	cwd: string;
 }
 
-/** Open existing stores as one transaction; absent stores/tables contain nothing to relocate. */
-function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: ReadonlyMap<string, IndexShift>): void {
+/** One statement of an index move. */
+interface IndexWrite {
+	sql: string;
+	args: SQLQueryBindings[];
+}
+
+/**
+ * The writes that relocate the stores' rows; absent stores/tables contain nothing to relocate.
+ * Only reads, so it may run outside the write transaction.
+ */
+function planIndexMoves(
+	db: Database,
+	rebase: MapPath,
+	moveFile: MapPath,
+	shifts: ReadonlyMap<string, IndexShift>,
+): IndexWrite[] {
+	const writes: IndexWrite[] = [];
 	const tableExists = (schema: string, table: string) =>
 		db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== null;
 	for (const table of ["history", "session_recaps"]) {
 		if (!tableExists("history", table)) continue;
-		const paths = db
+		const sql = `UPDATE history.${table} SET cwd = ? WHERE cwd = ?`;
+		for (const { cwd } of db
 			.query<{ cwd: string }, []>(`SELECT DISTINCT cwd FROM history.${table} WHERE cwd IS NOT NULL`)
-			.all();
-		const update = db.query(`UPDATE history.${table} SET cwd = ? WHERE cwd = ?`);
-		for (const { cwd } of paths) {
+			.all()) {
 			const mapped = rebase(cwd);
-			if (mapped !== cwd) update.run(mapped, cwd);
+			if (mapped !== cwd) writes.push({ sql, args: [mapped, cwd] });
 		}
 	}
 	if (tableExists("history", "composer_prediction_offers")) {
-		const update = db.query("UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?");
+		const sql = "UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?";
 		for (const { session_path } of db
 			.query<{ session_path: string }, []>("SELECT DISTINCT session_path FROM history.composer_prediction_offers")
 			.all()) {
 			const mapped = moveFile(session_path);
-			if (mapped !== session_path) update.run(mapped, session_path);
+			if (mapped !== session_path) writes.push({ sql, args: [mapped, session_path] });
 		}
 	}
 	if (tableExists("transcripts", "files")) {
-		const update = db.query(
-			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?",
-		);
+		const sql =
+			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?";
 		for (const row of db.query<IndexFile, []>("SELECT id, path, cwd FROM transcripts.files").all()) {
 			const file = moveFile(row.path);
 			const cwd = rebase(row.cwd);
 			const shift = shifts.get(row.path);
 			if (file !== row.path || cwd !== row.cwd || shift?.delta)
-				update.run(file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id);
+				writes.push({ sql, args: [file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id] });
 		}
 	}
 	if (tableExists("composer", "entries")) {
 		// Speculation only: a row the destination already has came from its own last launch and wins.
-		const update = db.query("UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?");
-		const drop = db.query("DELETE FROM composer.entries WHERE project = ?");
 		for (const { project } of db
 			.query<{ project: string }, []>("SELECT DISTINCT project FROM composer.entries")
 			.all()) {
 			const mapped = rebase(project);
 			if (mapped === project) continue;
-			update.run(mapped, project);
-			drop.run(project);
+			writes.push({
+				sql: "UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?",
+				args: [mapped, project],
+			});
+			writes.push({ sql: "DELETE FROM composer.entries WHERE project = ?", args: [project] });
 		}
 	}
+	return writes;
+}
+
+/** Discover paths before freezing, and again after any live writer drains: its last write can create a journal. */
+async function planSessions(
+	roots: readonly Rename[],
+	sessions: string,
+	rebase: MapPath,
+	virtual: boolean,
+	owners: readonly SessionOwnerInfo[],
+) {
+	const { buckets, journals, changeFiles, onDisk } = await collectManaged(roots, sessions, rebase);
+	const targets = new Set<string>();
+	const renames: Rename[] = [];
+	const merges: Rename[] = [];
+	for (const move of buckets) {
+		if (targets.has(move.to)) throw new CliUsageError(`Multiple session directories would land at ${move.to}`);
+		targets.add(move.to);
+		const existing = await lstat(move.to);
+		if (!existing) renames.push(move);
+		else if (virtual && existing.isDirectory()) {
+			for (const name of await fs.promises.readdir(move.from)) await requireAbsent(path.join(move.to, name));
+			merges.push(move);
+		} else throw new CliUsageError(`Destination already exists: ${move.to}`);
+	}
+	const moveFile: MapPath = value => {
+		const moved = mapPath(value, ...buckets);
+		return moved === value ? rebase(value) : moved;
+	};
+	const pointers = await collectPointers(journals, rebase, moveFile);
+	for (const owner of owners) {
+		if (journals.has(owner.file) || !affectsOwner(owner, onDisk, moveFile, rebase)) continue;
+		// SDK hosts can write an explicit journal outside the profile's managed buckets.
+		try {
+			const journal = await journalAt(owner.file);
+			if (journal?.prefix.header.id !== owner.id)
+				throw new CliUsageError(`Live session ${owner.id} no longer matches ${owner.file}; retry after it settles`);
+			journals.set(owner.file, journal);
+		} catch (error) {
+			if (!isEnoent(error)) throw error; // A registered draft need not have materialized a journal yet.
+		}
+	}
+	const ids = new Set<string>();
+	for (const [file, { prefix }] of journals) {
+		const { id, cwd, parentSession, additionalDirectories } = prefix.header;
+		if (
+			moveFile(file) === file &&
+			!(typeof cwd === "string" && rebase(cwd) !== cwd) &&
+			!(
+				Array.isArray(additionalDirectories) &&
+				additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)
+			) &&
+			!(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
+		) {
+			journals.delete(file);
+			continue;
+		}
+		ids.add(id);
+		const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
+		if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
+	}
+	return { ids, buckets, journals, changeFiles, onDisk, renames, merges, moveFile, pointers };
+}
+
+/** Include registered drafts without trusting a draft-time cwd over a materialized journal's header. */
+function affectsOwner(
+	owner: SessionOwnerInfo,
+	onDisk: ReadonlySet<string>,
+	moveFile: MapPath,
+	rebase: MapPath,
+): boolean {
+	if (onDisk.has(owner.id)) return false;
+	return (
+		moveFile(owner.file) !== owner.file ||
+		(owner.cwd !== undefined && rebase(owner.cwd) !== owner.cwd) ||
+		owner.directories?.some(dir => rebase(dir) !== dir) === true
+	);
 }
 
 /** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
@@ -435,16 +542,35 @@ export async function moveProject(
 	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
-	if (!virtual && info && (await fs.promises.stat(parent)).dev !== info.dev)
-		throw new CliUsageError("Source and destination must be on the same filesystem");
+	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
+	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
+	// Stores share few directories across many paths (and dead ones across many dangling pointers):
+	// resolve each directory once.
+	const physicalPaths = new Map<string, string>();
+	const physicalPath = (value: string) => resolveEquivalentPath(value, { throughMissing: true, cache: physicalPaths });
+	const rebasePhysical: MapPath = value => {
+		// A path resolves into a root only from a directory at or inside the root's parent, or through
+		// its own symlink: any other path keeps its spelling without a realpath of its leaf.
+		const resolved = path.resolve(value);
+		const dir = physicalPath(path.dirname(resolved));
+		const near = roots.some(
+			root => dir === path.dirname(root.from) || relativePathWithinNormalizedRoot(root.from, dir) !== null,
+		);
+		if (!near && !isSymlink(resolved)) return value;
+		const physical = physicalPath(value);
+		const mapped = mapPath(physical, ...roots);
+		return mapped === physical ? value : mapped;
+	};
+	// Stores repeat the same cwd across many sessions and rows.
+	const rebased = new Map<string, string>();
 	const rebase: MapPath = value => {
 		const lexical = mapPath(value, ...roots);
 		if (lexical !== value || !path.isAbsolute(value)) return lexical;
-		const physical = resolveEquivalentPath(value, { throughMissing: true });
-		const mapped = mapPath(physical, ...roots);
-		return mapped === physical ? value : mapped;
+		let result = rebased.get(value);
+		if (result === undefined) rebased.set(value, (result = rebasePhysical(value)));
+		return result;
 	};
 	const sessions = getSessionsDir();
 	const stores = [
@@ -458,14 +584,16 @@ export async function moveProject(
 		getCustomSessionFilesDir(),
 		...stores.map(([, file]) => file),
 	]) {
-		const canonical = resolveEquivalentPath(internal, { throughMissing: true });
+		const canonical = physicalPath(internal);
 		if (rebase(canonical) !== canonical) throw new CliUsageError("Cannot move the active OMP profile directory");
 	}
 
 	await fs.promises.mkdir(sessions, { recursive: true });
-	const lock = tryAcquireProjectMoveLock();
-	if (!lock) throw new CliUsageError("Another OMP project move is in progress; retry shortly");
-	const locks: FileLockHandle[] = [lock];
+	const broker = await ProjectMoveBroker.begin(sessions);
+	const locks: FileLockHandle[] = [];
+	let safeToThaw = true;
+	let committed = false;
+	let failure: unknown;
 	const scratch: string[] = [];
 	const undo: Undo[] = [];
 	let movedPath: MapPath = value => value;
@@ -475,51 +603,46 @@ export async function moveProject(
 	try {
 		if (await lstat(marker))
 			throw new CliUsageError(`A previous OMP project move was interrupted; inspect ${marker} before retrying`);
-		const { buckets, journals, changeFiles, onDisk } = await collectManaged(roots, sessions, rebase);
-		const activeDraft = findActiveSessionDraft(cwd => rebase(cwd) !== cwd, onDisk);
-		if (activeDraft) throw new CliUsageError(`Close active OMP session ${activeDraft} before moving this directory`);
-		const targets = new Set<string>();
-		const renames: Rename[] = [];
-		// A virtual move lands in a project that already exists, and may already have sessions of its own.
-		const merges: Rename[] = [];
-		for (const move of buckets) {
-			if (targets.has(move.to)) throw new CliUsageError(`Multiple session directories would land at ${move.to}`);
-			targets.add(move.to);
-			const existing = await lstat(move.to);
-			if (!existing) renames.push(move);
-			else if (virtual && existing.isDirectory()) {
-				for (const name of await fs.promises.readdir(move.from)) await requireAbsent(path.join(move.to, name));
-				merges.push(move);
-			} else throw new CliUsageError(`Destination already exists: ${move.to}`);
+		const active = broker?.owners ?? [];
+		let plan = await planSessions(roots, sessions, rebase, virtual, active);
+		const paths = new Map<string, string>();
+		if (broker) {
+			const frozen = new Set<string>();
+			const owners = new Map(broker.owners.map(owner => [owner.id, owner]));
+			for (;;) {
+				for (const owner of owners.values()) {
+					if (affectsOwner(owner, plan.onDisk, plan.moveFile, rebase)) plan.ids.add(owner.id);
+				}
+				const next = [...plan.ids].filter(id => !frozen.has(id));
+				if (!next.length) break;
+				await broker.freeze(next);
+				let drained = false;
+				for (const id of next) {
+					frozen.add(id);
+					if (owners.has(id)) drained = true;
+				}
+				if (!drained) break;
+				plan = await planSessions(roots, sessions, rebase, virtual, active);
+			}
+			for (const owner of owners.values()) {
+				if (!frozen.has(owner.id)) continue;
+				for (const dir of [owner.cwd, ...(owner.directories ?? [])]) {
+					if (!dir) continue;
+					const mapped = rebase(dir);
+					if (mapped !== dir) paths.set(dir, mapped);
+				}
+				if (owner.cwd && rebase(owner.cwd) !== owner.cwd) {
+					// A draft may have a promised journal path whose bucket does not exist yet.
+					const bucket = sessionDirForCwd(owner.cwd, sessions);
+					if (relativePathWithinNormalizedRoot(bucket, owner.file) !== null)
+						paths.set(bucket, sessionDirForCwd(rebase(owner.cwd), sessions));
+				}
+				const mapped = plan.moveFile(owner.file);
+				if (mapped !== owner.file) paths.set(owner.file, mapped);
+			}
 		}
-		const moveFile: MapPath = value => {
-			const moved = mapPath(value, ...buckets);
-			return moved === value ? rebase(value) : moved;
-		};
-		const pointers = await collectPointers(journals, rebase, moveFile);
-		for (const [
-			file,
-			{
-				prefix: { header },
-			},
-		] of journals) {
-			const { cwd, parentSession, additionalDirectories } = header;
-			if (
-				moveFile(file) !== file ||
-				(typeof cwd === "string" && rebase(cwd) !== cwd) ||
-				(Array.isArray(additionalDirectories) &&
-					additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)) ||
-				(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
-			) {
-				const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
-				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
-			} else journals.delete(file);
-		}
-		for (const id of new Set([...journals.values()].map(journal => journal.prefix.header.id))) {
-			const lease = tryAcquireSessionLease(id);
-			if (!lease) throw new CliUsageError(`Close active OMP session ${id} before moving this directory`);
-			locks.push(lease);
-		}
+		const { buckets, journals, changeFiles, renames, merges, moveFile, pointers } = plan;
+		for (const { from, to } of [...buckets, ...roots]) paths.set(from, to);
 
 		const shifts = new Map<string, IndexShift>();
 		const edits: StagedEdit[] = [];
@@ -575,32 +698,85 @@ export async function moveProject(
 			if (!indexLock) throw new CliUsageError("OMP transcript indexing is in progress; retry shortly");
 			locks.push(indexLock);
 		}
+		// The copy lands beside the destination so publishing it stays an atomic rename.
+		let tree = from;
+		if (crossDevice) {
+			const dir = await fs.promises.mkdtemp(path.join(parent, ".omp-mv-"));
+			scratch.push(dir);
+			tree = path.join(dir, "tree");
+			await fs.promises.cp(from, tree, {
+				recursive: true,
+				preserveTimestamps: true,
+				verbatimSymlinks: true,
+				errorOnExist: true,
+				force: false,
+			});
+		}
 		using db = new Database(":memory:");
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		for (const [schema, file] of stores) {
 			db.run(`ATTACH DATABASE ? AS ${schema}`, [(await lstat(file)) ? file : ":memory:"]);
 		}
+		// Resolve every stored path before taking the write lock. Under it the plan re-reads the rows,
+		// since other processes may have written since, but rebase answers them from its memo.
+		planIndexMoves(db, rebase, moveFile, shifts);
+		await broker?.publishing();
 		db.run("BEGIN IMMEDIATE");
-		moveIndexes(db, rebase, moveFile, shifts);
+		for (const { sql, args } of planIndexMoves(db, rebase, moveFile, shifts)) db.query(sql).run(...args);
+		const intent = await fs.promises.open(marker, "wx", 0o600);
 		markerWritten = true;
-		await fs.promises.writeFile(
-			marker,
-			JSON.stringify({
-				roots,
-				buckets: renames,
-				merges,
-				edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
-			}),
-			{ flag: "wx", mode: 0o600 },
-		);
+		try {
+			await intent.writeFile(
+				JSON.stringify({
+					roots,
+					...(tree !== from && { copy: tree }),
+					buckets: renames,
+					merges,
+					edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
+				}),
+			);
+		} finally {
+			await intent.close();
+		}
 		for (const edit of edits) await publishEdit(edit, undo);
+		if (tree !== from) {
+			// The copy predates the edits just published inside the source tree; carry them over.
+			for (const { target } of edits) {
+				const moved = rebase(target);
+				if (moved !== target)
+					await fs.promises.cp(target, path.join(tree, path.relative(to, moved)), { preserveTimestamps: true });
+			}
+		}
 		for (const move of renames) await publishRename(move, undo);
 		for (const move of merges) await publishMerge(move, undo);
-		if (!virtual) await publishRename(roots[0], undo);
+		if (!virtual) await publishRename({ from: tree, to }, undo);
 		db.run("COMMIT");
+		committed = true;
+		// Committed: nothing past this point may roll back.
+		undo.length = 0;
 		movedPath = moveFile;
+		if (broker) {
+			safeToThaw = false;
+			try {
+				await broker.moved([...paths].map(([from, to]) => ({ from, to })));
+				safeToThaw = true;
+			} catch (error) {
+				keepBackups = true;
+				throw new CliUsageError(
+					`Moved to ${to}, but live sessions have not confirmed the new paths: ${errorMessage(error)}. Inspect ${marker}; do not repeat the move.`,
+				);
+			}
+		}
+		if (tree !== from) {
+			try {
+				await fs.promises.rm(from, { recursive: true });
+			} catch (err) {
+				throw new CliUsageError(`Moved to ${to}, but could not remove ${from}: ${errorMessage(err)}`);
+			}
+		}
 		return to;
 	} catch (err) {
+		failure = err;
 		const errors: unknown[] = [];
 		for (const rollback of undo.reverse()) {
 			try {
@@ -611,12 +787,16 @@ export async function moveProject(
 		}
 		if (errors.length) {
 			keepBackups = true;
+			safeToThaw = false;
 			throw new AggregateError(
 				[err, ...errors],
 				`Move could not be rolled back; originals remain in ${scratch.join(", ")}`,
 			);
 		}
-		if (hasFsCode(err, "EXDEV")) throw new CliUsageError("Source and destination must be on the same filesystem");
+		if (hasFsCode(err, "EXDEV"))
+			throw new CliUsageError(
+				"Source and destination are on different mounts; move the directory yourself, then run `omp mv --virtual`",
+			);
 		throw err;
 	} finally {
 		try {
@@ -625,7 +805,11 @@ export async function moveProject(
 				if (markerWritten) await fs.promises.rm(marker, { force: true });
 			}
 		} finally {
-			for (const held of locks.reverse()) held.release();
+			try {
+				for (const held of locks.reverse()) held.release();
+			} finally {
+				await broker?.close({ thaw: safeToThaw, movedTo: committed ? to : undefined, failure });
+			}
 		}
 	}
 }

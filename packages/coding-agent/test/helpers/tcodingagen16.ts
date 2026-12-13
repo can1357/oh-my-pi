@@ -198,6 +198,7 @@ export function createInputContext<C extends object = object, S extends object =
 			fn.working = "turn";
 		}),
 		cancelPendingSubmission: vi.fn(() => false),
+		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		flushPendingExecRuns: vi.fn(),
@@ -241,6 +242,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dictationSpaceHold: vi.fn(),
 		hasActiveBtw: vi.fn(() => false),
 		handleBtwEscape: vi.fn(() => true),
+		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),

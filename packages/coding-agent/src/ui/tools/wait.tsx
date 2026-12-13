@@ -28,7 +28,7 @@ import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contr
 import { resultText } from "./default";
 import { type JobTile, JobTiles, type TileClick } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
-import { NoteText, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "./run";
+import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
@@ -120,16 +120,14 @@ function tileClick(job: JobSnapshot, context: WaitContext): TileClick | undefine
 	};
 }
 
-/** A job's console: its command, what it printed (following the tail) and a foot with its state and time. */
+/** A job's console: the executing shell step, output tail and status. Untraced jobs show no command header. */
 function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun; readonly live: boolean }): JSXNode {
 	const { job, run, live } = props;
 	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
 	const output = run.output.trimEnd();
 	return (
 		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
-			{job.type === "bash" ? (
-				<RunInput source={plainText(job.label)} role="omp.wait.command" lang="bash" wrap />
-			) : undefined}
+			{run.step && <code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />}
 			{output ? (
 				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
 			) : (
@@ -221,6 +219,7 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		open &&
 		(context.fleet?.job(open.id) ?? {
 			status: open.status,
+			step: open.step,
 			output: open.resultText ?? open.errorText ?? "",
 			...(open.exitCode === undefined ? {} : { exitCode: open.exitCode }),
 			durationMs: open.durationMs,
