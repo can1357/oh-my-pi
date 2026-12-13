@@ -161,6 +161,31 @@ describe("session lease bridge", () => {
 		next!.release();
 	}, 30_000);
 
+	it("restores a draft after its first save moves the session to a continuation", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-draft-continuation-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const original = manager.getArtifactsDir()!;
+		const id = manager.getSessionId();
+		expect(storage.hasSessionClaim(id)).toBe(true);
+		await (await daemonClient()).request({ op: "shutdown" });
+		await waitFor(() => !storage.hasSessionClaim(id), "draft lease loss");
+		await manager.saveDraft("unsent text");
+		const file = manager.getSessionFile()!;
+		expect(manager.getHeader()?.continuationOf).toBe(id);
+		await manager.close();
+		expect(fs.existsSync(path.join(original, "draft.txt"))).toBe(false);
+		expect(fs.existsSync(file)).toBe(true);
+		const resumed = SessionManager.create(dir.path(), dir.path());
+		try {
+			await resumed.setSessionFile(file);
+			expect(await resumed.consumeDraft()).toBe("unsent text");
+		} finally {
+			await resumed.close();
+		}
+	}, 30_000);
+
 	it.each(["append", "rewrite"])(
 		"continues in a separate journal on the first %s after losing ownership",
 		async operation => {
@@ -171,6 +196,8 @@ describe("session lease bridge", () => {
 			const original = manager.getSessionFile()!;
 			const id = manager.getSessionId();
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			const artifact = path.join("local", "1.log");
+			await Bun.write(path.join(manager.getArtifactsDir()!, artifact), "saved output");
 			const bytes = fs.readFileSync(original);
 			const witness = tryAcquireSessionLease(Bun.randomUUIDv7())!;
 			try {
@@ -191,12 +218,16 @@ describe("session lease bridge", () => {
 				manager.flushSync();
 				const continuation = manager.getSessionFile()!;
 				expect(continuation).not.toBe(original);
+				if (operation === "append") {
+					expect(fs.readFileSync(path.join(manager.getArtifactsDir()!, artifact), "utf8")).toBe("saved output");
+				}
 				expect(manager.getHeader()?.continuationOf).toBe(id);
 				const ids = [manager.getSessionId()];
 				const held = await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids });
 				expect(held).toEqual([true]);
 				manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
 				await manager.flush();
+				expect(await Bun.file(path.join(manager.getArtifactsDir()!, artifact)).text()).toBe("saved output");
 				expect(manager.getSessionFile()).toBe(continuation);
 				expect(fs.readFileSync(original)).toEqual(bytes);
 				const saved = await SessionManager.open(continuation, dir.path(), new FileSessionStorage(), {

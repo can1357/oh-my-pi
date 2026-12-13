@@ -227,6 +227,23 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
 }
 
+function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionFile: string): void {
+	try {
+		const source = artifactsDirectoryFor(
+			fs.existsSync(sourceSessionFile) ? fs.realpathSync(sourceSessionFile) : sourceSessionFile,
+		);
+		const destination = artifactsDirectoryFor(destinationSessionFile);
+		if (!source || !destination || !fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) return;
+		fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: false });
+	} catch (error) {
+		logger.warn("Failed to copy session artifacts", {
+			sourceSessionFile,
+			destinationSessionFile,
+			error: toError(error).message,
+		});
+	}
+}
+
 /**
  * Copy a session's artifact directory to another session, matching interactive
  * `/fork`. Never overwrites: a destination file written while the copy runs
@@ -1766,18 +1783,20 @@ export class SessionManager {
 	#recoverFromWriteConflictSync(error: unknown, recoveries: number): string | undefined {
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
-		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) {
+			return this.#moveOffSessionFile("contested", copySessionArtifactsSync);
+		}
 		if (!this.#storage.readTextSync) return undefined;
 		let content: string;
 		try {
 			content = this.#storage.readTextSync(contested);
 		} catch (readError) {
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced", copySessionArtifactsSync);
 			this.#expectedDiskSize = null;
 			return contested;
 		}
 		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
+		if (!foreign) return this.#moveOffSessionFile("replaced", copySessionArtifactsSync);
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
 		return contested;
@@ -1818,18 +1837,21 @@ export class SessionManager {
 	 * `findSessionContinuation`). Nothing durable exists there yet: the caller
 	 * publishes the whole transcript once and appends incrementally after that.
 	 *
-	 * The artifact copy runs in the background so a move never blocks the turn
-	 * loop on a large artifacts directory; the sibling's artifact manager waits
-	 * for it before scanning ids or resolving spills, and flush/close
-	 * await it. Returns the sibling.
+	 * Synchronous writers copy artifacts before publication because process exit
+	 * cannot drain background work. Async writers let flush and close await the copy.
 	 */
-	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
+	#moveOffSessionFile(
+		reason: SessionPersistenceNotice["reason"],
+		copyArtifacts: (from: string, to: string) => Promise<void> | void = copySessionArtifacts,
+	): string {
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
+		const id = mintSessionId();
+		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
+		const done = copyArtifacts(from, to);
+		this.#sessionId = id;
 		this.#taskSiblingCandidate = undefined;
-		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		// The marker goes before the carried-over fields: the session listing
 		// reads only the first 4 KB of a file, and a header grows with them.
 		const {
@@ -1856,7 +1878,7 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to) };
+		this.#pendingArtifactCopy = done ? { sessionFile: to, done } : undefined;
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
 		this.#notifyPersistenceNotice({ reason, from, to });
@@ -2228,7 +2250,7 @@ export class SessionManager {
 
 		try {
 			const reason = this.#continuationReason();
-			if (reason) targetPath = this.#moveOffSessionFile(reason);
+			if (reason) targetPath = this.#moveOffSessionFile(reason, copySessionArtifactsSync);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -4409,10 +4431,11 @@ export class SessionManager {
 
 	async saveDraft(text: string): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		const draftPath = this.#draftPath();
-		if (!draftPath || !this.#persist) return;
+		if (!this.#persist) return;
 
 		if (text.length === 0) {
+			const draftPath = this.#draftPath();
+			if (!draftPath) return;
 			try {
 				await this.#storage.unlink(draftPath);
 			} catch (err) {
@@ -4428,6 +4451,9 @@ export class SessionManager {
 			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
 		await this.ensureOnDisk();
+		await this.#pendingArtifactCopy?.done;
+		const draftPath = this.#draftPath();
+		if (!draftPath) return;
 		if (draftWillMaterializeMetadataOnlyFile) {
 			await this.#writeDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = true;
