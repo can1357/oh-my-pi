@@ -661,32 +661,28 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
-	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
+	it("generates the handoff over the live prompt prefix, cache-routed to the main conversation", async () => {
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
 			agent: { promptCacheKey: "shared-cache-key", sessionId: "provider-session-id" },
 			settings: { "compaction.enabled": false },
-			extension: () => {},
 		});
-		const runner = session.extensionRunner!;
-		const emitBeforeAgentStart = vi
-			.spyOn(runner, "emitBeforeAgentStart")
-			.mockResolvedValueOnce({ systemPrompt: ["Hook override"] });
-		vi.spyOn(runner, "emit").mockResolvedValue(undefined);
-		const mock = useMock([{ content: ["normal response"] }]);
+		useMock([{ content: ["normal response"] }]);
 
 		await session.prompt("hello from user");
+		// The handoff is one more turn over the prefix the live turn sends, not the base prompt.
+		session.agent.setSystemPrompt(["Live prompt"]);
 		const spy = mockHandoff();
 		await session.compact(undefined, { mode: "handoff" });
 
-		expect(emitBeforeAgentStart).toHaveBeenCalledTimes(1);
-		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
-		expect(context.systemPrompt).toEqual(["Test"]);
+		expect(context.systemPrompt).toEqual(["Live prompt"]);
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
-		// Side-request lineage stays unique so append-only provider state never mixes.
+		// Side-request lineage stays unique so append-only provider state never mixes,
+		// while cache affinity follows the main conversation.
 		expect(streamOptions.sessionId).toContain(":side:");
+		expect(streamOptions.parentSessionId).toBe(session.sessionId);
 	});
 
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {
