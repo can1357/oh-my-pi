@@ -6,6 +6,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes.
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
