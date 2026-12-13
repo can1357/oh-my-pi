@@ -102,6 +102,7 @@ import {
 	cfgEmojiAutocomplete,
 	cfgImagesNoAutoResize,
 	cfgMotionResolved,
+	cfgPasteEnhanced,
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
@@ -1463,16 +1464,21 @@ export class InputController {
 			this.ctx.interceptInput(event => event.type === "osc" && enhancedPaste.handleInput(event.raw)),
 		);
 		// A terminal already started (the startup frame) takes the mode now; one started later gets it then.
-		enhancedPaste.enable();
+		this.enableEnhancedPaste();
 	}
 
 	/**
 	 * Ask the terminal for enhanced paste (mode 5522: images and styled text arrive as paste
 	 * packets). Runs each time the terminal is taken after the keys were wired: when the shell
 	 * starts, and back from a suspend or an external program, whose handoff turned the mode off.
+	 * With `paste.enhanced` off the mode is never asked for — and explicitly turned off, so a
+	 * terminal that had it on (the setting was just turned off) drops it — leaving the
+	 * terminal's normal paste path in charge.
 	 */
 	enableEnhancedPaste(): void {
-		this.#enhancedPaste?.enable();
+		if (!this.#enhancedPaste) return;
+		if (cfgPasteEnhanced.get(this.ctx.settings)) this.#enhancedPaste.enable();
+		else this.#enhancedPaste.disable();
 	}
 
 	/** Capture a draft and densely index only the images kept in its document. */
