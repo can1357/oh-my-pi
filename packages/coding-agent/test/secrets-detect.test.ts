@@ -5,10 +5,9 @@ const stripeKey = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 const highEntropy = "aB9$kL2mN8pQ4rT7vW1xZ3";
 
 test("finds exact value spans in paste order, without consuming Unicode, quotes, or URL delimiters", () => {
-	const text = `🔒 postgres://u:supersecretpw@db\nexport API_TOKEN="my_real_secret_val"; ${stripeKey}`;
+	const text = `🔒 postgres://u:supersecretpw@db\nexport API_TOKEN="${stripeKey}"`;
 	const expected = [
 		{ value: "supersecretpw", kind: "url-password", suggestedName: "postgres-password" },
-		{ value: "my_real_secret_val", kind: "env-assignment", suggestedName: "api_token" },
 		{ value: stripeKey, kind: "pattern", suggestedName: "stripe-key" },
 	];
 	expect(detectPastedSecrets(text)).toEqual(
@@ -19,7 +18,7 @@ test("finds exact value spans in paste order, without consuming Unicode, quotes,
 	);
 });
 
-test("prefers credential shapes over overlapping URL passwords and env values", () => {
+test("prefers credential shapes over overlapping URL passwords", () => {
 	const text = [
 		`API_TOKEN='${stripeKey}'`,
 		`postgres://u:${stripeKey}@db`,
@@ -34,18 +33,25 @@ test("prefers credential shapes over overlapping URL passwords and env values", 
 	]);
 });
 
-test("keeps PEM armor and body together while matching only credential values in assignments", () => {
+test("keeps PEM armor and body together", () => {
 	const pem = [
 		["-----BEGIN ", "PRIVATE KEY", "-----"].join(""),
 		"synthetic-pem-body",
 		["-----END ", "PRIVATE KEY", "-----"].join(""),
 	].join("\n");
-	const text = `${pem}\nAPI_PASSWORD='quoted value with spaces'; AUTH_TOKEN=bare-secret-value`;
-	expect(detectPastedSecrets(text).map(({ value, kind, suggestedName }) => [value, kind, suggestedName])).toEqual([
+	expect(detectPastedSecrets(pem).map(({ value, kind, suggestedName }) => [value, kind, suggestedName])).toEqual([
 		[pem, "pattern", "private-key"],
-		["quoted value with spaces", "env-assignment", "api_password"],
-		["bare-secret-value", "env-assignment", "auth_token"],
 	]);
+});
+
+test("ignores arbitrary assignments that do not contain a credential pattern or URL password", () => {
+	const text = [
+		'API_KEY = os.environ.get("OPENAI_API_KEY", "local")',
+		"const API_KEY = process.env.API_KEY;",
+		'export API_TOKEN="my_real_secret_val"',
+		"AUTH_TOKEN=bare-secret-value",
+	].join("\n");
+	expect(detectPastedSecrets(text)).toEqual([]);
 });
 
 test("accepts high entropy only for a standalone token and preserves its trimmed offset", () => {
@@ -93,21 +99,17 @@ test.each([
 	"getUserId_fromSessionToken",
 	"XMLHttpRequest_polyfill_test",
 	"fooBar_bazQux_isOkToRun",
+	"__builtin_ia32_pmovmskb128",
+	"EVP_sha256_digest_init",
+	"XMLHttpRequest2_onload",
+	"std::collections::HashMap",
 	"Screenshot_2026-12-03_11-49-51.png",
 	"report-Q4_FINAL_v3.docx",
 	"PrayStation_POEM_6_DOME_1080p.mp4",
 	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
-	"API_KEY=changeme",
-	"API_KEY=your_api_key",
-	"API_KEY=replace_me",
-	"API_KEY=aaaaaaaaaaaaaaaaaaaaaa",
-	"API_KEY='🔒🔒🔒🔒🔒🔒🔒🔒'",
-	"API_KEY=<your-api-key>",
-	"API_KEY=$MY_SECRET_VALUE",
-	`API_KEY=\${MY_SECRET_VALUE}`,
-	"API_KEY=$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
+	`API_KEY=${highEntropy}`,
 	"0123456789abcdef0123456789abcdef",
 	"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",

@@ -101,7 +101,7 @@ describe.skipIf(!PYTHON)("Binary Ninja worker transport", () => {
 	let clients: Client[];
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@omp-binja-transport-test-");
+		tmp = TempDir.createSync("omp-binja-transport-test-");
 		workers = [];
 		clients = [];
 	});

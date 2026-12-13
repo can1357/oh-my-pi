@@ -58,7 +58,7 @@ interface ProfileFixture {
 export function testProfileReads({ name, input, summary, symbol, rawMarker, edit }: ProfileFixture): void {
 	describe(`read tool ${name}`, () => {
 		it("summarizes a profile unless raw or ranged text is requested", async () => {
-			using tmp = TempDir.createSync("@omp-profile-");
+			using tmp = TempDir.createSync("omp-profile-");
 			const file = Bun.file(path.join(tmp.path(), name));
 			await file.write(input);
 			const session = profileSession(tmp.path());
@@ -85,7 +85,7 @@ export function testProfileReads({ name, input, summary, symbol, rawMarker, edit
 		});
 
 		it("falls back to plain text when the profile cannot be parsed", async () => {
-			using tmp = TempDir.createSync("@omp-profile-");
+			using tmp = TempDir.createSync("omp-profile-");
 			await Bun.write(path.join(tmp.path(), name), "these are just notes\n");
 			const result = await new ReadTool(profileSession(tmp.path())).execute("read", { path: name });
 			expect(resultText(result)).toContain("these are just notes");
@@ -133,33 +133,49 @@ export async function resumeThroughCli(
 	temp: TempDir,
 	target?: string,
 	selectSession?: NonNullable<Parameters<typeof runRootCommand>[2]>["selectSession"],
+	options: {
+		/** Replaces the leading `--resume [target]`. */
+		leading?: string[];
+		/** Appended after `--print`. */
+		extraArgs?: string[];
+		createForeignSessionStore?: NonNullable<Parameters<typeof runRootCommand>[2]>["createForeignSessionStore"];
+	} = {},
 ) {
 	// --print does not leave terminal appearance listeners installed in the test runner.
-	const raw = ["--resume", ...(target ? [target] : []), "--print"];
+	const raw = [
+		...(options.leading ?? ["--resume", ...(target ? [target] : [])]),
+		"--print",
+		...(options.extraArgs ?? []),
+	];
 	const parsed = parseArgs([...raw, "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"]);
 	parsed.sessionDir = temp.path();
 	const auth = await AuthStorage.create(temp.join("auth.db"));
 	const exitCodes: number[] = [];
 	const exited = new Error("process.exit called");
+	let stdout = "";
 	let stderr = "";
-	const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+	const output = vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+		stdout += Buffer.from(chunk).toString();
+		return true;
+	});
 	const errors = vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
-		stderr += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk as Uint8Array);
+		stderr += Buffer.from(chunk).toString();
 		return true;
 	});
 	const exit = vi.spyOn(process, "exit").mockImplementation(code => {
 		exitCodes.push(Number(code ?? 0));
 		throw exited;
 	});
+	let thrown: unknown;
 	try {
-		await expect(
-			runRootCommand(parsed, raw, {
-				discoverAuthStorage: async () => auth,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
-				selectSession,
-			}),
-		).rejects.toBe(exited);
-		return { exitCodes, stderr };
+		await runRootCommand(parsed, raw, {
+			discoverAuthStorage: async () => auth,
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			selectSession,
+			createForeignSessionStore: options.createForeignSessionStore,
+		});
+	} catch (error) {
+		if (error !== exited) thrown = error;
 	} finally {
 		exit.mockRestore();
 		errors.mockRestore();
@@ -167,6 +183,8 @@ export async function resumeThroughCli(
 		clearOmpExtensionCliRoots();
 		auth.close();
 	}
+	if (thrown === undefined && exitCodes.length === 0) throw new Error("launch neither exited nor threw");
+	return { exitCodes, stdout, stderr, thrown };
 }
 
 export function captureTerminalWrites() {

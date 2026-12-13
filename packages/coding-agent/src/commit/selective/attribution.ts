@@ -367,8 +367,19 @@ export function attribute(
 			}));
 			insertions.push({ at, items: added });
 		}
-		// Later regions sit at higher positions; splicing back to front keeps earlier positions valid.
-		for (let n = insertions.length - 1; n >= 0; n--) items.splice(insertions[n].at, 0, ...insertions[n].items);
+		// Later regions sit at higher positions, so one pass merges them in. Not `splice(at, 0, ...added)`:
+		// a spread passes each line as an argument, and a run of a million lines overflows the stack.
+		if (insertions.length > 0) {
+			const merged: Item[] = [];
+			let from = 0;
+			for (const { at, items: added } of insertions) {
+				for (let i = from; i < at; i++) merged.push(items[i]);
+				for (const item of added) merged.push(item);
+				from = at;
+			}
+			for (let i = from; i < items.length; i++) merged.push(items[i]);
+			items = merged;
+		}
 		items = cancelReinsertions(items);
 	});
 	const alive = items.filter(item => item.alive).map(item => item.text);

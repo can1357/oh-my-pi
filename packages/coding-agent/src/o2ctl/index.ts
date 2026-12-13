@@ -2,7 +2,7 @@
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import type { ToolSession } from "../tools";
 import { MCP_USAGE, runMcpCommand } from "./mcp";
-import { runServicesCommand, SERVICES_USAGE } from "./services";
+import { canManageServices, runServicesCommand, SERVICES_USAGE } from "./services";
 import { usageError, usageHelp } from "./usage";
 
 /** Name of the embedded shell's control command. */
@@ -26,7 +26,7 @@ export function isO2ctlMcpAvailable(mcpEnabled: boolean, mountedCommandNames: It
 
 /** Which `o2ctl` namespaces a session serves; a disabled one answers like an unknown one. */
 export interface O2ctlNamespaces {
-	/** `o2ctl services`: while services can launch. */
+	/** `o2ctl services`: while the host permits service management. */
 	services: boolean;
 	/** `o2ctl mcp`: while the session has MCP. */
 	mcp: boolean;
@@ -40,11 +40,12 @@ export async function runO2ctlCommand(
 	signal?: AbortSignal,
 ): Promise<ShellCommandResult> {
 	const [namespace, ...rest] = request.argv;
-	if (namespace === "services" && namespaces.services) return runServicesCommand(session, rest, request, signal);
+	const services = namespaces.services && canManageServices(session);
+	if (namespace === "services" && services) return runServicesCommand(session, rest, request, signal);
 	if (namespace === "mcp" && namespaces.mcp) return runMcpCommand(session, rest, request, signal);
 	const enabled: string[] = [];
 	const lines: string[] = [];
-	if (namespaces.services) {
+	if (services) {
 		enabled.push("`services`");
 		lines.push(...SERVICES_USAGE);
 	}

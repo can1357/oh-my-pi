@@ -1,4 +1,4 @@
-import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
+import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { ToolError } from "./tool-errors";
@@ -7,47 +7,6 @@ const SQLITE_MAGIC = new TextEncoder().encode("SQLite format 3\0");
 
 export function looksLikeSqlite(bytes: Uint8Array): boolean {
 	return bytes.byteLength >= SQLITE_MAGIC.byteLength && SQLITE_MAGIC.every((byte, index) => bytes[index] === byte);
-}
-
-function isSqliteCantOpen(error: unknown): boolean {
-	if (!(error instanceof Error) || error.name !== "SQLiteError" || !("code" in error)) return false;
-	return typeof error.code === "string" && error.code.startsWith("SQLITE_CANTOPEN");
-}
-
-async function requiresWalSidecarInitialization(filePath: string): Promise<boolean> {
-	const formatVersions = await Bun.file(filePath).slice(18, 20).bytes();
-	if (formatVersions[0] !== 2 && formatVersions[1] !== 2) return false;
-	const [walExists, shmExists] = await Promise.all([
-		Bun.file(`${filePath}-wal`).exists(),
-		Bun.file(`${filePath}-shm`).exists(),
-	]);
-	return !walExists || !shmExists;
-}
-
-function configureSqliteReadConnection(db: Database): Database {
-	try {
-		db.run("PRAGMA query_only = ON");
-		db.run("PRAGMA busy_timeout = 3000");
-		db.query("SELECT name FROM sqlite_master LIMIT 1").get();
-		return db;
-	} catch (error) {
-		db.close();
-		throw error;
-	}
-}
-
-/** Query-only connection for read tools (read-write only to initialize missing WAL sidecars). Run statements via
- * `db.query()`: an unfinalized `db.prepare()` statement keeps the file open (Windows then refuses to delete it). */
-export async function openSqliteReadConnection(filePath: string): Promise<Database> {
-	const openReadWrite = () =>
-		configureSqliteReadConnection(new Database(filePath, { readwrite: true, create: false, strict: true }));
-	if (await requiresWalSidecarInitialization(filePath)) return openReadWrite();
-	try {
-		return configureSqliteReadConnection(new Database(filePath, { readonly: true, strict: true }));
-	} catch (error) {
-		if (!isSqliteCantOpen(error)) throw error;
-	}
-	return openReadWrite();
 }
 
 const SQLITE_PATH_PATTERN = /\.(?:sqlite3?|db3?)(?=(?::|\?|$))/gi;

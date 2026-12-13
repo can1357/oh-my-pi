@@ -24,7 +24,6 @@ import { formatBytes, getProjectDir, logger, TempDir } from "@oh-my-pi/pi-utils"
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
-import { cfgBashReapBackground } from "../exec/settings";
 import { AppFrame } from "../modes/interactive/frame";
 import { InteractiveMode } from "../modes/interactive-mode";
 import { AgentSession } from "../session/agent-session";
@@ -74,9 +73,6 @@ function formatMs(ms: number): string {
 export async function runRenderCommand(args: RenderCommandArgs): Promise<number> {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
-	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
-	// teardown has no leftovers of its own to reap.
-	cfgBashReapBackground.override(settings, false);
 	initTheme();
 
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
@@ -85,7 +81,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	// Copy before opening: SessionManager.open takes the single-writer lock and
 	// session teardown appends a session_exit entry — neither may touch a live
 	// session file the user has open in another omp.
-	const tempDir = TempDir.createSync("@omp-render-");
+	const tempDir = TempDir.createSync("omp-render-");
 	const workingCopy = path.join(tempDir.path(), path.basename(sourcePath));
 
 	const width = args.width ?? (process.stdout.isTTY ? process.stdout.columns : undefined) ?? 120;

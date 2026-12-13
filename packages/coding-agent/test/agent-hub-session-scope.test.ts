@@ -46,7 +46,7 @@ const BASE: [string, string | undefined, boolean, Status, string | undefined][] 
 async function renderHub(
 	options: { remote?: AgentHubRemote; old?: "copied" | "collision"; scans?: boolean } = {},
 ): Promise<string> {
-	dir = TempDir.createSync("@omp-hub-scope-");
+	dir = TempDir.createSync("omp-hub-scope-");
 	const at = (file: string) => dir!.join(file);
 	const newRoot = at("new.jsonl");
 	await Bun.write(at("old.jsonl"), "");

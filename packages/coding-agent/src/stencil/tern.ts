@@ -35,6 +35,25 @@ let asking: Promise<string | null> | undefined;
  * An access token of the Stencil account Tern is signed in to, or null: not in a Tern pane, Tern signed out (or
  * waitlisted), unreachable, or too old to answer.
  */
+/**
+ * Synchronous view of Tern's cached Stencil auth state for this pane:
+ * - `{ state: "token", token }`: Tern holds a live non-expired token.
+ * - `{ state: "absent" }`: not in a Tern pane, or Tern answered signed-out / unsupported.
+ * - `{ state: "unknown" }`: inside a Tern pane that has not been queried yet.
+ */
+export function ternStencilTokenState(
+	env: Record<string, string | undefined> = process.env,
+): { state: "token"; token: string } | { state: "absent" } | { state: "unknown" } {
+	const pane = resolveTernPane(env);
+	if (!pane) return { state: "absent" };
+	const now = Date.now();
+	if (held?.socketPath === pane.socketPath && now < held.askAt) {
+		if (held.token && held.expires * 1000 > now) return { state: "token", token: held.token };
+		if (held.token === null) return { state: "absent" };
+	}
+	return { state: "unknown" };
+}
+
 export async function ternStencilToken(env: Record<string, string | undefined> = process.env): Promise<string | null> {
 	const pane = resolveTernPane(env);
 	if (!pane) return null;

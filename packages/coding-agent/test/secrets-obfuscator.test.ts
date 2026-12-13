@@ -446,7 +446,7 @@ describe("SecretObfuscator named secrets", () => {
 	});
 
 	it("creates a persisted placeholder key only for named secrets in auto mode and protects it one-way", async () => {
-		using dir = TempDir.createSync("@pi-named-obfuscator-");
+		using dir = TempDir.createSync("pi-named-obfuscator-");
 		const options = { cwd: dir.path(), agentDir: dir.path(), keyDir: dir.path(), includeScanner: false };
 		const configured = "not-a-session-secret";
 		await Bun.write(dir.join("secrets.yml"), `- type: plain\n  content: ${configured}\n`);
