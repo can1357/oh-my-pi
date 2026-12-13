@@ -6,7 +6,7 @@
 
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
-- Check every stored credential without an auth broker: `omp usage check [--provider X] [--strict] [--json]` probes each OAuth account and API key and prints ok / FAIL / unknown per credential, the report `omp auth-gateway check` prints, and exits 1 when one fails
+- Check every stored credential without an auth broker: `omp usage check [--provider X] [--strict] [--json]` probes each OAuth account and API key and prints ok / FAIL / unknown per credential, the report `omp auth-gateway check` prints, and exits 1 when one fails ([#22820](https://github.com/can1357/oh-my-pi/pull/22820) by [@VeigaPunk](https://github.com/VeigaPunk))
 
 ### Changed
 
