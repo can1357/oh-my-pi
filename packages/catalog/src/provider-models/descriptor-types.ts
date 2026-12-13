@@ -10,6 +10,12 @@ export type ModelManagerConfig = AccountScope & {
 	fetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
+	/**
+	 * `baseUrl` is not the vendor's own endpoint (a gateway, proxy or mirror): it
+	 * serves what its list names, and its description of a listed model outranks
+	 * the catalog's (`withEndpointDescription`).
+	 */
+	redirected?: boolean;
 };
 
 /**

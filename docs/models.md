@@ -140,15 +140,15 @@ Speech (`openai-speech`/`xai-tts`) models take `voice`, sent when the `tts` tool
 
 ```yaml
 providers:
-  my-gateway:
-    baseUrl: https://gateway.example.com/v1
-    api: openai-completions
-    apiKey: GATEWAY_API_KEY
-    models:
-      - id: gemini/gemini-2.5-flash-preview-tts
-        api: openai-speech
-        voice: kore
-        speechFormats: [wav]
+   my-gateway:
+      baseUrl: https://gateway.example.com/v1
+      api: openai-completions
+      apiKey: GATEWAY_API_KEY
+      models:
+         - id: gemini/gemini-2.5-flash-preview-tts
+           api: openai-speech
+           voice: kore
+           speechFormats: [wav]
 ```
 
 `compat.base64SkipThoughtSignature` (Google APIs, default `false`): sends the unsigned-tool-call bypass sentinel base64-encoded. Set it on a `google-generative-ai` model behind a gateway that decodes `thoughtSignature` as base64 and answers the raw `skip_thought_signature_validator` literal with a 400, for example when Gemini replays another model's tool-call history:
@@ -255,7 +255,7 @@ endpoint. To opt in from OMP, set this in `config.yml`:
 
 ```yaml
 providers:
-  openaiResponsesWebsockets: true
+   openaiResponsesWebsockets: true
 ```
 
 The catalog's `supports-websockets` KDL rule marks capability, not enablement.
@@ -274,12 +274,12 @@ and disable WS for the affected model:
 
 ```yaml
 providers:
-  openai:
-    api: openai-responses
-    baseUrl: https://gateway.example.com/v1
-    modelOverrides:
-      gpt-5:
-        preferWebsockets: false
+   openai:
+      api: openai-responses
+      baseUrl: https://gateway.example.com/v1
+      modelOverrides:
+         gpt-5:
+            preferWebsockets: false
 ```
 
 Custom `models` entries accept the same boolean. WS uses the existing `/responses`
@@ -546,6 +546,66 @@ ModelRegistry composition order:
 
 Background discovery repeats the merge with custom definitions and model overrides applied after
 the discovered rows, so explicit user configuration remains effective.
+
+### A built-in provider at another endpoint
+
+A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
+mirror) takes that endpoint's model list as its chat roster, and the endpoint's description of
+each listed model over the catalog's:
+
+- When the endpoint's model list answers, its chat ids are what the provider offers. A catalog
+  model the endpoint did not list is not offered: `omp models` does not list it, and no role,
+  picker or fallback selects it. An id the catalog does not know is offered. Models declared
+  under the provider's `models` are always offered. Rows of other kinds (embeddings, images,
+  speech) stay.
+- An unlisted catalog model still resolves by its exact selector, so a person can still name it
+  and a saved session still resumes on it; the endpoint answers the request.
+- For a listed model, each field below that the endpoint gives wins over the catalog; a field it
+  omits keeps the catalog's value:
+
+   | Field          | Read from                                                                                                          |
+   | -------------- | ------------------------------------------------------------------------------------------------------------------ |
+   | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                              |
+   | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`) |
+   | Input types    | `architecture.input_modalities`, else `input_modalities`                                                           |
+   | Reasoning      | `supports_reasoning`, else whether `supported_parameters` lists `reasoning`                                        |
+   | Effort levels  | `reasoning.supported_efforts` (with `default_effort` and `mandatory`)                                              |
+
+   The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
+   thinking mode and take only the endpoint's effort levels.
+
+- The roster is cached per endpoint and configured key, so it never answers for the vendor or
+  for another endpoint. A first start with no cache and no answer offers the catalog. Once the
+  endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
+  the last list it gave.
+- A running session asks the endpoint again one hour after each online refresh, and updates the
+  active model in place when its description changed. The cached list is fresh for one hour.
+- Changing the provider's `baseUrl` or key at runtime drops the old endpoint's list at once; the
+  catalog is offered until the new endpoint answers.
+
+A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
+not that of its vendor's default discovery address or bundled models. At the vendor's own
+endpoint, and for providers whose catalog entry or discovery already makes discovery
+authoritative (for example `typesafe`), nothing changes. Google's native model list is asked of
+the configured `baseUrl` too.
+
+A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
+`openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
+neither `models` nor `discovery`, behaves like the built-in provider of that protocol pointed at
+that address. It lists from that protocol's own model list API (Anthropic's
+`GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
+`GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
+each one by the table above, and fills the rest from the catalog for an id it knows:
+
+```yaml
+providers:
+   claude-team:
+      api: anthropic-messages
+      baseUrl: https://gateway.example/teams/claude
+      apiKey: CLAUDE_TEAM_GATEWAY_KEY
+```
+
+Entries that declare `models` or `discovery` keep their own rules.
 
 ### Provider-model cache and static fingerprint
 
