@@ -5,6 +5,13 @@ export function quotePosixArgument(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+const BARE_POSIX_ARGUMENT = /^[A-Za-z0-9_./:@%+=,-]+$/;
+
+/** Quote one argument for a POSIX shell only when it contains whitespace or shell metacharacters. */
+export function quotePosixArgumentIfNeeded(value: string): string {
+	return BARE_POSIX_ARGUMENT.test(value) ? value : quotePosixArgument(value);
+}
+
 /** Quote argv for use as a POSIX shell command string. */
 export function quotePosixArgv(argv: readonly string[]): string {
 	return argv.map(quotePosixArgument).join(" ");

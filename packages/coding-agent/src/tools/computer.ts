@@ -227,6 +227,8 @@ export function createComputerPrelude(
 				isActEnabled(session),
 			);
 		},
+		summary: "Drive native desktop windows, screenshots, input, accessibility trees, and clipboard",
+		hasFirstCallGuide: true,
 		get firstCallDocumentation() {
 			return renderComputerPrompt(
 				computerPreludeAssets.firstCallDocumentation,

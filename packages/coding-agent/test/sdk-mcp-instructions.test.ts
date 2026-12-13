@@ -188,29 +188,47 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("bounds mounted route guidance deterministically and lists the live command inventory", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		await withSession(
+			{ hasUI: true, settings: Settings.isolated({ "tools.mcpLazyThreshold": 0 }) },
+			async session => {
+				const prompt = await eventually(
+					() => promptOf(session),
+					text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
+				);
+				const lines = prompt.split("\n");
+				const renderedMappings = lines.filter(line => line.startsWith('- "row_'));
+				expect(renderedMappings).toHaveLength(64);
+				expect(renderedMappings[0]).toBe('- "row_aa" → `mcp__instr_row_aa` — Bounded guidance fixture tool aa.');
+				expect(renderedMappings[63]).toBe('- "row_cl" → `mcp__instr_row_cl` — Bounded guidance fixture tool cl.');
+				expect(prompt).toContain("omitted");
+				// The tool the bound omits still appears once, on its catalog line.
+				const omittedLine = lines.find(
+					line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
+				);
+				expect(omittedLine).not.toContain("→");
+				const mountedRows = session
+					.getToolCommandEntries()
+					.map(entry => entry.name)
+					.filter(name => name.startsWith("mcp__instr_row_"));
+				expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
+				const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
+				expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
+			},
+		);
+	}, 20_000);
+
+	it("collapses a large server into server-level guidance and keeps its instructions behind o2ctl mcp help", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
 		await withSession({ hasUI: true }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
-				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
+				text => text.includes(`- \`instr\`: ${BOUNDED_GUIDANCE_TOOL_COUNT} tools`),
 			);
-			const lines = prompt.split("\n");
-			const renderedMappings = lines.filter(line => line.startsWith('- "row_'));
-			expect(renderedMappings).toHaveLength(64);
-			expect(renderedMappings[0]).toBe('- "row_aa" → `mcp__instr_row_aa` — Bounded guidance fixture tool aa.');
-			expect(renderedMappings[63]).toBe('- "row_cl" → `mcp__instr_row_cl` — Bounded guidance fixture tool cl.');
-			expect(prompt).toContain("omitted");
-			// The tool the bound omits still appears once, on its catalog line.
-			const omittedLine = lines.find(
-				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
-			);
-			expect(omittedLine).not.toContain("→");
-			const mountedRows = session
-				.getToolCommandEntries()
-				.map(entry => entry.name)
-				.filter(name => name.startsWith("mcp__instr_row_"));
-			expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
-			const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
-			expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
+			expect(prompt).toContain(MCP_ROUTE_SECTION);
+			expect(prompt).toContain("o2ctl mcp help <server>");
+			expect(prompt).not.toContain('- "row_');
+			expect(prompt).not.toContain(INSTRUCTIONS_SECTION);
+			expect(prompt).not.toContain(SERVER_INSTRUCTIONS);
 		});
 	}, 20_000);
 
@@ -323,5 +341,30 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		} finally {
 			await manager.disconnectAll();
 		}
+	}, 20_000);
+
+	it("serves the host override text from o2ctl mcp help when both host and manager know a collapsed server", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		const HOST_OVERRIDE = "Host override instructions take precedence over manager text.";
+		await withSession({ hasUI: true }, async session => {
+			session.setMcpServerInstructionsSource(() => new Map([["instr", HOST_OVERRIDE]]));
+			const prompt = await eventually(
+				() => promptOf(session),
+				text => text.includes(`- \`instr\`: ${BOUNDED_GUIDANCE_TOOL_COUNT} tools`),
+			);
+			expect(prompt).toContain(MCP_ROUTE_SECTION);
+			expect(prompt).toContain("o2ctl mcp help <server>");
+			expect(prompt).not.toContain(INSTRUCTIONS_SECTION);
+			expect(prompt).not.toContain(SERVER_INSTRUCTIONS);
+			expect(prompt).not.toContain(HOST_OVERRIDE);
+
+			if (process.platform !== "win32") {
+				const bash = session.getToolByName("bash");
+				expect(bash).toBeDefined();
+				const help = textOf(await bash!.execute("host-override-help", { command: "o2ctl mcp help instr" }));
+				expect(help).toContain(HOST_OVERRIDE);
+				expect(help).not.toContain(SERVER_INSTRUCTIONS);
+			}
+		});
 	}, 20_000);
 });

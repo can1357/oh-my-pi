@@ -94,7 +94,7 @@ import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
 import { serviceLogs, startService, type ServiceReady } from "../launch/services";
-import { O2CTL_COMMAND, runO2ctlCommand } from "../o2ctl";
+import { isO2ctlCommandUnshadowed, isO2ctlMcpAvailable, O2CTL_COMMAND, runO2ctlCommand } from "../o2ctl";
 import { canLaunchNamed, canManageServices } from "../o2ctl/services";
 import { formatArtifactErrorNotice } from "./output-meta-format";
 import { formatOutputNotice } from "./output-meta-format";
@@ -1233,7 +1233,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): ShellCommands | undefined {
 		// A mounted tool of that name keeps it.
 		const namespaces = { services: canManageServices(this.session), mcp: this.#mcpEnabled };
-		const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
+		const o2ctl = namespaces.services ? isO2ctlCommandUnshadowed(names) : isO2ctlMcpAvailable(namespaces.mcp, names);
 		if (names.length === 0 && !o2ctl) return undefined;
 		const { recorder, onChange } = options;
 		const tools = createToolCommandHandler({
