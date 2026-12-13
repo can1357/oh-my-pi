@@ -563,6 +563,7 @@ describe("isolated agent release", () => {
 		commitGate.resolve();
 		await running;
 		await hooked;
+		await AgentLifecycleManager.global().release("HookWaitsForRunEnd");
 	});
 
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {

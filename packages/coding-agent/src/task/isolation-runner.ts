@@ -638,11 +638,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	 */
 	const releaseIsolation = (): Promise<void> => {
 		hookReleasePromise ??= (async () => {
-			if (runReturned) {
-				await runEnded.promise;
-				// The run's own deferred chain is the one capture: let it finish before this hook joins it.
-				await lateCleanup?.catch(() => {});
-			}
+			if (runReturned) await runEnded.promise;
 			await releaseCore();
 		})();
 		coverExit();
