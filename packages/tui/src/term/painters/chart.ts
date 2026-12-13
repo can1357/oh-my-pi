@@ -419,7 +419,7 @@ function spreadLabels(width: number, first: string, last: string, middle?: { tex
 
 /**
  * The domain of `values` on a linear or log₁₀ scale: `[low, high]` with room, or undefined when nothing draws.
- * A linear axis starts at zero where `zero` (bars and lines measure from it); otherwise it fits the values with a
+ * A linear axis spans zero where `zero` (bars and lines measure from it); otherwise it fits the values with a
  * twentieth of their span to spare on each side (a scatter's tradeoffs sit far from zero).
  */
 function scaleDomain(
@@ -438,6 +438,7 @@ function scaleDomain(
 		high = Math.ceil(high);
 	} else if (zero) {
 		if (min === undefined) low = Math.min(0, low);
+		if (max === undefined) high = Math.max(0, high);
 	} else if (high > low) {
 		const room = (high - low) / 20;
 		if (min === undefined) low -= room;

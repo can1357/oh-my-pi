@@ -316,6 +316,23 @@ test("the chart painter leaves out a stacked row that holds none of its parts", 
 	});
 });
 
+test("the chart painter draws a line of negative values on an axis that reaches zero", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart kind="line" labels={["Jan", "Feb", "Mar"]} series={[{ label: "loss", values: [-5, -3, -1] }]} />
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const ticks = paintNode(env, node, 40)
+			.rows.map(row => Bun.stripANSI(row))
+			.filter(row => row.includes("┤"))
+			.map(row => row.slice(0, row.indexOf("┤")).trim());
+		expect(ticks[0]).toBe("0");
+		expect(ticks.at(-1)).toBe("−5");
+		dispose();
+	});
+});
+
 test("the chart painter draws bars of values far below one at their own lengths", () => {
 	createRoot(dispose => {
 		const env = corpusEnvironment("dark");
