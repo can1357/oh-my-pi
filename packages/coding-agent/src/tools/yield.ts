@@ -629,9 +629,10 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 
 	/**
 	 * Waits until every other call of this call's message that holds a reservation has its final result, except
-	 * the ones also waiting to complete the pool. A sibling that reserves a key during the wait took one a
-	 * rejection freed: when it took the last free key it is itself waiting to complete, and otherwise a key
-	 * is still free.
+	 * the ones also waiting to complete the pool. One wait is enough: earlier calls have settled before this
+	 * one gets here, so a sibling that reserves during the wait is later in the message and took a key a
+	 * rejection freed. The last such reservation saw every key reserved, so it is itself waiting to complete
+	 * (behind this call): its key does not count, and the pool is not complete for this call.
 	 */
 	async #siblingsSettled(
 		toolCallId: string,
@@ -649,7 +650,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	/**
 	 * Whether `itemId` counts toward the pool for the completing call `toolCallId`. When siblings report their
 	 * final results (`settling`), a key held by another call still waiting to complete does not count: that
-	 * call ends the run itself, or gives the key back.
+	 * call settles the pool itself (ends the run, gives the key back, or finds a key free and keeps the run open).
 	 */
 	#countsTowardPool(itemId: string, toolCallId: string, settling: boolean): boolean {
 		const owner = this.#workPoolReservations.get(itemId);
