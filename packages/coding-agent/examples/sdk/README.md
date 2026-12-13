@@ -37,11 +37,6 @@ import {
 	createAgentSession,
 	createTools,
 	discoverAuthStorage,
-	discoverSkills,
-	discoverContextFiles,
-	discoverSlashCommands,
-	discoverExtensions,
-	buildSystemPrompt,
 	ModelRegistry,
 	SessionManager,
 } from "@oh-my-pi/pi-coding-agent";
@@ -55,7 +50,6 @@ const { session: minimalSession } = await createAgentSession({ authStorage, mode
 
 // Custom model
 const model = getBundledModel("anthropic", "claude-opus-4-5");
-const { session } = await createAgentSession({ model, thinkingLevel: "high", authStorage, modelRegistry });
 const { session: customModelSession } = await createAgentSession({
 	model,
 	thinkingLevel: ThinkingLevel.High,
@@ -70,13 +64,10 @@ const { session: promptSession } = await createAgentSession({
 	modelRegistry,
 });
 
-// Read-only tools, without discovered extensions or custom tools
-const { session } = await createAgentSession({
-	toolNames: ["read", "grep", "glob"],
-	restrictToolNames: true,
-// Read-only tools
+// Restrict the session to the listed read-only tools
 const { session: readOnlySession } = await createAgentSession({
 	toolNames: ["read", "grep", "glob"],
+	restrictToolNames: true,
 	authStorage,
 	modelRegistry,
 });
@@ -99,9 +90,7 @@ const { session: controlledSession } = await createAgentSession({
 	modelRegistry: customRegistry,
 	systemPrompt: ["You are helpful."],
 	toolNames: ["read", "bash"],
-	customTools: [myTool],
 	extensions: [pi => pi.on("session_start", () => console.log("session started"))],
-	extensions: [myExtension],
 	skills: [],
 	contextFiles: [],
 	slashCommands: [],
@@ -138,25 +127,6 @@ await resolveTool.execute("call-1", {
 
 ## Options
 
-| Option                      | Default                       | Description                       |
-| --------------------------- | ----------------------------- | --------------------------------- |
-| `authStorage`               | `discoverAuthStorage()`       | Credential storage                |
-| `modelRegistry`             | `new ModelRegistry(authStorage)` | Model registry                    |
-| `cwd`                       | `process.cwd()`               | Working directory                 |
-| `agentDir`                  | `~/.omp/agent`                | Config directory                  |
-| `model`                     | From settings/first available | Model to use                      |
-| `thinkingLevel`             | From settings/"off"           | off, low, medium, high            |
-| `systemPrompt`              | Discovered                    | String or `(default) => modified` |
-| `toolNames`                 | All built-in tools            | Filter which tools to include     |
-| `customTools`               | `[]`                          | Extra tools to register           |
-| `extensions`                | `[]` (merged with discovered extensions) | Inline extension factories        |
-| `additionalExtensionPaths`  | `[]`                          | Extension files merged with discovery |
-| `disableExtensionDiscovery` | `false`                       | Skip discovered extension files |
-| `skills`                    | Discovered                    | Skills for prompt                 |
-| `contextFiles`              | Discovered                    | AGENTS.md files                   |
-| `slashCommands`             | Discovered                    | File commands                     |
-| `sessionManager`            | `SessionManager.create(cwd)`  | Persistence                       |
-| `settingsManager`           | From agentDir                 | Settings overrides                |
 | Option                     | Default                       | Description                                |
 | -------------------------- | ----------------------------- | ------------------------------------------ |
 | `authStorage`              | `discoverAuthStorage()`       | Credential storage                         |
@@ -167,9 +137,11 @@ await resolveTool.execute("call-1", {
 | `thinkingLevel`            | From settings/"off"           | off, low, medium, high                     |
 | `systemPrompt`             | Discovered                    | Strings or `(default) => modified strings` |
 | `toolNames`                | All built-in tools            | Filter which tools to include              |
+| `restrictToolNames`        | `false`                       | Allow only the listed tools                |
 | `customTools`              | `[]`                          | Additional inline custom tools             |
 | `extensions`               | `[]`                          | Inline extensions merged with discovery    |
 | `additionalExtensionPaths` | `[]`                          | Merge with extension discovery             |
+| `disableExtensionDiscovery` | `false`                      | Skip discovered extension files            |
 | `skills`                   | Discovered                    | Skills for prompt                          |
 | `contextFiles`             | Discovered                    | AGENTS.md files                            |
 | `slashCommands`            | Discovered                    | File commands                              |
