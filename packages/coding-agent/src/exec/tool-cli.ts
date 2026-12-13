@@ -607,10 +607,12 @@ async function readBoundedSource(absolutePath: string, signal?: AbortSignal): Pr
 	return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-async function readArgumentSource(
-	argument: string,
-	options: ToolCliParseOptions,
-): Promise<{ origin: string; text: string } | undefined> {
+interface ArgumentSource {
+	origin: string;
+	text: string;
+}
+
+async function readArgumentSource(argument: string, options: ToolCliParseOptions): Promise<ArgumentSource | undefined> {
 	if (argument === "-") {
 		if (Buffer.byteLength(options.stdin) > TOOL_CLI_INPUT_LIMIT_BYTES) {
 			throw new ToolCliUsageError(`argument source exceeds ${TOOL_CLI_INPUT_LIMIT_BYTES}-byte limit`);
@@ -750,15 +752,12 @@ function validateRequired(schema: JsonObject, value: unknown, propertyPath: stri
 	}
 }
 
-type ReturnTypeOfSource = Promise<{ origin: string; text: string } | undefined>;
-
-async function bindToolArgs(
+function* bindToolArgs(
 	leaves: SchemaLeaf[],
 	positionals: SchemaLeaf[],
 	target: SchemaLeaf | undefined,
 	argv: string[],
-	read: (index: number, argument: string) => ReturnTypeOfSource,
-): Promise<JsonObject> {
+): Generator<string, JsonObject, ArgumentSource | undefined> {
 	const output = createJsonObject();
 	const overrides = createJsonObject();
 	let optionsEnded = false;
@@ -781,7 +780,7 @@ async function bindToolArgs(
 		}
 		if (argument === "-" || (argument.startsWith("@") && argument.length > 1)) {
 			activeArrayLeaf = undefined;
-			const source = await read(index, argument);
+			const source = yield argument;
 			bindSource(positionals, target, output, overrides, source!.text, source!.origin);
 			continue;
 		}
@@ -789,7 +788,7 @@ async function bindToolArgs(
 			activeArrayLeaf = undefined;
 			const raw = argument.startsWith("--json=") ? argument.slice("--json=".length) : argv[++index];
 			if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-			const source = await read(index, raw);
+			const source = yield raw;
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(source?.text ?? raw);
@@ -843,7 +842,7 @@ async function bindToolArgs(
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
 		const raw = inline ?? argv[++index];
 		if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-		const source = await read(index, raw);
+		const source = yield raw;
 		insertValue(
 			overrides,
 			leaf.path,
@@ -869,35 +868,56 @@ export async function parseToolArgs(
 	const cli = compileCliLeaves(normalized);
 	const primary = soleObjectTarget(cli.current);
 	const legacy = soleObjectTarget(cli.legacy);
-	const fallback = legacy !== primary ? legacy : undefined;
-	// A second binding pass may try the old sole-object shorthand, but the
-	// source at a given argv occurrence is read only once, even for @FILE.
-	const reads = new Map<number, ReturnTypeOfSource>();
-	const read = (index: number, argument: string): ReturnTypeOfSource => {
-		if (!fallback) return readArgumentSource(argument, options);
-		let pending = reads.get(index);
-		if (!pending) {
-			pending = readArgumentSource(argument, options);
-			reads.set(index, pending);
+	const restored = bindToolArgs(cli.leaves, cli.leaves, primary, argv);
+	// A late JSON merge can make both orders valid but leave different values.
+	// Prefer the command that already worked, even in that case.
+	const positionals = cli.leaves.filter(leaf => leaf.positional);
+	const displaced = positionals.length !== cli.current.filter(leaf => leaf.positional).length;
+	const bindings = new Set(displaced ? [bindToolArgs(cli.current, cli.current, primary, argv), restored] : [restored]);
+	// Before maps became flags, a bare object could be wrapped under the sole
+	// required object or merged at the root, even for non-positional collisions.
+	if (legacy !== primary) bindings.add(bindToolArgs(cli.leaves, positionals, legacy, argv));
+	// A scalar with empty properties may now precede an older positional.
+	if (cli.legacy.some(leaf => leaf.positional) && positionals.some(leaf => isRecord(leaf.schema.properties))) {
+		bindings.add(bindToolArgs(cli.leaves, cli.legacy, legacy, argv));
+	}
+
+	// The current flags are a subset of the restored flags. A missing flag
+	// eliminates that binding; all surviving bindings consume the same argv
+	// occurrences. Feed them one source at a time instead of caching file bodies.
+	let source: ArgumentSource | undefined;
+	// The restored spellings are the ones a person was told about, so their error is reported.
+	let diagnostic: ToolCliUsageError | undefined;
+	while (bindings.size > 0) {
+		let raw: string | undefined;
+		for (const binding of bindings) {
+			try {
+				const step = binding.next(source);
+				if (!step.done) {
+					raw = step.value;
+					continue;
+				}
+				validateRequired(normalized, step.value);
+				const materialized = materializeJsonValue(step.value);
+				if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
+				return materialized;
+			} catch (error) {
+				if (!(error instanceof ToolCliUsageError)) throw error;
+				if (binding === restored) diagnostic = error;
+				bindings.delete(binding);
+			}
 		}
-		return pending;
-	};
-	let output = await bindToolArgs(cli.leaves, cli.leaves, primary, argv, read);
-	try {
-		validateRequired(normalized, output);
-	} catch (error) {
-		if (!fallback || Object.hasOwn(output, fallback.path[0]!)) throw error;
-		const prior = await bindToolArgs(cli.leaves, cli.leaves, fallback, argv, read);
+		if (raw === undefined) break;
 		try {
-			validateRequired(normalized, prior);
-		} catch {
+			source = await readArgumentSource(raw, options);
+		} catch (error) {
+			// Every surviving binding needs this source, so its failure is the
+			// command's own, not one order's.
+			options.signal?.throwIfAborted();
 			throw error;
 		}
-		output = prior;
 	}
-	const materialized = materializeJsonValue(output);
-	if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
-	return materialized;
+	throw diagnostic;
 }
 
 function errorResult(name: string, message: string, exitCode: number): ToolCliResult {

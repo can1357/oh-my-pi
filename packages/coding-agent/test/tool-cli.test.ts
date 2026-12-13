@@ -263,7 +263,12 @@ describe("tool command help and runner", () => {
 		// Help keeps the older spelling and lists the map as reachable by name only.
 		expect(help).toContain("  <foo_bar> <STRING>");
 		expect(help).toContain("  --foo-bar <STRING>  (required)");
-		expect(help).toContain('  "foo-bar"  Set through -j/--json; their derived flag names collide.');
+		// The collision section names the map and points to `--json`; its explanatory wording is not a contract.
+		const collisions = help.split("Ambiguous schema fields:")[1]?.split("\n")[1];
+		expect(collisions).toContain('"foo-bar"');
+		expect(collisions).toContain("--json");
+		expect(collisions).not.toContain('"foo_bar"');
+		expect(help).not.toContain("--foo-bar <JSON_OBJECT>");
 		// A boolean keeps its negated alias when a map wants that alias.
 		const switchClash = obj({ on: bool, "no-on": map });
 		expect(await dispatch(switchClash, ["--on"])).toMatchObject({ exitCode: 0, dispatched: [{ on: true }] });
@@ -307,20 +312,144 @@ describe("tool command help and runner", () => {
 		expect(await parse(mapOnly, ["-"], { stdin: '{"other":"v"}' })).toEqual({ tags: { other: "v" } });
 	});
 
-	it("binds a source read for a retried binding only once per argument", async () => {
+	it("shares each file read between bare-source bindings", async () => {
 		const both = obj({ query: { type: "object" }, tags: map }, ["query", "tags"]);
 		let reads = 0;
 		const readSource = async (file: string) => {
 			reads++;
-			return file === "/first" ? '{"where":{"a":1}}' : '{"where":{"b":2}}';
+			return file === path.resolve("/first") ? '{"where":{"a":1}}' : '{"where":{"b":2}}';
 		};
 		expect(await parse(both, ["@first", "@second", "--json", '{"tags":{"p":"value"}}'], { readSource })).toEqual({
 			query: { where: { a: 1 } },
 			where: { b: 2 },
 			tags: { p: "value" },
 		});
-		// The map was required, so the first binding failed and was retried: neither file was read again.
+		// Only wrapping the first source under query satisfies both required fields.
 		expect(reads).toBe(2);
+	});
+
+	it("keeps a command working when the restored positional order cannot satisfy the required fields", async () => {
+		// `world` is `name` for the exposure on main (`foo_bar` lost its flag to the map there).
+		const late = obj({ foo_bar: str, name: str, "foo-bar": map }, ["foo_bar", "name"]);
+		expect(await dispatch(late, ["world", "--json", '{"foo_bar":"hello"}'])).toEqual({
+			stdout: '{"name":"world","foo_bar":"hello"}',
+			stderr: "",
+			exitCode: 0,
+			dispatched: [{ name: "world", foo_bar: "hello" }],
+		});
+		expect(await parse(late, ["world", "--json", '{"foo_bar":"hello","foo-bar":{"k":"v"}}'])).toEqual({
+			name: "world",
+			foo_bar: "hello",
+			"foo-bar": { k: "v" },
+		});
+		// The restored order still works when the shorter order cannot bind the command.
+		expect(await parse(late, ["world", "hello"])).toEqual({ foo_bar: "world", name: "hello" });
+		expect(await parse(late, ["hello", "--json", '{"name":"world"}'])).toEqual({ foo_bar: "hello", name: "world" });
+		// Neither order satisfies the line: the restored binding's error is reported.
+		await expect(parse(late, ["world"])).rejects.toThrow("missing required argument `name`");
+		// Both orders share the same source.
+		let reads = 0;
+		const readSource = async () => {
+			reads += 1;
+			return '{"foo_bar":"hello"}';
+		};
+		expect(await parse(late, ["world", "--json=@f"], { readSource })).toEqual({ name: "world", foo_bar: "hello" });
+		expect(reads).toBe(1);
+	});
+
+	it("keeps the working --json payload when both positional orders satisfy every required field", async () => {
+		const target = obj({ foo_bar: str, "foo-bar": map, name: str, tail: str }, ["foo_bar", "name", "tail"]);
+		const json = '{"foo_bar":"a","tail":"t"}';
+		expect(await dispatch(target, ["first", "second", "--json", json])).toMatchObject({
+			exitCode: 0,
+			dispatched: [{ name: "first", foo_bar: "a", tail: "t" }],
+		});
+		// The explicit restored flag rules out the order that omits it.
+		expect(await parse(target, ["--foo-bar=x", "first", "-j", json])).toEqual({
+			foo_bar: "x",
+			name: "first",
+			tail: "t",
+		});
+	});
+
+	it("can still fill a displaced argument from a root source when wrapping it would hide the key", async () => {
+		const target = obj({ foo_bar: str, "foo-bar": map, query: { type: "object" } }, ["foo_bar", "query"]);
+		const argv = ["-", '--json={"query":{}}'];
+		expect(await parse(target, argv, { stdin: '{"foo_bar":"a"}' })).toEqual({ foo_bar: "a", query: {} });
+		await expect(parse(target, argv, { stdin: "{}" })).rejects.toThrow("missing required argument `foo_bar`");
+		const alias = obj({ on: bool, "no-on": map, query: { type: "object" } }, ["on", "query"]);
+		expect(await parse(alias, argv, { stdin: '{"on":false}' })).toEqual({ on: false, query: {} });
+	});
+
+	it("keeps the pre-map positional when a newly exposed integer is supplied by late JSON", async () => {
+		const target = obj({ count: { type: "integer", properties: {} }, foo_bar: str, "foo-bar": map }, [
+			"count",
+			"foo_bar",
+		]);
+		expect(await parse(target, ["hello", "-j", '{"count":1}'])).toEqual({ foo_bar: "hello", count: 1 });
+		await expect(parse(target, ["hello", "-j", "{}"])).rejects.toThrow("expected an integer");
+	});
+
+	it("reads each occurrence once, including repeated paths, and stops when no binding can succeed", async () => {
+		const target = obj({ foo_bar: str, name: str, "foo-bar": map, label: str }, ["foo_bar", "name"]);
+		const paths: string[] = [];
+		const readSource = async (file: string) => {
+			paths.push(file);
+			return file === path.resolve("/value") ? "label\n" : `{"foo_bar":"${paths.length}"}`;
+		};
+		const argv = ["world", "@f", "--label=@value", "--json", "@f"];
+		expect(await parse(target, argv, { readSource })).toEqual({ name: "world", foo_bar: "3", label: "label" });
+		await expect(parse(target, ["--unknown", "@unused"], { readSource })).rejects.toThrow("unknown flag");
+		expect(paths).toEqual([path.resolve("/f"), path.resolve("/value"), path.resolve("/f")]);
+		paths.length = 0;
+		await expect(parse(target, ["world", "@f", "extra", "surplus", "@unused"], { readSource })).rejects.toThrow(
+			"unexpected argument `surplus`",
+		);
+		expect(paths).toEqual([path.resolve("/f")]);
+	});
+
+	it("propagates cancellation while reading a source only the surviving order reaches", async () => {
+		const target = obj({ foo_bar: { type: "integer" }, name: str, "foo-bar": map }, ["foo_bar", "name"]);
+		const controller = new AbortController();
+		const reason = new DOMException("cancelled", "AbortError");
+		const argv = ["word", "--json=@f"];
+		expect(await parse(target, argv, { readSource: async () => '{"foo_bar":1}' })).toEqual({
+			foo_bar: 1,
+			name: "word",
+		});
+		await expect(
+			parse(target, argv, {
+				signal: controller.signal,
+				readSource: async () => {
+					controller.abort(reason);
+					throw reason;
+				},
+			}),
+		).rejects.toBe(reason);
+		await expect(parse(target, argv, { readSource: async () => "[]" })).rejects.toThrow("expected an integer");
+		const readSource = async () => {
+			throw new Error("unreadable");
+		};
+		// A source that no order can read fails the command with its own error.
+		await expect(parse(target, argv, { readSource })).rejects.toThrow("failed to read argument source `f`");
+	});
+
+	it("reports the restored diagnostic when an alternate binding fails to bind", async () => {
+		// The alternate binding wraps the source under `query` and then offers `word` to the integer `count`.
+		const mixed = obj(
+			{
+				query: { type: "object" },
+				tags: map,
+				count: { type: "integer", properties: {} },
+				name: { type: "string", properties: {} },
+			},
+			["query", "tags", "count", "name"],
+		);
+		await expect(parse(mixed, ["-", "word"], { stdin: '{"count":1}' })).rejects.toThrow(
+			"missing required argument `query`",
+		);
+		// A binding error of the first binding is still reported as it is.
+		await expect(parse(mixed, ["-", "word"], { stdin: "word" })).rejects.toThrow("expected an integer");
 	});
 
 	it("lists the fields of array items, which no flag spells out (#21045)", () => {
