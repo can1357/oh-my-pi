@@ -380,3 +380,17 @@ test("the chart painter places constant huge coordinates and draws no x span pas
 		dispose();
 	});
 });
+
+test("the chart painter prints byte ticks between sizes in whole bytes", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart kind="line" unit="B" yLog series={[{ label: "size", values: [1, 10, 100, 1000] }]} />
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const output = Bun.stripANSI(paintNode(env, node, 40).rows.join("\n"));
+		expect(output).toContain("32B");
+		expect(output).not.toMatch(/\d\.\d{3,}B/);
+		dispose();
+	});
+});

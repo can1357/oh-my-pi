@@ -280,8 +280,12 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
  */
 function valueText(value: number, unit: string | undefined): string {
 	const size = Math.abs(value);
-	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them.
-	if (unit === "B") return value < 0 ? `−${formatBytes(size)}` : formatBytes(size);
+	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them, and a tick between
+	// them (`10 ** 2.5` on a log axis) in whole bytes.
+	if (unit === "B") {
+		const bytes = formatBytes(Math.round(size));
+		return value < 0 ? `−${bytes}` : bytes;
+	}
 	// Below a thousandth, `formatNumber`'s decimals would run past what `toFixed` takes (`1e-120`): print it as written.
 	const figure =
 		size === 0 || size >= 1000
