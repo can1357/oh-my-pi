@@ -545,8 +545,8 @@ describe("BTW follow-up lifecycle", () => {
 		await h.root("Topic", "Answer");
 		const panel = await h.history();
 		panel.press("f");
-		// An unreadable path comes back as a paste, as the interactive mode's image sink does.
-		h.handleImagePathPaste.mockImplementation(async path => panel.paste(path));
+		// An unreadable path comes back as typed text, as the interactive mode's image sink does.
+		h.handleImagePathPaste.mockImplementation(async path => h.ctx.promptPasteTarget!.insertText(path));
 		panel.paste("/tmp/btw-shot.png");
 		await drain();
 		expect(h.handleImagePathPaste.mock.calls).toEqual([["/tmp/btw-shot.png"]]);

@@ -529,7 +529,7 @@ describe("DateCwdReminderInjector", () => {
 		});
 
 		it("sends a sibling branch's turns with their own reminders after a tree move", () => {
-			using tempDir = TempDir.createSync("@pi-date-cwd-tree-");
+			using tempDir = TempDir.createSync("pi-date-cwd-tree-");
 			const sessionManager = SessionManager.inMemory(tempDir.path());
 			const first = user("first", 1);
 			const reply = ai("a");
@@ -558,7 +558,7 @@ describe("DateCwdReminderInjector", () => {
 		});
 
 		it("sends turns another process appended with that process's reminders after a reload", () => {
-			using tempDir = TempDir.createSync("@pi-date-cwd-reload-");
+			using tempDir = TempDir.createSync("pi-date-cwd-reload-");
 			const sessionManager = SessionManager.inMemory(tempDir.path());
 			const [first, reply, second, secondReply, third] = [
 				user("first", 1),
@@ -583,7 +583,7 @@ describe("DateCwdReminderInjector", () => {
 		});
 
 		it("starts the history after /clear afresh even when its first turn repeats an earlier one", () => {
-			using tempDir = TempDir.createSync("@pi-date-cwd-clear-");
+			using tempDir = TempDir.createSync("pi-date-cwd-clear-");
 			const sessionManager = SessionManager.inMemory(tempDir.path());
 			const injector = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 			// A context hook's static bootstrap message opens both histories.
@@ -776,7 +776,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	}
 
 	it("keeps the date/cwd out of the system prompt and pins the reminder to the first user turn across requests", async () => {
-		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		const { contexts, open } = await wireHarness(tempDir, finish, "http://127.0.0.1:8080/v1");
 		const session = await open();
 
@@ -802,7 +802,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	});
 
 	it("keeps an earlier steering message byte-identical when the date rolls over mid-turn", async () => {
-		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const { contexts, open, sent } = await wireHarness(tempDir, (request, stream, session) => {
 			if (request === 1) void session.steer("steered");
@@ -835,7 +835,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	])(
 		"keeps the first user turn byte-identical when the $change changes under $producer",
 		async ({ producer, change }) => {
-			using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+			using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 			const secret = "s3cret-rollover-token";
 			await Bun.write(
 				tempDir.join("secrets.yml"),
@@ -879,7 +879,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	);
 
 	it("keeps a first message a context hook re-creates on every request byte-identical when the date rolls over mid-run", async () => {
-		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const { contexts, open, sent } = await wireHarness(tempDir, midnightToolLoop(3));
 		// superpowers' pi extension: its bootstrap goes first, built afresh and stamped per request.
@@ -908,7 +908,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	});
 
 	it("keeps the Anthropic cache on the history when the date rolls over under per-call messages a context hook adds", async () => {
-		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const { contexts, open } = await wireHarness(tempDir, midnightToolLoop(4));
 		// A hook that pins a note after the first turn and appends a status block, both built
@@ -998,7 +998,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	});
 
 	it("resends the first user turn with its own date when the session is reopened on a later day", async () => {
-		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		const { contexts, open, sent } = await wireHarness(tempDir, finish);
 
 		// A resumed session and a revived subagent both build a new session over the transcript.

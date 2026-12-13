@@ -7,7 +7,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { resolveRawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { getLogPath } from "@oh-my-pi/pi-utils";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { setImageBlobWriter } from "../src/ui/transcript/image-links";
@@ -87,7 +86,7 @@ async function until(ready: () => boolean): Promise<void> {
 }
 
 describe("debug viewers in a Tern terminal", () => {
-	const fixture = interactiveFixture("@pi-debug-viewers-");
+	const fixture = interactiveFixture("pi-debug-viewers-");
 
 	/** Open the debug menu and pick `entry` from it. */
 	const pick = async (ui: NativeDocument, entry: string): Promise<void> => {
@@ -132,7 +131,7 @@ describe("debug viewers in a Tern terminal", () => {
 	});
 
 	it("streams captured frames into the page's block and closes from the bar's Close button", async () => {
-		const buffer = resolveRawSseDebugBuffer(fixture.session);
+		const buffer = fixture.session.rawSseDebugBuffer;
 		buffer.recordEvent({ event: "message", data: '{"n":1}', raw: ["event: message", 'data: {"n":1}'] });
 		await using ui = await nativeShell(fixture.mode.shell);
 		await pick(ui, "raw-sse");

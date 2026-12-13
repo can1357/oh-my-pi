@@ -31,6 +31,7 @@ describe("ai& provider support", () => {
 		const { fetch, calls } = listFetch([
 			{
 				id: "openai/gpt-oss-120b",
+				name: "GPT OSS 120B",
 				description: "Open GPT reasoning model for self-hosted agents",
 				context_window: 131072,
 				capabilities: ["reasoning", "tool_calling"],

@@ -14,7 +14,7 @@ import {
 import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-providers-");
+installStatsTestIsolation("pi-stats-providers-");
 
 const T0 = Date.UTC(2026, 6, 20, 10, 0, 0);
 const MINUTE = 60_000;

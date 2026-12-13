@@ -57,7 +57,7 @@ describe("startup model fallback notice after first-run setup", () => {
 	beforeEach(async () => {
 		original = beginSettingsTest();
 		savedInteractiveHost = isInteractiveHost();
-		tmp = TempDir.createSync("@omp-startup-warning-");
+		tmp = TempDir.createSync("omp-startup-warning-");
 		setAgentDir(tmp.join("agent"));
 		setProjectDir(tmp.path());
 		initTheme();

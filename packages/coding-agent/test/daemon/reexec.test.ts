@@ -20,6 +20,7 @@ import {
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
+import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -155,6 +156,21 @@ it("declines an upgrade as busy while a touch route is open, and accepts it once
 			if (!result.reexec) expect(result.reason).toBe("busy");
 			return result.reexec;
 		}, "the daemon to accept the upgrade");
+		await newer.closed;
+	} finally {
+		newer.close();
+	}
+});
+
+it("keeps a move's fence through publication instead of upgrading under its coordinator", async () => {
+	const client = await daemonClient();
+	const { token } = await client.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", { profile: harness.dir });
+	const newer = await wireClient("999.0.0+1");
+	try {
+		await client.call(SESSION_LEASES_KIND, "publishing", { token });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		await client.call(SESSION_LEASES_KIND, "endMove", { token });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
 		await newer.closed;
 	} finally {
 		newer.close();

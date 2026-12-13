@@ -23,7 +23,7 @@ const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`
 describe("read summary", () => {
 	let temp: TempDir;
 	beforeEach(() => {
-		temp = TempDir.createSync("@read-summary-test-");
+		temp = TempDir.createSync("read-summary-test-");
 	});
 	afterEach(() => {
 		temp.removeSync();
@@ -32,6 +32,7 @@ describe("read summary", () => {
 	async function read(target: string, overrides: Record<string, unknown> = {}) {
 		// Outermost-only collection keeps small fixtures deterministically elided.
 		const settings = Settings.isolated({
+			"edit.mode": "hashline",
 			"read.summarize.minTotalLines": 0,
 			"read.summarize.unfoldUntil": 0,
 			"read.summarize.unfoldLimit": 0,

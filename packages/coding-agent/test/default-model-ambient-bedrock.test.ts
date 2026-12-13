@@ -15,7 +15,7 @@ test.each([
 ] as const)("picks the provider that can authenticate (#9967; %s)", async (scenario, values, provider, concrete) => {
 	const saved = aws.map(key => process.env[key]);
 	for (const [index, key] of aws.entries()) restoreEnvValue(key, values[index]);
-	using dir = TempDir.createSync("@omp-ambient-bedrock-");
+	using dir = TempDir.createSync("omp-ambient-bedrock-");
 	const auth = createInMemoryAuthStorage();
 	try {
 		await auth.credentials.set("anthropic", [{ type: "api_key", key: "test-anthropic-key" }]);

@@ -50,6 +50,33 @@ function visibleRows(...keys: string[]): string {
 }
 
 describe("tree selector entry labels", () => {
+	it("shows and searches a structured Spotlight delta in the default tree rather than hiding it as bookkeeping", () => {
+		const root = messageNode("user", "start");
+		const delta = treeNode(
+			{
+				type: "custom",
+				customType: "shake-delta-v1",
+				data: {
+					marker: { method: "spotlight", trigger: "model-switch", tokensBefore: 710, tokensAfter: 220 },
+				},
+			},
+			root,
+		);
+		const leaf = messageNode("user", "continue", delta);
+		const term = mountTreeSelector(
+			{ roots: [root], currentLeafId: leaf.entry.id, initialFilterMode: "default" },
+			{ columns: 120, rows: 24 },
+		);
+		try {
+			term.type("spotlight");
+			const rows = term.screen().join("\n");
+			expect(rows).toContain("Spotlighted · on model switch · 710 → 220 tokens");
+			expect(rows).not.toContain("shake-delta-v1");
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("labels each bookkeeping entry with what it recorded, or its type when there is nothing to spell out", () => {
 		const rows = visibleRows("alt+a");
 		for (const label of [

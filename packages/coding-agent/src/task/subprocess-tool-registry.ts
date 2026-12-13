@@ -3,7 +3,6 @@
  *
  * Tools can register handlers to:
  * - Extract structured data from their execution results
- * - Trigger subprocess termination on completion
  * - Show extracted data on the task card (`inline` / `final`, see {@link SubprocessToolView})
  */
 import { registerSubprocessToolView, type SubprocessToolView } from "../ui/tools/task/subprocess-views";
@@ -27,12 +26,6 @@ export interface SubprocessToolHandler<TData = unknown> extends SubprocessToolVi
 	 * Extracted data is accumulated in progress.extractedToolData[toolName][].
 	 */
 	extractData?: (event: SubprocessToolEvent) => TData | undefined;
-
-	/**
-	 * Whether this tool's completion should terminate the subprocess.
-	 * Return true to send SIGTERM after the tool completes.
-	 */
-	shouldTerminate?: (event: SubprocessToolEvent) => boolean;
 }
 
 /** Registry for subprocess tool handlers */
