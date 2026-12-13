@@ -549,8 +549,13 @@ function stepPosition(header: string, kind: string): number | undefined {
 	const year = STEP_YEAR.exec(header);
 	const months = year ? 12 * Number(year[1] ?? `20${year[2]}`) : 0;
 	if (kind === "year") return year ? months : undefined;
+	// A month's day, when the header writes one (`Jan 3 2026`), places it within the month.
 	if (kind === "month")
-		return months + "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(header.slice(0, 3).toLowerCase()) / 3;
+		return (
+			months +
+			"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(header.slice(0, 3).toLowerCase()) / 3 +
+			Number(/^[a-z]+\.?\s+(\d{1,2})\b/i.exec(header)?.[1] ?? 0) / 32
+		);
 	// Both read `Q3`/`H2` at the start of the header (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
 	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(header[1]) - 1);
 	const run = /\d+(?:\.\d+)?/.exec(header);
@@ -592,7 +597,7 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 	const forward = backs === 0 || (yearless && backs === 1 && positions.at(-1)! <= positions[0]!);
 	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, and every
 	// cell is blank or a plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`
-	// or a note beside the number would vanish from the line, where the table's other charts show them.
+	// a bound (`<140`) or a note beside the number would vanish from the line, where the table's other charts show them.
 	const whole = rows.every(row => {
 		const cells = measures.map(column => column.cells[row]);
 		return (
@@ -601,7 +606,7 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 				cell =>
 					!cell ||
 					cell.kind === "missing" ||
-					(isNumber(cell) && cell.fit === "pure" && sameChartUnit(cell, first)),
+					(isNumber(cell) && cell.fit === "pure" && !cell.approx && sameChartUnit(cell, first)),
 			)
 		);
 	});
@@ -1149,8 +1154,8 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
 	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
 	// own, where a heatmap's one hue or bars grouped by step hid each row's trend. Rows a status column badges
-	// (`PASS`/`FAIL`) keep a chart of the rows, where the badges have a place.
-	const steps = label && !order ? stepRun(measures, rows) : undefined;
+	// (`PASS`/`FAIL`) or a `Total` row sums keep a chart of the rows, where the badges and the total have a place.
+	const steps = label && !order && table.totals.length === 0 ? stepRun(measures, rows) : undefined;
 	const line = steps && plan("line", steps, true);
 	if (line && guessStatus(table, line) === undefined) return line;
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
