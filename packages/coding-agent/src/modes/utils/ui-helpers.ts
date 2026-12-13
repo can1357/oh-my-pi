@@ -27,7 +27,6 @@ import {
 } from "../../session/transcript/link-targets";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
-import { replyDisplayMessage, resultReplyKey, toolResultReplies } from "../../session/transcript/reply-write";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
 	followsViewportOnly,
@@ -828,8 +827,6 @@ export class UiHelpers {
 						timestamp: message.timestamp,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
-					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
-					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
 					if (errorMessage) {
 						pending.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
@@ -973,15 +970,6 @@ export class UiHelpers {
 						}
 					}
 				}
-				const replies = toolResultReplies(message.details);
-				if (replies.length) {
-					const views = replies.map((reply, index) =>
-						ctx.presentAssistant(replyDisplayMessage(reply), {
-							resultReplyKey: resultReplyKey(message.toolCallId, index),
-						}),
-					);
-					ctx.eventController?.inheritToolReplies(message.toolCallId, views);
-				}
 				ctx.presentFileChanges(
 					message.toolCallId,
 					message.toolName,
@@ -1088,17 +1076,69 @@ export class UiHelpers {
 	 * are no longer part of the view session's transcript.
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
+		if (!this.#editableInPlace()) return false;
+		const context = this.#transcriptContext();
+		// The cut message still present means the session was not actually rewound past it.
+		if (context.messages.includes(message)) return false;
+		return this.#truncateAt(message, context);
+	}
+
+	/** The view session's transcript messages, as a replay draws them. */
+	transcriptMessages(): readonly AgentMessage[] {
+		return this.#transcriptContext().messages;
+	}
+
+	/**
+	 * Fast path after a fork onto a prefix of the shown history (a turn's fork action): the new
+	 * session's transcript is `shown` cut short, so the blocks past the kept prefix are dropped in
+	 * place, as a rewind drops them, instead of replaying the whole history; a fork that kept all of
+	 * it leaves the transcript as it is. `shown` is {@link transcriptMessages} from before the fork.
+	 * Returns false when the caller must fall back to `renderInitialMessages({ clearTerminalHistory: true })`.
+	 */
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
+		if (!this.#editableInPlace()) return false;
+		const context = this.#transcriptContext();
+		const kept = context.messages;
+		// Messages a context build derives from entries (custom messages, summaries) are new objects each build.
+		let common = 0;
+		while (
+			common < kept.length &&
+			common < shown.length &&
+			(kept[common] === shown[common] || Bun.deepEquals(kept[common], shown[common]))
+		)
+			common++;
+		// Past the shared history the fork may only add what draws nothing (a hidden context message).
+		for (let i = common; i < kept.length; i++) {
+			const message = kept[i]!;
+			if (message.role !== "custom" || message.display) return false;
+		}
+		// The first dropped message that draws is where the cut goes.
+		for (let i = common; i < shown.length; i++) {
+			const message = shown[i]!;
+			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context);
+		}
+		return true;
+	}
+
+	/** Whether the shown transcript may be edited in place of a replay. */
+	#editableInPlace(): boolean {
 		const ctx = this.ctx;
 		if (!ctx.initialChatRendered || ctx.focusedAgentId || ctx.viewSession.isStreaming) return false;
 		// In-flight blocks route future events; a rewind with any of them live takes the full replay.
-		if (ctx.pendingTools.size > 0) return false;
-		const cut = ctx.transcriptBlocks.get(message);
-		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
-		// The cut message still present means the session was not actually rewound past it.
-		const context = ctx.viewSession.buildTranscriptSessionContext({
+		return ctx.pendingTools.size === 0;
+	}
+
+	#transcriptContext(): SessionContext {
+		return this.ctx.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 		});
-		if (context.messages.includes(message)) return false;
+	}
+
+	/** Drop the blocks at/after `message`'s, leaving the transcript `context` draws. */
+	#truncateAt(message: AgentMessage, context: SessionContext): boolean {
+		const ctx = this.ctx;
+		const cut = ctx.transcriptBlocks.get(message);
+		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
 		if (!ctx.shell.transcript.truncate(cut, { replay: false })) return false;
 		// Reseed the cache-invalidation baseline from the surviving transcript
 		// (mirrors the replay path's billed-usage rule).

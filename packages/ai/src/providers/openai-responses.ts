@@ -547,12 +547,21 @@ export function getOpenAIResponsesProviderSessionState(
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 ): OpenAIResponsesProviderSessionState | undefined {
 	if (!providerSessionState) return undefined;
-	const key = `${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`;
-	const existing = providerSessionState.get(key) as OpenAIResponsesProviderSessionState | undefined;
+	const existing = peekOpenAIResponsesProviderSessionState(model, providerSessionState);
 	if (existing) return existing;
 	const created = createOpenAIResponsesProviderSessionState(model);
-	providerSessionState.set(key, created);
+	providerSessionState.set(`${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`, created);
 	return created;
+}
+
+/** The state a session's Responses requests to `model`'s provider already created, without creating one. */
+function peekOpenAIResponsesProviderSessionState(
+	model: Model<"openai-responses">,
+	providerSessionState: Map<string, ProviderSessionState>,
+): OpenAIResponsesProviderSessionState | undefined {
+	return providerSessionState.get(`${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`) as
+		| OpenAIResponsesProviderSessionState
+		| undefined;
 }
 
 function isOpenAIResponsesStatefulEnabled(
@@ -1954,6 +1963,9 @@ function applyResponsesStableEffort(
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
 		options?.forkEffortControls,
+		options?.parentProviderSessionState
+			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
+			: providerSessionState.effortControls,
 	);
 	params.reasoning = {
 		...reasoning,

@@ -50,6 +50,7 @@ import type { CanvasProps, UiNode } from "../node";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
+import { stringifyTspJson } from "./apc";
 import type { NativeEnvironment } from "./connection";
 import { normalizeIconProps } from "./icons";
 import { estimateRows } from "./measure";
@@ -74,6 +75,31 @@ type RegionId = (typeof REGION_IDS)[number];
 
 const NO_RECORDS: readonly Rec[] = Object.freeze([]);
 const NO_HOISTS: readonly Hoist[] = Object.freeze([]);
+
+/** The wire JSON of settled block descriptions, computed to fingerprint them, reused to send them. */
+const describedJson = new WeakMap<TspNode, string>();
+
+/** {@link stringifyTspJson} of `op`, reusing a settled block's description JSON. */
+export function stringifyTspOp(op: TspOp): string {
+	if (op[0] === "add") {
+		const json = describedJson.get(op[4]);
+		if (json !== undefined)
+			return `["add",${stringifyTspJson(op[1])},${stringifyTspJson(op[2])},${stringifyTspJson(op[3])},${json}]`;
+	}
+	return stringifyTspJson(op);
+}
+
+/** A record's wire node with `props` and `children`. */
+function wireNode(rec: Rec, props: Props, children: TspNode[]): TspNode {
+	const wire: Record<string, unknown> = { id: rec.id, k: rec.kind };
+	// A described node has no prop to clear: `null` (the `set` spelling of "remove") is left out.
+	let sent: Record<string, unknown> | undefined;
+	for (const name in props) if (props[name] !== null && props[name] !== undefined) (sent ??= {})[name] = props[name];
+	if (sent) wire.p = sent;
+	if (children.length > 0) wire.c = children;
+	return wire as TspNode;
+}
+
 /** Scroll steps sent for one change of a scroll request at most. */
 const MAX_SCROLL_STEPS = 64;
 
@@ -123,6 +149,11 @@ interface Rec {
 	dirty: boolean;
 	childDirty: boolean;
 	settled: boolean;
+	/**
+	 * Hash of the wire description Tern holds for a `main` block that settled as it was described;
+	 * a republish describing it identically (a transcript rebuilt in place) sends nothing.
+	 */
+	sent: number | bigint | undefined;
 	/** Removed from its parent this frame and not placed again (yet). */
 	detached: boolean;
 	released: boolean;
@@ -432,7 +463,10 @@ export class Reconciler {
 	redescribe(node: UiNode): void {
 		let rec = this.#byNode.get(node);
 		while (rec && rec.parent !== this.#main) rec = rec.parent ?? undefined;
-		if (rec?.settled && !rec.released) this.#markDirty(rec);
+		if (!rec?.settled || rec.released) return;
+		// Tern gets it again even when it describes the same.
+		rec.sent = undefined;
+		this.#markDirty(rec);
 	}
 
 	/** Resolve a terminal UI event to the node it names; null for unknown ids. */
@@ -506,6 +540,7 @@ export class Reconciler {
 			dirty: true,
 			childDirty: false,
 			settled: false,
+			sent: undefined,
 			detached: false,
 			released: false,
 			placed: 0,
@@ -586,7 +621,24 @@ export class Reconciler {
 			}
 		}
 		if (rec.hoisting) this.#gatherHoists(rec);
-		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) this.#settle(rec);
+		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) {
+			// What Tern holds is what this record tree sent, this pass's ops included.
+			const held = this.#heldWire(rec);
+			if (held) rec.sent = Bun.hash(stringifyTspJson(held));
+			this.#settle(rec);
+		}
+	}
+
+	/** The description Tern holds for a watched record from its retained props; undefined when any were dropped. */
+	#heldWire(rec: Rec): TspNode | undefined {
+		if (!rec.props) return undefined;
+		const children: TspNode[] = [];
+		for (const kid of rec.kids) {
+			const child = this.#heldWire(kid);
+			if (!child) return undefined;
+			children.push(child);
+		}
+		return wireNode(rec, rec.props, children);
 	}
 
 	/** Recompute a visited record's hoisted descendants, keeping the old list when unchanged. */
@@ -707,9 +759,11 @@ export class Reconciler {
 			const { page: _page, ...rest } = raw;
 			raw = rest;
 		}
-		if (rec.canvas) {
-			const { paint: _paint, onMouse: _onMouse, ...common } = raw as Readonly<CanvasProps>;
-			return { ...common, cols: this.#env.cols(), lines: rec.canvas() };
+		if (node.kind === "canvas") {
+			const { paint, onMouse: _onMouse, ...common } = raw as Readonly<CanvasProps>;
+			const cols = this.#env.cols();
+			// A record described inside a settling block has no canvas watcher: paint once.
+			return { ...common, cols, lines: rec.canvas ? rec.canvas() : paint(cols) };
 		}
 		if (rec.kind === "md" && "prepared" in raw) {
 			// Nor does an `md`'s note that its streaming text is final as given.
@@ -877,17 +931,25 @@ export class Reconciler {
 			this.#release(kid);
 			this.#ids.delete(kid.id);
 		}
+		// Tern holds the settled description only where it stays (a block of `main` described again in place).
+		const held = rec.parent === parent ? rec.sent : undefined;
 		rec.parent = parent;
 		rec.dirty = false;
 		rec.childDirty = false;
+		rec.sent = undefined;
 		if (rec.settled) {
 			// The block-wide watcher gives way to the per-node ones until it settles again.
 			rec.settled = false;
 			rec.stop?.();
 			rec.stop = null;
 		}
-		if (!rec.stop) this.#watch(rec);
-		this.#ops.push(["del", rec.id], ["add", rec.id, parent.id, before, this.#describe(rec)]);
+		const wire = this.#describe(rec);
+		if (held !== undefined && rec.sent === held) {
+			// Settled again exactly as Tern holds it: no delete, add or settle to send.
+			if (this.#settles.at(-1) === rec) this.#settles.pop();
+			return;
+		}
+		this.#ops.push(["del", rec.id], ["add", rec.id, parent.id, before, wire]);
 	}
 
 	#kindOf(node: UiNode): TspKind {
@@ -906,7 +968,7 @@ export class Reconciler {
 	#create(placement: Placement, parent: Rec): Rec {
 		const node = placement.node;
 		const slot = this.#childId(placement, false);
-		const id = this.#childId(placement, true);
+		const id = this.#ids.has(slot) ? this.#childId(placement, true) : slot;
 		// A node still described elsewhere (moved into a new subtree) gets a fresh record; the old one is deleted.
 		const previous = this.#byNode.get(node);
 		if (previous && !previous.released && previous.placed !== this.#frame && !previous.detached) {
@@ -932,6 +994,7 @@ export class Reconciler {
 			dirty: false,
 			childDirty: false,
 			settled: false,
+			sent: undefined,
 			detached: false,
 			released: false,
 			placed: this.#frame,
@@ -941,7 +1004,6 @@ export class Reconciler {
 		this.#ids.add(id);
 		this.#byId.set(id, rec);
 		this.#byNode.set(node, rec);
-		this.#watch(rec);
 		return rec;
 	}
 
@@ -958,7 +1020,9 @@ export class Reconciler {
 		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		rec.scrollN = undefined;
 		this.#byNode.set(node, rec);
-		this.#watch(rec);
+		// A settled block is republished by this pass's visit, which describes and watches it afresh.
+		rec.stop = null;
+		if (!rec.settled) this.#watch(rec);
 		rec.dirty = true;
 		rec.childDirty = true;
 		rec.detached = false;
@@ -991,9 +1055,16 @@ export class Reconciler {
 		});
 	}
 
-	/** Describe a new record (and its subtree) as a wire node. */
-	#describe(rec: Rec): TspNode {
+	/**
+	 * Describe a new record (and its subtree) as a wire node, watching it unless it belongs to a
+	 * `main` block settling as it is described: {@link #settle} would drop those watchers at once
+	 * for its single block-wide one (a replayed transcript is all settled blocks).
+	 */
+	#describe(rec: Rec, settling = false): TspNode {
 		const node = rec.node!;
+		const settles = !settling && rec.parent === this.#main && isSettled(node);
+		const quiet = settling || settles;
+		if (!quiet && !rec.stop) this.#watch(rec);
 		rec.rawChildren = node.children();
 		const placements = this.#placements(rec);
 		const kids: Rec[] = [];
@@ -1009,7 +1080,7 @@ export class Reconciler {
 			const kid = this.#create(placement, rec);
 			kids.push(kid);
 			structural.push(kid);
-			children.push(this.#describe(kid));
+			children.push(this.#describe(kid, quiet));
 		}
 		rec.kids = kids.length > 0 ? kids : NO_RECORDS;
 		rec.structural = structural.length > 0 ? structural : NO_RECORDS;
@@ -1022,15 +1093,14 @@ export class Reconciler {
 		if (typeof reveal === "string") this.#late.push(["reveal", rec.id, reveal]);
 		else if (reveal) rec.revealN = reveal.n;
 		rec.scrollN = node.scroll()?.n ?? 0;
-		if (rec.parent === this.#main && isSettled(node)) this.#settle(rec);
-		const wire: Record<string, unknown> = { id: rec.id, k: rec.kind };
-		// A new node has no prop to clear: `null` (the `set` spelling of "remove") is left out.
-		let sent: Record<string, unknown> | undefined;
-		for (const name in props)
-			if (props[name] !== null && props[name] !== undefined) (sent ??= {})[name] = props[name];
-		if (sent) wire.p = sent;
-		if (children.length > 0) wire.c = children;
-		return wire as TspNode;
+		const wire = wireNode(rec, props, children);
+		if (settles) {
+			this.#settle(rec);
+			const json = stringifyTspJson(wire);
+			describedJson.set(wire, json);
+			rec.sent = Bun.hash(json);
+		}
+		return wire;
 	}
 
 	/**
