@@ -998,9 +998,7 @@ export class AcpHost implements ProviderSessionState {
 
 	/** MCP reply plus prompt blocks for a tool result; a profile that inlines images keeps them in the MCP reply. */
 	#toolResultDelivery(result: ToolResultMessage): ToolResultDelivery {
-		return this.#profile.mcpImages
-			? { mcp: toMcpOutput(result, true), prompt: [] }
-			: toolResultDelivery(result);
+		return this.#profile.mcpImages ? { mcp: toMcpOutput(result, true), prompt: [] } : toolResultDelivery(result);
 	}
 
 	/** Publish `pending` as the step's tool call and hold its MCP request until omp returns the result. */
