@@ -161,6 +161,19 @@ content: ""
 - Unknown URI-like schemes are refused to prevent silent local-file creation. Use `./scheme://...` only when that filename is intentional.
 - Registered read-only schemes (no write policy: `skill://`, `history://`, …) are denied at the approval gate (`<scheme>:// URLs are read-only`) without prompting; `edit` and `ast_edit` targets are denied the same way. A trailing line selector on a write, edit, or bash URL target (`local://notes.md:5`) is refused rather than dropped; only `:raw`/`:conflicts` are peeled.
 
+### Agent message delivery receipts
+
+A receipt describes delivery, not whether the recipient replied or acted on the message. When present, `details.message.receipts` lists the outcome for each recipient:
+
+| Outcome | Meaning |
+| --- | --- |
+| `injected` | The recipient accepted the message without an idle-session wake. |
+| `woken` | The recipient was idle and the message woke it for a turn. This is a successful delivery. |
+| `revived` | A parked recipient was brought back to accept the message. |
+| `failed` | Delivery could not be confirmed. Check the error; a timeout does not prove that the recipient never got it. |
+
+For a direct send, `Delivered to …` covers both `injected` and `woken`. Wait for a separate incoming message if you need a reply.
+
 ### Merge-conflict resolution
 
 - Read `<file>:conflicts` (or a read window surfacing markers) to register session-stable ids. `conflict://<N>` replaces only that recorded marker block and revalidates it against the file. Copied adjacent context is trimmed when it would duplicate lines outside the block, with a receipt note.
