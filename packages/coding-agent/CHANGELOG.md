@@ -25,6 +25,10 @@
 - Resuming long sessions is faster in the terminal UI, especially on Windows.
 - The `/review` and `/annotate code-review` PR/MR picker now searches all open PRs/MRs as you type, loads more with **Load more…**, and opens `#123` or a pasted PR/MR link directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
 
+### Removed
+
+- Removed the `out://` mid-turn reply channel and its `out.enabled` setting; the agent replies in its final message
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

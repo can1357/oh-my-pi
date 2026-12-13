@@ -27,7 +27,6 @@ import {
 } from "../../session/transcript/link-targets";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
-import { replyDisplayMessage, resultReplyKey, toolResultReplies } from "../../session/transcript/reply-write";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
 	followsViewportOnly,
@@ -828,8 +827,6 @@ export class UiHelpers {
 						timestamp: message.timestamp,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
-					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
-					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
 					if (errorMessage) {
 						pending.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
@@ -972,15 +969,6 @@ export class UiHelpers {
 							todoSnapshot = pending;
 						}
 					}
-				}
-				const replies = toolResultReplies(message.details);
-				if (replies.length) {
-					const views = replies.map((reply, index) =>
-						ctx.presentAssistant(replyDisplayMessage(reply), {
-							resultReplyKey: resultReplyKey(message.toolCallId, index),
-						}),
-					);
-					ctx.eventController?.inheritToolReplies(message.toolCallId, views);
 				}
 				ctx.presentFileChanges(
 					message.toolCallId,
