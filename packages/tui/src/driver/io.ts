@@ -63,7 +63,7 @@ export interface TerminalInput extends Pick<
 	"columns" | "rows" | "capabilities" | "start" | "onInput" | "onResize" | "onCapabilities" | "setTitle"
 > {
 	readonly identity: TerminalIdentity;
-	/** Quiesce input and consume trailing replies in raw mode before a graceful or fatal handoff. */
+	/** Quiesce input, request a bounded output flush, then consume trailing replies in raw mode. */
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Restore sequence for terminal input modes (cached after stop). */
 	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;

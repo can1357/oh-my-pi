@@ -104,6 +104,29 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
 }
 
 describe("ProcessTerminalInput lifecycle", () => {
+	it("waits for the shutdown fence and trailing replies after a slow Tern flush", async () => {
+		const h = await started({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
+		h.feed(DA1); // Settle the width probe before issuing the shutdown fence.
+		const gate = Promise.withResolvers<void>();
+		const draining = h.input.drainInput(() => gate.promise).then(() => h.input.stop());
+		h.clock.advance(1500);
+		gate.resolve();
+		await gate.promise;
+		h.clock.advance(100);
+		await Promise.resolve();
+		expect(h.stdin.isRaw).toBe(true);
+		h.feed(DA1);
+		h.clock.advance(49);
+		h.feed('\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":2}\x1b\\');
+		h.clock.advance(49);
+		await Promise.resolve();
+		expect(h.stdin.isRaw).toBe(true);
+		h.clock.advance(1);
+		await draining;
+		expect(h.stdin.isRaw).toBe(false);
+		expect(h.received).toEqual([]);
+	});
+
 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
 		const h = setup();
 		const done = h.input.start();

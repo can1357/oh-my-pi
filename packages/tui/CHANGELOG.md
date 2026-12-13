@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long Tern sessions now pace transcript redraws on slow terminals and wait for late replies before returning to the shell.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
