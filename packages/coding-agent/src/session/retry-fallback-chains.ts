@@ -449,7 +449,7 @@ function lintRetryFallbackChains(
 		}
 		if (repeats.length > 0) {
 			report(
-				`Fallback chain for ${isModelKey ? "model" : "role"} '${key}' repeats a model already in its walk, skipped at run time: ${repeats.join(", ")}`,
+				`Fallback chain for ${isModelKey ? "model" : "role"} '${key}' repeats a model already in its walk, redundant if this chain is used: ${repeats.join(", ")}`,
 			);
 		}
 	}

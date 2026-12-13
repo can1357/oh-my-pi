@@ -409,9 +409,9 @@ describe("retry fallback chain lint", () => {
 	};
 	const operatorRoles = { default: vibe, m_flash: `${flash}:max` };
 	const operatorWarnings = [
-		`Fallback chain for role 'default' repeats a model already in its walk, skipped at run time: ${flash}:max`,
+		`Fallback chain for role 'default' repeats a model already in its walk, redundant if this chain is used: ${flash}:max`,
 		`Fallback chain for role 'm_flash' is not walked when its primary ${flash}:max fails in a session: model key '${flash}' owns that model`,
-		`Fallback chain for role 'm_flash' repeats a model already in its walk, skipped at run time: ${flash}:max`,
+		`Fallback chain for role 'm_flash' repeats a model already in its walk, redundant if this chain is used: ${flash}:max`,
 	];
 
 	it("reports a shadowed role chain and repeated entries only when enabled", () => {
@@ -483,7 +483,7 @@ describe("retry fallback chain lint", () => {
 
 	it("counts catalog respellings as repeats but not other efforts or other chains", () => {
 		expect(lint({ default: ["anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"] }, {})).toEqual([
-			"Fallback chain for role 'default' repeats a model already in its walk, skipped at run time: anthropic/claude-sonnet-5.5",
+			"Fallback chain for role 'default' repeats a model already in its walk, redundant if this chain is used: anthropic/claude-sonnet-5.5",
 		]);
 		expect(
 			lint({ task: [`${ultra}:high`, `${ultra}:low`, flash], default: [`${ultra}:high`] }, { task: `${flash}:max` }),
