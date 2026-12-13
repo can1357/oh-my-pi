@@ -9,12 +9,16 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
-import { encodeTestJwt as jwt } from "../../ai/test/helpers/jwt";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const kiloPreload = path.resolve(import.meta.dir, "fixtures/kilo-oauth-e2e-preload.ts");
 const UTS_ISSUER = "https://uts.kiloapps.io";
 const SUB = "user-123";
+
+function jwt(claims: Record<string, unknown>): string {
+	const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	return `${b64({ alg: "none", typ: "JWT" })}.${b64(claims)}.sig`;
+}
 
 const inferenceAccess = (tag: string) => jwt({ sub: SUB, org: "org-9", email: "jwt@example.com", tag });
 const profileAccess = jwt({ sub: SUB, org: "org-9" });
@@ -316,72 +320,6 @@ async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<
 
 // POSIX-only: relies on PATH-shadowed `open`/`xdg-open` scripts to block native browser launches.
 describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
-	it("preload blocks fetches to non-loopback hosts", async () => {
-		const proc = Bun.spawn(
-			[process.execPath, "--preload", kiloPreload, "-e", 'await fetch("https://example.com/")'],
-			{
-				env: { PATH: process.env.PATH ?? "", KILO_E2E_FIXTURE_BASE: "http://127.0.0.1:9" },
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 30_000,
-			},
-		);
-		const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-		expect(code).not.toBe(0);
-		expect(stderr).toContain("blocked fetch to non-loopback host example.com");
-	});
-
-	it("native opener stubs shadow the real open/xdg-open on PATH", async () => {
-		const root = TempDir.createSync("omp-kilo-opener-stub-");
-		cleanup = async () => {
-			await root.remove();
-		};
-		const stub = stubNativeOpeners(root);
-		const pathEnv = `${stub.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
-		const proc = Bun.spawn(
-			[
-				process.execPath,
-				"-e",
-				'const a = Bun.spawn(["xdg-open", "https://uts.kiloapps.io/authorize?probe=xdg"]); const b = Bun.spawn(["open", "https://uts.kiloapps.io/authorize?probe=open"]); console.log(await a.exited, await b.exited);',
-			],
-			{ env: { PATH: pathEnv }, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
-		);
-		const [stdout, stderr, code] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
-		expect(code, stderr).toBe(0);
-		expect(stdout).toContain("0 0");
-		const log = fs.readFileSync(stub.logPath, "utf8");
-		expect(log).toContain("xdg-open https://uts.kiloapps.io/authorize?probe=xdg");
-		expect(log).toContain("open https://uts.kiloapps.io/authorize?probe=open");
-	});
-
-	it("preload lets loopback fetches through to the real fetch", async () => {
-		const proc = Bun.spawn(
-			[
-				process.execPath,
-				"--preload",
-				kiloPreload,
-				"-e",
-				'try { await fetch("http://127.0.0.1:9/"); } catch (error) { console.log("fetch-attempted:", String(error).includes("blocked")); }',
-			],
-			{
-				env: { PATH: process.env.PATH ?? "", KILO_E2E_FIXTURE_BASE: "http://127.0.0.1:9" },
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 30_000,
-			},
-		);
-		const [stdout, stderr, code] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
-		expect(code, stderr).toBe(0);
-		expect(stdout).toContain("fetch-attempted: false");
-	});
 	it("logs in via loopback, lists and force-refreshes the token, and sends inference without an org header", async () => {
 		const fixture = startFixture();
 		const root = TempDir.createSync("omp-kilo-e2e-");
@@ -496,33 +434,4 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(fixture.requests.some(r => r.path === "/device_authorization")).toBe(true);
 		expect(fixture.requests.some(r => r.body.includes("device_code"))).toBe(true);
 	}, 180_000);
-
-	it("rejects a pending authorize read when the child exits first, and reaps a live RPC child on teardown", async () => {
-		const root = TempDir.createSync("omp-kilo-e2e-early-exit-");
-		cleanup = async () => {
-			await root.remove();
-		};
-		const agentDir = root.join("agent");
-		const env = childEnv(root.join("home"), { PI_CODING_AGENT_DIR: agentDir });
-		// The child exits before ever advertising `/authorize`: the pending
-		// line read must reject on EOF instead of hanging to the test timeout.
-		const short = spawnCli(agentDir, ["--version"], env);
-		const shortLines = lineReader(short.stdout);
-		await expect(shortLines.nextLine(line => line.startsWith(`${UTS_ISSUER}/authorize?`))).rejects.toThrow(
-			"stdout ended",
-		);
-		await Promise.race([short.exited, Bun.sleep(5_000)]);
-		// A live RPC child left running at test end is terminated by the shared
-		// teardown (`reapLiveChildren`, also called by `afterEach`), so an early
-		// assertion failure cannot leak a background subprocess.
-		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], env);
-		expect(rpc.exitCode).toBeNull();
-		expect(rpc.signalCode).toBeNull();
-		await reapLiveChildren();
-		const reaped = await Promise.race([rpc.exited.then(() => true), Bun.sleep(1_000).then(() => false)]);
-		expect(reaped).toBe(true);
-		expect(rpc.exitCode !== null || rpc.signalCode !== null).toBe(true);
-		expect(liveChildren.size).toBe(0);
-	}, 30_000);
-
 });

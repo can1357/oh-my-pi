@@ -4,5 +4,4 @@ auth "kilo" {
 	refresh hook="kilo"
 	sign-out hook="kilo"
 	manage-url "https://uts.kiloapps.io/signin/apps"
-	api-key-format "bearer"
 }

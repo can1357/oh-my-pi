@@ -148,11 +148,28 @@ it("terminates the device flow on denial without re-polling", async () => {
 	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
 });
 
-it("fails closed when a device poll returns HTTP 500 carrying authorization_pending", async () => {
-	const { fetch, requests } = utsFetch(() => Response.json({ error: "authorization_pending" }, { status: 500 }));
-	await expect(loginViaDeviceFlow({ fetch })).rejects.toThrow("Kilo device authorization failed: 500");
-	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
-});
+it("keeps polling on HTTP 500 device polls until the device-code deadline", async () => {
+	let polls = 0;
+	const fetchImpl = (async (input: string | URL | Request, _init?: RequestInit) => {
+		const url = String(input);
+		if (url === DEVICE_URL) {
+			return Response.json({
+				device_code: "device-1",
+				user_code: "WDJB-MJHT",
+				verification_uri: `${ISSUER}/device`,
+				expires_in: 4,
+				interval: 1,
+			});
+		}
+		if (url === TOKEN_URL) {
+			polls += 1;
+			return Response.json({ error: "authorization_pending" }, { status: 500 });
+		}
+		throw new Error(`Unexpected UTS request: ${url}`);
+	}) as unknown as typeof fetch;
+	await expect(loginViaDeviceFlow({ fetch: fetchImpl })).rejects.toThrow("Device flow timed out");
+	expect(polls).toBeGreaterThanOrEqual(2);
+}, 15_000);
 
 it("ignores profile labels when the nested profile organization does not match the token", async () => {
 	const { fetch } = utsFetch(() => Response.json(tokenResponse()), {
@@ -266,6 +283,26 @@ it("refresh classifies 429 temporarily_unavailable as a transient OAuthError and
 		calls = 0;
 		await expect(refreshKiloToken({ ...stored, refresh: "" })).rejects.toThrow("omp login kilo");
 		expect(calls).toBe(0);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("refresh treats HTTP 503 as a transient OAuthError", async () => {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		new Response(JSON.stringify({ error: "server_error" }), {
+			status: 503,
+			headers: { "content-type": "application/json" },
+		})) as unknown as typeof fetch;
+	try {
+		const stored: OAuthCredentials = { refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" };
+		const error = await refreshKiloToken(stored).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(OAuthError);
+		expect(isDefinitiveOAuthFailure(error)).toBe(false);
+		if (error instanceof OAuthError) {
+			expect(error.status).toBe(503);
+		}
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -457,9 +494,7 @@ it("propagates caller cancellation during profile enrichment instead of persisti
 		}
 		throw new Error(`Unexpected UTS request: ${url}`);
 	}) as unknown as typeof fetch;
-	await expect(loginViaDeviceFlow({ fetch: fetchImpl, signal: controller.signal })).rejects.toThrow(
-		"Login cancelled",
-	);
+	await expect(loginViaDeviceFlow({ fetch: fetchImpl, signal: controller.signal })).rejects.toThrow("Login cancelled");
 });
 
 it("keeps device tokens when profile enrichment finishes after the device-code deadline", async () => {

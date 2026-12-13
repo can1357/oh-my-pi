@@ -8,6 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
+import type { OAuthErrorOptions } from "../../error/oauth";
 import type { FetchImpl } from "../../types";
 import { getRetryAfterMsFromHeaders } from "../../utils/retry-after";
 import { decodeJwtPayload } from "../engine/common";
@@ -17,11 +18,11 @@ import { generatePKCE } from "./pkce";
 import type { SignOutOptions } from "../hooks/types";
 import type { OAuthController, OAuthCredentials } from "./types";
 
-export const KILO_UTS_ISSUER = "https://uts.kiloapps.io";
-export const KILO_GATEWAY_BASE_URL = "https://ai-gateway.kilo.ai/api/v1";
-export const KILO_CLIENT_ID = "https://uts.kiloapps.io/oauth/clients/omp";
+const KILO_UTS_ISSUER = "https://uts.kiloapps.io";
+const KILO_GATEWAY_BASE_URL = "https://ai-gateway.kilo.ai/api/v1";
+const KILO_CLIENT_ID = "https://uts.kiloapps.io/oauth/clients/omp";
 export const KILO_MANAGE_URL = "https://uts.kiloapps.io/signin/apps";
-export const KILO_DEVICE_PAGE_URL = `${KILO_UTS_ISSUER}/device`;
+const KILO_DEVICE_PAGE_URL = `${KILO_UTS_ISSUER}/device`;
 const INFERENCE_SCOPE = "kilo-gateway:inference";
 const PROFILE_SCOPE = "kilo-gateway:profile.read";
 const REQUESTED_SCOPES = `${INFERENCE_SCOPE} ${PROFILE_SCOPE}`;
@@ -74,10 +75,7 @@ const profileSchema = type({
 
 type IssuedToken = typeof issuedTokenSchema.infer;
 
-function oauthProblem(
-	message: string,
-	options: ConstructorParameters<typeof AIError.OAuthError>[1] = {},
-): AIError.OAuthError {
+function oauthProblem(message: string, options: OAuthErrorOptions = {}): AIError.OAuthError {
 	return new AIError.OAuthError(message, { provider: "kilo", ...options });
 }
 
@@ -104,7 +102,7 @@ interface KiloClaims {
 	expSeconds?: number;
 }
 
-export function decodeKiloClaims(accessToken: string): KiloClaims | undefined {
+function decodeKiloClaims(accessToken: string): KiloClaims | undefined {
 	// Identity hints from the TLS token response only: decode without
 	// verification and validate the payload shape; never trust it beyond that.
 	const raw = decodeJwtPayload(accessToken);
@@ -207,9 +205,10 @@ async function credentialsFromTokenResponse(
 		});
 	}
 	if (options.postedRefreshToken !== undefined && parsed.refresh_token === options.postedRefreshToken) {
+		// UTS rotates refresh tokens, so a repeated token is an unexpected transient response, not a dead grant.
 		throw oauthProblem("Kilo refresh returned the same refresh token that was posted; refusing to save it", {
 			kind: "validation",
-			definitive: true,
+			definitive: false,
 		});
 	}
 	const claims = decodeKiloClaims(inference.access_token);
@@ -303,8 +302,8 @@ function isHeadlessEnvironment(): boolean {
 }
 
 function isBindFailure(error: unknown): boolean {
-	const message = error instanceof Error ? error.message : String(error);
-	return /port|bind|in use|EADDRINUSE|listen/i.test(message);
+	const code = (error as { code?: unknown } | null | undefined)?.code;
+	return code === "EADDRINUSE" || code === "EACCES" || code === "EADDRNOTAVAIL";
 }
 
 class KiloCallbackFlow extends OAuthCallbackFlow {
@@ -381,7 +380,7 @@ class KiloCallbackFlow extends OAuthCallbackFlow {
 	}
 }
 
-export async function loginKiloDevice(callbacks: OAuthController): Promise<OAuthCredentials> {
+async function loginKiloDevice(callbacks: OAuthController): Promise<OAuthCredentials> {
 	const fetchImpl = callbacks.fetch ?? fetch;
 	let initiated: Response;
 	try {
@@ -410,7 +409,8 @@ export async function loginKiloDevice(callbacks: OAuthController): Promise<OAuth
 			definitive: true,
 		});
 	}
-	callbacks.onAuth?.({ url: `${KILO_UTS_ISSUER}/device`, instructions: `Enter code: ${device.user_code}` });
+	// Pin the fixed UTS device page (anti-phishing) instead of server-supplied URLs.
+	callbacks.onAuth?.({ url: KILO_DEVICE_PAGE_URL, instructions: `Enter code: ${device.user_code}` });
 
 	return pollOAuthDeviceCodeFlow<OAuthCredentials>({
 		intervalSeconds: device.interval ?? 5,
@@ -432,11 +432,8 @@ export async function loginKiloDevice(callbacks: OAuthController): Promise<OAuth
 				);
 			} catch (cause) {
 				if (callbacks.signal?.aborted || signal?.aborted) throw cause;
-				throw oauthProblem("Kilo device authorization outcome is unknown (lost response); sign in again", {
-					kind: "polling",
-					definitive: true,
-					cause,
-				});
+				// Transient transport blip: keep polling until the device-code deadline.
+				return { status: "pending" as const };
 			}
 			if (response.ok) {
 				const body = await readJson(response);
@@ -456,10 +453,8 @@ export async function loginKiloDevice(callbacks: OAuthController): Promise<OAuth
 				return { status: "failed" as const, message: "Kilo device authorization failed: unexpected redirect" };
 			}
 			if (response.status >= 500) {
-				return {
-					status: "failed" as const,
-					message: `Kilo device authorization failed: ${response.status}`,
-				};
+				// Transient server blip: keep polling until the device-code deadline.
+				return { status: "pending" as const };
 			}
 			const codeValue = await errorCodeOf(response);
 			if (codeValue === "authorization_pending" && response.status === 400) return { status: "pending" as const };
@@ -498,7 +493,7 @@ export async function loginKilo(callbacks: OAuthController): Promise<OAuthCreden
 		// and exchange outcomes are terminal for this attempt).
 		if (!advertised && !callbacks.signal?.aborted && isBindFailure(error)) {
 			callbacks.onProgress?.(
-				"Local callback unavailable; switching to device sign-in. If the browser cannot reach this machine, run `omp login kilo` there.",
+				"Local callback unavailable (bind failed); falling back to device-code sign-in. If the browser cannot reach this machine, run `omp login kilo` there.",
 			);
 			return loginKiloDevice(callbacks);
 		}
@@ -531,7 +526,7 @@ export async function refreshKiloToken(credentials: OAuthCredentials, signal?: A
 		if (signal?.aborted) throw cause;
 		throw oauthProblem("Kilo refresh outcome is unknown (lost response); sign in again", {
 			kind: "token-refresh",
-			definitive: true,
+			definitive: false,
 			cause,
 		});
 	}
@@ -550,11 +545,14 @@ export async function refreshKiloToken(credentials: OAuthCredentials, signal?: A
 				{ kind: "token-refresh", status: response.status, code: codeValue, definitive: false },
 			);
 		}
+		const definitive =
+			(response.status === 400 || response.status === 401) &&
+			(codeValue === "invalid_grant" || codeValue === "invalid_client" || codeValue === "unauthorized_client");
 		throw oauthProblem(`Kilo refresh failed: ${codeValue ?? response.status}`, {
 			kind: "token-refresh",
 			status: response.status,
 			code: codeValue,
-			definitive: true,
+			definitive,
 		});
 	}
 	const raw = await readJson(response);
@@ -594,14 +592,15 @@ export async function signOutKilo(credentials: OAuthCredentials, options: SignOu
 		);
 	} catch (cause) {
 		if (options.signal?.aborted) throw cause;
-		throw new Error(
+		throw oauthProblem(
 			`Kilo sign-out could not revoke the login upstream (${cause instanceof Error ? cause.message : String(cause)}). Visit ${KILO_MANAGE_URL} to revoke it there.`,
-			{ cause },
+			{ kind: "configuration", cause },
 		);
 	}
 	if (!response.ok) {
-		throw new Error(
+		throw oauthProblem(
 			`Kilo sign-out could not revoke the login upstream (HTTP ${response.status}). Visit ${KILO_MANAGE_URL} to revoke it there.`,
+			{ kind: "configuration", status: response.status },
 		);
 	}
 }
