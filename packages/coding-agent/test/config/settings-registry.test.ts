@@ -81,6 +81,14 @@ describe("settings registry", () => {
 		expect(resolved(cfgTemperature, settings)).toEqual([0.2, "runtime"]);
 	});
 
+	it("rejects malformed `task.agentSkills` entries instead of guessing a scope", () => {
+		for (const value of [42, {}, ["alpha", 1]]) {
+			expect(() => Settings.isolated({ "task.agentSkills": { scout: value } })).toThrow(
+				"Invalid task.agentSkills.scout",
+			);
+		}
+	});
+
 	it("recomputes a derivation only when one of its inputs changes", () => {
 		const settings = Settings.isolated();
 		let computations = 0;

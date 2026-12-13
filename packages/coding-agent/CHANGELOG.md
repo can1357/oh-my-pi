@@ -34,6 +34,9 @@
 - Click a pasted-text label in a sent Tern message to open the full text in the editor.
 - Enable `wait.watchdog: true` to interrupt long waits when a background job or subagent goes quiet, no update reaches you, or completed results are waiting to be processed.
 - Extensions can use `ctx.ui.searchSelect` to fetch options as users type and page through results. The `searchSelect` helper falls back to dialogs on RPC and ACP.
+- Narrow a task/eval subagent's inherited skills per exact agent name with `task.agentSkills`, including project-scope-only selections, without copying bundled or plugin agent definitions (by [@wycocoyu](https://github.com/wycocoyu), closes [#22487](https://github.com/can1357/oh-my-pi/issues/22487)).
+- Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 
 ### Changed
 

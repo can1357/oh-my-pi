@@ -506,8 +506,8 @@ export interface PersistedSessionInit {
 	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
 	memory?: boolean;
 	/**
-	 * Names of the skills the subagent was given, recorded when its agent declares a `skills` allowlist; cold revival
-	 * restores exactly these instead of rediscovering every skill. Absent when the agent declares none.
+	 * Names of the skills the subagent was given, recorded when its agent's effective `skills` allowlist narrowed
+	 * them; cold revival restores exactly these instead of rediscovering every skill. Absent when it was unrestricted.
 	 */
 	skills?: string[];
 	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
