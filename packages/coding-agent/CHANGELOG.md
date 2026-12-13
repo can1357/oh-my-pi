@@ -9,6 +9,7 @@
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 - In Tern, clicking a pasted text's label (`📄 #3`) in a sent message opens the whole text in Tern's editor
 - Opt in with `wait.watchdog: true` to stop the main agent sitting in a long `wait` while you hear nothing: after 3 minutes of only waiting, the wait ends and tells the agent to act when a job has printed nothing for 5 minutes, a subagent has made no request for 5 minutes, you have heard nothing for 10 minutes, or finished results are being held back
+- Extensions can read and replace the session's phased todo list with `ctx.getTodoPhases()` and `ctx.commitTodoPhases(phases)`, which persist, refresh the HUD, and reach the selected todo backend ([#22621](https://github.com/can1357/oh-my-pi/pull/22621) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
@@ -67,8 +68,6 @@
 - Set `compat.uncachedInstructions: false` in `models.yml` for an OpenAI Responses proxy that rejects `developer` messages; GPT-6.2 and later then send system prompts in `instructions` ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
 - See each turn's time, tokens and cost under the answer that ends it in the terminal UI too (`4.0s · 3K tok · $0.02 this turn`), the same line Tern shows.
 - Pick what usage lines show with `display.usage.items`: turn time, tokens and cost under a turn's last answer (the default), and each request's time, Δ, duration, input, output, cache, time to first token, speed and cost under it. Turn them all off with `display.usage.enabled`.
-- Extensions can read and replace the session's phased todo list with `ctx.getTodoPhases()` and `ctx.commitTodoPhases(phases)`, which persist, refresh the HUD, and reach the selected todo backend.
-- Extensions can read and replace the session's phased todo list with `ctx.getTodoPhases()` and `ctx.commitTodoPhases(phases)`, which persist, refresh the HUD, and reach the selected todo backend ([#22621](https://github.com/can1357/oh-my-pi/pull/22621) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
