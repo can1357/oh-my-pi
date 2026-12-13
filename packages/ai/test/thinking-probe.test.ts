@@ -5,7 +5,7 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
-import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import { readThinkingCapability, writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -256,6 +256,45 @@ describe("unknown-dialect thinking off switch", () => {
 			expect(test.stored()).toBeUndefined();
 		},
 	);
+
+	it("applies a learned dialect to a mandatory-reasoning host's clamped request instead of the bare model", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		// A mandatory-reasoning host with an unverified dialect: the off request is clamped to the lowest
+		// ladder tier, so it goes out as an effort request. This branch must still overlay what earlier
+		// requests learned (the sibling forceReasoningOff arm does), or the clamped request loses the
+		// learned dialect and falls back to the plain shape.
+		const model = deepseekModel({
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.Medium, Effort.High],
+				requiresEffort: true,
+				dialectUnverified: true,
+			},
+		});
+		const test = harness(temp, honoring(), model);
+		writeThinkingCapability(
+			model,
+			{
+				enable: {
+					checkedAt: Date.now(),
+					format: "openrouter",
+					efforts: [Effort.Low, Effort.High],
+					observed: false,
+					attempts: [
+						{ format: "openrouter", effort: Effort.Low, accepted: true, observed: false },
+						{ format: "openrouter", effort: Effort.High, accepted: true, observed: false },
+					],
+				},
+			},
+			temp.join("models.db"),
+		);
+		expect((await test.off()).stopReason).toBe("stop");
+		// No probe traffic: the learned controls go straight onto the clamped request.
+		expect(test.probes()).toHaveLength(0);
+		const sent = test.sent();
+		expect(sent.reasoning_effort).toBeUndefined();
+		expect(nested(sent, "reasoning").effort).toBe(Effort.Low);
+	});
 
 	it("keeps a learned off switch when a later effort request learns the on controls within the known ladder", async () => {
 		await using temp = await TempDir.create("thinking-probe-");

@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- OpenAI-compatible Chat Completions keeps effort requests on `reasoning_effort` instead of the Responses-style nested `reasoning` object, including when reasoning is mandatory ([#22021](https://github.com/can1357/oh-my-pi/issues/22021))
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
@@ -82,7 +83,6 @@
 - Fixed OpenRouter Gemini dropping text that accompanies structured tool output.
 - Switching to Claude no longer replays another model’s reasoning as assistant text, preventing reasoning-extraction refusals.
 - Google, OpenAI, and Anthropic HTTP errors are clearer when the server returns HTML. omp now retries transient Cloudflare 520–524 errors, malformed Gemini responses before output begins, and connection resets in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
-- OpenAI-compatible Chat Completions keeps effort requests on `reasoning_effort` instead of the Responses-style nested `reasoning` object, including when reasoning is mandatory ([#22021](https://github.com/can1357/oh-my-pi/issues/22021))
 
 ## [19.4.9] - 2026-12-08
 
