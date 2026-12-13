@@ -338,6 +338,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
+		installLazyShellTracesInMessages(this.#messages, blobs());
 		if (!init.host) this.#closed = "never opened on its worker";
 		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();

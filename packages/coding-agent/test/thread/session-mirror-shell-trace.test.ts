@@ -3,6 +3,7 @@ import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { installLazyShellTraces } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
+import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { toWireData } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
 import { getBlobsDir, isRecord } from "@oh-my-pi/pi-utils";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -49,4 +50,28 @@ it("sends an unread shell trace across the worker mirror as its ref, and the rec
 	} finally {
 		await resumed.close();
 	}
+});
+
+it("reads the traces of the messages a worker mirror opens with", () => {
+	const store = new BlobStore(getBlobsDir());
+	const ref = store.putPackedSync(Buffer.from(JSON.stringify(trace)))!;
+	const message = {
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "bash",
+		content: [{ type: "text", text: "ok" }],
+		details: { trace: ref },
+		isError: false,
+		timestamp: 2,
+	};
+	const remote = new RemoteAgentSession({
+		key: "remote-1",
+		home: "home-1" as never,
+		agentId: "agent-1",
+		state: { isStreaming: false, runStartedAt: undefined, pendingToolCalls: [], thinkingLevel: "off" } as never,
+		messages: [message as never],
+		host: undefined,
+	});
+	const opened = remote.messages[0] as { details: { trace: unknown } };
+	expect(opened.details.trace).toEqual(trace);
 });

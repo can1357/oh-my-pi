@@ -6,7 +6,7 @@ import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, isRecord, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, isRecord, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { liveAfterGc } from "../helpers/gc";
 import { makeAssistantMessage } from "./helpers";
@@ -23,10 +23,10 @@ function traceOf(entries: readonly FileEntry[]): unknown {
 describe("bash shell trace persistence", () => {
 	let tempDir: string;
 	let sessionDir: string;
-	const originalAgentDir = getAgentDir();
-	const originalAgentEnv = process.env.PI_CODING_AGENT_DIR;
+	let restoreDirs: (() => void) | undefined;
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-shell-trace-"));
 		sessionDir = path.join(tempDir, "sessions");
 		setAgentDir(path.join(tempDir, "agent"));
@@ -34,9 +34,7 @@ describe("bash shell trace persistence", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
-		setAgentDir(originalAgentDir);
-		if (originalAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = originalAgentEnv;
+		restoreDirs?.();
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
