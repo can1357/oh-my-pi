@@ -529,6 +529,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	const runEnded = Promise.withResolvers<void>();
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
+	/** The workspace cleanup the run's `finally` chains after the executor's deferred cleanup. */
+	let lateCleanup: Promise<void> | undefined;
 	/** When the run returned; the deferred cleanup's deadline counts from here. */
 	let runEndedAt: number | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
@@ -607,16 +609,26 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				await cleanupHandle();
 			}
 		})();
-		// Session teardown has only a short grace period. Once the session has
-		// stopped, let a signal exit wait for the final capture and backend stop
-		// rather than abandoning a large sandbox when that grace period expires.
-		const unregister = postmortem.register(`isolation-release:${opts.agentId}`, () => releaseCorePromise, {
-			exitOnly: true,
-			deadlineMs: 120_000,
-			waitMessage: "Finishing isolated task cleanup",
-		});
-		void releaseCorePromise.then(unregister, unregister);
+		coverExit();
 		return releaseCorePromise;
+	};
+	let exitCovered = false;
+	/**
+	 * Session teardown has only a short grace period. Once the session has stopped, let a signal exit wait
+	 * for the final capture and backend stop rather than abandoning a large sandbox when that grace period
+	 * expires. Covers the hook's wait for the run-end phase as well as the core; registered once, by
+	 * whichever starts first, and dropped when what it covers settles.
+	 */
+	const coverExit = (): void => {
+		if (exitCovered) return;
+		exitCovered = true;
+		const unregister = postmortem.register(
+			`isolation-release:${opts.agentId}`,
+			() => hookReleasePromise ?? releaseCorePromise,
+			{ exitOnly: true, deadlineMs: 120_000, waitMessage: "Finishing isolated task cleanup" },
+		);
+		const covered = hookReleasePromise ?? releaseCorePromise;
+		void covered?.then(unregister, unregister);
 	};
 	/**
 	 * The lifecycle's `onRelease`. A release that arrives after the run returned (an adopt on a disposing
@@ -626,9 +638,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	 */
 	const releaseIsolation = (): Promise<void> => {
 		hookReleasePromise ??= (async () => {
-			if (runReturned) await runEnded.promise;
+			if (runReturned) {
+				await runEnded.promise;
+				// The run's own deferred chain is the one capture: let it finish before this hook joins it.
+				await lateCleanup?.catch(() => {});
+			}
 			await releaseCore();
 		})();
+		coverExit();
 		return hookReleasePromise;
 	};
 	const keptAlive = opts.baseOptions.keepAlive !== false;
@@ -643,11 +660,11 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		runEndedAt ??= Date.now();
 		const remaining = Math.max(0, (opts.cleanupDeadlineMs ?? LAUNCH_CLEANUP_DEADLINE_MS) - (Date.now() - runEndedAt));
 		const outcome = Promise.withResolvers<boolean>();
-		const timer = setTimeout(() => outcome.resolve(false), remaining);
-		timer.unref?.();
 		const signal = opts.baseOptions.signal;
 		// An aborted run does not wait: its caller is stopping, so the result must not sit out the deadline.
 		if (signal?.aborted) return false;
+		const timer = setTimeout(() => outcome.resolve(false), remaining);
+		timer.unref?.();
 		const onAbort = () => outcome.resolve(false);
 		signal?.addEventListener("abort", onAbort, { once: true });
 		pending.then(() => outcome.resolve(true), outcome.reject);
@@ -878,8 +895,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	} catch (err) {
 		return await captureFailedRun(opts.buildFailureResult(err));
 	} finally {
-		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
-		let lateCleanup: Promise<void> | undefined;
 		try {
 			// A live adoption leaves cleanup to the lifecycle hook. Without one the hook
 			// may not have started yet (an adopt during a dispose releases at once) or

@@ -455,9 +455,17 @@ describe("isolated agent release", () => {
 		const holderGate = Promise.withResolvers<void>();
 		const commitGate = Promise.withResolvers<void>();
 		let disposing: Promise<void> | undefined;
+		const hookEntered = Promise.withResolvers<void>();
 		const t = await setupKeptAlive("SucceededWhileDisposing", {
 			commitGate: commitGate.promise,
-			body: async (options, result) => {
+			body: async (runOptions, result) => {
+				const options: ExecutorOptions = {
+					...runOptions,
+					onRelease: async () => {
+						hookEntered.resolve();
+						await runOptions.onRelease?.();
+					},
+				};
 				// A manager that is already tearing down releases an adoption at once, and the release
 				// reaches the hook only after the session's dispose finished.
 				const holder = lifecycleSession();
@@ -478,9 +486,7 @@ describe("isolated agent release", () => {
 		await t.commitStarted;
 		disposeGate.resolve();
 		// The release now runs its hook while the run-end commit is still held.
-		const turn = Promise.withResolvers<void>();
-		setImmediate(turn.resolve);
-		await turn.promise;
+		await hookEntered.promise;
 		commitGate.resolve();
 		const result = await running;
 		holderGate.resolve();
@@ -543,6 +549,20 @@ describe("isolated agent release", () => {
 		expect(result.error).toBeUndefined();
 		expect(result.branchName).toBe("omp/task/PendingCleanupPreAbortedAdopted");
 		expect(await fs.readdir(t.slot)).toEqual(["merged"]);
+		await AgentLifecycleManager.global().release("PendingCleanupPreAbortedAdopted");
+	});
+
+	it("registers the signal-exit wait while a release hook still waits for the run-end capture", async () => {
+		const commitGate = Promise.withResolvers<void>();
+		const registrations = vi.spyOn(postmortem, "register");
+		const t = await setupKeptAlive("HookWaitsForRunEnd", { commitGate: commitGate.promise });
+		const running = t.run();
+		await t.commitStarted;
+		const hooked = t.hook()?.();
+		expect(registrations.mock.calls.some(([id]) => id === "isolation-release:HookWaitsForRunEnd")).toBe(true);
+		commitGate.resolve();
+		await running;
+		await hooked;
 	});
 
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
