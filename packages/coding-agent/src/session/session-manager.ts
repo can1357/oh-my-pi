@@ -1086,6 +1086,7 @@ interface OwnedSessionClaim {
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
+	explicitSessionDir: boolean;
 	sessionStorageDirs: readonly string[];
 	sessionId: string;
 	sessionName: string | undefined;
@@ -1295,6 +1296,12 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
+	/**
+	 * Whether `#sessionDir` is a storage directory a caller chose (`--session-dir`, an `open`/`forkFrom`/
+	 * `continueRecent`/`persistCopy`/`moveTo`/`newSession` argument) rather than a per-project bucket this
+	 * manager computed or inherited from a file's location. A fallback re-anchor keeps only a chosen directory.
+	 */
+	#explicitSessionDir = false;
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
 	#sessionStorageDirs: readonly string[];
@@ -2714,6 +2721,7 @@ export class SessionManager {
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
+			this.#explicitSessionDir = true;
 			this.#storage.ensureDirSync(this.#sessionDir);
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
@@ -2956,6 +2964,7 @@ export class SessionManager {
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
+			explicitSessionDir: this.#explicitSessionDir,
 			sessionStorageDirs: this.#sessionStorageDirs,
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
@@ -3007,6 +3016,7 @@ export class SessionManager {
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
+		this.#explicitSessionDir = snapshot.explicitSessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
@@ -3270,7 +3280,10 @@ export class SessionManager {
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
 		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
+			// Another file's folder is not a caller's choice, unless it is the chosen folder itself.
+			const fileDir = path.dirname(resolvedSessionFile);
+			if (fileDir !== this.#sessionDir) this.#explicitSessionDir = false;
+			this.#sessionDir = fileDir;
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
@@ -3513,7 +3526,10 @@ export class SessionManager {
 			(!resolvedTargetDir || resolvedTargetDir === path.resolve(this.#sessionDir)) &&
 			(!expectedSessionFile || path.resolve(this.#sessionFile!) === path.resolve(expectedSessionFile))
 		) {
-			if (resolvedTargetDir) this.#rememberSessionStorageDir(resolvedTargetDir);
+			if (resolvedTargetDir) {
+				this.#explicitSessionDir = true;
+				this.#rememberSessionStorageDir(resolvedTargetDir);
+			}
 			return;
 		}
 
@@ -3685,6 +3701,8 @@ export class SessionManager {
 
 			this.#cwd = resolvedCwd;
 			this.#sessionDir = nextSessionDir;
+			// A move into a named directory is a caller's choice; otherwise it lands in a managed bucket.
+			this.#explicitSessionDir = resolvedTargetDir !== undefined;
 			this.#rememberSessionStorageDir(nextSessionDir);
 			this.#header.cwd = resolvedCwd;
 			// The stash is scoped to the conversation's pre-move state: a completed
@@ -3761,6 +3779,7 @@ export class SessionManager {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
+		manager.#explicitSessionDir = options?.sessionDir !== undefined;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
 		manager.#sessionName = this.#sessionName;
@@ -4138,7 +4157,11 @@ export class SessionManager {
 		if (!recordedCwd) return;
 		this.#updateOwner(this.#sessionFile, path.resolve(recordedCwd), this.#additionalDirectories);
 		this.#cwd = path.resolve(recordedCwd);
-		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
+		if (this.#sessionFile) {
+			const fileDir = path.dirname(this.#sessionFile);
+			if (fileDir !== this.#sessionDir) this.#explicitSessionDir = false;
+			this.#sessionDir = fileDir;
+		}
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#notifyLocationListeners();
@@ -4149,16 +4172,13 @@ export class SessionManager {
 	 * The fallback flag keeps the transcript at its recorded path (stale
 	 * bucket) while runtime cwd is the launch dir; only a true relocation
 	 * should recompute sessionDir. Workspace-dir mutations must not clear
-	 * it early. A storage directory designated outside the per-project buckets
-	 * (an explicit `--session-dir`) is not a stale bucket: new files stay
-	 * there. Another project's bucket is stale even when this manager wrote to it.
+	 * it early. A directory a caller chose (`--session-dir`) is not a stale
+	 * bucket: new files stay there. Any other directory is a per-project bucket
+	 * and is recomputed for the runtime cwd.
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			const keep =
-				this.#sessionStorageDirs.includes(this.#sessionDir) &&
-				path.dirname(this.#sessionDir) !== path.resolve(getSessionsDir());
-			if (!keep) this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
+			if (!this.#explicitSessionDir) this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
 			this.#fallbackRuntimeOnly = false;
 		}
 	}
@@ -5599,6 +5619,7 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
+		manager.#explicitSessionDir = sessionDir !== undefined;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 
 		// A missing source must fail instead of forking an empty parentless session:
@@ -5787,6 +5808,7 @@ export class SessionManager {
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
+		manager.#explicitSessionDir = sessionDir !== undefined;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
 		// yields, so re-read after it and adopt only the fresh snapshot. A
@@ -5932,6 +5954,7 @@ export class SessionManager {
 				(!sessionDir || pathIsWithin(dir, path.dirname(breadcrumb.sessionFile)))
 			) {
 				const manager = new SessionManager(cwd, dir, true, storage);
+				manager.#explicitSessionDir = sessionDir !== undefined;
 				manager.#resetToNewSession();
 				return manager;
 			}
@@ -6047,6 +6070,7 @@ export class SessionManager {
 		}
 
 		const manager = new SessionManager(cwd, dir, true, storage);
+		manager.#explicitSessionDir = sessionDir !== undefined;
 		if (resumed) await manager.setSessionFile(resumed);
 		else manager.#resetToNewSession();
 		return manager;

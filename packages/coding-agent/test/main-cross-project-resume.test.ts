@@ -144,35 +144,90 @@ it.each([
 	}
 });
 
-it.each([
+const PIN_CASES = [
 	["stays in an explicit --session-dir", "explicit"],
+	["stays in an explicit --session-dir under the sessions root", "explicit-under-root"],
 	["leaves the recorded project's directory for --cwd's session directory", "opened"],
 	// A session another machine took over opens as a copy filed in the recorded project's own session directory.
 	["leaves the recorded project's session directory for --cwd's", "copied"],
-] as const)("a fork after the --cwd pin %s", async (_name, source) => {
-	const root = await tempRoot("omp-xproj-pin-fork-");
-	const recordedProject = path.join(root, "recorded");
-	const pinnedProject = path.join(root, "pinned");
-	const sessionDir = path.join(root, "sessions");
-	await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject), fsp.mkdir(sessionDir)]);
+	// An SDK host with its own agent dir files sessions in `<its root>/<bucket>`, which is no caller-chosen directory.
+	["leaves a created session's bucket under another sessions root for --cwd's", "created-custom-root"],
+] as const;
+
+async function openForPinTest(
+	source: (typeof PIN_CASES)[number][1],
+	root: string,
+	recordedProject: string,
+): Promise<{ manager: SessionManager; expectedDir: string | undefined }> {
+	if (source === "created-custom-root") {
+		const customRoot = path.join(root, "agent-sessions");
+		const bucket = path.join(customRoot, path.basename(SessionManager.getDefaultSessionDir(recordedProject)));
+		return {
+			manager: SessionManager.create(recordedProject, bucket),
+			expectedDir: undefined,
+		};
+	}
 	const session = await mockGlobalMatch(recordedProject);
-	const file = source === "explicit" ? path.join(sessionDir, path.basename(session.path)) : session.path;
-	if (source === "explicit") await fsp.rename(session.path, file);
-	const manager =
-		source === "copied"
-			? await SessionManager.forkFrom(file, recordedProject)
-			: await SessionManager.open(file, source === "explicit" ? sessionDir : undefined);
-	try {
+	if (source === "copied") {
+		return {
+			manager: await SessionManager.forkFrom(session.path, recordedProject),
+			expectedDir: undefined,
+		};
+	}
+	if (source === "opened")
+		return {
+			manager: await SessionManager.open(session.path),
+			expectedDir: undefined,
+		};
+	const sessionDir =
+		source === "explicit"
+			? path.join(root, "sessions")
+			: path.join(dirsModule.getSessionsDir(), `review-${path.basename(root)}`);
+	await fsp.mkdir(sessionDir, { recursive: true });
+	const file = path.join(sessionDir, path.basename(session.path));
+	await fsp.rename(session.path, file);
+	return {
+		manager: await SessionManager.open(file, sessionDir),
+		expectedDir: sessionDir,
+	};
+}
+
+describe.each(PIN_CASES)("after the --cwd pin a session that %s", (_name, source) => {
+	async function pinned() {
+		const root = await tempRoot("omp-xproj-pin-fork-");
+		const recordedProject = path.join(root, "recorded");
+		const pinnedProject = path.join(root, "pinned");
+		await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject)]);
+		const { manager, expectedDir } = await openForPinTest(source, root, recordedProject);
 		// The pin `runRootCommand` applies when the open landed outside an explicit --cwd.
 		manager.setCwdWithoutRelocation(pinnedProject);
-		const forked = await manager.fork();
-		if (!forked) throw new Error("expected a forked session file");
-		expect(path.dirname(forked.newSessionFile)).toBe(
-			source === "explicit" ? sessionDir : SessionManager.getDefaultSessionDir(pinnedProject),
-		);
-	} finally {
-		await manager.close();
+		return { manager, pinnedProject, expectedDir };
 	}
+
+	it("files a fork where the pin's rules put it", async () => {
+		const { manager, pinnedProject, expectedDir } = await pinned();
+		try {
+			const forked = await manager.fork();
+			if (!forked) throw new Error("expected a forked session file");
+			expect(path.dirname(forked.newSessionFile)).toBe(
+				expectedDir ?? SessionManager.getDefaultSessionDir(pinnedProject),
+			);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("files /new where the pin's rules put it", async () => {
+		const { manager, pinnedProject, expectedDir } = await pinned();
+		try {
+			await manager.newSession();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("expected a session file path");
+			expect(path.dirname(file)).toBe(expectedDir ?? SessionManager.getDefaultSessionDir(pinnedProject));
+		} finally {
+			await manager.close();
+		}
+	});
 });
 
 describe("runRootCommand — cross-project --resume", () => {
