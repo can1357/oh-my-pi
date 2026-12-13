@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import * as ai from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, getAgentDbPath, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { runUsageCommand, type UsageCommandArgs } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -200,6 +200,26 @@ describe("omp usage check", () => {
 			"  unknown  [chat: skip] id=  1 api_key (api key) — no usage probe configured for provider openai; chat: provider openai is configured with its own endpoint; chat probe skipped",
 		]);
 		expect(exitCode).toBe(0);
+	});
+
+	it("names this machine's store beside the broker when a broker view includes local rows", async () => {
+		const saved = [process.env.OMP_AUTH_BROKER_URL, process.env.OMP_AUTH_BROKER_TOKEN];
+		process.env.OMP_AUTH_BROKER_URL = "http://127.0.0.1:9";
+		process.env.OMP_AUTH_BROKER_TOKEN = "stub-broker-token";
+		try {
+			const { text } = await check(async storage => {
+				vi.spyOn(storage.health, "check").mockResolvedValue([
+					{ id: 4, provider: "anthropic", type: "oauth", ok: true, email: "broker@example.test" },
+					{ id: -2, provider: "cursor", type: "oauth", ok: null, email: "local@example.test" },
+				]);
+			});
+			expect(text.split("\n")[0]).toBe(`broker: http://127.0.0.1:9; local store (ids < 0): ${getAgentDbPath()}`);
+		} finally {
+			if (saved[0] === undefined) delete process.env.OMP_AUTH_BROKER_URL;
+			else process.env.OMP_AUTH_BROKER_URL = saved[0];
+			if (saved[1] === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN;
+			else process.env.OMP_AUTH_BROKER_TOKEN = saved[1];
+		}
 	});
 
 	it("--json prints every result and exits 1 when one fails", async () => {

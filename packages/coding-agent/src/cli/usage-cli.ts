@@ -1418,7 +1418,9 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 /**
  * `omp usage check`: probe every active credential `omp usage` reads, as
  * `omp auth-gateway check` does for a broker's, without requiring a broker.
- * Disables, deletes and reorders nothing; providers in `disabledProviders` are not probed.
+ * Disables, deletes and reorders nothing; an expired OAuth token is refreshed
+ * and the rotated token saved, as `omp usage` does. Providers in
+ * `disabledProviders` are not probed.
  */
 async function runUsageCheckCommand(
 	cmd: UsageCommandArgs,
@@ -1463,7 +1465,13 @@ async function runUsageCheckCommand(
 		return;
 	}
 	const broker = await resolveAuthBrokerConfig();
-	writeCredentialHealthReport(broker ? `broker: ${broker.url}` : `store: ${getAgentDbPath()}`, results, strict);
+	// With a broker, device-bound and held-local logins still come from this machine's store; their ids are negative.
+	const heading = !broker
+		? `store: ${getAgentDbPath()}`
+		: results.some(row => row.id < 0)
+			? `broker: ${broker.url}; local store (ids < 0): ${getAgentDbPath()}`
+			: `broker: ${broker.url}`;
+	writeCredentialHealthReport(heading, results, strict);
 }
 
 /** The configured auth broker's client, or undefined when this machine reads its own store. */
