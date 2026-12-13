@@ -13,6 +13,74 @@ function renderMarkdown(source: string): Element {
 }
 
 describe("HTML export Markdown", () => {
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	};
+	const imageSrc = `data:image/png;base64,${image.data}`;
+
+	function renderMixedRows(attachment: typeof image): Element[] {
+		const content = [{ type: "text", text: "**Review** this diagram" }, attachment];
+		const user = messageEntry("user", null, { role: "user", content });
+		const skill = {
+			type: "custom_message",
+			customType: "skill-prompt",
+			id: "skill",
+			parentId: user.id,
+			timestamp: user.timestamp,
+			display: true,
+			content,
+		};
+		const { document } = renderExportViewer([user, skill], skill.id);
+		return [user.id, skill.id].map(id => document.getElementById(`entry-${id}`)!);
+	}
+
+	test("renders attached images above Markdown in user messages and skill prompts", () => {
+		for (const row of renderMixedRows(image)) {
+			const markdown = row.querySelector(".message-images ~ .markdown-content");
+			expect(markdown?.textContent?.trim()).toBe("Review this diagram");
+			expect(markdown?.querySelector("strong")?.textContent).toBe("Review");
+			expect(Array.from(row.querySelectorAll("img"), img => img.getAttribute("src"))).toEqual([imageSrc]);
+		}
+	});
+
+	test("keeps quotes and ampersands in an image source inside the src attribute", () => {
+		const attachment = { ...image, data: '"A&amp;B"' };
+		for (const row of renderMixedRows(attachment)) {
+			const img = row.querySelector(".message-images > img")!;
+			expect(row.querySelectorAll("img")).toHaveLength(1);
+			expect(img.parentElement!.childNodes).toHaveLength(1);
+			expect(Array.from(img.attributes, attr => attr.name).sort()).toEqual(["class", "src"]);
+			expect(img.getAttribute("src")).toBe(`data:${attachment.mimeType};base64,${attachment.data}`);
+		}
+	});
+
+	test("renders image-only and text-only custom messages without exposing hidden entries", () => {
+		const note = { type: "custom_message", customType: "note", display: true, timestamp: "2026-01-01T00:00:00Z" };
+		const entries = [
+			{ ...note, id: "image", parentId: null, content: [image] },
+			{ ...note, id: "hidden", parentId: "image", display: false, content: [image] },
+			{
+				...note,
+				id: "text",
+				parentId: "hidden",
+				content: [
+					{ type: "text", text: "## Notes" },
+					{ type: "text", text: "Second block" },
+				],
+			},
+			{ ...note, id: "string", parentId: "text", content: "*Done*" },
+		];
+		const { document } = renderExportViewer(entries, "string");
+		expect(document.querySelector("#entry-image img")?.getAttribute("src")).toBe(imageSrc);
+		expect(document.getElementById("entry-image")?.textContent).not.toContain(image.data);
+		expect(document.getElementById("entry-hidden")).toBeNull();
+		expect(document.querySelector("#entry-text h2")?.textContent).toBe("Notes");
+		expect(document.querySelector("#entry-text p")?.textContent).toBe("Second block");
+		expect(document.querySelector("#entry-string em")?.textContent).toBe("Done");
+	});
+
 	test("relabels stored compactions, handoffs and legacy idle markers in both the tree and transcript", () => {
 		const details = { method: "spotlight", trigger: "cold-resume", tokensBefore: 900, tokensAfter: 500 };
 		const timestamp = "2026-01-01T00:00:00.000Z";

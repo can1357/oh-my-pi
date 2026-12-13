@@ -6,7 +6,7 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import { stripRetryAfterHint } from "../utils/retry-after";
+import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
 import { AbortError, callerAbortReason, isBareAbortReason } from "./abort";
 import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
@@ -38,10 +38,10 @@ export interface FinalizeResult {
 	status: number | undefined;
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
-	/** User-facing message: a local or caller abort reason, generic text for a bare caller abort, else from {@link formatMessage}. */
 	/**
-	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
-	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
+	 * User-facing message: a local abort reason, else the caller's abort reason, generic text for a bare caller
+	 * abort, else from {@link formatMessage}. Never blank: an error that formats to nothing is described by
+	 * {@link describeBlankError}.
 	 */
 	message: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
@@ -178,9 +178,21 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 			id = errorId;
 		}
 	}
+	let finalId = blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id;
+	// A server or gateway that answered `x-should-retry: false` already ruled out
+	// replaying this transient failure: spend the model's retry budget so turn
+	// recovery walks the fallback chain instead (#22735). Usage limits stay with
+	// credential rotation, which sends a different request.
+	if (
+		is(finalId, Flag.Transient) &&
+		!is(finalId, Flag.UsageLimit) &&
+		getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false
+	) {
+		finalId = addFlag(finalId, Flag.RetriesExhausted);
+	}
 
 	return {
-		id: blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id,
+		id: finalId,
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,

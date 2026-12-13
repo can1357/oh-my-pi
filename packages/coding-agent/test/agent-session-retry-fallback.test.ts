@@ -297,6 +297,19 @@ function finalizeAnthropic429(message: string): () => Promise<AIError.FinalizeRe
 		});
 }
 
+/** Finalize an Anthropic-wire 503 whose gateway vetoed retries with `x-should-retry: false` (#22735). */
+function finalizeVetoed503(message: string): () => Promise<AIError.FinalizeResult> {
+	return () =>
+		AIError.finalize(
+			new AIError.AnthropicApiError(
+				503,
+				`503 {"type":"error","error":{"type":"api_error","message":"${message}"}}`,
+				new Headers({ "x-should-retry": "false" }),
+			),
+			{ api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
+		);
+}
+
 /** A `cyber` classifier refusal declining with `explanation`. */
 function cyberRefusal(explanation = "Declined.", fields: Partial<MockResponse> = {}): MockResponse {
 	return {
@@ -2129,6 +2142,12 @@ describe("AgentSession retry fallback", () => {
 			failure: OVERLOADED_THROW,
 			settings: { "retry.maxRetries": 1 },
 			attempts: 2,
+		},
+		// The gateway already ruled out a replay; its verdict spends the same-model budget at once.
+		{
+			name: "a 503 its gateway marked x-should-retry: false",
+			failure: finalizeVetoed503("upstream unavailable"),
+			attempts: 1,
 		},
 		// The model itself is throttled: with retry.rateLimitWalksChain on, the chain is walked at once.
 		{
