@@ -2290,6 +2290,10 @@ mod tests {
 		// of it has none of its own; `git commit` below needs one.
 		git(&worktree, &["config", "user.name", "t"]);
 		git(&worktree, &["config", "user.email", "t@t"]);
+		// Cloning drops the fixture's local signing pin, and the test helper
+		// only clears the environment overrides: a developer's own config
+		// would otherwise make that `git commit` need a key.
+		git(&worktree, &["config", "commit.gpgSign", "false"]);
 		std::fs::write(worktree.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) =
 			guarded(&worktree, "PI_GIT_GUARD_OVNFS=ovnfs git checkout tracked.txt").await;
