@@ -8,11 +8,11 @@
 
 ### Changed
 
-- Hashline edits accept `PUT N:` and `CUT N` for single lines even with constrained decoding. Successful replies skip already-seen, unshifted context. Oversized retry excerpts now point to the needed range instead of repeating it.
+- Hashline edits accept `PUT N:` and `CUT N` for single lines even with constrained decoding. Successful replies skip already-seen, unshifted context. Oversized retry excerpts now point to the needed range instead of repeating it. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 
 ### Fixed
 
-- A Hashline preview no longer marks lines as read before the model sees them.
+- A Hashline preview no longer marks lines as read before the model sees them. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
