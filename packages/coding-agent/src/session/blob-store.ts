@@ -347,7 +347,8 @@ function readRestoredExtents(pack: string): RestoredExtents | undefined {
 				return cached;
 			}
 		}
-		const text = fs.readFileSync(sidecar, "utf8");
+		// The same descriptor the size came from, so content and size describe one file.
+		const text = fs.readFileSync(fd, "utf8");
 		const parsed = {
 			extents: [],
 			keys: new Set<string>(),

@@ -303,7 +303,7 @@ describe("blob packs", () => {
 			for (const ref of refs) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
 			const reads = vi.spyOn(fs, "readFileSync");
 			for (const ref of refs) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
-			const sidecarReads = reads.mock.calls.filter(([file]) => String(file).endsWith(".restored")).length;
+			const sidecarReads = reads.mock.calls.length;
 			expect(sidecarReads).toBeLessThanOrEqual(1);
 		} finally {
 			vi.restoreAllMocks();
@@ -321,7 +321,7 @@ describe("blob packs", () => {
 			target.restorePackFrameSync(refs.at(-1)!, source.getPackFrameSync(refs.at(-1)!)!);
 			const reads = vi.spyOn(fs, "readFileSync");
 			for (const ref of refs.slice(0, -1)) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
-			const sidecarReads = reads.mock.calls.filter(([file]) => String(file).endsWith(".restored")).length;
+			const sidecarReads = reads.mock.calls.length;
 			expect(sidecarReads).toBeLessThanOrEqual(1);
 			for (const [i, ref] of refs.entries()) expect(target.getPackedSync(ref)?.toString()).toBe(`record ${i}`);
 		} finally {
