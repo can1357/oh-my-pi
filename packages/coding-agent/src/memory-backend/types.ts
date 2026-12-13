@@ -137,7 +137,7 @@ export interface MemoryBackend {
 		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
 
-	/** Wipe all persisted state for this backend (slash `/memory clear`). */
+	/** Wipe all persisted state for this backend (slash `/memory clear`); rejects when any of it could not be removed. */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;
 
 	/** Force consolidation/retain to happen now (slash `/memory enqueue`). */

@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -201,13 +201,19 @@ export const mnemopiBackend: MemoryBackend = {
 		// taskDepth > 0). resetMemoryForTests is re-exported identically from core.
 		requireMnemopiCore().resetMemoryForTests();
 		await Bun.sleep(0);
-		await removeDbFiles(getMnemopiScopedDbPaths(config));
-		if (!session?.sessionId || previous?.aliasOf || cfgMemoryBackend.get(session.settings) !== "mnemopi") return;
-		try {
-			await Promise.all([loadMnemopi(), loadMnemopiCore()]);
-			await installMnemopiState(session, config);
-		} catch (error) {
-			logger.warn("Mnemopi: clear rehydrate failed; memory backend inert.", { error: String(error) });
+		const failures = await removeDbFiles(getMnemopiScopedDbPaths(config));
+		if (session?.sessionId && !previous?.aliasOf && cfgMemoryBackend.get(session.settings) === "mnemopi") {
+			try {
+				await Promise.all([loadMnemopi(), loadMnemopiCore()]);
+				await installMnemopiState(session, config);
+			} catch (error) {
+				logger.warn("Mnemopi: clear rehydrate failed; memory backend inert.", { error: String(error) });
+			}
+		}
+		if (failures.length > 0) {
+			throw new Error(
+				`Could not remove memory files ${failures.join(", ")}; close other omp sessions using these memory banks and retry.`,
+			);
 		}
 	},
 
@@ -725,27 +731,28 @@ function getMnemopiSessionStateFromParent(options: MemoryBackendStartOptions): M
 }
 
 /**
- * Best-effort removal of a SQLite DB file and its WAL/SHM sidecars.
+ * Removes SQLite DB files and their WAL/SHM sidecars, returning `path (code)` for each file that stayed.
  *
  * Windows keeps `-wal`/`-shm` busy briefly after the DB handle closes, so a
- * single `rm` races with EBUSY/EPERM. Retry a handful of times before giving
- * up; `force: true` already makes "missing" a non-error.
+ * single `rm` races with EBUSY/EPERM; each file is retried before it counts as
+ * failed. A file still failing after that is held by another process (e.g. a
+ * second omp session on the same bank). Missing files are not failures.
  */
-async function removeDbFiles(dbPaths: readonly string[]): Promise<void> {
+async function removeDbFiles(dbPaths: readonly string[]): Promise<string[]> {
+	const failures: string[] = [];
 	for (const dbPath of dbPaths) {
 		for (const suffix of ["", "-wal", "-shm"]) {
-			await removeWithRetries(`${dbPath}${suffix}`).catch(error => {
-				// `force: true` already makes ENOENT a non-error; anything else
-				// after the full retry window means the DB is genuinely locked and
-				// the user's "Memory cleared" message would be misleading. Log so
-				// the failure is diagnosable without blocking the clear flow.
-				const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-				if (code !== "ENOENT") {
-					logger.warn("Mnemopi: failed to remove DB file after retries", { path: `${dbPath}${suffix}`, code });
-				}
-			});
+			const target = `${dbPath}${suffix}`;
+			try {
+				await removeWithRetries(target);
+			} catch (error) {
+				const code =
+					typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unknown";
+				failures.push(`${shortenPath(target)} (${code})`);
+			}
 		}
 	}
+	return failures;
 }
 
 const kRemoveRetries = 40;
@@ -755,7 +762,7 @@ const kRetryableRemoveErrorCodes = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
 async function removeWithRetries(target: string): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
 		try {
-			await rm(target, { force: true });
+			await fs.rm(target, { force: true });
 			return;
 		} catch (err) {
 			const retryable =

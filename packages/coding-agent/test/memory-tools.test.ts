@@ -27,6 +27,7 @@ import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -1015,6 +1016,34 @@ describe("Mnemopi backend lifecycle", () => {
 		registeredMnemopiState = getMnemopiSessionState(state.session);
 		expect(registeredMnemopiState).toBeDefined();
 		expect(listeners.size).toBe(1);
+	});
+
+	it("clear() rejects naming DB files it could not remove, after rehydrating the session (#22755)", async () => {
+		const config = taggedConfig();
+		const state = registerMnemopiState(config, { cwd: ALPHA });
+		await state.rememberInScope("locked clear marker", NOTE);
+		const blocked = new Set(getMnemopiScopedDbPaths(config));
+		const denied = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+		const realRm = fs.rm;
+		const rm = vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			if (typeof target === "string" && blocked.has(target)) throw denied;
+			return realRm(target, options);
+		});
+		const failure = await mnemopiBackend
+			.clear(tmp.path(), ALPHA, state.session)
+			.finally(() => rm.mockRestore())
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		registeredMnemopiState = getMnemopiSessionState(state.session);
+
+		expect(failure).toBeInstanceOf(Error);
+		for (const dbFile of blocked) expect(String(failure)).toContain(`${shortenPath(dbFile)} (EACCES)`);
+		expect(registeredMnemopiState).toBeDefined();
+		expect(registeredMnemopiState).not.toBe(state);
+		const remaining = await registeredMnemopiState!.recallResultsScoped("locked clear marker");
+		expect(remaining.some(hit => String(hit.content).includes("locked clear marker"))).toBe(true);
 	});
 
 	it("exposes status, search, and stated, credential-redacted saves; reports aborts and failed saves", async () => {

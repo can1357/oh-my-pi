@@ -402,7 +402,11 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		}
 		case "clear":
 		case "reset":
-			await backend.clear(agentDir, cwd, session);
+			try {
+				await backend.clear(agentDir, cwd, session);
+			} catch (err) {
+				return usage(`Memory clear failed: ${errorMessage(err)}`, runtime);
+			}
 			await session.refreshBaseSystemPrompt();
 			await runtime.output("Memory cleared.");
 			return;
