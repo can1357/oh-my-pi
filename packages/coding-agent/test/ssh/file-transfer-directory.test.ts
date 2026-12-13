@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { ShellFsFileType } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { Process, ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { type ChildProcess, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import { listRemoteDir } from "../../src/ssh/file-transfer";
+import { quotePosixArgument } from "../../src/utils/shell-quote";
 import { fakeSshTransport } from "../helpers/fake-ssh-transport";
+import { rejectionOf } from "../helpers/rejection";
 
 const target = { name: "directory-fixture", host: "fixture" };
 
@@ -13,7 +15,7 @@ const target = { name: "directory-fixture", host: "fixture" };
 describe.skipIf(process.platform === "win32")("SSH structured directory transport", () => {
 	let dir: TempDir;
 	let fixture: string;
-	let onSpawn: (() => void) | undefined;
+	let onSpawn: ((child: ChildProcess) => void) | undefined;
 
 	beforeEach(() => {
 		dir = TempDir.createSync("ssh-directory-");
@@ -21,7 +23,7 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 		onSpawn = undefined;
 		fakeSshTransport(
 			() => fixture,
-			() => onSpawn?.(),
+			child => onSpawn?.(child),
 		);
 	});
 
@@ -64,5 +66,45 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 		vi.spyOn(connectionManager, "buildRemoteCommand").mockResolvedValue(["--fixture", "sleep 30"]);
 		onSpawn = () => controller.abort(new Error("directory transfer cancelled"));
 		await expect(listRemoteDir(target, fixture, { signal: controller.signal })).rejects.toThrow(/cancel|abort/i);
+	});
+
+	it("rejects an aborted directory transfer while an orphaned descendant holds stdout open", async () => {
+		const controller = new AbortController();
+		const cancelled = new Error("directory transfer cancelled");
+		const pidFile = path.join(fixture, "stdout-holder.pid");
+		const spawned = Promise.withResolvers<ChildProcess>();
+		onSpawn = spawned.resolve;
+		vi.spyOn(connectionManager, "buildRemoteCommand").mockResolvedValue([
+			"--fixture",
+			`printf 'file\\000partial.txt\\000'; sleep 30 2>/dev/null & echo $! > ${quotePosixArgument(pidFile)}`,
+		]);
+		const outcome = listRemoteDir(target, fixture, { signal: controller.signal });
+		void outcome.catch(() => {});
+		let descendant: Process | null = null;
+		try {
+			const child = await spawned.promise;
+			const exitCode = await child.exited;
+			descendant = Process.fromPid(Number.parseInt(await Bun.file(pidFile).text(), 10));
+			if (!descendant) throw new Error("The fixture must expose its stdout-holding descendant");
+			expect(exitCode).toBe(0);
+
+			// After root exit, tree termination cannot reach the reparented stdout holder.
+			controller.abort(cancelled);
+			// A real deadline: the read waits on a kernel pipe, which fake timers cannot advance.
+			const error = await withTimeout(
+				rejectionOf(outcome),
+				2_000,
+				"The directory transfer ignored the abort for 2 s while stdout stayed open",
+			);
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).name).toBe("AbortError");
+			expect((error as Error).message).toContain(cancelled.message);
+		} finally {
+			if (descendant) {
+				descendant.killTree(9);
+				await descendant.waitForExit();
+				await outcome.catch(() => {});
+			}
+		}
 	});
 });

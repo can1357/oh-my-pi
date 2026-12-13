@@ -1,11 +1,14 @@
 import { vi } from "bun:test";
-import { ptree } from "@oh-my-pi/pi-utils";
+import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import type { SSHConnectionTarget } from "../../src/ssh/connection-manager";
 import { quotePosixArgument } from "../../src/utils/shell-quote";
 
 /** Execute production POSIX snippets locally, without an SSH connection or global environment changes. */
-export function fakeSshTransport(home: (target: SSHConnectionTarget) => string, onSpawn?: () => void) {
+export function fakeSshTransport(
+	home: (target: SSHConnectionTarget) => string,
+	onSpawn?: (child: ChildProcess) => void,
+) {
 	const commands: Array<{ target: SSHConnectionTarget; command: string }> = [];
 	vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
 	vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({
@@ -23,7 +26,7 @@ export function fakeSshTransport(home: (target: SSHConnectionTarget) => string, 
 	vi.spyOn(ptree, "spawn").mockImplementation((command, options) => {
 		if (command[0] === "ssh" && command[1] === "--fixture") {
 			const child = spawn(["sh", "-c", command[2]], options);
-			onSpawn?.();
+			onSpawn?.(child);
 			return child;
 		}
 		return spawn(command, options);

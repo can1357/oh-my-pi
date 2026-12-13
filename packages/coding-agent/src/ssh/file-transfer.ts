@@ -8,6 +8,7 @@
  */
 import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { ConcatSink, ptree } from "@oh-my-pi/pi-utils";
+import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { buildRemoteCommand, ensureConnection, ensureHostInfo, type SSHConnectionTarget } from "./connection-manager";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { wrapInPosixShell } from "./utils";
@@ -383,12 +384,21 @@ export async function listRemoteDir(
 	const script =
 		`cd ${quotePosixArgument(remotePath)} && ` +
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +\n`;
+	// The listing reads stdout itself, outside the child's tracked readers, so the abort must end that read too: a
+	// remote descendant can hold stdout open after the root exits, where killing the tree no longer reaches it.
+	const signal = ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+	// `timeoutMs: 0` adds no second timer: the deadline is already in `signal`.
 	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
 	// fish and csh parse differently from POSIX shells.
-	using child = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
+	using child = await spawnSshCommand(
+		target,
+		`${shell} -s`,
+		{ signal, timeoutMs: 0 },
+		new TextEncoder().encode(script),
+	);
 	const buffer = new ConcatSink();
 	let size = 0;
-	for await (const chunk of child.proc.stdout) {
+	for await (const chunk of abortableSource(child.proc.stdout, signal)) {
 		size += chunk.length;
 		if (size > DIRECTORY_MAX_BYTES) {
 			throw new Error("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope");
