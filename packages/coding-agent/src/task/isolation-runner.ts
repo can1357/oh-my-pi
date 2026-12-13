@@ -658,14 +658,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
 			onCleanupDeferred: completion => {
-				// From a worker the completion crosses the RPC link and rejects when the link closes; a run's
-				// capture and cleanup still follow it.
-				deferredCleanup = completion.catch(err => {
-					logger.warn("Isolated run deferred cleanup failed", {
-						agentId: opts.agentId,
-						error: err instanceof Error ? err.message : String(err),
-					});
-				});
+				deferredCleanup = completion;
 				opts.baseOptions.onCleanupDeferred?.(completion);
 			},
 			// One-shot runs get `releaseBase` (never touches the worktree): their

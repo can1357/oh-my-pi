@@ -15,6 +15,7 @@
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -138,6 +139,20 @@ export async function runSubprocessPlaced(
 		if (placed.worker) {
 			const bridged = bridgeIntegrationOptions(options);
 			bridged.sessionStorage = undefined;
+			// A worker's deferred cleanup arrives as an RPC import, which rejects when the link closes. Readers on this
+			// thread chain capture and artifact removal on it, so it is handed on as one that only settles.
+			const onCleanupDeferred = options.onCleanupDeferred;
+			if (onCleanupDeferred) {
+				bridged.onCleanupDeferred = completion =>
+					onCleanupDeferred(
+						completion.catch(error => {
+							logger.warn("Subagent worker deferred cleanup failed", {
+								id: options.id,
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}),
+					);
+			}
 			request = subagentRunRequest(bridged);
 		}
 	} catch (error) {
