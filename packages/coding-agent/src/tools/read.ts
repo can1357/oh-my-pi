@@ -1491,7 +1491,7 @@ function repeatReadNotice(
 
 /**
  * Whether `path` takes a trailing `:A-B` line selector: filesystem paths, web
- * URLs and `lines` schemes do; selector-free schemes (`out://`, `attachment://`),
+ * URLs and `lines` schemes do; selector-free schemes (`attachment://`),
  * opaque MCP resources and unregistered schemes would read the tail as part of the URL.
  */
 function acceptsLineSelector(path: string): boolean {

@@ -247,7 +247,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
 	readonly #windowsTerminal: boolean;
 	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
-	readonly #baseline: TerminalCapabilities;
+	#baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
 	readonly #capabilityListeners = new Set<(capabilities: TerminalCapabilities) => void>();
@@ -261,6 +261,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#wasRaw = false;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
+	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
+	#helloUnanswered = false;
 	#size: { columns: number; rows: number };
 	#sentinels: Sentinel[] = [];
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
@@ -422,7 +424,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	get tspExpected(): boolean {
-		return this.#started && this.#helloSent && isTernPane(this.#env);
+		return this.#started && this.#helloSent && !this.#helloUnanswered && isTernPane(this.#env);
 	}
 
 	onHelloSettled(listener: () => void): () => void {
@@ -1034,12 +1036,35 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#notifyProbe = null;
 		if (this.#glyphPhase === "support") this.#glyphPhase = "idle";
 		// Tern answers the `hello` ahead of DA1; tmux answers DA1 itself, so its DA1 says nothing.
-		if (this.#helloSent && this.#multiplexer !== "tmux")
+		if (this.#helloSent && this.#multiplexer !== "tmux") {
+			if (!this.#capabilities.tsp) this.#onHelloUnanswered();
 			for (const listener of this.#helloSettledListeners) listener();
+		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+	}
+
+	/**
+	 * No Tern reads this pane: a `TERM_PROGRAM=tern` here was inherited by an
+	 * emulator launched from a Tern shell (an editor's xterm.js terminal), which
+	 * must not get Tern's profile (Kitty Unicode placeholders, OSC 99). Identify
+	 * it without that name; what the probes reported stands.
+	 */
+	#onHelloUnanswered(): void {
+		this.#helloUnanswered = true;
+		if (this.#identity.id !== "tern") return;
+		const detected = detectTerminal(this.#env, {
+			platform: this.#platform,
+			conpty: this.#conpty,
+			tmux: this.#tmux,
+			inheritedProgram: true,
+		});
+		this.#identity = { ...detected.identity, version: this.#identity.version };
+		this.#baseline = detected.capabilities;
+		const { truecolor, colors, hyperlinks, textSizing, images, styledUnderlines } = detected.capabilities;
+		this.#update({ truecolor, colors, hyperlinks, textSizing, images, styledUnderlines });
 	}
 
 	/** Whether to measure the U+FE0F advance: an unknown profile that 2027 did not settle, still in startup. */
