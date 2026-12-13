@@ -108,6 +108,21 @@ describe("local guess", () => {
 		expect(lines(header, latency)).toBe(false);
 	});
 
+	it("keeps period tables with an interval or a mostly missing row in their previous chart", () => {
+		const lines = (rows: string[][]) => {
+			const plan = planChart(analyzeTable(["Product", "Q1", "Q2", "Q3", "Q4"], rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const products = [
+			["South", "40", "45", "50", "55"],
+			["East", "30", "35", "33", "38"],
+			["West", "50", "48", "52", "60"],
+		];
+		expect(lines([["North", "60", "50", "40", "10–100"], ...products])).toBe(false);
+		expect(lines([...products, ["Flaky", "80", "TIMEOUT", "TIMEOUT", "TIMEOUT"]])).toBe(false);
+		expect(lines(products)).toBe(true);
+	});
+
 	it("states no factor for a period line that changes sign", () => {
 		const quarters = request([
 			["Product", "Q1", "Q2", "Q3", "Q4"],

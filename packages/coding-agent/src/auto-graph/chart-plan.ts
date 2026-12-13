@@ -550,7 +550,13 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 			column.dim === first.dim &&
 			column.unit === first.unit,
 	);
-	return run && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD ? measures : undefined;
+	// Each row draws its whole line: a row with fewer than two numbers would drop out of the chart with its notes,
+	// and an `a–b` interval has no one point on it.
+	const whole = rows.every(row => {
+		const cells = measures.map(column => column.cells[row]);
+		return cells.filter(isNumber).length >= 2 && cells.every(cell => !isNumber(cell) || cell.upper === undefined);
+	});
+	return run && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD ? measures : undefined;
 }
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
