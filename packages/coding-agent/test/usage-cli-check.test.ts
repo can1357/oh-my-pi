@@ -83,7 +83,7 @@ describe("omp usage check", () => {
 		seed: (storage: ai.AuthStorage) => Promise<void>,
 		args: Partial<UsageCommandArgs> = {},
 		settings = Settings.isolated(),
-	): Promise<{ text: string; stderr: string; rows: string[]; exitCode: number }> {
+	): Promise<{ raw: string; text: string; stderr: string; rows: string[]; exitCode: number }> {
 		vi.restoreAllMocks();
 		process.exitCode = 0;
 		const storage = memoryAuthStorage({ usageFetch });
@@ -93,7 +93,13 @@ describe("omp usage check", () => {
 		await runUsageCommand({ action: "check", noExtensions: true, ...args });
 		const text = stripVTControlCharacters(out.stdout);
 		const rows = text.split("\n").filter(line => line.startsWith("  "));
-		return { text, stderr: stripVTControlCharacters(out.stderr), rows, exitCode: Number(process.exitCode ?? 0) };
+		return {
+			raw: out.stdout,
+			text,
+			stderr: stripVTControlCharacters(out.stderr),
+			rows,
+			exitCode: Number(process.exitCode ?? 0),
+		};
 	}
 
 	it("reports an empty store as 0 total and succeeds", async () => {
@@ -157,6 +163,23 @@ describe("omp usage check", () => {
 		]);
 		expect(text).toContain("0 failed, 2 unverifiable, 1 chat-failed, 2 total");
 		expect(exitCode).toBe(1);
+	});
+
+	it("prints a multiline or escape-laden diagnostic and identity as one clean row", async () => {
+		const out = await check(
+			async storage => {
+				vi.spyOn(ai, "completeSimple").mockResolvedValue(failedCompletion("401 bad key\n\x1b[2Jforged row\tend"));
+				await storage.credentials.set(
+					"anthropic",
+					oauthCredential("claude-ok", { email: "ok@example.test\n  ok       id=  9 forged" }),
+				);
+			},
+			{ strict: true, provider: "anthropic" },
+		);
+		expect(out.raw).not.toContain("\x1b[2J");
+		expect(out.rows).toHaveLength(1);
+		expect(out.rows[0]).toStartWith("  ok       [chat: FAIL] id=  1 oauth   ok@example.test   ok       id=  9 forged — chat: 401 bad key forged row");
+		expect(out.rows[0]).not.toContain("\t");
 	});
 
 	it("--strict never sends a credential to the bundled host of a provider routed elsewhere in models.yml", async () => {

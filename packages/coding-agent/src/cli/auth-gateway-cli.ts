@@ -48,6 +48,8 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
+import { truncateToWidth } from "../utils/text-width";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -834,6 +836,10 @@ function formatCompletionStatus(completion: CredentialCompletionResult | undefin
 	return chalk.yellow(" [chat: skip]");
 }
 
+/** Display caps for stored metadata and provider error text, each printed as one line without terminal escapes. */
+const REPORT_IDENTITY_MAX_WIDTH = 200;
+const REPORT_REASON_MAX_WIDTH = 500;
+
 /** Whether a credential failed its probe or, in strict mode, its chat probe. */
 export function credentialHealthFailed(results: readonly CredentialHealthResult[], strict: boolean): boolean {
 	return results.some(row => row.ok === false || (strict && row.completion?.ok === false));
@@ -873,12 +879,20 @@ export function writeCredentialHealthReport(
 			// Two subscriptions (orgs) can share one email — without the org a
 			// failed row can't say which subscription needs re-login.
 			const org = row.orgName ?? row.orgId;
-			const identity = org && org !== base ? `${base} (${org})` : base;
+			const identity = truncateToWidth(
+				sanitizeDisplaySingleLine(org && org !== base ? `${base} (${org})` : base),
+				REPORT_IDENTITY_MAX_WIDTH,
+			);
 			const remote = row.remoteRefresh ? chalk.dim(" [remote-refresh]") : "";
 			const reasonParts: string[] = [];
 			if (row.reason) reasonParts.push(row.reason);
 			if (row.completion?.reason) reasonParts.push(`chat: ${row.completion.reason}`);
-			const reason = reasonParts.length > 0 ? chalk.dim(` — ${reasonParts.join("; ")}`) : "";
+			const reason =
+				reasonParts.length > 0
+					? chalk.dim(
+							` — ${truncateToWidth(sanitizeDisplaySingleLine(reasonParts.join("; ")), REPORT_REASON_MAX_WIDTH)}`,
+						)
+					: "";
 			const chat = formatCompletionStatus(row.completion);
 			process.stdout.write(
 				`  ${status}${chat} id=${row.id.toString().padStart(3)} ${row.type.padEnd(7)} ${identity}${remote}${reason}\n`,
