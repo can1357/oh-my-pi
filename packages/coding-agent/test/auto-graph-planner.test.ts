@@ -126,6 +126,7 @@ describe("local guess", () => {
 		expect(lines([...products, ["Late", "n/a", "45", "50", "55"]])).toBe(true);
 		expect(lines([["North", "60", "<50", "40", "45"], ...products])).toBe(false);
 		expect(lines([...products, ["Total", "120", "128", "135", "153"]])).toBe(false);
+		expect(lines([...products, ["Sparse", "40", "", "", "45"]])).toBe(false);
 	});
 
 	it("draws period lines only through cells of one unit and steps of one kind", () => {
@@ -164,6 +165,9 @@ describe("local guess", () => {
 		const days = ["Jan 1 2026", "Jan 2 2026", "Jan 3 2026", "Jan 4 2026"];
 		expect(lines(["Region", ...days], sales)).toBe(true);
 		expect(lines(["Region", days[0]!, days[2]!, days[1]!, days[3]!], sales)).toBe(false);
+		const iso = ["2026-01-01 Revenue", "2026-01-02 Revenue", "2026-01-03 Revenue", "2026-01-04 Revenue"];
+		expect(lines(["Region", ...iso], sales)).toBe(true);
+		expect(lines(["Region", iso[0]!, iso[2]!, iso[1]!, iso[3]!], sales)).toBe(false);
 	});
 
 	it("keeps rows a status column badges in a chart of the rows", () => {

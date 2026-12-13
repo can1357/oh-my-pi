@@ -543,7 +543,8 @@ const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
  */
 function stepPosition(header: string, kind: string): number | undefined {
 	if (kind === "date") {
-		const time = Date.parse(header);
+		// The date alone, or its first word where a measure follows it (`2026-01-02 Revenue`).
+		const time = Date.parse(header) || Date.parse(header.split(/\s/)[0]!);
 		return Number.isFinite(time) ? time : undefined;
 	}
 	const year = STEP_YEAR.exec(header);
@@ -587,21 +588,26 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 			column.dim === first.dim &&
 			column.unit === first.unit,
 	);
-	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order. Months,
-	// quarters or halves that write no year may wrap once into the next (`Nov | Dec | Jan | Feb`).
-	const positions = measures.flatMap(column => stepPosition(column.header, kind) ?? []);
-	const backs = positions.filter((position, at) => at > 0 && position < positions[at - 1]!).length;
+	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order, and a step
+	// with no position cannot show it is in order. Months, quarters or halves that write no year may wrap once into
+	// the next (`Nov | Dec | Jan | Feb`).
+	const positions = measures.map(column => stepPosition(column.header, kind));
+	const placed = positions.filter(position => position !== undefined);
+	const backs = placed.filter((position, at) => at > 0 && position < placed[at - 1]!).length;
 	const yearless =
 		(kind === "month" || kind === "quarter" || kind === "half") &&
 		!measures.some(column => STEP_YEAR.test(column.header));
-	const forward = backs === 0 || (yearless && backs === 1 && positions.at(-1)! <= positions[0]!);
-	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, and every
-	// cell is blank or a plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`
-	// a bound (`<140`) or a note beside the number would vanish from the line, where the table's other charts show them.
+	const forward =
+		placed.length === positions.length && (backs === 0 || (yearless && backs === 1 && placed.at(-1)! <= placed[0]!));
+	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, none without
+	// a number beside it (a lone sample between blanks is a dot a long line may not draw), and every cell blank or a
+	// plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`, a bound (`<140`)
+	// or a note beside the number would vanish from the line, where the table's other charts show them.
 	const whole = rows.every(row => {
 		const cells = measures.map(column => column.cells[row]);
 		return (
 			cells.filter(isNumber).length >= 2 &&
+			cells.every((cell, at) => !isNumber(cell) || isNumber(cells[at - 1]) || isNumber(cells[at + 1])) &&
 			cells.every(
 				cell =>
 					!cell ||
