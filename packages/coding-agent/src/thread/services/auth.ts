@@ -155,6 +155,8 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 	const view: UsageProvider = {
 		id: provider.id,
 		cacheVersion: provider.cacheVersion,
+		onDemandOnly: provider.onDemandOnly,
+		minRefreshIntervalMs: provider.minRefreshIntervalMs,
 		validatesCredentials: provider.validatesCredentials,
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
@@ -276,6 +278,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"usage.reports": (storage, options) =>
 			storage.usage.reports({
 				provider: options?.provider,
+				background: options?.background,
 				signal: options?.signal,
 				baseUrlResolver: tableResolver(options?.baseUrls),
 			}),

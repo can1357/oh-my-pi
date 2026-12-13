@@ -19,6 +19,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import {
 	cfgCompactionEnabled,
 	cfgCompactionHandoffSaveToDisk,
@@ -770,7 +771,24 @@ describe("AgentSession handoff", () => {
 		expect(compactSpy).toHaveBeenCalled();
 		expect(events).toContainEqual({ type: "auto_compaction_start", reason: "idle", action: "handoff" });
 		expect(events).toContainEqual({ type: "auto_compaction_start", reason: "idle", action: "context-full" });
-		expect(lastCompaction().method).toBe("soft");
+		expect(
+			events.some(
+				event =>
+					event.type === "message_start" &&
+					event.message.role === "custom" &&
+					event.message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+			),
+		).toBe(false);
+		const transcript = sessionManager.buildSessionContext({ transcript: true });
+		expect(
+			transcript.messages.filter(
+				m =>
+					m.role === "compactionSummary" ||
+					(m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE),
+			),
+		).toMatchObject([
+			{ role: "compactionSummary", method: "soft", idle: { trigger: "idle-timer", fallbackFrom: "handoff" } },
+		]);
 	});
 
 	it("falls back from malformed auto-handoff to soft compaction", async () => {

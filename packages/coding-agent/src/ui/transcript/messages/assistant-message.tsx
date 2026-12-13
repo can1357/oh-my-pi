@@ -14,7 +14,7 @@
  *   its tag closes (so a picture streams in at the size it keeps). There,
  *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
  *   side by side.
- * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
+ * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
  *   live head.
@@ -32,7 +32,7 @@
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ThinkingContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
 	computed,
@@ -53,7 +53,11 @@ import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
-import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
+import {
+	DEFAULT_USAGE_ITEMS,
+	type TurnUsageSummary,
+	type UsageItem,
+} from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
 import { isSilentAbort } from "../../../session/transcript/messages";
@@ -144,6 +148,8 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** Usage facts to draw ({@link turnUsage}'s `turn.*` ones); the turn defaults. The copy action stays either way. */
+	readonly usageItems?: Reactive<ReadonlySet<UsageItem>>;
 	/** The provider request the reply streams from, while the connection line follows it. */
 	readonly request?: Reactive<RequestTrace | undefined>;
 	/** Show the connection line's details (the transcript-wide expand). */
@@ -220,7 +226,6 @@ type Part =
 	| { kind: "embeds"; html: readonly string[] }
 	| {
 			kind: "thinking";
-			index: number;
 			text: string;
 			marks?: readonly TspSpan[];
 			termChips?: readonly RichTextTermChip[];
@@ -272,8 +277,26 @@ interface ThinkingClock {
 
 type ThinkingPart = Extract<Part, { kind: "thinking" }>;
 
+/** Display-only: each provider item keeps its own timing, signature and extension context. */
+interface ThinkingRun {
+	first: number;
+	last: number;
+	text: string;
+	took?: number;
+	start?: number;
+	tokens: number;
+	extensions?: Extract<Part, { kind: "thinkingExtension" }>[];
+}
+
 function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
 	return content.type === "text" && canonicalizeMessage(content.text) !== "";
+}
+
+function thinkingText(block: ThinkingContent & { rawThinking?: string }, proseOnly: boolean): string | undefined {
+	// The streaming reveal already folded the displayed prefix. Don't strip its fences a second time.
+	const raw = block.rawThinking;
+	const text = raw === undefined ? formatThinkingForDisplay(block.thinking, proseOnly) : block.thinking;
+	return hasDisplayableThinking(raw ?? block.thinking, text) ? text.trim() : undefined;
 }
 
 /** Index of the thinking block being produced right now, if the tail of an unsettled reply is thinking. */
@@ -306,18 +329,30 @@ function errorParts(text: string): { code?: string; detail: string } {
 	return { code: code?.[1], detail: detail.join("\n") || "Unknown error" };
 }
 
-/** `12.4s · 20K tok this turn` and its exact title. */
-export function formatTurnUsage(summary: TurnUsageSummary): {
-	text: string;
-	title: string;
-} {
+const DEFAULT_USAGE_ITEM_SET: ReadonlySet<UsageItem> = new Set(DEFAULT_USAGE_ITEMS);
+
+/** `12.4s · 20K tok this turn` (the selected `turn.*` items) and its exact title; undefined when none shows. */
+export function formatTurnUsage(
+	summary: TurnUsageSummary,
+	items: ReadonlySet<UsageItem> = DEFAULT_USAGE_ITEM_SET,
+): { text: string; title: string } | undefined {
 	const tokens = summary.input + summary.output;
-	const cost = summary.cost > 0 ? (summary.cost < 0.005 ? "<$0.01" : `$${summary.cost.toFixed(2)}`) : undefined;
-	const seconds = summary.elapsedMs === undefined ? undefined : formatDuration(summary.elapsedMs);
-	const text = [seconds, `${formatNumber(tokens)} tok`, cost].filter(part => part !== undefined).join(" · ");
-	const exact = `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`;
+	const cost =
+		items.has("turn.cost") && summary.cost > 0
+			? summary.cost < 0.005
+				? "<$0.01"
+				: `$${summary.cost.toFixed(2)}`
+			: undefined;
+	const seconds =
+		items.has("turn.time") && summary.elapsedMs !== undefined ? formatDuration(summary.elapsedMs) : undefined;
+	const counted = items.has("turn.tokens");
+	const text = [seconds, counted ? `${formatNumber(tokens)} tok` : undefined, cost].filter(part => part !== undefined);
+	if (text.length === 0) return undefined;
+	const exact = counted
+		? `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`
+		: undefined;
 	const title = [seconds, exact, cost].filter(part => part !== undefined).join(" · ");
-	return { text: `${text} this turn`, title: `This turn: ${title}` };
+	return { text: `${text.join(" · ")} this turn`, title: `This turn: ${title}` };
 }
 
 /** "Thought for 12s" once the thought's time is known, else "Thought". */
@@ -410,22 +445,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const links = read(model.linkTargets);
 		const proseOnly = model.proseOnlyThinking ?? true;
 		let tailIndex = -1;
-		for (let i = 0; i < answer.content.length; i++) {
-			const content = answer.content[i]!;
-			if (hasVisibleText(content) || (content.type === "thinking" && canonicalizeMessage(content.thinking))) {
+		let lastVisible = -1;
+		for (let i = displayed.content.length - 1; i >= 0; i--) {
+			const content = displayed.content[i]!;
+			if (hasVisibleText(content) || (content.type === "thinking" && thinkingText(content, proseOnly))) {
 				tailIndex = i;
+				if (lastVisible < 0) lastVisible = i;
+				break;
+			}
+			if (lastVisible < 0 && content.type === "image" && content.data && content.mimeType && showImages) {
+				lastVisible = i;
 			}
 		}
-		const visibleAfter = (from: number): boolean =>
-			displayed.content
-				.slice(from + 1)
-				.some(
-					c =>
-						hasVisibleText(c) ||
-						(c.type === "image" && !!c.data && !!c.mimeType) ||
-						(c.type === "thinking" &&
-							hasDisplayableThinking(c.thinking, formatThinkingForDisplay(c.thinking, proseOnly))),
-				);
+		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
 		const textRenderers = read(model.textRenderers) ?? [];
@@ -433,11 +465,39 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const offset = model.contentOffset ?? 0;
 		let view: AssistantMessage | undefined;
 		let thinkingIndex = 0;
+		let run: ThinkingRun | undefined;
+		const finishThinking = () => {
+			if (!run) return;
+			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
+			const { first, last, text, took, start, tokens, extensions } = run;
+			run = undefined;
+			const streaming = live && last === tailIndex;
+			const thinkingLive = last === liveThought;
+			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
+			out.set(`k${first}`, {
+				kind: "thinking",
+				text: shown?.text ?? text,
+				marks: shown?.marks,
+				termChips: shown?.termChips,
+				live: thinkingLive,
+				stream: streaming,
+				collapsed: toggles.get(first) ?? (!thinkingLive && !expand),
+				tokens,
+				start,
+				took: thinkingLive ? undefined : took,
+				hidden: hide,
+				spaceAfter: lastVisible > last,
+			});
+			if (extensions) {
+				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
+			}
+		};
 		for (let i = 0; i < displayed.content.length; i++) {
 			const content = displayed.content[i]!;
 			const streaming = live && i === tailIndex;
-			if (content.type === "thinking") thinkingIndex++;
-			if (content.type === "text" && canonicalizeMessage(content.text)) {
+			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
+			if (content.type !== "thinking") finishThinking();
+			if (content.type === "text") {
 				const rendered =
 					textRenderers.length > 0
 						? renderAssistantText(
@@ -533,12 +593,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
-				// A display message's thinking (`rawThinking` set) is already formatted: formatting it again
-				// would strip its fences a second time.
-				const raw = (content as { rawThinking?: string }).rawThinking;
-				const text = raw !== undefined ? content.thinking : formatThinkingForDisplay(content.thinking, proseOnly);
-				if (!hasDisplayableThinking(raw ?? content.thinking, text)) continue;
-				const thinkingLive = streaming && tail === i;
+				const ordinal = thinkingIndex++;
+				const text = thinkingText(content, proseOnly);
+				if (!text) continue;
+				const thinkingLive = i === liveThought;
 				let clock = clocks.get(i);
 				if (thinkingLive) {
 					if (clock) clock.tokens = tokens || clock.tokens;
@@ -547,35 +605,32 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide) continue;
-				const source = text.trim();
-				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
-				out.set(`k${i}`, {
-					kind: "thinking",
-					index: i,
-					text: shown?.text ?? source,
-					marks: shown?.marks,
-					termChips: shown?.termChips,
-					live: thinkingLive,
-					stream: streaming,
-					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
-					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
-					start: clock?.start,
-					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
-					hidden: hide,
-					spaceAfter: visibleAfter(i),
-				});
-				if (!hide && thinkingRenderers.length > 0) {
-					out.set(`x${i}`, {
+				const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
+				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
+				if (!run) {
+					run = { first: i, last: i, text, took, start: clock?.start, tokens: count };
+				} else {
+					run.last = i;
+					run.text += `\n\n${text}`;
+					run.start ??= clock?.start;
+					if (took !== undefined) run.took = (run.took ?? 0) + took;
+					run.tokens = count || run.tokens;
+				}
+				if (thinkingRenderers.length > 0) {
+					(run.extensions ??= []).push({
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
-						thinkingIndex: thinkingIndex - 1,
+						thinkingIndex: ordinal,
 						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
+				// Plain terminals render independent Markdown blocks, with extension output beneath each.
+				if (!native) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		finishThinking();
 		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {
@@ -724,30 +779,31 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			{() => {
 				const summary = usage();
 				if (!summary) return undefined;
-				const line = formatTurnUsage(summary);
+				const copy = answered() && actions();
+				const line = formatTurnUsage(summary, read(model.usageItems));
+				if (!line && !copy) return undefined;
 				const message = reply()?.raw;
-				const facts = message && requestFacts(message);
+				const facts = line && message && requestFacts(message);
 				return (
 					<row
 						key="turn-usage"
 						role="omp.turn.usage"
 						gap="xs"
 						align="center"
-						title={facts ? `${line.title} · ${facts}` : line.title}
+						title={facts ? `${line.title} · ${facts}` : line?.title}
 					>
-						{answered() &&
-							actions() && [
-								<icon
-									key="copy"
-									name="copy"
-									role="omp.turn.copy"
-									title="Copy answer"
-									aria="Copy answer"
-									actions={{ click: "copy-answer" }}
-								/>,
-								<text key="dot" text="·" />,
-							]}
-						<text key="text" text={line.text} />
+						{copy && [
+							<icon
+								key="copy"
+								name="copy"
+								role="omp.turn.copy"
+								title="Copy answer"
+								aria="Copy answer"
+								actions={{ click: "copy-answer" }}
+							/>,
+							line && <text key="dot" text="·" />,
+						]}
+						{line && <text key="text" text={line.text} />}
 					</row>
 				);
 			}}
