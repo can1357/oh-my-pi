@@ -4152,15 +4152,18 @@ export class SessionManager {
 	 * A storage folder designated for sessions (`--session-dir`, an SDK custom
 	 * dir) stays. The parent of an opened file is not designated, and a
 	 * project's own bucket (of the recorded or the runtime cwd) is stale: both
-	 * are recomputed for the runtime cwd, under that bucket's root when it has one.
+	 * are recomputed for the runtime cwd, a designated bucket under its own root.
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
 			const recordedCwd = this.#header?.cwd;
-			const managedRoot =
-				resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
-				(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined);
-			if (!this.#sessionStorageDirs.includes(this.#sessionDir) || managedRoot) {
+			const designated = this.#sessionStorageDirs.includes(this.#sessionDir);
+			// A bucket-named folder a file was merely opened from (a backup copy) is no sessions root.
+			const managedRoot = designated
+				? (resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
+					(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined))
+				: undefined;
+			if (!designated || managedRoot) {
 				this.#sessionDir = managedRoot
 					? computeDefaultSessionDir(this.#cwd, this.#storage, managedRoot)
 					: computeDefaultSessionDir(this.#cwd, this.#storage);

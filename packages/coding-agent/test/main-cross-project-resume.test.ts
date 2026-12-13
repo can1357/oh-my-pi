@@ -154,6 +154,8 @@ const PIN_CASES = [
 	["leaves a created session's bucket under another sessions root for --cwd's", "created-custom-root"],
 	// A plain `--session-dir` launch (or SDK `create(cwd, customDir)`) designates its folder without opening a file in it.
 	["stays in the --session-dir it was created with", "created-explicit"],
+	// A transcript restored from a backup folder named like a project bucket: that folder is no sessions root.
+	["leaves a bucket-named folder it was opened from for --cwd's session directory", "opened-from-backup"],
 ] as const;
 
 async function openForPinTest(
@@ -186,6 +188,13 @@ async function openForPinTest(
 			manager: await SessionManager.open(session.path),
 			expectedDir: undefined,
 		};
+	if (source === "opened-from-backup") {
+		const backup = path.join(root, "backup", path.basename(SessionManager.getDefaultSessionDir(recordedProject)));
+		await fsp.mkdir(backup, { recursive: true });
+		const file = path.join(backup, path.basename(session.path));
+		await fsp.rename(session.path, file);
+		return { manager: await SessionManager.open(file), expectedDir: undefined };
+	}
 	const sessionDir =
 		source === "explicit"
 			? path.join(root, "sessions")
