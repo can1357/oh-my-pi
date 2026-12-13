@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Bluespec SystemVerilog syntax highlighting for `.bsv` files and code blocks.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

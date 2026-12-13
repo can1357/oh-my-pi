@@ -9,6 +9,7 @@ const EXTRA_SYNTAXES: &[(&str, &str)] = &[
 	("ARM64 Assembly", include_str!("ARM64Assembly.sublime-syntax")),
 	("Astro", include_str!("Astro.sublime-syntax")),
 	("Blade", include_str!("Blade.sublime-syntax")),
+	("BSV", include_str!("BSV.sublime-syntax")),
 	("CMake", include_str!("CMake.sublime-syntax")),
 	("CMakeCommands", include_str!("CMakeCommands.sublime-syntax")),
 	("CUDA", include_str!("CUDA.sublime-syntax")),

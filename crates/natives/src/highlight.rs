@@ -199,6 +199,7 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh"], "C++"),
 	(&["cs", "csharp"], "C#"),
 	(&["php"], "PHP"),
+	(&["bsv", "bluespec"], "BSV"),
 	(&["sh", "bash", "zsh", "shell"], "Bash"),
 	(&["ps1", "powershell", "pwsh"], "PowerShell"),
 	(&["html", "htm"], "HTML"),
@@ -913,6 +914,33 @@ mod tests {
 	/// string, text after a `{0:N2}` placeholder stays string, and a
 	/// C#-looking here-string body still parses (an unresolved embedded
 	/// grammar fails the line, which renders uncolored).
+	#[test]
+	fn highlights_bsv_files_and_fences() {
+		assert!(get_supported_languages().contains(&"BSV".to_string()));
+		assert!(supports_language_impl("bsv"));
+		assert!(supports_language_impl("bluespec"));
+
+		let code = r#"package BsvSmoke;
+interface BsvSmokeIfc;
+  method Action tick();
+endinterface
+module mkBsvSmoke(BsvSmokeIfc);
+  rule tick;
+    UInt#(8) value = 8'd42;
+    $display("tick", value); // ready
+  endrule
+endmodule
+endpackage
+"#;
+		let out = highlight_code_impl(code, Some("bsv"), &test_colors());
+		assert!(out.contains("<k>package"), "package keyword lost highlighting: {out}");
+		assert!(out.contains("<k>rule"), "BSV rule keyword lost highlighting: {out}");
+		assert!(out.contains("<t>UInt"), "BSV type lost highlighting: {out}");
+		assert!(out.contains("<n>8'd42"), "sized BSV literal lost highlighting: {out}");
+		assert!(out.contains("<s>tick"), "string lost highlighting: {out}");
+		assert!(out.contains("<c>// ready"), "line comment lost highlighting: {out}");
+	}
+
 	#[test]
 	fn highlights_multiline_pwsh_fences() {
 		let code = "Get-ChildItem |\n  Where-Object { $_.Length -gt 1 }\n\"{0:N2} total\" -f \
