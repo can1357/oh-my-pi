@@ -516,22 +516,41 @@ function stepHeader(header: string): boolean {
 	);
 }
 
+/** A word that only places a header in a run of steps: a quarter, half, year, month, number or run word. */
+const STEP_WORD =
+	/^(?:q[1-4]|h[12]|fy\d*|\d+(?:\.\d+)*|#\d*|v\d*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|run|day|week|month|iter(?:ation)?|round|step|phase|epoch|version|wave|attempt|pass|batch)$/i;
+
+/** What a step header measures besides its step (`revenue` in `Q1 Revenue`); empty for a bare step (`Q1 2026`). */
+function stepMeasure(header: string): string {
+	return header
+		.toLowerCase()
+		.split(/[\s/,.:–-]+/)
+		.filter(word => word && !STEP_WORD.test(word))
+		.join(" ");
+}
+
 /**
- * The measures when they are {@link MIN_LINE_ROWS} or more step columns ({@link stepHeader}) of one quantity (a
- * line through the columns needs as many points as one down the rows), totals and averages left out
- * (`Q1 | Q2 | Q3 | Q4 | Total`), beside 2 to {@link MAX_LINES} `rows` that share one scale (typical sizes within
- * {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
- * undefined otherwise.
+ * The measures when they are all step columns ({@link stepHeader}) of one quantity: {@link MIN_LINE_ROWS} or more (a
+ * line through the columns needs as many points as one down the rows) naming one measure (`Q1 Revenue | Q2
+ * Revenue`, not `Q1 Revenue | Q1 Profit`) in one unit, with no `a → b` cells, beside 2 to {@link MAX_LINES} `rows`
+ * that share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers
+ * 4500` are metrics of their own); undefined otherwise. A measure beside the steps (`Average latency`) keeps the
+ * table's other charts: `measures` come with real aggregates of the steps already dropped.
  */
-function stepRun(measures: readonly TableColumn[], rows: readonly number[]): TableColumn[] | undefined {
-	if (rows.length < 2 || rows.length > MAX_LINES) return undefined;
-	const steps = measures.filter(column => !AGGREGATE.test(column.header));
-	const first = steps[0];
-	if (!first || steps.length < MIN_LINE_ROWS) return undefined;
-	const run = steps.every(
-		column => stepHeader(column.header) && !column.mixed && column.dim === first.dim && column.unit === first.unit,
+function stepRun(measures: readonly TableColumn[], rows: readonly number[]): readonly TableColumn[] | undefined {
+	const first = measures[0];
+	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
+	const measure = stepMeasure(first.header);
+	const run = measures.every(
+		column =>
+			stepHeader(column.header) &&
+			stepMeasure(column.header) === measure &&
+			!column.mixed &&
+			column.arrowShare === 0 &&
+			column.dim === first.dim &&
+			column.unit === first.unit,
 	);
-	return run && pairSpread(positiveColumns(steps, rows)) < QUANTITY_SPREAD ? steps : undefined;
+	return run && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD ? measures : undefined;
 }
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
@@ -3783,7 +3802,8 @@ function chartFacts(spec: ChartSpec): Fact[] {
 		for (const entry of series.slice(0, TAKEAWAY_SERIES)) {
 			const present = entry.points.flatMap((point, at) => (point ? [{ at, point }] : []));
 			const [first, last] = [present[0], present.at(-1)];
-			if (!first || !last || first === last || first.point.value <= 0) continue;
+			// A factor only reads between endpoints of one sign: `$120 → -$120` is no "-1× less".
+			if (!first || !last || first === last || first.point.value <= 0 || last.point.value < 0) continue;
 			const factor = last.point.value / first.point.value;
 			facts.push({
 				key: `trend:${entry.name}`,

@@ -83,6 +83,42 @@ describe("local guess", () => {
 		expect(plan.kind === "line" && plan.transpose).toBe(false);
 	});
 
+	it("draws period lines only for one measure in plain cells, beside no other measure", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const regions = [
+			["North", "$120", "$12", "$130", "$15"],
+			["South", "$90", "$9", "$110", "$11"],
+		];
+		expect(lines(["Region", "Q1 Revenue", "Q1 Profit", "Q2 Revenue", "Q2 Profit"], regions)).toBe(false);
+		const arrows = [
+			["North", "10", "12 → 18", "15", "17"],
+			["South", "8", "9", "11", "12"],
+			["East", "5", "6", "7", "9"],
+		];
+		expect(lines(["Product", "Q1", "Q2", "Q3", "Q4"], arrows)).toBe(false);
+		const latency = [
+			["Widgets", "12", "14", "13", "16", "120 ms"],
+			["Gadgets", "8", "9", "11", "10", "95 ms"],
+			["Gizmos", "4", "5", "7", "9", "210 ms"],
+		];
+		const header = ["Product", "Q1 Revenue", "Q2 Revenue", "Q3 Revenue", "Q4 Revenue", "Average latency"];
+		expect(lines(header, latency)).toBe(false);
+	});
+
+	it("states no factor for a period line that changes sign", () => {
+		const quarters = request([
+			["Product", "Q1", "Q2", "Q3", "Q4"],
+			["North", "$120", "$60", "$10", "-$120"],
+			["South", "$90", "$95", "$100", "$110"],
+			["East", "$50", "$55", "$60", "$70"],
+		]);
+		const takeaways = candidateCharts(quarters, {}).flatMap(candidate => candidate.takeaways.map(fact => fact.text));
+		expect(takeaways.some(text => text.startsWith("North:") && text.includes("×"))).toBe(false);
+	});
+
 	it("does not turn a commit subject ending in ‘default’ into a baseline", () => {
 		const commits = analyzeTable(
 			["Commit", "Subject", "Files"],
