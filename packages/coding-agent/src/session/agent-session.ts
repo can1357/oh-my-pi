@@ -366,6 +366,7 @@ import {
 } from "../utils/title-card";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
+import type { PreciseModeState } from "../precise/state";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
@@ -1416,6 +1417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
+	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
@@ -2976,6 +2978,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
+			agentKind: () => this.#agentKind,
+			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
+			runEphemeralTurn: args => this.runEphemeralTurn(args),
+			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
+			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -6429,6 +6437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
 				this.#recovery.resolveRetry();
+				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
 				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
 				return;
@@ -6577,6 +6586,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// actually ends the run (the todo reminder above defers the same way).
 			if (this.#wakeSources()) {
 				endLoop();
+				return;
+			}
+			if (
+				msg.stopReason === "stop" &&
+				emptyOutputRecovery !== "terminal" &&
+				(await this.#recovery.handlePreciseModeStop(msg))
+			) {
+				maintenanceRoute("precise-mode-handled");
+				endLoop({ continuing: true });
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
@@ -9197,6 +9215,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.endLocalMemoryStartup(signal);
 	}
 
+	/**
+	 * Runs the session's initial memory backend start, called once by `createAgentSession`.
+	 * Prompts and disposal wait for it, so a first prompt sent right away still gets recall.
+	 */
+	startMemoryBackend(start: () => Promise<void>): Promise<void> {
+		return this.#memory.start(start);
+	}
+
 	/** Apply the backend; cwd rebinding can skip Mnemopi auto-retention while still draining writes. */
 	applyMemoryBackend(options: { retainMnemopi?: boolean } = {}): Promise<void> {
 		if (!this.memoryEnabled) return Promise.resolve();
@@ -9837,6 +9863,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#vibeModeState = state;
 		if (state?.enabled) return;
 		this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
+	}
+
+	/** Current `/precise` mode state for this session, when enabled. */
+	getPreciseModeState(): PreciseModeState | undefined {
+		return this.#preciseModeState;
+	}
+
+	/** Enable or disable `/precise` mode on this session, resetting any in-flight correction count on exit. */
+	setPreciseModeState(state: PreciseModeState | undefined): void {
+		this.#preciseModeState = state;
+		if (!state?.enabled) this.#recovery.resetPreciseCorrectionCount();
 	}
 
 	/**
