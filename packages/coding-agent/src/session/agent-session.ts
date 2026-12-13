@@ -559,6 +559,7 @@ import {
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
+	queuedSubmissionQuery,
 	readMessageRichText,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
@@ -6715,10 +6716,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the revert via runPrePromptCompactionIfNeeded; the auto-continue
 			// path must do the same so agent.continue() never sends a
 			// predictably oversized request to the reverted (smaller) model.
-			if (reverted) {
-				await this.#maintenance.runPrePromptCompactionIfNeeded([]);
+			// Queued input starts a turn as a typed prompt does, so it gets the same
+			// maintenance first: a user submission's pass previewed by the composer
+			// chip (model switch, cold resume), then the window check.
+			const queuedOnly = request.options.queuedOnly === true;
+			if (reverted || queuedOnly) {
+				const steering = this.agent.peekSteeringQueue();
+				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
+				const submission = queuedSubmissionQuery(queued);
+				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
+					followupQuery: submission,
+					isUserTurn: submission !== undefined,
+				});
 				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
-					return { status: "skipped", reason: "post-restore-unavailable" };
+					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
