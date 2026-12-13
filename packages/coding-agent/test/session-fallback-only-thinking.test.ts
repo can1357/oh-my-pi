@@ -12,7 +12,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { resolveSessionThinking } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
@@ -649,6 +649,80 @@ describe("fallback-only thinking entries", () => {
 			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	test.each([
+		{ restore: "open", suffix: ":high", before: Effort.High, after: Effort.High },
+		{ restore: "switch", suffix: ":auto", before: AUTO_THINKING, after: AUTO_THINKING },
+		{ restore: "open", suffix: "", before: Effort.Low, after: Effort.Medium },
+	])("carries an explicit selector, not a default, through a model-only switch ($restore '$suffix')", async row => {
+		freshDir();
+		const transcript = SessionManager.inMemory(tempDir);
+		transcript.appendModelChange(`${PRIMARY}${row.suffix}`);
+		transcript.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		transcript.appendThinkingLevelChange(Effort.High, Effort.High, { retryFallback: true });
+		transcript.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const target = await writeTranscript(transcript);
+		const settings = (defaultThinkingLevel: Effort) =>
+			Settings.isolated({ defaultThinkingLevel, modelRoles: { default: PRIMARY } });
+		const activeDir = path.join(tempDir, "active-model-only");
+		const manager =
+			row.restore === "open"
+				? await SessionManager.open(target, activeDir)
+				: SessionManager.create(tempDir, activeDir);
+		const { session } = await createAgentSession(sessionOptions(manager, settings(Effort.Low)));
+		try {
+			if (row.restore === "switch") await expect(session.switchSession(target)).resolves.toBe(true);
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			const other = session.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+			if (!other) throw new Error("Expected bundled claude-sonnet-4-6");
+			await session.setModelTemporary(other);
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			await session.sessionManager.flush();
+		} finally {
+			await session.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-model-only"));
+		const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager, settings(Effort.Medium)));
+		try {
+			expect(reopened.model?.id).toBe("claude-sonnet-4-6");
+			expect(reopened.configuredThinkingLevel()).toBe(row.after);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	test("a recorded preset outranks the model default when only a retry fallback wrote effort", async () => {
+		freshDir();
+		const transcript = fallbackOnlyTranscript();
+		transcript.appendModelPreset({ preset: "restoration", defaultThinkingLevel: Effort.Low });
+		const target = await writeTranscript(transcript);
+		const settings = () => {
+			const instance = Settings.isolated({ modelRoles: { default: PRIMARY } });
+			cfgDefaultThinkingLevel.set(instance, Effort.High);
+			return instance;
+		};
+		const options = sessionOptions(SessionManager.create(tempDir, path.join(tempDir, "active-preset")), settings());
+		const primary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		if (!primary?.thinking) throw new Error("Expected thinking support on bundled claude-sonnet-4-5");
+		const model = { ...primary, thinking: { ...primary.thinking, defaultLevel: Effort.Medium } };
+		const { session } = await createAgentSession({ ...options, model });
+		try {
+			expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+			await expect(session.switchSession(target, { model })).resolves.toBe(true);
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await session.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "open-preset"));
+		const { session: opened } = await createAgentSession({ ...sessionOptions(reopenedManager, settings()), model });
+		try {
+			expect(opened.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await opened.dispose();
 		}
 	});
 

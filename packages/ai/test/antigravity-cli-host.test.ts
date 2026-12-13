@@ -12,6 +12,7 @@ import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-write
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
+import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -292,5 +293,231 @@ describe("AgyHost sibling tool calls", () => {
 		expect(harness.sessions).toHaveLength(1);
 		expect(harness.transports).toHaveLength(1);
 		expect(harness.transports[0].closed).toBe(false);
+	});
+});
+
+describe("AgyHost usage of prompts that end without a live step", () => {
+	// Totals agy 1.5.29 reported for a cancelled two-call prompt and for a later one-call prompt.
+	const EARLIER: AgyUsage = {
+		inputTokens: 4_349,
+		outputTokens: 262,
+		cachedReadTokens: 14_811,
+		cachedWriteTokens: 0,
+		thoughtTokens: 170,
+		totalTokens: 19_422,
+	};
+	const LATER: AgyUsage = {
+		inputTokens: 995,
+		outputTokens: 823,
+		cachedReadTokens: 34_492,
+		cachedWriteTokens: 0,
+		thoughtTokens: 0,
+		totalTokens: 36_310,
+	};
+	const model = testModel("antigravity-acp", "antigravity-cli", "agy-test", {
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+	});
+
+	/** A typed connection whose prompts run `prompts` in order; `cancel` ends the prompt it interrupts. */
+	function scriptedConnection(
+		harness: Harness,
+		prompts: ((sessionId: string, cancelled: Promise<void>) => Promise<PromptResponse>)[],
+	): AgyConnection {
+		let cancelled = Promise.withResolvers<void>();
+		return {
+			signal: new AbortController().signal,
+			initialize: async () => ({ protocolVersion: 1 }),
+			newSession: async () => {
+				const sessionId = crypto.randomUUID();
+				harness.sessions.push(sessionId);
+				return { sessionId, configOptions: [] };
+			},
+			loadSession: async () => ({ configOptions: [] }),
+			closeSession: async () => ({}),
+			setSessionConfigOption: async () => ({ configOptions: [] }),
+			prompt: async params => {
+				const next = prompts.shift();
+				if (!next) throw new Error("unexpected prompt");
+				return next(params.sessionId, cancelled.promise);
+			},
+			cancel: async () => {
+				cancelled.resolve();
+				cancelled = Promise.withResolvers<void>();
+			},
+		};
+	}
+
+	function announce(options: AgyTransportOptions, sessionId: string, id: string): void {
+		options.onUpdate({
+			sessionId,
+			update: { sessionUpdate: "tool_call", toolCallId: id, title: "mcp_ide-tools_read" },
+		});
+	}
+
+	async function step(host: AgyHost, messages: Message[], stepModel = model): Promise<StepWriter> {
+		const writer = new StepWriter(stepModel, new AssistantMessageEventStream());
+		await host.step(stepModel, { messages, tools: [READ_TOOL] }, {}, writer);
+		return writer;
+	}
+
+	it("bills a prompt cancelled by a detached tool call on the next published step, once", async () => {
+		const harness = new Harness();
+		const holdLimitMs = 1_000;
+		const host = new AgyHost(harness.geminiDir, {
+			holdLimitMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						announce(options, sessionId, "t1");
+						void options.onCall("read", { path: "a" }, sessionId);
+						await cancelled;
+						return { stopReason: "cancelled", usage: EARLIER };
+					},
+					async sessionId => {
+						announce(options, sessionId, "t2");
+						await options.onCall("read", { path: "b" }, sessionId);
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a, then b")];
+			const parked = await step(host, messages);
+			expect(parked.output.usage.totalTokens).toBe(0);
+			// omp's tool outlives the hold limit: the host cancels agy's prompt and keeps running the tool.
+			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
+			hold!.callback();
+			messages.push(parked.output, readResult(parked, "A"));
+
+			const late = await step(host, messages);
+			expect(late.output.stopReason).toBe("toolUse");
+			expect(late.output.usage).toMatchObject({
+				input: 4_349,
+				output: 262,
+				cacheRead: 14_811,
+				totalTokens: 4_349 + 262 + 14_811,
+				reasoningTokens: 170,
+				// agy reported no occupancy for this prompt yet, so the step must not anchor context accounting.
+				contextTokens: 0,
+			});
+			expect(late.output.usage.cost.total).toBeCloseTo(0.01919865, 9);
+			messages.push(late.output, readResult(late, "B"));
+
+			const last = await step(host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("drops a cancelled prompt's usage when the next step runs on another model", async () => {
+		const harness = new Harness();
+		const holdLimitMs = 1_000;
+		const otherModel = testModel("antigravity-acp", "antigravity-cli", "agy-test-other", {
+			cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 },
+		});
+		const detached = Promise.withResolvers<McpToolOutput>();
+		const host = new AgyHost(harness.geminiDir, {
+			holdLimitMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						announce(options, sessionId, "t1");
+						// Settles once the host has detached the call, so a model switch keeps the conversation.
+						options.onCall("read", { path: "a" }, sessionId).then(detached.resolve);
+						await cancelled;
+						return { stopReason: "cancelled", usage: EARLIER };
+					},
+					async sessionId => {
+						// Parks before this prompt reports usage, so only the model check keeps the old totals off it.
+						announce(options, sessionId, "t2");
+						await options.onCall("read", { path: "b" }, sessionId);
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a, then b")];
+			const parked = await step(host, messages);
+			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
+			hold!.callback();
+			await detached.promise;
+			messages.push(parked.output, readResult(parked, "A"));
+
+			const switched = await step(host, messages, otherModel);
+			expect(harness.sessions).toHaveLength(1);
+			expect(switched.output.model).toBe("agy-test-other");
+			expect(switched.output.stopReason).toBe("toolUse");
+			expect(switched.output.usage.totalTokens).toBe(0);
+			expect(switched.output.usage.cost.total).toBe(0);
+			messages.push(switched.output, readResult(switched, "B"));
+
+			const last = await step(host, messages, otherModel);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("adds a prompt ended by a steering message to the turn that finishes after it", async () => {
+		const harness = new Harness();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: options => {
+				const steered = Promise.withResolvers<void>();
+				let toolResult: Promise<McpToolOutput> | undefined;
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						toolResult = options.onCall("read", { path: "a" }, sessionId);
+						await steered.promise;
+						return { stopReason: "end_turn", usage: EARLIER };
+					},
+					async sessionId => {
+						steered.resolve();
+						await toolResult;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(host, messages);
+			messages.push(parked.output, readResult(parked, "A"), user("also say done"));
+
+			const last = await step(host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({
+				input: 4_349 + 995,
+				output: 262 + 823,
+				cacheRead: 14_811 + 34_492,
+				totalTokens: 19_422 + 36_310,
+				reasoningTokens: 170,
+			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
 	});
 });

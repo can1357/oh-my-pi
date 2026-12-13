@@ -35,8 +35,9 @@ import {
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
-import { isIdleCompactionMarkerInfo } from "./compaction/labels";
-import { createCompactionMarker } from "./transcript/idle-compaction-marker";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
+import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -499,9 +500,9 @@ export function resolveSessionThinking(path: readonly SessionEntry[]): {
 /**
  * Thinking selector for a resumed session that recorded no saved choice.
  * A suffix on the restored model selector wins; otherwise a new session's
- * policy applies (explicit role suffix, then the model's default level, then
- * the configured default). Callers pass an undefined selector and role when
- * an explicit model override is in effect, matching startup.
+ * policy applies (explicit role suffix or preset effort, then the model's
+ * default level, then the configured default). An explicit model override
+ * skips the restored selector and the default role suffix.
  */
 export function thinkingLevelWithoutSavedChoice(
 	model: Model | undefined,
@@ -729,6 +730,18 @@ export function buildBranchContext(
 			) {
 				return;
 			}
+			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {
+				// The compaction commit can append a hidden eval snapshot before the old marker.
+				const index = messages.length - (isEvalStateContext(messages.at(-1)) ? 2 : 1);
+				const summary = messages[index];
+				if (summary?.role === "compactionSummary") {
+					const idle = pairedIdleCompaction(summary, entry.details);
+					if (idle) {
+						messages[index] = { ...summary, idle };
+						return;
+					}
+				}
+			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
 		} else if (
@@ -778,6 +791,7 @@ export function buildBranchContext(
 							warning: entry.warning,
 							method: entry.method,
 							tokensAfter: entry.tokensAfter,
+							idle: entry.idle,
 						},
 					),
 				);
@@ -882,6 +896,7 @@ export function buildBranchContext(
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
+				idle: compaction.idle,
 				historyRewriteAt,
 			},
 		);

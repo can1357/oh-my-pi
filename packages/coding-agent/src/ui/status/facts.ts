@@ -174,6 +174,7 @@ export interface StatusFacts {
 		readonly showBudget?: boolean;
 	};
 	readonly vibe?: boolean;
+	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

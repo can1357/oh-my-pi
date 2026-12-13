@@ -155,6 +155,14 @@ export interface ModelControlsHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 }
 
+interface ThinkingSnapshot {
+	level: ThinkingLevel | undefined;
+	auto: boolean;
+	autoFromRetryFallback: boolean;
+	autoResolvedLevel: Effort | undefined;
+	restoredSelectorPending: boolean;
+}
+
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
 export class ModelControls {
 	readonly #host: ModelControlsHost;
@@ -165,6 +173,7 @@ export class ModelControls {
 	#autoThinking = false;
 	#autoThinkingFromRetryFallback = false;
 	#autoResolvedLevel: Effort | undefined;
+	#restoredSelectorPending = false;
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -174,6 +183,7 @@ export class ModelControls {
 		options: {
 			scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 			thinkingLevel?: ConfiguredThinkingLevel;
+			thinkingLevelFromRestoredSelector?: boolean;
 			thinkingLevelCeiling?: ThinkingLevelCeiling;
 			serviceTierByFamily?: ServiceTierByFamily;
 		},
@@ -182,7 +192,7 @@ export class ModelControls {
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;
-		this.restoreThinkingLevel(options.thinkingLevel);
+		this.restoreThinkingLevel(options.thinkingLevel, options.thinkingLevelFromRestoredSelector);
 	}
 
 	get #model(): Model | undefined {
@@ -207,11 +217,6 @@ export class ModelControls {
 	/** Whether per-turn automatic thinking classification is enabled. */
 	get isAutoThinking(): boolean {
 		return this.#autoThinking;
-	}
-
-	/** Whether the active `auto` thinking selector came from a retry-fallback hop. */
-	get isAutoThinkingFromRetryFallback(): boolean {
-		return this.#autoThinkingFromRetryFallback;
 	}
 
 	/** Last concrete effort selected by automatic classification. */
@@ -242,7 +247,8 @@ export class ModelControls {
 	}
 
 	/** Restores thinking state from a transcript without persisting a new entry. */
-	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined, fromRestoredSelector = false): void {
+		this.#restoredSelectorPending = fromRestoredSelector;
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoThinkingFromRetryFallback = false;
 		this.#autoResolvedLevel = undefined;
@@ -260,18 +266,24 @@ export class ModelControls {
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 
+	snapshotThinking(): ThinkingSnapshot {
+		return {
+			level: this.#thinkingLevel,
+			auto: this.#autoThinking,
+			autoFromRetryFallback: this.#autoThinkingFromRetryFallback,
+			autoResolvedLevel: this.#autoResolvedLevel,
+			restoredSelectorPending: this.#restoredSelectorPending,
+		};
+	}
+
 	/** Restores an exact thinking snapshot after a failed session switch. */
-	restoreThinkingSnapshot(
-		level: ThinkingLevel | undefined,
-		auto: boolean,
-		resolved: Effort | undefined,
-		autoFromRetryFallback = false,
-	): void {
-		this.#thinkingLevel = level;
-		this.#autoThinking = auto;
-		this.#autoResolvedLevel = resolved;
-		this.#autoThinkingFromRetryFallback = auto && autoFromRetryFallback;
-		this.#applyThinkingLevelToAgent(level);
+	restoreThinkingSnapshot(snapshot: ThinkingSnapshot): void {
+		this.#thinkingLevel = snapshot.level;
+		this.#autoThinking = snapshot.auto;
+		this.#autoResolvedLevel = snapshot.autoResolvedLevel;
+		this.#autoThinkingFromRetryFallback = snapshot.autoFromRetryFallback;
+		this.#restoredSelectorPending = snapshot.restoredSelectorPending;
+		this.#applyThinkingLevelToAgent(snapshot.level);
 	}
 
 	/** Restores service tiers without persisting a duplicate transcript entry. */
@@ -380,7 +392,11 @@ export class ModelControls {
 			// to the effort already in effect (notably while adopting a fallback's effort).
 			this.setThinkingLevel(thinkingLevel, false, { recordUnchanged: selection === "explicit" });
 		} else {
-			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+			// A durable model-only switch replaces the restored selector in the log.
+			// Save the effort that selector supplied, not an unsaved default or a fallback's effort.
+			const recordUnchanged =
+				this.#restoredSelectorPending && selection === "explicit" && !options?.prewalk && !options?.ephemeral;
+			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, recordUnchanged);
 		}
 		await this.#host.syncAfterModelChange(previousEditMode);
 		return isCurrent?.() !== false && landed;
@@ -640,13 +656,22 @@ export class ModelControls {
 		thinkingLevel: ThinkingLevel | undefined,
 		configured: ConfiguredThinkingLevel | undefined,
 	): boolean {
-		const resolved = resolveSessionThinking(this.#host.sessionManager.getBranch());
+		const resolved = resolveSessionThinking(this.#host.sessionManager.getBranchView());
 		const recordedLevel = thinkingLevel ?? ThinkingLevel.Inherit;
 		return (
 			resolved.hasSavedThinkingEntry &&
 			resolved.thinkingLevel === recordedLevel &&
 			resolved.configuredThinkingLevel === (configured ?? recordedLevel)
 		);
+	}
+
+	#recordThinkingLevel(
+		level: ThinkingLevel | undefined,
+		configured: ConfiguredThinkingLevel | undefined,
+		retryFallback = false,
+	): void {
+		this.#host.sessionManager.appendThinkingLevelChange(level, configured, { retryFallback });
+		this.#restoredSelectorPending = false;
 	}
 
 	/**
@@ -687,9 +712,7 @@ export class ModelControls {
 				isChanging ||
 				(options?.recordUnchanged === true && !this.#hasSavedThinkingSelection(provisional, AUTO_THINKING))
 			) {
-				this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING, {
-					retryFallback: options?.retryFallback ?? false,
-				});
+				this.#recordThinkingLevel(provisional, AUTO_THINKING, options?.retryFallback);
 			}
 			if (isChanging) {
 				this.#host.emit({ type: "thinking_level_changed", thinkingLevel: provisional, configured: AUTO_THINKING });
@@ -721,9 +744,7 @@ export class ModelControls {
 			isChanging ||
 			(options?.recordUnchanged === true && !this.#hasSavedThinkingSelection(effectiveLevel, effectiveLevel))
 		) {
-			this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel, {
-				retryFallback: options?.retryFallback ?? false,
-			});
+			this.#recordThinkingLevel(effectiveLevel, effectiveLevel, options?.retryFallback);
 		}
 		if (isChanging) {
 			if (persist && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
@@ -739,9 +760,11 @@ export class ModelControls {
 	 * current level, clamped to the nearest effort the new model supports.
 	 * `fallback` (the new model's own default) applies only when no level is set.
 	 */
-	#reapplyThinkingLevel(fallback?: ThinkingLevel): void {
+	#reapplyThinkingLevel(fallback?: ThinkingLevel, recordUnchanged = false): void {
 		this.setThinkingLevel(
 			this.#autoThinking ? AUTO_THINKING : automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback),
+			false,
+			recordUnchanged ? { recordUnchanged } : undefined,
 		);
 	}
 
@@ -893,9 +916,7 @@ export class ModelControls {
 		this.#thinkingLevel = effort;
 		this.#applyThinkingLevelToAgent(effort);
 		if (shouldPersistResolution) {
-			this.#host.sessionManager.appendThinkingLevelChange(effort, AUTO_THINKING, {
-				retryFallback: this.#autoThinkingFromRetryFallback,
-			});
+			this.#recordThinkingLevel(effort, AUTO_THINKING, this.#autoThinkingFromRetryFallback);
 		}
 		this.#host.emit({
 			type: "thinking_level_changed",

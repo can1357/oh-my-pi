@@ -22,9 +22,11 @@
 import * as path from "node:path";
 import { type Accessor, batch, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
+import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
+import { usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
@@ -39,22 +41,9 @@ import { type CompactRow, conciseActivityLine, sameToolResult, type ToolPresenta
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
 
-/** Token usage of one request. */
-export interface ReadUsage {
-	readonly input: number;
-	readonly output: number;
-	readonly cacheRead: number;
-	readonly cacheWrite: number;
-}
-
 /** One request's usage line, anchored under its last read. */
-export interface ReadUsageRow {
+export interface ReadUsageRow extends RequestUsage {
 	readonly ids: readonly string[];
-	readonly usage: ReadUsage;
-	readonly durationMs?: number;
-	readonly ttftMs?: number;
-	readonly timestamp?: number;
-	readonly turnElapsedMs?: number;
 }
 
 /** A read as the group keeps it. */
@@ -326,26 +315,12 @@ function urlHref(target: string): string | undefined {
 
 // ---------------------------------------------------------------- usage
 
-/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s`. */
+/** `2026-01-02 03:04:05  Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s`: the request's selected facts. */
 export function usageLine(row: ReadUsageRow): string {
-	const symbol = (key: string): string => currentTheme().symbols.symbol(key);
-	const parts: string[] = [];
-	const { usage, timestamp, turnElapsedMs, ttftMs, durationMs } = row;
-	if (timestamp !== undefined && Number.isFinite(timestamp) && timestamp > 0) {
-		const d = new Date(timestamp);
-		const pad = (n: number): string => String(n).padStart(2, "0");
-		parts.push(
-			`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
-		);
-	}
-	if (turnElapsedMs !== undefined && turnElapsedMs > 0) parts.push(`Δ ${formatDuration(Math.round(turnElapsedMs))}`);
-	parts.push(`${symbol("icon.input")} ${formatNumber(usage.input + usage.cacheWrite)}`);
-	parts.push(`${symbol("icon.output")} ${formatNumber(usage.output)}`);
-	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
-	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
-	if (durationMs && durationMs > 100 && usage.output > 0)
-		parts.push(`${symbol("icon.throughput")} ${((usage.output / durationMs) * 1000).toFixed(1)}/s`);
-	return parts.join("  ");
+	const symbols = currentTheme().symbols;
+	return usageMetrics(row)
+		.map(metric => (metric.icon ? `${symbols.symbol(metric.icon)} ${metric.value}` : metric.value))
+		.join("  ");
 }
 
 /** Usage rows per summary row: each under the last row holding one of its reads. */
@@ -623,14 +598,7 @@ export class ReadGroup {
 	}
 
 	/** One request's usage, under the last of its reads in the group. */
-	attachUsage(
-		ids: readonly string[],
-		usage: ReadUsage,
-		durationMs?: number,
-		ttftMs?: number,
-		timestamp?: number,
-		turnElapsedMs?: number,
-	): boolean {
+	attachUsage(ids: readonly string[], request: RequestUsage): boolean {
 		const present = this.#repair?.reads ?? new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
 		const anchor = attached[attached.length - 1];
@@ -638,14 +606,7 @@ export class ReadGroup {
 		const batch = this.#repair?.batch ?? new Map(this.#batch());
 		for (const id of attached) batch.set(id, anchor);
 		const rows = this.#repair?.usage ?? new Map(this.#usage());
-		rows.set(anchor, {
-			ids: attached,
-			usage,
-			durationMs,
-			ttftMs,
-			timestamp,
-			turnElapsedMs,
-		});
+		rows.set(anchor, { ...request, ids: attached });
 		if (!this.#repair) {
 			this.#batch.set(batch);
 			this.#usage.set(rows);
