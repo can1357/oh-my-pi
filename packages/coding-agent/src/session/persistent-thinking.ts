@@ -2,7 +2,7 @@ import type { Context, DeveloperMessage, Message, Model, SimpleStreamOptions } f
 import { isPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import persistentTemplate from "../prompts/system/persistent-thinking.md" with { type: "text" };
 
 // Codex's bundled Persistent budget. Only the model-visible deadline renews.
@@ -114,7 +114,15 @@ export class PersistentThinking {
 
 	/** Replay prior controls, then disable their instructions for the side task without touching the main clock. */
 	replaySideTurn(context: Context, historyEnd: number, model: Model, sessionId: string | undefined): Context {
-		if (historyEnd < 0 || sessionId === undefined || sessionId !== this.#sessionId) return context;
+		if (!this.#controls.length) return context;
+		if (historyEnd < 0 || sessionId === undefined || sessionId !== this.#sessionId) {
+			// The request still goes out, but without the controls the main turns sent: a prompt-cache miss.
+			logger.debug("Persistent controls not replayed on side request", {
+				reason: historyEnd < 0 ? "no side-request boundary in context" : "controls belong to another session",
+				controls: this.#controls.length,
+			});
+			return context;
+		}
 		const { messages } = context;
 		const count = this.#replayCount(messages, historyEnd, model);
 		if (!count) return context;
@@ -136,7 +144,15 @@ export class PersistentThinking {
 		let count = 0;
 		for (const control of this.#controls) {
 			if (control.after > lastAnchor) break;
-			if (!matchesAnchor(control, messages)) return 0;
+			if (!matchesAnchor(control, messages)) {
+				const found = messages[control.after - 1];
+				logger.debug("Persistent controls not replayed: history diverged from the main turns", {
+					index: control.after - 1,
+					expected: { role: control.role, timestamp: control.timestamp },
+					found: found && { role: found.role, timestamp: found.timestamp },
+				});
+				return 0;
+			}
 			count++;
 		}
 		return count;
