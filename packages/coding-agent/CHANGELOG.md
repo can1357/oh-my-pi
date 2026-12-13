@@ -107,7 +107,7 @@
 - In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
 - The Cancel and Select buttons under menus over Tern's composer; Enter picks and Esc cancels
 - Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
-- Eval `sh()` accepts an argv list (`sh(["gh", "api", path, "-f", f"body={text}"])`) that runs the program with literal arguments and no shell parsing ([#22454](https://github.com/can1357/oh-my-pi/issues/22454))
+- Eval `sh()` accepts an argv list (`sh(["gh", "api", path, "-f", f"body={text}"])`) that runs the program with literal arguments and no shell parsing ([#22774](https://github.com/can1357/oh-my-pi/pull/22774) by [@ykakade](https://github.com/ykakade))
 
 ### Fixed
 
