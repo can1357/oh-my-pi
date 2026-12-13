@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
+- Fixed resuming a session in Tern uploading images Tern already holds.
+
+## [19.6.0] - 2026-12-12
+
 ### Changed
 
 - Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
 ### Fixed
 
 - Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).

@@ -483,7 +483,17 @@ import {
 	type SkillsSettings,
 } from "./extensibility/settings";
 import { cfgTtsr } from "./export/ttsr-settings";
-import { cfgDisabledProviders, cfgEnabledModels, cfgModelRoles } from "./config/model-settings";
+import {
+	cfgDisabledProviders,
+	cfgEnabledModels,
+	cfgModelRoles,
+	type SessionModelPreset,
+} from "./config/model-settings";
+import {
+	sameSessionModelPreset,
+	sessionModelPresetThinkingLevel,
+	startupSessionModelPreset,
+} from "./config/model-presets";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
@@ -723,6 +733,12 @@ export interface CreateAgentSessionOptions {
 	model?: Model;
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
+	/**
+	 * Saved model preset to put the host session on (`--preset`), over the one a resumed session
+	 * recorded and the configured `modelPreset` a new session starts on. Ignored for subagents and
+	 * helper sessions ({@link bindProcessState} off), which keep the host settings' preset.
+	 */
+	modelPreset?: string;
 	/**
 	 * Allow an explicit {@link model} to be rebound to its same-selector registry
 	 * entry after initial background discovery. The CLI enables this for models
@@ -2487,6 +2503,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
 	await secrets.load(existingBranch, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
+	// The host session's model preset decides its role models before any of them resolve.
+	const recordedModelPreset = sessionManager.getModelPreset();
+	let sessionModelPreset: SessionModelPreset | undefined;
+	if (bindsProcessState) {
+		sessionModelPreset = startupSessionModelPreset(settings, recordedModelPreset, options.modelPreset);
+		settings.setSessionModelPreset(sessionModelPreset);
+	}
 	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
@@ -2598,8 +2621,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Resolves the session/agent thinking level using the same precedence we
 	// apply at startup: explicit option → persisted session entry → restored
-	// model selector suffix → default role's explicit selector → selected
-	// model's defaultLevel → global settings default. A global `auto` is always
+	// model selector suffix → default role's explicit selector → the host
+	// session preset's defaultThinkingLevel → selected model's defaultLevel →
+	// global settings default. A global `auto` is always
 	// an explicit user choice (the setting defaults to a concrete level), so it
 	// outranks the model's defaultLevel. Run again after extension role reclaim
 	// so the final model's own defaults aren't masked by an earlier fallback
@@ -2619,9 +2643,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
 				? defaultRoleSpec.thinkingLevel
 				: undefined;
+		const presetLevel =
+			sessionModelPreset && !hasThinkingEntry ? sessionModelPresetThinkingLevel(settings) : undefined;
 		return newSessionThinkingLevel(
 			selectedModel,
-			roleLevel,
+			roleLevel ?? presetLevel,
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
 		);
 	};
@@ -5749,6 +5775,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			}
 		}
+		if (sessionModelPreset && !sameSessionModelPreset(sessionModelPreset, recordedModelPreset)) {
+			sessionManager.appendModelPreset(sessionModelPreset);
+		}
 
 		// Advisors share this session's extension runner (for the approval gate
 		// below), so their tool calls must name the advisor as `ctx.agent`; the
@@ -6902,7 +6931,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// install that backend's per-session state first so the capture turn's
 		// `learn` tool observes the same initialized state as normal memory tools.
 		// Other sessions keep memory startup in the background to preserve the
-		// existing startup profile.
+		// existing startup profile; it runs in the session's memory transition
+		// queue, so a prompt sent before it finishes (`omp -p`, RPC) waits for the
+		// backend's state instead of skipping first-turn recall (#22729).
 		//
 		// The controller is installed for every top-level session and gates each
 		// stop on the live `autolearn.enabled`, so enabling or disabling it
@@ -6911,10 +6942,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// tools per run. The subscription lives for the session's lifetime; the
 		// reference is intentionally discarded (the listener retains it).
 		if (!restrictToolNames) {
+			const memoryStartup = logger.time("startMemoryStartupTask", () =>
+				session.startMemoryBackend(startMemoryBackend),
+			);
 			if (cfgAutolearnEnabled.get(settings) && taskDepth === 0) {
-				await logger.time("startMemoryStartupTask", startMemoryBackend);
+				await memoryStartup;
 			} else {
-				void logger.time("startMemoryStartupTask", startMemoryBackend);
+				void memoryStartup;
 			}
 			if (taskDepth === 0) {
 				new AutoLearnController({

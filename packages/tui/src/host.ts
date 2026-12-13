@@ -35,6 +35,7 @@ import {
 	type TranscriptScroll,
 } from "./term/backend";
 import type { Theme } from "./theme/contract";
+import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
@@ -316,6 +317,9 @@ type Renderer = Pick<
  * the host falls back to the terminal renderer ({@link Host.onChange}).
  */
 export async function startHost(options: HostOptions): Promise<Host> {
+	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
+	// not on this thread when the first blocks of a resumed transcript paint.
+	void prepareHighlighting();
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;

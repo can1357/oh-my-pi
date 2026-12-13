@@ -10,8 +10,8 @@ import {
 	type BuildResponsesInputOptions,
 	buildResponsesInput,
 	convertResponsesAssistantMessage,
-	SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { SYNTHETIC_REASONING_REPLAY_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import type {
 	AssistantMessage,
 	Context,
@@ -864,6 +864,8 @@ describe("OpenAI responses history payload", () => {
 			expect(payload.reasoning?.effort).toBeDefined();
 			expect(reasoningTexts(payload.input)).toEqual([text]);
 			expect(kinds(payload.input)[1]).toBe("reasoning");
+			const visible = payload.input?.filter(item => item.type === "message");
+			expect(JSON.stringify(visible)).not.toContain(text);
 		});
 
 		it.each([
