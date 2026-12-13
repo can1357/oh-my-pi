@@ -404,6 +404,7 @@ export interface TaskToolDetails {
 	async?: {
 		state: "running" | "completed" | "failed";
 		jobId: string;
+		jobIds?: readonly string[];
 		type: "task";
 	};
 }

@@ -8,15 +8,11 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as artifactsModule from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
-	createPruneRollbackSnapshot,
-	elideToolResultsInEntries,
 	formatPrunedToolResultsArtifact,
 	inspectBranchContext,
-	PRUNED_IMAGE_PLACEHOLDER,
-	type PruneRollbackSnapshot,
-	pruneImagesInEntries,
+	planImagePrune,
+	planToolResultElision,
 	resolveActiveContextWindow,
-	restorePruneRollbackSnapshot,
 } from "@oh-my-pi/pi-coding-agent/session/context-prune";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
@@ -30,6 +26,12 @@ import type {
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
+import {
+	PRUNED_IMAGE_PLACEHOLDER,
+	projectShakeBranch,
+	SHAKE_DELTA_TYPE,
+	type ShakeDelta,
+} from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { TempDir } from "@oh-my-pi/pi-utils";
 const tokenizer = new Tokenizer();
 const NOW = "2026-12-07T00:00:00.000Z";
@@ -117,9 +119,32 @@ function userContentOf(entry: SessionEntry): unknown {
 	return entry.message.content;
 }
 
-function snapshotOf(outcome: { snapshot?: PruneRollbackSnapshot }): PruneRollbackSnapshot {
-	if (!outcome.snapshot) throw new Error("expected a rollback snapshot");
-	return outcome.snapshot;
+function appendDelta(entries: SessionEntry[], delta: ShakeDelta): SessionEntry[] {
+	return [
+		...entries,
+		{
+			type: "custom",
+			customType: SHAKE_DELTA_TYPE,
+			id: `delta-${entries.length}`,
+			parentId: entries.at(-1)?.id ?? null,
+			timestamp: NOW,
+			data: delta,
+		},
+	];
+}
+
+function withPlan(entries: SessionEntry[], outcome: { plan?: { delta: ShakeDelta } }): SessionEntry[] {
+	return outcome.plan ? appendDelta(entries, outcome.plan.delta) : entries;
+}
+
+function modelEntry<T extends SessionEntry>(branch: SessionEntry[], before: T): T {
+	const entry = branch.find(entry => entry.id === before.id);
+	if (!entry || entry.type !== before.type) throw new Error(`Missing projected entry ${before.id}`);
+	return entry as T;
+}
+
+function revertLast(journal: SessionEntry[]): SessionEntry[] {
+	return projectShakeBranch(appendDelta(journal, { at: Date.now(), ops: [], reverts: [journal.at(-1)!.id] }));
 }
 
 const text = (value: string): TextContent => ({ type: "text", text: value });
@@ -181,7 +206,7 @@ describe("inspectBranchContext", () => {
 	});
 });
 
-describe("pruneImagesInEntries", () => {
+describe("planImagePrune", () => {
 	function branch() {
 		const old = userEntry("old", [image("old")]);
 		const user = userEntry("user", [text("look"), image("u1"), image("u2")]);
@@ -194,30 +219,31 @@ describe("pruneImagesInEntries", () => {
 	it("replaces all but the newest keepRecent images after the boundary with placeholders", () => {
 		const { entries, old, user, result, note } = branch();
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 1, keepBoundaryId: "user" });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 1, keepBoundaryId: "user" });
+		const model = projectShakeBranch(withPlan(entries, outcome));
 
 		const placeholder = text(PRUNED_IMAGE_PLACEHOLDER);
 		expect(outcome.removed).toBe(3);
 		expect(outcome.tokensFreed).toBe(3 * (UNKNOWN_IMAGE_TOKENS - tokenizer.countTokens(PRUNED_IMAGE_PLACEHOLDER)));
-		expect(userContentOf(user)).toEqual([text("look"), placeholder, placeholder]);
-		expect(toolResultOf(result).content).toEqual([text("png"), placeholder]);
-		expect(note.content).toEqual([image("n1")]);
-		expect(userContentOf(old)).toEqual([image("old")]);
-		expect(outcome.snapshot?.entries.map(captured => captured.entry)).toEqual([result, user]);
+		expect(userContentOf(modelEntry(model, user))).toEqual([text("look"), placeholder, placeholder]);
+		expect(toolResultOf(modelEntry(model, result)).content).toEqual([text("png"), placeholder]);
+		expect(modelEntry(model, note).content).toEqual([image("n1")]);
+		expect(userContentOf(modelEntry(model, old))).toEqual([image("old")]);
+		expect(userContentOf(user)).toEqual([text("look"), image("u1"), image("u2")]);
 	});
 
-	it("changes nothing and takes no snapshot when every image is recent", () => {
+	it("leaves the prompt unchanged when every image is recent", () => {
 		const { entries } = branch();
 		const before = structuredClone(entries);
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 5 });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 5 });
 
 		expect(outcome).toEqual({ removed: 0, tokensFreed: 0 });
 		expect(entries).toEqual(before);
 	});
 });
 
-describe("elideToolResultsInEntries", () => {
+describe("planToolResultElision", () => {
 	const body = (label: string) => `${label} `.repeat(400);
 
 	function branch() {
@@ -251,17 +277,18 @@ describe("elideToolResultsInEntries", () => {
 		const { entries, read, skill } = branch();
 		const original = `${body("alpha")}\n${body("beta")}`;
 
-		const outcome = elideToolResultsInEntries(entries, tokenizer, {
+		const outcome = planToolResultElision(entries, tokenizer, {
 			toolCallIds: ["c1", "c2", "c3", "c5", "missing"],
 			artifactId: "7",
 		});
+		const model = projectShakeBranch(withPlan(entries, outcome));
 
 		const placeholder = "[pruned: read output — full output: local://7.log (section 1)]";
 		expect(outcome.elided).toBe(1);
 		expect(outcome.skippedIds).toEqual(["c2", "c3", "c5", "missing"]);
 		// The image block survives; both text blocks collapse into one placeholder.
-		expect(toolResultOf(read).content).toEqual([text(placeholder), image("keep")]);
-		expect(toolResultOf(read).prunedAt).toBeNumber();
+		expect(toolResultOf(modelEntry(model, read)).content).toEqual([text(placeholder), image("keep")]);
+		expect(toolResultOf(modelEntry(model, read)).prunedAt).toBeNumber();
 		expect(outcome.tokensFreed).toBe(
 			tokenizer.countTokens(original.split("\n")) - tokenizer.countTokens(placeholder),
 		);
@@ -275,99 +302,85 @@ describe("elideToolResultsInEntries", () => {
 				text: original,
 			},
 		]);
-		expect(toolResultOf(skill).content).toEqual([text(body("skill"))]);
+		expect(toolResultOf(modelEntry(model, skill)).content).toEqual([text(body("skill"))]);
 	});
 
 	it("sweeps results of at least minTokens outside the recent turns", () => {
 		const { entries, read, bash, recent, latest } = branch();
 
-		const outcome = elideToolResultsInEntries(entries, tokenizer, {
+		const outcome = planToolResultElision(entries, tokenizer, {
 			minTokens: 500,
 			keepRecentTurns: 2,
 			summary: "  stale\n output  ",
 		});
+		const model = projectShakeBranch(withPlan(entries, outcome));
 
 		expect(outcome.offloadedSections.map(section => section.toolCallId)).toEqual(["c1", "c4"]);
-		expect(toolResultOf(read).content[0]).toEqual(text("[pruned: stale output]"));
-		expect(toolResultOf(bash).content).toEqual([text("[pruned: stale output]")]);
-		expect(toolResultOf(recent).content).toEqual([text(body("epsilon"))]);
-		expect(toolResultOf(latest).content).toEqual([text(body("zeta"))]);
+		expect(toolResultOf(modelEntry(model, read)).content[0]).toEqual(text("[pruned: stale output]"));
+		expect(toolResultOf(modelEntry(model, bash)).content).toEqual([text("[pruned: stale output]")]);
+		expect(toolResultOf(modelEntry(model, recent)).content).toEqual([text(body("epsilon"))]);
+		expect(toolResultOf(modelEntry(model, latest)).content).toEqual([text(body("zeta"))]);
 		expect(outcome.skippedIds).toEqual([]);
 	});
 
 	it("leaves results below minTokens and results before the compaction boundary in place", () => {
 		const { entries, read, bash } = branch();
 
-		const outcome = elideToolResultsInEntries(entries, tokenizer, {
+		const outcome = planToolResultElision(entries, tokenizer, {
 			toolCallIds: ["c1"],
 			minTokens: 100_000,
 			keepRecentTurns: 0,
 			keepBoundaryId: "a2",
 		});
+		const model = projectShakeBranch(withPlan(entries, outcome));
 
 		expect(outcome).toMatchObject({ elided: 0, tokensFreed: 0, skippedIds: ["c1"] });
-		expect(outcome.snapshot).toBeUndefined();
-		expect(toolResultOf(read).prunedAt).toBeUndefined();
-		expect(toolResultOf(bash).prunedAt).toBeUndefined();
+		expect(toolResultOf(modelEntry(model, read)).prunedAt).toBeUndefined();
+		expect(toolResultOf(modelEntry(model, bash)).prunedAt).toBeUndefined();
 	});
 
 	it("numbers placeholders to match the offload artifact's sections", () => {
 		const { entries, bash, recent } = branch();
 
-		const outcome = elideToolResultsInEntries(entries, tokenizer, { toolCallIds: ["c4", "c6"], artifactId: "3" });
+		const outcome = planToolResultElision(entries, tokenizer, { toolCallIds: ["c4", "c6"], artifactId: "3" });
 		const artifact = formatPrunedToolResultsArtifact(outcome.offloadedSections);
+		const model = projectShakeBranch(withPlan(entries, outcome));
 
-		expect(toolResultOf(recent).content).toEqual([
+		expect(toolResultOf(modelEntry(model, recent)).content).toEqual([
 			text("[pruned: read output — full output: local://3.log (section 2)]"),
 		]);
 		const section2 = artifact.slice(artifact.indexOf("### section 2"));
 		expect(section2.startsWith("### section 2 (read c6,")).toBe(true);
 		expect(section2).toContain(body("epsilon"));
 		expect(artifact.slice(0, artifact.indexOf("### section 2"))).toContain(body("gamma"));
-		expect(toolResultOf(bash).content[0]).toEqual(
+		expect(toolResultOf(modelEntry(model, bash)).content[0]).toEqual(
 			text("[pruned: bash output — full output: local://3.log (section 1)]"),
 		);
 	});
 });
 
-describe("restorePruneRollbackSnapshot", () => {
-	it("restores elided entries exactly, in place, with fresh token counts", () => {
-		const call = assistantCalls("a1", { id: "c1", name: "read", path: "src/a.ts" });
-		const result = toolResultEntry("c1", "read", [text("payload ".repeat(500)), image()]);
-		const note = customEntry("note", [text("look"), image("n1")]);
-		const entries = [call, result, note];
-		const before = structuredClone(entries);
-		const message = result.message;
-		const tokensBefore = tokenizer.countMessage(message);
+it("rolls back multiple prune passes only on the rejecting branch", () => {
+	const call = assistantCalls("a1", { id: "c1", name: "read", path: "src/a.ts" });
+	const result = toolResultEntry("c1", "read", [text("payload ".repeat(500)), image()]);
+	const note = customEntry("note", [text("look"), image("n1")]);
+	const branch = [call, result, note];
+	const elided = planToolResultElision(branch, tokenizer, { toolCallIds: ["c1"], artifactId: "1" });
+	const withElision = withPlan(branch, elided);
+	const removed = planImagePrune(projectShakeBranch(withElision), tokenizer);
+	const withImagesPruned = withPlan(withElision, removed);
+	const prunedView = projectShakeBranch(withImagesPruned);
+	const restored = projectShakeBranch(appendDelta(withImagesPruned, {
+		at: Date.now(),
+		ops: [],
+		reverts: [withElision.at(-1)!.id, withImagesPruned.at(-1)!.id],
+	}));
 
-		const elided = elideToolResultsInEntries(entries, tokenizer, { toolCallIds: ["c1"], artifactId: "1" });
-		const pruned = pruneImagesInEntries(entries, tokenizer);
-		expect(tokenizer.countMessage(message)).toBeLessThan(tokensBefore);
-
-		// Newest mutation first, as a rollback stack unwinds.
-		expect(restorePruneRollbackSnapshot(snapshotOf(pruned))).toBe(2);
-		expect(restorePruneRollbackSnapshot(snapshotOf(elided))).toBe(1);
-
-		// structuredClone drops the symbol-keyed estimate-version tag the cache invalidation bumps.
-		expect(structuredClone(entries)).toEqual(before);
-		expect(result.message).toBe(message);
-		expect("prunedAt" in message).toBe(false);
-		expect(tokenizer.countMessage(message)).toBe(tokensBefore);
-		expect(restorePruneRollbackSnapshot(snapshotOf(elided))).toBe(0);
-	});
-
-	it("captures each entry once and isolates the capture from later mutation", () => {
-		const note = customEntry("note", [text("original")]);
-		const snapshot = createPruneRollbackSnapshot([note, note], "manual");
-		note.content = [text("changed")];
-		note.excludeFromContext = true;
-
-		expect(snapshot.entries).toHaveLength(1);
-		expect(snapshot.description).toBe("manual");
-		expect(restorePruneRollbackSnapshot(snapshot)).toBe(1);
-		expect(note).toEqual(customEntry("note", [text("original")]));
-		expect("excludeFromContext" in note).toBe(false);
-	});
+	expect(toolResultOf(modelEntry(restored, result)).content).toEqual(toolResultOf(result).content);
+	expect(modelEntry(restored, note).content).toEqual(note.content);
+	expect(toolResultOf(modelEntry(prunedView, result)).content).toEqual([
+		text("[pruned: read output — full output: local://1.log (section 1)]"),
+		text(PRUNED_IMAGE_PLACEHOLDER),
+	]);
 });
 
 const SONNET = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -436,16 +449,17 @@ describe("active-context window boundaries (Fix 1)", () => {
 		expect(inspection.topToolResults.map(item => item.toolCallId)).toEqual(["c-new"]);
 		expect(inspection.topToolResults[0]?.turnIndex).toBe(1);
 
-		const imgRes = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0 });
+		const imgRes = planImagePrune(entries, tokenizer, { keepRecent: 0 });
 		expect(imgRes.removed).toBe(1);
 
-		const elideRes = elideToolResultsInEntries(entries, tokenizer, {
+		const journal = withPlan(entries, imgRes);
+		const elideRes = planToolResultElision(projectShakeBranch(journal), tokenizer, {
 			toolCallIds: ["c-old", "c-new"],
 			artifactId: "9",
 		});
 		expect(elideRes.elided).toBe(1);
 		expect(elideRes.skippedIds).toEqual(["c-old"]);
-		expect(structuredClone([preUser, preCall, preResult])).toEqual(preBefore);
+		expect(projectShakeBranch(withPlan(journal, elideRes)).slice(0, 3)).toEqual(preBefore);
 	});
 
 	it("treats a trailing reset_boundary as an empty active window", () => {
@@ -460,7 +474,7 @@ describe("active-context window boundaries (Fix 1)", () => {
 			prunableToolResults: 0,
 			topToolResults: [],
 		});
-		expect(pruneImagesInEntries(entries, tokenizer)).toEqual({ removed: 0, tokensFreed: 0 });
+		expect(planImagePrune(entries, tokenizer)).toEqual({ removed: 0, tokensFreed: 0 });
 		expect(userContentOf(preUser)).toEqual([image("old")]);
 	});
 
@@ -532,22 +546,29 @@ describe("provider-aware image visitor & protectedTools (Fixes 4 & 5)", () => {
 		expect(inspected.topToolResults[0]?.imageCount).toBe(0);
 
 		// Keeping the 1 newest image keeps bash-2, pruning u, fileMention, and bash-1.
-		const pruned = pruneImagesInEntries(entries, tokenizer, { keepRecent: 1, model: GPT_RESPONSES });
+		const pruned = planImagePrune(entries, tokenizer, { keepRecent: 1, model: GPT_RESPONSES });
+		const journal = withPlan(entries, pruned);
+		const model = projectShakeBranch(journal);
 		expect(pruned.removed).toBe(3);
-		expect(userContentOf(u)).toEqual([text("hi"), text(PRUNED_IMAGE_PLACEHOLDER)]);
-		if (mention.message.role !== "fileMention") throw new Error("expected fileMention");
-		expect(mention.message.files[1]?.image).toBeUndefined();
-		expect(mention.message.files[1]?.content).toBe(PRUNED_IMAGE_PLACEHOLDER);
-		if (bashExec.message.role !== "bashExecution") throw new Error("expected bashExecution");
-		expect(bashExec.message.images).toEqual([image("bash-2")]);
+		expect(userContentOf(modelEntry(model, u))).toEqual([text("hi"), text(PRUNED_IMAGE_PLACEHOLDER)]);
+		const modelMention = modelEntry(model, mention).message;
+		if (modelMention.role !== "fileMention") throw new Error("expected fileMention");
+		expect(modelMention.files[1]?.image).toBeUndefined();
+		expect(modelMention.files[1]?.content).toBe(PRUNED_IMAGE_PLACEHOLDER);
+		const modelBash = modelEntry(model, bashExec).message;
+		if (modelBash.role !== "bashExecution") throw new Error("expected bashExecution");
+		expect(modelBash.images).toEqual([image("bash-2")]);
 
-		// Pruning all remaining images (keepRecent: 0) leaves native Responses computer metadata and content intact.
-		const prunedRest = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: GPT_RESPONSES });
+		// Pruning all remaining images leaves native Responses computer metadata and content intact.
+		const prunedRest = planImagePrune(model, tokenizer, { keepRecent: 0, model: GPT_RESPONSES });
+		const reduced = projectShakeBranch(withPlan(journal, prunedRest));
 		expect(prunedRest.removed).toBe(1);
-		expect(bashExec.message.images).toBeUndefined();
-		expect(toolResultOf(compResult).providerMetadata?.type).toBe("computer");
-		expect(toolResultOf(compResult).content).toEqual([text("screen"), image("mirror")]);
-		expect(inspectBranchContext(entries, tokenizer, { model: GPT_RESPONSES }).totalImages).toBe(0);
+		const reducedBash = modelEntry(reduced, bashExec).message;
+		if (reducedBash.role !== "bashExecution") throw new Error("expected bashExecution");
+		expect(reducedBash.images).toBeUndefined();
+		expect(toolResultOf(modelEntry(reduced, compResult)).providerMetadata?.type).toBe("computer");
+		expect(toolResultOf(modelEntry(reduced, compResult)).content).toEqual([text("screen"), image("mirror")]);
+		expect(inspectBranchContext(reduced, tokenizer, { model: GPT_RESPONSES }).totalImages).toBe(0);
 	});
 
 	it("prunes content images of computer tool results on non-Responses models while leaving providerMetadata untouched", () => {
@@ -560,7 +581,7 @@ describe("provider-aware image visitor & protectedTools (Fixes 4 & 5)", () => {
 			},
 		});
 		expect(inspectBranchContext([call, textOnlyComp], tokenizer, { model: SONNET }).totalImages).toBe(0);
-		expect(pruneImagesInEntries([call, textOnlyComp], tokenizer, { model: SONNET })).toEqual({
+		expect(planImagePrune([call, textOnlyComp], tokenizer, { model: SONNET })).toEqual({
 			removed: 0,
 			tokensFreed: 0,
 		});
@@ -573,13 +594,16 @@ describe("provider-aware image visitor & protectedTools (Fixes 4 & 5)", () => {
 				acknowledgedSafetyChecks: [],
 			},
 		});
-		expect(inspectBranchContext([call, contentImgComp], tokenizer, { model: SONNET }).totalImages).toBe(1);
-		expect(pruneImagesInEntries([call, contentImgComp], tokenizer, { model: SONNET }).removed).toBe(1);
-		expect(toolResultOf(contentImgComp).content).toEqual([text("screen"), text(PRUNED_IMAGE_PLACEHOLDER)]);
-		expect(toolResultOf(contentImgComp).providerMetadata?.type).toBe("computer");
+		const entries = [call, contentImgComp];
+		expect(inspectBranchContext(entries, tokenizer, { model: SONNET }).totalImages).toBe(1);
+		const outcome = planImagePrune(entries, tokenizer, { model: SONNET });
+		expect(outcome.removed).toBe(1);
+		const result = toolResultOf(modelEntry(projectShakeBranch(withPlan(entries, outcome)), contentImgComp));
+		expect(result.content).toEqual([text("screen"), text(PRUNED_IMAGE_PLACEHOLDER)]);
+		expect(result.providerMetadata?.type).toBe("computer");
 	});
 
-	it("skips protected tool results such as skill image reads in pruneImagesInEntries", () => {
+	it("skips protected tool results such as skill image reads", () => {
 		const call = assistantCalls(
 			"a1",
 			{ id: "c-skill", name: "read", path: "skill://review/diagram.png" },
@@ -589,10 +613,11 @@ describe("provider-aware image visitor & protectedTools (Fixes 4 & 5)", () => {
 		const normalImg = toolResultEntry("c-normal", "read", [text("shot"), image("normal-png")]);
 		const entries: SessionEntry[] = [call, skillImg, normalImg];
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0 });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 0 });
+		const model = projectShakeBranch(withPlan(entries, outcome));
 		expect(outcome.removed).toBe(1);
-		expect(toolResultOf(skillImg).content).toEqual([text("diagram"), image("skill-png")]);
-		expect(toolResultOf(normalImg).content).toEqual([text("shot"), text(PRUNED_IMAGE_PLACEHOLDER)]);
+		expect(toolResultOf(modelEntry(model, skillImg)).content).toEqual([text("diagram"), image("skill-png")]);
+		expect(toolResultOf(modelEntry(model, normalImg)).content).toEqual([text("shot"), text(PRUNED_IMAGE_PLACEHOLDER)]);
 	});
 });
 
@@ -602,14 +627,16 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		const a = signedAssistant("a1", 5_000, "sig-a1");
 		const entries: SessionEntry[] = [u, a];
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const journal = withPlan(entries, outcome);
+		const prunedUser = modelEntry(projectShakeBranch(journal), u).message;
 		expect(outcome.removed).toBe(1);
-		if (u.message.role !== "user") throw new Error("expected user");
-		expect(u.message.historyRewriteAt).toBeGreaterThanOrEqual(5_000);
+		if (prunedUser.role !== "user") throw new Error("expected user");
+		expect(prunedUser.historyRewriteAt).toBeGreaterThanOrEqual(5_000);
 
 		// Verify transformMessages strips prefix-bound signed/redacted thinking after the rewrite marker.
 		const transformed = transformMessages(
-			convertToLlm([u.message, a.message], PREFIX_BOUND_CLAUDE),
+			convertToLlm([prunedUser, a.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
 		);
 		const assistantAfter = transformed.find((m): m is AssistantMessage => m.role === "assistant");
@@ -617,11 +644,12 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		expect(assistantAfter?.content.some(b => b.type === "thinking" && b.thinkingSignature !== undefined)).toBe(false);
 
 		// Rollback removes historyRewriteAt and restores original image so signed thinking replays again.
-		restorePruneRollbackSnapshot(snapshotOf(outcome));
-		expect(u.message.historyRewriteAt).toBeUndefined();
-		expect(userContentOf(u)).toEqual([text("inspect"), image("shot")]);
+		const restored = modelEntry(revertLast(journal), u);
+		if (restored.message.role !== "user") throw new Error("expected user");
+		expect(restored.message.historyRewriteAt).toBeUndefined();
+		expect(userContentOf(restored)).toEqual([text("inspect"), image("shot")]);
 		const restoredTransformed = transformMessages(
-			convertToLlm([u.message, a.message], PREFIX_BOUND_CLAUDE),
+			convertToLlm([restored.message, a.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
 		);
 		const assistantRestored = restoredTransformed.find((m): m is AssistantMessage => m.role === "assistant");
@@ -640,13 +668,14 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		const assistantBefore = structuredClone(a);
 		const entries: SessionEntry[] = [skill, a];
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const journal = withPlan(entries, outcome);
 		expect(outcome.removed).toBe(1);
 		// Persisted assistant entry on disk must remain completely untouched.
 		expect(structuredClone(a)).toEqual(assistantBefore);
 
 		// Rebuilt LLM context honors the custom entry's historyRewriteAt and strips bound thinking in flight.
-		const skillMsg = customMessageEntryMessage(skill)!;
+		const skillMsg = customMessageEntryMessage(modelEntry(projectShakeBranch(journal), skill))!;
 		const transformed = transformMessages(
 			convertToLlm([skillMsg, a.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
@@ -656,11 +685,11 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		expect(assistantAfter?.content.some(b => b.type === "thinking" && b.thinkingSignature !== undefined)).toBe(false);
 
 		// Rollback restores custom_message details and content so signed thinking replays again.
-		restorePruneRollbackSnapshot(snapshotOf(outcome));
-		expect(skill.content).toEqual([text("review this"), image("diagram")]);
-		expect(skill.details).toEqual({ name: "review", location: "skill://review/SKILL.md" });
+		const restored = modelEntry(revertLast(journal), skill);
+		expect(restored.content).toEqual([text("review this"), image("diagram")]);
+		expect(restored.details).toEqual({ name: "review", location: "skill://review/SKILL.md" });
 		const restoredTransformed = transformMessages(
-			convertToLlm([customMessageEntryMessage(skill)!, a.message], PREFIX_BOUND_CLAUDE),
+			convertToLlm([customMessageEntryMessage(restored)!, a.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
 		);
 		const assistantRestored = restoredTransformed.find((m): m is AssistantMessage => m.role === "assistant");
@@ -679,20 +708,22 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		const assistantBefore = structuredClone(a);
 		const entries: SessionEntry[] = [mention, a];
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const journal = withPlan(entries, outcome);
+		const projected = modelEntry(projectShakeBranch(journal), mention);
 		expect(structuredClone(a)).toEqual(assistantBefore);
 
 		const transformed = transformMessages(
-			convertToLlm([mention.message, a.message], PREFIX_BOUND_CLAUDE),
+			convertToLlm([projected.message, a.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
 		);
 		const assistantAfter = transformed.find((m): m is AssistantMessage => m.role === "assistant");
 		expect(assistantAfter?.content.some(b => b.type === "thinking" && b.thinkingSignature !== undefined)).toBe(false);
 
-		restorePruneRollbackSnapshot(snapshotOf(outcome));
-		if (mention.message.role !== "fileMention") throw new Error("expected fileMention");
-		expect(mention.message.files[0]?.image).toEqual(image("ui"));
-		expect("historyRewriteAt" in mention.message).toBe(false);
+		const restored = modelEntry(revertLast(journal), mention).message;
+		if (restored.role !== "fileMention") throw new Error("expected fileMention");
+		expect(restored.files[0]?.image).toEqual(image("ui"));
+		expect("historyRewriteAt" in restored).toBe(false);
 	});
 
 	it("invalidates later signed thinking on toolResult image prune without stamping prunedAt so text stays elidable", () => {
@@ -704,19 +735,20 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		const a3 = signedAssistant("a3", 3_000, "sig-late");
 		const entries: SessionEntry[] = [u, a1, call, tr, a3];
 
-		const outcome = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const outcome = planImagePrune(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const journal = withPlan(entries, outcome);
+		const model = projectShakeBranch(journal);
+		const projectedResult = modelEntry(model, tr);
 		// prunedAt stays unset so inspect/elide/shake still see bulky text as eligible.
-		expect(toolResultOf(tr).prunedAt).toBeUndefined();
-		if (u.message.role !== "user") throw new Error("expected user");
-		expect(u.message.historyRewriteAt).toBeUndefined();
+		expect(toolResultOf(projectedResult).prunedAt).toBeUndefined();
 
-		const inspected = inspectBranchContext(entries, tokenizer, { model: PREFIX_BOUND_CLAUDE });
+		const inspected = inspectBranchContext(model, tokenizer, { model: PREFIX_BOUND_CLAUDE });
 		expect(inspected.prunableToolResults).toBe(1);
 		expect(inspected.topToolResults[0]).toMatchObject({ toolCallId: "c1", alreadyPruned: false });
 
 		// Prefix-bound transformMessages preserves earlier a1 and invalidates later a3.
 		const transformed = transformMessages(
-			convertToLlm([u.message, a1.message, call.message, tr.message, a3.message], PREFIX_BOUND_CLAUDE),
+			convertToLlm([u.message, a1.message, call.message, projectedResult.message, a3.message], PREFIX_BOUND_CLAUDE),
 			PREFIX_BOUND_CLAUDE,
 		);
 		const assistants = transformed.filter((m): m is AssistantMessage => m.role === "assistant");
@@ -724,20 +756,18 @@ describe("prefix-bound thinking invalidation on image prune (Fix 6)", () => {
 		expect(assistants[2]?.content.some(b => b.type === "thinking" && b.thinkingSignature !== undefined)).toBe(false);
 
 		// Text of c1 can still be elided afterwards!
-		const elided = elideToolResultsInEntries(entries, tokenizer, {
+		const elided = planToolResultElision(model, tokenizer, {
 			toolCallIds: ["c1"],
 			artifactId: "12",
 			model: PREFIX_BOUND_CLAUDE,
 		});
 		expect(elided.elided).toBe(1);
-		expect(toolResultOf(tr).prunedAt).toBeNumber();
-
-		// Unwinding both snapshots in reverse restores everything cleanly.
-		restorePruneRollbackSnapshot(snapshotOf(elided));
-		expect(toolResultOf(tr).prunedAt).toBeUndefined();
-		restorePruneRollbackSnapshot(snapshotOf(outcome));
-		expect("historyRewriteAt" in tr.message).toBe(false);
-		expect(toolResultOf(tr).content).toEqual([text(bulkyText), image("later")]);
+		const afterElision = withPlan(journal, elided);
+		expect(toolResultOf(modelEntry(projectShakeBranch(afterElision), tr)).prunedAt).toBeNumber();
+		expect(toolResultOf(modelEntry(revertLast(afterElision), tr)).prunedAt).toBeUndefined();
+		const restored = modelEntry(revertLast(journal), tr);
+		expect("historyRewriteAt" in restored.message).toBe(false);
+		expect(toolResultOf(restored).content).toEqual([text(bulkyText), image("later")]);
 	});
 });
 
@@ -783,6 +813,7 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 			agent,
 			settings,
 			sessionManager,
+			sessionId: () => sessionManager.getSessionId(),
 			model: () => model,
 			messages: () => agent.state.messages,
 			isDisposed: () => false,
@@ -798,9 +829,8 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 			closeCodexProviderSessionsForHistoryRewrite: () => {
 				codexCloses++;
 			},
-			recordAnchoredHistoryRewrite: (tokensRemoved: number) => {
-				stats.recordAnchoredHistoryRewrite(tokensRemoved);
-			},
+			shakeAnchorSnapshot: (assistant: AssistantMessage, tokensRemoved: number) =>
+				stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextUsage: (opts?: { contextWindow?: number }) => stats.getContextUsage(opts),
 			getContextBreakdown: (opts?: { contextWindow?: number; pendingMessages?: AgentMessage[] }) =>
 				stats.getContextBreakdown(opts),
@@ -870,22 +900,22 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		});
 	}
 
-	it("aborts elideToolResults cleanly without rewriteEntries when artifact allocation or write fails (Fix 2)", async () => {
+	it("leaves model history unchanged when an elision artifact cannot be saved", async () => {
 		const { sessionManager, maintenance, syncAgent } = createHarness();
 		const originalBody = "payload ".repeat(600);
 		appendAnchoredTurn(sessionManager, "c1", "bash", [text(originalBody)]);
 		syncAgent();
 
-		const rewriteSpy = vi.spyOn(sessionManager, "rewriteEntries");
+		const originalLeaf = sessionManager.getLeafId();
 
 		// Case 1: allocateArtifactPath throws
 		const allocSpy = vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValueOnce(new Error("disk full"));
 		await expect(maintenance.elideToolResults({ toolCallIds: ["c1"] })).rejects.toThrow(/recovery artifact/i);
-		expect(rewriteSpy).not.toHaveBeenCalled();
+		expect(sessionManager.getLeafId()).toBe(originalLeaf);
 		expect(maintenance.hasPendingPruneRollback()).toBe(false);
 		allocSpy.mockRestore();
 
-		// Case 2: writeArtifact fails after reservation -> restores mutated entry and deletes reservation
+		// Case 2: a failed artifact write leaves the original entry and deletes the reservation
 		let reservedPath = "";
 		const realAlloc = sessionManager.allocateArtifactPath.bind(sessionManager);
 		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementationOnce(async () => {
@@ -896,12 +926,12 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		vi.spyOn(artifactsModule, "writeArtifact").mockRejectedValueOnce(new Error("ENOSPC"));
 
 		await expect(maintenance.elideToolResults({ toolCallIds: ["c1"] })).rejects.toThrow(/recovery artifact/i);
-		expect(rewriteSpy).not.toHaveBeenCalled();
+		expect(sessionManager.getLeafId()).toBe(originalLeaf);
 		expect(maintenance.hasPendingPruneRollback()).toBe(false);
 		expect(reservedPath.length).toBeGreaterThan(0);
 		expect(fs.existsSync(reservedPath)).toBe(false);
 		const toolResEntry = sessionManager
-			.getBranch()
+			.getModelBranch()
 			.find(e => e.type === "message" && e.message.role === "toolResult");
 		expect(toolResEntry && toolResultOf(toolResEntry).content).toEqual([text(originalBody)]);
 		expect(toolResEntry && toolResultOf(toolResEntry).prunedAt).toBeUndefined();
@@ -919,7 +949,7 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		// Pre-reset entry must never be shaken.
 		const emptyShake = await maintenance.shakeContext();
 		expect(emptyShake).toEqual({ toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const preResult = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+		const preResult = sessionManager.getModelBranch().find(e => e.type === "message" && e.message.role === "toolResult");
 		expect(preResult && toolResultOf(preResult).prunedAt).toBeUndefined();
 
 		// Post-reset heavy tool result with failing artifact allocation must fail closed.
@@ -928,6 +958,15 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		syncAgent();
 		vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValueOnce(new Error("no space"));
 		await expect(maintenance.shakeContext()).rejects.toThrow(/recovery artifact/i);
+		const shaken = await maintenance.shakeContext();
+		expect(shaken.toolResultsDropped).toBe(1);
+		expect(maintenance.hasPendingPruneRollback()).toBe(true);
+		const modelResult = () => sessionManager
+			.getModelBranch()
+			.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "c-post")!;
+		expect(toolResultOf(modelResult()).prunedAt).toBeNumber();
+		expect(await maintenance.rollbackPendingPrune("provider-400")).toBe(true);
+		expect(toolResultOf(modelResult()).content).toEqual([text("post-reset ".repeat(2_000))]);
 	});
 
 	it("accumulates multiple prunes, supports sequence-based ack, updates usage anchors, and rolls back cleanly (Fixes 3 & 8)", async () => {
@@ -957,18 +996,16 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		const usageAfterBoth = stats.getContextUsage()?.tokens ?? 0;
 		expect(usageAfterBoth).toBe(usageAfterElide - prunedImg.tokensFreed);
 
-		// Rollback unwinds BOTH mutations in reverse order with a single rewriteEntries call.
-		const rewriteSpy = vi.spyOn(sessionManager, "rewriteEntries");
+		// Rollback restores both edits in the model projection, without rewriting the transcript.
 		const reverted = await maintenance.rollbackPendingPrune("provider-400");
 		expect(reverted).toBe(true);
-		expect(rewriteSpy).toHaveBeenCalledTimes(1);
 		expect(maintenance.hasPendingPruneRollback()).toBe(false);
 		expect(stats.getContextUsage()?.tokens).toBe(usageBefore);
 		const anchor = sessionManager
-			.getBranch()
+			.getModelBranch()
 			.findLast((e): e is SessionMessageEntry => e.type === "message" && e.message.role === "assistant");
 		expect(anchor?.message.role === "assistant" && anchor.message.contextSnapshot).toBeUndefined();
-		const tr = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+		const tr = sessionManager.getModelBranch().find(e => e.type === "message" && e.message.role === "toolResult");
 		expect(tr && toolResultOf(tr).content).toEqual([text(originalBody), image("img-1")]);
 		expect(tr && toolResultOf(tr).prunedAt).toBeUndefined();
 	});
@@ -993,7 +1030,7 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		// Rolling back reverts ONLY the image prune, leaving the accepted text elision intact.
 		expect(await maintenance.rollbackPendingPrune("provider-400")).toBe(true);
 		expect(maintenance.hasPendingPruneRollback()).toBe(false);
-		const tr = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+		const tr = sessionManager.getModelBranch().find(e => e.type === "message" && e.message.role === "toolResult");
 		expect(tr && toolResultOf(tr).prunedAt).toBeNumber();
 		expect(tr && toolResultOf(tr).content.some(b => b.type === "image")).toBe(true);
 	});
@@ -1011,7 +1048,7 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		const res = await maintenance.pruneImages({ keepRecent: 0 });
 		expect(res.removed).toBe(1);
 		const results = sessionManager
-			.getBranch()
+			.getModelBranch()
 			.filter((e): e is SessionMessageEntry => e.type === "message" && e.message.role === "toolResult");
 		expect(toolResultOf(results[0]!).content).toEqual([text("diagram"), image("skill-diagram")]);
 		expect(toolResultOf(results[1]!).content).toEqual([text("shot"), text(PRUNED_IMAGE_PLACEHOLDER)]);
@@ -1154,13 +1191,15 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		};
 		const entries: SessionEntry[] = [customEntry, signedAssistant];
 
-		const pruned = pruneImagesInEntries(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const pruned = planImagePrune(entries, tokenizer, { keepRecent: 0, model: PREFIX_BOUND_CLAUDE });
+		const journal = withPlan(entries, pruned);
+		const projected = modelEntry(projectShakeBranch(journal), customEntry);
 		expect(pruned.removed).toBe(1);
-		expect(customEntry.details).toBeNull();
-		expect(customEntry.historyRewriteAt).toBeGreaterThanOrEqual(2_000);
+		expect(projected.details).toBeNull();
+		expect(projected.historyRewriteAt).toBeGreaterThanOrEqual(2_000);
 
 		// Rebuilt message preserves developer authority (never rewritten to user) and still invalidates signed thinking.
-		const rebuiltCustom = customMessageEntryMessage(customEntry);
+		const rebuiltCustom = customMessageEntryMessage(projected);
 		expect(rebuiltCustom).toBeDefined();
 		const llmMessages = convertToLlm([rebuiltCustom!, signedAssistant.message]);
 		expect(llmMessages[0]?.role).toBe("developer");
@@ -1168,9 +1207,10 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		const transformedAssistant = transformed.find(msg => msg.role === "assistant") as AssistantMessage | undefined;
 		expect(transformedAssistant?.content.some(block => block.type === "thinking")).toBe(false);
 
-		// Rollback restores both the image and clears entry.historyRewriteAt without touching details: null.
-		expect(restorePruneRollbackSnapshot(pruned.snapshot!)).toBeGreaterThan(0);
-		expect(customEntry.details).toBeNull();
-		expect(customEntry.historyRewriteAt).toBeUndefined();
+		// Rollback restores both the image and clears the marker without changing details: null.
+		const restored = modelEntry(revertLast(journal), customEntry);
+		expect(restored.content).toEqual(customEntry.content);
+		expect(restored.details).toBeNull();
+		expect(restored.historyRewriteAt).toBeUndefined();
 	});
 });

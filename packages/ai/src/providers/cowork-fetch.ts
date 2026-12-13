@@ -171,6 +171,10 @@ function createResponse(message: IncomingMessage, method: string, signal: AbortS
 	const status = message.statusCode;
 	if (status === undefined) throw new Error("Cowork transport received a response without an HTTP status.");
 	const hasBody = method !== "HEAD" && status !== 204 && status !== 304;
+	// A bodyless response still has to be read to its end: until then the message never
+	// emits `close`, so the caller's abort listener stays armed and a later abort destroys
+	// the request after the fact, and the socket never returns to the keep-alive pool.
+	if (!hasBody) message.resume();
 	const body = hasBody ? withFetchParityErrors(stream.Readable.toWeb(decodedResponseStream(message)), signal) : null;
 	return new Response(body, {
 		status,
@@ -230,13 +234,9 @@ async function sendCoworkRequest(
 	const abort = (): void => {
 		const reason = signal?.reason;
 		const error = reason instanceof Error ? reason : new DOMException("The operation was aborted.", "AbortError");
-		request?.destroy(error);
+		request.destroy(error);
 	};
-	if (signal?.aborted) {
-		release();
-		signal.throwIfAborted();
-	}
-	signal?.addEventListener("abort", abort, { once: true });
+	signal?.throwIfAborted();
 	const request = https.request(
 		{
 			protocol: url.protocol,
@@ -272,6 +272,10 @@ async function sendCoworkRequest(
 			}
 		},
 	);
+	// Added only once `request` exists: `https.request` throws synchronously on a bad header name or value, and a
+	// request that was never created emits neither the 'close' nor the 'error' that runs `release()`. Nothing can abort
+	// between the two statements: they are synchronous.
+	signal?.addEventListener("abort", abort, { once: true });
 	request.once("socket", socket => {
 		// A pooled keep-alive socket is already connected; a fresh one counts once TLS is up.
 		if (socket.connecting) socket.once("secureConnect", () => (connected = true));

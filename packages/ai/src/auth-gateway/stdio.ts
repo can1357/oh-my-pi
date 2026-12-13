@@ -10,6 +10,8 @@
  *
  * The first output line is `{"ready": true, "version": "…"}`. `method`
  * defaults to `POST` when a request carries a `body` and to `GET` otherwise.
+ * `/v1/spotlight` also takes `encoding: "zstd+base64"` or `"gzip+base64"`
+ * with the compressed JSON as a base64 string in `body`. Only base64 is decoded here.
  * Requests run concurrently and answer in completion order, matched by `id`
  * (a string or number). A JSON response body is embedded as JSON, a text one
  * (a `stream: true` reply's SSE) as a string, anything else (audio, video) as
@@ -18,6 +20,7 @@
  * and every request has been answered.
  */
 import { logger, readLines } from "@oh-my-pi/pi-utils";
+import { MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
 
 /** Request ids are opaque to the transport: echoed back as received. */
 type StdioId = string | number;
@@ -57,8 +60,11 @@ export async function serveAuthGatewayStdio(opts: AuthGatewayStdioOptions): Prom
 		if ("error" in request) {
 			send({
 				id: request.id,
-				status: 400,
-				body: { error: { message: request.error, type: "invalid_request_error" } },
+				status: request.status ?? 400,
+				body:
+					request.status === 413
+						? { error: "payload_too_large", message: request.error }
+						: { error: { message: request.error, type: "invalid_request_error" } },
 			});
 			continue;
 		}
@@ -83,7 +89,9 @@ export async function serveAuthGatewayStdio(opts: AuthGatewayStdioOptions): Prom
 }
 
 /** A request line as a `Request`, or why it isn't one (with its `id` when it had a usable one). */
-function parseRequest(text: string): { id: StdioId; req: Request } | { id: StdioId | null; error: string } {
+function parseRequest(
+	text: string,
+): { id: StdioId; req: Request } | { id: StdioId | null; error: string; status?: 413 } {
 	let frame: unknown;
 	try {
 		frame = JSON.parse(text);
@@ -93,7 +101,7 @@ function parseRequest(text: string): { id: StdioId; req: Request } | { id: Stdio
 	if (typeof frame !== "object" || frame === null || Array.isArray(frame)) {
 		return { id: null, error: "A request is a JSON object" };
 	}
-	const { id, method, path, body } = frame as Record<string, unknown>;
+	const { id, method, path, body, encoding } = frame as Record<string, unknown>;
 	if (typeof id !== "string" && typeof id !== "number") {
 		return { id: null, error: "`id` must be a string or a number" };
 	}
@@ -103,12 +111,29 @@ function parseRequest(text: string): { id: StdioId; req: Request } | { id: Stdio
 	if (method !== undefined && typeof method !== "string") {
 		return { id, error: "`method` must be a string" };
 	}
-	const init: RequestInit =
-		body === undefined
-			? { method: method ?? "GET" }
-			: { method: method ?? "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
 	try {
-		return { id, req: new Request(`${STDIO_ORIGIN}${path}`, init) };
+		const url = new URL(`${STDIO_ORIGIN}${path}`);
+		const init: RequestInit = { method: method ?? (body === undefined ? "GET" : "POST") };
+		if (url.pathname === "/v1/spotlight" && encoding !== undefined) {
+			if ((encoding !== "zstd+base64" && encoding !== "gzip+base64") || typeof body !== "string") {
+				return {
+					id,
+					error: 'Compressed Spotlight frames require "zstd+base64" or "gzip+base64" and a base64 body',
+				};
+			}
+			if (body.length > Math.ceil(MAX_SPOTLIGHT_BODY_BYTES / 3) * 4) {
+				return { id, status: 413, error: "Request payload exceeds the 32 MiB limit" };
+			}
+			init.headers = {
+				"content-type": "application/json",
+				"content-encoding": encoding === "zstd+base64" ? "zstd" : "gzip",
+			};
+			init.body = Uint8Array.fromBase64(body, { lastChunkHandling: "strict" });
+		} else if (body !== undefined) {
+			init.headers = { "content-type": "application/json" };
+			init.body = JSON.stringify(body);
+		}
+		return { id, req: new Request(url.href, init) };
 	} catch (error) {
 		return { id, error: error instanceof Error ? error.message : String(error) };
 	}

@@ -21,6 +21,12 @@ export interface FileChange {
 const MAX_DIFF_INPUT_CHARS = 256 * 1024;
 const MAX_CHANGE_CARD_CHARS = 64 * 1024;
 const MAX_DIFF_LINE_EDITS = 256;
+/**
+ * Cards one call's `details.changes` holds at most, and their text (diffs, written content) in total;
+ * changed files past either cap get no card, only a count (`changesOmitted`).
+ */
+const MAX_CHANGE_CARDS = 32;
+const MAX_CHANGES_CHARS = 256 * 1024;
 
 /** Text as the edit tool compares it: LF line ends, no BOM; returned as is when already so. */
 function normalizeText(text: string): string {
@@ -35,20 +41,24 @@ function boundCardText(text: string): string {
 	return `${text.slice(0, cut > 0 ? cut : MAX_CHANGE_CARD_CHARS)}\n… (truncated)`;
 }
 
+/** One changed file's card and the length of its text (diff or written content). */
+interface ChangeCard {
+	dispatch: ToolCommandDispatch;
+	chars: number;
+}
+
 /**
  * One changed file as the card of the tool that would have made the change: `before` `null` (the
  * file did not exist) is a `write` of `after`; otherwise an `edit` with the diff from `before` to
  * `after`, a delete when `after` is `null`.
  */
-async function fileChangeDispatch({ path, before, after }: FileChange): Promise<ToolCommandDispatch> {
+async function fileChangeCard({ path, before, after }: FileChange): Promise<ChangeCard> {
 	if (before === null) {
 		const inner: WriteToolDetails = { resolvedPath: path };
+		const content = boundCardText(after ?? "");
 		return {
-			tool: "write",
-			mode: "execute",
-			exitCode: 0,
-			args: { path, content: boundCardText(after ?? "") },
-			inner,
+			dispatch: { tool: "write", mode: "execute", exitCode: 0, args: { path, content }, inner },
+			chars: content.length,
 		};
 	}
 	const preview =
@@ -59,7 +69,16 @@ async function fileChangeDispatch({ path, before, after }: FileChange): Promise<
 	const inner: EditToolDetails = preview
 		? { diff: boundCardText(preview.diff), firstChangedLine: preview.firstChangedLine, path, ...deleted }
 		: { diff: "", diffOmitted: true, path, ...deleted };
-	return { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner };
+	return {
+		dispatch: { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner },
+		chars: inner.diff.length,
+	};
+}
+
+/** `details.changes` and `details.changesOmitted` of one call; both absent when it changed nothing. */
+export interface FileChangeDetails {
+	changes?: ToolCommandDispatch[];
+	changesOmitted?: number;
 }
 
 /** The files one call changed, by path: what each held before the call first changed it, and after its last change. */
@@ -72,13 +91,31 @@ export class FileChanges {
 		this.#files.set(path, { before: earlier ? earlier.before : before, after });
 	}
 
-	/** `details.changes`: each changed file's card, in the order first changed; `undefined` for none. */
-	async dispatches(): Promise<ToolCommandDispatch[] | undefined> {
+	/**
+	 * `details.changes`: the changed files' cards in the order first changed, up to {@link MAX_CHANGE_CARDS}
+	 * cards and {@link MAX_CHANGES_CHARS} of card text; `details.changesOmitted`: the changed files after
+	 * the first that did not fit, which get no card and no diff.
+	 */
+	async details(): Promise<FileChangeDetails> {
 		const changes: ToolCommandDispatch[] = [];
+		let chars = 0;
+		let omitted = 0;
 		for (const [path, { before, after }] of this.#files) {
 			// Changed and changed back within the call: nothing to show.
-			if (before !== after) changes.push(await fileChangeDispatch({ path, before, after }));
+			if (before === after) continue;
+			if (omitted === 0 && changes.length < MAX_CHANGE_CARDS) {
+				const card = await fileChangeCard({ path, before, after });
+				if (chars + card.chars <= MAX_CHANGES_CHARS) {
+					changes.push(card.dispatch);
+					chars += card.chars;
+					continue;
+				}
+			}
+			omitted++;
 		}
-		return changes.length > 0 ? changes : undefined;
+		return {
+			...(changes.length > 0 ? { changes } : {}),
+			...(omitted > 0 ? { changesOmitted: omitted } : {}),
+		};
 	}
 }

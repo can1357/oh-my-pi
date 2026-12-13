@@ -47,7 +47,13 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { artifactsDirsFromRegistry } from "./registry-helpers";
+import type { SessionStorage } from "../session/session-storage";
+import {
+	artifactsDirsFromRegistry,
+	callerTranscriptStorage,
+	isTranscriptRefInScope,
+	transcriptFiles,
+} from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -156,6 +162,7 @@ interface ProgressOptions {
 	publishedEmpty?: boolean;
 	/** A main agent: it never publishes an output, so none is still to come. */
 	main?: boolean;
+	storage?: SessionStorage;
 }
 
 /** Where {@link AgentProtocolHandler.resolve} looks up one output id. */
@@ -164,6 +171,8 @@ interface OutputTarget {
 	segments: string[];
 	dirs: string[];
 	registry?: AgentRegistryApi;
+	root?: string;
+	storage?: SessionStorage;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -380,8 +389,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		const dirs = await this.#outputDirs(context);
+		const { dirs, root, storage } = await this.#outputScope(context);
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const ref = registry.get(outputId);
+		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
@@ -442,10 +453,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
+		// no live session yet: hold the message for its run to take on start. An
+		// agent run elsewhere never gets one; its bus receiver takes the message.
 		const recipient = registry.get(to);
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
+			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
@@ -487,7 +499,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		return this.#resolveOutput(url, {
 			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			dirs: await this.#outputDirs(context),
+			...(await this.#outputScope(context)),
 			registry,
 		});
 	}
@@ -573,19 +585,30 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const { outputId, dirs, registry } = target;
 		const extraction = target.segments.length > 0;
 		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
+		const { root, storage } = target;
+		const candidate = registry?.get(outputId);
+		const ref =
+			candidate && candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage)
+				? candidate
+				: undefined;
+		const progressSource = async (): Promise<ProgressSource | undefined> => {
+			if (ref) return ref;
+			if (!storage) return target.remoteProgress?.();
+			const sessionFile = (await transcriptFiles(root, storage)).get(outputId);
+			return sessionFile ? { id: outputId, status: "not registered", session: null, sessionFile } : undefined;
+		};
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
-			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
+			const progress = await progressSource();
+			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main", storage });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
 				registry
 					?.list()
-					.filter(candidate => candidate.kind !== "advisor")
+					.filter(candidate => candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage))
 					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
@@ -596,9 +619,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A run that failed or was cancelled can publish an empty output; a blank
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
-			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
+			const progress = await progressSource();
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
 		let content = rawContent.trim()
@@ -607,7 +629,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A published file belongs to a finished run. If the agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
-		if (!extraction && (registry ? isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
+		if (!extraction && (registry ? ref && isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
 			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
@@ -697,7 +719,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			messages = ref.session.messages;
 			source = "live session";
 		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile);
+			messages = await loadSessionMessagesReadOnly(ref.sessionFile, options.storage);
 			source = "session file (read-only)";
 		}
 		const sections = yieldSections(messages);
@@ -733,11 +755,22 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * the first-hit id map for a shared id. No caller session file: keep the
 	 * pre-existing global scan untouched.
 	 */
-	async #outputDirs(context: ResolveContext | undefined): Promise<string[]> {
-		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile)
+	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
+		const storage = callerTranscriptStorage(context);
+		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		const root = context?.sessionFile
+			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
-		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
+		const preferredDir = root?.slice(0, -6);
+		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
+		const dirs = new Set<string>();
+		if (preferredDir) dirs.add(preferredDir);
+		for (const ref of registry.list()) {
+			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
+				dirs.add(path.dirname(ref.sessionFile));
+			}
+		}
+		return { dirs: [...dirs], root, storage };
 	}
 
 	/**

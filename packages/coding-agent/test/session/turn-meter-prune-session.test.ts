@@ -537,6 +537,32 @@ describe("prune rollback on provider rejection", () => {
 		expect(fixture.scheduledContinues[0]?.shouldContinue?.()).toBe(false);
 	});
 
+	it("settles a queued prune repair when the retry is cancelled, even with no transient attempts", async () => {
+		let pendingPrune = true;
+		const fixture = createHost({
+			maxRetries: 0,
+			hasPendingPruneRollback: () => pendingPrune,
+			rollbackPendingPrune: async () => {
+				pendingPrune = false;
+				return true;
+			},
+		});
+		const failed = providerError("400 invalid_request_error: messages.1: unexpected role", 400);
+		fixture.messages.push(failed);
+		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
+
+		expect(await recovery.handleRetryableError(failed)).toBe(true);
+		const queued = fixture.scheduledContinues[0]!;
+		expect(queued.shouldContinue?.()).toBe(true);
+		recovery.abortRetry();
+		expect(queued.shouldContinue?.()).toBe(false);
+		await recovery.finishAbortedRetry();
+
+		expect(fixture.events.filter(event => event.type === "auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" },
+		]);
+	});
+
 	it("preserves ordinary OpenAI Responses stale-item 400 retry when no prune is pending", async () => {
 		const responsesModel: Model = { ...mini, api: "openai-responses" };
 		const staleItemError = providerError(

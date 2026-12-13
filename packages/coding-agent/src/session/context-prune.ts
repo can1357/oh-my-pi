@@ -3,20 +3,11 @@
  * replace stale images with placeholders, and elide bulky tool results by id or
  * by size.
  *
- * Layering mirrors `shake.ts`: these helpers only mutate session entries in
- * place. Artifact offload, `rewriteEntries()`, and live-history replay belong to
- * the {@link PruneContextHost}. Every mutation first captures a
- * {@link PruneRollbackSnapshot}, so a provider rejecting the pruned history
- * (HTTP 400) can be answered by restoring it.
+ * Build sparse branch-local edits; artifact publication and live-history replay
+ * belong to the {@link PruneContextHost}. The raw transcript is never mutated.
  */
-import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import {
-	AGGRESSIVE_SHAKE_CONFIG,
-	applyShakeRegion,
-	getAnthropicCompactionPayload,
-	invalidateMessageCache,
-	type ToolResultShakeRegion,
-} from "@oh-my-pi/pi-agent-core/compaction";
+import type { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { AGGRESSIVE_SHAKE_CONFIG, getAnthropicCompactionPayload } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	collectToolCallsById,
 	getToolResultMessage,
@@ -24,14 +15,10 @@ import {
 	type ProtectedToolMatcher,
 } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import { base64ImageSize } from "@oh-my-pi/pi-agent-core/image-tokens";
-import type { AssistantMessage, ImageContent, Model, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import {
-	type BashExecutionMessage,
-	type BranchSummaryMessage,
-	type CompactionSummaryMessage,
-	type FileMentionMessage,
 	isEmptyErrorTurn,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -39,9 +26,7 @@ import {
 } from "./messages";
 import { getOpenAiRemoteCompactionPayload, getReadableCompactionEntry } from "./session-context";
 import type { CompactionEntry, CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
-
-/** Text block that takes a pruned image's place, so the turn keeps its shape. */
-export const PRUNED_IMAGE_PLACEHOLDER = "[image pruned from context]";
+import { PRUNED_IMAGE_PLACEHOLDER, type ShakeDelta, type ShakeEdit, shakeToolResultEdit } from "./shake-delta";
 
 const DEFAULT_INSPECT_LIMIT = 15;
 const DEFAULT_KEEP_RECENT_TURNS = 2;
@@ -96,19 +81,9 @@ export interface InspectBranchContextOptions {
 	protectedTools?: readonly ProtectedToolMatcher[];
 }
 
-export interface PruneRollbackEntry {
-	/** The live entry the prune mutated. */
-	entry: SessionEntry;
-	/** Deep clone of `entry` taken before the mutation. */
-	before: SessionEntry;
-}
-
-/** Pre-prune state of every mutated entry; restoring it undoes the prune exactly. */
-export interface PruneRollbackSnapshot {
-	/** Emptied by {@link restorePruneRollbackSnapshot}: a snapshot restores once. */
-	entries: PruneRollbackEntry[];
-	createdAt: number;
-	description: string;
+interface ContextPrunePlan {
+	delta: ShakeDelta;
+	savings: [entryIndex: number, tokens: number][];
 }
 
 export interface PruneImagesOptions {
@@ -120,13 +95,8 @@ export interface PruneImagesOptions {
 	protectedTools?: readonly ProtectedToolMatcher[];
 }
 
-export interface PruneImagesInEntriesResult {
-	removed: number;
-	tokensFreed: number;
-	/** Per-entry token savings for usage-anchor adjustments; absent when nothing was pruned. */
-	tokensFreedByEntry?: ReadonlyMap<SessionEntry, number>;
-	/** Absent when nothing was pruned. */
-	snapshot?: PruneRollbackSnapshot;
+export interface PruneImagesInEntriesResult extends PruneImagesResult {
+	plan?: ContextPrunePlan;
 }
 
 export interface ElideToolResultsRequest {
@@ -166,10 +136,7 @@ export interface ElideToolResultsInEntriesResult {
 	offloadedSections: OffloadedToolResultSection[];
 	/** Requested ids left in place: unknown, protected, already pruned, before the boundary, or too small to gain. */
 	skippedIds: string[];
-	/** Per-entry token savings for usage-anchor adjustments; absent when nothing was elided. */
-	tokensFreedByEntry?: ReadonlyMap<SessionEntry, number>;
-	/** Absent when nothing was elided. */
-	snapshot?: PruneRollbackSnapshot;
+	plan?: ContextPrunePlan;
 }
 
 export interface PruneImagesResult {
@@ -193,9 +160,8 @@ export interface ShakeContextResult {
 
 /**
  * What the `prune_context` tool needs from the session: the active branch's
- * inspection plus the three mutations, each persisted (artifact offload,
- * `rewriteEntries()`, history replay) with its rollback snapshot pending until
- * a provider response accepts the pruned history.
+ * inspection plus the three mutations, each persisted as a branch-local
+ * journal delta pending until a provider response accepts the pruned history.
  */
 export interface PruneContextHost {
 	inspectContext(limit?: number): ContextPruneInspection;
@@ -268,6 +234,7 @@ function isContextEntry(entry: SessionEntry): entry is SessionMessageEntry | Cus
 	const message = entry.message;
 	if ("excludeFromContext" in message && message.excludeFromContext === true) return false;
 	if (message.role === "assistant" && (message.retryRecovery || isEmptyErrorTurn(message))) return false;
+	if (message.role === "toolResult" && message.collapsedAt !== undefined) return false;
 	return true;
 }
 
@@ -291,50 +258,22 @@ function sendsComputerScreenshotMetadata(model: Model | undefined): boolean {
 	}
 }
 
-type ImageSlot =
-	| {
-			kind: "content";
-			entry: SessionMessageEntry | CustomMessageEntry;
-			content: (TextContent | ImageContent)[];
-			index: number;
-			image: ImageContent;
-	  }
-	| {
-			kind: "fileMention";
-			entry: SessionMessageEntry;
-			file: FileMentionMessage["files"][number];
-			image: ImageContent;
-	  }
-	| {
-			kind: "bashExecution";
-			entry: SessionMessageEntry;
-			message: BashExecutionMessage;
-			index: number;
-			image: ImageContent;
-	  };
+type ImageSlot = { image: ImageContent; placeholder: boolean };
 
 /**
- * Collect every prunable image slot `convertToLlm` / the active provider wire sends
- * for `entry`, in chronological order. Shared by {@link inspectBranchContext} and
- * {@link pruneImagesInEntries} so counts, `keepRecent`, and pruning agree exactly.
- *
- * Native Responses `computer` tool results carry `providerMetadata.screenshot`
- * inside `computer_call_output.output`, which strictly requires a
- * `computer_screenshot` ref (`image_url` or `file_id`). Wiping `providerMetadata`
- * turns a successful action into `"Computer tool failed before a screenshot was
- * produced"` plus orphan-call repair, so those results are excluded on routes
- * that replay `providerMetadata.screenshot` rather than fabricating a failure.
+ * Collect images in context order for inspection and oldest-first pruning.
+ * Native Responses computer outputs must retain their provider screenshot ref.
  */
 function collectEntryImageSlots(entry: SessionMessageEntry | CustomMessageEntry, metadataWire: boolean): ImageSlot[] {
 	const slots: ImageSlot[] = [];
-	if (entry.type === "custom_message") {
-		if (typeof entry.content !== "string") {
-			for (let index = 0; index < entry.content.length; index++) {
-				const block = entry.content[index];
-				if (block.type === "image")
-					slots.push({ kind: "content", entry, content: entry.content, index, image: block });
-			}
+	const addContent = (content: string | readonly UserContentBlock[]) => {
+		if (typeof content === "string") return;
+		for (const block of content) {
+			if (block.type === "image") slots.push({ image: block, placeholder: true });
 		}
+	};
+	if (entry.type === "custom_message") {
+		addContent(entry.content);
 		return slots;
 	}
 	const message = entry.message;
@@ -343,40 +282,18 @@ function collectEntryImageSlots(entry: SessionMessageEntry | CustomMessageEntry,
 		case "developer":
 		case "custom":
 		case "hookMessage":
-			if (typeof message.content !== "string") {
-				for (let index = 0; index < message.content.length; index++) {
-					const block = message.content[index];
-					if (block.type === "image") {
-						slots.push({ kind: "content", entry, content: message.content, index, image: block });
-					}
-				}
-			}
+			addContent(message.content);
+			break;
+		case "toolResult":
+			if (!metadataWire || message.providerMetadata?.type !== "computer") addContent(message.content);
 			break;
 		case "bashExecution":
-			if (Array.isArray(message.images)) {
-				for (let index = 0; index < message.images.length; index++) {
-					const block = message.images[index];
-					if (block) slots.push({ kind: "bashExecution", entry, message, index, image: block });
-				}
-			}
+			for (const image of message.images ?? []) slots.push({ image, placeholder: false });
 			break;
 		case "fileMention":
 			for (const file of message.files) {
-				if (file.image) slots.push({ kind: "fileMention", entry, file, image: file.image });
+				if (file.image) slots.push({ image: file.image, placeholder: !file.content });
 			}
-			break;
-		case "toolResult":
-			if (metadataWire && message.providerMetadata?.type === "computer") {
-				break;
-			}
-			for (let index = 0; index < message.content.length; index++) {
-				const block = message.content[index];
-				if (block.type === "image") {
-					slots.push({ kind: "content", entry, content: message.content, index, image: block });
-				}
-			}
-			break;
-		default:
 			break;
 	}
 	return slots;
@@ -384,43 +301,6 @@ function collectEntryImageSlots(entry: SessionMessageEntry | CustomMessageEntry,
 
 function imageSlotTokens(slot: ImageSlot, tokenizer: Tokenizer): number {
 	return tokenizer.imageTokens(base64ImageSize(slot.image.data), slot.image.detail);
-}
-
-function hasSignedThinking(entry: SessionEntry): boolean {
-	if (entry.type !== "message" || entry.message.role !== "assistant") return false;
-	return entry.message.content.some(
-		block =>
-			block.type === "redactedThinking" || (block.type === "thinking" && block.thinkingSignature !== undefined),
-	);
-}
-
-/** Context messages whose `historyRewriteAt` marker reaches the converted prompt (see `convertToLlm`). */
-type HistoryRewriteCarrierMessage = Exclude<
-	AgentMessage,
-	AssistantMessage | BranchSummaryMessage | CompactionSummaryMessage
->;
-
-/** Context entries that can record a prefix-bound history rewrite without touching assistant turns. */
-type HistoryRewriteCarrierEntry =
-	| (SessionMessageEntry & { message: HistoryRewriteCarrierMessage })
-	| CustomMessageEntry;
-
-function isHistoryRewriteCarrierMessage(message: AgentMessage): message is HistoryRewriteCarrierMessage {
-	return message.role !== "assistant" && message.role !== "branchSummary" && message.role !== "compactionSummary";
-}
-
-function canCarryHistoryRewriteAt(entry: SessionEntry): entry is HistoryRewriteCarrierEntry {
-	if (!isContextEntry(entry)) return false;
-	return entry.type === "custom_message" || isHistoryRewriteCarrierMessage(entry.message);
-}
-
-function stampEntryHistoryRewriteAt(entry: HistoryRewriteCarrierEntry, rewriteAt: number): void {
-	if (entry.type === "message") {
-		entry.message.historyRewriteAt = Math.max(entry.message.historyRewriteAt ?? rewriteAt, rewriteAt);
-		invalidateMessageCache(entry.message);
-		return;
-	}
-	entry.historyRewriteAt = Math.max(entry.historyRewriteAt ?? rewriteAt, rewriteAt);
 }
 
 /** Non-empty text blocks of a tool result: the part elision replaces. */
@@ -496,7 +376,7 @@ export function inspectBranchContext(
 		if (isProtectedToolResult(toolResult, toolCallsById.get(toolResult.toolCallId), protectedTools)) continue;
 		const fragments = textFragments(toolResult);
 		const tokens = fragments.length > 0 ? tokenizer.countTokens(fragments) : 0;
-		const alreadyPruned = toolResult.prunedAt !== undefined;
+		const alreadyPruned = toolResult.prunedAt !== undefined || toolResult.collapsedStub === true;
 		if (!alreadyPruned && tokens > 0) prunableToolResults++;
 		ranked.push({
 			item: {
@@ -524,67 +404,8 @@ export function inspectBranchContext(
 	};
 }
 
-/** Deep-clone each distinct entry before a prune mutates it. */
-export function createPruneRollbackSnapshot(
-	entries: Iterable<SessionEntry>,
-	description: string,
-): PruneRollbackSnapshot {
-	const seen = new Set<SessionEntry>();
-	const captured: PruneRollbackEntry[] = [];
-	for (const entry of entries) {
-		if (seen.has(entry)) continue;
-		seen.add(entry);
-		captured.push({ entry, before: structuredClone(entry) });
-	}
-	return { entries: captured, createdAt: Date.now(), description };
-}
-
-/** Append additional pre-mutation entry clones to an existing rollback snapshot (deduplicated). */
-export function capturePruneRollbackEntries(snapshot: PruneRollbackSnapshot, entries: Iterable<SessionEntry>): void {
-	const seen = new Set<SessionEntry>(snapshot.entries.map(captured => captured.entry));
-	for (const entry of entries) {
-		if (seen.has(entry)) continue;
-		seen.add(entry);
-		snapshot.entries.push({ entry, before: structuredClone(entry) });
-	}
-}
-
-/** Make `target`'s own fields exactly `source`'s, keeping `target`'s identity. */
-function replaceFields(target: object, source: object): void {
-	const fields = target as Record<string, unknown>;
-	for (const key of Object.keys(fields)) {
-		if (!Object.hasOwn(source, key)) delete fields[key];
-	}
-	Object.assign(fields, source);
-}
-
-/**
- * Restore every captured entry in place and return how many were restored.
- * A message entry keeps its live `message` object (the agent's in-memory
- * history shares it), with that message's cached token/convert results
- * dropped. The snapshot is spent afterwards; restoring it again returns 0.
- */
-export function restorePruneRollbackSnapshot(snapshot: PruneRollbackSnapshot): number {
-	const restored = snapshot.entries.splice(0);
-	for (const { entry, before } of restored) {
-		const liveMessage = entry.type === "message" ? entry.message : undefined;
-		replaceFields(entry, before);
-		if (liveMessage === undefined || entry.type !== "message") continue;
-		replaceFields(liveMessage, entry.message);
-		entry.message = liveMessage;
-		invalidateMessageCache(liveMessage);
-	}
-	return restored.length;
-}
-
-/**
- * Replace image carriers older than the newest `keepRecent` in every
- * model-visible, unprotected, non-assistant message inside the active context
- * window. Propagates prefix-bound thinking invalidation markers when an edit
- * precedes an assistant turn with signed thinking, and snapshots every mutated
- * entry first.
- */
-export function pruneImagesInEntries(
+/** Plan removing all but the newest `keepRecent` eligible images without touching persisted entries. */
+export function planImagePrune(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	options: PruneImagesOptions = {},
@@ -597,13 +418,12 @@ export function pruneImagesInEntries(
 	const protectedTools = options.protectedTools ?? DEFAULT_PROTECTED_TOOLS;
 	const toolCallsById = collectToolCallsById(entries.slice(start));
 	let keepBudget = Math.max(0, options.keepRecent ?? 0);
-	const targets: Array<{
-		entryIndex: number;
-		entry: SessionMessageEntry | CustomMessageEntry;
-		/** Slots to prune in descending order within the entry (safe for index splices). */
-		slots: ImageSlot[];
-	}> = [];
-	// Newest first, so the kept images are the most recent ones.
+	let removed = 0;
+	let tokensFreed = 0;
+	let placeholderTokens: number | undefined;
+	const ops: Extract<ShakeEdit, { kind: "pruneImages" }>[] = [];
+	const savings: ContextPrunePlan["savings"] = [];
+	// Newest first, so any kept images within an entry are a suffix.
 	for (let i = entries.length - 1; i >= start; i--) {
 		const entry = entries[i];
 		if (!isContextEntry(entry)) continue;
@@ -611,103 +431,41 @@ export function pruneImagesInEntries(
 		if (toolResult && isProtectedToolResult(toolResult, toolCallsById.get(toolResult.toolCallId), protectedTools)) {
 			continue;
 		}
-		const allSlots = collectEntryImageSlots(entry, metadataWire);
-		if (allSlots.length === 0) continue;
-		const prunedSlots: ImageSlot[] = [];
-		for (let slotIndex = allSlots.length - 1; slotIndex >= 0; slotIndex--) {
-			if (keepBudget > 0) keepBudget--;
-			else prunedSlots.push(allSlots[slotIndex]!);
+		const slots = collectEntryImageSlots(entry, metadataWire);
+		const kept = Math.min(keepBudget, slots.length);
+		keepBudget -= kept;
+		const count = slots.length - kept;
+		if (count === 0) continue;
+		let freed = 0;
+		for (let j = 0; j < count; j++) {
+			const slot = slots[j]!;
+			const cost = slot.placeholder ? (placeholderTokens ??= tokenizer.countTokens(PRUNED_IMAGE_PLACEHOLDER)) : 0;
+			freed += Math.max(0, imageSlotTokens(slot, tokenizer) - cost);
 		}
-		if (prunedSlots.length > 0) targets.push({ entryIndex: i, entry, slots: prunedSlots });
+		removed += count;
+		tokensFreed += freed;
+		ops.push({ kind: "pruneImages", entryId: entry.id, count });
+		savings.push([i, freed]);
 	}
-	if (targets.length === 0) return { removed: 0, tokensFreed: 0 };
+	if (ops.length === 0) return { removed, tokensFreed };
 
-	// If any pruned image precedes an assistant turn carrying signed/redacted thinking,
-	// record `historyRewriteAt` on the edited entry itself (never mutating persisted
-	// assistant entries and never stamping `toolResult.prunedAt`, which is the text-elision
-	// sentinel). `convertToLlm` propagates `historyRewriteAt` to `transformMessages` so
-	// prefix-bound providers strip stale signatures cleanly while disk history stays intact.
-	const earliestMutatedIdx = targets[targets.length - 1]!.entryIndex;
-	let firstSignedAssistantIdx = -1;
-	let maxSignedAssistantTimestamp = 0;
-	for (let i = earliestMutatedIdx + 1; i < entries.length; i++) {
+	// Invalidate prefix-bound signatures only on the wire, leaving assistant turns untouched.
+	const at = Date.now();
+	let rewriteAt: number | undefined;
+	for (let i = savings.at(-1)![0] + 1; i < entries.length; i++) {
 		const entry = entries[i];
-		if (!isContextEntry(entry) || !hasSignedThinking(entry)) continue;
-		if (firstSignedAssistantIdx < 0) firstSignedAssistantIdx = i;
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			maxSignedAssistantTimestamp = Math.max(maxSignedAssistantTimestamp, entry.message.timestamp);
-		}
+		if (
+			!isContextEntry(entry) ||
+			entry.type !== "message" ||
+			entry.message.role !== "assistant" ||
+			!entry.message.content.some(
+				block => block.type === "redactedThinking" || (block.type === "thinking" && block.thinkingSignature !== undefined),
+			)
+		) continue;
+		rewriteAt = Math.max(rewriteAt ?? at, entry.message.timestamp);
 	}
-
-	let markerTarget: HistoryRewriteCarrierEntry | undefined;
-	if (firstSignedAssistantIdx >= 0) {
-		const earliestEntry = entries[earliestMutatedIdx];
-		if (earliestEntry && canCarryHistoryRewriteAt(earliestEntry)) {
-			markerTarget = earliestEntry;
-		} else {
-			for (let i = firstSignedAssistantIdx - 1; i >= start; i--) {
-				const candidate = entries[i];
-				if (candidate && canCarryHistoryRewriteAt(candidate)) {
-					markerTarget = candidate;
-					break;
-				}
-			}
-		}
-	}
-
-	const entriesToSnapshot: SessionEntry[] = targets.map(target => target.entry);
-	if (markerTarget) entriesToSnapshot.push(markerTarget);
-	const snapshot = createPruneRollbackSnapshot(entriesToSnapshot, "prune images");
-	const placeholderTokens = tokenizer.countTokens(PRUNED_IMAGE_PLACEHOLDER);
-	let removed = 0;
-	let tokensFreed = 0;
-	const tokensFreedByEntry = new Map<SessionEntry, number>();
-	for (const { entry, slots } of targets) {
-		let entryFreed = 0;
-		for (const slot of slots) {
-			const beforeTokens = imageSlotTokens(slot, tokenizer);
-			let slotFreed = 0;
-			switch (slot.kind) {
-				case "content": {
-					slot.content[slot.index] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
-					slotFreed = Math.max(0, beforeTokens - placeholderTokens);
-					break;
-				}
-				case "fileMention": {
-					slot.file.image = undefined;
-					if (!slot.file.content) {
-						slot.file.content = PRUNED_IMAGE_PLACEHOLDER;
-						slotFreed = Math.max(0, beforeTokens - placeholderTokens);
-					} else {
-						slotFreed = beforeTokens;
-					}
-					break;
-				}
-				case "bashExecution": {
-					if (slot.message.images) {
-						slot.message.images.splice(slot.index, 1);
-						if (slot.message.images.length === 0) slot.message.images = undefined;
-					}
-					slotFreed = beforeTokens;
-					break;
-				}
-			}
-			entryFreed += slotFreed;
-			tokensFreed += slotFreed;
-			removed++;
-		}
-		tokensFreedByEntry.set(entry, entryFreed);
-		// Message entries keep a stable message identity across rebuilds; custom
-		// messages are re-materialized on every build and cache nothing.
-		if (entry.type === "message") invalidateMessageCache(entry.message);
-	}
-
-	if (firstSignedAssistantIdx >= 0 && markerTarget) {
-		const rewriteAt = Math.max(Date.now(), maxSignedAssistantTimestamp);
-		stampEntryHistoryRewriteAt(markerTarget, rewriteAt);
-	}
-
-	return { removed, tokensFreed, tokensFreedByEntry, snapshot };
+	if (rewriteAt !== undefined) ops.at(-1)!.historyRewriteAt = rewriteAt;
+	return { removed, tokensFreed, plan: { delta: { at, ops }, savings } };
 }
 
 /**
@@ -720,9 +478,9 @@ export function pruneImagesInEntries(
  * `[pruned: <summary or "<tool> output"> — full output: local://<artifact>.log (section N)]`
  * (no pointer without `artifactId`), and `offloadedSections` carries the
  * original text for the host to write as that artifact
- * ({@link formatPrunedToolResultsArtifact}). Snapshots the affected entries first.
+ * ({@link formatPrunedToolResultsArtifact}).
  */
-export function elideToolResultsInEntries(
+export function planToolResultElision(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	options: ElideToolResultsOptions,
@@ -742,7 +500,9 @@ export function elideToolResultsInEntries(
 	const summary = options.summary === undefined ? "" : oneLine(options.summary, SUMMARY_MAX_CHARS);
 	const toolCallsById = collectToolCallsById(entries.slice(start));
 
-	const items: Array<{ region: ToolResultShakeRegion; replacement: string; replacementTokens: number }> = [];
+	const ops: ShakeEdit[] = [];
+	const savings: ContextPrunePlan["savings"] = [];
+	let tokensFreed = 0;
 	const offloadedSections: OffloadedToolResultSection[] = [];
 	const elidedIds = new Set<string>();
 	for (let i = start; i < entries.length; i++) {
@@ -752,13 +512,13 @@ export function elideToolResultsInEntries(
 		if (!toolResult) continue;
 		const targeted = requested.has(toolResult.toolCallId);
 		if (!targeted && (minTokens === undefined || i >= recentStart)) continue;
-		if (toolResult.prunedAt !== undefined) continue;
+		if (toolResult.prunedAt !== undefined || toolResult.collapsedStub) continue;
 		if (isProtectedToolResult(toolResult, toolCallsById.get(toolResult.toolCallId), protectedTools)) continue;
 		const fragments = textFragments(toolResult);
 		if (fragments.length === 0) continue;
 		const tokens = tokenizer.countTokens(fragments);
 		if (!targeted && minTokens !== undefined && tokens < minTokens) continue;
-		const section = items.length + 1;
+		const section = ops.length + 1;
 		const label = summary.length > 0 ? summary : `${toolResult.toolName} output`;
 		const replacement =
 			options.artifactId === undefined
@@ -768,17 +528,10 @@ export function elideToolResultsInEntries(
 		// A placeholder at least as large as the output only grows the context.
 		if (tokens <= replacementTokens) continue;
 		const originalText = fragments.join("\n");
-		items.push({
-			region: {
-				kind: "toolResult",
-				entry: entry as SessionMessageEntry,
-				tokens,
-				originalText,
-				label: toolResult.toolName,
-			},
-			replacement,
-			replacementTokens,
-		});
+		ops.push(shakeToolResultEdit(entry.id, toolResult, replacement, replacementTokens, "elide"));
+		const freed = tokens - replacementTokens;
+		savings.push([i, freed]);
+		tokensFreed += freed;
 		offloadedSections.push({
 			section,
 			entryId: entry.id,
@@ -790,22 +543,13 @@ export function elideToolResultsInEntries(
 		elidedIds.add(toolResult.toolCallId);
 	}
 	const skippedIds = [...requested].filter(id => !elidedIds.has(id));
-	if (items.length === 0) return { elided: 0, tokensFreed: 0, offloadedSections, skippedIds };
-
-	const snapshot = createPruneRollbackSnapshot(
-		items.map(item => item.region.entry),
-		"elide tool results",
-	);
-	let tokensFreed = 0;
-	const tokensFreedByEntry = new Map<SessionEntry, number>();
-	for (const { region, replacement, replacementTokens } of items) {
-		// Keeps non-text blocks, stamps `prunedAt`, and drops the message's cached counts.
-		applyShakeRegion(region, replacement, replacementTokens);
-		const freed = Math.max(0, region.tokens - replacementTokens);
-		tokensFreed += freed;
-		tokensFreedByEntry.set(region.entry, (tokensFreedByEntry.get(region.entry) ?? 0) + freed);
-	}
-	return { elided: items.length, tokensFreed, offloadedSections, skippedIds, tokensFreedByEntry, snapshot };
+	return {
+		elided: ops.length,
+		tokensFreed,
+		offloadedSections,
+		skippedIds,
+		...(ops.length > 0 && { plan: { delta: { at: Date.now(), ops }, savings } }),
+	};
 }
 
 /** Artifact body whose `### section N` headings match the elision placeholders' section numbers. */

@@ -1,3 +1,4 @@
+import { readLines } from "@oh-my-pi/pi-utils/stream";
 import { getToolDefinitions, handleToolCall, type ToolArguments, type ToolDefinition } from "./mcp-tools";
 
 export interface JsonRpcRequest {
@@ -94,35 +95,19 @@ export async function runStdio(
 	input: ReadableStream<Uint8Array> = Bun.stdin.stream(),
 	output: WritableOutput = Bun.stdout,
 ): Promise<void> {
-	const reader = input.getReader();
 	const decoder = new TextDecoder();
-	let buffer = "";
-	try {
-		while (true) {
-			const chunk = await reader.read();
-			if (chunk.done) break;
-			buffer += decoder.decode(chunk.value, { stream: true });
-			let newline = buffer.indexOf("\n");
-			while (newline >= 0) {
-				const line = buffer.slice(0, newline).trim();
-				buffer = buffer.slice(newline + 1);
-				if (line.length > 0) {
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(line);
-					} catch {
-						output.write(`${JSON.stringify(err(null, -32700, "Parse error"))}\n`);
-						newline = buffer.indexOf("\n");
-						continue;
-					}
-					const response = await handleJsonRpc(parsed as JsonRpcRequest);
-					if (response !== null) output.write(`${JSON.stringify(response)}\n`);
-				}
-				newline = buffer.indexOf("\n");
-			}
+	for await (const bytes of readLines(input, undefined, { requireTerminator: true })) {
+		const line = decoder.decode(bytes).trim();
+		if (!line) continue;
+		let parsed: JsonRpcRequest;
+		try {
+			parsed = JSON.parse(line) as JsonRpcRequest;
+		} catch {
+			output.write(`${JSON.stringify(err(null, -32700, "Parse error"))}\n`);
+			continue;
 		}
-	} finally {
-		reader.releaseLock();
+		const response = await handleJsonRpc(parsed);
+		if (response !== null) output.write(`${JSON.stringify(response)}\n`);
 	}
 }
 

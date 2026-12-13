@@ -7,12 +7,12 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { argsSummaryCells } from "../../tools/args";
 import type { McpTerm } from "../../tools/mcp";
-import { expandHint, hangingWrap, moreLinesHint, spinnerGlyph } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
+import { COLLAPSED_JSON, EXPANDED_JSON, expandHint, hangingWrap, moreLinesHint, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 
@@ -61,7 +61,7 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 	let hint: string | undefined;
 	if (term.json !== undefined) {
 		// Tree rows are cut to the width: a wrapped row would restart left of its gutter.
-		const tree = jsonTreeRows(theme, term.json, expanded ? EXPANDED_TREE : COLLAPSED_TREE).rows;
+		const tree = jsonRows(theme, term.json, expanded ? EXPANDED_JSON : COLLAPSED_JSON).rows;
 		output.push(...tree.map(row => truncate(row, cx.width)));
 		if (!expanded) hint = expandHint(theme);
 	} else {
@@ -89,7 +89,7 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 		expanded && term.args
 			? [
 					theme.fg("dim", "Args"),
-					...jsonTreeRows(theme, term.args).rows.map(row => truncate(row, cx.width)),
+					...jsonRows(theme, term.args, EXPANDED_JSON).rows.map(row => truncate(row, cx.width)),
 					"",
 					...output,
 				]

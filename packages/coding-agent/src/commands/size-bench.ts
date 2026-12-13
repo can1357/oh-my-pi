@@ -18,7 +18,7 @@ export default class SizeBench extends Command {
 		probes: Flags.integer({
 			description: `Probes per family (factual + verbatim), 6-${SIZE_BENCH_PROBES.facts.length} (default: ${SIZE_BENCH_PROBES.facts.length})`,
 		}),
-		par: Flags.integer({ description: "Models benchmarked concurrently (default: 2)" }),
+		par: Flags.integer({ description: "Models benchmarked concurrently (default: all)" }),
 		"probe-par": Flags.integer({ description: "Concurrent probe requests per model (default: 12)" }),
 		json: Flags.boolean({ description: "Output JSON with full calibration, tier curve, and estimates" }),
 	};

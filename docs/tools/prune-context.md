@@ -6,7 +6,7 @@
 
 - Entry: `packages/coding-agent/src/tools/prune-context.ts` (`PruneContextTool`)
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/prune-context.md`
-- Entry mutation and rollback snapshots: `packages/coding-agent/src/session/context-prune.ts`
+- Planning and journal projection: `packages/coding-agent/src/session/context-prune.ts`, `packages/coding-agent/src/session/shake-delta.ts`
 - Host, persistence, and pending-rollback bookkeeping: `packages/coding-agent/src/session/session-maintenance.ts`
 - Provider-rejection rollback: `packages/coding-agent/src/session/turn-recovery.ts`, with request-shape classification in `AIError.isHistoryShapeRejection` (`packages/ai/src/error/flags.ts`)
 - Registration: `packages/coding-agent/src/tools/registry.ts`
@@ -41,8 +41,8 @@
 ## Flow and Side Effects
 
 1. Only the active context window is touched, resolved with the same `/clear` reset, model-readable compaction, and retained-tail rules as the prompt itself. Archived history stays as it was.
-2. Before mutating, the host snapshots every entry it changes. The session journal is rewritten, the live agent history is replaced, and provider sessions that cache history are closed so the next request carries the pruned context.
-3. The snapshot stays pending until a later provider response accepts the pruned history. If the next request fails with an HTTP 400/422 that looks like a request-shape rejection (not auth, rate limit, server, context overflow, effort/thinking, or tool-schema errors), every pending prune is restored in reverse order and the turn retries once on the same model. This rollback has its own once-per-prompt allowance and does not spend `retry.maxRetries`. When the rollback restores nothing, the failed request is not replayed unchanged; only a model fallback may run.
+2. The host appends the reduction to the active branch. The original transcript stays intact, and provider sessions that cache history are closed so the next request uses the pruned context.
+3. The reduction stays pending until a provider accepts the pruned history. If the next request fails with an HTTP 400/422 request-shape rejection (not auth, rate limit, server, context overflow, effort/thinking, or tool-schema errors), the host reverts the pending reductions on this branch and retries once on the same model. This rollback has its own once-per-prompt allowance and does not spend `retry.maxRetries`. When the rollback restores nothing, the failed request is not replayed unchanged; only a model fallback may run.
 4. Pending rollbacks are dropped on a new session, fork, branch, or switch to another session or cwd.
 
 ## Limits and Errors
@@ -50,7 +50,7 @@
 - A session without a context-prune host fails with a `ToolError`.
 - Invalid counts (`limit`, `keepRecent`, `minTokens`) and `elide` without targets fail with a `ToolError`.
 - Skill content, protected tools, and already-pruned results are never elided.
-- `elide` fails when the recovery artifact cannot be allocated or written; a failed write restores the entries first.
+- `elide` leaves the context unchanged if the recovery artifact cannot be allocated or written.
 - Cancellation is checked before each mutation.
 
 ## Related

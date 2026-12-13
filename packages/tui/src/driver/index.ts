@@ -9,6 +9,7 @@
  * the log while the driver runs (see `terminal-output-guard`).
  */
 import * as tty from "node:tty";
+import { isolateThreadStartsFromConsole } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
@@ -128,6 +129,12 @@ export function createTerminalDriver(
 		!options.stdout &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true;
+	// A console whose terminal stops reading blocks every thread start, and JSC waits for the GC/JIT
+	// helper threads it starts lazily (as does the pool behind the sink's async writes): without this
+	// a stalled terminal froze the whole process.
+	if (process.platform === "win32" && process.stdout.isTTY === true && !isolateThreadStartsFromConsole()) {
+		logger.debug("thread starts still wait on the console: unexpected KernelBase loader entry");
+	}
 	// Our own descriptor of that terminal: fd 1 goes to the log while we run, so frames, geometry and
 	// resizes come from here. Without one (Windows, a descriptor that cannot be reopened) fd 1 stays ours.
 	const outputFd = ownsProcessTerminal ? terminalOutputFd() : null;
@@ -175,6 +182,8 @@ export function createTerminalDriver(
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
 	const forcedInPlace = options.inPlaceResize ?? envFlag(env.PI_TUI_RESIZE_IN_PLACE);
 	const multiplexed = (): boolean => terminal.identity.multiplexer !== null;
+	// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
+	const hostOwnsGrid = (): boolean => terminal.identity.conpty && !multiplexed();
 	const warp = (): boolean => terminal.identity.id === "warp";
 
 	const kittyReady = signal(true);
@@ -249,15 +258,20 @@ export function createTerminalDriver(
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
-		if (pending <= BACKLOG_DEFER_BYTES) return false;
+		// ConPTY can resize while an async write is in flight. Don't queue more frames against
+		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
+		if (pending === 0 || (!hostOwnsGrid() && pending <= BACKLOG_DEFER_BYTES)) return false;
 		if (!deferred) {
 			deferred = true;
+			let waiting = false;
 			stream.onDrain(() => {
 				deferred = false;
-				emitResize();
+				if (waiting) emitResize();
 			});
+			waiting = true;
 		}
-		return true;
+		// A stream without fd backpressure can report itself drained synchronously.
+		return deferred;
 	};
 
 	const emitResize = (): void => {
@@ -269,8 +283,7 @@ export function createTerminalDriver(
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
 		multiplexer: multiplexed,
-		// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
-		hostOwnsGrid: () => terminal.identity.conpty && !multiplexed(),
+		hostOwnsGrid,
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.

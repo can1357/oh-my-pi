@@ -25,6 +25,7 @@ import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
+import { truncateForPrompt } from "../../tools/approval";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -39,13 +40,18 @@ import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./que
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
+	getSearchProviderLabel,
 	SearchProviderError,
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
 } from "./types";
 
-import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
+import {
+	cfgProvidersWebKeyless,
+	cfgProvidersWebSearchProviderChoice,
+	cfgProvidersWebSearchTimeoutSeconds,
+} from "../../session/settings";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -57,10 +63,57 @@ export const webSearchSchema = type({
 	num_search_results: "number?",
 });
 
-export type SearchToolParams = typeof webSearchSchema.infer;
+/**
+ * Tool arguments. `provider` is advertised only while `providers.webSearchProviderChoice`
+ * is on (see {@link WebSearchTool.parameters}), and honored only then: it names one
+ * search family of the configured `web` chain.
+ */
+export type SearchToolParams = typeof webSearchSchema.infer & { provider?: string };
 
+/** One-shot CLI search parameters. */
 export interface SearchQueryParams extends SearchToolParams {
+	/** Catalog selector for one-shot CLI searches; wins over `provider`. */
 	model?: string;
+}
+
+/**
+ * The search family a `web` chain entry belongs to, as the `provider` argument names it:
+ * the engine id for `web/<engine>` (`hosted` for the session-model placeholder), else the
+ * chat model's grounding (`xai`, `anthropic`, …), which groups its credential transports.
+ */
+function searchFamilyOf(model: Model<Api>): string | undefined {
+	return modelKind(model) === "search" ? model.id : model.webSearch;
+}
+
+/** Distinct search families of the `web` chain `auto` walks, in chain order. */
+function webChainFamilies(activeSettings: Settings, modelRegistry: ModelRegistry): string[] {
+	const chain = resolveRoleChain("web", activeSettings, roleCandidatePool("web", activeSettings, modelRegistry));
+	const families = new Set<string>();
+	for (const candidate of chain) {
+		const family = searchFamilyOf(candidate.model);
+		if (family) families.add(family);
+	}
+	return [...families];
+}
+
+/**
+ * Whether `--offline` lets a web-role model run: only hosted search on the
+ * session model's own provider. Search-only catalog entries use the synthetic
+ * "web" provider; their backend is not the session's model endpoint.
+ */
+function offlineEligible(model: Model<Api>, sessionModel: Model<Api> | undefined): boolean {
+	return !!sessionModel && model.provider === sessionModel.provider && modelKind(model) !== "search";
+}
+
+/** Error result for a search that never reached a provider. */
+function searchError(message: string): {
+	content: Array<{ type: "text"; text: string }>;
+	details: SearchResultDetails;
+} {
+	return {
+		content: [{ type: "text" as const, text: `Error: ${message}` }],
+		details: { response: { provider: "none", sources: [] }, error: message },
+	};
 }
 
 /** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
@@ -169,6 +222,11 @@ interface ExecuteSearchOptions {
 	sessionModel?: Model<Api>;
 	settings?: Settings;
 	signal?: AbortSignal;
+	/**
+	 * One-shot CLI catalog selector (`omp q --model`); wins over `params.provider`. Kept out of the
+	 * tool arguments so a model-issued call cannot smuggle it in through an undeclared field.
+	 */
+	model?: string;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
 }
@@ -262,7 +320,7 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 /** Execute web search */
 async function executeSearch(
 	_toolCallId: string,
-	params: SearchQueryParams,
+	params: SearchToolParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
@@ -271,14 +329,37 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
-	const candidates = params.model
-		? (() => {
-				const resolved = resolveModelRoleValue(params.model, pool, { settings: activeSettings });
-				return resolved.model
-					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
-					: [];
-			})()
-		: resolveRoleChain("web", activeSettings, pool);
+	const selector = options.model || undefined;
+	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
+	// in; otherwise (or for `auto`) the whole configured chain runs.
+	const family =
+		!selector &&
+		params.provider !== undefined &&
+		params.provider !== "auto" &&
+		cfgProvidersWebSearchProviderChoice.get(activeSettings)
+			? params.provider
+			: undefined;
+	// A pinned request names its backend; the X/HN chain reorders do not apply.
+	const pinned = selector !== undefined || family !== undefined;
+	const offline = cfgOffline.get(activeSettings);
+	let candidates: RoleChainCandidate[];
+	if (selector) {
+		const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings });
+		candidates = resolved.model
+			? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
+			: [];
+	} else {
+		candidates = resolveRoleChain("web", activeSettings, pool);
+		if (family !== undefined) {
+			// The chain is the allowlist: a family pin narrows it, falling back only within the family.
+			candidates = candidates.filter(candidate => searchFamilyOf(candidate.model) === family);
+			if (candidates.length === 0) {
+				return searchError(
+					`${getSearchProviderLabel(family)} is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain.`,
+				);
+			}
+		}
+	}
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
@@ -286,12 +367,12 @@ async function executeSearch(
 		activeSettings,
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
+	if (!pinned && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!params.model && hnOnly) expanded = preferHackerNews(expanded, pool);
+	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
@@ -303,8 +384,9 @@ async function executeSearch(
 		// Preserve the default for one-shot callers that do not initialize Settings.
 	}
 
-	// Only a per-request selector reaches a keyless service once the user turned them off.
-	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(activeSettings);
+	// Only a one-shot CLI selector reaches a keyless service once the user turned them off; a
+	// model-chosen `provider` stays behind the gate.
+	const keylessAllowed = selector !== undefined || cfgProvidersWebKeyless.get(activeSettings);
 	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
@@ -319,24 +401,14 @@ async function executeSearch(
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
-		if (cfgOffline.get(activeSettings)) {
-			const activeProvider = options.sessionModel?.provider;
-			// Search-only catalog entries use the synthetic "web" provider; their
-			// backend is not the session's model endpoint, so do not infer a match.
-			if (
-				!activeProvider ||
-				candidate.model.provider !== activeProvider ||
-				modelKind(candidate.model) === "search"
-			) {
-				continue;
-			}
-		}
+		if (offline && !offlineEligible(candidate.model, options.sessionModel)) continue;
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
 		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
 		const cooldownEnds = rateLimitedUntil.get(engineKey);
-		if (cooldownEnds !== undefined && !params.model) {
+		// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
+		if (cooldownEnds !== undefined && selector === undefined) {
 			if (cooldownEnds > Date.now()) {
 				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
 				failures.push({
@@ -504,17 +576,18 @@ async function executeSearch(
 	}
 
 	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = cfgOffline.get(activeSettings)
+		const message = offline
 			? "No web search backend is available on the active model's provider under --offline."
-			: params.model
-				? `No web search model matches selector "${params.model}".`
+			: selector
+				? `No web search model matches selector "${selector}".`
 				: keylessSkipped
-					? "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
-					: "No web search model configured.";
-		return {
-			content: [{ type: "text" as const, text: `Error: ${message}` }],
-			details: { response: { provider: "none", sources: [] }, error: message },
-		};
+					? family !== undefined
+						? `${getSearchProviderLabel(family)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
+						: "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
+					: family !== undefined
+						? `${getSearchProviderLabel(family)} web search is unavailable. Configure its credentials or omit the provider argument to use the configured chain.`
+						: "No web search model configured.";
+		return searchError(message);
 	}
 
 	const lastFailure = failures[failures.length - 1];
@@ -560,9 +633,11 @@ export async function runSearchQuery(
 		throw new Error("Failed to initialize authentication storage");
 	}
 	try {
-		return await executeSearch("cli-web-search", params, {
+		const { model, ...toolParams } = params;
+		return await executeSearch("cli-web-search", toolParams, {
 			authStorage,
 			modelRegistry: options.modelRegistry,
+			model,
 			sessionId: options.sessionId,
 			sessionModel: options.sessionModel,
 			settings: options.settings,
@@ -583,6 +658,12 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
+/** Approval prompt rows for a search: the query it would send to a provider. */
+function formatSearchApprovalDetails(args: unknown): string[] {
+	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
+	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+}
+
 /**
  * Web search tool implementation.
  *
@@ -591,20 +672,47 @@ let registryDescription: string | undefined;
 export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
 	readonly approval = "read" as const;
+	readonly formatApprovalDetails = formatSearchApprovalDetails;
 	/** Touches no file: later edits need not wait for the search. */
 	touchedFiles(): readonly string[] {
 		return [];
 	}
 	readonly label = "Web Search";
-	readonly parameters = webSearchSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 	readonly summary = "Search the web for up-to-date information";
 
 	#session: ToolSession;
+	/** Schema with the `provider` enum, built at the first read with the opt-in on, then kept stable for the prompt cache. */
+	#providerChoiceSchema: typeof webSearchSchema | undefined;
 
 	constructor(session: ToolSession) {
 		this.#session = session;
+	}
+
+	/**
+	 * Adds `provider` while `providers.webSearchProviderChoice` is on: `auto` plus the search
+	 * families of the `web` chain `auto` walks, so the model only chooses among engines the
+	 * user configured.
+	 */
+	get parameters(): typeof webSearchSchema {
+		const activeSettings = this.#session.settings ?? settings;
+		const modelRegistry = this.#session.modelRegistry;
+		if (!modelRegistry || !cfgProvidersWebSearchProviderChoice.get(activeSettings)) return webSearchSchema;
+		if (!this.#providerChoiceSchema) {
+			const families = webChainFamilies(activeSettings, modelRegistry);
+			// No usable chain yet (models still loading): offer nothing, and look again next read.
+			if (families.length === 0) return webSearchSchema;
+			// Same inferred shape at the call sites: `SearchToolParams` already carries `provider?: string`.
+			this.#providerChoiceSchema = webSearchSchema.merge({
+				"provider?": type
+					.enumerated("auto", ...families)
+					.describe(
+						"search engine for this request, from the user's configured web chain; omit or auto walks the whole chain with fallback. A named engine never falls back to another: report its failure, and retry without provider only when another engine is acceptable",
+					),
+			}) as unknown as typeof webSearchSchema;
+		}
+		return this.#providerChoiceSchema;
 	}
 
 	/** Advertises X search operators when xAI credentials existed at the process's first read. */
@@ -644,6 +752,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 	parameters: webSearchSchema,
 
 	approval: "read",
+	formatApprovalDetails: formatSearchApprovalDetails,
 	async execute(
 		toolCallId: string,
 		params: SearchToolParams,
