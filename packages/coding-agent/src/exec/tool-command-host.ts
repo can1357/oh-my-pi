@@ -57,7 +57,8 @@ async function shellCwdDiffers(shellCwd: string, sessionCwd: string): Promise<bo
  * Forward the shell cwd into the parameter a tool marks `"x-omp-path": "cwd"` (it resolves its relative paths
  * against that parameter); otherwise identify a path that would use the wrong cwd. Opt-in, not inferred from a
  * parameter named `cwd`: a tool may take one and still resolve other paths against the session.
- * MCP servers resolve their own arguments independently of either local directory.
+ * MCP servers resolve their own arguments independently of either local directory, so an MCP tool keeps that
+ * explicit opt-in but skips the path-name check.
  */
 async function applyShellCwd(
 	args: Record<string, unknown>,
@@ -66,7 +67,6 @@ async function applyShellCwd(
 	sessionCwd: string,
 ): Promise<string | undefined> {
 	if (shellCwd === sessionCwd) return;
-	if ("mcpServerName" in tool && typeof tool.mcpServerName === "string") return;
 	const schema = toolWireSchema(tool);
 	const properties = isRecord(schema.properties) ? schema.properties : undefined;
 	const cwdKey =
@@ -83,6 +83,7 @@ async function applyShellCwd(
 		}
 		if (typeof value === "string" && path.isAbsolute(value)) return;
 	}
+	if ("mcpServerName" in tool && typeof tool.mcpServerName === "string") return;
 	const found = cwdRelativePathArgument(args, properties);
 	if (found !== undefined && (await shellCwdDiffers(shellCwd, sessionCwd))) return found;
 }

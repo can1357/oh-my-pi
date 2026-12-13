@@ -324,6 +324,29 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 		expect(reply).toEqual({ exitCode: 0, stdout: `${expected}\n`, stderr: "" });
 	});
 
+	it("forwards the shell directory into an MCP tool's cwd marked x-omp-path: cwd", async () => {
+		const received: unknown[] = [];
+		const runner: Tool & { mcpServerName: string; mcpToolName: string } = {
+			name: "mcp__runner_run",
+			label: "Run",
+			description: "Runs files relative to its cwd.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, paths: { type: "string" } },
+			},
+			mcpServerName: "runner",
+			mcpToolName: "run",
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ran" }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([runner]), toolCallId: "call" });
+		const reply = await handler({ ...request(runner.name, ["--paths", "a.test.ts"]), cwd: elsewhere });
+		expect(reply.exitCode).toBe(0);
+		expect(received).toEqual([{ cwd: elsewhere, paths: "a.test.ts" }]);
+	});
+
 	it.each([
 		["forwards the shell directory into a cwd marked x-omp-path: cwd", { "x-omp-path": "cwd" }, 0],
 		["keeps refusing a relative path when cwd is unmarked", {}, 2],
