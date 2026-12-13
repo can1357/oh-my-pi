@@ -12,7 +12,7 @@
 
 ### Changed
 
-- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. Assigning a role in `/models` while on a preset changes only that session until `/modelpreset save` writes it back ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. Assigning a role in `/models` while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.

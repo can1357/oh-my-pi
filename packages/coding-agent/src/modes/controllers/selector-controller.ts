@@ -24,6 +24,7 @@ import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
 	applyModelPreset,
+	detachedModelPresetWarning,
 	editSessionModelRole,
 	formatModelPresetSwitch,
 	modelPresetSaveOutcome,
@@ -1898,6 +1899,7 @@ export class SelectorController {
 							}
 						: undefined,
 				);
+				this.#warnDetachedModelPreset();
 			}
 		} catch (error) {
 			done();
@@ -2000,6 +2002,13 @@ export class SelectorController {
 		this.ctx.showStatus(
 			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
 		);
+		this.#warnDetachedModelPreset();
+	}
+
+	/** After a resume, fork or rewind: warn when the session is on unsaved role edits to its preset. */
+	#warnDetachedModelPreset(): void {
+		const warning = detachedModelPresetWarning(this.ctx.settings);
+		if (warning) this.ctx.showWarning(warning);
 	}
 
 	async showCopySelector(): Promise<void> {
@@ -2455,6 +2464,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
+		this.#warnDetachedModelPreset();
 		return true;
 	}
 

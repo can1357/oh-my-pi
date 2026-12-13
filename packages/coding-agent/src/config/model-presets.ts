@@ -19,7 +19,7 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
@@ -366,6 +366,18 @@ async function applyModelPresetLocked(
 		session.setThinkingLevel(live.thinkingLevel);
 	}
 	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
+}
+
+/**
+ * Warning for a session on role edits to its preset that were never saved back (detached), for
+ * hosts to show when they resume, fork or rewind it; undefined when the session is not detached.
+ */
+export function detachedModelPresetWarning(settings: Settings): string | undefined {
+	const current = settings.sessionModelPreset;
+	if (current?.roles === undefined) return undefined;
+	// The name comes from a session file, which may hold any config key or be written elsewhere.
+	const preset = sanitizeText(current.preset);
+	return `Session is on unsaved role edits to model preset "${preset}": /modelpreset save ${preset} keeps them, /modelpreset switch ${preset} drops them`;
 }
 
 /** Short summary of a switch outcome for status lines and command output. */

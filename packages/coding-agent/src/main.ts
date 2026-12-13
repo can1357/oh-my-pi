@@ -48,7 +48,7 @@ import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
-import { applyPresetLaunchThinkingLevel, getModelPreset } from "./config/model-presets";
+import { applyPresetLaunchThinkingLevel, detachedModelPresetWarning, getModelPreset } from "./config/model-presets";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
@@ -2630,6 +2630,10 @@ export async function runRootCommand(
 			await rebuildScopedModels(session, parsedArgs, modelRegistry, settingsInstance);
 		});
 		watchScopedModelSettings(session, parsedArgs, modelRegistry, settingsInstance);
+
+		// Only a resumed session can start detached from its preset.
+		const modelPresetWarning = detachedModelPresetWarning(session.settings);
+		if (modelPresetWarning) notifs.push({ kind: "warn", message: modelPresetWarning });
 
 		if (modelFallbackMessage) {
 			notifs.push({ kind: "warn", message: modelFallbackMessage });
