@@ -47,6 +47,18 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
 	});
 
+	it("resumes after /shake collapses a tool exchange agy already received, but not a stub for another call", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
+		messages[2] = toolResultMessage("agy_1", "[collapsed 1 tool call (read)]", { collapsedStub: true });
+		const next = user("next");
+		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+
+		messages[1] = assistantMessage([{ type: "toolCall", id: "agy_2", name: "read", arguments: {} }]);
+		expect(planTurn([...messages, next], ledger).kind).toBe("fresh");
+	});
+
 	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
 		const fence = "```ts\nconst oldSource = true;\n```";
 		const answer = assistantMessage(

@@ -5,6 +5,7 @@
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+- Antigravity CLI conversations stay live after `/shake` collapses a tool exchange, instead of falling back to a full-history replay that can exceed agy's prompt size limit ([#22790](https://github.com/can1357/oh-my-pi/issues/22790))
 
 ## [19.6.0] - 2026-12-12
 
