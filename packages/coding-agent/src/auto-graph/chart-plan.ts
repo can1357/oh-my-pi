@@ -507,65 +507,87 @@ const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
 
+/** A year written before the quarter, half or month it places (`2026 Q1`, `FY26 H2`, `2026 Jan`). */
+const YEAR_FIRST =
+	/^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d)[\s/-]+(?=(?:q[1-4]|h[12])\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/i;
+
 /**
  * The kind of step `header` names, when it names one: `month`, `quarter`, `date`, `half`, `year` or a run word
  * (`run`, `day`, `#`). Columns of one kind are an axis; `2025` beside `Q1 2026` is a year beside its quarters.
  */
 function stepKind(header: string): string | undefined {
-	if (MONTH.test(header)) return "month";
-	const sequence = SEQUENCE_LABEL.exec(header)?.[0];
+	const step = header.replace(YEAR_FIRST, "");
+	if (MONTH.test(step)) return "month";
+	const sequence = SEQUENCE_LABEL.exec(step)?.[0];
 	if (sequence) return /^q/i.test(sequence) ? "quarter" : sequence.replace(/[\d.\s]+/g, "").toLowerCase();
 	if (parseCell(header).kind === "date") return "date";
-	const period = PERIOD_HEADER.exec(header)?.[0];
+	const period = PERIOD_HEADER.exec(step)?.[0];
 	if (period) return /^h/i.test(period) ? "half" : "year";
 	return undefined;
 }
 
-/** A word that only places a header in a run of steps: a quarter, half, year, month, number or run word. */
-const STEP_WORD =
-	/^(?:q[1-4]|h[12]|fy\d*|\d+(?:\.\d+)*|#\d*|v\d*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|run|day|week|month|iter(?:ation)?|round|step|phase|epoch|version|wave|attempt|pass|batch)$/i;
-
-/** What a step header measures besides its step (`revenue` in `Q1 Revenue`); empty for a bare step (`Q1 2026`). */
-function stepMeasure(header: string): string {
-	return header
-		.toLowerCase()
-		.split(/[\s/,.:–-]+/)
-		.filter(word => word && !STEP_WORD.test(word))
-		.join(" ");
-}
+/** A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`). */
+const MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})\b)?/i;
 
 /** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
 const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
 
+const STEP_YEARS = new RegExp(STEP_YEAR.source, "gi");
+
+/** The longest leading words of a date `header` that read as a date (`2026-01-02 18:00` in `2026-01-02 18:00 Revenue`). */
+function leadingDate(header: string): string | undefined {
+	const ends = Array.from(header.matchAll(/\s+|$/g), space => space.index);
+	for (let at = ends.length - 1; at >= 0; at--) {
+		const date = header.slice(0, ends[at]);
+		if (Number.isFinite(Date.parse(date))) return date;
+	}
+	return undefined;
+}
+
+/**
+ * What a step header of `kind` ({@link stepKind}) measures besides its step and year: `revenue` in `Q1 2026 Revenue`
+ * or `2026 Q1 Revenue`, `7 day retention` in `Q1 7-day retention`; empty for a bare step (`Q1 2026`).
+ */
+function stepMeasure(header: string, kind: string): string {
+	const step = header.replace(YEAR_FIRST, "");
+	const lead =
+		kind === "date"
+			? leadingDate(step)
+			: (kind === "month" ? MONTH_DAY : kind === "half" || kind === "year" ? PERIOD_HEADER : SEQUENCE_LABEL).exec(
+					step,
+				)?.[0];
+	return step
+		.slice(lead?.length ?? 0)
+		.replace(STEP_YEARS, " ")
+		.toLowerCase()
+		.split(/[\s/,.:–-]+/)
+		.filter(Boolean)
+		.join(" ");
+}
+
 /**
  * Where a header of step `kind` ({@link stepKind}) falls: its month, quarter or half as a month of the year it
- * writes (`Q1 2026` after `Q4 2025`), its date, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
- * its run's number; undefined when it writes nothing to place it by.
+ * writes (`Q1 2026` after `Q4 2025`), its date and time, its year, its version (`19.6.2`, ordered by
+ * {@link stepOrder}) or its run's number; undefined when it writes nothing to place it by.
  */
 function stepPosition(header: string, kind: string): number | string | undefined {
 	if (kind === "date") {
-		// The longest leading words that read as a date, so a measure after it keeps its time of day
-		// (`2026-01-02 18:00 Revenue`).
-		const words = header.split(/\s+/);
-		for (let end = words.length; end > 0; end--) {
-			const time = Date.parse(words.slice(0, end).join(" "));
-			if (Number.isFinite(time)) return time;
-		}
-		return undefined;
+		const date = leadingDate(header);
+		return date === undefined ? undefined : Date.parse(date);
 	}
 	if (kind === "v" || kind === "version") return /\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?/i.exec(header)?.[0];
 	const year = STEP_YEAR.exec(header);
 	const months = year ? 12 * Number(year[1] ?? `20${year[2]}`) : 0;
 	if (kind === "year") return year ? months : undefined;
-	// A month's day, when the header writes one (`Jan 3 2026`), places it within the month.
+	const step = header.replace(YEAR_FIRST, "");
 	if (kind === "month")
 		return (
 			months +
-			"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(header.slice(0, 3).toLowerCase()) / 3 +
-			Number(/^[a-z]+\.?\s+(\d{1,2})\b/i.exec(header)?.[1] ?? 0) / 32
+			"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(step.slice(0, 3).toLowerCase()) / 3 +
+			Number(MONTH_DAY.exec(step)?.[1] ?? 0) / 32
 		);
-	// Both read `Q3`/`H2` at the start of the header (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
-	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(header[1]) - 1);
+	// Both read `Q3`/`H2` at the start of the step (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
+	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(step[1]) - 1);
 	const run = /\d+(?:\.\d+)?/.exec(header);
 	return run ? Number(run[0]) : undefined;
 }
@@ -588,13 +610,13 @@ function stepOrder(a: number | string, b: number | string): number {
 function stepRun(measures: readonly TableColumn[], rows: readonly number[]): readonly TableColumn[] | undefined {
 	const first = measures[0];
 	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
-	const measure = stepMeasure(first.header);
 	const kind = stepKind(first.header);
 	if (kind === undefined) return undefined;
+	const measure = stepMeasure(first.header, kind);
 	const run = measures.every(
 		column =>
 			stepKind(column.header) === kind &&
-			stepMeasure(column.header) === measure &&
+			stepMeasure(column.header, kind) === measure &&
 			!column.mixed &&
 			column.arrowShare === 0 &&
 			column.dim === first.dim &&

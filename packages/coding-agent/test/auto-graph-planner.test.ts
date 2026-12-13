@@ -93,6 +93,14 @@ describe("local guess", () => {
 			["South", "$90", "$9", "$110", "$11"],
 		];
 		expect(lines(["Region", "Q1 Revenue", "Q1 Profit", "Q2 Revenue", "Q2 Profit"], regions)).toBe(false);
+		const retention = [
+			["North", "40", "42", "44", "46"],
+			["South", "38", "40", "41", "43"],
+		];
+		const windows = ["Q1 7-day", "Q2 30-day", "Q3 7-day", "Q4 30-day"];
+		expect(lines(["Region", ...windows.map(window => `${window} retention`)], retention)).toBe(false);
+		const weekly = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `${quarter} 7-day retention`);
+		expect(lines(["Region", ...weekly], retention)).toBe(true);
 		const arrows = [
 			["North", "10", "12 → 18", "15", "17"],
 			["South", "8", "9", "11", "12"],
@@ -174,6 +182,9 @@ describe("local guess", () => {
 		const versions = ["v19.6.0", "v19.6.1", "v19.6.2", "v19.6.10"];
 		expect(lines(["Region", ...versions], sales)).toBe(true);
 		expect(lines(["Region", versions[0]!, versions[2]!, versions[1]!, versions[3]!], sales)).toBe(false);
+		const yearFirst = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `2026 ${quarter} Revenue`);
+		expect(lines(["Region", ...yearFirst], sales)).toBe(true);
+		expect(lines(["Region", yearFirst[0]!, yearFirst[2]!, yearFirst[1]!, yearFirst[3]!], sales)).toBe(false);
 	});
 
 	it("keeps rows a status column badges in a chart of the rows", () => {
