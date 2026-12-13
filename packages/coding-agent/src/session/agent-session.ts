@@ -298,12 +298,7 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import {
-	AUTO_THINKING,
-	parseConfiguredThinkingLevel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "../thinking/levels";
+import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";

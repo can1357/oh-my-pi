@@ -5,13 +5,13 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
-import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import { readThinkingCapability, writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
 const context: Context = { messages: [{ role: "user", content: "the real task", timestamp: 1 }] };
 
-function unknownModel<TApi extends Api>(api: TApi): Model<TApi> {
+function unknownModel<TApi extends Api>(api: TApi, spec: Partial<ModelSpec<TApi>> = {}): Model<TApi> {
 	return buildModel({
 		id: "unlisted-reasoner",
 		name: "Unlisted reasoner",
@@ -22,6 +22,7 @@ function unknownModel<TApi extends Api>(api: TApi): Model<TApi> {
 		contextWindow: 128_000,
 		maxTokens: 65_536,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		...spec,
 	});
 }
 
@@ -269,6 +270,43 @@ describe("unknown-dialect thinking off switch", () => {
 			enable: { format: "openai", efforts: [Effort.Low, Effort.High, Effort.Max] },
 			disable: { mode: "chat-template-thinking-false" },
 		});
+	});
+
+	it.each([false, true])("reprobes an added tier and caches the result (inconclusive=%s)", async inconclusive => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const configure = (efforts: Effort[]) =>
+			unknownModel("openai-completions", { reasoning: true, thinking: { mode: "effort", efforts } });
+		const model = configure([Effort.Low, Effort.High]);
+		writeThinkingCapability(
+			model,
+			{
+				disable: {
+					checkedAt: Date.now(),
+					mode: "none-effort",
+					attempts: [{ mode: "none-effort", accepted: true, observed: false }],
+				},
+			},
+			temp.join("models.db"),
+		);
+		const original = harness(temp, () => chatSuccess(), model);
+		await original.run(Effort.High);
+
+		const edited = harness(
+			temp,
+			body =>
+				inconclusive && isCapabilityProbe(body) && body.reasoning_effort === "max"
+					? transientFailure()
+					: chatSuccess(),
+			configure([Effort.Low, Effort.High, Effort.Max]),
+		);
+		await edited.run(Effort.Max);
+		expect(edited.probes().map(body => body.reasoning_effort)).toContain("max");
+		expect(edited.sent().reasoning_effort).toBe(inconclusive ? "high" : "max");
+
+		const probes = edited.probes().length;
+		await edited.run(Effort.Max);
+		await edited.off();
+		expect(edited.probes()).toHaveLength(probes);
 	});
 });
 

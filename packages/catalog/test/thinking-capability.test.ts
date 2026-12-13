@@ -11,6 +11,7 @@ import {
 	readThinkingCapability,
 	type ThinkingDisableCapability,
 	type ThinkingEnableCapability,
+	type ThinkingProbeAttempt,
 	withThinkingCapability,
 	writeThinkingCapability,
 } from "@oh-my-pi/pi-catalog/thinking-capability";
@@ -34,11 +35,12 @@ function capability(overrides: Partial<ThinkingEnableCapability> = {}): Thinking
 		format: "openai",
 		efforts: [Effort.Low, Effort.High],
 		observed: false,
-		attempts: [
-			{ format: "openai", effort: Effort.Low, accepted: true, observed: false },
-			{ format: "openai", effort: Effort.Medium, accepted: false, observed: false },
-			{ format: "openai", effort: Effort.High, accepted: true, observed: false },
-		],
+		attempts: STANDARD_EFFORTS.map(effort => ({
+			format: "openai",
+			effort,
+			accepted: effort === Effort.Low || effort === Effort.High,
+			observed: false,
+		})),
 		...overrides,
 	};
 }
@@ -358,7 +360,15 @@ describe("persisted thinking controls", () => {
 				format: "none",
 				efforts: [],
 				observed,
-				attempts: [{ format: "none", accepted: true, observed }],
+				attempts: [
+					{ format: "none", accepted: true, observed },
+					...STANDARD_EFFORTS.map<ThinkingProbeAttempt>(effort => ({
+						format: "openai",
+						effort,
+						accepted: false,
+						observed: false,
+					})),
+				],
 			});
 			writeThinkingCapability(model, { enable: learned }, dbPath);
 			const resolved = withThinkingCapability(model, dbPath);

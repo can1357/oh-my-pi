@@ -6,7 +6,7 @@ import {
 	type ThinkingCapabilityCacheKey,
 	writeCachedThinkingCapability,
 } from "./model-cache";
-import { GOOGLE_THINKING_BUDGETS } from "./model-thinking";
+import { getSupportedStandardEfforts, GOOGLE_THINKING_BUDGETS } from "./model-thinking";
 import { toModelSpec } from "./provider-models/bundled-references";
 import type { AnthropicCompat, Api, Model, OpenAICompat, OpenAIReasoningDisableMode, ThinkingConfig } from "./types";
 
@@ -40,6 +40,8 @@ export interface ThinkingEnableCapability {
 	efforts: readonly Effort[];
 	observed: boolean;
 	attempts: readonly ThinkingProbeAttempt[];
+	/** Standard tiers scheduled for this probe, including those that did not finish. */
+	probeLadder?: readonly StandardEffort[];
 	/** Some probes ahead of or within this format did not finish; cached only for {@link PARTIAL_RETRY_MS}. */
 	partial?: boolean;
 }
@@ -72,7 +74,6 @@ export interface ThinkingCapability {
 	disable?: ThinkingDisableCapability;
 }
 
-type ProbeModel = Pick<Model, "provider" | "api" | "baseUrl" | "id" | "requestModelId">;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Retry window for partial results: long enough to stop per-turn reprobing, short enough to catch recovered tiers. */
 const PARTIAL_RETRY_MS = 30 * 60 * 1000;
@@ -163,6 +164,8 @@ function isEnableCapability(value: unknown): value is ThinkingEnableCapability {
 	if (!("format" in value) || !isFormat(value.format)) return false;
 	if (!("observed" in value) || typeof value.observed !== "boolean") return false;
 	if (!("efforts" in value) || !Array.isArray(value.efforts) || !value.efforts.every(isEffort)) return false;
+	if ("probeLadder" in value && (!Array.isArray(value.probeLadder) || !value.probeLadder.every(isEffort)))
+		return false;
 	let previous = -1;
 	for (const effort of value.efforts) {
 		const index = STANDARD_EFFORTS.indexOf(effort);
@@ -203,7 +206,7 @@ function freshHalves(capability: ThinkingCapability): ThinkingCapability | undef
 	return freshEnable ? { enable } : { disable };
 }
 
-function cacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
+function cacheKey(model: Model): ThinkingCapabilityCacheKey | undefined {
 	try {
 		const endpoint = new URL(model.baseUrl);
 		// Authentication may travel in userinfo, queries or fragments; none belongs
@@ -235,7 +238,34 @@ function freshCapability(serialized: string): ThinkingCapability | undefined {
 	}
 }
 
-/** Partial evidence never replaces a fresh complete half. */
+/** Candidate tiers for an enable probe: advertised depths for a known ladder, all depths otherwise. */
+export function thinkingProbeLadder(model: Model): readonly StandardEffort[] {
+	return model.thinking && !model.thinking.unverified ? getSupportedStandardEfforts(model) : STANDARD_EFFORTS;
+}
+
+/** Reuse enable evidence only when it covers every tier the current model would probe. */
+function forModel(model: Model, capability: ThinkingCapability | undefined): ThinkingCapability | undefined {
+	if (!capability?.enable || !model.thinking) return capability;
+	const { enable, disable } = capability;
+	const ladder = thinkingProbeLadder(model);
+	const probed = enable.probeLadder;
+	if (probed !== undefined) {
+		if (ladder.every(effort => probed.includes(effort))) return capability;
+	} else {
+		// Older rows record finished attempts only. A binary winner does not filter tiers.
+		const binary =
+			enable.format !== "none" &&
+			enable.attempts.some(
+				attempt => attempt.format === enable.format && attempt.accepted && attempt.effort === undefined,
+			);
+		if (binary || ladder.every(effort => enable.attempts.some(attempt => attempt.effort === effort))) {
+			return capability;
+		}
+	}
+	return disable === undefined ? undefined : { disable };
+}
+
+/** Partial evidence never replaces a fresh complete half that covers the current probe. */
 function mergeHalf<T extends { partial?: boolean }>(stored: T | undefined, incoming: T | undefined): T | undefined {
 	if (incoming === undefined || (incoming.partial && stored !== undefined && !stored.partial)) return stored;
 	return incoming;
@@ -247,21 +277,21 @@ function merge(stored: ThinkingCapability | undefined, incoming: ThinkingCapabil
 	return { ...(enable && { enable }), ...(disable && { disable }) };
 }
 
-/** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
-export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
+/** Read fresh metadata for this endpoint and wire id, omitting enable evidence that misses current probe tiers. */
+export function readThinkingCapability(model: Model, dbPath?: string): ThinkingCapability | undefined {
 	const key = cacheKey(model);
 	if (!key) return undefined;
 	const serialized = readCachedThinkingCapability(key, dbPath);
-	return serialized === undefined ? undefined : freshCapability(serialized);
+	return serialized === undefined ? undefined : forModel(model, freshCapability(serialized));
 }
 
 /**
  * Merge probe evidence into the stored row and return the capability now in effect. A half
- * the evidence omits keeps its stored value; `partial` evidence expires after a short retry
- * window and never replaces a fresh complete half another process saved meanwhile.
+ * the evidence omits keeps its stored value. A partial half expires after a short retry
+ * window and never replaces a fresh complete half that covers the current probe.
  */
 export function writeThinkingCapability(
-	model: ProbeModel,
+	model: Model,
 	capability: ThinkingCapability,
 	dbPath?: string,
 ): ThinkingCapability {
@@ -271,8 +301,8 @@ export function writeThinkingCapability(
 	for (let attempt = 0; attempt < MERGE_WRITE_ATTEMPTS; attempt++) {
 		const serialized = readCachedThinkingCapability(key, dbPath);
 		const stored = serialized === undefined ? undefined : freshCapability(serialized);
-		merged = merge(stored, capability);
-		if (merged.enable === stored?.enable && merged.disable === stored?.disable) return merged;
+		merged = merge(capability.enable === undefined ? stored : forModel(model, stored), capability);
+		if (merged.enable === stored?.enable && merged.disable === stored?.disable) break;
 		let raced = false;
 		writeCachedThinkingCapability(key, JSON.stringify(merged), dbPath, {
 			keep: current => {
@@ -280,9 +310,9 @@ export function writeThinkingCapability(
 				return raced;
 			},
 		});
-		if (!raced) return merged;
+		if (!raced) break;
 	}
-	return merged;
+	return forModel(model, merged) ?? {};
 }
 
 /**

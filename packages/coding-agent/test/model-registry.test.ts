@@ -16,7 +16,7 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import { type ThinkingEnableCapability, writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
@@ -1022,16 +1022,20 @@ describe("ModelRegistry", () => {
 				const options = override ? { cacheDbPath: dbPath } : undefined;
 				const initial = create(undefined, options);
 				expect(initial.find("custom-thinking", "unknown-local")?.thinking?.unverified).toBe(true);
-				const attempts = [{ format: "openai" as const, effort: Effort.Medium, accepted: true, observed: false }];
 				for (const id of ids) {
 					const model = initial.find("custom-thinking", id);
 					if (!model) throw new Error(`Expected custom-thinking/${id}`);
-					const enable = {
+					const enable: ThinkingEnableCapability = {
 						checkedAt: Date.now(),
-						format: "openai" as const,
+						format: "openai",
 						efforts: [Effort.Medium],
 						observed: false,
-						attempts,
+						attempts: (model.thinking?.efforts ?? []).map(effort => ({
+							format: "openai",
+							effort,
+							accepted: effort === Effort.Medium,
+							observed: false,
+						})),
 					};
 					writeThinkingCapability(model, { enable }, dbPath);
 				}
@@ -1053,6 +1057,37 @@ describe("ModelRegistry", () => {
 				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual({ ...gpt5, efforts: [Effort.Medium] });
 			},
 		);
+
+		test("keeps a newly declared models.yml effort selectable before the host has probed it", async () => {
+			const provider = "custom-thinking";
+			const id = "unlisted-reasoner";
+			const configure = (efforts: Effort[]) =>
+				createFromYaml({
+					[provider]: customProvider("openai-completions", "https://custom.example/v1", {
+						id,
+						thinking: { mode: "effort", efforts },
+					}),
+				});
+			const oldEfforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
+			const original = (await configure(oldEfforts)).find(provider, id);
+			if (!original) throw new Error(`Expected ${provider}/${id}`);
+			writeThinkingCapability(
+				original,
+				{
+					enable: {
+						checkedAt: Date.now(),
+						format: "openai",
+						efforts: oldEfforts,
+						observed: true,
+						attempts: oldEfforts.map(effort => ({ format: "openai", effort, accepted: true, observed: true })),
+					},
+				},
+				cacheDb,
+			);
+
+			const edited = await configure([Effort.Low, Effort.High, Effort.Max]);
+			expect(edited.find(provider, id)?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		});
 
 		test("probes thinking controls only for untyped custom hosts and projects a learned off switch", () => {
 			const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";

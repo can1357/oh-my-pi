@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- New thinking tiers added in `models.yml` stay selectable and are checked on the next thinking-enabled request without refreshing the model cache ([#22803](https://github.com/can1357/oh-my-pi/issues/22803)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

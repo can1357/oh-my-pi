@@ -1,5 +1,5 @@
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
@@ -9,6 +9,7 @@ import {
 	type ThinkingEnableCapability,
 	type ThinkingProbeAttempt,
 	type ThinkingProbeFormat,
+	thinkingProbeLadder,
 	writeThinkingCapability,
 } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { $env, logger, untilAborted } from "@oh-my-pi/pi-utils";
@@ -231,13 +232,11 @@ interface ProbeSelection {
 
 async function probe<TApi extends Api>(
 	model: Model<TApi>,
+	ladder: readonly Effort[],
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
 ): Promise<ProbeSelection> {
 	const batches = formatBatches(model);
-	// A known ladder is lineage truth; only an unverified one tries every tier.
-	const ladder: readonly Effort[] =
-		model.thinking && !model.thinking.unverified ? getSupportedStandardEfforts(model) : STANDARD_EFFORTS;
 	const requested = options.reasoning ?? Effort.High;
 	const efforts = ladder.includes(requested) ? [requested, ...ladder.filter(effort => effort !== requested)] : ladder;
 	// A toggle sends no tier, but the request must still name one the model serves.
@@ -405,7 +404,12 @@ async function probeDisable<TApi extends Api>(
 	return { checkedAt: Date.now(), mode: winner ?? "none", attempts, ...(partial && { partial }) };
 }
 
-function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: string | undefined): string {
+function flightKey(
+	direction: "enable" | "disable",
+	model: Model<Api>,
+	dbPath: string | undefined,
+	ladder?: readonly Effort[],
+): string {
 	return JSON.stringify([
 		direction,
 		dbPath,
@@ -413,6 +417,7 @@ function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: s
 		model.api,
 		model.baseUrl,
 		model.requestModelId ?? model.id,
+		ladder,
 	]);
 }
 
@@ -451,11 +456,13 @@ async function learnEnable<TApi extends Api>(
 	const dbPath = options.thinkingCapabilityDbPath;
 	const cached = readThinkingCapability(model, dbPath);
 	if (cached?.enable) return cached;
-	return shareProbe(flightKey("enable", model, dbPath), options, async shared => {
-		const selection = await probe(model, shared, run);
+	const ladder = thinkingProbeLadder(model);
+	return shareProbe(flightKey("enable", model, dbPath, ladder), options, async shared => {
+		const selection = await probe(model, ladder, shared, run);
 		if (!selection.persist) return { ...cached, enable: selection.dispatch };
-		const saved = writeThinkingCapability(model, { enable: selection.persist }, dbPath);
-		const enable = saved.enable ?? selection.persist;
+		const evidence = { ...selection.persist, probeLadder: ladder };
+		const saved = writeThinkingCapability(model, { enable: evidence }, dbPath);
+		const enable = saved.enable ?? evidence;
 		logger.debug("Learned thinking capability", {
 			provider: model.provider,
 			model: model.id,
@@ -465,7 +472,7 @@ async function learnEnable<TApi extends Api>(
 			partial: enable.partial === true,
 		});
 		// A complete half saved by another process outranks this run's partial evidence.
-		return enable === selection.persist ? { ...saved, enable: selection.dispatch } : saved;
+		return enable === evidence ? { ...saved, enable: selection.dispatch } : saved;
 	});
 }
 
