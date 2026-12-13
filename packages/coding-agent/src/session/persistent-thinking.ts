@@ -156,13 +156,16 @@ export class PersistentThinking {
 		for (const control of this.#controls) {
 			if (control.after > lastAnchor) break;
 			if (!matchesAnchor(control, messages)) {
+				// A rewritten history (a branch switch before the next main turn) still carries the
+				// controls before it, as the main turn's own validation keeps them.
 				const found = messages[control.after - 1];
-				logger.debug("Persistent controls not replayed: history diverged from the main turns", {
+				logger.debug("Persistent controls replayed only up to where history diverged from the main turns", {
 					index: control.after - 1,
 					expected: { role: control.role, timestamp: control.timestamp },
 					found: found && { role: found.role, timestamp: found.timestamp },
+					replayed: count,
 				});
-				return 0;
+				return count;
 			}
 			count++;
 		}
