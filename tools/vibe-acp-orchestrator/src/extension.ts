@@ -143,12 +143,15 @@ export function createVibeExtension(options: VibeExtensionOptions = {}) {
 				"Delegate one basic read/write coding task to the official Mistral Vibe agent over ACP. " +
 				"Vibe works only inside the given cwd (default: the session cwd); shell/terminal requests are rejected; " +
 				"file writes need write=true. Returns Vibe's final message and a run summary.",
+			// `pi.zod` is what the tool runtime accepts at execution; the extension
+			// `ToolDefinition` type spells its parameters as the pi-ai schema union, which
+			// an omptype schema does not structurally satisfy.
 			parameters: z.object({
 				task: z.string().describe("Self-contained task for Vibe"),
 				cwd: z.string().optional().describe("Directory inside the session cwd to run in"),
 				model: z.string().optional().describe(`Vibe model (default: ${DEFAULT_MODEL})`),
 				write: z.boolean().optional().describe("Allow Vibe to write files inside cwd"),
-			}),
+			}) as unknown as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
 			approval: args =>
 				typeof args === "object" && args !== null && "write" in args && args.write === true ? "write" : "read",
 			async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
