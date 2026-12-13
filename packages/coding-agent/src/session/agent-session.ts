@@ -14978,18 +14978,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
-	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
-	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
-	 * exist in the session. Non-message entries between results (labels, custom entries) are
-	 * kept only when a later result follows them.
+	 * Extend `entryId` through its batch's tool results on the selected branch, never
+	 * beyond the active leaf ({@link fork}, {@link navigateTree} onto a non-user entry).
+	 * Off that branch, follow only a unique continuation. Bookkeeping entries are kept
+	 * only when a later matching result follows them.
 	 */
 	#resolveCutLeaf(entryId: string): string {
+		function isBatchBoundary(entry: SessionEntry): boolean {
+			return (
+				entry.type === "reset_boundary" ||
+				entry.type === "compaction" ||
+				entry.type === "branch_summary" ||
+				(entry.type === "custom_message" && !entry.excludeFromContext)
+			);
+		}
 		const answered = new Set<string>();
 		let batch: AssistantMessage | undefined;
 		const path = this.sessionManager.getBranch(entryId);
 		for (let index = path.length - 1; index >= 0; index--) {
 			const entry = path[index];
+			if (isBatchBoundary(entry)) break;
 			if (entry.type !== "message") continue;
 			if (entry.message.role === "toolResult") {
 				answered.add(entry.message.toolCallId);
@@ -15003,22 +15011,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (block.type === "toolCall" && !answered.has(block.id)) pending.add(block.id);
 		}
 
+		if (pending.size === 0) return entryId;
+		const active = this.sessionManager.getBranchView();
+		const onActivePath = active[path.length - 1]?.id === entryId;
+		let index = path.length;
 		let leafId = entryId;
 		let cursor = entryId;
 		while (pending.size > 0) {
-			const children = this.sessionManager.getChildren(cursor);
-			const result = children.findLast(
-				child =>
-					child.type === "message" && child.message.role === "toolResult" && pending.has(child.message.toolCallId),
-			);
-			if (result?.type === "message" && result.message.role === "toolResult") {
-				pending.delete(result.message.toolCallId);
-				leafId = cursor = result.id;
-				continue;
+			// The active path, including its leaf, is authoritative. For an off-path
+			// target only a unique continuation is known: never pick a sibling answer.
+			let next: SessionEntry | undefined;
+			if (onActivePath) next = active[index++];
+			else {
+				const children = this.sessionManager.getChildren(cursor);
+				if (children.length === 1) next = children[0];
 			}
-			// Step over a lone bookkeeping entry; any message or fork in the tree ends the batch.
-			if (children.length !== 1 || children[0].type === "message") break;
-			cursor = children[0].id;
+			if (!next) break;
+			if (next.type === "message") {
+				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
+				leafId = next.id;
+			} else if (isBatchBoundary(next)) break;
+			cursor = next.id;
 		}
 		return leafId;
 	}
