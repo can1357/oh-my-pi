@@ -2286,6 +2286,10 @@ mod tests {
 		let (bare, worktree) = (parent.join("bare.git"), parent.join("main"));
 		git(&parent, &["clone", "-q", "--bare", &repo.to_string_lossy(), "bare.git"]);
 		git(&bare, &["worktree", "add", "-q", &worktree.to_string_lossy(), "main"]);
+		// The fixture's identity is local to its repository, so the bare clone
+		// of it has none of its own; `git commit` below needs one.
+		git(&worktree, &["config", "user.name", "t"]);
+		git(&worktree, &["config", "user.email", "t@t"]);
 		std::fs::write(worktree.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) =
 			guarded(&worktree, "PI_GIT_GUARD_OVNFS=ovnfs git checkout tracked.txt").await;
