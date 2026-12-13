@@ -22,7 +22,7 @@ import type {
 	PythonExecutionMessage,
 } from "./messages";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
-import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
 import { truncateMiddle } from "../tools/streaming-output";
@@ -558,8 +558,7 @@ export function formatHistoryEventLine(
 		}
 		case "compactionSummary": {
 			const summary = msg as CompactionSummaryMessage;
-			const label =
-				audience === "model" ? "compaction" : compactionLabel(summary.method, "done", portableCompactionSymbols);
+			const label = audience === "model" ? "compaction" : compactionSummaryLabel(summary, portableCompactionSymbols);
 			return `[${label}] ${previewLine(summary.summary, transform)}`;
 		}
 		case "fileMention": {
