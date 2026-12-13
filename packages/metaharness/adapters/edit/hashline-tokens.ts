@@ -42,6 +42,7 @@ const counts = encodings.map(encoding => ({
 	},
 	totals: { readArgs: 0, readReply: 0, editArgs: 0, editReply: 0 },
 }));
+const diffSha256: Record<string, string> = {};
 let edits = 0;
 for (const [path, entry] of files) {
 	const match = /^fixtures\/([^/]+)\/input\/(.+)$/.exec(path);
@@ -73,6 +74,8 @@ for (const [path, entry] of files) {
 	const result = await new EditTool(host, "hashline").execute("edit", { input });
 	const reply = textContent(result.content, "\n");
 	if (result.isError || !(await readFile(destination)).equals(expected)) throw new Error(`${path}: ${reply}`);
+	if (!result.details?.diff || result.details.diffOmitted) throw new Error(`Missing full diff: ${path}`);
+	diffSha256[`${task}/${file}`] = new Bun.CryptoHasher("sha256").update(result.details.diff).digest("hex");
 	const readJson = JSON.stringify(readArgs);
 	const editJson = JSON.stringify({ input });
 	for (const { encoding, totals } of counts) {
@@ -84,4 +87,4 @@ for (const [path, entry] of files) {
 	edits++;
 }
 if (!edits) throw new Error("No changed fixtures");
-console.log(JSON.stringify({ edits, counts }, null, 2));
+console.log(JSON.stringify({ edits, counts, diffSha256 }, null, 2));
