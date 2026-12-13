@@ -337,7 +337,10 @@ export function resolveRateLimitResetAt(input: {
 	for (const limit of input.limits) {
 		const at = limit.window?.resetsAt;
 		if (at === undefined || !Number.isFinite(at) || at <= nowMs) continue;
-		const exhausted = limit.status === "exhausted" || (resolveUsedFraction(limit) ?? 0) >= 1;
+		// Advisory limits (e.g. a spent PAYG-funded monthly allowance with status "warning")
+		// continue serving requests and must not override an earlier retry deadline.
+		const advisory = limit.status === "warning" || limit.status === "ok";
+		const exhausted = limit.status === "exhausted" || (!advisory && (resolveUsedFraction(limit) ?? 0) >= 1);
 		if (exhausted) {
 			if (blocked === undefined || at > blocked) blocked = at;
 		} else if (soonest === undefined || at < soonest) {

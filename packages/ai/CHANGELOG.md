@@ -6,6 +6,10 @@
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
 
+### Changed
+
+- Mistral requests to official `api.mistral.ai` hosts now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) and `x-affinity` KV-cache headers (leaving custom proxies on `x-session-id` and supporting `PI_MISTRAL_API_BILLING=1` opt-out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget` ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

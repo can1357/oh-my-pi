@@ -68,14 +68,19 @@ describe("resolveScheduleWhen", () => {
 
 describe("resolveRateLimitResetAt", () => {
 	const nowMs = 1_000_000_000;
-	const limit = (windowId: string, usedFraction: number, resetsAt: number): UsageLimit => ({
+	const limit = (
+		windowId: string,
+		usedFraction: number,
+		resetsAt: number,
+		status?: UsageLimit["status"],
+	): UsageLimit => ({
 		id: windowId,
 		label: windowId,
 		scope: { provider: "anthropic", windowId },
 		window: { id: windowId, label: windowId, resetsAt },
 		amount: { usedFraction, unit: "percent" },
+		...(status !== undefined ? { status } : {}),
 	});
-
 	it("waits for the latest of the exhausted windows and known blocks", () => {
 		expect(
 			resolveRateLimitResetAt({
@@ -100,6 +105,16 @@ describe("resolveRateLimitResetAt", () => {
 		expect(
 			resolveRateLimitResetAt({ nowMs, blockedUntil: [nowMs - MIN], limits: [limit("5h", 1, nowMs - MIN)] }),
 		).toBeUndefined();
+	});
+
+	it("does not let an advisory 100%+ PAYG warning bucket override an earlier retry deadline", () => {
+		expect(
+			resolveRateLimitResetAt({
+				nowMs,
+				blockedUntil: [nowMs + 2 * HOUR],
+				limits: [limit("monthly", 1.125, nowMs + 30 * 24 * HOUR, "warning")],
+			}),
+		).toBe(nowMs + 2 * HOUR);
 	});
 });
 

@@ -229,7 +229,7 @@ describe("Duplicate Tool Results Regression", () => {
 
 	it.each([
 		["openai", "gpt-4o-mini", `call_${"a".repeat(35)}`, `call_${"a".repeat(30)}_dup1`],
-		["mistral", "mistral-large-latest", "ABCDEF123", "ABCDEdup1"],
+		["mistral", "mistral-large-2411", "ABCDEF123", "ABCDEdup1"],
 	])("keeps duplicate ids distinct after %s completions id caps", (provider, modelId, duplicateId, expected) => {
 		const target = model("openai-completions", provider, modelId, `https://api.${provider}.com/v1`);
 		const ids = wireIds(target, [
