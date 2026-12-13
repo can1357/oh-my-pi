@@ -24,6 +24,7 @@ import {
 	type CompletionProbe,
 	type CompletionProbeInput,
 	type CredentialCompletionResult,
+	type CredentialHealthResult,
 	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
@@ -47,6 +48,8 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
+import { truncateToWidth } from "../utils/text-width";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -662,7 +665,7 @@ const STRICT_PROBE_PER_ATTEMPT_TIMEOUT_MS = 15_000;
  * Big enough to walk every candidate at the per-attempt cap with a small
  * margin for refresh/network overhead.
  */
-const STRICT_PROBE_OVERALL_TIMEOUT_MS = STRICT_PROBE_PER_ATTEMPT_TIMEOUT_MS * (STRICT_PROBE_MAX_CANDIDATES + 1);
+export const STRICT_PROBE_OVERALL_TIMEOUT_MS = STRICT_PROBE_PER_ATTEMPT_TIMEOUT_MS * (STRICT_PROBE_MAX_CANDIDATES + 1);
 
 /** Match upstream errors that mean "this model is gone, try a different one" so we walk the catalog instead of declaring the credential bad. */
 const RETRYABLE_MODEL_ERROR_RE =
@@ -764,12 +767,30 @@ async function probeOneModel(
  * errors so a stale catalog entry doesn't masquerade as a bad credential.
  * Stops as soon as one model returns a successful response (the credential
  * authenticated against at least one model in the catalog).
+ *
+ * `configuredModel` returns the model as the user's config routes it. A
+ * bundled candidate whose configured endpoint differs is never sent the
+ * credential: a proxy-scoped key must not reach the canonical host.
  */
-export function createStrictCompletionProbe(): CompletionProbe {
+export function createStrictCompletionProbe(options?: {
+	configuredModel?: (model: Model<Api>) => Model<Api> | undefined;
+}): CompletionProbe {
 	return async (input: CompletionProbeInput): Promise<CredentialCompletionResult> => {
-		const candidates = pickProbeCandidates(input.provider).slice(0, STRICT_PROBE_MAX_CANDIDATES);
-		if (candidates.length === 0) {
+		const bundled = pickProbeCandidates(input.provider);
+		if (bundled.length === 0) {
 			return { ok: null, reason: `no bearer-compatible probe model bundled for provider ${input.provider}` };
+		}
+		const configuredModel = options?.configuredModel;
+		const candidates = (
+			configuredModel
+				? bundled.filter(model => (configuredModel(model)?.baseUrl ?? model.baseUrl) === model.baseUrl)
+				: bundled
+		).slice(0, STRICT_PROBE_MAX_CANDIDATES);
+		if (candidates.length === 0) {
+			return {
+				ok: null,
+				reason: `provider ${input.provider} is configured with its own endpoint; chat probe skipped`,
+			};
 		}
 		const apiKey = composeProbeApiKey(input.provider, input.credential);
 		const oauthIdentity =
@@ -815,6 +836,84 @@ function formatCompletionStatus(completion: CredentialCompletionResult | undefin
 	return chalk.yellow(" [chat: skip]");
 }
 
+/** Display caps for stored metadata and provider error text, each printed as one line without terminal escapes. */
+const REPORT_IDENTITY_MAX_WIDTH = 200;
+const REPORT_REASON_MAX_WIDTH = 500;
+
+/** Whether a credential failed its probe or, in strict mode, its chat probe. */
+export function credentialHealthFailed(results: readonly CredentialHealthResult[], strict: boolean): boolean {
+	return results.some(row => row.ok === false || (strict && row.completion?.ok === false));
+}
+
+/**
+ * Print {@link AuthStorage.health.check} results under `heading`: one line per
+ * credential grouped by provider, then a summary. Sets a non-zero exit code
+ * when {@link credentialHealthFailed}. Shared by `omp auth-gateway check` and
+ * `omp usage check`.
+ */
+export function writeCredentialHealthReport(
+	heading: string,
+	results: readonly CredentialHealthResult[],
+	strict: boolean,
+): void {
+	const grouped = new Map<string, CredentialHealthResult[]>();
+	for (const row of results) {
+		const list = grouped.get(row.provider) ?? [];
+		list.push(row);
+		grouped.set(row.provider, list);
+	}
+	const providers = [...grouped.keys()].sort();
+	process.stdout.write(`${heading}${strict ? chalk.dim(" [strict]") : ""}\n`);
+	for (const provider of providers) {
+		const rows = grouped.get(provider) ?? [];
+		process.stdout.write(`\n${chalk.bold(provider)} (${rows.length})\n`);
+		for (const row of rows) {
+			const status =
+				row.ok === true
+					? chalk.green("ok      ")
+					: row.ok === false
+						? chalk.red("FAIL    ")
+						: chalk.yellow("unknown ");
+			const base =
+				row.email ?? row.accountId ?? (row.type === "api_key" ? "(api key)" : "(no identity on credential)");
+			// Two subscriptions (orgs) can share one email — without the org a
+			// failed row can't say which subscription needs re-login.
+			const org = row.orgName ?? row.orgId;
+			const identity = truncateToWidth(
+				sanitizeDisplaySingleLine(org && org !== base ? `${base} (${org})` : base),
+				REPORT_IDENTITY_MAX_WIDTH,
+			);
+			const remote = row.remoteRefresh ? chalk.dim(" [remote-refresh]") : "";
+			const reasonParts: string[] = [];
+			if (row.reason) reasonParts.push(row.reason);
+			if (row.completion?.reason) reasonParts.push(`chat: ${row.completion.reason}`);
+			const reason =
+				reasonParts.length > 0
+					? chalk.dim(
+							` — ${truncateToWidth(sanitizeDisplaySingleLine(reasonParts.join("; ")), REPORT_REASON_MAX_WIDTH)}`,
+						)
+					: "";
+			const chat = formatCompletionStatus(row.completion);
+			process.stdout.write(
+				`  ${status}${chat} id=${row.id.toString().padStart(3)} ${row.type.padEnd(7)} ${identity}${remote}${reason}\n`,
+			);
+		}
+	}
+	const failed = results.filter(row => row.ok === false).length;
+	const unverifiable = results.filter(row => row.ok === null).length;
+	const passing = results.filter(row => row.ok === true).length;
+	const summaryParts = [
+		chalk.green(`${passing} ok`),
+		chalk.red(`${failed} failed`),
+		chalk.yellow(`${unverifiable} unverifiable`),
+	];
+	if (strict)
+		summaryParts.push(chalk.red(`${results.filter(row => row.completion?.ok === false).length} chat-failed`));
+	summaryParts.push(`${results.length} total`);
+	process.stdout.write(`\n${summaryParts.join(", ")}\n`);
+	if (credentialHealthFailed(results, strict)) process.exitCode = 1;
+}
+
 /**
  * `omp auth-gateway check` — probe each broker-supplied credential and print
  * per-credential auth health. Use this when the gateway is returning 401s and
@@ -850,54 +949,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 				`${JSON.stringify({ broker: brokerConfig.url, strict: flags.strict === true, credentials: results }, null, 2)}\n`,
 			);
 		} else {
-			const grouped = new Map<string, typeof results>();
-			for (const row of results) {
-				const list = grouped.get(row.provider) ?? [];
-				list.push(row);
-				grouped.set(row.provider, list);
-			}
-			const providers = [...grouped.keys()].sort();
-			process.stdout.write(`broker: ${brokerConfig.url}${flags.strict ? chalk.dim(" [strict]") : ""}\n`);
-			for (const provider of providers) {
-				const rows = grouped.get(provider) ?? [];
-				process.stdout.write(`\n${chalk.bold(provider)} (${rows.length})\n`);
-				for (const row of rows) {
-					const status =
-						row.ok === true
-							? chalk.green("ok      ")
-							: row.ok === false
-								? chalk.red("FAIL    ")
-								: chalk.yellow("unknown ");
-					const base =
-						row.email ?? row.accountId ?? (row.type === "api_key" ? "(api key)" : "(no identity on credential)");
-					// Two subscriptions (orgs) can share one email — without the org a
-					// failed row can't say which subscription needs re-login.
-					const org = row.orgName ?? row.orgId;
-					const identity = org && org !== base ? `${base} (${org})` : base;
-					const remote = row.remoteRefresh ? chalk.dim(" [remote-refresh]") : "";
-					const reasonParts: string[] = [];
-					if (row.reason) reasonParts.push(row.reason);
-					if (row.completion?.reason) reasonParts.push(`chat: ${row.completion.reason}`);
-					const reason = reasonParts.length > 0 ? chalk.dim(` — ${reasonParts.join("; ")}`) : "";
-					const chat = formatCompletionStatus(row.completion);
-					process.stdout.write(
-						`  ${status}${chat} id=${row.id.toString().padStart(3)} ${row.type.padEnd(7)} ${identity}${remote}${reason}\n`,
-					);
-				}
-			}
-			const failed = results.filter(row => row.ok === false).length;
-			const unverifiable = results.filter(row => row.ok === null).length;
-			const passing = results.filter(row => row.ok === true).length;
-			const chatFailed = flags.strict ? results.filter(row => row.completion?.ok === false).length : 0;
-			const summaryParts = [
-				chalk.green(`${passing} ok`),
-				chalk.red(`${failed} failed`),
-				chalk.yellow(`${unverifiable} unverifiable`),
-			];
-			if (flags.strict) summaryParts.push(chalk.red(`${chatFailed} chat-failed`));
-			summaryParts.push(`${results.length} total`);
-			process.stdout.write(`\n${summaryParts.join(", ")}\n`);
-			if (failed > 0 || chatFailed > 0) process.exitCode = 1;
+			writeCredentialHealthReport(`broker: ${brokerConfig.url}`, results, flags.strict === true);
 		}
 	} finally {
 		storage.close();
