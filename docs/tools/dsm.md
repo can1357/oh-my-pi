@@ -63,7 +63,7 @@ Binary Ninja writes one comment at a time. By default a function entry selects f
 
 Binary Ninja pseudocode shows function documentation as `///` lines above the prototype, separate from any inline address notes. Documentation also appears when the view falls back to disassembly.
 
-`db.comment` refuses older Binary Ninja workers that would silently write two scopes. Save your work, restart the daemon with the updated build, and reopen the database before using scoped comments. The Python helpers in `exec` come from the running worker, not the client.
+`db.comment` refuses older Binary Ninja workers that would silently write two scopes. The `comment` helper inside `exec` runs on the attached worker: only rely on isolated writes when `db.info.scopedComments` is true. Restarting the daemon alone can reattach the old worker. Save and close all handles to the database, or stop its unit with `omp ps stop <id>`, then reopen it under the updated daemon.
 
 ## Read integration
 
