@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -155,6 +156,8 @@ export class SessionHandoff {
 						},
 						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
 						thinkingLevel: this.#host.thinkingLevel(),
+						// One more turn over the live conversation: keep its reasoning.
+						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
 					},
 				);
 			} finally {
