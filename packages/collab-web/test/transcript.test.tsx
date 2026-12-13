@@ -106,8 +106,8 @@ it("recomputes visible compaction titles from recorded metadata without displayi
 	});
 	expect(html).toContain("🔦 Spotlighted · 600 → 50 tokens · Limited savings");
 	expect(html).toContain("📦 Compacted · 600 tokens");
-	expect(html).toContain("🪶 Soft compacted ❄️ · 500 → 80 tokens");
-	expect(html).toContain("🫨 Shaken · 90 → 40 tokens");
+	expect(html).toContain("🍃 Soft compacted ❄️ · 500 → 80 tokens");
+	expect(html).toContain("📳 Shaken · 90 → 40 tokens");
 	expect(html).toContain("🤝 Handed off");
 	expect(html).toContain("Continue the earlier work");
 	expect(html).not.toContain("Old idle marker");

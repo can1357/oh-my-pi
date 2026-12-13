@@ -92,7 +92,7 @@ describe("formatSessionDumpText markdown-headings transcript", () => {
 		});
 		expectText(
 			out,
-			["## 🤝 Handed off", "Continue with the migration", "## 🫨 Shaken · on model switch · 200 tokens freed"],
+			["## 🤝 Handed off", "Continue with the migration", "## 📳 Shaken · on model switch · 200 tokens freed"],
 			["stale label"],
 		);
 	});

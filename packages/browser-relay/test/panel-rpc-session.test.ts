@@ -237,8 +237,8 @@ it("publishes method-specific compaction progress and still surfaces failures", 
 	});
 	worker.line("manual_compaction_end", { aborted: false, errorMessage: "provider offline" });
 	expect(snap().notices).toMatchObject([
-		{ compaction: "running", message: expect.stringContaining("🫨 Shaking") },
-		{ compaction: "ended", message: expect.stringContaining("🫨 Shaken") },
+		{ compaction: "running", message: expect.stringContaining("📳 Shaking") },
+		{ compaction: "ended", message: expect.stringContaining("📳 Shaken") },
 		{ compaction: "ended", level: "error", message: expect.stringContaining("provider offline") },
 	]);
 });

@@ -189,10 +189,10 @@ it("announces the method that ran and ends progress on warnings, skips and cance
 	expect(snap().notices).toMatchObject([
 		{ compaction: "running", message: "📸 Snapcompacting (overflow)" },
 		{ compaction: "ended", level: "warning", message: "☁️ Server compacted: Freed fewer tokens than expected" },
-		{ compaction: "ended", level: "info", message: "🫨 Shake skipped" },
+		{ compaction: "ended", level: "info", message: "📳 Shake skipped" },
 		{ compaction: "ended", level: "info", message: "🔦 Spotlight cancelled" },
-		{ compaction: "ended", level: "error", message: "🪶 Soft compaction: Timed out" },
-		{ compaction: "ended", level: "info", message: "🫨 Shaken" },
+		{ compaction: "ended", level: "error", message: "🍃 Soft compaction: Timed out" },
+		{ compaction: "ended", level: "info", message: "📳 Shaken" },
 	]);
 });
 
@@ -211,7 +211,7 @@ it("uses the current pass's committed marker for an opaque context-full action, 
 	});
 	const end = { type: "auto_compaction_end", action: "context-full", aborted: false, willRetry: false } as const;
 	event(end);
-	expect(snap().notices.at(-1)?.message).toBe("🪶 Soft compacted ❄️");
+	expect(snap().notices.at(-1)?.message).toBe("🍃 Soft compacted ❄️");
 	event({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });
 	event({ ...end, skipped: true });
 	expect(snap().notices.at(-1)?.message).toBe("📦 Compaction skipped");

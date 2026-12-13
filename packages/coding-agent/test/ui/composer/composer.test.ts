@@ -637,7 +637,7 @@ describe("pending compaction atom", () => {
 		{
 			method: "shake",
 			reason: "idle-timeout",
-			label: "🫨 Shake ❄️ <80k",
+			label: "📳 Shake ❄️ <80k",
 			title: "Shake to <80k tokens on send (cold resume)",
 		},
 		{
