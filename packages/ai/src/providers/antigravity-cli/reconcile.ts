@@ -80,7 +80,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		if (transcriptDigest(messages.slice(0, index + 1), { checkpoint: true }) !== payload.digest) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -92,10 +92,11 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
-export function transcriptDigest(messages: readonly Message[]): string {
+/** Fingerprint ordered content; checkpoint identity excludes live-only developer input. */
+export function transcriptDigest(messages: readonly Message[], options?: { checkpoint: true }): string {
 	const hash = new Bun.SHA256();
 	for (const message of messages) {
+		if (options?.checkpoint && message.role === "developer" && message.transient) continue;
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
 	}

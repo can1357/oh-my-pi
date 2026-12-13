@@ -14,10 +14,13 @@ import {
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
 	type HookMessage,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	type SkillPromptDetails,
+	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -1212,6 +1215,17 @@ registerMessageCacheInvalidator(message => {
 	convertGeneration++;
 });
 
+/** One-run controls that are sent live but deliberately omitted from the saved branch. */
+export function isTransientControlMessage(message: AgentMessage): boolean {
+	if (message.role === "developer") return message.transient === true;
+	if (message.role !== "custom" && message.role !== "hookMessage") return false;
+	return (
+		message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE ||
+		message.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+		(message.role === "custom" && message.customType === PREWALK_PLAN_MESSAGE_TYPE)
+	);
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1320,18 +1334,11 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				});
 				return converted ? [converted] : [];
 			}
-			const split = convertImageBearingCustomMessage(m);
-			if (split) return split;
-			const converted = convertMessageToLlm(m);
-			return converted ? [converted] : [];
+			break;
 		}
-		case "hookMessage": {
+		case "hookMessage":
 			if (!isCustomMessageContent(m.content)) return [];
-			const split = convertImageBearingCustomMessage(m);
-			if (split) return split;
-			const converted = convertMessageToLlm(m);
-			return converted ? [converted] : [];
-		}
+			break;
 		case "assistant": {
 			// Persisted/displayed messages retain interrupted thinking. Signed or
 			// encrypted blocks replay natively; incomplete unsigned runs are
@@ -1380,6 +1387,11 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			m satisfies never;
 			return [];
 	}
+	const split = convertImageBearingCustomMessage(m);
+	if (split) return split;
+	const converted = convertMessageToLlm(m);
+	if (converted?.role === "developer" && isTransientControlMessage(m)) converted.transient = true;
+	return converted ? [converted] : [];
 }
 
 const NO_LLM_MESSAGES: readonly Message[] = [];

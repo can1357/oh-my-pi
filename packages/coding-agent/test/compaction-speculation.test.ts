@@ -4,12 +4,13 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
@@ -241,6 +242,45 @@ describe("async speculative compaction", () => {
 
 	afterAll(() => {
 		authStorage.close();
+	});
+
+	it("resumes the live provider prefix when a post-turn prune elides an already sent result", async () => {
+		const request = userMessage("Check the queue");
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "wait-1",
+			toolName: "vibe_wait",
+			content: [{ type: "text", text: "No new work. ".repeat(120) }],
+			useless: true,
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const reply = assistantMessage("The queue is clear", model);
+		sessionManager.appendMessage(request);
+		sessionManager.appendMessage(result);
+		sessionManager.appendMessage(reply);
+		agent.replaceMessages([
+			{
+				role: "custom",
+				customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+				content: "Vibe mode is active",
+				display: false,
+				timestamp: request.timestamp - 1,
+			},
+			request,
+			{ ...result },
+			reply,
+		]);
+		const ledger = { entries: ledgerEntries(convertToLlm(agent.state.messages, model)) };
+
+		await maintenance.checkCompaction(reply);
+
+		const next: UserMessage = { ...userMessage("Check again"), attribution: "user" };
+		const input = convertToLlm([...agent.state.messages, next], model);
+		expect(input.find(message => message.role === "toolResult")?.content).toEqual([
+			{ type: "text", text: "[Uneventful result elided]" },
+		]);
+		expect(planTurn(input, ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
 	});
 
 	it("reminds only near threshold once per experimental window, including the first and reset windows", async () => {

@@ -5,6 +5,7 @@
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+- Antigravity CLI can restore checkpoints recorded with live-only Vibe, Plan, prewalk, or unexpected-stop instructions without replaying the full transcript ([#22793](https://github.com/can1357/oh-my-pi/issues/22793)).
 
 ## [19.6.0] - 2026-12-12
 

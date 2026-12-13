@@ -802,7 +802,7 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.toolCall(pending.call);
 		step.writer.usage(this.#contextTokens, this.#takeUnreportedUsage(conversationId, step.writer.output.model));
 		const transcript = [...step.messages, step.writer.output];
-		const digest = transcriptDigest(transcript);
+		const digest = transcriptDigest(transcript, { checkpoint: true });
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
 		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id };
 		step.done.resolve();
@@ -934,7 +934,7 @@ export class AgyHost implements ProviderSessionState {
 		}
 		writer.usage(this.#contextTokens, this.#takeUnreportedUsage(turn.conversationId, turn.modelId));
 		const transcript = [...step.messages, writer.output];
-		const digest = transcriptDigest(transcript);
+		const digest = transcriptDigest(transcript, { checkpoint: true });
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {

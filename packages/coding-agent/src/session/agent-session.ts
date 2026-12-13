@@ -524,6 +524,7 @@ import {
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
+	isTransientControlMessage,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
@@ -541,12 +542,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
-import {
-	isPrewalkPlanNudge,
-	PrewalkCoordinator,
-	type PrewalkCoordinatorHost,
-	type PrewalkRestartResult,
-} from "./prewalk";
+import { PrewalkCoordinator, type PrewalkCoordinatorHost, type PrewalkRestartResult } from "./prewalk";
 import {
 	formatRefusalReport,
 	PROVIDER_REFUSAL_CUSTOM_TYPE,
@@ -3670,6 +3666,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			refreshLiveEvalStateContext: () => {
+				const message = this.#buildEvalStateContextMessage(this.agent.state.messages);
+				if (!message) return;
+				this.#unpersistedEvalStateContexts.add(message);
+				this.#persistRebuiltEvalStateContext(message);
+				this.agent.appendMessage(message);
+			},
 			// The rewritten history carries no snapshot yet, so always build one.
 			evalStateContextMessage: () => this.#buildEvalStateContextMessage([]),
 			convertToLlmForSideRequest: (messages, reader, options) =>
@@ -5488,6 +5491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#persistSessionMessageIfMissing(message: AgentMessage): void {
+		if (isTransientControlMessage(message)) return;
 		if (
 			message.role !== "user" &&
 			message.role !== "developer" &&
@@ -5591,13 +5595,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
-			// One-run instructions must not return from persisted history: prewalk
-			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
-			if (
-				!isPrewalkPlanNudge(message) &&
-				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
-				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
-			) {
+			if (!isTransientControlMessage(message)) {
 				this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
@@ -9608,13 +9606,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * instead, so browsing the tree adds no duplicates.
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
-		this.#persistRebuiltEvalStateContext(messages);
+		this.#persistRebuiltEvalStateContext(messages.at(-1));
 		this.agent.replaceMessages(messages);
 	}
 
-	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
-	#persistRebuiltEvalStateContext(messages: AgentMessage[]): void {
-		const tail = messages.at(-1);
+	/** Persist a snapshot appended to the live context once. */
+	#persistRebuiltEvalStateContext(tail: AgentMessage | undefined): void {
 		if (!tail || !isEvalStateContext(tail) || !this.#unpersistedEvalStateContexts.delete(tail)) return;
 		const leafId = this.sessionManager.getLeafId();
 		const persisted = leafId
@@ -17069,7 +17066,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#memory.resetContextForNewTranscript();
 			}
 			// The switch has committed: a rolled-back one must not write the target's journal.
-			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
+			this.#persistRebuiltEvalStateContext(this.agent.state.messages.at(-1));
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });
 				this.#prunedTerminalFailure = undefined;

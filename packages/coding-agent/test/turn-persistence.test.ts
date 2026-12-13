@@ -62,6 +62,17 @@ describe("sessionMessagePersistenceKey", () => {
 });
 
 describe("planTurnPersistence", () => {
+	test("a live-only instruction before a saved reply does not block mid-run compaction", () => {
+		const reply = key(assistant())!;
+		const reminder: AgentMessage = {
+			role: "developer",
+			content: "Continue the task",
+			timestamp: TS,
+			transient: true,
+		};
+		expect(planTurnPersistence([key(reminder), reply], new Set([reply]))).toEqual({ kind: "ok", toPersist: [] });
+	});
+
 	test.each<[string, Array<string | undefined>, string[], ReturnType<typeof planTurnPersistence>]>([
 		["persists everything when nothing is on the branch", ["a", "b", "c"], [], { kind: "ok", toPersist: [0, 1, 2] }],
 		["skips persisted messages and keeps order", ["a", "tr-1", "tr-2"], ["a"], { kind: "ok", toPersist: [1, 2] }],

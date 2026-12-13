@@ -84,6 +84,8 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
+	/** Blanked results, for publishing the same edits to a separate live view. */
+	pruned: readonly ToolResultMessage[];
 	/**
 	 * Restore every result this pass blanked. Pruning mutates entries in place,
 	 * so a caller whose persistence of the pruned history fails calls this to keep
@@ -92,7 +94,7 @@ export interface PruneResult {
 	undo(): void;
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
+const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [], undo: () => {} };
 
 /** Blank `message` to `notice`, returning the step that restores it. */
 function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
@@ -530,8 +532,12 @@ export function pruneSupersededToolResults(
 	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
 
 	const prunedAt = Date.now();
-	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
+	const pruned: ToolResultMessage[] = [];
+	const steps = toPrune.map(candidate => {
+		pruned.push(candidate.message);
+		return blankToolResult(candidate.message, candidate.notice, prunedAt);
+	});
+	return { prunedCount: pruned.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 export function pruneToolOutputs(
@@ -542,7 +548,7 @@ export function pruneToolOutputs(
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 
-	const candidates: Array<{ entry: SessionMessageEntry; tokens: number; superseded: boolean; useless: boolean }> = [];
+	const candidates: Array<{ message: ToolResultMessage; tokens: number; superseded: boolean; useless: boolean }> = [];
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
@@ -633,7 +639,7 @@ export function pruneToolOutputs(
 			continue;
 		}
 
-		candidates.push({ entry: entry as SessionMessageEntry, tokens, superseded, useless });
+		candidates.push({ message, tokens, superseded, useless });
 		accumulatedTokens += tokens;
 	}
 
@@ -653,16 +659,18 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
+	const pruned: ToolResultMessage[] = [];
 	const steps = candidates.map(candidate => {
 		const notice = candidate.superseded
 			? SUPERSEDED_NOTICE
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		pruned.push(candidate.message);
+		return blankToolResult(candidate.message, notice, prunedAt);
 	});
 
-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
+	return { prunedCount: pruned.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 /**

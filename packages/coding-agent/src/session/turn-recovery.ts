@@ -1485,6 +1485,7 @@ export class TurnRecovery {
 
 		this.#host.agent.appendMessage({
 			role: "developer",
+			transient: true,
 			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),

@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { planTurn, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -204,6 +205,31 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
+	});
+
+	it("allows restoring a checkpoint written after an in-memory unexpected-stop reminder", async () => {
+		const { session } = await run([thinkingStop("Still working"), textStop("Finished")]);
+		const live = convertToLlm(session.agent.state.messages, session.model);
+		const next: ai.UserMessage = { role: "user", content: "What changed?", timestamp: Date.now() };
+		const conversationId = crypto.randomUUID();
+		const checkpoint = { steps: 4, generations: 1, executions: 1 };
+		const digest = transcriptDigest(live, { checkpoint: true });
+		const saved = convertToLlm(session.sessionManager.buildSessionContext().messages, session.model);
+		expect(reminderCount(session)).toBe(1);
+		expect(saved.some(message => message.role === "developer" && message.transient)).toBe(false);
+		const last = saved.at(-1);
+		if (last?.role !== "assistant") throw new Error("Continuation reply was not saved");
+		const checkpointReply: ai.AssistantMessage = {
+			...last,
+			providerPayload: { type: "antigravityCli", conversationId, checkpoint, digest },
+		};
+		expect(planTurn([...saved.slice(0, -1), checkpointReply, next], undefined)).toEqual({
+			kind: "restore",
+			conversationId,
+			digest,
+			checkpoint,
+			replay: [next],
+		});
 	});
 
 	it("caps unexpected stop retries at three attempts", async () => {

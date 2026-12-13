@@ -8,11 +8,13 @@ import {
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { Context, DeveloperMessage, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import { createAgyStore } from "./helpers/agy-store";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -138,6 +140,37 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 		expect(harness.sessions).toEqual([]);
 	} finally {
 		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("forks the newest checkpoint after reopening without its live-only instructions", async () => {
+	const harness = new Harness();
+	const options = { schedule: harness.schedule, startTransport: harness.startTransport };
+	const live = new AgyHost(harness.geminiDir, options);
+	const reopened = new AgyHost(harness.geminiDir, options);
+	const mode: DeveloperMessage = { role: "developer", content: "Vibe mode", transient: true, timestamp: 1 };
+	const retry: DeveloperMessage = { role: "developer", content: "Continue the task", transient: true, timestamp: 3 };
+	const saved: DeveloperMessage = { role: "developer", content: "Durable instruction", timestamp: 0 };
+	try {
+		const first = user("a".repeat(145_000));
+		const { output: firstReply } = await harness.step([mode, saved, first], live);
+		const source = harness.sessions[0]!;
+		createAgyStore(harness.geminiDir, source).db.close();
+		const second = user("b".repeat(6_000));
+		const { output: secondReply } = await harness.step([mode, saved, first, firstReply, retry, second], live);
+		live.close();
+		const next = user("Next task");
+		const history = [first, firstReply, second, secondReply, next];
+		// Near-identical but different saved instructions must not authorize the same fork.
+		expect(planTurn([{ ...saved, content: "Different instruction" }, ...history], undefined).kind).toBe("fresh");
+		await harness.step([saved, ...history], reopened);
+		expect(harness.sessions).toEqual([source]);
+		expect(harness.loadSessions).toEqual([reopened.conversationId!]);
+		expect(reopened.conversationId).not.toBe(source);
+	} finally {
+		live.close();
+		reopened.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 	}
 });

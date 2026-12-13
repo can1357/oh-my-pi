@@ -35,9 +35,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
  *   user-typed vs hook-injected at the same wall-clock millisecond).
  * - `fileMention` — timestamp.
  *
- * Returns `undefined` for message roles that are not persisted through this
- * path (e.g. `hookMessage`, `custom`, `bashExecution`) — those follow other
- * append paths in `SessionManager`.
+ * Returns `undefined` for live-only developer controls and roles persisted
+ * through other `SessionManager` paths (e.g. `hookMessage`, `custom`, `bashExecution`).
  */
 export function sessionMessagePersistenceKey(message: AgentMessage): string | undefined {
 	switch (message.role) {
@@ -53,8 +52,9 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		case "toolResult":
 			return `toolResult:${message.timestamp}:${message.toolCallId}:${message.toolName}`;
 		case "user":
+			return `user:${message.timestamp}:${message.attribution ?? ""}`;
 		case "developer":
-			return `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
+			return message.transient ? undefined : `developer:${message.timestamp}:${message.attribution ?? ""}`;
 		case "fileMention":
 			return `fileMention:${message.timestamp}`;
 		default:
