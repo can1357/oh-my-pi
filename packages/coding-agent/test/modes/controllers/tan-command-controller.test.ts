@@ -201,6 +201,7 @@ function createContext(overrides: ContextOptions = {}) {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 	} as unknown as InteractiveModeContext;
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
@@ -291,6 +292,7 @@ describe("TanCommandController", () => {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.any(String) as unknown as string,
 			request: "write the release note",
+			startTime: expect.any(Number) as unknown as number,
 		});
 		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
 		expect(harness.session.sendCustomMessage).toHaveBeenCalledWith(
@@ -300,7 +302,9 @@ describe("TanCommandController", () => {
 				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
 		);
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`);
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
+			kind: "state",
+		});
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {

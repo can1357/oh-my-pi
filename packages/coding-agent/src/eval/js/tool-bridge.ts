@@ -9,7 +9,6 @@ import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
-import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
@@ -48,9 +47,6 @@ import {
 import type { JsStatusEvent } from "./shared/types";
 import type { FileChange } from "../../tools/file-changes";
 
-const NO_REPLY_SINK =
-	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
-
 export type { JsStatusEvent } from "./shared/types";
 
 export interface ToolBridgeOptions {
@@ -60,12 +56,6 @@ export interface ToolBridgeOptions {
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/**
-	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
-	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
-	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
-	 */
-	onReply?: (text: string) => void;
 	/** Appends to the cell's output while a bridged call runs ({@link EvalPreludeContext.print}). */
 	onText?: (chunk: string) => void;
 	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
@@ -489,16 +479,6 @@ async function runSessionTool(
 		});
 		throw error;
 	}
-	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
-	const reply =
-		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
-			? validatedArgs.content
-			: undefined;
-	if (reply !== undefined && !options.onReply) {
-		recordRefusedCall(options, name, validatedArgs, false);
-		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
-		throw new ToolError(NO_REPLY_SINK);
-	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
@@ -536,11 +516,6 @@ async function runSessionTool(
 			// next resume/rewind/fork and stale todos trigger a false reminder.
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
-		}
-		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
-		if (replies.length > 0) {
-			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
 		}
 	} catch (error) {
 		recordCellToolCall(options, toolCallId, name, validatedArgs, undefined);

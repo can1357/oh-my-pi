@@ -155,7 +155,7 @@ pub struct Candidate {
 }
 
 impl Candidate {
-	pub fn literal(start: usize, end: usize) -> Self {
+	pub const fn literal(start: usize, end: usize) -> Self {
 		Self { start, end, captures: Vec::new(), tuple: Vec::new(), literal_gaps: false }
 	}
 }

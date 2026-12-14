@@ -450,6 +450,31 @@ describe("openai-codex streaming", () => {
 		if (reasoning) expect(body.reasoning).toEqual(reasoning);
 	});
 
+	it.each([
+		[false, "disabled"],
+		[true, "low"],
+	] as const)("streamSimple distinguishes persistent from disableReasoning=%s", async (disableReasoning, expected) => {
+		const model = createCodexTestModel(undefined, {
+			id: "gpt-6.3-astra",
+			preferWebsockets: false,
+			compat: { reasoningDisableMode: "lowest-effort" },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Persistent, Effort.Low, Effort.High],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const fetch = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch,
+			reasoning: Effort.Persistent,
+			disableReasoning,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+	});
+
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
 		it.each([
 			["top-level headers", "top", { "Retry-After": "425" }, 425_000, undefined],
@@ -1584,16 +1609,23 @@ describe("openai-codex streaming", () => {
 	it("routes a side request with its parent's cache affinity while keeping its own identity", async () => {
 		// The backend derives prompt-cache affinity from the session headers.
 		const fetchMock = captureFetch();
-		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+		const side = {
 			fetch: fetchMock,
 			sessionId: "main-session:side:1",
 			parentSessionId: "main-session",
 			preferWebsockets: false,
+		};
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), side);
+		// Caching off: nothing to reuse, so the side request keeps its own route.
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+			...side,
+			cacheRetention: "none",
 		});
-		const [{ headers, body }] = fetchMock.requests;
+		const [{ headers, body }, uncached] = fetchMock.requests;
 		expect(headers.get("session-id")).toBe("main-session");
 		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
 		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
+		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
 	it("applies cache retention resolution to direct Codex request body construction", async () => {

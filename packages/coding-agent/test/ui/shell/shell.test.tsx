@@ -5,6 +5,7 @@ import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 
 /** The node Tern receives for a single-node block. */
@@ -237,6 +238,34 @@ describe("Overlays", () => {
 		toast.close();
 		toast.close();
 		expect(closed).toBe(1);
+	});
+
+	it("moves focus with its selector when the focused pick leaves the tree and comes back, unless focus moved away", () => {
+		const { focused, overlays } = setup();
+		const shown = signal(true);
+		// Built once and only re-inserted, like a draft field a dialog hides: leaving the tree does not dispose it.
+		const field = (<input key="field" />) as UiNode;
+		const sheet = overlays.show(
+			() => (
+				<overlay>
+					<col key="body">{() => shown() && field}</col>
+				</overlay>
+			),
+			{ focus: root => findNode(root, node => node.kind === "input") ?? root },
+		);
+		expect(focused()).toBe(field);
+
+		shown.set(false);
+		expect(field.disposed).toBe(false);
+		expect(focused()).toBe(sheet.node);
+		shown.set(true);
+		expect(focused()).toBe(field);
+
+		const elsewhere = (<editor />) as UiNode;
+		focused.set(elsewhere);
+		shown.set(false);
+		expect(focused()).toBe(elsewhere);
+		sheet.close();
 	});
 });
 

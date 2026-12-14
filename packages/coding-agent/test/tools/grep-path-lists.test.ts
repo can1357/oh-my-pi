@@ -25,7 +25,12 @@ function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): T
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "edit.mode": "hashline", "astGrep.enabled": true, "astEdit.enabled": true, "tools.commands": false }),
+		settings: Settings.isolated({
+			"edit.mode": "hashline",
+			"astGrep.enabled": true,
+			"astEdit.enabled": true,
+			"tools.commands": false,
+		}),
 		...overrides,
 	};
 }

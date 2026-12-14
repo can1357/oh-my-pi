@@ -203,6 +203,11 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
 const NO_VALUES: readonly string[] = [];
+/** Standalone collection result of clean text, shared to keep the hot path allocation-free. */
+const CLEAN_COLLECTION: { readonly values: ReadonlySet<string>; readonly literalFree: boolean } = {
+	values: EMPTY_SECRET_VALUES,
+	literalFree: true,
+};
 const NON_ASCII_RE = /[^\x00-\x7F]/;
 
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
@@ -1702,8 +1707,7 @@ export class SecretObfuscator {
 	 */
 	#collectStandalone(text: string): { values: ReadonlySet<string>; literalFree: boolean } {
 		const scan = this.#scanText(text);
-		if (scan.initialValues.length === 0 && scan.literalFree)
-			return { values: EMPTY_SECRET_VALUES, literalFree: true };
+		if (scan.initialValues.length === 0 && scan.literalFree) return CLEAN_COLLECTION;
 		const reusable =
 			this.#batchScans !== undefined &&
 			this.#currentRegexSecretValues.size === 0 &&
