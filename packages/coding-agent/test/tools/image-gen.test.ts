@@ -304,6 +304,52 @@ describe("imageGenTool catalog routing", () => {
 		});
 	});
 
+	it("skips a denied cheapest carrier and uses the next allowed same-provider carrier", async () => {
+		const image = catalogModel("openai", "gpt-image-selected", "openai-responses");
+		const deniedCarrier = {
+			...catalogModel("openai", "gpt-5.5-denied", "openai-responses", "chat"),
+			hostedImage: true,
+		};
+		const allowedCarrier = {
+			...catalogModel("openai", "gpt-5.5-allowed", "openai-responses", "chat"),
+			hostedImage: true,
+		};
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-selected" },
+			disabledModels: ["openai/gpt-5.5-denied"],
+		});
+		const { run, requests } = imageClient(
+			{ models: [image, deniedCarrier, allowedCarrier], settings },
+			hostedResponse,
+		);
+
+		expect((await run()).details?.model).toBe("gpt-image-selected");
+		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5-allowed" });
+	});
+
+	it("does not use a denied active model as the hosted image carrier", async () => {
+		const image = catalogModel("openai", "gpt-image-selected", "openai-responses");
+		const deniedCarrier = {
+			...catalogModel("openai", "gpt-5.5-denied", "openai-responses", "chat"),
+			hostedImage: true,
+		};
+		const allowedCarrier = {
+			...catalogModel("openai", "gpt-5.5-allowed", "openai-responses", "chat"),
+			hostedImage: true,
+		};
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-selected" },
+			disabledModels: ["openai/gpt-5.5-denied"],
+		});
+		const { run, requests } = imageClient(
+			{ models: [image, deniedCarrier, allowedCarrier], activeModel: deniedCarrier, settings },
+			hostedResponse,
+		);
+
+		expect((await run()).details?.model).toBe("gpt-image-selected");
+		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5-allowed" });
+	});
+
 	it.each(["my-proxy", "litellm"])(
 		"lets %s generate via a hosted session model without its swap target",
 		async provider => {

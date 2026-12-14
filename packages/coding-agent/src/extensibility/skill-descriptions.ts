@@ -17,6 +17,7 @@ import {
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	modelIsDisabled,
 	resolveConfiguredModelPatterns,
 	resolveProviderModelReference,
 	resolveRoleChain,
@@ -99,8 +100,10 @@ export function createSkillDescriptionCompressor(
 				const id = firstPattern.slice(slash + 1).trim();
 				if (provider && id) {
 					const scoped = registry.getAvailableForProviders(new Set([provider]));
-					const exact = resolveProviderModelReference(provider, id, scoped);
-					if (exact) return exact;
+					const exact = resolveProviderModelReference(provider, id, scoped, settings);
+					// The shared resolver returns exact catalog rows before its own denylist
+					// check; a denied row must fall through to the guarded role chain.
+					if (exact && !modelIsDisabled(exact, settings)) return exact;
 				}
 			}
 			available = registry.getAvailable();

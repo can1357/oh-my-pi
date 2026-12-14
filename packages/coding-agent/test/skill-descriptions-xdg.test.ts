@@ -484,6 +484,24 @@ describe("skill description compressor model selection", () => {
 		expect(all).not.toHaveBeenCalled();
 	});
 
+	it("skips a denied exact smol model in the fast path", () => {
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { smol: "anthropic/claude-sonnet-4-5" },
+			"retry.fallbackChains": { smol: ["anthropic/claude-haiku-4-5"] },
+			disabledModels: ["anthropic/claude-sonnet-4-5"],
+		});
+		const registry = new ModelRegistry(
+			authStorage,
+			path.join(os.tmpdir(), `omp-skill-denied-${Snowflake.next()}.yml`),
+			{ settings },
+		);
+
+		expect(createSkillDescriptionCompressor(registry, settings).modelKey()).toBe("anthropic/claude-haiku-4-5");
+	});
+
 	it("keeps complete selector and fallback precedence when a scoped exact match misses", () => {
 		const { registry, settings, compressor } = fixture({});
 		registerModel(registry, "skill-custom", "anthropic/claude-opus-4-5:high");

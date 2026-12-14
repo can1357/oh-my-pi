@@ -15,10 +15,15 @@ import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, prompt, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
+import {
+	modelIsDisabled,
+	type RoleChainCandidate,
+	resolveModelRoleValue,
+	resolveRoleChain,
+} from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
-import { settings } from "../config/settings";
+import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
@@ -113,18 +118,25 @@ async function resolveInputImage(input: ImageInput, cwd: string): Promise<{ data
 /**
  * Chat model that relays a hosted Responses image model's `image_generation`
  * call: the session model when it can carry the tool on the same provider,
- * otherwise the cheapest available carrier there.
+ * otherwise the cheapest available carrier there. Exported for testing.
  */
-function resolveHostedImageCarrier(
-	modelRegistry: ModelRegistry,
+export function resolveHostedImageCarrier(
+	modelRegistry: Pick<ModelRegistry, "getAvailable">,
 	selectedModel: Model,
 	activeModel: Model | undefined,
+	settings: Settings,
 ): Model | undefined {
-	if (activeModel?.provider === selectedModel.provider && activeModel.hostedImage) return activeModel;
+	if (
+		activeModel?.provider === selectedModel.provider &&
+		activeModel.hostedImage &&
+		!modelIsDisabled(activeModel, settings)
+	)
+		return activeModel;
 	let carrier: Model | undefined;
 	let carrierInput = Infinity;
 	for (const model of modelRegistry.getAvailable()) {
 		if (model.provider !== selectedModel.provider || !model.hostedImage) continue;
+		if (modelIsDisabled(model, settings)) continue;
 		const input = getEffectiveTokenCost(model.cost).input;
 		if (!carrier || input < carrierInput) {
 			carrier = model;
@@ -280,7 +292,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 
 				let carrier: Model | undefined;
 				if (model.api === "openai-responses" || model.api === "openai-codex-responses") {
-					carrier = model.hostedImage ? model : resolveHostedImageCarrier(registry, model, ctx.model);
+					carrier = model.hostedImage
+						? model
+						: resolveHostedImageCarrier(registry, model, ctx.model, effectiveSettings);
 					if (!carrier) {
 						skipped.push(`${label} (hosted chat carrier unavailable)`);
 						continue;
