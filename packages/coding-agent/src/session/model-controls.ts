@@ -278,13 +278,19 @@ export class ModelControls {
 	}
 
 	/**
-	 * The denylist's catalog context: the full catalog plus the authenticated
-	 * available set, so a denied model can still be named in diagnostics and a
-	 * `!`-re-enabled synthesized variant can be resolved from its base row.
+	 * Authenticated models inside the `enabledModels` scope, before the
+	 * `disabledModels` denylist removes their rows. A `!`-re-enabled synthesized
+	 * variant resolves only from its (possibly denied) base row; recovering the
+	 * base here keeps selection on credentialed providers instead of the catalog.
 	 */
-	#denyContext(): { all: Model[]; available: Model[] } {
-		const registry = this.#host.modelRegistry;
-		return { all: registry.getAll(), available: registry.getAvailable() };
+	#recoveryPool(available: Model[] = this.#host.modelRegistry.getAvailable()): Model[] {
+		return filterAvailableModelsByEnabledPatterns(
+			available,
+			cfgEnabledModels.get(this.#host.settings) ?? [],
+			this.#host.settings,
+			undefined,
+			{ applyDisabledModels: false },
+		);
 	}
 
 	resolveRoleModel(role: string): Model | undefined {
@@ -298,9 +304,9 @@ export class ModelControls {
 			matchPreferences: getModelMatchPreferences(settings),
 		});
 		if (resolved.model) return resolved;
-		// A `!`-re-enabled synthesized variant survives only the unfiltered
+		// A `!`-re-enabled synthesized variant survives only the pre-denylist
 		// resolution; accept it when the denylist itself allows it.
-		const unfiltered = resolveModelRoleValue(settings.getModelRole(role), this.#denyContext().all, {
+		const unfiltered = resolveModelRoleValue(settings.getModelRole(role), this.#recoveryPool(), {
 			settings,
 			matchPreferences: getModelMatchPreferences(settings),
 		});
@@ -612,41 +618,42 @@ export class ModelControls {
 	 */
 	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
 		if (this.#model) return undefined;
-		const { all, available } = this.#denyContext();
+		const settings = this.#host.settings;
+		const available = this.#host.modelRegistry.getAvailable();
 		const candidates = filterAvailableModelsByEnabledPatterns(
 			available,
-			cfgEnabledModels.get(this.#host.settings) ?? [],
-			this.#host.settings,
+			cfgEnabledModels.get(settings) ?? [],
+			settings,
 		);
-		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
-			settings: this.#host.settings,
-			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		const role = resolveModelRoleValue(settings.getModelRole("default"), candidates, {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
 		});
-		// A `!`-re-enabled synthesized variant survives only the unfiltered
+		// A `!`-re-enabled synthesized variant survives only the pre-denylist
 		// resolution; accept it when the denylist itself allows it.
 		const roleUnfiltered = role.model
 			? role
-			: resolveModelRoleValue(this.#host.settings.getModelRole("default"), all, {
-					settings: this.#host.settings,
-					matchPreferences: getModelMatchPreferences(this.#host.settings),
+			: resolveModelRoleValue(settings.getModelRole("default"), this.#recoveryPool(available), {
+					settings,
+					matchPreferences: getModelMatchPreferences(settings),
 				});
+		const adoptedRole =
+			roleUnfiltered.model && !modelIsDisabled(roleUnfiltered.model, settings) ? roleUnfiltered : role;
 		const preferred = preferredProvider
 			? candidates.filter(candidate => candidate.provider === preferredProvider)
 			: [];
 		const pool = preferred.length > 0 ? preferred : candidates;
 		const pick =
-			roleUnfiltered.model && !modelIsDisabled(roleUnfiltered.model, this.#host.settings)
-				? roleUnfiltered.model
-				: (role.model ??
-					pickDefaultAvailableModel(
-						pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
-						provider => this.#host.modelRegistry.hasConcreteAuth(provider),
-					));
+			adoptedRole.model ??
+			pickDefaultAvailableModel(
+				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+			);
 		if (!pick) return undefined;
 		try {
 			await this.setModel(pick, "default");
-			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
-				this.setThinkingLevel(role.thinkingLevel);
+			if (adoptedRole.model && adoptedRole.explicitThinkingLevel && adoptedRole.thinkingLevel !== undefined) {
+				this.setThinkingLevel(adoptedRole.thinkingLevel);
 			}
 			return pick;
 		} catch (error) {

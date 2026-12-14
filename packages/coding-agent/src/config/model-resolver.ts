@@ -2493,14 +2493,18 @@ export async function resolveAllowedModels(
  * consistent with the empty-list contract of {@link resolveAllowedModels}. Callers that render
  * a UI picker should treat an empty list as "hide the picker entry", matching how the SDK
  * surfaces the same misconfiguration during session initialization.
+ *
+ * `options.applyDisabledModels: false` keeps the enabled scope but skips the denylist pass, so
+ * callers recovering a `!`-re-enabled synthesized variant can still resolve its (denied) base row.
  */
 export function filterAvailableModelsByEnabledPatterns(
 	available: Model<Api>[],
 	patterns: readonly string[],
 	settings?: Settings,
 	roleLookup?: ModelRoleLookup,
+	options?: { applyDisabledModels?: boolean },
 ): Model<Api>[] {
-	const disabledPatterns = disabledModelPatterns(settings);
+	const disabledPatterns = options?.applyDisabledModels === false ? [] : disabledModelPatterns(settings);
 	if (patterns.length === 0) {
 		return filterAvailableModelsByDisabledPatterns(available, disabledPatterns);
 	}
