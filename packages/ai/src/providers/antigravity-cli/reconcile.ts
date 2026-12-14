@@ -35,7 +35,7 @@ export interface LedgerEntry {
 	/** Tool results may be pruned locally while agy keeps the original. */
 	toolResult?: { id: string; name: string; isError: boolean };
 }
-/** The leading transcript represented by the live conversation, one entry per message. */
+/** The leading transcript represented by the live conversation, one entry per non-developer message. */
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
@@ -57,22 +57,35 @@ export type TurnPlan =
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
-		const tail = messages.slice(ledger.entries.length);
-		const first = tail[0];
-		const toolResult =
-			ledger.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === ledger.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-			return { kind: "resume", toolResult, input };
+	if (ledger) {
+		// Developer rows carry no ledger identity: live prefix checks run on the
+		// non-developer view, while the resume tail starts (in raw position) just
+		// after the Nth non-developer row so trailing developer+user input is
+		// sent exactly once.
+		const held = messages.filter(message => message.role !== "developer");
+		if (held.length > ledger.entries.length && ledger.entries.every((entry, index) => holds(entry, held[index]!))) {
+			let tailStart = ledger.entries.length === 0 ? 0 : messages.length;
+			let nonDeveloper = 0;
+			for (let index = 0; index < messages.length; index++) {
+				if (messages[index]!.role === "developer") continue;
+				nonDeveloper++;
+				if (nonDeveloper === ledger.entries.length) {
+					tailStart = index + 1;
+					break;
+				}
+			}
+			const tail = messages.slice(tailStart);
+			const first = tail[0];
+			const toolResult =
+				ledger.pendingToolCallId !== undefined &&
+				first?.role === "toolResult" &&
+				first.toolCallId === ledger.pendingToolCallId
+					? first
+					: undefined;
+			const input = toolResult ? tail.slice(1) : tail;
+			if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
+				return { kind: "resume", toolResult, input };
+			}
 		}
 	}
 	for (let index = messages.length - 1; index >= 0; index--) {
@@ -80,7 +93,12 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		const slice = messages.slice(0, index + 1);
+		// New digests exclude developer rows; legacy digests (pre-fix checkpoints)
+		// included them over the raw slice. Accept either so old checkpoints
+		// still fork — the recorded checkpoint itself is bound to the stored
+		// digest, so a legacy match forks with its own digest unchanged.
+		if (transcriptDigest(slice) !== payload.digest && legacyTranscriptDigest(slice) !== payload.digest) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -92,8 +110,25 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
+/**
+ * Fingerprint model-visible ordered content, excluding timestamps, usage and
+ * presentation metadata. Developer rows are skipped: they are converted to
+ * plain developer messages at the provider boundary and are not persisted by
+ * the session branch, so an identity that included them never matches the
+ * rebuilt transcript (#22793). A developer-only slice digests to the empty hash.
+ */
 export function transcriptDigest(messages: readonly Message[]): string {
+	const hash = new Bun.SHA256();
+	for (const message of messages) {
+		if (message.role === "developer") continue;
+		hash.update(stableStringifyJson(messageContent(message)));
+		hash.update("\n");
+	}
+	return hash.digest("hex");
+}
+
+/** Pre-#22793 digest over the raw slice (developer rows included); restore-only. */
+function legacyTranscriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
 	for (const message of messages) {
 		hash.update(stableStringifyJson(messageContent(message)));
@@ -102,9 +137,9 @@ export function transcriptDigest(messages: readonly Message[]): string {
 	return hash.digest("hex");
 }
 
-/** Record `messages` as the transcript the live conversation now holds. */
+/** Record `messages` as the transcript the live conversation now holds. Developer rows hold no entry (see {@link transcriptDigest}). */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
+	return messages.filter(message => message.role !== "developer").map(message => ({
 		digest: transcriptDigest([message]),
 		role: message.role,
 		parts:

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops developer (plan/vibe/prewalk) rows that were never persisted, by excluding developer rows from the transcript digest and ledger ([#22793](https://github.com/can1357/oh-my-pi/issues/22793) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
