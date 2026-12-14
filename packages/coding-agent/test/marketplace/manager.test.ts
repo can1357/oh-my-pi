@@ -593,6 +593,89 @@ describe("MarketplaceManager", () => {
 		expect((await pluginManager.doctor()).filter(check => check.name.includes("hello-plugin"))).toEqual([]);
 	});
 
+	it("doctor restores a pruned marketplace link without dropping runtime settings", async () => {
+		const home = path.join(root, "home");
+		const dir = path.join(home, ".omp", "plugins");
+		const marketplace = createManager(dir);
+		await marketplace.addMarketplace(mkt);
+		await marketplace.installPlugin("hello-plugin", "test-marketplace");
+		put(path.join(dir, "package.json"), { dependencies: {} });
+		const link = path.join(dir, "node_modules", "hello-plugin");
+		const target = fs.realpathSync(link);
+		const before = await lock(dir);
+		fs.rmSync(path.dirname(link), { recursive: true });
+		expect(await getEnabledPlugins(root, { home })).toEqual([]);
+		const doctor = pluginManagerAt(dir);
+		expect(await doctor.doctor()).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error" }),
+		);
+		expect(fs.existsSync(link)).toBe(false);
+		const checks = await doctor.doctor({ fix: true });
+		expect(checks.filter(check => check.status === "error" && !check.fixed)).toEqual([]);
+		expect(fs.realpathSync(link)).toBe(target);
+		expect(await lock(dir)).toEqual(before);
+		expect((await getEnabledPlugins(root, { home })).map(plugin => plugin.name)).toEqual(["hello-plugin"]);
+		expect((await doctor.doctor({ fix: true })).filter(check => check.name.includes("hello-plugin"))).toEqual([]);
+	});
+
+	it("doctor keeps marketplace settings when the cache target is gone", async () => {
+		await installHelloIn("user");
+		const before = await lock();
+		const link = path.join(root, "node_modules", "hello-plugin");
+		fs.rmSync(fs.realpathSync(link), { recursive: true });
+		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+		);
+		expect(await lock()).toEqual(before);
+	});
+
+	it("keeps a scoped runtime name when the missing cache hides its package.json", async () => {
+		put(path.join(mkt, "plugins/hello-plugin/package.json"), { name: "@vendor/hello", version: "1.0.0" });
+		await installHelloIn("user");
+		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+			config.settings = { "@vendor/hello": { color: "blue" } };
+		});
+		const before = await lock();
+		const link = path.join(root, "node_modules", "@vendor", "hello");
+		const cache = fs.realpathSync(link);
+		fs.unlinkSync(path.join(cache, "package.json"));
+		const doctor = pluginManagerAt(root);
+		fs.unlinkSync(link);
+		expect(await doctor.doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({
+				name: "plugin:@vendor/hello",
+				status: "error",
+				message: expect.stringContaining(HELLO),
+			}),
+		);
+		expect(await lock()).toEqual(before);
+		fs.rmSync(cache, { recursive: true });
+		await doctor.doctor({ fix: true });
+		expect(await lock()).toEqual(before);
+	});
+
+	it("does not restore a link from an unreadable marketplace manifest", async () => {
+		await installHelloIn("user");
+		const link = path.join(root, "node_modules", "hello-plugin");
+		put(path.join(fs.realpathSync(link), "package.json"), "{");
+		fs.unlinkSync(link);
+		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+		);
+		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+	});
+
+	it("doctor leaves a directory occupying a marketplace link intact", async () => {
+		await installHelloIn("user");
+		const link = path.join(root, "node_modules", "hello-plugin");
+		fs.unlinkSync(link);
+		put(path.join(link, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+		);
+		expect((await Bun.file(path.join(link, "package.json")).json()).version).toBe("9.9.9");
+	});
+
 	it("keeps same-name local runtime links visible to PluginManager", async () => {
 		await installHelloIn("user");
 		const localPlugin = path.join(root, "local-dev-plugin");
