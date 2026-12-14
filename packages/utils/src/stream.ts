@@ -17,18 +17,21 @@ const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
  * advances or drains. Line terminators are excluded. Set `requireTerminator`
- * for protocols that must not dispatch an incomplete final line.
+ * for protocols that must not dispatch an incomplete final line. Set
+ * `maxLineBytes` to reject any line (excluding LF) larger than that byte limit
+ * before buffering it.
  */
 export async function* readLines(
 	stream: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
-	options?: { requireTerminator?: boolean },
+	options?: { requireTerminator?: boolean; maxLineBytes?: number },
 ): AsyncGenerator<Uint8Array> {
 	const buffer = new ConcatSink();
 	const source = abortableSource(stream, signal);
+	const maxLineBytes = options?.maxLineBytes;
 	try {
 		for await (const chunk of source) {
-			for (const line of buffer.appendAndFlushLines(chunk)) {
+			for (const line of buffer.appendAndFlushLines(chunk, maxLineBytes)) {
 				yield line;
 			}
 		}
@@ -170,15 +173,24 @@ export class ConcatSink {
 	 * Yielded lines are owned snapshots. Unlike {@link flush}, they remain
 	 * valid after this sink or the input chunk is mutated.
 	 */
-	*appendAndFlushLines(chunk: Uint8Array): Generator<Uint8Array> {
+	*appendAndFlushLines(chunk: Uint8Array, maxLineBytes?: number): Generator<Uint8Array> {
 		let pos = 0;
 		while (pos < chunk.length) {
 			const nl = chunk.indexOf(LF, pos);
 			if (nl === -1) {
-				this.append(chunk.subarray(pos));
+				const rem = chunk.subarray(pos);
+				if (maxLineBytes !== undefined && this.#length + rem.length > maxLineBytes) {
+					this.clear();
+					throw new Error(`Line exceeded maximum length of ${maxLineBytes} bytes`);
+				}
+				this.append(rem);
 				return;
 			}
 			const suffix = chunk.subarray(pos, nl);
+			if (maxLineBytes !== undefined && this.#length + suffix.length > maxLineBytes) {
+				this.clear();
+				throw new Error(`Line exceeded maximum length of ${maxLineBytes} bytes`);
+			}
 			pos = nl + 1;
 			if (this.isEmpty) {
 				yield new Uint8Array(suffix);

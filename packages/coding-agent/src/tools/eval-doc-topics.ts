@@ -11,6 +11,7 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 export interface EvalToolDescriptionOptions {
 	py?: boolean;
 	js?: boolean;
+	v8?: boolean;
 	/** Parent spawn policy: `true`/omitted unrestricted, `false`/`""` hides `agent()`, a comma list sets the default. */
 	spawns?: boolean | string | null;
 	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
@@ -48,6 +49,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 	return {
 		py: options.py ?? true,
 		js: options.js ?? true,
+		v8: options.v8 ?? false,
 		evalTools: options.evalTools ?? true,
 		eagerDelegation: options.eagerDelegation ?? false,
 		waitTool: options.waitTool ?? true,

@@ -55,31 +55,35 @@ _addon_transition = transition(
 _SHARED_LIB_EXTENSIONS = ("so", "dylib", "dll")
 
 def _native_addon_impl(ctx):
-    libs = [
-        f
-        for f in ctx.attr.lib[0][DefaultInfo].files.to_list()
-        if f.extension in _SHARED_LIB_EXTENSIONS
-    ]
-    if len(libs) != 1:
-        fail("expected exactly one shared library from {}, got: {}".format(
-            ctx.attr.lib[0].label,
-            [f.short_path for f in libs],
-        ))
+    info = ctx.attr.src[0][DefaultInfo]
+    target_file = info.files_to_run.executable
+    if not target_file:
+        libs = [
+            f
+            for f in info.files.to_list()
+            if f.extension in _SHARED_LIB_EXTENSIONS
+        ]
+        if len(libs) != 1:
+            fail("expected executable or single shared library from {}, got: {}".format(
+                ctx.attr.src[0].label,
+                [f.short_path for f in libs],
+            ))
+        target_file = libs[0]
     # Scope under the rule name: gnu and musl addons share canonical filenames
     # (the loader never sees both), so bare package-level outputs would collide.
     out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.out)
-    ctx.actions.symlink(output = out, target_file = libs[0])
+    ctx.actions.symlink(output = out, target_file = target_file)
     return [DefaultInfo(files = depset([out]))]
 
 native_addon = rule(
     implementation = _native_addon_impl,
-    doc = "Release build of the pi_natives cdylib for one shipping platform, " +
-          "renamed to the loader's canonical .node filename.",
+    doc = "Release build of a native cdylib addon or companion executable for " +
+          "one shipping platform, renamed to its canonical filename.",
     attrs = {
-        "lib": attr.label(
+        "src": attr.label(
             cfg = _addon_transition,
             mandatory = True,
-            doc = "The rust_shared_library target (//crates/natives:pi_natives).",
+            doc = "The rust_shared_library or rust_binary target.",
         ),
         "platform": attr.label(
             mandatory = True,
@@ -87,7 +91,7 @@ native_addon = rule(
         ),
         "out": attr.string(
             mandatory = True,
-            doc = "Canonical addon filename, e.g. pi_natives.linux-x64.node.",
+            doc = "Canonical output filename, e.g. pi_natives.linux-x64.node or omp_v8_eval.linux-x64.",
         ),
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",

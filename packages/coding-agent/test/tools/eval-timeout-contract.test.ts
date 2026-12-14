@@ -7,7 +7,9 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TOOL_TIMEOUTS } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { evalResult, toolSession } from "../helpers/ucodingagen7";
+import { hasV8Binary } from "../helpers/v8-eval-harness";
 
 function makeSession(settings: Settings, asyncJobManager?: AsyncJobManager): ToolSession {
 	return toolSession("/tmp/eval-timeout-contract", {
@@ -75,6 +77,23 @@ describe("eval timeout admission contract", () => {
 		expect(description()).toContain("12");
 		cfgToolsMaxTimeout.override(settings, 7);
 		expect(description()).toContain("7");
+
+		const v8SchemaWire = toolWireSchema(new EvalTool(null));
+		const v8SchemaDesc =
+			isRecord(v8SchemaWire) && isRecord(v8SchemaWire.properties) && isRecord(v8SchemaWire.properties.timeout)
+				? v8SchemaWire.properties.timeout.description
+				: undefined;
+		expect(v8SchemaDesc).toContain("clamps to");
+
+		if (hasV8Binary) {
+			const v8EnabledTool = new EvalTool(makeSession(Settings.isolated({ "eval.v8": true })));
+			const wire = toolWireSchema(v8EnabledTool);
+			const v8EnabledDesc =
+				isRecord(wire) && isRecord(wire.properties) && isRecord(wire.properties.timeout)
+					? wire.properties.timeout.description
+					: undefined;
+			expect(v8EnabledDesc).toContain("clamps to");
+		}
 	});
 
 	it("tells the model the deadline an omitted timeout gets (#18856)", () => {

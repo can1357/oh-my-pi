@@ -1,15 +1,19 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
 	denyError,
 	extensionAnswerable,
+	recordApprovalGrant,
 	requestApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../tools/approval";
+import { getApprovalGrants } from "../tools/approval-cache";
 
+import type { ApprovalSubject } from "../tools/approval";
+import type { EvalPreludeSource } from "./js/worker-protocol";
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
 	/** Live owning session; authorization is always resolved against its current preludes. */
@@ -95,6 +99,12 @@ export interface EvalPreludeDefinition {
 	guidance?: string;
 	/** Approval tier or argument-dependent approval decision for host calls. */
 	approval?: ToolApproval;
+	/** Target paths keyed under `always-ask-cached` and checked against `tools.restrictedFolders`. */
+	approvalCacheTargets?: ApprovalSubject["approvalCacheTargets"];
+	/** Additional filesystem paths checked against `tools.restrictedFolders` when no cache targets apply. */
+	approvalRestrictionPaths?: ApprovalSubject["approvalRestrictionPaths"];
+	/** Whether this prelude touches the host filesystem (defaults to true for `restrictedFolders`). */
+	approvalTouchesFilesystem?: ApprovalSubject["approvalTouchesFilesystem"];
 	/** Live availability predicate. Omission means enabled. */
 	enabled?: () => boolean;
 	/**
@@ -132,6 +142,16 @@ export function getEnabledEvalPreludes(definitions: readonly EvalPreludeDefiniti
 		if (definition.enabled?.() !== false) enabledByName.set(definition.name, definition);
 	}
 	return Array.from(enabledByName.values());
+}
+
+/** Project enabled session preludes with non-empty JavaScript source into worker payloads. */
+export function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
+	const definitions = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+	return definitions.flatMap(definition =>
+		definition.javascript.trim().length === 0
+			? []
+			: [{ name: definition.name, exports: [...definition.exports], source: definition.javascript }],
+	);
 }
 
 /**
@@ -195,27 +215,44 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
+	const subject: ApprovalSubject = {
+		name: definition.name,
+		...(definition.approval !== undefined && { approval: definition.approval }),
+		...(definition.approvalCacheTargets !== undefined && { approvalCacheTargets: definition.approvalCacheTargets }),
+		...(definition.approvalRestrictionPaths !== undefined && {
+			approvalRestrictionPaths: definition.approvalRestrictionPaths,
+		}),
+		...(definition.approvalTouchesFilesystem !== undefined && {
+			approvalTouchesFilesystem: definition.approvalTouchesFilesystem,
+		}),
+	};
+	const sessionId = context.session.getSessionId?.() || context.context?.sessionManager?.getSessionId?.() || undefined;
+	const approvalGrants =
+		mode === "always-ask-cached" && sessionId ? getApprovalGrants(settings?.getAgentDir(), sessionId) : undefined;
 	const resolved = resolveApproval(
 		subject,
 		parameters,
 		mode,
 		policies,
-		undefined,
+		approvalGrants,
 		approvalRestrictions(settings, context.session.cwd),
+		context.context,
 	);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
+	const grantable =
+		approvalGrants !== undefined &&
+		resolved.source === "mode" &&
+		(subject.approvalCacheTargets?.(parameters)?.length ?? 0) > 0;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
 	const { answer, by } = await untilAborted(context.signal, () =>
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
+			grants: grantable,
 			signal: context.signal,
 			broker: broker
 				? {
@@ -243,6 +280,9 @@ async function approvePreludeInvocation(
 	}
 	if (answer === "deny") {
 		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	}
+	if (grantable && typeof answer === "object" && approvalGrants) {
+		recordApprovalGrant(subject, parameters, approvalGrants, resolved.tier, answer);
 	}
 }
 

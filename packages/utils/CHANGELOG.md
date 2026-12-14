@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `maxLineBytes` option to `readLines` and `ConcatSink.appendAndFlushLines` to reject lines exceeding the configured byte limit before buffering them.
+
 ### Fixed
 
 - `patchInputPaths` now reads apply_patch payloads wrapped in `<<EOF` … `EOF` or with an indented first file header, and skips header-shaped context lines inside an update ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).

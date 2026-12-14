@@ -80,6 +80,19 @@ describe("readLines", () => {
 		expect(seen).toEqual(["alpha"]);
 		expect(cancelled).toBe(true);
 	});
+
+	it("enforces maxLineBytes on terminated and unterminated lines", async () => {
+		const withinLimit = await collect(readLines(streamOf(["ab", "cde\n12345"]), undefined, { maxLineBytes: 5 }));
+		expect(withinLimit.map(line => decoder.decode(line))).toEqual(["abcde", "12345"]);
+
+		await expect(
+			collect(readLines(streamOf(["ok\n", "too-lo", "ng\n"]), undefined, { maxLineBytes: 5 })),
+		).rejects.toThrow("Line exceeded maximum length of 5 bytes");
+
+		await expect(collect(readLines(streamOf(["abc", "def"]), undefined, { maxLineBytes: 5 }))).rejects.toThrow(
+			"Line exceeded maximum length of 5 bytes",
+		);
+	});
 });
 
 it.each([
@@ -141,6 +154,17 @@ describe("ConcatSink", () => {
 		sink.append(new Uint8Array(LARGE));
 		sink.reset(new Uint8Array(16));
 		expect(sink.flush()!.buffer.byteLength).toBeLessThan(LARGE);
+	});
+
+	it("rejects lines exceeding maxLineBytes in appendAndFlushLines and clears the sink", () => {
+		const sink = new ConcatSink();
+		expect(Array.from(sink.appendAndFlushLines(bytes("abcde\nf"), 5)).map(line => decoder.decode(line))).toEqual([
+			"abcde",
+		]);
+		expect(() => Array.from(sink.appendAndFlushLines(bytes("ghijk\n"), 5))).toThrow(
+			"Line exceeded maximum length of 5 bytes",
+		);
+		expect(sink.isEmpty).toBe(true);
 	});
 });
 

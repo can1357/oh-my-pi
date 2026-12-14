@@ -6,6 +6,7 @@ import type { HostEvalPreludeDefinition } from "../eval/preludes";
 import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
 import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { approvalTargetKey } from "../tools/approval-targets";
 import { resolveToCwd } from "../tools/path-utils";
 import { parseBinaryView } from "../tools/read-binary";
 import { cfgToolsMaxTimeout } from "../tools/settings";
@@ -277,6 +278,28 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				return null;
 		}
 	};
+	const findOwnedRef = (match: (db: DisasmDatabase) => boolean): string | undefined => {
+		for (const entry of owner.references.values()) {
+			if (match(entry.db)) return entry.db.ref;
+		}
+		return undefined;
+	};
+	const resolveDsmTargetRef = (parameters: unknown): string | undefined => {
+		const parsed = paramsSchema(parameters);
+		if (parsed instanceof type.errors) return undefined;
+		if (parsed.action === "open") {
+			const handle = parseDatabaseHandle(parsed.path);
+			return handle ? findOwnedRef(db => db.handle === parsed.path || db.id === handle.id) : parsed.path;
+		}
+		if (parsed.action === "get") {
+			if (parsed.ref) {
+				const ref = parsed.ref;
+				return findOwnedRef(db => db.id === ref || db.name === ref || db.handle === ref) ?? ref;
+			}
+			return owner.references.size === 1 ? owner.references.values().next().value?.db.ref : undefined;
+		}
+		return "lease" in parsed ? owner.references.get(parsed.lease)?.db.ref : undefined;
+	};
 	return {
 		name: "dsm",
 		documentation: dsmDocumentation,
@@ -289,6 +312,12 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors || parsed.action === "exec") return "exec";
 			return parsed.action === "list" || parsed.action === "get" || parsed.action === "view" ? "read" : "write";
+		},
+		approvalCacheTargets: parameters => {
+			const ref = resolveDsmTargetRef(parameters);
+			if (!ref) return undefined;
+			const key = approvalTargetKey(session.cwd, splitSliceRef(ref).path);
+			return key ? [key] : undefined;
 		},
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

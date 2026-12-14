@@ -1,0 +1,46 @@
+import { hasV8EvalBinary } from "@oh-my-pi/pi-natives/v8-eval";
+import type { ToolSession } from "../../tools";
+import type {
+	BackendAvailability,
+	ExecutorBackend,
+	ExecutorBackendExecOptions,
+	ExecutorBackendResult,
+} from "../backend";
+import { namespaceSessionId as sharedNamespace } from "../backend-helpers";
+import type { BackendProbeOptions } from "../probe";
+import { resolveIsolatedV8SessionId, type V8KernelIdentitySource } from "../session-id";
+import { executeV8 } from "./executor";
+
+const V8_SESSION_PREFIX = "v8:";
+export function namespaceSessionId(sessionId: string): string {
+	return sharedNamespace(sessionId, V8_SESSION_PREFIX);
+}
+
+/** Resolve the retained V8 isolate kernel identity owned by a tool session. */
+export function resolveV8KernelIdentity(session: V8KernelIdentitySource): {
+	sessionKey: string;
+	ownerId: string | undefined;
+} {
+	return {
+		sessionKey: namespaceSessionId(resolveIsolatedV8SessionId(session)),
+		ownerId: session.getEvalKernelOwnerId?.() ?? undefined,
+	};
+}
+
+export default {
+	id: "v8",
+	label: "V8 Sandbox",
+	highlightLang: "javascript",
+
+	async checkAvailability(_session: ToolSession, _opts?: BackendProbeOptions): Promise<BackendAvailability> {
+		if (hasV8EvalBinary()) return { ok: true };
+		return {
+			ok: false,
+			reason:
+				"Sandboxed V8 eval binary (omp_v8_eval) is unavailable on this platform. Build it with `bun run build:v8` or reinstall @oh-my-pi/pi-natives.",
+		};
+	},
+	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
+		return await executeV8(code, opts, resolveV8KernelIdentity(opts.session));
+	},
+} satisfies ExecutorBackend;

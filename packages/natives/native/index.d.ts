@@ -1827,6 +1827,11 @@ export interface BlockRangeOptions {
   line: number
 }
 
+export interface BoundedFileReadOutcome {
+  status: string
+  data?: Buffer
+}
+
 export interface CaptureCaps {
   maxWidth?: number
   maxHeight?: number
@@ -4239,6 +4244,13 @@ export interface RawExit {
   signal: number | null
 }
 
+/**
+ * Single-pass no-follow open + stat + bounded read. Eliminates `lstat` TOCTOU
+ * windows by classifying `symlink`, `directory`, `not-regular`, `too-large`,
+ * or `ok` from the opened descriptor itself.
+ */
+export declare function readBoundedFileChecked(path: string, maxBytes: number): Promise<BoundedFileReadOutcome>
+
 /** An HTTP header. Repeated header names are preserved in the header array. */
 export interface ReaderHeader {
   /** Header name. */
@@ -6203,3 +6215,9 @@ export interface WorkspaceDirectoryError {
  * Returns UTF-16 lines with active SGR codes carried across line boundaries.
  */
 export declare function wrapTextWithAnsi(text: string, width: number, tabWidth: number): Array<string>
+
+/**
+ * Safely write a regular file without following symlinks/reparse points,
+ * creating parent directories (`0o700`) and file (`0o600`) on Unix.
+ */
+export declare function writeLocalFileNoFollow(path: string, data: Uint8Array): Promise<void>

@@ -18,6 +18,7 @@ import {
 import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "./task-details";
 import { buildWorkPoolOutputSchema, type WorkPoolYieldItem } from "./workpool-yield";
 
+import { resolveSessionHandleScope } from "../eval/session-id";
 import { cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgTaskMaxConcurrency, cfgTaskMaxRuntimeMs } from "./settings";
 
@@ -113,6 +114,7 @@ const DELIVERY_OUTPUT_LIMIT = 6_000;
 export class WorkPool {
 	readonly name: string;
 	readonly ownerId: string;
+	readonly sessionScope: string;
 	readonly session: ToolSession;
 	readonly policy: EffectiveSubagentPolicy;
 	readonly #model?: string;
@@ -136,6 +138,7 @@ export class WorkPool {
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
 		this.name = options.name;
 		this.ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
+		this.sessionScope = resolveSessionHandleScope(session);
 		this.session = session;
 		this.policy = options.policy;
 		this.#model = options.model;
@@ -637,7 +640,7 @@ export class WorkPool {
 	}
 }
 
-/** Process-local workpool registry scoped by owner id and pool name. */
+/** Process-local workpool registry scoped by session identity, owner id, and pool name. */
 export class WorkPoolRegistry {
 	static #instance: WorkPoolRegistry | undefined;
 
@@ -654,29 +657,32 @@ export class WorkPoolRegistry {
 
 	readonly #pools = new Map<string, WorkPool>();
 
-	#key(ownerId: string, name: string): string {
-		return `${ownerId}\0${name}`;
+	#key(ownerId: string, name: string, sessionScope = ""): string {
+		return `${sessionScope}\0${ownerId}\0${name}`;
 	}
 
 	/** Create a uniquely named pool for the session owner. */
 	create(session: ToolSession, options: WorkPoolCreateOptions): WorkPool {
 		const ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
-		const key = this.#key(ownerId, options.name);
+		const sessionScope = resolveSessionHandleScope(session);
+		const key = this.#key(ownerId, options.name, sessionScope);
 		if (this.#pools.has(key)) throw new ToolError(`workpool "${options.name}" already exists`);
 		const pool = new WorkPool(session, options);
 		this.#pools.set(key, pool);
 		return pool;
 	}
 
-	/** Find one pool without creating it. */
-	get(ownerId: string, name: string): WorkPool | undefined {
-		return this.#pools.get(this.#key(ownerId, name));
+	/** Find one pool for the given session without creating it. */
+	getForSession(session: ToolSession, name: string): WorkPool | undefined {
+		const ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
+		return this.#pools.get(this.#key(ownerId, name, resolveSessionHandleScope(session)));
 	}
 
 	/** Close and forget every pool owned by an ending session. */
-	releaseOwner(ownerId: string): void {
+	releaseOwner(ownerId: string, sessionScope?: string): void {
 		for (const [key, pool] of this.#pools) {
 			if (pool.ownerId !== ownerId) continue;
+			if (sessionScope !== undefined && pool.sessionScope !== sessionScope) continue;
 			pool.close();
 			this.#pools.delete(key);
 		}

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentToolContext.singlePathOnly` and `AgentToolContext.maxRawBytes` so programmatic callers can restrict read operations to a single resolved path and enforce a raw byte cap ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+- Added `AgentTool.approvalTouchesFilesystem` so sandboxed tools that cannot directly access host paths skip the implicit `cwd` restricted-folder fallback while inner delegated tool calls remain gated ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

@@ -1102,6 +1102,10 @@ export interface AgentToolContext {
 	 * calls dispatched outside the loop); absent when the host has no sink.
 	 */
 	addAdditionalContext?(context: string): void;
+	/** Restrict read tools to a single path (disable multi-path/glob expansion). */
+	singlePathOnly?: boolean;
+	/** Cap raw bytes returned by programmatic read calls. */
+	maxRawBytes?: number;
 }
 
 export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = any, TTheme = unknown> = (
@@ -1269,6 +1273,12 @@ export interface AgentTool<
 	 */
 	approvalRestrictionPaths?: (args: unknown) => readonly string[] | undefined;
 
+	/**
+	 * Whether this invocation can touch host filesystem paths (including `session.cwd`).
+	 * When `false`, restricted-folder checks skip the implicit `cwd` fallback while still
+	 * running on any inner tool calls this tool delegates to.
+	 */
+	approvalTouchesFilesystem?: (args: unknown) => boolean;
 	/** The main execution callback for this tool. */
 	execute: AgentToolExecFn<TParameters, TDetails, TTheme>;
 

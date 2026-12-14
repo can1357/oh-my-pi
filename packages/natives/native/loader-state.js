@@ -30,7 +30,7 @@ import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionSta
  * post-build `--reset` stub) is the authoritative compiled-mode signal.
  */
 
-const SUPPORTED_PLATFORMS = [
+export const SUPPORTED_PLATFORMS = [
 	"linux-x64",
 	"linux-arm64",
 	"darwin-x64",
@@ -38,6 +38,42 @@ const SUPPORTED_PLATFORMS = [
 	"win32-x64",
 	"win32-arm64",
 ];
+
+/**
+ * Whether the current Linux process links against musl (read from `/proc/self/exe` PT_INTERP).
+ * @returns {boolean}
+ */
+export function isLinuxMusl() {
+	if (process.platform !== "linux") return false;
+	let fd;
+	try {
+		fd = fs.openSync("/proc/self/exe", "r");
+		const header = Buffer.alloc(64);
+		if (fs.readSync(fd, header, 0, 64, 0) < 64) return false;
+		if (header.readUInt32BE(0) !== 0x7f454c46 || header[4] !== 2 || header[5] !== 1) return false;
+		const phoff = Number(header.readBigUInt64LE(32));
+		const phentsize = header.readUInt16LE(54);
+		const phnum = header.readUInt16LE(56);
+		const tableSize = phentsize * phnum;
+		if (phentsize < 40 || tableSize === 0 || tableSize > 65536) return false;
+		const table = Buffer.alloc(tableSize);
+		if (fs.readSync(fd, table, 0, tableSize, phoff) < tableSize) return false;
+		for (let offset = 0; offset + phentsize <= table.length; offset += phentsize) {
+			if (table.readUInt32LE(offset) !== 3) continue;
+			const interpOffset = Number(table.readBigUInt64LE(offset + 8));
+			const filesz = Number(table.readBigUInt64LE(offset + 32));
+			if (filesz === 0 || filesz > 4096) return false;
+			const interp = Buffer.alloc(filesz);
+			const read = fs.readSync(fd, interp, 0, filesz, interpOffset);
+			return interp.subarray(0, read).toString("utf8").replace(/\0+$/, "").includes("musl");
+		}
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+	return false;
+}
 
 /**
  * Streaming startup marker, enabled by `PI_DEBUG_STARTUP`. Local copy of the
@@ -54,7 +90,7 @@ function startupMarker(text) {
 	}
 }
 
-function getNativesDir() {
+export function getNativesDir() {
 	// Match pi-utils directory overrides without depending on pi-utils.
 	const override = process.env.PI_NATIVES_DIR?.trim();
 	if (override) {
@@ -94,7 +130,7 @@ function findScopedLeafPackageDir(platformTag, addonFilename) {
 	return null;
 }
 
-function resolveLeafPackageDir(platformTag, addonFilename) {
+export function resolveLeafPackageDir(platformTag, addonFilename) {
 	try {
 		const require_ = createRequire(import.meta.url);
 		return path.dirname(require_.resolve(`@oh-my-pi/pi-natives-${platformTag}/package.json`));
@@ -125,6 +161,23 @@ export function detectCompiledBinary({ embeddedAddon, env, importMetaUrl }) {
 	}
 	return false;
 }
+/**
+ * True when running from a source workspace checkout rather than a compiled
+ * binary or published install (including Bun's install cache without a
+ * `node_modules` path segment, issue #8901).
+ * @param {{ isCompiledBinary: boolean; platformTag: string; nativeDir: string; platform?: NodeJS.Platform | string }} input
+ * @returns {boolean}
+ */
+export function isWorkspaceCheckoutDir({ isCompiledBinary, platformTag, nativeDir, platform = process.platform }) {
+	const normalized = platform === "win32" ? nativeDir.toLowerCase() : nativeDir;
+	return (
+		!isCompiledBinary &&
+		!packageJson.optionalDependencies?.[`@oh-my-pi/pi-natives-${platformTag}`] &&
+		!normalized.includes("\\node_modules\\") &&
+		!normalized.includes("/node_modules/")
+	);
+}
+
 /**
  * Decide whether the loader should mirror the package's `native/<filename>.node`
  * into the per-version cache directory (`~/.omp/natives/<version>/`) before loading.
@@ -354,10 +407,47 @@ export function embeddedAddonPath(targetDir, file) {
 	return path.join(targetDir, `${EMBEDDED_ADDON_DIR_PREFIX}${file.hash}`, file.filename);
 }
 
+const SHA256_READ_CHUNK_BYTES = 64 * 1024;
+
+function sha256Hex(bytes) {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+function sha256File(filePath) {
+	const hasher = new Bun.CryptoHasher("sha256");
+	const chunk = Buffer.allocUnsafe(SHA256_READ_CHUNK_BYTES);
+	const fd = fs.openSync(filePath, "r");
+	try {
+		while (true) {
+			const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+			if (bytesRead === 0) break;
+			hasher.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+	return hasher.digest("hex");
+}
+
+/**
+ * Verify an optional 64-hex SHA-256 digest against bytes or a file path.
+ * Returns `true` immediately when `expectedSha256` is absent so unhashed
+ * `.node` addons never read or hash disk files.
+ * @param {Buffer | Uint8Array | string} source
+ * @param {string} [expectedSha256]
+ * @returns {boolean}
+ */
+export function verifyOptionalSha256(source, expectedSha256) {
+	if (typeof expectedSha256 !== "string" || expectedSha256.length !== 64) return true;
+	const actualSha256 = typeof source === "string" ? sha256File(source) : sha256Hex(source);
+	return actualSha256 === expectedSha256;
+}
+
 function isEmbeddedAddonFileCurrent(targetPath, file) {
 	try {
-		const stat = fs.statSync(targetPath);
-		return stat.isFile() && stat.size === file.size;
+		const stat = fs.lstatSync(targetPath);
+		if (!stat.isFile() || stat.size !== file.size) return false;
+		return verifyOptionalSha256(targetPath, file.sha256);
 	} catch (err) {
 		if (err && err.code === "ENOENT") return false;
 		throw err;
@@ -365,9 +455,10 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 }
 
 function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+	const suffix = Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex");
+	const tempPath = `${targetPath}.tmp.${process.pid}.${suffix}`;
 	try {
-		fs.writeFileSync(tempPath, content, { mode: 0o755 });
+		fs.writeFileSync(tempPath, content, { flag: "wx", mode: 0o700 });
 		fs.renameSync(tempPath, targetPath);
 	} catch (err) {
 		try {
@@ -410,6 +501,9 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	if (content.length !== file.size) {
 		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 	}
+	if (!verifyOptionalSha256(content, file.sha256)) {
+		throw new Error(`Embedded addon SHA-256 mismatch for ${file.filename}`);
+	}
 	try {
 		writeEmbeddedAddonFile(targetPath, content);
 	} catch (err) {
@@ -425,8 +519,10 @@ export function extractEmbeddedAddon({ file, targetDir }) {
  * Best-effort removal of idle `embedded-<hash>` directories left by other
  * builds of this version. Fresh or in-use directories are kept for a later start.
  */
-export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCacheInUse }) {
-	const keep = `${EMBEDDED_ADDON_DIR_PREFIX}${keepHash}`;
+export function pruneStaleEmbeddedAddons({ targetDir, keepHash, keepHashes, inUse = nativeCacheInUse }) {
+	const keepSet = new Set(
+		(keepHashes ?? (keepHash ? [keepHash] : [])).map(hash => `${EMBEDDED_ADDON_DIR_PREFIX}${hash}`),
+	);
 	const removed = [];
 	let entries;
 	try {
@@ -435,7 +531,7 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCa
 		return removed;
 	}
 	for (const entry of entries) {
-		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || entry.name === keep) continue;
+		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || keepSet.has(entry.name)) continue;
 		const dir = path.join(targetDir, entry.name);
 		try {
 			if (removeIdleNativeCache(dir, inUse)) removed.push(dir);
@@ -446,17 +542,18 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCa
 	return removed;
 }
 
+export function hasMatchingEmbeddedAddon(ctx) {
+	return (
+		ctx.isCompiledBinary &&
+		!!embeddedAddon &&
+		embeddedAddon.platformTag === ctx.platformTag &&
+		embeddedAddon.version === ctx.packageVersion
+	);
+}
+
 /** This build's embedded addon when it targets this platform and version, else null. */
 function matchingEmbeddedAddonFile(ctx) {
-	if (
-		!ctx.isCompiledBinary ||
-		!embeddedAddon ||
-		embeddedAddon.platformTag !== ctx.platformTag ||
-		embeddedAddon.version !== ctx.packageVersion
-	) {
-		return null;
-	}
-	return embeddedAddon.file;
+	return hasMatchingEmbeddedAddon(ctx) ? embeddedAddon.file : null;
 }
 
 function maybeExtractEmbeddedAddon(ctx, file, errors) {
@@ -489,6 +586,58 @@ export function resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded
 }
 
 /**
+ * Copy `sourcePath` into `versionedDir/<filename>` when absent so Windows
+ * processes lock the versioned cache path rather than `node_modules`.
+ */
+export function stageFileToVersionedDir(sourcePath, versionedDir, filename) {
+	let srcStat;
+	try {
+		srcStat = fs.statSync(sourcePath);
+		if (!srcStat.isFile()) return null;
+	} catch {
+		return null;
+	}
+	const targetPath = path.join(versionedDir, filename);
+	let srcSha256;
+	const matchesSource = filePath => {
+		const dstStat = fs.statSync(filePath);
+		if (!dstStat.isFile() || dstStat.size !== srcStat.size) return false;
+		srcSha256 ??= sha256File(sourcePath);
+		return sha256File(filePath) === srcSha256;
+	};
+	try {
+		if (matchesSource(targetPath)) {
+			return targetPath;
+		}
+	} catch {
+		// Stage fresh copy below when absent or inaccessible.
+	}
+	prepareNativeVersionDir(versionedDir);
+	const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		fs.copyFileSync(sourcePath, tmpPath);
+		fs.renameSync(tmpPath, targetPath);
+		return targetPath;
+	} catch (err) {
+		try {
+			fs.rmSync(tmpPath, { force: true });
+		} catch {
+			// Ignore cleanup failure.
+		}
+		// Another process may have published and locked the same versioned
+		// executable on Windows while we copied; reuse it when content matches.
+		try {
+			if (matchesSource(targetPath)) {
+				return targetPath;
+			}
+		} catch {
+			// Fall through to surface original staging error.
+		}
+		throw err;
+	}
+}
+
+/**
  * Mirror the `leafPackageDir ?? nativeDir` addon to `versionedDir/<filename>`
  * on Windows installs so the running process holds its lock on the cache
  * path, never on the `node_modules` copy that bun must overwrite on update.
@@ -497,25 +646,9 @@ export function resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded
  */
 function maybeStageNodeModulesAddon(ctx, errors) {
 	if (!ctx.stageFromNodeModules) return null;
-
 	const sourcePath = path.join(ctx.leafPackageDir ?? ctx.nativeDir, ctx.addonFilename);
-	const targetPath = path.join(ctx.versionedDir, ctx.addonFilename);
-	if (fs.existsSync(targetPath)) return targetPath;
-	if (!fs.existsSync(sourcePath)) return null;
-
 	try {
-		prepareNativeVersionDir(ctx.versionedDir);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		errors.push(`staged addon dir: ${message}`);
-		return null;
-	}
-
-	try {
-		// `copyFileSync` is atomic on Windows (CopyFileW) and avoids holding
-		// two large buffers in JS for the read/write dance.
-		fs.copyFileSync(sourcePath, targetPath);
-		return targetPath;
+		return stageFileToVersionedDir(sourcePath, ctx.versionedDir, ctx.addonFilename);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		errors.push(`staged addon copy (${ctx.addonFilename}): ${message}`);
@@ -802,15 +935,12 @@ export function initLoaderContext(overrides = {}) {
 			env: process.env,
 			importMetaUrl: import.meta.url,
 		});
-	const normalizedNativeDir = platform === "win32" ? nativeDir.toLowerCase() : nativeDir;
-	// A published core manifest declares its platform leaf in `optionalDependencies`; a
-	// checkout does not. A release copied into bun's install cache has no `node_modules`
-	// segment, so the path alone cannot tell it from a checkout (issue #8901).
-	const isWorkspaceLoad =
-		!isCompiledBinary &&
-		!packageJson.optionalDependencies?.[`@oh-my-pi/pi-natives-${platformTag}`] &&
-		!normalizedNativeDir.includes("\\node_modules\\") &&
-		!normalizedNativeDir.includes("/node_modules/");
+	const isWorkspaceLoad = isWorkspaceCheckoutDir({
+		isCompiledBinary,
+		platformTag,
+		nativeDir,
+		platform,
+	});
 	const addonFilename = `pi_natives.${platformTag}.node`;
 	const leafPackageDir =
 		isCompiledBinary || isWorkspaceLoad
@@ -821,7 +951,7 @@ export function initLoaderContext(overrides = {}) {
 	const stageFromNodeModules = shouldStageNodeModulesAddon({
 		platform,
 		isCompiledBinary,
-		nativeDir: normalizedNativeDir,
+		nativeDir,
 	});
 
 	const candidates = resolveLoaderCandidates({
@@ -918,7 +1048,12 @@ export function loadNative() {
 			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
 			if (Bun.isMainThread) {
 				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
-				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
+				if (embeddedFile) {
+					pruneStaleEmbeddedAddons({
+						targetDir: ctx.versionedDir,
+						keepHashes: [embeddedFile, embeddedAddon?.v8EvalBinary].filter(Boolean).map(file => file.hash),
+					});
+				}
 			}
 			startupMarker("native:loadNative:done");
 			return bindings;

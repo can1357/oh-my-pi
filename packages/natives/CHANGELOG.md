@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `omp-v8-eval` companion binary and `resolveV8EvalBinary()` export for running sandboxed V8 eval isolates ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

@@ -1,6 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { PUBLIC_TRANSCRIPT_KINDS, withoutThinkingDetail } from "../session/transcript-view";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { approvalDirectoryKey } from "../tools/approval-cache";
 import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { HostEvalPreludeDefinition } from "../eval/preludes";
@@ -8,8 +10,9 @@ import archiveDocumentation from "../prompts/tools/archive.md" with { type: "tex
 import type { TimeWindow } from "../session/time-window";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
-import { cfgArchiveEnabled } from "../tools/settings";
 import type { TranscriptRegexFlags } from "@oh-my-pi/pi-natives";
+import { approvalTargetKey } from "../tools/approval-targets";
+import { cfgArchiveEnabled, cfgToolsRestrictedFolders } from "../tools/settings";
 import { type ActivityScope, archiveCalls, archiveGrep, archiveMessages, archiveStats } from "./activity";
 import {
 	type ArchiveView,
@@ -99,6 +102,20 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 	});
 
 type ArchiveParams = typeof paramsSchema.infer;
+
+const PROJECT_SCOPED_ACTIONS = new Set<ArchiveParams["action"]>([
+	"sessions",
+	"recaps",
+	"prompts",
+	"search",
+	"calls",
+	"grep",
+	"stats",
+]);
+
+function isPathLikeId(id: string): boolean {
+	return id.includes("/") || id.endsWith(".jsonl") || id.startsWith("~");
+}
 
 /**
  * Unix milliseconds of a `since`/`until` argument: an age before now (`90m`, `36h`, `8d`, `2w`), an ISO date (local
@@ -239,6 +256,15 @@ function describeArchiveCall(parameters: unknown): string | undefined {
  * sessions, recaps, session search, and tool-call activity.
  */
 export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefinition {
+	const configuredRestrictedFolders = (): string[] => {
+		const folders: string[] = [];
+		for (const folder of cfgToolsRestrictedFolders.get(session.settings)) {
+			if (typeof folder === "string" && folder.trim().length > 0) {
+				folders.push(resolveToCwd(folder.trim(), session.cwd));
+			}
+		}
+		return folders;
+	};
 	return {
 		name: "archive",
 		documentation: archiveDocumentation,
@@ -246,6 +272,37 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 		python: archivePython,
 		exports: ["archive"],
 		approval: "read",
+		approvalCacheTargets: parameters => {
+			const targets = [approvalDirectoryKey(getSessionsDir())];
+			const parsed = paramsSchema(parameters);
+			if (!(parsed instanceof type.errors)) {
+				if (PROJECT_SCOPED_ACTIONS.has(parsed.action)) {
+					const project = "project" in parsed ? parsed.project : undefined;
+					if (project === undefined) {
+						targets.push(approvalDirectoryKey(session.cwd));
+					} else if (project !== "*") {
+						targets.push(approvalDirectoryKey(resolveToCwd(project, session.cwd)));
+					}
+				}
+				if ("id" in parsed && isPathLikeId(parsed.id)) {
+					const key = approvalTargetKey(session.cwd, parsed.id);
+					if (key) targets.push(key);
+				}
+			}
+			return targets;
+		},
+		approvalRestrictionPaths: parameters => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) return undefined;
+			if (PROJECT_SCOPED_ACTIONS.has(parsed.action) && "project" in parsed && parsed.project === "*") {
+				return [session.cwd, ...configuredRestrictedFolders()];
+			}
+			if (parsed.action === "projects" || ("id" in parsed && !isPathLikeId(parsed.id))) {
+				const restricted = configuredRestrictedFolders();
+				return restricted.length > 0 ? restricted : undefined;
+			}
+			return undefined;
+		},
 		enabled: () => cfgArchiveEnabled.get(session.settings) === true,
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

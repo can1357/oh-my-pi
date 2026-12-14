@@ -84,6 +84,18 @@ describe("eval tool description", () => {
 		}
 	});
 
+	it("renders V8-only guidance with workpool, output/wait prelude signatures, and accurate sh/timeout docs", () => {
+		const v8Only = getEvalToolDescription({ py: false, js: false, v8: true, eagerDelegation: true });
+		expect(v8Only).toContain("workpool()");
+		expect(v8Only).toContain("await output(...ids");
+		expect(v8Only).toContain("await wait(handles");
+		expect(v8Only).toContain("`timeout: 0` clamps to");
+
+		const mixed = getEvalToolDescription({ py: true, js: true, v8: true });
+		expect(mixed).not.toContain("(`sh`, `Bun.*`)");
+		expect(mixed).toContain('on `"v8"` it clamps to the ceiling');
+	});
+
 	it("gates only tool-definition guidance, not budget or completion", () => {
 		const enabled = getEvalDocTopics({ evalTools: true });
 		const disabled = getEvalDocTopics({ evalTools: false });
@@ -201,7 +213,7 @@ describe("eval tool dynamic schema", () => {
 	// resolveEvalBackends lets PI_* env flags override settings; neutralize them so the schema follows settings.
 	let savedEnv: Array<[string, string | undefined]>;
 	beforeEach(() => {
-		savedEnv = ["PI_PY", "PI_JS"].map(flag => [flag, Bun.env[flag]]);
+		savedEnv = ["PI_PY", "PI_JS", "PI_V8"].map(flag => [flag, Bun.env[flag]]);
 		for (const [flag] of savedEnv) delete Bun.env[flag];
 	});
 	afterEach(() => {

@@ -43,7 +43,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
+import { isLinuxMusl } from "../packages/natives/native/loader-state.js";
+import { resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 
 const repoRoot = path.join(import.meta.dir, "..");
@@ -58,6 +59,16 @@ export const ADDON_OUTPUTS: Record<string, string> = {
 	"darwin-arm64": "pi_natives.darwin-arm64.node",
 	"win32-x64": "pi_natives.win32-x64.node",
 	"win32-arm64": "pi_natives.win32-arm64.node",
+};
+
+/** //:v8-eval-<name> → canonical omp_v8_eval filename (mirrors _V8_EVAL_BINARIES in BUILD.bazel). */
+export const V8_EVAL_OUTPUTS: Record<string, string> = {
+	"linux-x64": "omp_v8_eval.linux-x64",
+	"linux-arm64": "omp_v8_eval.linux-arm64",
+	"darwin-x64": "omp_v8_eval.darwin-x64",
+	"darwin-arm64": "omp_v8_eval.darwin-arm64",
+	"win32-x64": "omp_v8_eval.win32-x64.exe",
+	"win32-arm64": "omp_v8_eval.win32-arm64.exe",
 };
 
 /** Aggregate filegroups → their member addon targets (mirrors BUILD.bazel). */
@@ -103,18 +114,22 @@ export function hostTargetName(host: HostInfo): string {
 }
 
 /** Expand pseudo-targets and map names to //:natives-* labels (deduplicated). */
-export function resolveTargetLabels(names: string[], host: HostInfo): string[] {
-	const labels: string[] = [];
+export function resolveTargetLabels(names: string[], host: HostInfo, v8Only = false): string[] {
+	const labels = new Set<string>();
 	for (const name of names) {
 		const resolved = name === "host" ? hostTargetName(host) : name;
 		if (!(resolved in AGGREGATE_TARGETS) && !(resolved in ADDON_OUTPUTS)) {
 			const known = [...Object.keys(ADDON_OUTPUTS), ...Object.keys(AGGREGATE_TARGETS), "host"].join(", ");
 			throw new Error(`Unknown native target "${name}". Known targets: ${known}`);
 		}
-		const label = `//:natives-${resolved}`;
-		if (!labels.includes(label)) labels.push(label);
+		if (!v8Only) {
+			labels.add(`//:natives-${resolved}`);
+		}
+		for (const member of AGGREGATE_TARGETS[resolved] ?? [resolved]) {
+			if (member in V8_EVAL_OUTPUTS) labels.add(`//:v8-eval-${member}`);
+		}
 	}
-	return labels;
+	return [...labels];
 }
 
 /** Addon targets a request expands to: pseudo-target `host` and aggregates resolved, deduplicated. */
@@ -132,10 +147,21 @@ export function resolveTargetMembers(names: string[], host: HostInfo): string[] 
 
 /**
  * Workspace-relative output paths by bazel-bin convention:
- * bazel-bin/natives-<t>/<canonical>.node. Fallback when cquery is unavailable.
+ * bazel-bin/natives-<t>/<canonical>.node plus bazel-bin/v8-eval-<t>/<canonical>.
+ * Fallback when cquery is unavailable or when installing from `--source`.
  */
-export function conventionOutputPaths(names: string[], host: HostInfo): string[] {
-	return resolveTargetMembers(names, host).map(member => `bazel-bin/natives-${member}/${ADDON_OUTPUTS[member]}`);
+export function conventionOutputPaths(names: string[], host: HostInfo, v8Only = false): string[] {
+	const paths = new Set<string>();
+	for (const member of resolveTargetMembers(names, host)) {
+		if (!v8Only) {
+			paths.add(`bazel-bin/natives-${member}/${ADDON_OUTPUTS[member]}`);
+		}
+		const v8Filename = V8_EVAL_OUTPUTS[member];
+		if (v8Filename) {
+			paths.add(`bazel-bin/v8-eval-${member}/${v8Filename}`);
+		}
+	}
+	return [...paths];
 }
 
 /**
@@ -160,12 +186,12 @@ export function hostProbeFilename(names: string[], host: HostInfo): string | nul
 	return ADDON_OUTPUTS[hostTarget] ?? null;
 }
 
-/** Parse `bazel cquery --output=files` stdout into deduplicated .node paths. */
+/** Parse `bazel cquery --output=files` stdout into deduplicated native artifact paths. */
 export function parseBazelFilesOutput(output: string): string[] {
 	const files: string[] = [];
 	for (const line of output.split("\n")) {
 		const trimmed = line.trim();
-		if (!trimmed.endsWith(".node")) continue;
+		if (!trimmed.endsWith(".node") && !path.basename(trimmed).startsWith("omp_v8_eval.")) continue;
 		if (!files.includes(trimmed)) files.push(trimmed);
 	}
 	return files;
@@ -176,6 +202,7 @@ export interface CliOptions {
 	targets: string[];
 	dest: string | null;
 	source: string | null;
+	v8Only: boolean;
 	bazelArgs: string[];
 }
 
@@ -184,6 +211,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
 	const targets: string[] = [];
 	let dest: string | null = null;
 	let source: string | null = null;
+	let v8Only = false;
 	const bazelArgs: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -201,6 +229,10 @@ export function parseCliArgs(argv: string[]): CliOptions {
 			}
 			continue;
 		}
+		if (arg === "--v8-only") {
+			v8Only = true;
+			continue;
+		}
 		if (arg.startsWith("-")) {
 			throw new Error(`Unknown flag ${arg} (extra bazel args go after \`--\`)`);
 		}
@@ -214,7 +246,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
 	if (source && bazelArgs.length > 0) {
 		throw new Error("--source cannot be combined with extra bazel arguments");
 	}
-	return { targets, dest, source, bazelArgs };
+	return { targets, dest, source, v8Only, bazelArgs };
 }
 
 function resolveBazelBinary(): string | null {
@@ -248,6 +280,33 @@ async function runBazel(
 	return { exitCode, stdout: stdoutText, stderrTail: tail };
 }
 
+async function atomicCopyFile(sourcePath: string, destPath: string, mode?: number): Promise<void>;
+async function atomicCopyFile<T>(
+	sourcePath: string,
+	destPath: string,
+	mode: number | undefined,
+	afterCopy: (tempPath: string) => Promise<T>,
+): Promise<T>;
+async function atomicCopyFile<T>(
+	sourcePath: string,
+	destPath: string,
+	mode?: number,
+	afterCopy?: (tempPath: string) => Promise<T>,
+): Promise<T | undefined> {
+	const realSource = await fs.realpath(sourcePath); // bazel-bin outputs are symlink-reachable; copy the real bytes
+	const tempPath = `${destPath}.tmp.${process.pid}.${Date.now()}`;
+	try {
+		await fs.copyFile(realSource, tempPath);
+		if (mode !== undefined) await fs.chmod(tempPath, mode);
+		const result = afterCopy ? await afterCopy(tempPath) : undefined;
+		await fs.rename(tempPath, destPath); // atomic even if dest is a loaded addon
+		return result;
+	} catch (err) {
+		await fs.unlink(tempPath).catch(() => {});
+		throw err;
+	}
+}
+
 /**
  * Copy an addon into place, stamping `version` into the copy before the atomic
  * rename. Returns whether the copy was stamped.
@@ -264,19 +323,16 @@ async function installAddon(
 	version: string,
 	allowUnstamped: boolean,
 ): Promise<boolean> {
-	const realSource = await fs.realpath(sourcePath); // bazel-bin outputs are symlink-reachable; copy the real bytes
-	const tempPath = `${destPath}.tmp.${process.pid}`;
-	try {
-		await fs.copyFile(realSource, tempPath);
-		await fs.chmod(tempPath, 0o644);
+	return atomicCopyFile(sourcePath, destPath, 0o644, async tempPath => {
 		const stamp = !allowUnstamped || hasVersionStampSlot(await fs.readFile(tempPath));
 		if (stamp) await stampNativeVersion(tempPath, version);
-		await fs.rename(tempPath, destPath); // atomic even if dest is a loaded addon
 		return stamp;
-	} catch (err) {
-		await fs.unlink(tempPath).catch(() => {});
-		throw err;
-	}
+	});
+}
+
+async function installExecutable(sourcePath: string, destPath: string): Promise<void> {
+	await atomicCopyFile(sourcePath, destPath, destPath.endsWith(".exe") ? undefined : 0o755);
+	console.log(`installed ${path.basename(destPath)} → ${destPath}`);
 }
 
 /** Trailing sentence of a probe failure; the loader's own output precedes it. */
@@ -454,6 +510,36 @@ export async function verifyLinuxAddon(file: string): Promise<void> {
 	if (problems.length > 0) throw new Error(`built addon ${path.basename(file)} ${problems.join("; ")}`);
 }
 
+async function buildLocalHostV8Eval(host: HostInfo, destDir: string): Promise<void> {
+	let hostTarget: string;
+	try {
+		hostTarget = hostTargetName(host);
+	} catch {
+		return;
+	}
+	const v8Filename = V8_EVAL_OUTPUTS[hostTarget];
+	if (!v8Filename) {
+		console.log(`skipping omp-v8-eval: no prebuilt V8 binary target for ${hostTarget}`);
+		return;
+	}
+	const cargo = Bun.which("cargo") ?? "cargo";
+	console.log(`local host build: building omp-v8-eval via ${cargo}`);
+	const proc = Bun.spawn([cargo, "build", "--profile", "local", "--bin", "omp-v8-eval"], {
+		cwd: repoRoot,
+		stdout: "inherit",
+		stderr: "inherit",
+	});
+	const exitCode = await proc.exited;
+	if (exitCode !== 0) {
+		throw new Error(`cargo build --bin omp-v8-eval exited with code ${exitCode}`);
+	}
+
+	const cargoBin = path.join(repoRoot, "target/local", host.platform === "win32" ? "omp-v8-eval.exe" : "omp-v8-eval");
+	const destPath = path.join(destDir, v8Filename);
+	await fs.mkdir(destDir, { recursive: true });
+	await installExecutable(cargoBin, destPath);
+}
+
 /** Build and install the host addon through the local Cargo/N-API path. */
 async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<void> {
 	const script = path.join(repoRoot, "packages/natives/scripts/build-bindings.ts");
@@ -468,12 +554,20 @@ async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<voi
 
 	const filename = resolveLocalHostAddon(host).filename;
 	const builtPath = path.join(repoRoot, "packages/natives/native", filename);
+	const version = await nativesPackageVersion();
 	if (path.dirname(builtPath) !== destDir) {
 		await fs.mkdir(destDir, { recursive: true });
-		await installAddon(builtPath, path.join(destDir, filename), await nativesPackageVersion(), false);
+		await installAddon(builtPath, path.join(destDir, filename), version, false);
 	}
 	console.log(`installed ${filename} → ${path.join(destDir, filename)}`);
-	await verifyHostAddonLoads(path.join(destDir, filename), undefined, await nativesPackageVersion());
+	await verifyHostAddonLoads(path.join(destDir, filename), undefined, version);
+	try {
+		await buildLocalHostV8Eval(host, destDir);
+	} catch (err) {
+		console.warn(
+			`warning: optional omp-v8-eval local host build failed (${err instanceof Error ? err.message : String(err)}); continuing without V8 eval companion`,
+		);
+	}
 }
 
 async function main(): Promise<void> {
@@ -481,7 +575,7 @@ async function main(): Promise<void> {
 	const host: HostInfo = {
 		platform: process.platform,
 		arch: process.arch,
-		musl: detectHostMusl(),
+		musl: isLinuxMusl(),
 	};
 	const destDir = options.dest ? path.resolve(options.dest) : path.join(repoRoot, "packages/natives/native");
 
@@ -510,28 +604,32 @@ async function main(): Promise<void> {
 			}
 			throw new Error("OMP_NATIVE_BUILD_BACKEND=cargo supports only the host target");
 		}
-		await buildLocalHostAddon(host, destDir);
+		await (options.v8Only ? buildLocalHostV8Eval : buildLocalHostAddon)(host, destDir);
 		return;
 	}
 	let outputs: string[];
 
 	if (options.source) {
 		const sourceDir = path.resolve(options.source);
-		outputs = conventionOutputPaths(options.targets, host).map(output =>
+		outputs = conventionOutputPaths(options.targets, host, options.v8Only).map(output =>
 			path.join(sourceDir, path.relative("bazel-bin", output)),
 		);
 	} else {
-		const labels = resolveTargetLabels(options.targets, host);
+		const labels = resolveTargetLabels(options.targets, host, options.v8Only);
+		if (options.v8Only && labels.length === 0) {
+			console.log("no v8-eval bazel target for requested target(s); skipping");
+			return;
+		}
 		const bazel = resolveBazelBinary();
 		if (!bazel) {
-			if (options.targets.length !== 1 || options.targets[0] !== "host") {
+			if (!hostOnly) {
 				throw new Error(
 					`Neither \`bazelisk\` nor \`bazel\` found on PATH; Cargo fallback supports only the host target, not [${options.targets.join(", ")}]. ` +
 						"Install bazelisk or request `host` for a local Cargo/N-API build.",
 				);
 			}
 			console.log("bazelisk/bazel not found; falling back to the local Cargo/N-API host build");
-			await buildLocalHostAddon(host, destDir);
+			await (options.v8Only ? buildLocalHostV8Eval : buildLocalHostAddon)(host, destDir);
 			return;
 		}
 		// CI hands cache wiring (remote or disk) through a bazelrc fragment so
@@ -559,7 +657,7 @@ async function main(): Promise<void> {
 			outputs = parseBazelFilesOutput(cquery.stdout);
 		} else {
 			console.warn(`bazel cquery failed (exit ${cquery.exitCode}); falling back to bazel-bin path convention`);
-			outputs = conventionOutputPaths(options.targets, host);
+			outputs = conventionOutputPaths(options.targets, host, options.v8Only);
 		}
 		if (outputs.length === 0) {
 			console.error("bazel build succeeded but no .node outputs were located");
@@ -586,16 +684,25 @@ async function main(): Promise<void> {
 	const probeFilename = hostProbeFilename(options.targets, host);
 	const version = await nativesPackageVersion();
 	for (const output of outputs) {
+		const base = path.basename(output);
 		const absolute = path.isAbsolute(output) ? output : path.join(repoRoot, output);
-		const destPath = path.join(destDir, path.basename(output));
+		const destPath = path.join(destDir, base);
+		if (base.startsWith("omp_v8_eval.")) {
+			if (options.source && !options.v8Only && !(await Bun.file(absolute).exists())) {
+				console.log(`skipping ${base}: not present in ${options.source}`);
+				continue;
+			}
+			await installExecutable(absolute, destPath);
+			continue;
+		}
 		const stamped = await installAddon(absolute, destPath, version, options.source !== undefined);
 		console.log(
 			stamped
-				? `installed ${path.basename(output)} (stamped ${version}) → ${destPath}`
-				: `installed ${path.basename(output)} (prebuilt without a version stamp slot; left unstamped) → ${destPath}`,
+				? `installed ${base} (stamped ${version}) → ${destPath}`
+				: `installed ${base} (prebuilt without a version stamp slot; left unstamped) → ${destPath}`,
 		);
 		if (!options.source) await verifyLinuxAddon(destPath);
-		if (probeFilename && path.basename(output) === probeFilename) {
+		if (probeFilename && base === probeFilename) {
 			await verifyHostAddonLoads(destPath, undefined, stamped ? version : undefined);
 		}
 	}

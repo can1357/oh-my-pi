@@ -8,14 +8,18 @@ import {
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
+import type { ToolSession } from "../../tools";
 import {
 	type ApprovalOutcome,
+	type ApprovalSubject,
 	approvalRestrictions,
+	authorizeDirectSubject,
 	denyError,
 	extensionAnswerable,
 	recordApprovalGrant,
@@ -302,13 +306,41 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		return context?.toolSecrets?.sanitizeArguments(args, this.tool.name) ?? args;
 	}
 
-	async #execute(
+	/**
+	 * Run the full pre-check, `tool_call` extension hooks, preflight, approval
+	 * gate (including session and `always-ask-cached` grants), and approval
+	 * events without invoking the underlying tool's `execute()`. Cleans up any
+	 * registered preflight entry before returning since no postflight will run.
+	 */
+	async authorize(
 		toolCallId: string,
 		params: Static<TParameters>,
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
-	): Promise<AgentToolResult<TDetails, TParameters>> {
+	): Promise<{
+		effectiveParams: Static<TParameters>;
+		pendingAdditionalContext?: string;
+	}> {
+		const result = await withToolApprovalScope(() => this.#authorize(toolCallId, params, signal, context));
+		result.cancelPreflight();
+		return {
+			effectiveParams: result.effectiveParams,
+			pendingAdditionalContext: result.pendingAdditionalContext,
+		};
+	}
+
+	async #authorize(
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<{
+		effectiveParams: Static<TParameters>;
+		privateParams: Static<TParameters>;
+		pendingAdditionalContext?: string;
+		cancelPreflight: () => void;
+		loopDispatchedToolCall: boolean;
+	}> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
 		// scheduling and `tool_execution_start`. Consume the marker
@@ -620,6 +652,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context.providerSafetyApproved = true;
 			}
 		}
+		return { effectiveParams, privateParams, pendingAdditionalContext, cancelPreflight, loopDispatchedToolCall };
+	}
+
+	async #execute(
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<TDetails, TParameters>> {
+		const { effectiveParams, privateParams, pendingAdditionalContext, loopDispatchedToolCall } =
+			await this.#authorize(toolCallId, params, signal, context);
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
@@ -643,11 +687,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				isError: true,
 			};
 		}
-		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
+		const secrets = context?.toolSecrets;
+		if (secrets) result = secrets.transformResult(result, this.tool.name) as typeof result;
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);
 			if (postflight) result = postflight as AgentToolResult<TDetails, TParameters>;
-			if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
+			if (secrets) result = secrets.transformResult(result, this.tool.name) as typeof result;
 		}
 
 		// Emit tool_result event - extensions can modify the result and error status
@@ -717,4 +762,51 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 		return result;
 	}
+}
+
+export async function authorizeBridgeSubject(
+	subject: AgentTool | ApprovalSubject,
+	params: unknown,
+	options: {
+		session: Pick<ToolSession, "cwd" | "settings" | "getSessionId" | "getExtensionRunner">;
+		toolCallId: string;
+		label: string;
+		signal?: AbortSignal;
+		context?: AgentToolContext;
+		wrapWithRunner?: boolean;
+	},
+): Promise<unknown> {
+	if (subject instanceof ExtensionToolWrapper) {
+		const { effectiveParams } = await subject.authorize(options.toolCallId, params, options.signal, options.context);
+		return effectiveParams;
+	}
+	if (options.wrapWithRunner) {
+		const runner = options.session.getExtensionRunner?.();
+		if (runner) {
+			const syntheticTool: AgentTool = {
+				...subject,
+				label: options.label,
+				description: "",
+				parameters: type({}),
+				execute: async () => ({ content: [], details: undefined }),
+			};
+			const wrapper = new ExtensionToolWrapper(syntheticTool, runner);
+			const { effectiveParams } = await wrapper.authorize(
+				options.toolCallId,
+				params,
+				options.signal,
+				options.context,
+			);
+			return effectiveParams;
+		}
+	}
+	await authorizeDirectSubject(subject, params, {
+		cwd: options.session.cwd,
+		settings: options.session.settings,
+		sessionId: options.session.getSessionId?.() ?? undefined,
+		context: options.context,
+		signal: options.signal,
+		label: options.label,
+	});
+	return params;
 }

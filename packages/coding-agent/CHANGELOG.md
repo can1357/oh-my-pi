@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a sandboxed JavaScript eval backend (`language: "v8"`, `eval.v8`, `eval.v8MaxHeapMb`, `PI_V8`) running cells in an OS-sandboxed V8 isolate with no snippet approval prompt and normal approval enforcement on delegated tool calls ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+
 ### Fixed
 
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc

@@ -8,6 +8,26 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
+/** Whether `value` contains any nested `{ __omp_fn }` serialized function marker. */
+export function containsFnMarker(value: unknown, seen = new Set<object>()): boolean {
+	if (value === null || typeof value !== "object") return false;
+	if (seen.has(value)) return false;
+	if (isPlainObject(value)) {
+		const keys = Reflect.ownKeys(value);
+		if (keys.length === 1 && keys[0] === "__omp_fn" && typeof value.__omp_fn === "string") {
+			return true;
+		}
+	}
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) return value.some(item => containsFnMarker(item, seen));
+		if (isPlainObject(value)) return Object.values(value).some(item => containsFnMarker(item, seen));
+		return false;
+	} finally {
+		seen.delete(value);
+	}
+}
+
 function toJson(value: unknown): string {
 	let rendered: string | undefined;
 	try {

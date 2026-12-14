@@ -2,6 +2,8 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { SUPPORTED_PLATFORMS } from "../native/loader-state.js";
+import { getV8EvalBinaryFilename } from "../native/v8-eval.js";
 
 export interface LeafTarget {
 	tag: string;
@@ -48,43 +50,45 @@ export interface GenerateNpmPackagesInput {
 	tags?: readonly string[];
 }
 
-export const LEAF_TARGETS: readonly LeafTarget[] = [
-	{ tag: "linux-x64", os: "linux", cpu: "x64" },
-	{ tag: "linux-arm64", os: "linux", cpu: "arm64" },
-	{ tag: "darwin-x64", os: "darwin", cpu: "x64" },
-	{ tag: "darwin-arm64", os: "darwin", cpu: "arm64" },
-	{ tag: "win32-x64", os: "win32", cpu: "x64" },
-	{ tag: "win32-arm64", os: "win32", cpu: "arm64" },
-];
+export const LEAF_TARGETS: readonly LeafTarget[] = SUPPORTED_PLATFORMS.map(tag => {
+	const [os, cpu] = tag.split("-");
+	return { tag, os, cpu };
+});
 
 const packageDirDefault = path.join(import.meta.dir, "..");
 const NATIVE_LEAF_LEGAL_FILES = ["LICENSE", "THIRD-PARTY-NOTICES.txt"] as const;
-
-function expectedAddonFilenames(tag: string): string[] {
-	return [`pi_natives.${tag}.node`];
-}
+const COMPANION_BINARY_RE = /^omp_v8_eval\.[a-z0-9-]+(?:\.exe)?$/;
 
 function discoverAddonFiles(nativeDir: string, tag: string): Promise<string[]> {
+	const [platform, arch] = tag.split("-");
 	return Promise.all(
-		expectedAddonFilenames(tag).map(async filename =>
+		[`pi_natives.${tag}.node`, getV8EvalBinaryFilename(platform, arch)].map(async filename =>
 			(await Bun.file(path.join(nativeDir, filename)).exists()) ? filename : null,
 		),
 	).then(files => files.filter(file => file !== null));
 }
 
-function selectPrimaryAddonFile(tag: string, files: readonly string[]): string {
-	const defaultFile = `pi_natives.${tag}.node`;
-	if (files.includes(defaultFile)) return defaultFile;
-	return files[0];
-}
-
 export function buildLeafManifest({ tag, os, cpu, files, version }: BuildLeafManifestInput): LeafManifest {
-	const addonFiles = [...new Set(files.map(file => path.basename(file)))];
-	if (addonFiles.length === 0) throw new Error(`No native addon files found for ${tag}`);
-	for (const file of addonFiles) {
-		if (!file.endsWith(".node")) throw new Error(`Leaf ${tag} includes non-addon file: ${file}`);
+	const addonFiles: string[] = [];
+	let hasCompanionBinary = false;
+	for (const file of new Set(files.map(f => path.basename(f)))) {
+		if (file.endsWith(".node")) {
+			addonFiles.push(file);
+		} else if (COMPANION_BINARY_RE.test(file)) {
+			hasCompanionBinary = true;
+		} else {
+			throw new Error(`Leaf ${tag} includes non-addon file: ${file}`);
+		}
 	}
-	const main = selectPrimaryAddonFile(tag, addonFiles);
+	if (addonFiles.length === 0) throw new Error(`No native addon files found for ${tag}`);
+	const defaultAddon = `pi_natives.${tag}.node`;
+	const main = addonFiles.includes(defaultAddon) ? defaultAddon : addonFiles[0];
+	const manifestFiles = [
+		"*.node",
+		...(hasCompanionBinary ? ["omp_v8_eval.*"] : []),
+		"README.md",
+		...NATIVE_LEAF_LEGAL_FILES,
+	];
 	return {
 		name: `@oh-my-pi/pi-natives-${tag}`,
 		version,
@@ -92,7 +96,7 @@ export function buildLeafManifest({ tag, os, cpu, files, version }: BuildLeafMan
 		os: [os],
 		cpu: [cpu],
 		main: `./${main}`,
-		files: ["*.node", "README.md", ...NATIVE_LEAF_LEGAL_FILES],
+		files: manifestFiles,
 		license: "MIT",
 		repository: {
 			type: "git",
@@ -135,7 +139,7 @@ export async function generateNpmPackages({
 
 	for (const target of selectTargets(tags)) {
 		const files = await discoverAddonFiles(nativeDir, target.tag);
-		const manifestFiles = files.length > 0 ? files : [expectedAddonFilenames(target.tag)[0]];
+		const manifestFiles = files.length > 0 ? files : [`pi_natives.${target.tag}.node`];
 		const manifest = buildLeafManifest({ ...target, files: manifestFiles, version: manifestVersion });
 		const leafDir = path.join(npmDir, target.tag);
 		const missing = files.length === 0;

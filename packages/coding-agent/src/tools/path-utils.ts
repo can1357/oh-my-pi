@@ -820,36 +820,121 @@ export async function splitDelimitedPathEntry(
 }
 
 /**
- * Split a `;` list that names URLs alongside local paths
- * (`https://x;src/a.ts:1-20`, `omp://;Makefile:1-3`). Engages only when URL
- * detection would otherwise claim the whole entry; everything else keeps the
- * normal image/sqlite/archive/literal ordering. Every part must be a URL (per
- * `isUrl`) or an existing literal path without glob characters, so a URL that
- * merely contains `;` (`https://a/x;v=1`) and a literal file named with `;`
- * (including `a;b.md:1-2`, issue #4618) stay whole.
+ * Synchronous counterpart to {@link splitDelimitedPathEntry} for upfront
+ * approval tier and cache-target calculation. Evaluates every candidate part
+ * whenever a delimited string does not name an existing literal file, so
+ * multi-path reads cannot hide `exec`-tier URIs (e.g. `ssh://`) or restricted
+ * folders behind a benign prefix.
  */
-export async function splitMixedUrlPathList(
-	entry: string,
-	cwd: string,
-	isUrl: (part: string) => boolean,
-): Promise<string[] | null> {
-	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!normalizedEntry.includes(";") || !isUrl(normalizedEntry)) return null;
-	if (!isInternalUrlPath(normalizedEntry)) {
-		if ((await probeLiteralPathExists(normalizedEntry, cwd)) !== "missing") return null;
-		const selectorSplit = splitPathAndSel(normalizedEntry);
-		if (selectorSplit.sel !== undefined && (await probeLiteralPathExists(selectorSplit.path, cwd)) !== "missing") {
-			return null;
+/**
+ * Split `text` on top-level `;`, respecting `"..."` quotes, `\`, and `()`/`[]`/`{}` nesting
+ * so `;` inside `?q=...` jq expressions (like `[limit(1; .name)]` or `"a;b"`) stays intact.
+ */
+function splitTopLevelSemicolons(text: string): string[] {
+	const parts: string[] = [];
+	let depth = 0;
+	let quoted = false;
+	let start = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (quoted) {
+			if (ch === "\\") i++;
+			else if (ch === '"') quoted = false;
+		} else if (ch === "\\") {
+			i++;
+		} else if (ch === '"') {
+			quoted = true;
+		} else if (ch === "(" || ch === "[" || ch === "{") {
+			depth++;
+		} else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) {
+			depth--;
+		} else if (ch === ";" && depth === 0) {
+			parts.push(text.slice(start, i));
+			start = i + 1;
 		}
 	}
-	const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, parseSearchPath, "semicolon", "none");
-	if (!parts) return null;
-	for (const part of parts) {
-		if (isUrl(part)) continue;
-		const partPath = splitPathAndSel(part).path;
-		if (hasGlobPathChars(partPath) || (await probeLiteralPathExists(partPath, cwd)) !== "exists") return null;
+	parts.push(text.slice(start));
+	return parts.map(normalizePathLikeInput).filter(part => part.length > 0);
+}
+
+export function splitDelimitedPathEntrySync(
+	entry: string,
+	cwd: string,
+	isUrl?: (part: string) => boolean,
+): string[] | null {
+	const normalizedEntry = normalizePathLikeInput(entry);
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
+	if (/^file:\/\//i.test(normalizedEntry)) return null;
+	const isRoutedUrl = (s: string): boolean => isInternalUrlPath(s) || Boolean(isUrl?.(s));
+	const existsSyncSafe = (candidate: string): boolean => {
+		try {
+			fs.statSync(resolveToCwd(candidate, cwd));
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const literalProbeSafe = (candidate: string): "exists" | "missing" | "unknown" => {
+		try {
+			return probeLiteralPathExistsSync(candidate, cwd);
+		} catch {
+			return "missing";
+		}
+	};
+	const stripQuerySuffix = (part: string): string => {
+		const qIdx = part.indexOf("?");
+		return qIdx > 0 ? part.slice(0, qIdx) : part;
+	};
+	const splitNonEmpty = (mode: DelimitedPathSplitMode): string[] =>
+		mode === "semicolon"
+			? splitTopLevelSemicolons(normalizedEntry)
+			: splitTopLevelDelimitedPath(normalizedEntry, mode)
+					.map(normalizePathLikeInput)
+					.filter(part => part.length > 0);
+	const partResolvesSync = (part: string): boolean => {
+		if (isRoutedUrl(part)) return true;
+		const peeled = splitPathAndSel(stripQuerySuffix(part)).path;
+		return existsSyncSafe(parseSearchPath(peeled).basePath);
+	};
+	const routedEntry = isRoutedUrl(normalizedEntry);
+	const peeledEntry = splitPathAndSel(normalizedEntry).path;
+	if (!routedEntry) {
+		if (literalProbeSafe(normalizedEntry) !== "missing") return null;
+		if (peeledEntry !== normalizedEntry && literalProbeSafe(peeledEntry) !== "missing") return null;
+		const unfoldedPath = splitPathAndSel(normalizedEntry, { foldListColons: false }).path;
+		if (unfoldedPath !== peeledEntry && literalProbeSafe(unfoldedPath) !== "missing") return null;
 	}
-	return parts;
+	if (normalizedEntry.includes(";")) {
+		const parts = splitNonEmpty("semicolon");
+		if (parts.length >= 2) {
+			// Protect `;` inside URLs (`https://host/x;v=1`) and `?q=` queries unless every
+			// part resolves to a routed URL or an existing non-glob file. Non-URL `;` lists
+			// without a leading query split unconditionally so `existing.txt;missing.txt` works.
+			const hasLeadingQuery = parts.slice(0, -1).some(part => !isRoutedUrl(part) && part.includes("?"));
+			if (!routedEntry && !hasLeadingQuery) return parts;
+			const everyUrlOrExisting = parts.every(part => {
+				if (isRoutedUrl(part)) return true;
+				const partPath = splitPathAndSel(stripQuerySuffix(part)).path;
+				return !hasGlobPathChars(partPath) && literalProbeSafe(partPath) === "exists";
+			});
+			return everyUrlOrExisting ? parts : null;
+		}
+	}
+	if (routedEntry) return null;
+	const queryBase = splitPathAndSel(stripQuerySuffix(normalizedEntry)).path;
+	if (queryBase !== normalizedEntry && literalProbeSafe(queryBase) !== "missing") return null;
+	if (!hasGlobPathChars(peeledEntry) && existsSyncSafe(parseSearchPath(peeledEntry).basePath)) return null;
+	for (const [mode, requirement] of [
+		["comma", normalizedEntry.includes("?") ? "all" : "some"],
+		["whitespace", "all"],
+		["mixed", "all"],
+	] as const) {
+		const parts = splitNonEmpty(mode);
+		if (parts.length < 2) continue;
+		const valid = requirement === "all" ? parts.every(partResolvesSync) : parts.some(partResolvesSync);
+		if (valid) return parts;
+	}
+	return null;
 }
 
 /** Expand delimited entries in-place while preserving unsplit entries. */

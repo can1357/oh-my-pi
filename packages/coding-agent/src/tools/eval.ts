@@ -1,5 +1,11 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolApprovalDecision,
+} from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -9,7 +15,7 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
-import { jsBackend, pythonBackend } from "../eval";
+import { jsBackend, pythonBackend, v8Backend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
@@ -49,7 +55,7 @@ import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
+import { type EvalBackendsAllowance, resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
@@ -66,11 +72,12 @@ import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
-type EvalLanguageToken = "py" | "js";
-const EVAL_LANGUAGE_ORDER: readonly EvalLanguageToken[] = ["py", "js"];
+export type EvalLanguageToken = "py" | "js" | "v8";
+const EVAL_LANGUAGE_ORDER: readonly EvalLanguageToken[] = ["py", "js", "v8"];
 const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string }> = {
 	py: { runtime: '"py": Python', name: "Python" },
 	js: { runtime: '"js": Bun', name: "JavaScript" },
+	v8: { runtime: '"v8": V8 Sandbox', name: "V8 Sandbox" },
 };
 
 /** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
@@ -89,6 +96,16 @@ function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
 	return langs.map(lang => EVAL_LANGUAGES[lang].runtime).join("; ");
 }
 
+/** Resolved-allowance → enabled language tokens, preserving display order. */
+function enabledEvalLanguages(backends: EvalBackendsAllowance): EvalLanguageToken[] {
+	const allowed: Record<EvalLanguageToken, boolean> = {
+		py: backends.python,
+		js: backends.js,
+		v8: backends.v8,
+	};
+	return EVAL_LANGUAGE_ORDER.filter(lang => allowed[lang]);
+}
+
 const evalCellCommonFields = {
 	code: type("string").describe("Code or standalone % command."),
 	"title?": type("string").describe("Short transcript label."),
@@ -96,22 +113,30 @@ const evalCellCommonFields = {
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
 
-function evalTimeoutSchema(maxTimeout?: number) {
+function evalTimeoutSchema(maxTimeout?: number, options?: { hasV8?: boolean; hasUnbounded?: boolean }) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
 	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
-	const disabled =
-		maxTimeout !== undefined && maxTimeout > 0
-			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
-			: "0 disables it.";
+	const hasV8 = options?.hasV8 ?? true;
+	const hasUnbounded = options?.hasUnbounded ?? true;
+	let disabled: string;
+	if (maxTimeout !== undefined && maxTimeout > 0) {
+		disabled = `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`;
+	} else if (!hasV8) {
+		disabled = "0 disables it.";
+	} else if (!hasUnbounded) {
+		disabled = `0 clamps to ${max}s.`;
+	} else {
+		disabled = `0 disables it on py/js (clamps to ${max}s on v8).`;
+	}
 	return type("number").describe(
 		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
 	);
 }
 
 /** Static schema with the full language union; {@link EvalTool.parameters} narrows the wire copy per session. */
-const evalSchema = type({
-	language: type("'py' | 'js'").describe(describeLanguageField(EVAL_LANGUAGE_ORDER)),
+export const evalSchema = type({
+	language: type("'py' | 'js' | 'v8'").describe(describeLanguageField(EVAL_LANGUAGE_ORDER)),
 	...evalCellCommonFields,
 });
 export type EvalToolParams = typeof evalSchema.infer;
@@ -191,13 +216,25 @@ async function resolveBackend(
 		if (!backends.js) throw new ToolError("JavaScript backend is disabled (PI_JS=0 or eval.js = false).");
 		return jsBackend;
 	}
+	if (language === "v8") {
+		if (!backends.v8) throw new ToolError("V8 sandbox backend is disabled (PI_V8=0 or eval.v8 = false).");
+		const availability = await v8Backend.checkAvailability(session, probeOpts);
+		throwIfAborted(probeOpts.signal);
+		if (!availability.ok) {
+			throw new ToolError(availability.reason ?? "Sandboxed V8 eval backend is unavailable.");
+		}
+		return v8Backend;
+	}
 	if (!backends.python) throw new ToolError("Python backend is disabled (PI_PY=0 or eval.py = false).");
 	const availability = await pythonBackend.checkAvailability(session, probeOpts);
 	throwIfAborted(probeOpts.signal);
 	if (availability.ok) return pythonBackend;
-	const remedy = backends.js
-		? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
-		: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	const advertised = resolveAdvertisedEvalBackends(session);
+	const fallbacks = [...(backends.js ? ['"js"'] : []), ...(advertised.v8 ? ['"v8"'] : [])];
+	const remedy =
+		fallbacks.length > 0
+			? `Python backend is unavailable in this session. Pass language: ${joinWithOr(fallbacks)}, or provide a working Python 3.8+ on PATH (or set python.interpreter).`
+			: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
 	if (!availability.reason) throw new ToolError(remedy);
 	const reason = truncateToWidth(
 		replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),
@@ -209,6 +246,7 @@ async function resolveBackend(
 function formatEvalInputLanguage(value: string): string {
 	if (value === "py" || value === "python") return "python";
 	if (value === "js" || value === "javascript") return "javascript";
+	if (value === "v8") return "v8 (sandbox)";
 	return value;
 }
 
@@ -223,11 +261,12 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 
 export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly name = "eval";
-	readonly approval = "exec" as const;
+	readonly approval = (args: unknown): ToolApprovalDecision =>
+		isRecord(args) && args.language === "v8" ? "read" : "exec";
+	readonly approvalTouchesFilesystem = (args: unknown): boolean => !(isRecord(args) && args.language === "v8");
 	readonly loadMode = "essential";
 	readonly label = "Eval";
 	readonly strict = true;
-
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = isRecord(args) ? args : {};
 		const language =
@@ -280,6 +319,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		return {
 			py: backends.python,
 			js: backends.js,
+			v8: backends.v8,
 			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
 			timedPromotion: session.timedPromotion !== false,
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
@@ -318,7 +358,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			this.#cachedParams = type({
 				language: type.enumerated(...langs).describe(describeLanguageField(langs)),
 				...evalCellCommonFields,
-				"timeout?": evalTimeoutSchema(maxTimeout),
+				"timeout?": evalTimeoutSchema(maxTimeout, {
+					hasV8: langs.includes("v8"),
+					hasUnbounded: langs.includes("py") || langs.includes("js"),
+				}),
 			});
 			this.#paramsKey = key;
 		}
@@ -332,13 +375,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	/**
 	 * Languages enabled for this session, in display order. Detached tools (no
-	 * session) fall back to the shipped defaults (py/js). Synchronous reads use
+	 * session) fall back to the shipped defaults (py/js/v8). Synchronous reads use
 	 * only definitive memoized probes, never blocking runtime discovery.
 	 */
 	#enabledLanguages(): EvalLanguageToken[] {
-		if (!this.session) return ["py", "js"];
-		const backends = resolveAdvertisedEvalBackends(this.session);
-		return EVAL_LANGUAGE_ORDER.filter(lang => (lang === "py" ? backends.python : backends.js));
+		return this.session ? enabledEvalLanguages(resolveAdvertisedEvalBackends(this.session)) : ["py", "js", "v8"];
 	}
 
 	constructor(
@@ -393,16 +434,21 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
 
-		noteEvalPreludesNamed(params.code, params.language, session);
+		noteEvalPreludesNamed(params.code, params.language === "v8" ? "js" : params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
-		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164);
+		// V8 always clamps `timeout: 0` to the bounded ceiling.
 		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
-		const timeoutSec =
-			params.timeout === 0 && !(maxTimeout > 0)
-				? 0
-				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
+		let timeoutSec: number;
+		if (params.timeout !== 0) {
+			timeoutSec = clampTimeout("eval", params.timeout, maxTimeout);
+		} else if (params.language === "v8") {
+			timeoutSec = clampTimeout("eval", TOOL_TIMEOUTS.eval.max, maxTimeout);
+		} else {
+			timeoutSec = maxTimeout > 0 ? clampTimeout("eval", maxTimeout, maxTimeout) : 0;
+		}
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)
@@ -696,7 +742,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						images.push(output);
 						continue;
 					}
-					const resized = await resizeImage(output, { excludeWebP });
+					const verifyDecode = backend.id === "v8";
+					const resized = await resizeImage(output, { excludeWebP, verifyDecode });
+					if (verifyDecode && resized.decodeFailed) {
+						imageNotes.push("omitted an unreadable or unsupported image");
+						continue;
+					}
 					images.push({
 						type: "image",
 						data: resized.data,
@@ -708,7 +759,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							: {}),
 					});
 					const dimensionNote = formatDimensionNote(resized);
-					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
+					if (dimensionNote) imageNotes.push(`image ${images.length}: ${dimensionNote}`);
 				} else if (output.type === "status") {
 					if (output.event.op === "log") loggedLines++;
 					// Kept on the cell only: a call-level copy doubled every persisted event.

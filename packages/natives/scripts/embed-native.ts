@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
+import { getV8EvalBinaryFilename } from "../native/v8-eval.js";
 import {
 	containsLegacyVersionSentinel,
 	containsVersionStamp,
@@ -73,19 +74,42 @@ export async function embeddedAddonFiles({
 		);
 	}
 
-	const frame = await Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL });
+	// Compress the addon and optional v8-eval binary concurrently on Bun's thread pool.
+	const v8EvalFilename = getV8EvalBinaryFilename(platform, arch);
+	let v8EvalBytes: Buffer | null = null;
+	try {
+		v8EvalBytes = await fs.readFile(path.join(dir, v8EvalFilename));
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	const [frame, v8EvalFrame] = await Promise.all([
+		Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL }),
+		v8EvalBytes ? Bun.zstdCompress(v8EvalBytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL }) : Promise.resolve(null),
+	]);
 	const hash = Bun.hash.xxHash64(bytes).toString(16).padStart(16, "0");
-	const manifest = `import zstdPath from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };
+	const imports = [`import zstdPath from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };`];
+	let v8EvalField = "";
+	if (v8EvalBytes) {
+		imports.push(`import v8EvalZstdPath from ${JSON.stringify(`./${v8EvalFilename}.zst`)} with { type: "file" };`);
+		const v8EvalHash = Bun.hash.xxHash64(v8EvalBytes).toString(16).padStart(16, "0");
+		const v8EvalSha256 = new Bun.CryptoHasher("sha256").update(v8EvalBytes).digest("hex");
+		v8EvalField = `\n\tv8EvalBinary: { filename: ${JSON.stringify(v8EvalFilename)}, size: ${v8EvalBytes.length}, hash: ${JSON.stringify(v8EvalHash)}, sha256: ${JSON.stringify(v8EvalSha256)}, zstdPath: v8EvalZstdPath },`;
+	}
+	const manifest = `${imports.join("\n")}
 
 export const embeddedAddon = {
 	platformTag: ${JSON.stringify(platformTag)},
 	version: ${JSON.stringify(version)},
-	file: { filename: ${JSON.stringify(filename)}, size: ${bytes.length}, hash: ${JSON.stringify(hash)}, zstdPath },
+	file: { filename: ${JSON.stringify(filename)}, size: ${bytes.length}, hash: ${JSON.stringify(hash)}, zstdPath },${v8EvalField}
 };
 `;
 
-	return {
+	const overrides: Record<string, string | Uint8Array> = {
 		[path.join(dir, `${filename}.zst`)]: frame,
 		[path.join(dir, "embedded-addon.js")]: manifest,
 	};
+	if (v8EvalFrame) {
+		overrides[path.join(dir, `${v8EvalFilename}.zst`)] = v8EvalFrame;
+	}
+	return overrides;
 }

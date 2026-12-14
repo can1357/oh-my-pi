@@ -104,6 +104,9 @@ describe("read range arguments", () => {
 		expect(() => translateReadRangeArguments({ offset: 1, limit: 5 }, "mcp://server/doc")).toThrow(
 			"Put the line range in path instead:",
 		);
+		expect(() =>
+			translateReadRangeArguments({ offset: 1, limit: 5 }, "https://example.com/a;https://example.com/b"),
+		).toThrow("Put the line range in path instead:");
 	});
 
 	it.each([

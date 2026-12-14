@@ -51,6 +51,7 @@ import {
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { JsStatusEvent } from "./js/shared/types";
+import { resolveSessionHandleScope } from "./session-id";
 
 import { cfgDisabledProviders } from "../config/model-settings";
 import { journalCompletion } from "../session/model-usage-journal";
@@ -110,9 +111,11 @@ export interface CompletionAttempt {
 /** Process-local state retained for one eval completion handle. */
 export interface CompletionHandleEntry {
 	ownerId: string;
+	sessionScope: string;
 	controller: AbortController;
 	promise: Promise<void>;
 	settled: boolean;
+	delivered: boolean;
 	result?: EvalCompletionResult;
 	error?: string;
 	attempts: CompletionAttempt[];
@@ -120,8 +123,8 @@ export interface CompletionHandleEntry {
 }
 
 const COMPLETION_HANDLE_RETENTION_MS = 30 * 60 * 1000;
+const MAX_RETAINED_HANDLES_PER_SESSION = 256;
 const completionHandles = new Map<string, CompletionHandleEntry>();
-
 /**
  * Process-wide ceiling on eval model requests executing at once, shared by
  * `completion()` handles, `judge()`, and `judge_batch()` items. A cell that
@@ -138,10 +141,35 @@ export function getCompletionHandle(id: string): CompletionHandleEntry | undefin
 	return completionHandles.get(id);
 }
 
+function pruneDeliveredCompletionHandles(sessionScope: string): void {
+	const deliveredIds: string[] = [];
+	for (const [existingId, existingEntry] of completionHandles) {
+		if (existingEntry.sessionScope === sessionScope && existingEntry.settled && existingEntry.delivered) {
+			deliveredIds.push(existingId);
+		}
+	}
+	const excess = deliveredIds.length - MAX_RETAINED_HANDLES_PER_SESSION;
+	for (let i = 0; i < excess; i++) {
+		const id = deliveredIds[i];
+		if (!id) continue;
+		const evicted = completionHandles.get(id);
+		if (evicted) clearTimeout(evicted.evictionTimer);
+		completionHandles.delete(id);
+	}
+}
+
+/** Mark a settled completion handle as delivered to the caller and prune excess delivered handles. */
+export function markCompletionHandleDelivered(entry: CompletionHandleEntry): void {
+	if (!entry.settled || entry.delivered) return;
+	entry.delivered = true;
+	pruneDeliveredCompletionHandles(entry.sessionScope);
+}
+
 /** Cancel and remove every completion handle owned by an agent session. */
-export function releaseCompletionHandles(ownerId: string): void {
+export function releaseCompletionHandles(ownerId: string, sessionScope?: string): void {
 	for (const [id, entry] of completionHandles) {
 		if (entry.ownerId !== ownerId) continue;
+		if (sessionScope !== undefined && entry.sessionScope !== sessionScope) continue;
 		entry.controller.abort(new ToolError("Completion handle owner released"));
 		clearTimeout(entry.evictionTimer);
 		completionHandles.delete(id);
@@ -694,13 +722,16 @@ export function retainCompletionHandle(
 ): EvalCompletionHandleResult {
 	const id = `${prefix}-${Snowflake.next()}`;
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const sessionScope = resolveSessionHandleScope(options.session);
 	const controller = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 	const entry: CompletionHandleEntry = {
 		ownerId,
+		sessionScope,
 		controller,
 		promise: Promise.resolve(),
 		settled: false,
+		delivered: false,
 		attempts: [],
 	};
 	completionHandles.set(id, entry);
@@ -723,6 +754,7 @@ export function retainCompletionHandle(
 		)
 		.finally(() => {
 			entry.settled = true;
+			pruneDeliveredCompletionHandles(sessionScope);
 			const timer = setTimeout(() => {
 				if (completionHandles.get(id) === entry) completionHandles.delete(id);
 			}, COMPLETION_HANDLE_RETENTION_MS);

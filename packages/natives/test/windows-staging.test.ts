@@ -4,8 +4,8 @@
  * `nativeDir/<addon>` into the per-version cache and probes the staged copy first, on Windows node_modules
  * installs only.
  */
-import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	cleanupStaleNativeVersions,
@@ -14,6 +14,7 @@ import {
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
+	stageFileToVersionedDir,
 } from "../native/loader-state.js";
 import packageJson from "../package.json" with { type: "json" };
 import { useTempDirs } from "./helpers/tnatives1";
@@ -92,11 +93,11 @@ describe("windows native addon staging", () => {
 		const futureVersion = `${Number.parseInt(packageJson.version, 10) + 1}.0.0`;
 		const [staleVersion, freshVersion] = ["15.10.11", "15.10.12"];
 		for (const dir of [staleVersion, freshVersion, packageJson.version, futureVersion, "not-a-version"]) {
-			await fs.mkdir(path.join(nativesDir, dir));
+			await fs.promises.mkdir(path.join(nativesDir, dir));
 		}
 		await Bun.write(path.join(nativesDir, "README.txt"), "not a version directory");
-		await fs.utimes(path.join(nativesDir, staleVersion), new Date(0), new Date(0));
-		await fs.utimes(path.join(nativesDir, freshVersion), new Date(0), new Date(0));
+		await fs.promises.utimes(path.join(nativesDir, staleVersion), new Date(0), new Date(0));
+		await fs.promises.utimes(path.join(nativesDir, freshVersion), new Date(0), new Date(0));
 		prepareNativeVersionDir(path.join(nativesDir, freshVersion));
 
 		const removed = cleanupStaleNativeVersions({
@@ -106,7 +107,7 @@ describe("windows native addon staging", () => {
 		});
 
 		expect(removed.map(filePath => path.basename(filePath))).toEqual([staleVersion]);
-		expect((await fs.readdir(nativesDir)).sort()).toEqual(
+		expect((await fs.promises.readdir(nativesDir)).sort()).toEqual(
 			["README.txt", freshVersion, packageJson.version, futureVersion, "not-a-version"].sort(),
 		);
 	});
@@ -114,8 +115,8 @@ describe("windows native addon staging", () => {
 	it("keeps an in-use older release and skips probing it again within the grace period", async () => {
 		const nativesDir = tempDir("omp-natives-cache-");
 		const versionDir = path.join(nativesDir, "19.4.1");
-		await fs.mkdir(versionDir);
-		await fs.utimes(versionDir, 0, 0);
+		await fs.promises.mkdir(versionDir);
+		await fs.promises.utimes(versionDir, 0, 0);
 		const input = { nativesDir, currentVersion: "19.4.2" };
 
 		expect(cleanupStaleNativeVersions({ ...input, inUse: () => true })).toEqual([]);
@@ -127,7 +128,7 @@ describe("windows native addon staging", () => {
 		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([]);
 		expect(probed).toEqual([]);
 
-		await fs.utimes(versionDir, 0, 0);
+		await fs.promises.utimes(versionDir, 0, 0);
 		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([versionDir]);
 		expect(probed).toEqual([versionDir]);
 	});
@@ -162,5 +163,57 @@ describe("windows native addon staging", () => {
 			output.releaseLock();
 		}
 		expect(nativeCacheHolders(versionDir).holders).not.toContain(holder.pid);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("stages companion binaries by size and reuses a locked Windows target when rename loses a race", async () => {
+		const root = tempDir("omp-v8-stage-");
+		const srcDir = path.join(root, "node_modules");
+		const versionedDir = path.join(root, "natives", "19.2.1");
+		await fs.promises.mkdir(srcDir, { recursive: true });
+		const filename = "omp_v8_eval.win32-x64.exe";
+		const sourcePath = path.join(srcDir, filename);
+		const targetPath = path.join(versionedDir, filename);
+		await Bun.write(sourcePath, "companion-binary-payload");
+
+		expect(stageFileToVersionedDir(sourcePath, versionedDir, filename)).toBe(targetPath);
+		expect(await Bun.file(targetPath).text()).toBe("companion-binary-payload");
+
+		// Simulate a second process failing `renameSync` with EBUSY because another
+		// process already published and locked `targetPath` at the matching size.
+		const raceVersionDir = path.join(root, "natives", "19.2.2");
+		const raceTarget = path.join(raceVersionDir, filename);
+		vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+			fs.mkdirSync(raceVersionDir, { recursive: true });
+			fs.writeFileSync(raceTarget, "companion-binary-payload");
+			const ebusy = Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+			throw ebusy;
+		});
+
+		expect(stageFileToVersionedDir(sourcePath, raceVersionDir, filename)).toBe(raceTarget);
+		const leftovers = (await fs.promises.readdir(raceVersionDir)).filter(entry => entry.endsWith(".tmp"));
+		expect(leftovers).toEqual([]);
+
+		// Same-size but different-content staged file must be replaced, not reused.
+		const tamperedVersionDir = path.join(root, "natives", "19.2.3");
+		const tamperedTarget = path.join(tamperedVersionDir, filename);
+		await fs.promises.mkdir(tamperedVersionDir, { recursive: true });
+		await Bun.write(tamperedTarget, "TAMPERED!-binary-payload");
+		expect(Buffer.byteLength("TAMPERED!-binary-payload")).toBe(Buffer.byteLength("companion-binary-payload"));
+		expect(stageFileToVersionedDir(sourcePath, tamperedVersionDir, filename)).toBe(tamperedTarget);
+		expect(await Bun.file(tamperedTarget).text()).toBe("companion-binary-payload");
+
+		// In an EBUSY rename race, a same-size different-content target must NOT be reused.
+		const badRaceVersionDir = path.join(root, "natives", "19.2.4");
+		const badRaceTarget = path.join(badRaceVersionDir, filename);
+		vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+			fs.mkdirSync(badRaceVersionDir, { recursive: true });
+			fs.writeFileSync(badRaceTarget, "TAMPERED!-binary-payload");
+			throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		});
+		expect(() => stageFileToVersionedDir(sourcePath, badRaceVersionDir, filename)).toThrow(/EBUSY/);
 	});
 });
