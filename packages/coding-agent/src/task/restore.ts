@@ -36,7 +36,7 @@ import {
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
-import { extractSessionInit } from "../session/session-manager";
+import { extractSessionInit, SessionEntryIndex } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
@@ -225,7 +225,7 @@ function endedRunsIn(entry: SessionEntry): EndedRun[] {
  * which records a `session_exit` of kind `normal` when the session has a turn to
  * account for, and `hasRestorableTurn` refuses that.
  * The parent's journal is the only record that such a run ended. A child that
- * woke again afterward has a newer transcript entry, and {@link findRevivals}
+ * woke again afterward has a newer transcript message, and {@link findRevivals}
  * keeps restoring it.
  *
  * A journal written before deliveries carried `status`, `agentId` and `endTime`
@@ -245,37 +245,21 @@ function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, numb
 
 /**
  * `entries` on the path from the root to `leafId`: the branch a session is on, not its
- * rewound-away ones. A cyclic `parentId` chain in a corrupt journal stops at its first repeat.
+ * rewound-away ones.
  */
 function activeBranch(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
-	const byId = new Map(entries.map(entry => [entry.id, entry]));
-	const seen = new Set<string>();
-	const branch: SessionEntry[] = [];
-	let entry = leafId === null ? undefined : byId.get(leafId);
-	while (entry && !seen.has(entry.id)) {
-		seen.add(entry.id);
-		branch.push(entry);
-		entry = entry.parentId === null ? undefined : byId.get(entry.parentId);
-	}
-	return branch.reverse();
-}
-
-/** Timestamp of a transcript's last entry, in ms, or undefined when it has none. */
-function lastEntryAt(entries: readonly SessionEntry[]): number | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const at = Date.parse(entries[index]!.timestamp);
-		if (Number.isFinite(at)) return at;
-	}
-	return undefined;
+	const index = new SessionEntryIndex();
+	index.rebuild(entries);
+	return index.pathTo(leafId);
 }
 
 /**
  * Whether a subagent transcript's run ended before `cutoff`: the parent delivered
- * the job's terminal result and the child wrote nothing after the job settled.
+ * the job's terminal result and the child wrote no message after the job settled. Later
+ * bookkeeping such as a `session_exit` marker is not work.
  */
-function runEndedBefore(lastAt: number | undefined, cutoff: number | undefined): boolean {
-	if (cutoff === undefined) return false;
-	return lastAt === undefined || lastAt <= cutoff;
+function runEndedBefore(lastMessageAt: number, cutoff: number | undefined): boolean {
+	return cutoff !== undefined && lastMessageAt <= cutoff;
 }
 
 /**
@@ -323,7 +307,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			continue;
 		}
 		const id = sub.agentId;
-		if (runEndedBefore(lastEntryAt(sub.entries), cutoffsOf(sub.parent).get(id))) {
+		if (runEndedBefore(lastMessage, cutoffsOf(sub.parent).get(id))) {
 			logger.debug("Subagent run already ended; not restored", { id });
 			continue;
 		}
