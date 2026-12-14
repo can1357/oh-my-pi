@@ -64,6 +64,7 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		"Xk3-pQ9-aZ2-mRt-7Lw-vNc-4Hy",
 		"mRt-vNc-kLw-pQz-aZb-xYc-qWe",
 		"ABCD-1234-EFGH-5678-IJKL",
+		"Xk3(pQ9<aZ2>mRt[7Lw]vNc",
 		`@${highEntropy}`,
 	]) {
 		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
@@ -103,6 +104,9 @@ test.each([
 	"EVP_sha256_digest_init",
 	"XMLHttpRequest2_onload",
 	"std::collections::HashMap",
+	"Perspective(Option<Length>)",
+	"HashMap<String,Option<usize>>",
+	"HashMap<String,Vec<u8>>",
 	"Screenshot_2026-12-03_11-49-51.png",
 	"report-Q4_FINAL_v3.docx",
 	"PrayStation_POEM_6_DOME_1080p.mp4",

@@ -45,8 +45,23 @@ export const OTHER_ROW = -1;
 /** Action id prefix of an {@link HtmlFormAction} button: `action:<id>`. */
 export const ACTION_ACT = "action:";
 
+const WHEEL_ROWS = 3;
+
 /** Where the dialog's keys go: a field (by index) or the Submit row. */
 export type Active = number | "submit";
+
+/** Where the terminal card last painted the highlight, in rows: see {@link HtmlFormModel.painted}. */
+interface Painted {
+	active: Active;
+	row: number;
+	rows: number;
+	above: number;
+	below: number;
+	questionAbove: number;
+	questionBelow: number;
+	upReveal: number;
+	downReveal: number;
+}
 
 /** One field's answer. */
 export interface FieldAnswer {
@@ -194,9 +209,7 @@ export class HtmlFormModel {
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
-	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
-		| undefined;
+	painted: Painted | undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
 	/**
@@ -612,6 +625,42 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
+	/** Page through the open question, then open the neighbouring one. */
+	#page(delta: 1 | -1): void {
+		const painted = this.painted;
+		if (painted !== undefined) {
+			const here = this.#paintedHere();
+			const step = Math.max(1, painted.rows - 1);
+			if (!here) {
+				this.scroll.set(untrack(this.scroll) - delta * step);
+				this.#keepScroll = true;
+				return;
+			}
+			if (this.#scrollQuestion(here, delta, step)) {
+				this.#keepScroll = true;
+				return;
+			}
+		}
+		const active = untrack(this.active);
+		this.jumpQuestion(delta);
+		if (untrack(this.active) === active) this.#keepScroll = true;
+	}
+
+	/** A mouse-wheel tick over the terminal card; false once nothing more of the open question is hidden that way. */
+	wheel(delta: 1 | -1): boolean {
+		const here = this.#paintedHere();
+		return here !== undefined && this.#scrollQuestion(here, delta, WHEEL_ROWS);
+	}
+
+	/** Scroll `rows` toward `delta` within the open question's painted bounds; false when already at its edge. */
+	#scrollQuestion(here: Painted, delta: 1 | -1, rows: number): boolean {
+		const shown = Math.max(-here.questionBelow, Math.min(untrack(this.scroll), here.questionAbove));
+		const next = Math.max(-here.questionBelow, Math.min(shown - delta * rows, here.questionAbove));
+		if (next === shown) return false;
+		this.scroll.set(next);
+		return true;
+	}
+
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
@@ -849,7 +898,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -932,7 +981,7 @@ export class HtmlFormModel {
 		}
 		const active = untrack(this.active);
 		if (id === "pageUp" || id === "pageDown") {
-			this.jumpQuestion(id === "pageDown" ? 1 : -1);
+			this.#page(id === "pageDown" ? 1 : -1);
 			return true;
 		}
 		if (active === "submit") return this.#submitKey(key);

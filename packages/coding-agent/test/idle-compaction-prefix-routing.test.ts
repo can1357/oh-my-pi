@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,8 +17,10 @@ import {
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	isIdleCompactionMarkerInfo,
 } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
-import { spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
+import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
+import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
@@ -119,6 +123,8 @@ describe("prefix-aware idle compaction routing", () => {
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		// Spotlight is known to serve the account; an unknown one would send a real access probe.
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		const shake = vi.spyOn(session, "shake").mockResolvedValue({
 			mode: "elide",
@@ -166,6 +172,8 @@ describe("prefix-aware idle compaction routing", () => {
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		// Spotlight is known to serve the account; an unknown one would send a real access probe.
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		const shake = vi.spyOn(session, "shake").mockResolvedValue({
 			mode: "elide",
@@ -194,7 +202,7 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 
 		// Without Spotlight access, the preview falls back to shake.
-		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(false);
 		await session.setModel(other);
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
@@ -222,6 +230,97 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 	});
 
+	describe("a submission queued after a model switch", () => {
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		const switchShake = expect.objectContaining({
+			idleMarker: expect.objectContaining({ method: "shake", trigger: "model-switch" }),
+		});
+
+		/** A session whose next submission after a switch owes the model-switch shake the composer previews. */
+		function startSession(responses: MockResponse[]) {
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			sessionManager.appendMessage(userMessage("recent task"));
+			sessionManager.appendMessage(assistantMessage());
+			const created = harness.create({
+				sessionManager,
+				mock: { responses },
+				settings: {
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["shake"],
+					"compaction.idleThresholdTokens": 1,
+					"compaction.idleTimeoutSeconds": 3600,
+				},
+			});
+			created.session.agent.replaceMessages(created.session.buildDisplaySessionContext().messages);
+			harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+			const shake = vi.spyOn(created.session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: 1,
+				blocksDropped: 0,
+				tokensFreed: 100,
+			});
+			return { ...created, shake };
+		}
+
+		const sentText = (messages: readonly AgentMessage[]) => JSON.stringify(messages);
+
+		it("runs the model-switch pass before the queue drains it", async () => {
+			const { session, mock, shake } = startSession([{ content: ["answered"] }]);
+			const ended = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "agent_end") ended.resolve();
+			});
+			await session.setModel(other);
+			expect(session.getPendingColdCompaction()?.method).toBe("shake");
+
+			await session.steer("queued after the switch");
+			await withTimeout(ended.promise, 2_000, "the queued submission never ran");
+			await session.waitForIdle();
+
+			expect(shake).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalledWith("elide", switchShake);
+			expect(mock.calls).toHaveLength(1);
+			expect(sentText(mock.calls[0]!.context.messages)).toContain("queued after the switch");
+			expect(session.getPendingColdCompaction()).toBeUndefined();
+		});
+
+		it("runs the model-switch pass before a running turn delivers a steer", async () => {
+			const { session, mock, shake } = startSession([
+				{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
+				{ content: ["answered"] },
+			]);
+			const started = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			const schema = type({});
+			const tool: AgentTool<typeof schema> = {
+				name: "pause",
+				label: "Pause",
+				description: "Wait for release",
+				parameters: schema,
+				async execute() {
+					started.resolve();
+					await released.promise;
+					return { content: [{ type: "text", text: "released" }], details: {} };
+				},
+			};
+			session.agent.setTools([tool]);
+
+			const run = session.prompt("start");
+			await withTimeout(started.promise, 2_000, "tool did not start");
+			await session.setModel(other);
+			await session.steer("steered after the switch");
+			expect(shake).not.toHaveBeenCalled();
+			released.resolve();
+			await run;
+			await session.waitForIdle();
+
+			expect(shake).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalledWith("elide", switchShake);
+			expect(mock.calls).toHaveLength(2);
+			expect(sentText(mock.calls[1]!.context.messages)).toContain("steered after the switch");
+		});
+	});
+
 	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
 		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
@@ -239,6 +338,8 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		// Spotlight is known to serve the account; an unknown one would send a real access probe.
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		const shake = vi.spyOn(session, "shake").mockResolvedValue({
 			mode: "elide",
@@ -261,6 +362,92 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 		await session.prompt("continue without compacting");
 		expect(shake).not.toHaveBeenCalled();
+	});
+
+	describe("Spotlight access not yet known", () => {
+		const resumedSession = () => {
+			const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+			sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+			const { session } = harness.create({
+				sessionManager,
+				settings: {
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["spotlight", "shake"],
+					"compaction.idleThresholdTokens": 1,
+					"compaction.idleTimeoutSeconds": 300,
+				},
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			const shake = vi.spyOn(session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: 1,
+				blocksDropped: 0,
+				tokensFreed: 100,
+				usedSpotlight: true,
+			});
+			// The login exists but no verdict stands for the account until its probe answers.
+			let access: SpotlightSessionAccess = "unknown";
+			const accessSpy = vi.spyOn(spotlightAccess, "spotlightSessionAccess").mockImplementation(() => access);
+			const answer = Promise.withResolvers<void>();
+			const probeSpy = vi.spyOn(SpotlightClient.prototype, "probeAccess").mockImplementation(() => answer.promise);
+			return {
+				session,
+				shake,
+				probeSpy,
+				answer: (verdict: SpotlightSessionAccess) => {
+					access = verdict;
+					answer.resolve();
+				},
+				restore: () => {
+					accessSpy.mockRestore();
+					probeSpy.mockRestore();
+				},
+			};
+		};
+
+		it("previews the next method while probing, then Spotlight once the probe grants access", async () => {
+			const { session, probeSpy, answer, restore } = resumedSession();
+			try {
+				expect(session.getPendingColdCompaction()).toMatchObject({ method: "shake", methods: ["shake"] });
+				const probe = session.spotlightAccessProbe();
+				expect(probe).toBeDefined();
+				answer("granted");
+				await probe;
+				expect(session.getPendingColdCompaction()).toMatchObject({
+					method: "spotlight",
+					methods: ["spotlight", "shake"],
+				});
+				expect(probeSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				restore();
+			}
+		});
+
+		it("a submission probes access itself, waits for the answer and runs what it answers", async () => {
+			for (const verdict of ["granted", "unavailable"] as const) {
+				const { session, shake, answer, restore } = resumedSession();
+				try {
+					// No composer preview primed the probe (print, RPC and ACP hosts have none).
+					const submitted = session.prompt("continue");
+					// The submission reaches the cold-resume gate and holds there for the probe's answer.
+					await flushSettlingCheck();
+					expect(shake).not.toHaveBeenCalled();
+					answer(verdict);
+					await submitted;
+					expect(shake).toHaveBeenCalledTimes(1);
+					expect(shake).toHaveBeenCalledWith(
+						"elide",
+						expect.objectContaining({ useSpotlight: verdict === "granted" }),
+					);
+				} finally {
+					restore();
+				}
+			}
+		});
 	});
 
 	it("runs prefix-free idle compaction on cold resumption (passing followup query) and skips when cache is warm", async () => {
@@ -297,6 +484,8 @@ describe("prefix-aware idle compaction routing", () => {
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
 		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		// Spotlight is known to serve the account; an unknown one would send a real access probe.
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		session.agent.getApiKey = () => "test-key";
 		// Prevent actual LLM network calls after pre-prompt compaction runs.
 		session.agent.streamFn = () => {

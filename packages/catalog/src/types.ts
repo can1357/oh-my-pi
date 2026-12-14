@@ -646,6 +646,13 @@ export interface OpenAICompat {
 	 * next request boundary.
 	 */
 	supportsSteering?: boolean;
+	/**
+	 * Whether system prompts go out as leading `developer` input items instead of
+	 * the top-level `instructions` field, which GPT-6.2 and later never
+	 * prompt-cache. Default: rule-detected (`true` for GPT-6.2+ on any host).
+	 * Set `false` for proxies that reject `developer` items.
+	 */
+	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
 	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
@@ -1234,6 +1241,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
+			| "uncachedInstructions"
 			| "stripImageInput"
 			| "whenThinking"
 		>
@@ -1284,8 +1292,9 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsSteering: boolean;
 	/**
 	 * Whether the model never prompt-caches the top-level `instructions` field,
-	 * so system prompts must ride as leading `developer` input items on every
-	 * host. Rule-owned: GPT-6.2 (openai/codex#62312).
+	 * so system prompts ride as leading `developer` input items on every host.
+	 * Rule-owned: GPT-6.2 and later (openai/codex#62312); a host that rejects
+	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */

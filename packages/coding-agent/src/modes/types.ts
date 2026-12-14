@@ -307,8 +307,6 @@ export interface ExecRunPresentation {
 export interface PresentAssistantOptions {
 	/** Destinations of relative links (default: the viewed session's resolved targets). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
-	/** Provenance of a synthetic reply carried by a recorded tool result. */
-	readonly resultReplyKey?: string;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
@@ -334,16 +332,14 @@ export interface ToolCallSpec {
 
 /**
  * A tool call's live transcript entry, the value of {@link InteractiveModeContext.pendingTools}.
- * One handle routes events to whichever view draws the call: a tool card ({@link call}), a read
- * group shared by consecutive reads ({@link group}; several ids map to one handle), or a built-in
- * `write` to a reply URL drawn as assistant prose ({@link reply}). Methods taking `toolCallId`
- * address one read of a group; cards and replies ignore it.
+ * One handle routes events to whichever view draws the call: a tool card ({@link call}) or a read
+ * group shared by consecutive reads ({@link group}; several ids map to one handle). Methods taking
+ * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
-	readonly reply?: AssistantView;
 	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
@@ -672,6 +668,7 @@ export interface InteractiveModeContext {
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
+	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -811,8 +808,7 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -1013,6 +1009,14 @@ export interface InteractiveModeContext {
 	 * `renderInitialMessages({ clearTerminalHistory: true })` replay.
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean;
+	/** The view session's transcript messages, as a replay draws them. */
+	transcriptMessages(): readonly AgentMessage[];
+	/**
+	 * After a fork onto a prefix of `shown` (the {@link transcriptMessages} from before it), keep
+	 * the transcript in place, dropping only the blocks past the prefix. Returns false when the
+	 * caller must fall back to a destructive `renderInitialMessages({ clearTerminalHistory: true })` replay.
+	 */
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	extractAssistantText(message: AssistantMessage): string;
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
@@ -1213,6 +1217,10 @@ export interface InteractiveModeContext {
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
 	handleVibeModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
+	handlePreciseModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;

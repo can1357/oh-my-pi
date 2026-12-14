@@ -9,6 +9,12 @@ export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
+	/** Pass `update` to `deliver` as {@link transformResult} would; downstream redaction inside `deliver` may reuse this pass. */
+	deliverUpdate(
+		update: AgentToolResult<unknown>,
+		toolName: string,
+		deliver: (update: AgentToolResult<unknown>) => void,
+	): void;
 	sanitizeText(text: string): string;
 }
 

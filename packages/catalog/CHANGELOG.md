@@ -4,16 +4,31 @@
 
 ### Added
 
+- Usage reports can distinguish server-measured context occupancy from local estimates ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
+- Added GitHub Copilot decision models (`github-copilot/gpt-6-luna-decisions`, `github-copilot/microsoft-decision-1-1`) as judges, discovered from the account's model list ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Gemini 4 Hydrogen now draws snapcompact frames at 1568px on every provider, recovering recall it lost at 2048px ([#22549](https://github.com/can1357/oh-my-pi/pull/22549) by [@will-bogusz](https://github.com/will-bogusz))
+- Gemini 4 cache writes on the Gemini API (and Neon and Hydrogen on Vertex) are priced at 1.25x input from 2027-01-12; recorded usage costs still exclude this premium because Google reports no cache-write token count ([#22670](https://github.com/can1357/oh-my-pi/pull/22670) by [@zhaob1n](https://github.com/zhaob1n))
+
+### Fixed
+
+- GPT-6.3 Astra can now reuse cached system prompts through third-party Responses proxies ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
+- `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
+- Snapcompact keeps more history on Codex GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol when the available context limits the archive ([#22642](https://github.com/can1357/oh-my-pi/pull/22642) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Removed
 
 - Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
-### Fixed
-
-- `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
 
 ## [19.5.1] - 2026-12-11
 
@@ -42,13 +57,6 @@
 
 ### Added
 
-- Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
-- Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
-- Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan allowance
-- Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
-- Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
-- Added Google Search grounding to Google AI Ultra plan models
-- Usage reports can distinguish server-measured context occupancy from local estimates.
 - Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.
 - Added Nano Banana 3 image generation through Google (`google/gemini-nano-banana-3`), OpenRouter (`openrouter/google/gemini-nano-banana-3`), and Antigravity CLI (`antigravity-cli/gemini-nano-banana-3`).
 - Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go catalog.

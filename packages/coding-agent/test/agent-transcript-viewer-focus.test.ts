@@ -162,6 +162,28 @@ it("replays compaction methods, token counts, warnings and legacy handoffs along
 		{
 			...base,
 			type: "message",
+			id: "remote",
+			message: {
+				role: "compactionSummary",
+				summary: "Remote resume point",
+				method: "remote",
+				tokensBefore: 900,
+				tokensAfter: 120,
+				timestamp: 0,
+			},
+		},
+		{
+			...base,
+			type: "custom_message",
+			id: "idle",
+			customType: IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+			content: "Stored label",
+			display: true,
+			details: { method: "remote", trigger: "model-switch", tokensBefore: 900, tokensAfter: 120 },
+		},
+		{
+			...base,
+			type: "message",
 			id: "m",
 			message: {
 				role: "compactionSummary",
@@ -199,6 +221,8 @@ it("replays compaction methods, token counts, warnings and legacy handoffs along
 
 	const collapsed = viewer.text();
 	expect(collapsed).toContain("Spotlighted · 500→75");
+	expect(collapsed.match(/Server compacted/g)).toHaveLength(1);
+	expect(collapsed).toContain("Server compacted · on model switch · 900→120");
 	expect(collapsed).toContain("Smolscanned · 300→20");
 	expect(collapsed).toContain("Handed off");
 	expect(collapsed).toContain("Soft compacted · while idle · 90 → 30 tokens");

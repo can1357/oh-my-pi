@@ -1059,6 +1059,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/gith
 - **Anthropic Wire & Signing Compat**:
    - `supportsEagerToolInputStreaming`: Disabled (`supportsEagerToolInputStreaming: false`) in `packages/catalog/src/compat/anthropic.ts` and fine-grained tool streaming beta headers are omitted because the Copilot Anthropic proxy rejects `eager_input_streaming` (#2558).
    - Recognized as a signing host (resolved signing-endpoint policy), suppressing unsigned thinking replay for Claude models (#2851).
+- **Decision models (judges)**: `/models` rows with `capabilities.type: "decisions"` (hidden from Copilot's pickers) become `kind: judge` rows in `mapCopilotDecisionModel` (`packages/catalog/src/provider-models/openai-compat.ts`), on the judgment API their `supported_endpoints` names: `/v1/decisions` → `openai-decisions`, `/v1/systemone` → `typesafe`. Rows keep the path-less host discovery used, like chat rows; `NativeJudge` posts each attempt to the credential's own plan or enterprise host with its GitHub token, and the `judgment-base-path "/v1"` rule in `providers/github-copilot.kdl` puts OpenAI Decisions under `/v1`. The same file caps questions per request at the direct API's limits (256 on `/v1/decisions`, which rejects above 400; 255 on `/v1/systemone`), not the Copilot SDK's 32. Judges send the CLI `Copilot-Integration-Id` the routes were verified with unless the caller or `COPILOT_INTEGRATION_ID` names another, and make no reverse retry on an identity denial.
 
 ### Auth & usage
 

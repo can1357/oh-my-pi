@@ -44,6 +44,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
@@ -57,10 +58,25 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
+	EphemeralTurnOptions,
+	EphemeralTurnResult,
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import {
+	COMPOSER_PREDICTION_MAX_TOKENS,
+	composerPredictionCapFits,
+	parseComposerPrediction,
+	renderComposerPredictionPrompt,
+} from "./composer-prediction";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
+import {
+	classifyPreciseStop,
+	extractPreciseTurnFacts,
+	PRECISE_MAX_CORRECTIONS,
+	type PreciseStopVerdict,
+} from "./precise-stop-classifier";
 import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
@@ -387,7 +403,14 @@ export interface TurnRecoveryHost {
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
-	withBashBranchTransition<T>(operation: () => T): T;
+	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
+	withBranchTransition<T>(operation: () => T): T;
+	preciseModeEnabled?(): boolean;
+	agentKind?(): "main" | "sub";
+	hasQueuedMessages?(): boolean;
+	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
+	ephemeralMaxTokensPreservesRequest?(): boolean;
+	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Construction-time retry state restored from model selection. */
@@ -480,6 +503,8 @@ export class TurnRecovery {
 	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
+	#preciseCorrectionCount = 0;
+	#lastPrecisePrediction: string | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
@@ -644,10 +669,18 @@ export class TurnRecovery {
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
+		this.#preciseCorrectionCount = 0;
+		this.#lastPrecisePrediction = undefined;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
+	}
+
+	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
+	resetPreciseCorrectionCount(): void {
+		this.#preciseCorrectionCount = 0;
+		this.#lastPrecisePrediction = undefined;
 	}
 
 	/** Sets whether one terminal empty stop is accepted for the current prompt. */
@@ -775,6 +808,15 @@ export class TurnRecovery {
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
 	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<boolean> {
 		return this.#handleUnexpectedAssistantStop(message);
+	}
+
+	/**
+	 * In `/precise` mode, predict the likely user follow-up and ask Jev whether
+	 * the turn cut corners; schedules bounded auto-continuation before the run
+	 * settles and marks the session done.
+	 */
+	handlePreciseModeStop(message: AssistantMessage): Promise<boolean> {
+		return this.#handlePreciseModeStop(message);
 	}
 
 	/**
@@ -1477,6 +1519,179 @@ export class TurnRecovery {
 		});
 	}
 
+	async #handlePreciseModeStop(assistantMessage: AssistantMessage): Promise<boolean> {
+		if (!this.#host.preciseModeEnabled?.()) return false;
+		if (this.#host.agentKind?.() === "sub") return false;
+		if (assistantMessage.stopReason !== "stop") return false;
+		if (assistantMessage.content.some(block => block.type === "toolCall")) return false;
+		if (this.#host.hasQueuedMessages?.() || this.#host.abortInProgress() || this.#host.isDisposed()) {
+			return false;
+		}
+		if (this.#preciseCorrectionCount >= PRECISE_MAX_CORRECTIONS) {
+			logger.info("Precise mode reached correction cap; letting turn settle", {
+				corrections: this.#preciseCorrectionCount,
+				maxCorrections: PRECISE_MAX_CORRECTIONS,
+			});
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		const model = this.#host.model();
+		const runEphemeralTurn = this.#host.runEphemeralTurn;
+		if (!model || !runEphemeralTurn) return false;
+
+		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
+		if (!extracted) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		const generation = this.#host.promptGeneration();
+		const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
+		const isSuperseded = (): boolean =>
+			sessionSignal?.aborted === true ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.promptGeneration() !== generation ||
+			!this.#host.preciseModeEnabled?.() ||
+			this.#host.hasQueuedMessages?.() === true;
+
+		const leafId = this.#host.sessionManager.getLeafId();
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const predictionController = new AbortController();
+		const predictionTimeout = setTimeout(() => predictionController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const onPredictionAbort = (): void => predictionController.abort();
+		sessionSignal?.addEventListener("abort", onPredictionAbort, { once: true });
+
+		let prediction: string | undefined;
+		try {
+			const capFits = composerPredictionCapFits({
+				model,
+				thinkingLevel: this.#host.thinkingLevel(),
+				ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
+			});
+			const { replyText } = await runEphemeralTurn({
+				promptText: renderComposerPredictionPrompt(false),
+				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
+				minimizeEffort: true,
+				signal: predictionController.signal,
+				onUsage: usageMessage => {
+					try {
+						const completion = completionRecord(undefined, usageMessage);
+						if (usageMessage.stopReason === "stop" && usageMessage.content.length > 0) {
+							const text = usageMessage.content
+								.filter((block): block is TextContent => block.type === "text")
+								.map(block => block.text)
+								.join("\n");
+							if (text.length <= COMPLETION_TEXT_MAX_CHARS) completion.reply = text;
+						}
+						this.#host.sessionManager.appendModelUsage(
+							{
+								purpose: "precise-prediction",
+								api: usageMessage.api,
+								provider: usageMessage.provider,
+								model: usageMessage.model,
+								usage: usageMessage.usage,
+								stopReason: usageMessage.stopReason,
+								errorMessage: usageMessage.errorMessage,
+								duration: usageMessage.duration,
+								ttft: usageMessage.ttft,
+								completion,
+							},
+							{ sessionId, parentId: leafId },
+						);
+					} catch (error) {
+						logger.debug("precise-mode: failed to persist prediction usage", { error: String(error) });
+					}
+				},
+			});
+			prediction = parseComposerPrediction(replyText);
+		} catch (error) {
+			if (!predictionController.signal.aborted) {
+				logger.debug("precise-mode: prediction turn failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			return false;
+		} finally {
+			clearTimeout(predictionTimeout);
+			sessionSignal?.removeEventListener("abort", onPredictionAbort);
+		}
+
+		if (isSuperseded()) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		if (!prediction) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		const normalizedPrediction = prediction.toLowerCase();
+		if (normalizedPrediction === this.#lastPrecisePrediction) {
+			logger.debug("precise-mode: identical prediction repeated; stopping to avoid loop", { prediction });
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		const judgeController = new AbortController();
+		const judgeTimeout = setTimeout(() => judgeController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const onJudgeAbort = (): void => judgeController.abort();
+		sessionSignal?.addEventListener("abort", onJudgeAbort, { once: true });
+
+		let verdict: PreciseStopVerdict | undefined;
+		try {
+			verdict = await classifyPreciseStop(
+				{
+					userRequest: extracted.userRequest,
+					assistantReply: extracted.assistantReply,
+					turnFacts: extracted.turnFacts,
+					prediction,
+				},
+				{
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					model,
+					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					telemetry: this.#host.agent.telemetry,
+					signal: judgeController.signal,
+				},
+			);
+		} finally {
+			clearTimeout(judgeTimeout);
+			sessionSignal?.removeEventListener("abort", onJudgeAbort);
+		}
+
+		if (isSuperseded() || !verdict?.shouldContinue) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		this.#preciseCorrectionCount++;
+		this.#lastPrecisePrediction = normalizedPrediction;
+		const reminder = prompt.render(preciseModeContinueTemplate, {
+			prediction,
+			attempt: this.#preciseCorrectionCount,
+			maxAttempts: PRECISE_MAX_CORRECTIONS,
+		});
+		this.#host.agent.appendMessage({
+			role: "developer",
+			content: [{ type: "text", text: reminder }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		this.#host.emitNotice?.(
+			"info",
+			`Precise mode (${this.#preciseCorrectionCount}/${PRECISE_MAX_CORRECTIONS}): ${prediction}`,
+			"precise",
+		);
+		this.#host.scheduleAgentContinue({
+			source: "precise-mode",
+			generation,
+		});
+		return true;
+	}
+
 	removeAssistantMessageFromActiveContext(
 		assistantMessage: AssistantMessage,
 		reason = "assistant-context-cleanup",
@@ -1622,7 +1837,7 @@ export class TurnRecovery {
 				(entry): entry is CustomMessageEntry =>
 					entry.type === "custom_message" && entry.excludeFromContext === true,
 			);
-		this.#host.withBashBranchTransition(() => {
+		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
 			} else {
@@ -3869,7 +4084,13 @@ export class TurnRecovery {
 		// A restored session omits the failed turn (and its synthetic results)
 		// from provider context, so — mirroring retry() — the persisted display
 		// transcript decides whether a retryable tool-call tail exists.
-		return abortedToolCallTail(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages);
+		return abortedToolCallTail(this.#retryTranscript());
+	}
+
+	/** A failed turn may be absent from provider context, but one before /clear is not retryable. */
+	#retryTranscript(): AgentMessage[] {
+		return this.#host.sessionManager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages;
 	}
 	/**
 	 * Manually retry the last failed assistant turn.
@@ -3925,8 +4146,7 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
@@ -3984,7 +4204,7 @@ export class TurnRecovery {
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
-			this.#host.withBashBranchTransition(() => {
+			this.#host.withBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}

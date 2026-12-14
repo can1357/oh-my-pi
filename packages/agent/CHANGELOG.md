@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed local conversation compaction interrupting active sessions with stateful providers such as Antigravity ACP ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+- Append-only context syncing now compares messages and prefix snapshots directly instead of relying on 32-bit digests, preventing hash collisions from reusing stale request content ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Append-only context now resends tool specs when a tool's `deferLoading` or `native` setting changes ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
 ### Added
 
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
@@ -9,6 +17,8 @@
 ### Fixed
 
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.1] - 2026-12-11
 
@@ -40,8 +50,6 @@
 
 ### Fixed
 
-- Fixed local conversation compaction interrupting active sessions with stateful providers such as Antigravity ACP.
-- An error turn from a throw with no HTTP status or error kind (a harness bug, hook, or gate) is marked `errorInternal` and logged with its stack; event listener failures log their stack too
 - Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
 
 ## [19.4.9] - 2026-12-08

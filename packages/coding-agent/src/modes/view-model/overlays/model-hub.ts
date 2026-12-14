@@ -6,7 +6,8 @@ import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 export interface ModelHubSource extends ModelBrowserSource {
 	readonly disabledProviders: readonly string[];
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
+	/** Where role edits go: `session` while the session is on a model preset, else the configured storage. */
+	readonly modelRoleStorage: "global" | "project" | "session";
 	readonly cycleOrder: readonly string[];
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;

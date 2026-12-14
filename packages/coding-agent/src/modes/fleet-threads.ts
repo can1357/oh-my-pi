@@ -256,6 +256,8 @@ export class FleetThreads<Block> implements FleetView {
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
+	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
+	readonly #tallied = new WeakSet<object>();
 	readonly #disposers: (() => void)[] = [];
 
 	constructor(host: FleetThreadsHost<Block>) {
@@ -563,8 +565,14 @@ export class FleetThreads<Block> implements FleetView {
 		const progress = this.#host.observers.getSession(id)?.progress;
 		let tally = this.#edits.get(id);
 		if (!progress) return tally;
-		for (const call of progress.recentTools) {
+		const recent = progress.recentTools;
+		if (this.#tallied.has(recent)) return tally;
+		this.#tallied.add(recent);
+		for (const call of recent) {
 			if (!call.added && !call.removed) continue;
+			// Snapshots copy the window but share its calls; a cloned call still dedupes by key.
+			if (this.#tallied.has(call)) continue;
+			this.#tallied.add(call);
 			const key = `${call.endMs}\u0000${call.tool}\u0000${call.argsKey ?? call.args}`;
 			tally ??= { seen: new Set(), added: 0, removed: 0 };
 			if (tally.seen.has(key)) continue;

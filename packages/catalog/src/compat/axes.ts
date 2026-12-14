@@ -633,6 +633,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * splits larger requests. Unassigned: the endpoint takes any batch size.
 	 */
 	"judgment-questions-max": { key: "judgmentQuestionsMax", set: "catalog", shape: "scalar" },
+	/**
+	 * Path a deployment serves a native judgment API under, between the request
+	 * base URL (after provider overrides and per-credential hosts) and the wire's
+	 * own route. Unassigned: the wire's route sits directly under the base URL.
+	 */
+	"judgment-base-path": { key: "judgmentBasePath", set: "catalog", shape: "scalar" },
 	"limits-patch": { key: "limitsPatch", set: "catalog", shape: "object" },
 	/** Seeds `maxTokens` only when the row reports none; applied after `limits-patch`. */
 	"max-tokens-fallback": { key: "maxTokensFallback", set: "catalog", shape: "scalar" },

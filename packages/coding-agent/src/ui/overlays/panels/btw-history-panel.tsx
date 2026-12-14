@@ -10,12 +10,13 @@
  * The terminal draws its own boxed sheet from the same model
  * (`styles/panels/btw-history-panel.ts`).
  */
-import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayLine, sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-history-model";
 import { getBtwLatestTurn } from "../../../session/btw-history-model";
+import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
 import { BtwInjectAnswer } from "./btw-answer";
 import {
@@ -118,6 +119,7 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 
 function Turn(props: {
 	readonly turn: BtwHistoryTurn;
+	readonly showImages?: Accessor<boolean>;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
 	readonly topicCreatedAt: number;
@@ -151,7 +153,11 @@ function Turn(props: {
 	}
 	return (
 		<col key={`turn-${index}`} role="omp.btw.turn">
-			<md text={sanitizeDisplayText(turn.question)} role={index === 0 ? "omp.btw.question" : "omp.btw.followup"} />
+			<md
+				text={sanitizeDisplayText(btwQuestionText(turn))}
+				role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
+			/>
+			{props.showImages && <BtwImages images={turn.images} showImages={props.showImages} />}
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
 			{answer && (
 				<col key="answer" role="omp.btw.answer">
@@ -201,6 +207,7 @@ function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHi
 			{displayTurns(record).map((turn, index) => (
 				<Turn
 					turn={turn}
+					showImages={model.options.showImages}
 					index={index}
 					block={model.injectBlock(record, turn, index)}
 					topicCreatedAt={record.createdAt}

@@ -406,6 +406,22 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		expect(service.isQuarantined("anthropic")).toBe(true);
 	});
 
+	it("hands a context overflow back without an inline retry", async () => {
+		const { service, calls, wrapped } = wrap([
+			[
+				{ type: "start", partial: message("error", "") },
+				failure(
+					'400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 2800111 tokens > 1000000 maximum"}}',
+				),
+			],
+		]);
+		const decorated = await service.decorateContext(makeContext(), anthropicModel);
+		const result = await (await wrapped(anthropicModel, decorated, undefined)).result();
+		expect(result.errorMessage).toContain("prompt is too long");
+		expect(calls).toHaveLength(1);
+		expect(service.isQuarantined("anthropic")).toBe(false);
+	});
+
 	it("does not retry once content streamed, and passes undecorated contexts through", async () => {
 		const partial = message("error", "");
 		const { service, calls, wrapped } = wrap([
