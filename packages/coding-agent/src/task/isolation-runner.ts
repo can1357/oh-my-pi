@@ -523,10 +523,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let cleanupPromise: Promise<void> | undefined;
 	/** The capture-and-cleanup body, started once by whichever caller comes first. */
 	let releaseCorePromise: Promise<void> | undefined;
-	/** The lifecycle hook's release: the core, after the run-end phase when the run has already returned. */
+	/** The lifecycle hook's release: the core, after the run-end phase when the run has already returned or thrown. */
 	let hookReleasePromise: Promise<void> | undefined;
-	/** `runSubprocess` has returned; the run-end capture phase is under way or done. */
-	let runReturned = false;
+	/** `runSubprocess` has returned or thrown; the run-end capture phase is under way or done. */
+	let runSettled = false;
 	/** Settles when the run-end phase is over (its capture done, or decided not to capture); a hook release waits for it. */
 	const runEnded = Promise.withResolvers<void>();
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
@@ -633,14 +633,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		void covered?.then(unregister, unregister);
 	};
 	/**
-	 * The lifecycle's `onRelease`. A release that arrives after the run returned (an adopt on a disposing
-	 * manager reaches here only after the session's dispose) waits for the run-end phase, so its capture
-	 * sees the fingerprint that phase handed off and the workspace outlives the run-end commit. One that
-	 * starts while the run is still running does not wait: the run's own return may be waiting on it.
+	 * The lifecycle's `onRelease`. A release that arrives after the run returned or threw (an adopt on a
+	 * disposing manager reaches here only after the session's dispose) waits for the run-end phase, so its
+	 * capture sees the fingerprint that phase handed off, the workspace outlives the run-end commit, and a
+	 * failed run's capture is the one its result names. One that starts while the run is still running does
+	 * not wait: the run's own return may be waiting on it.
 	 */
 	const releaseIsolation = (): Promise<void> => {
 		hookReleasePromise ??= (async () => {
-			if (runReturned) await runEnded.promise;
+			if (runSettled) await runEnded.promise;
 			await releaseCore();
 		})();
 		coverExit();
@@ -761,9 +762,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			deferIrcWakeRelease: release => {
 				releaseIrcWakes = release;
 			},
+		}).finally(() => {
+			runSettled = true;
+			runEndedAt = Date.now();
 		});
-		runReturned = true;
-		runEndedAt = Date.now();
 		refused = result.refused === true;
 		opts.onSubprocessResult?.(result);
 		// A successful result cannot be captured while deferred owner jobs or
@@ -895,11 +897,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return await captureFailedRun(opts.buildFailureResult(err));
 	} finally {
 		try {
-			// The adoption a failed run was left to was released before the result reached the caller: the capture
-			// its hook starts, or has already started on a run that threw, is joined here, and its artifacts go into
-			// the very object being returned. The caller keeps a temporary artifact directory only for a result that
-			// names them.
-			if (leftToAdoption && (releaseCorePromise || !AgentLifecycleManager.global().has(opts.agentId))) {
+			// The adoption a failed run was left to was released before the result reached the caller. Its hook
+			// waits for this phase, so the capture is this run's, and its artifacts go into the very object being
+			// returned: the caller keeps a temporary artifact directory only for a result that names them.
+			if (leftToAdoption && !AgentLifecycleManager.global().has(opts.agentId)) {
 				Object.assign(leftToAdoption, await captureFailedRun(leftToAdoption));
 			}
 			// A live adoption leaves cleanup to the lifecycle hook. Without one the hook

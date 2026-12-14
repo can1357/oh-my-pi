@@ -357,7 +357,7 @@ describe("isolated agent release", () => {
 	/** Adopts the run's agent, then releases the adoption right after the run end first reads that it holds the agent. */
 	async function adoptReleasedAtFirstCheck(options: ExecutorOptions): Promise<() => Promise<boolean> | undefined> {
 		const session = lifecycleSession();
-		// A quick dispose lets the release reach its hook before the run's cleanup, as a kill on a thrown run can.
+		// A quick dispose lets the release reach its hook right after the run ends, before the run's cleanup.
 		vi.spyOn(session, "dispose").mockResolvedValue();
 		await finishKeptAlive(options, session);
 		const lifecycle = AgentLifecycleManager.global();
