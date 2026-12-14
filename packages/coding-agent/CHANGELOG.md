@@ -6,6 +6,7 @@
 
 - Added native web search for Z.AI and Zhipu GLM models: a GLM session's `web_search` runs Z.AI's Web Search API on the session model's own key and endpoint ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
 - Added Z.AI's Web Reader as a URL reader for GLM sessions on `zai` or `zhipu-coding-plan`: it runs on the session model's own key and host after the other remote readers, or first with `providers.fetch: zai`; a `providers.fetch` reader the session cannot use now leaves the local rendering first ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
