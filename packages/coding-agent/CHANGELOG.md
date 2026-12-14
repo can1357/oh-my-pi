@@ -2,10 +2,66 @@
 
 ## [Unreleased]
 
+### Added
+
+- Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Replies can now use callouts (`:::note`, `:::warning`, `:::insight`, …), folded details, tabs, columns, card grids, step timelines, stat tiles and trees; `[INFERENCE]` marks render as a pill, `path:line` references as clickable chips, and `diff` fences with per-line colors
+- `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
+- In Tern, clicking a pasted text's label (`📄 #3`) in a sent message opens the whole text in Tern's editor
+- Opt in with `wait.watchdog: true` to stop the main agent sitting in a long `wait` while you hear nothing: after 3 minutes of only waiting, the wait ends and tells the agent to act when a job has printed nothing for 5 minutes, a subagent has made no request for 5 minutes, you have heard nothing for 10 minutes, or finished results are being held back
+
+### Changed
+
+- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Subagents now edit one shared tree and leave building to the main agent, which builds and validates once per wave instead of every subagent building in its own checkout; the main agent acts on each finished result instead of waiting for the rest
+- A file a bash command or eval cell moves (`mv`, a rename) now shows as one `Move a → b` row instead of a delete of the old path and a write of the new one
+
+### Fixed
+
+- `/clear` now isolates exit recovery, manual retry, and checkpoint rehydration on resume from pre-clear history ([#22812](https://github.com/can1357/oh-my-pi/pull/22812) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Fixed Tern slowing down as a session grows: a tool call streaming after a finished run of compact tool rows no longer resends the whole run on every update, and an update or a new block no longer goes over the whole transcript.
+- Forking or navigating into a tool-call batch now follows the active branch's recorded results without crossing context boundaries or picking later sibling answers (off the active branch it follows the newest answer) ([#22813](https://github.com/can1357/oh-my-pi/pull/22813) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Rewinding or branching a user prompt now drops its hidden prelude notices (attachment source paths, magic keywords, eager task reminders), restores original attachment source metadata on the draft, and includes the rewound prompt in a `/tree` branch summary (root rewinds included); `history://` turn cutoffs also keep attachment notices with the prompt that supplied them ([#22814](https://github.com/can1357/oh-my-pi/pull/22814) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- A message sent while the agent is running after a model switch now gets the compaction the composer shows (e.g. shake) before it goes out, instead of reaching the new model over its context window and falling back to other compaction methods
+- Automatic compaction no longer tries the provider's server-side compaction when the history is already larger than the model's context window, which always failed with "prompt is too long"
+- A request with images that is over the model's context window is no longer sent a second time with the images inlined before compaction can recover
+- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Approving a session-only `cfg://modelRoles` change no longer also approves the models of untouched roles that a project config or project-defined model preset assigns.
+- Saving a `defaultThinkingLevel` or role through `cfg://…/save` that the session's model preset decides now reports it as an unsaved preset edit (keep it with `/modelpreset save`) instead of claiming it was saved to the global config.
+- Retrying a failed tool batch or cutting a failed turn after switching model presets no longer makes a later resume restore the old preset.
+- An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
+- SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
+- A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
+- `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
+- Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
+- Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
+
+### Changed
+
+- Forking long sessions is faster: `/fork`, `--fork` and forks Tern opens in a new pane copy the saved history as it is instead of writing it out again, and forking from the turn menu trims the shown transcript instead of redrawing all of it.
+- Resuming long sessions is faster in the terminal UI, especially on Windows.
+- The `/review` and `/annotate code-review` PR/MR picker now searches all open PRs/MRs as you type, loads more with **Load more…**, and opens `#123` or a pasted PR/MR link directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+
+### Removed
+
+- Removed the `out://` mid-turn reply channel and its `out.enabled` setting; the agent replies in its final message
+### Fixed
+
+- Composer predictions, `/btw`, recaps, handoff and auto-learn now reuse the conversation's prompt cache in Persistent mode, without inheriting its deadline ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)), including when an extension rewrites the context.
+- With External Thinking on, composer predictions, `/btw`, recaps, handoff, auto-learn and native compaction keep native reasoning off like the main conversation, so they reuse its prompt cache.
+- Side requests now use your thinking budgets, Kimi API format and sampling settings (temperature, top-p, …) like the main conversation, so budget-thinking models no longer miss its prompt cache on them.
+- Handoff now runs over the system prompt the conversation is using and routes to its prompt cache, instead of starting from a cold prefix. It keeps the conversation's reasoning effort instead of defaulting to high.
+- Auto-learn captures now run extension `context` handlers like the main conversation, so an extension that rewrites the context no longer makes them miss its prompt cache.
+- Native compaction now keeps native reasoning off under External Thinking (the earlier fix never reached the request), sends the conversation's own reasoning effort instead of defaulting to high, and automatic native compaction uses your thinking budgets, so it reuses the conversation's prompt cache.
+- Auto-learn captures replay the conversation's mid-session effort changes on GPT-6 Codex models, keeping its cached prefix.
+- In Persistent mode, `/fork`, cut forks and `/tan` clones keep resending the controls the conversation was sent with, so their first request reuses its prompt cache.
+- Sessions no longer get renamed to "Rewrite scheduler webhook signatures" (or another example title from the title prompt) after a todo replan: a generated title that copies a prompt example is discarded and the current title kept.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
 
+- Toggle `/precise` mode (exclusive with `/plan`, `/vibe`, and `/goal`) to automatically continue turns when Jev detects cut corners, up to 3 corrections before marking the session done.
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Set `compat.uncachedInstructions: false` in `models.yml` for an OpenAI Responses proxy that rejects `developer` messages; GPT-6.2 and later then send system prompts in `instructions` ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
@@ -24,6 +80,7 @@
 
 ### Fixed
 
+- With `memory.backend: mnemopi`, `omp -p` and RPC prompts sent right after startup now carry auto-recalled memories, and `recall` in that first turn no longer reports an uninitialised backend ([#22729](https://github.com/can1357/oh-my-pi/issues/22729))
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
 - Returning to an idle session or subagent view no longer times its next run without a prompt from the earlier prompt.
