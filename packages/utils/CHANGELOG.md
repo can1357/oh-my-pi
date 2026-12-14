@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF`.
+- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.6.0] - 2026-12-12
 
