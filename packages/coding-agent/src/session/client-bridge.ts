@@ -91,7 +91,8 @@ export interface ClientBridge {
 		options: ClientBridgePermissionOption[],
 		/**
 		 * Aborts on a hard turn abort or when a user steer supersedes the dialog: the
-		 * implementation cancels the pending client dialog and resolves cancelled.
+		 * implementation cancels the pending client dialog and resolves cancelled. An
+		 * already-aborted signal resolves cancelled without opening a dialog.
 		 */
 		signal?: AbortSignal,
 	): Promise<ClientBridgePermissionOutcome>;

@@ -270,6 +270,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 		// An ACP card for a call the client never saw needs a terminal update once the call settles.
 		let finishCard: ((status: "completed" | "failed") => void) | undefined;
+		let failed = true;
 		try {
 			const result = await withToolApprovalScope(() =>
 				this.#execute(
@@ -285,10 +286,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					},
 				),
 			);
-			finishCard?.(result.isError ? "failed" : "completed");
-			return secrets ? (secrets.transformResult(result, this.tool.name) as typeof result) : result;
+			const delivered = secrets ? (secrets.transformResult(result, this.tool.name) as typeof result) : result;
+			failed = result.isError === true;
+			return delivered;
 		} catch (error) {
-			finishCard?.("failed");
 			if (!secrets) throw error;
 			const original = toError(error);
 			const message = secrets.sanitizeText(original.message);
@@ -306,6 +307,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			safe.name = name;
 			safe.stack = stack;
 			throw safe;
+		} finally {
+			finishCard?.(failed ? "failed" : "completed");
 		}
 	}
 

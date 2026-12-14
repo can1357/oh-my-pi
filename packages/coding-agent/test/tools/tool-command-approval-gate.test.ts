@@ -212,7 +212,7 @@ describe("ACP tool-command approval inside a bash run", () => {
 		return runner;
 	}
 
-	it("does not run an ACP-approved tool after its bash run is cancelled", async () => {
+	it("cancels the ACP permission dialog when its bash run is cancelled", async () => {
 		const manager = SessionManager.inMemory(root.path());
 		const executed: unknown[] = [];
 		const opened = Promise.withResolvers<void>();
