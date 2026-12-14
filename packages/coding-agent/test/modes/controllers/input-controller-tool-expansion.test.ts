@@ -24,7 +24,7 @@ describe("InputController tool output expansion", () => {
 });
 
 describe("InputController tool activity cycle", () => {
-	it("cycles detailed, concise and hidden, persisting each, rebuilding scrollback and folding tools", () => {
+	it("cycles detailed, concise, grouped and hidden, persisting each, rebuilding scrollback and folding tools", () => {
 		const settings = Settings.isolated();
 		const replayHistory = vi.fn();
 		const showStatus = vi.fn();
@@ -36,7 +36,7 @@ describe("InputController tool activity cycle", () => {
 		} as unknown as InteractiveModeContext;
 		const controller = new InputController(ctx);
 
-		for (const [index, mode] of (["concise", "hidden", "detailed"] as const).entries()) {
+		for (const [index, mode] of (["concise", "grouped", "hidden", "detailed"] as const).entries()) {
 			ctx.toolOutputExpanded = true;
 			controller.cycleToolActivity();
 			expect(ctx.toolActivity).toBe(mode);
