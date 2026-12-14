@@ -543,17 +543,22 @@ pub struct UnmergedEntry {
 pub struct MergeState {
 	/// Operation underway, in [`crate::git::GitRepo::operation_kind`]'s
 	/// vocabulary.
-	pub operation: Option<&'static str>,
+	pub operation:      Option<&'static str>,
 	/// Label of the side checked out (branch name, or a short id).
-	pub ours:      Option<String>,
+	pub ours:           Option<String>,
 	/// Label of the side being applied.
-	pub theirs:    Option<String>,
+	pub theirs:         Option<String>,
 	/// Rebase / cherry-pick / am progress.
-	pub applied:   Option<usize>,
+	pub applied:        Option<usize>,
 	/// Total commits of a sequenced operation.
-	pub total:     Option<usize>,
+	pub total:          Option<usize>,
 	/// Unmerged paths, sorted by path.
-	pub entries:   Vec<UnmergedEntry>,
+	pub entries:        Vec<UnmergedEntry>,
+	/// Unresolved paths whose names are not valid UTF-8. A name cannot be
+	/// carried faithfully as a string, so these are never in `entries` (no
+	/// request can address them, and none can reach another path's stages);
+	/// resolve them with git.
+	pub non_utf8_paths: usize,
 }
 
 /// Retention cap for one stage's content read.

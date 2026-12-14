@@ -8,11 +8,15 @@
 //! directory/file conflicts).
 
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, BTreeSet},
 	path::{Path, PathBuf},
 };
 
-use gix::{bstr::ByteSlice, index::entry::Stage};
+use gix::{
+	attrs::StateRef,
+	bstr::{BStr, ByteSlice},
+	index::entry::Stage,
+};
 
 use super::{GitRepo, open::load_index_or_empty};
 use crate::{
@@ -30,6 +34,19 @@ const MARKER_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8000;
 /// Cap on preview notes.
 const PREVIEW_NOTE_LIMIT: usize = 200;
+/// Width of git's conflict markers unless `conflict-marker-size` says
+/// otherwise.
+const DEFAULT_MARKER_SIZE: usize = 7;
+
+/// What the index holds above stage 0.
+#[derive(Default)]
+struct UnmergedIndex {
+	/// Paths with valid UTF-8 names, sorted, with their stages.
+	entries:  Vec<UnmergedEntry>,
+	/// Paths whose names are not valid UTF-8 (see
+	/// [`MergeState::non_utf8_paths`]).
+	non_utf8: usize,
+}
 
 impl GitRepo {
 	/// The unresolved paths of the operation in progress, with the operation,
@@ -38,7 +55,16 @@ impl GitRepo {
 		let operation = self.operation_kind()?;
 		let (ours, theirs) = self.merge_labels(operation);
 		let (applied, total) = self.merge_progress();
-		Ok(MergeState { operation, ours, theirs, applied, total, entries: self.unmerged_entries()? })
+		let unmerged = self.unmerged_index()?;
+		Ok(MergeState {
+			operation,
+			ours,
+			theirs,
+			applied,
+			total,
+			entries: unmerged.entries,
+			non_utf8_paths: unmerged.non_utf8,
+		})
 	}
 
 	/// One stage's content for `path` (`stage` 1 base, 2 ours, 3 theirs).
@@ -76,7 +102,9 @@ impl GitRepo {
 
 	/// Resolve unmerged paths: write the chosen side (or the worktree content,
 	/// or nothing) and stage each applied path. Requests for the same path keep
-	/// the last one.
+	/// the last one. A request names an unmerged path by its exact name; it is
+	/// refused when another index path, whose name is not valid UTF-8, displays
+	/// the same, because staging matches names by their display form.
 	pub fn merge_resolve(&self, requests: &[ResolveRequest]) -> Result<MergeResolveReport> {
 		let state = self.merge_state()?;
 		let entries: BTreeMap<&str, &UnmergedEntry> = state
@@ -90,8 +118,16 @@ impl GitRepo {
 		}
 		// Object and index work only: reftable repositories open here too.
 		let repo = self.gix_objects()?;
+		let index = load_index_or_empty(&repo, "git checkout")?;
+		let aliased = non_utf8_names(&index);
 		let root = self.root();
 		let mut filter = None;
+		// Marker widths are only read for the worktree choice, which checks them.
+		let mut marker_sizes = plan
+			.values()
+			.any(|choice| *choice == ResolveChoice::Worktree)
+			.then(|| MarkerSizes::new(&repo, &index))
+			.transpose()?;
 		let mut outcomes = Vec::with_capacity(plan.len());
 		let mut applied = Vec::new();
 		for (path, choice) in plan {
@@ -103,7 +139,23 @@ impl GitRepo {
 				});
 				continue;
 			};
-			if let Some(reason) = refusal(entry, choice, root)? {
+			if aliased.contains_key(path) {
+				outcomes.push(ResolveOutcome {
+					path:   path.to_owned(),
+					status: ResolveStatus::Refused,
+					reason: Some(
+						"another index path has a name that is not valid UTF-8 and displays like this \
+						 one — resolve it with git"
+							.to_owned(),
+					),
+				});
+				continue;
+			}
+			let marker_size = match (&mut marker_sizes, choice) {
+				(Some(sizes), ResolveChoice::Worktree) => sizes.of(path.as_bytes().as_bstr()),
+				_ => DEFAULT_MARKER_SIZE,
+			};
+			if let Some(reason) = refusal(entry, choice, root, marker_size)? {
 				outcomes.push(ResolveOutcome {
 					path:   path.to_owned(),
 					status: ResolveStatus::Refused,
@@ -150,8 +202,8 @@ impl GitRepo {
 					write_worktree_file(root, &full, bytes, executable(entry.stages[slot].as_ref()))?;
 				},
 				ResolveChoice::Rerere => {
-					// Recorded resolutions are applied by the merge:// handler, which
-					// has the rr-cache mapping; nothing to check out here.
+					// Recorded resolutions are applied by the merge:// handler,
+					// which has the rr-cache mapping; nothing to check out here.
 					outcomes.push(ResolveOutcome {
 						path:   path.to_owned(),
 						status: ResolveStatus::Refused,
@@ -190,43 +242,109 @@ impl GitRepo {
 				}
 			}
 		}
-		Ok(MergeResolveReport { remaining: self.unmerged_entries()?.len(), outcomes })
+		let left = self.unmerged_index()?;
+		Ok(MergeResolveReport { remaining: left.entries.len() + left.non_utf8, outcomes })
 	}
 
 	/// The conflicts merging `theirs` into `ours` (default `HEAD`) would
 	/// produce, without touching the checkout. An explicit `merge_base`
 	/// replays one commit's patch instead of merging whole histories (a rebase
 	/// step is `merge-base = commit^`).
+	///
+	/// A preview is a read, so it runs none of the repository's custom merge
+	/// drivers (`merge.<name>.driver` is a shell command): each is replaced by
+	/// a command that reports a conflict. A path such a driver would merge
+	/// therefore previews as conflicting when both sides changed it, and a
+	/// note says so.
 	pub fn merge_preview(
 		&self,
 		ours: Option<&str>,
 		theirs: &str,
 		merge_base: Option<&str>,
 	) -> Result<MergePreview> {
-		let mut args: Vec<String> = ["merge-tree", "--write-tree", "-z", "--messages"]
-			.iter()
-			.map(|arg| (*arg).to_owned())
-			.collect();
+		let drivers = self.custom_merge_drivers()?;
+		let mut args: Vec<String> = Vec::new();
+		for name in &drivers {
+			args.push("-c".to_owned());
+			args.push(format!("merge.{name}.driver=exit 1"));
+		}
+		args.extend(
+			["merge-tree", "--write-tree", "-z", "--messages"]
+				.iter()
+				.map(|arg| (*arg).to_owned()),
+		);
 		if let Some(base) = merge_base {
 			args.push(format!("--merge-base={base}"));
 		}
 		args.push(ours.unwrap_or("HEAD").to_owned());
 		args.push(theirs.to_owned());
 		let output = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
-		match output.exit_code {
-			0 => Ok(MergePreview { clean: true, tree: first_tree(&output.stdout), ..Default::default() }),
-			1 => parse_merge_tree(&output.stdout),
-			_ => Err(Error::Cli {
-				command:   format!("git {}", args.join(" ")),
-				exit_code: output.exit_code,
-				stdout:    output.stdout,
-				stderr:    output.stderr,
-			}),
+		let mut preview = match output.exit_code {
+			0 => MergePreview { clean: true, tree: first_tree(&output.stdout), ..Default::default() },
+			1 => parse_merge_tree(&output.stdout)?,
+			_ => {
+				return Err(Error::Cli {
+					command:   format!("git {}", args.join(" ")),
+					exit_code: output.exit_code,
+					stdout:    output.stdout,
+					stderr:    output.stderr,
+				});
+			},
+		};
+		if !drivers.is_empty() && !preview.clean {
+			preview.notes.push(format!(
+				"custom merge driver(s) {} are configured but were not run: a path one of them merges \
+				 previews as a conflict when both sides changed it",
+				drivers.join(", ")
+			));
 		}
+		Ok(preview)
+	}
+
+	/// Names of the custom merge drivers (`merge.<name>.*`) git's configuration
+	/// defines, read the way the `git merge-tree` of a preview reads it.
+	fn custom_merge_drivers(&self) -> Result<Vec<String>> {
+		let args = ["config", "--null", "--get-regexp", r"^merge\."]
+			.iter()
+			.map(|arg| (*arg).to_owned())
+			.collect::<Vec<_>>();
+		let output = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
+		match output.exit_code {
+			0 => {},
+			// No `merge.*` key is set at all.
+			1 => return Ok(Vec::new()),
+			_ => return output.into_checked(&args).map(|_| Vec::new()),
+		}
+		let mut names = BTreeSet::new();
+		for record in output.stdout.split('\0') {
+			let key = record.split('\n').next().unwrap_or_default();
+			// `merge.<name>.<variable>`: `merge.tool` and its kin name no driver.
+			let Some((name, _)) = key
+				.strip_prefix("merge.")
+				.and_then(|rest| rest.rsplit_once('.'))
+			else {
+				continue;
+			};
+			if name.is_empty() {
+				continue;
+			}
+			// `-c <key>=<value>` splits at the first `=`: a name holding one
+			// cannot be overridden, and an unrun driver must not be guessed at.
+			if name.contains('=') {
+				return Err(Error::backend(
+					"git merge-tree",
+					format!("custom merge driver '{name}' cannot be disabled for a preview"),
+				));
+			}
+			names.insert(name.to_owned());
+		}
+		Ok(names.into_iter().collect())
 	}
 
 	/// Files staged in an in-progress operation whose content still holds
-	/// conflict markers, with the block count of each.
+	/// conflict markers, with the block count of each. Markers are as wide as
+	/// the path's `conflict-marker-size` attribute makes them (7 by default).
+	/// A staged name that is not valid UTF-8 is reported by its display form.
 	pub fn merge_marker_hits(&self) -> Result<Vec<MarkerHit>> {
 		let Some(operation) = self.operation_kind()? else {
 			return Ok(Vec::new());
@@ -237,34 +355,51 @@ impl GitRepo {
 		let paths = self.changed_files(&DiffOptions { cached: true, ..DiffOptions::default() })?;
 		let repo = self.gix_objects()?;
 		let index = load_index_or_empty(&repo, "git ls-files")?;
+		let mut marker_sizes = MarkerSizes::new(&repo, &index)?;
+		let unnamed = non_utf8_names(&index);
 		let mut hits = Vec::new();
 		for path in paths {
-			let Some(entry) = index.entry_by_path(path.as_bytes().as_bstr()) else {
-				continue;
-			};
-			if entry.stage() != Stage::Unconflicted || entry.mode == gix::index::entry::Mode::COMMIT {
-				continue;
-			}
-			let Ok(object) = repo.find_object(entry.id) else {
-				continue;
-			};
-			let Ok(blob) = object.try_into_blob() else {
-				continue;
-			};
-			let data = blob.data.as_slice();
-			if data.len() > MARKER_SCAN_BYTES || is_binary(data) {
-				continue;
-			}
-			let blocks = count_conflict_markers(data);
-			if blocks > 0 {
-				hits.push(MarkerHit { path, blocks });
+			// The exact name first, then the names that merely display like it.
+			let aliases = unnamed.get(&path).map_or(&[][..], Vec::as_slice);
+			for name in std::iter::once(path.as_bytes().as_bstr()).chain(aliases.iter().copied()) {
+				let Some(entry) = index.entry_by_path(name) else {
+					continue;
+				};
+				if entry.stage() != Stage::Unconflicted || entry.mode == gix::index::entry::Mode::COMMIT
+				{
+					continue;
+				}
+				let Ok(object) = repo.find_object(entry.id) else {
+					continue;
+				};
+				let Ok(blob) = object.try_into_blob() else {
+					continue;
+				};
+				let data = blob.data.as_slice();
+				if data.len() > MARKER_SCAN_BYTES || is_binary(data) {
+					continue;
+				}
+				let blocks = count_conflict_markers(data, marker_sizes.of(name));
+				if blocks > 0 {
+					hits.push(MarkerHit { path: path.clone(), blocks });
+				}
 			}
 		}
 		Ok(hits)
 	}
 
-	/// Every path the index holds above stage 0, sorted by path.
+	/// Every path with a valid UTF-8 name the index holds above stage 0,
+	/// sorted by path. Paths whose names are not valid UTF-8 are not here (see
+	/// [`MergeState::non_utf8_paths`]).
 	pub fn unmerged_entries(&self) -> Result<Vec<UnmergedEntry>> {
+		Ok(self.unmerged_index()?.entries)
+	}
+
+	/// The unmerged paths of the index, by their exact names: entries group by
+	/// the raw bytes of the path, so a name that is not valid UTF-8 can never
+	/// share an entry (or the stages) of a path whose lossy display form is
+	/// the same.
+	fn unmerged_index(&self) -> Result<UnmergedIndex> {
 		if self.is_reftable() {
 			let args = ["ls-files", "--stage", "-z"].map(str::to_owned).to_vec();
 			let output = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?
@@ -273,13 +408,23 @@ impl GitRepo {
 		}
 		let repo = self.gix_objects()?;
 		let index = load_index_or_empty(&repo, "git ls-files --unmerged")?;
-		let mut entries: Vec<UnmergedEntry> = Vec::new();
+		let mut found = UnmergedIndex::default();
+		// The raw name of the last path that is not valid UTF-8: its stages
+		// are consecutive and count as one path.
+		let mut last_unnamed: Option<&BStr> = None;
 		for entry in index.entries() {
 			let stage = entry.stage();
 			if stage == Stage::Unconflicted {
 				continue;
 			}
-			let path = entry.path(&index).to_str_lossy().into_owned();
+			let raw = entry.path(&index);
+			let Ok(path) = raw.to_str() else {
+				if last_unnamed != Some(raw) {
+					found.non_utf8 += 1;
+					last_unnamed = Some(raw);
+				}
+				continue;
+			};
 			let slot = match stage {
 				Stage::Base => 0,
 				Stage::Ours => 1,
@@ -290,19 +435,23 @@ impl GitRepo {
 				id:   entry.id.to_hex().to_string(),
 				mode: format!("{:o}", entry.mode.bits()),
 			};
-			match entries.last_mut() {
+			match found.entries.last_mut() {
 				Some(last) if last.path == path => last.stages[slot] = Some(stage_entry),
 				_ => {
 					let mut stages = [None, None, None];
 					stages[slot] = Some(stage_entry);
-					entries.push(UnmergedEntry { path, kind: UnmergedKind::Content, stages });
+					found.entries.push(UnmergedEntry {
+						path: path.to_owned(),
+						kind: UnmergedKind::Content,
+						stages,
+					});
 				},
 			}
 		}
-		for entry in &mut entries {
+		for entry in &mut found.entries {
 			entry.kind = kind_of(&entry.stages);
 		}
-		Ok(entries)
+		Ok(found)
 	}
 
 	/// Labels of the checked-out side and the side being applied, best-effort.
@@ -474,11 +623,13 @@ fn kind_of(stages: &[Option<UnmergedStage>; 3]) -> UnmergedKind {
 	}
 }
 
-/// Why `choice` does not apply to `entry`, if it does not.
+/// Why `choice` does not apply to `entry`, if it does not. `marker_size` is
+/// the width of the conflict markers `entry`'s worktree file would carry.
 fn refusal(
 	entry: &UnmergedEntry,
 	choice: ResolveChoice,
 	root: &std::path::Path,
+	marker_size: usize,
 ) -> Result<Option<String>> {
 	match choice {
 		choice @ (ResolveChoice::Ours | ResolveChoice::Theirs | ResolveChoice::Base) => {
@@ -503,9 +654,9 @@ fn refusal(
 			}
 			Ok(None)
 		},
-		ResolveChoice::Rerere => Ok(Some(
-			"@rerere is resolved by merge:// from git's recorded resolutions".to_owned(),
-		)),
+		ResolveChoice::Rerere => {
+			Ok(Some("@rerere is resolved by merge:// from git's recorded resolutions".to_owned()))
+		},
 		ResolveChoice::Worktree => {
 			let full = root.join(&entry.path);
 			match std::fs::metadata(&full) {
@@ -518,10 +669,15 @@ fn refusal(
 					Ok(Some(format!("{} is not a regular file in the worktree", entry.path)))
 				},
 				Ok(_) => {
-					let blocks = count_conflict_markers(&std::fs::read(&full)?);
+					let blocks = count_conflict_markers(&std::fs::read(&full)?, marker_size);
 					Ok((blocks > 0).then(|| {
+						let width = if marker_size == DEFAULT_MARKER_SIZE {
+							String::new()
+						} else {
+							format!(" ({marker_size}-character markers: conflict-marker-size)")
+						};
 						format!(
-							"{blocks} conflict block(s) remain in {} — resolve them first",
+							"{blocks} conflict block(s) remain in {}{width} — resolve them first",
 							entry.path
 						)
 					}))
@@ -552,6 +708,9 @@ fn parse_merge_tree(stdout: &str) -> Result<MergePreview> {
 	let mut stages: BTreeMap<String, [Option<UnmergedStage>; 3]> = BTreeMap::new();
 	let mut notes = Vec::new();
 	let mut seen_notes = std::collections::BTreeSet::new();
+	// Names git printed with a replacement character: the lossy decode may
+	// have made them equal, so they are counted, never listed or merged.
+	let mut unnamed: BTreeSet<&str> = BTreeSet::new();
 	let mut idx = 1; // token 0 is the tree id
 	while idx < tokens.len() {
 		let info = tokens[idx];
@@ -573,6 +732,10 @@ fn parse_merge_tree(stdout: &str) -> Result<MergePreview> {
 			continue;
 		};
 		if !(1..=3).contains(&stage) {
+			continue;
+		}
+		if path.contains(char::REPLACEMENT_CHARACTER) {
+			unnamed.insert(path);
 			continue;
 		}
 		stages.entry(path.to_owned()).or_insert([None, None, None])[stage - 1] =
@@ -603,6 +766,12 @@ fn parse_merge_tree(stdout: &str) -> Result<MergePreview> {
 			notes.push(note);
 		}
 	}
+	if !unnamed.is_empty() {
+		notes.push(format!(
+			"{} conflicting path(s) have names that are not valid UTF-8 and are not listed",
+			unnamed.len()
+		));
+	}
 	let entries = stages
 		.into_iter()
 		.map(|(path, stages)| UnmergedEntry { path, kind: kind_of(&stages), stages })
@@ -616,9 +785,13 @@ fn first_tree(stdout: &str) -> Option<String> {
 	(tree.len() == 40 && tree.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| tree.to_owned())
 }
 
-/// Unmerged entries from `git ls-files --stage -z` output.
-fn unmerged_from_ls_files(stdout: &str) -> Vec<UnmergedEntry> {
-	let mut entries: Vec<UnmergedEntry> = Vec::new();
+/// Unmerged entries from `git ls-files --stage -z` output. The output was
+/// decoded lossily, so a replacement character may stand for bytes that are
+/// not UTF-8: such a name cannot be told from a valid one, and is counted,
+/// not listed.
+fn unmerged_from_ls_files(stdout: &str) -> UnmergedIndex {
+	let mut found = UnmergedIndex::default();
+	let mut last_unnamed: Option<&str> = None;
 	for record in stdout.split('\0').filter(|record| !record.is_empty()) {
 		// "<mode> <id> <stage>\t<path>"
 		let Some((info, path)) = record.split_once('\t') else {
@@ -634,13 +807,20 @@ fn unmerged_from_ls_files(stdout: &str) -> Vec<UnmergedEntry> {
 		if !(1..=3).contains(&stage) {
 			continue;
 		}
+		if path.contains(char::REPLACEMENT_CHARACTER) {
+			if last_unnamed != Some(path) {
+				found.non_utf8 += 1;
+				last_unnamed = Some(path);
+			}
+			continue;
+		}
 		let stage_entry = UnmergedStage { id: id.to_owned(), mode: mode.to_owned() };
-		match entries.last_mut() {
+		match found.entries.last_mut() {
 			Some(last) if last.path == path => last.stages[stage - 1] = Some(stage_entry),
 			_ => {
 				let mut stages = [None, None, None];
 				stages[stage - 1] = Some(stage_entry);
-				entries.push(UnmergedEntry {
+				found.entries.push(UnmergedEntry {
 					path: path.to_owned(),
 					kind: UnmergedKind::Content,
 					stages,
@@ -648,25 +828,25 @@ fn unmerged_from_ls_files(stdout: &str) -> Vec<UnmergedEntry> {
 			},
 		}
 	}
-	for entry in &mut entries {
+	for entry in &mut found.entries {
 		entry.kind = kind_of(&entry.stages);
 	}
-	entries
+	found
 }
 
 /// Count strict conflict-marker blocks: a column-0 opener, an optional base
-/// section, a separator, and a closer. Mirrors the TypeScript scanner in
-/// `packages/coding-agent/src/tools/conflict-detect.ts`. Only the default
-/// seven-character markers are recognized: `.gitattributes`
-/// `conflict-marker-size` can widen them per path, and those blocks are not
-/// counted (the inventory then reports no markers while the file still holds
-/// them).
-pub fn count_conflict_markers(bytes: &[u8]) -> usize {
-	const OURS: &[u8] = b"<<<<<<<";
-	const BASE: &[u8] = b"|||||||";
-	const THEIRS: &[u8] = b">>>>>>>";
-	let marker = |line: &[u8], prefix: &[u8]| {
-		line.starts_with(prefix) && (line.len() == prefix.len() || line[prefix.len()] == b' ')
+/// section, a separator, and a closer, each `size` characters wide (git's
+/// `conflict-marker-size`; see [`MarkerSizes`]). Mirrors the TypeScript scanner
+/// in `packages/coding-agent/src/tools/conflict-detect.ts`, which only knows
+/// the default width.
+pub fn count_conflict_markers(bytes: &[u8], size: usize) -> usize {
+	let size = size.max(1);
+	// `size` repeats of `symbol`, then the end of the line or a space and a
+	// label.
+	let marker = |line: &[u8], symbol: u8| {
+		line.len() >= size
+			&& line[..size].iter().all(|byte| *byte == symbol)
+			&& (line.len() == size || line[size] == b' ')
 	};
 	#[derive(Clone, Copy, PartialEq)]
 	enum Phase {
@@ -680,7 +860,7 @@ pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 	let mut blocks = 0;
 	for raw in bytes.split(|byte| *byte == b'\n') {
 		let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-		if marker(line, OURS) {
+		if marker(line, b'<') {
 			phase = Phase::Ours;
 			separator = false;
 			continue;
@@ -688,7 +868,7 @@ pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 		if phase == Phase::Idle {
 			continue;
 		}
-		if marker(line, BASE) {
+		if marker(line, b'|') {
 			phase = if phase == Phase::Ours {
 				Phase::Base
 			} else {
@@ -696,7 +876,7 @@ pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 			};
 			continue;
 		}
-		if line == b"=======" {
+		if line.len() == size && line.iter().all(|byte| *byte == b'=') {
 			if phase == Phase::Ours || phase == Phase::Base {
 				phase = Phase::Theirs;
 				separator = true;
@@ -705,7 +885,7 @@ pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 			}
 			continue;
 		}
-		if marker(line, THEIRS) {
+		if marker(line, b'>') {
 			if phase == Phase::Theirs && separator {
 				blocks += 1;
 			}
@@ -714,6 +894,79 @@ pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 		}
 	}
 	blocks
+}
+
+/// The width of conflict markers per path: the `conflict-marker-size`
+/// attribute of the repository's `.gitattributes` files (the worktree's, else
+/// the index's) and the other attribute files git reads, as git writes them.
+struct MarkerSizes<'repo> {
+	stack:    gix::AttributeStack<'repo>,
+	selected: gix::attrs::search::Outcome,
+}
+
+impl<'repo> MarkerSizes<'repo> {
+	fn new(repo: &'repo gix::Repository, index: &gix::index::State) -> Result<Self> {
+		let source = gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping;
+		let stack = repo
+			.attributes_only(index, source)
+			.map_err(|err| Error::backend("git check-attr", err))?;
+		let selected = stack.selected_attribute_matches(["conflict-marker-size"]);
+		Ok(Self { stack, selected })
+	}
+
+	/// The marker width git uses for `path`: the attribute's value when it is a
+	/// positive integer, [`DEFAULT_MARKER_SIZE`] otherwise.
+	fn of(&mut self, path: &BStr) -> usize {
+		let Ok(platform) = self.stack.at_entry(path, None) else {
+			return DEFAULT_MARKER_SIZE;
+		};
+		platform.matching_attributes(&mut self.selected);
+		self
+			.selected
+			.iter_selected()
+			.find_map(|found| match found.assignment.state {
+				StateRef::Value(value) => positive_int(value.as_bstr()),
+				_ => None,
+			})
+			.unwrap_or(DEFAULT_MARKER_SIZE)
+	}
+}
+
+/// A positive integer the way git reads `conflict-marker-size` (`atoi`):
+/// leading blanks, an optional sign, digits. Zero, a negative number and text
+/// are no value.
+fn positive_int(text: &[u8]) -> Option<usize> {
+	let text = text.trim_start();
+	let digits = text.strip_prefix(b"+").unwrap_or(text);
+	let end = digits
+		.iter()
+		.position(|byte| !byte.is_ascii_digit())
+		.unwrap_or(digits.len());
+	digits[..end]
+		.iter()
+		.try_fold(0usize, |value, digit| {
+			value
+				.checked_mul(10)?
+				.checked_add(usize::from(digit - b'0'))
+		})
+		.filter(|value| *value > 0)
+}
+
+/// The index paths whose names are not valid UTF-8, by the lossy display form
+/// the rest of this crate names paths with. A request for a path that
+/// displays the same would reach them too.
+fn non_utf8_names(index: &gix::index::State) -> BTreeMap<String, Vec<&BStr>> {
+	let mut names: BTreeMap<String, Vec<&BStr>> = BTreeMap::new();
+	for entry in index.entries() {
+		let raw = entry.path(index);
+		if raw.to_str().is_err() {
+			let same = names.entry(raw.to_str_lossy().into_owned()).or_default();
+			if !same.contains(&raw) {
+				same.push(raw);
+			}
+		}
+	}
+	names
 }
 
 /// Whether `bytes` look binary: a NUL in the first [`BINARY_SNIFF_BYTES`].
@@ -753,7 +1006,11 @@ fn short_file(git_dir: &std::path::Path, marker: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-	use std::{path::Path, process::Command};
+	use std::{
+		io::Write as _,
+		path::Path,
+		process::{Command, Stdio},
+	};
 
 	use tempfile::TempDir;
 
@@ -1063,7 +1320,13 @@ mod tests {
 		assert_eq!(preview.entries[0].kind, UnmergedKind::Content);
 		// A content conflict is described by its stages, so it is no note.
 		assert!(preview.notes.is_empty(), "{:?}", preview.notes);
-		assert_eq!(repo.merge_preview(Some("main"), "topic", None).unwrap().entries, preview.entries);
+		assert_eq!(
+			repo
+				.merge_preview(Some("main"), "topic", None)
+				.unwrap()
+				.entries,
+			preview.entries
+		);
 
 		// A rename/delete conflict has no stage list to describe it: it must
 		// surface as a note, not as silently misclassified entries.
@@ -1079,7 +1342,12 @@ mod tests {
 		std::fs::write(dir.join("other.txt"), "other\n").unwrap();
 		git(dir, &["add", "other.txt"]);
 		git(dir, &["commit", "-qm", "clean"]);
-		assert!(repo.merge_preview(Some("main"), "clean", None).unwrap().clean);
+		assert!(
+			repo
+				.merge_preview(Some("main"), "clean", None)
+				.unwrap()
+				.clean
+		);
 	}
 
 	#[test]
@@ -1103,20 +1371,309 @@ mod tests {
 
 	#[test]
 	fn marker_counter_is_strict() {
-		assert_eq!(count_conflict_markers(b"a\n"), 0);
-		assert_eq!(count_conflict_markers(b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n"), 1);
+		let count = |text: &[u8]| count_conflict_markers(text, DEFAULT_MARKER_SIZE);
+		assert_eq!(count(b"a\n"), 0);
+		assert_eq!(count(b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n"), 1);
+		assert_eq!(count(b"<<<<<<< a\nx\n||||||| base\nz\n=======\ny\n>>>>>>> b\n"), 1);
+		assert_eq!(count(b"<<<<<<< a\nx\n=======\ny\n>>>>>> b\n"), 0);
+		assert_eq!(count(b" <<<<<<< a\nx\n=======\ny\n>>>>>>> b\n"), 0);
+		assert_eq!(count(b"<<<<<<< a\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\n"), 1);
 		assert_eq!(
-			count_conflict_markers(b"<<<<<<< a\nx\n||||||| base\nz\n=======\ny\n>>>>>>> b\n"),
-			1
-		);
-		assert_eq!(count_conflict_markers(b"<<<<<<< a\nx\n=======\ny\n>>>>>> b\n"), 0);
-		assert_eq!(count_conflict_markers(b" <<<<<<< a\nx\n=======\ny\n>>>>>>> b\n"), 0);
-		assert_eq!(count_conflict_markers(b"<<<<<<< a\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\n"), 1);
-		assert_eq!(
-			count_conflict_markers(
-				b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n<<<<<<< c\nz\n=======\nw\n>>>>>>> d\n"
-			),
+			count(b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n<<<<<<< c\nz\n=======\nw\n>>>>>>> d\n"),
 			2
 		);
+	}
+
+	/// A block of `size`-wide markers, as git writes it for a path whose
+	/// `conflict-marker-size` is `size`.
+	fn block_of(size: usize) -> Vec<u8> {
+		format!("{} a\nx\n{}\ny\n{} b\n", "<".repeat(size), "=".repeat(size), ">".repeat(size))
+			.into_bytes()
+	}
+
+	#[test]
+	fn marker_counter_reads_the_configured_width() {
+		assert_eq!(count_conflict_markers(&block_of(10), 10), 1);
+		assert_eq!(count_conflict_markers(&block_of(3), 3), 1);
+		// Only the configured width marks a block: a wider opener is no marker of
+		// the default width, and a default block is ordinary text at width 10.
+		assert_eq!(count_conflict_markers(&block_of(10), DEFAULT_MARKER_SIZE), 0);
+		assert_eq!(count_conflict_markers(&block_of(DEFAULT_MARKER_SIZE), 10), 0);
+		assert_eq!(count_conflict_markers(&block_of(3), DEFAULT_MARKER_SIZE), 0);
+	}
+
+	#[test]
+	fn marker_size_values_read_like_git() {
+		for (text, expected) in [
+			("10", Some(10)),
+			("+4", Some(4)),
+			("  12abc", Some(12)),
+			("0", None),
+			("-3", None),
+			("wide", None),
+			("", None),
+		] {
+			assert_eq!(positive_int(text.as_bytes()), expected, "{text:?}");
+		}
+	}
+
+	#[test]
+	fn worktree_resolution_honors_conflict_marker_size() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		// git writes 10-wide markers into this path, which a default-width scan
+		// would not see.
+		std::fs::write(dir.join(".gitattributes"), "wide.txt conflict-marker-size=10\n").unwrap();
+		std::fs::write(dir.join("wide.txt"), "one\ntwo\nthree\n").unwrap();
+		git(dir, &["add", "."]);
+		git(dir, &["commit", "-qm", "wide"]);
+		conflicted_merge(&temp, "wide.txt", "one\nmain\nthree\n", "one\ntopic\nthree\n");
+		let marked = std::fs::read_to_string(dir.join("wide.txt")).unwrap();
+		assert!(marked.contains(&"<".repeat(10)), "git ignored the attribute: {marked}");
+
+		let request = [ResolveRequest { path: "wide.txt".into(), choice: ResolveChoice::Worktree }];
+		let report = repo.merge_resolve(&request).unwrap();
+		assert_eq!(report.outcomes[0].status, ResolveStatus::Refused);
+		let reason = report.outcomes[0].reason.as_deref().unwrap();
+		assert!(
+			reason.contains("1 conflict block(s) remain") && reason.contains("10-character"),
+			"{reason}"
+		);
+		assert_eq!(report.remaining, 1);
+
+		std::fs::write(dir.join("wide.txt"), "one\nboth\nthree\n").unwrap();
+		let report = repo.merge_resolve(&request).unwrap();
+		assert_eq!(report.outcomes[0].status, ResolveStatus::Resolved);
+		assert_eq!(report.remaining, 0);
+	}
+
+	#[test]
+	fn staged_marker_scan_honors_conflict_marker_size() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		std::fs::write(dir.join(".gitattributes"), "wide.txt conflict-marker-size=10\n").unwrap();
+		std::fs::write(dir.join("wide.txt"), "one\ntwo\nthree\n").unwrap();
+		git(dir, &["add", "."]);
+		git(dir, &["commit", "-qm", "wide"]);
+		conflicted_merge(&temp, "base.txt", "one\nmain\nthree\n", "one\ntopic\nthree\n");
+		let narrow = block_of(DEFAULT_MARKER_SIZE);
+
+		std::fs::write(dir.join("wide.txt"), block_of(10)).unwrap();
+		std::fs::write(dir.join("plain.txt"), &narrow).unwrap();
+		git(dir, &["add", "wide.txt", "plain.txt"]);
+		let hits: Vec<(String, usize)> = repo
+			.merge_marker_hits()
+			.unwrap()
+			.into_iter()
+			.map(|hit| (hit.path, hit.blocks))
+			.collect();
+		assert_eq!(hits, [("plain.txt".to_owned(), 1), ("wide.txt".to_owned(), 1)]);
+
+		// A default-width block under a wider attribute is ordinary text.
+		std::fs::write(dir.join("wide.txt"), &narrow).unwrap();
+		git(dir, &["add", "wide.txt"]);
+		let hits: Vec<String> = repo
+			.merge_marker_hits()
+			.unwrap()
+			.into_iter()
+			.map(|hit| hit.path)
+			.collect();
+		assert_eq!(hits, ["plain.txt"]);
+	}
+
+	/// Store `content` as a blob and return its id.
+	fn blob(dir: &Path, content: &str) -> String {
+		let mut child = Command::new("git")
+			.arg("-C")
+			.arg(dir)
+			.args(["hash-object", "-w", "--stdin"])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(content.as_bytes())
+			.unwrap();
+		let output = child.wait_with_output().unwrap();
+		assert!(output.status.success());
+		String::from_utf8(output.stdout).unwrap().trim().to_owned()
+	}
+
+	/// Make `name` (raw bytes, valid UTF-8 or not) an unmerged index path with
+	/// one blob per stage, without touching the worktree.
+	fn unmerge(dir: &Path, name: &[u8], blobs: &[String; 3]) {
+		let mut input = Vec::new();
+		for (stage, id) in blobs.iter().enumerate() {
+			input.extend_from_slice(format!("100644 {id} {}\t", stage + 1).as_bytes());
+			input.extend_from_slice(name);
+			input.push(b'\n');
+		}
+		let mut child = Command::new("git")
+			.arg("-C")
+			.arg(dir)
+			.args(["update-index", "--index-info"])
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child.stdin.take().unwrap().write_all(&input).unwrap();
+		assert!(child.wait().unwrap().success());
+	}
+
+	#[test]
+	fn names_that_are_not_utf8_never_share_or_reach_another_paths_stages() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		// `a\u{FFFD}` is valid UTF-8; `a\xFF` is not, and displays the same.
+		let twin = "a\u{FFFD}";
+		let stages = |label: &str| {
+			["base", "ours", "theirs"].map(|side| blob(dir, &format!("{label} {side}\n")))
+		};
+		let (twin_blobs, raw_blobs, ok_blobs) = (stages("twin"), stages("raw"), stages("ok"));
+		unmerge(dir, twin.as_bytes(), &twin_blobs);
+		unmerge(dir, b"a\xFF", &raw_blobs);
+		unmerge(dir, b"ok.txt", &ok_blobs);
+
+		let state = repo.merge_state().unwrap();
+		assert_eq!(state.non_utf8_paths, 1);
+		let listed: Vec<&str> = state
+			.entries
+			.iter()
+			.map(|entry| entry.path.as_str())
+			.collect();
+		assert_eq!(listed, [twin, "ok.txt"]);
+		// Each listed path carries its own stages, not the lookalike's.
+		let ids = |entry: &UnmergedEntry| entry.stages.clone().map(|stage| stage.unwrap().id);
+		assert_eq!(ids(&state.entries[0]), twin_blobs);
+		assert_eq!(ids(&state.entries[1]), ok_blobs);
+
+		let report = repo
+			.merge_resolve(&[
+				ResolveRequest { path: twin.into(), choice: ResolveChoice::Ours },
+				ResolveRequest { path: "ok.txt".into(), choice: ResolveChoice::Theirs },
+			])
+			.unwrap();
+		let outcome = |path: &str| {
+			report
+				.outcomes
+				.iter()
+				.find(|outcome| outcome.path == path)
+				.unwrap()
+		};
+		assert_eq!(outcome(twin).status, ResolveStatus::Refused);
+		assert!(
+			outcome(twin)
+				.reason
+				.as_deref()
+				.unwrap()
+				.contains("not valid UTF-8")
+		);
+		assert_eq!(outcome("ok.txt").status, ResolveStatus::Resolved);
+		// The lookalike and the raw name are both still unresolved, and the raw
+		// name's stages were not touched.
+		assert_eq!(report.remaining, 2);
+		let unmerged = Command::new("git")
+			.arg("-C")
+			.arg(dir)
+			.args(["ls-files", "-u", "-z"])
+			.output()
+			.unwrap()
+			.stdout;
+		let raw_ids: Vec<&[u8]> = unmerged
+			.split(|byte| *byte == 0)
+			.filter(|record| record.ends_with(b"\ta\xFF"))
+			.collect();
+		assert_eq!(raw_ids.len(), 3);
+		for (record, id) in raw_ids.iter().zip(&raw_blobs) {
+			assert!(
+				record
+					.windows(id.len())
+					.any(|window| window == id.as_bytes())
+			);
+		}
+	}
+
+	#[test]
+	fn preview_never_runs_a_custom_merge_driver() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		std::fs::write(dir.join(".gitattributes"), "*.txt merge=custom\n").unwrap();
+		git(dir, &["add", "."]);
+		git(dir, &["commit", "-qm", "attributes"]);
+		git(dir, &["config", "merge.custom.driver", "touch driver-ran.flag; exit 0"]);
+		git(dir, &["checkout", "-q", "-b", "topic"]);
+		std::fs::write(dir.join("base.txt"), "one\ntopic\nthree\n").unwrap();
+		git(dir, &["commit", "-qam", "topic"]);
+		git(dir, &["checkout", "-q", "main"]);
+		std::fs::write(dir.join("base.txt"), "one\nmain\nthree\n").unwrap();
+		git(dir, &["commit", "-qam", "main"]);
+
+		// git itself would run the driver: the premise of the guard below.
+		git(dir, &["merge-tree", "--write-tree", "HEAD", "topic"]);
+		assert!(dir.join("driver-ran.flag").exists());
+		std::fs::remove_file(dir.join("driver-ran.flag")).unwrap();
+
+		let preview = repo.merge_preview(None, "topic", None).unwrap();
+		assert!(!dir.join("driver-ran.flag").exists(), "the preview ran the merge driver");
+		assert!(!preview.clean);
+		assert_eq!(preview.entries.len(), 1);
+		assert_eq!(preview.entries[0].path, "base.txt");
+		assert!(
+			preview
+				.notes
+				.iter()
+				.any(|note| note
+					.contains("custom merge driver(s) custom are configured but were not run")),
+			"{:?}",
+			preview.notes
+		);
+	}
+
+	#[test]
+	fn preview_lists_only_names_it_can_tell_apart() {
+		let id = "0123456789012345678901234567890123456789";
+		let stages = |path: &str| {
+			(1..=3)
+				.map(|stage| format!("100644 {id} {stage}\t{path}\0"))
+				.collect::<Vec<_>>()
+				.concat()
+		};
+		let stdout =
+			format!("{id}\0{}{}{}\0", stages("ok.txt"), stages("a\u{FFFD}"), stages("b\u{FFFD}"));
+		let preview = parse_merge_tree(&stdout).unwrap();
+		let listed: Vec<&str> = preview
+			.entries
+			.iter()
+			.map(|entry| entry.path.as_str())
+			.collect();
+		assert_eq!(listed, ["ok.txt"]);
+		assert_eq!(preview.notes, [
+			"2 conflicting path(s) have names that are not valid UTF-8 and are not listed"
+		]);
+	}
+
+	#[test]
+	fn ls_files_fallback_never_lists_a_lossy_name() {
+		let id = "0123456789012345678901234567890123456789";
+		let record = |stage: usize, path: &str| format!("100644 {id} {stage}\t{path}\0");
+		let stdout = [
+			record(0, "clean.txt"),
+			record(1, "ok.txt"),
+			record(2, "ok.txt"),
+			record(3, "ok.txt"),
+			record(1, "a\u{FFFD}"),
+			record(3, "a\u{FFFD}"),
+		]
+		.concat();
+		let found = unmerged_from_ls_files(&stdout);
+		let listed: Vec<&str> = found
+			.entries
+			.iter()
+			.map(|entry| entry.path.as_str())
+			.collect();
+		assert_eq!(listed, ["ok.txt"]);
+		assert_eq!(found.non_utf8, 1);
 	}
 }

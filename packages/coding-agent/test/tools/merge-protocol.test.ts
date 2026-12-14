@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { addUnmergedPath } from "../helpers/unmerged-index";
 
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content
@@ -34,9 +35,9 @@ async function runGit(cwd: string, ...args: string[]): Promise<string> {
 	return stdout.trimEnd();
 }
 
-/** A configured empty repository on `main`. */
-async function initRepo(): Promise<string> {
-	const root = path.join(tempDir, "repo");
+/** A configured empty repository on `main`, in the `name` directory of the test's temp dir. */
+async function initRepo(name = "repo"): Promise<string> {
+	const root = path.join(tempDir, name);
 	await fs.mkdir(root, { recursive: true });
 	await runGit(root, "init", "-q", "-b", "main");
 	await runGit(root, "config", "user.name", "Test");
@@ -67,14 +68,15 @@ interface MergeTools {
 	session: ToolSession;
 }
 
-/** Read/write tools of a session working in `root`. */
-async function toolsFor(root: string) {
+/** Read/write tools of a session working in `root`; `activeRepoRoot` is the child checkout it selected, if any. */
+async function toolsFor(root: string, activeRepoRoot?: string) {
 	const session = {
 		cwd: root,
 		hasUI: false,
 		enableLsp: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
+		getActiveRepoRoot: () => activeRepoRoot,
 		settings: Settings.isolated(),
 	} as unknown as ToolSession;
 	const [readTool, writeTool] = await createTools(session, ["read", "write"]);
@@ -94,8 +96,8 @@ async function toolsFor(root: string) {
  * both add `both.txt`; a diff3 merge of `topic` into `main` conflicts on all
  * five paths without committing.
  */
-async function conflictedRepo(): Promise<{ root: string } & MergeTools> {
-	const root = await initRepo();
+async function conflictedRepo(name = "repo"): Promise<{ root: string } & MergeTools> {
+	const root = await initRepo(name);
 	await commitFiles(root, "base", {
 		"shared.txt": "a\nb\nc\n",
 		"imports.kt": "import a.Base\n",
@@ -349,5 +351,133 @@ describe("merge:// extensions", () => {
 		await runGit(root, "checkout", "-q", "-b", "clean", "main");
 		await commitFiles(root, "clean", { "other.txt": "other\n" });
 		expect(await read("merge://preview/main..clean")).toContain("is clean — no conflicts");
+	});
+});
+
+describe("merge:// target selection", () => {
+	it("reads and writes the checkout the session selected, never the one its cwd holds", async () => {
+		const selected = await conflictedRepo("selected");
+		// One path fewer to resolve here, so a read of the other checkout shows.
+		await runGit(selected.root, "add", "gone.txt");
+		const held = await conflictedRepo("held");
+		const heldIndex = await runGit(held.root, "ls-files", "-s");
+		const { read, write } = await toolsFor(held.root, selected.root);
+
+		expect(await read("merge://")).toContain("Unresolved: 5 path(s)");
+		const written = await write("merge://", "both.txt: @theirs");
+		expect(written).toContain("Resolved 1 path(s): @theirs");
+		expect(written).toContain("4 unmerged path(s) left in this merge.");
+		expect(await Bun.file(path.join(selected.root, "both.txt")).text()).toBe("topic\n");
+		expect(await runGit(held.root, "ls-files", "-s")).toBe(heldIndex);
+		expect(await Bun.file(path.join(held.root, "both.txt")).text()).toContain("<<<<<<<");
+	});
+
+	it("refuses writes that name anything but the inventory or the commit message", async () => {
+		const { root, write } = await conflictedRepo();
+		const index = await runGit(root, "ls-files", "-s");
+		for (const target of ["merge://shared.txt", "merge://shared.txt/ours", "merge://preview/topic"]) {
+			await expect(write(target, "shared.txt: @ours")).rejects.toThrow(
+				"merge:// writes address the whole inventory",
+			);
+		}
+		expect(await runGit(root, "ls-files", "-s")).toBe(index);
+		expect(await Bun.file(path.join(root, "shared.txt")).text()).toContain("<<<<<<<");
+	});
+});
+
+describe("merge:// registration limits", () => {
+	it("tells a file past the scan cap from one whose blocks are too large to register", async () => {
+		const root = await initRepo();
+		// 10240 lines of exactly 1 KiB fill the 10 MiB scan cap, so the block after them is never scanned.
+		const filler = `${"a".repeat(1023)}\n`.repeat(10_240);
+		const bulk = "x".repeat(700 * 1024);
+		const files = (tail: string, middle: string) => ({
+			"huge.txt": `${filler}${tail}\n`,
+			"wide.txt": `head\n${middle}\ntail\n`,
+		});
+		await commitFiles(root, "base", files("tail", "mid"));
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", files("tail-topic", `${bulk}-topic`));
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", files("tail-main", `${bulk}-main`));
+		await runGit(root, "merge", "--no-commit", "topic").catch(() => "");
+		const { read } = await toolsFor(root);
+
+		const text = await read("merge://");
+		expect(text).toContain("huge.txt  (no blocks registered: over the scan cap)");
+		expect(text).toContain("wide.txt  (no blocks registered: blocks too large to register)");
+	}, 60_000);
+});
+
+describe("merge:// unresolved paths it cannot address", () => {
+	/** `caf` + 0xE9 + `.txt`: Latin-1, so not valid UTF-8. */
+	const lossy = Buffer.from("caf\u00E9.txt", "latin1");
+	const NOT_UTF8 = "1 unresolved path(s) have names that are not valid UTF-8, so merge:// cannot address them.";
+
+	it("lists them apart from what it resolves and never calls the operation resolved while they remain", async () => {
+		const { root, read, write } = await conflictedRepo();
+		await addUnmergedPath(root, lossy);
+
+		const inventory = await read("merge://");
+		expect(inventory).toContain("Unresolved: 6 path(s)");
+		expect(inventory).toContain(NOT_UTF8);
+
+		const written = await write(
+			"merge://",
+			[
+				"shared.txt: @ours",
+				"both.txt: @theirs",
+				"gone.txt: @ours",
+				"*.kt: @union",
+				"*.toml: @union",
+				"src/deep/nested.txt: @ours",
+			].join("\n"),
+		);
+		expect(written).toContain(NOT_UTF8);
+		expect(written).not.toContain("are resolved");
+		const after = await read("merge://");
+		expect(after).toContain(NOT_UTF8);
+		expect(after).not.toContain("are resolved");
+	});
+
+	it("has nothing to resolve by name when only such paths remain", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "a.txt": "a\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { "b.txt": "b\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await runGit(root, "merge", "--no-commit", "--no-ff", "topic");
+		await addUnmergedPath(root, lossy);
+		const { read, write } = await toolsFor(root);
+
+		const inventory = await read("merge://");
+		expect(inventory).toContain("Merge in progress");
+		expect(inventory).toContain(NOT_UTF8);
+		expect(inventory).not.toContain("are resolved");
+		await expect(write("merge://", "a.txt: @ours")).rejects.toThrow("merge:// has no path it can resolve.");
+	});
+});
+
+describe("merge://preview", () => {
+	it("never runs the repository's custom merge drivers, and says so", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "shared.txt": "a\nb\nc\n", ".gitattributes": "*.txt merge=custom\n" });
+		await runGit(root, "config", "merge.custom.driver", "touch driver-ran.flag; exit 0");
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { "shared.txt": "a\nb-topic\nc\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "shared.txt": "a\nb-main\nc\n" });
+
+		// git itself runs the driver: the premise of the assertions below.
+		await runGit(root, "merge-tree", "--write-tree", "HEAD", "topic");
+		const flag = path.join(root, "driver-ran.flag");
+		expect(await Bun.file(flag).exists()).toBe(true);
+		await fs.rm(flag);
+
+		const { read } = await toolsFor(root);
+		const preview = await read("merge://preview/topic");
+		expect(await Bun.file(flag).exists()).toBe(false);
+		expect(preview).toContain("1 path(s) would conflict");
+		expect(preview).toContain("custom merge driver(s) custom are configured but were not run");
 	});
 });

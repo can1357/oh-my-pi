@@ -9,6 +9,7 @@ import {
 	type ConflictReplacement,
 	classifyConflict,
 	expandContentTokens,
+	formatConflictSummary,
 	formatConflictWarning,
 	parseConflictUri,
 	recoverConflictUriPrefix,
@@ -228,6 +229,42 @@ describe("formatConflictWarning", () => {
 	])("shows only the distinct base body: %s", (base, preview) => {
 		const warning = formatConflictWarning([{ ...entry(threeWay), baseLines: [base] }]);
 		expect(warning).toContain(`=== base${preview}>>> theirs`);
+	});
+});
+
+describe("formatConflictSummary", () => {
+	it("names both sides, the base label and the block kind, then indexes one row per block", () => {
+		const summary = formatConflictSummary(
+			[
+				{ ...entry(threeWay), unmerged: "add-add" },
+				{ ...entry(twoWay, 20), id: 2 },
+			],
+			{ displayPath: "a.ts" },
+		);
+		expect(summary).toContain("2 unresolved conflicts in a.ts");
+		expect(summary).toContain("- ours = HEAD");
+		expect(summary).toContain("- theirs = feature");
+		expect(summary).toContain("- base = ancestor");
+		expect(summary).toContain("- kind = both sides added the file");
+		expect(summary).toMatch(/#1\s+L1-7\s+\(3-way\)/);
+		expect(summary).toMatch(/#2\s+L20-24$/m);
+		// An index, not the blocks: no section bodies.
+		expect(summary).not.toContain("=== base");
+	});
+
+	it("lists no base for a two-way listing", () => {
+		expect(formatConflictSummary([entry()], { displayPath: "a.ts" })).not.toContain("- base =");
+	});
+
+	it("opens with the bulk write and shares its token guidance with the per-block warning", () => {
+		const entries = [entry()];
+		const summary = formatConflictSummary(entries, { displayPath: "a.ts" });
+		const warning = formatConflictWarning(entries);
+		expect(summary).toContain('NOTICE: Bulk-resolve with `write({ path: "conflict://*", content })`');
+		expect(warning).toContain("NOTICE: Inspect a block by reading `conflict://<N>`");
+		const tokens = "`content` shorthand: a line that is exactly `@ours` / `@theirs` / `@base` / `@union` / `@both`";
+		expect(summary).toContain(tokens);
+		expect(warning).toContain(tokens);
 	});
 });
 

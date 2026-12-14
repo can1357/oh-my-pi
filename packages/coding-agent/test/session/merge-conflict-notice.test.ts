@@ -13,6 +13,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MergeConflictWatcher } from "@oh-my-pi/pi-coding-agent/session/merge-conflict-notice";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { addUnmergedPath } from "../helpers/unmerged-index";
 
 let tempDir: string;
 
@@ -80,6 +81,20 @@ describe("MergeConflictWatcher", () => {
 		await git(root, "commit", "-qam", "main2");
 		await gitCode(root, "merge", "topic2");
 		expect(await watcher.check()).toContain("read merge://");
+	});
+
+	it("announces unresolved paths merge:// cannot address without sending the agent to merge://", async () => {
+		const root = await conflictedRepo();
+		await gitCode(root, "merge", "topic");
+		await Bun.write(path.join(root, "shared.txt"), "resolved\n");
+		await git(root, "add", "shared.txt");
+		// Every path merge:// can name is resolved; one it cannot name (not valid UTF-8) is not.
+		await addUnmergedPath(root, Buffer.from("caf\u00E9.txt", "latin1"));
+
+		const notice = await new MergeConflictWatcher(() => root).check();
+		expect(notice).toContain("A merge is in progress with 1 unresolved path(s)");
+		expect(notice).toContain("have names that are not valid UTF-8");
+		expect(notice).not.toContain("read merge://");
 	});
 
 	it("stays silent outside a repository", async () => {

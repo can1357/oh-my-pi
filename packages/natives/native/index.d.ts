@@ -6017,6 +6017,11 @@ export interface VcsMergeState {
   applied?: number
   total?: number
   entries: Array<VcsUnmergedEntry>
+  /**
+   * Unresolved paths whose names are not valid UTF-8: never in `entries`,
+   * and not addressable by name; resolve them with git.
+   */
+  nonUtf8Paths: number
 }
 
 /** Per-file line counts. */

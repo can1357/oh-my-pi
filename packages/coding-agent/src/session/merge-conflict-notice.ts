@@ -49,7 +49,8 @@ export class MergeConflictWatcher {
 		if (stamp === this.#stamp) return undefined;
 		this.#stamp = stamp;
 		const state = await repo.mergeState(signal);
-		if (state.entries.length === 0) {
+		const unresolved = state.entries.length + state.nonUtf8Paths;
+		if (unresolved === 0) {
 			this.#announced = undefined;
 			return undefined;
 		}
@@ -61,6 +62,7 @@ export class MergeConflictWatcher {
 			state.applied ?? "",
 			state.total ?? "",
 			...state.entries.map(entry => `${entry.path}:${entry.kind}`),
+			state.nonUtf8Paths,
 		].join("\u0000");
 		if (identity === this.#announced) return undefined;
 		this.#announced = identity;
@@ -72,7 +74,9 @@ export class MergeConflictWatcher {
 		return prompt
 			.render(mergeConflictsNoticeTemplate, {
 				operation: describeOperation(state.operation),
-				count: state.entries.length,
+				count: unresolved,
+				listed: state.entries.length > 0,
+				nonUtf8Paths: state.nonUtf8Paths,
 				kinds: kindsSummary(kinds),
 				ours: state.ours,
 				theirs: state.theirs,

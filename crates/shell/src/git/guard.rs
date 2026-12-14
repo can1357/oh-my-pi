@@ -149,21 +149,20 @@ impl Review {
 		}
 	}
 
+	/// Whether `args` run a subcommand that can finish an in-progress
+	/// operation: `commit`, or `merge`, `rebase`, `cherry-pick`, `revert` or
+	/// `am` with `--continue`. Reads no repository, so it is cheap to ask.
+	pub fn finishes_operation(args: &[String]) -> bool {
+		Invocation::parse(args).is_some_and(|invocation| invocation.finishes_operation())
+	}
+
 	/// A note for a command that would finish an in-progress operation while
 	/// staged files still hold conflict markers, if there is one to print.
 	/// Advisory only: marker-like lines in files that legitimately contain
 	/// them must stay committable. Blocks on repository I/O.
 	pub fn leftover_markers(cwd: &Path, args: &[String]) -> Option<String> {
 		let invocation = Invocation::parse(args)?;
-		let continues = match invocation.sub {
-			Sub::Commit => true,
-			Sub::Merge | Sub::Rebase | Sub::CherryPick | Sub::Revert | Sub::Am => {
-				let scanned = scan(invocation.sub, invocation.args);
-				Flags::of(invocation.sub, &scanned).on("continue")
-			},
-			_ => return None,
-		};
-		if !continues {
+		if !invocation.finishes_operation() {
 			return None;
 		}
 		let dir = invocation
@@ -1046,6 +1045,18 @@ impl<'a> Invocation<'a> {
 		}
 		None
 	}
+
+	/// Whether the subcommand can finish an operation in progress (see
+	/// [`Review::finishes_operation`]).
+	fn finishes_operation(&self) -> bool {
+		match self.sub {
+			Sub::Commit => true,
+			Sub::Merge | Sub::Rebase | Sub::CherryPick | Sub::Revert | Sub::Am => {
+				Flags::of(self.sub, &scan(self.sub, self.args)).on("continue")
+			},
+			_ => false,
+		}
+	}
 }
 
 /// One subcommand argument, read the way git's parse-options reads it.
@@ -1666,6 +1677,43 @@ mod tests {
 		// command.
 		let hint = own_checkout_hint(Some("ovnfs=dev"));
 		assert!(hint.contains("('ovnfs=dev' new --name <name>)"), "{hint}");
+	}
+
+	/// The note's repository read is only worth making for a subcommand that
+	/// can finish an operation: a path or a flag named like one is not.
+	#[test]
+	fn finishing_an_operation_is_read_from_the_subcommand() {
+		let finishes = |line: &str| {
+			Review::finishes_operation(
+				&line
+					.split_whitespace()
+					.map(str::to_owned)
+					.collect::<Vec<_>>(),
+			)
+		};
+		for line in [
+			"commit -m done",
+			"-C sub commit",
+			"-c core.editor=true commit",
+			"merge --continue",
+			"rebase --continue",
+			"cherry-pick --continue",
+			"revert --continue",
+			"am --continue",
+		] {
+			assert!(finishes(line), "{line}");
+		}
+		for line in [
+			"merge topic",
+			"rebase main",
+			"add merge",
+			"log --grep commit",
+			"checkout commit",
+			"diff -- merge",
+			"status",
+		] {
+			assert!(!finishes(line), "{line}");
+		}
 	}
 	#[test]
 	fn reads_arguments_as_git_does() {

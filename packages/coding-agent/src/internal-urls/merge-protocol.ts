@@ -34,7 +34,12 @@ import {
 	type ResolveChoice,
 	type UnmergedKind,
 } from "../tools/conflict-region";
-import { parseMergeDirectives, registerUnmergedConflicts, resolveWithUnion } from "../tools/merge-conflicts";
+import {
+	parseMergeDirectives,
+	type RegisteredPath,
+	registerUnmergedConflicts,
+	resolveWithUnion,
+} from "../tools/merge-conflicts";
 import { ToolError } from "../tools/tool-errors";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { withRepoLock } from "../utils/repo-lock";
@@ -54,10 +59,14 @@ import type {
 
 /** The unresolved paths of the checkout `context` addresses, or an error. */
 function requireRepo(context: ResolveContext | WriteContext | undefined): { repo: VcsGitRepo; cwd: string } {
-	// The session's cwd is where both read and write actually run: reads may
-	// carry an activeRepoRoot, writes never do, and a path resolved in one
-	// checkout must never be mutated in another.
-	const cwd = context?.session?.cwd ?? resolveCwd(context);
+	// Reads and writes select the checkout the same way: the session's
+	// selected child checkout (`activeRepoRoot`, carried by both contexts)
+	// when it has one, else the caller's cwd. Resolving a path a read listed
+	// from another checkout would mutate the wrong repository, and the
+	// returned `cwd` is the checkout opened, so the repo lock keys on the
+	// repository actually being mutated. Sessionless callers (completions)
+	// fall through to `resolveCwd`.
+	const cwd = context?.activeRepoRoot ?? context?.session?.getActiveRepoRoot?.() ?? resolveCwd(context);
 	const repo = vcs.git(cwd);
 	if (!repo) {
 		throw new Error(`merge:// requires a git repository (not found from '${cwd}')`);
@@ -119,17 +128,25 @@ function summaryParts(counts: ReadonlyMap<UnmergedKind, number>): string[] {
 	return parts;
 }
 
+/** The line naming unresolved paths `merge://` cannot address: their names are not valid UTF-8. */
+function nonUtf8Note(count: number): string {
+	return `${count} unresolved path(s) have names that are not valid UTF-8, so merge:// cannot address them. List them with \`git diff --name-only --diff-filter=U\` and resolve them with git.`;
+}
+
+/** One listed unresolved path and, when `merge://` registered its blocks, what it registered. */
+interface InventoryRow {
+	path: string;
+	kind: UnmergedKind;
+	registered?: RegisteredPath;
+}
+
 /** A row's registered block count, `0` when it has none. */
-function registeredBlocks(row: { registered?: unknown }): number {
-	const registered = row.registered as { blocks: number | null } | undefined;
-	return registered?.blocks ?? 0;
+function registeredBlocks(row: InventoryRow): number {
+	return row.registered?.blocks ?? 0;
 }
 
 /** One grouped listing of unresolved paths; content/add-add rows first. */
-function groupLines(
-	rows: ReadonlyArray<{ path: string; kind: UnmergedKind; registered?: unknown }>,
-	withIds: boolean,
-): string[] {
+function groupLines(rows: ReadonlyArray<InventoryRow>, withIds: boolean): string[] {
 	const lines: string[] = [];
 	for (const kind of ["content", "add-add"] as const) {
 		const group = rows.filter(row => row.kind === kind);
@@ -171,10 +188,8 @@ function modifyDeleteLines(rows: ReadonlyArray<{ path: string; kind: UnmergedKin
 	return lines;
 }
 
-function rowLines(row: { path: string; registered?: unknown }, withIds: boolean): string {
-	const registered = row.registered as
-		| { blocks: number | null; firstId?: number; lastId?: number; overCap?: boolean }
-		| undefined;
+function rowLines(row: InventoryRow, withIds: boolean): string {
+	const { registered } = row;
 	if (!withIds || !registered) return `  ${row.path}`;
 	if (registered.blocks === null) {
 		return `  ${row.path}  (no blocks registered: ${registered.overCap ? "over the scan cap" : "blocks too large to register"})`;
@@ -198,7 +213,7 @@ async function inventoryText(
 ): Promise<string> {
 	const lines: string[] = [];
 	const operation = describeOperation(state.operation);
-	if (state.entries.length === 0) {
+	if (state.entries.length === 0 && state.nonUtf8Paths === 0) {
 		if (!state.operation) {
 			return "No merge, rebase, cherry-pick, revert or git am is in progress. Preview a merge before running it: merge://preview/<branch>.";
 		}
@@ -236,21 +251,27 @@ async function inventoryText(
 				: "") +
 			".",
 	);
-	lines.push(`Unresolved: ${state.entries.length} path(s) — ${summaryParts(kindCounts(state.entries)).join(", ")}`);
+	if (state.entries.length > 0) {
+		const summary = summaryParts(kindCounts(state.entries)).join(", ");
+		lines.push(`Unresolved: ${state.entries.length} path(s)${summary ? ` — ${summary}` : ""}`);
+	}
+	if (state.nonUtf8Paths > 0) lines.push(nonUtf8Note(state.nonUtf8Paths));
 	const command = continueCommand(state.operation);
-	lines.push(
-		'Resolve blocks with `conflict://<N>` writes, whole paths with `write({ path: "merge://", content: "<path or glob>: @ours|@theirs|@delete|@worktree|@union" })`; when nothing remains run the continue command named below.',
-	);
+	if (state.entries.length > 0) {
+		lines.push(
+			'Resolve blocks with `conflict://<N>` writes, whole paths with `write({ path: "merge://", content: "<path or glob>: @ours|@theirs|@delete|@worktree|@union" })`; when nothing remains run the continue command named below.',
+		);
+	}
 	const registered = session
 		? await registerUnmergedConflicts(session, repo.info().repoRoot, state.entries, signal)
 		: [];
 	const byPath = new Map(registered.map(row => [row.path, row]));
-	const rows = state.entries.map(entry => ({
+	const rows: InventoryRow[] = state.entries.map(entry => ({
 		path: entry.path,
 		kind: entry.kind as UnmergedKind,
 		registered: byPath.get(entry.path),
 	}));
-	lines.push("", ...groupLines(rows, true));
+	if (rows.length > 0) lines.push("", ...groupLines(rows, true));
 	if (command) {
 		lines.push(`When nothing remains, run \`${command}\` (undo: \`git ${state.operation} --abort\`).`);
 	}
@@ -625,7 +646,11 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		const session = context?.session;
 		const state = await repo.mergeState(signal);
 		if (state.entries.length === 0) {
-			throw new ToolError("merge:// has nothing to resolve — no path is unresolved in this checkout.");
+			throw new ToolError(
+				state.nonUtf8Paths > 0
+					? `merge:// has no path it can resolve. ${nonUtf8Note(state.nonUtf8Paths)}`
+					: "merge:// has nothing to resolve — no path is unresolved in this checkout.",
+			);
 		}
 		const kinds = new Map(state.entries.map(entry => [entry.path, entry.kind as UnmergedKind]));
 		const plan = parseMergeDirectives(content, kinds);
@@ -635,7 +660,7 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		const failures: Array<{ path: string; reason: string }> = [];
 		const requests: Array<{ path: string; choice: Exclude<ResolveChoice, "union"> }> = [];
 		await withRepoLock(
-			session?.cwd ?? cwd,
+			cwd,
 			async () => {
 				for (const directive of plan) {
 					if (directive.choice === "union" || directive.choice === "rerere") {
@@ -645,7 +670,7 @@ export class MergeProtocolHandler implements ProtocolHandler {
 								await resolveWithUnion(
 									session ?? ({ cwd } as ToolSession),
 									absolutePath,
-									formatPathRelativeToCwd(absolutePath, cwd),
+									formatPathRelativeToCwd(absolutePath, session?.cwd ?? cwd),
 									signal,
 								);
 							} else {
@@ -697,15 +722,18 @@ export class MergeProtocolHandler implements ProtocolHandler {
 			for (const failure of failures) lines.push(`  ${failure.path}: ${failure.reason}`);
 		}
 		const operation = describeOperation(state.operation);
-		if (remaining.entries.length === 0) {
+		if (remaining.entries.length > 0) {
+			lines.push(`${remaining.entries.length} unmerged path(s) left in this ${operation}.`);
+		}
+		if (remaining.nonUtf8Paths > 0) {
+			lines.push(nonUtf8Note(remaining.nonUtf8Paths));
+		} else if (remaining.entries.length === 0) {
 			const command = continueCommand(state.operation);
 			lines.push(
 				command
 					? `All paths of this ${operation} are resolved — continue with \`${command}\`.`
 					: "All paths are resolved; no git operation is waiting.",
 			);
-		} else {
-			lines.push(`${remaining.entries.length} unmerged path(s) left in this ${operation}.`);
 		}
 		return {
 			content: [{ type: "text", text: lines.join("\n") }],

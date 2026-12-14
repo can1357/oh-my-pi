@@ -48,6 +48,8 @@ export interface RegisteredPath {
 	lastId?: number;
 	/** The file has at least one `content` block with no base section. */
 	noBase?: boolean;
+	/** The scan hit its byte cap: none of the file's blocks are registered, and `blocks` is `null`. */
+	overCap?: boolean;
 }
 
 /**
@@ -55,9 +57,9 @@ export interface RegisteredPath {
  * blocks in the session's history, so `conflict://<N>` can resolve them.
  * Registration follows block-count-descending, path-ascending order, so ids
  * ascend in the order the inventory displays. Files whose scan hit its byte
- * cap or whose blocks are larger than
- * [`MAX_REGISTERED_REGION_BYTES`]{@link MAX_REGISTERED_REGION_BYTES} count
- * their blocks but register none.
+ * cap (`overCap`) or whose blocks are larger than
+ * [`MAX_REGISTERED_REGION_BYTES`]{@link MAX_REGISTERED_REGION_BYTES} register
+ * none and report `blocks: null`; they still sort by the blocks counted.
  */
 export async function registerUnmergedConflicts(
 	session: ToolSession,
@@ -83,9 +85,8 @@ export async function registerUnmergedConflicts(
 			0,
 		);
 	const rows = prepared.map(({ entry, absolutePath, scan }) => {
-		const unregistrable =
-			scan.truncatedAtLine !== undefined ||
-			scan.blocks.some(block => regionBytes(block) > MAX_REGISTERED_REGION_BYTES);
+		const overCap = scan.truncatedAtLine !== undefined;
+		const unregistrable = overCap || scan.blocks.some(block => regionBytes(block) > MAX_REGISTERED_REGION_BYTES);
 		return {
 			path: entry.path,
 			absolutePath,
@@ -93,6 +94,7 @@ export async function registerUnmergedConflicts(
 			blocks: scan.blocks.length,
 			scan,
 			unregistrable,
+			overCap,
 		};
 	});
 	rows.sort((a, b) => b.blocks - a.blocks || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -104,7 +106,10 @@ export async function registerUnmergedConflicts(
 			kind: row.kind,
 			blocks: row.blocks,
 		};
-		if (row.blocks === 0 || row.unregistrable) return { ...registered, blocks: row.unregistrable ? null : 0 };
+		if (row.unregistrable) {
+			return { ...registered, blocks: null, ...(row.overCap ? { overCap: true } : {}) };
+		}
+		if (row.blocks === 0) return registered;
 		const ids: number[] = [];
 		for (const block of row.scan.blocks) {
 			const entry = history.register({

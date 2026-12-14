@@ -22,8 +22,9 @@ import { diffLines } from "@oh-my-pi/pi-natives";
 
 import type { ToolSession } from "./index";
 import { getToolConversationState } from "./tool-state";
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { ToolError } from "./tool-errors";
+import conflictGuidanceTemplate from "../prompts/tools/conflict-guidance.md" with { type: "text" };
 
 const OURS_PREFIX = "<<<<<<<";
 const BASE_PREFIX = "|||||||";
@@ -802,6 +803,15 @@ export function unionLines(ours: readonly string[], theirs: readonly string[]): 
 const PREVIEW_SIDE_LINES = 6;
 
 /**
+ * How to inspect and resolve registered blocks, and the `content` shorthand
+ * tokens, as one block of text. `summary` selects the lead sentence of the
+ * `:conflicts` index; everything else is shared with the per-block warning.
+ */
+function conflictGuidance(summary: boolean): string {
+	return prompt.render(conflictGuidanceTemplate, { summary }).trim();
+}
+
+/**
  * Build a compact diff-style footer describing the conflicts registered
  * during a read. Designed to be appended after the file content.
  *
@@ -867,18 +877,7 @@ export function formatConflictWarning(
 	if (anyBase) out.push(`- base = ${baseLabel ?? "(no label)"}`);
 	const kind = entries.find(e => e.unmerged && e.unmerged !== "content")?.unmerged;
 	if (kind) out.push(`- kind = ${describeKind(kind)}`);
-	out.push(
-		'NOTICE: Inspect a block by reading `conflict://<N>` (add `/ours` / `/theirs` / `/base` to render a single side). Resolve with `write({ path: "conflict://<N>", content })`, or bulk-resolve every registered conflict with `write({ path: "conflict://*", content })`. Writes replace ONLY the marker block (markers + all sides) — never repeat the lines before/after it; they stay in place.',
-	);
-	out.push(
-		'`content` shorthand: a line that is exactly `@ours` / `@theirs` / `@base` / `@union` / `@both` expands to that recorded section. `@union` = ours and theirs merged line by line, lines common to both kept once (imports, registry/table appends); `@both` = raw concatenation, ours-then-theirs with no separator — only for additive conflicts where each side adds something different; NEVER for competing edits of the same lines (pick a side or write the combined text). Lines that are not a token pass through verbatim, so `"// keep both\\n@ours\\n@theirs"` literally writes the comment, then ours, then theirs.',
-	);
-	out.push(
-		'Per-id bulk: `write({ path: "conflict://*", content: "1: @ours\\n2: @theirs\\n…" })` resolves each listed id with that side in ONE call — the cheapest way through many pick-one conflicts; unlisted ids stay registered.',
-	);
-	out.push(
-		"Resolve each block faithfully: keep one side (`@ours`/`@theirs`), or combine them when both intents apply — never invent content beyond the recorded sides, and never stack both sides of competing edits. Resolve several conflicts in a single turn by issuing multiple `write` calls at once; ids stay valid as earlier blocks are resolved.",
-	);
+	out.push(conflictGuidance(false));
 
 	for (const entry of entries) {
 		const range = entry.startLine === entry.endLine ? `L${entry.startLine}` : `L${entry.startLine}-${entry.endLine}`;
@@ -938,12 +937,7 @@ export function formatConflictSummary(
 	if (anyBase) lines.push(`- base = ${baseLabel ?? "(no label)"}`);
 	const unmerged = entries.find(e => e.unmerged && e.unmerged !== "content")?.unmerged;
 	if (unmerged) lines.push(`- kind = ${describeKind(unmerged)}`);
-	lines.push(
-		'NOTICE: Bulk-resolve with `write({ path: "conflict://*", content })`, or address a single block with `write({ path: "conflict://<N>", content })`. Inspect a block by reading `conflict://<N>` (add `/ours` / `/theirs` / `/base` for a single side).',
-	);
-	lines.push(
-		'`content` shorthand: `@ours` / `@theirs` / `@base` / `@union` / `@both` lines expand to the recorded sections; `@union` = ours and theirs merged line by line, lines common to both kept once (imports, registry/table appends); `@both` = raw concatenation, ours-then-theirs (additive conflicts only — never for competing edits of the same lines). Per-id bulk: content of `<id>: @side` lines (e.g. "1: @ours\\n2: @theirs") resolves each listed id in one call. Non-token lines pass through verbatim. Writes replace ONLY the marker block — never repeat the surrounding lines. Keep one side or combine faithfully; never invent content beyond the recorded sides.',
-	);
+	lines.push(conflictGuidance(true));
 	lines.push("");
 	const idWidth = String(entries[entries.length - 1]?.id ?? 1).length;
 	for (const entry of entries) {

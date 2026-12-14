@@ -689,9 +689,9 @@ export class InternalUrlFilesystem {
 
 	/** Handler write context: the session's, cancelled by the run's signal, under the command's tool call. */
 	#writeContext(): WriteContext {
-		const { cwd, signal, localProtocolOptions, session } = this.#context;
+		const { cwd, activeRepoRoot, signal, localProtocolOptions, session } = this.#context;
 		const toolCall = this.#toolCallId === undefined ? undefined : { id: this.#toolCallId };
-		return { cwd, signal, localProtocolOptions, session, toolCall };
+		return { cwd, activeRepoRoot, signal, localProtocolOptions, session, toolCall };
 	}
 
 	/**

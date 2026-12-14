@@ -244,12 +244,15 @@ pub struct VcsUnmergedEntry {
 #[napi(object)]
 pub struct VcsMergeState {
 	/// Operation kind, or `unmerged-index` for conflicts without state files.
-	pub operation: Option<String>,
-	pub ours:      Option<String>,
-	pub theirs:    Option<String>,
-	pub applied:   Option<u32>,
-	pub total:     Option<u32>,
-	pub entries:   Vec<VcsUnmergedEntry>,
+	pub operation:      Option<String>,
+	pub ours:           Option<String>,
+	pub theirs:         Option<String>,
+	pub applied:        Option<u32>,
+	pub total:          Option<u32>,
+	pub entries:        Vec<VcsUnmergedEntry>,
+	/// Unresolved paths whose names are not valid UTF-8: never in `entries`,
+	/// and not addressable by name; resolve them with git.
+	pub non_utf8_paths: u32,
 }
 /// A stage's content, bounded.
 #[napi(object)]
@@ -580,12 +583,13 @@ impl From<core::UnmergedEntry> for VcsUnmergedEntry {
 impl From<core::MergeState> for VcsMergeState {
 	fn from(v: core::MergeState) -> Self {
 		Self {
-			operation: v.operation.map(str::to_owned),
-			ours:      v.ours,
-			theirs:    v.theirs,
-			applied:   v.applied.map(|count| count as u32),
-			total:     v.total.map(|count| count as u32),
-			entries:   v.entries.into_iter().map(Into::into).collect(),
+			operation:      v.operation.map(str::to_owned),
+			ours:           v.ours,
+			theirs:         v.theirs,
+			applied:        v.applied.map(|count| count as u32),
+			total:          v.total.map(|count| count as u32),
+			entries:        v.entries.into_iter().map(Into::into).collect(),
+			non_utf8_paths: v.non_utf8_paths as u32,
 		}
 	}
 }
@@ -1882,7 +1886,8 @@ impl VcsGitRepo {
 		signal: Option<Unknown>,
 	) -> Promise<VcsMergePreview> {
 		blocking("vcs.mergePreview", self.inner.clone(), signal, move |r| {
-			r.merge_preview(ours.as_deref(), &theirs, merge_base.as_deref()).map(Into::into)
+			r.merge_preview(ours.as_deref(), &theirs, merge_base.as_deref())
+				.map(Into::into)
 		})
 	}
 
