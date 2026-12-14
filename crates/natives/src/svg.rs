@@ -17,6 +17,9 @@ use resvg::{
 
 use crate::task;
 
+mod fallback;
+pub(crate) mod fonts;
+
 const MAX_RENDER_PIXELS: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn system_font_db() -> &'static Arc<Database> {
@@ -164,7 +167,7 @@ fn rasterize_svg_sync(
 	// <image href="…"> reference. Embedded data URLs retain the default
 	// resolver.
 	options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-	let tree = usvg::Tree::from_data(input, &options)
+	let tree = fallback::parse(input, &mut options)
 		.map_err(|error| napi::Error::from_reason(format!("Failed to parse SVG: {error}")))?;
 	let source = tree.size();
 	let fit = (max_width_px as f32 / source.width())
