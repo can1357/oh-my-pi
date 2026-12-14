@@ -1071,6 +1071,44 @@ describe("OpenAI responses history payload", () => {
 		]);
 	});
 
+	it("fits whitespace-padded function calls into the replay limit without changing values or orphaning results", () => {
+		const callId = "call_padded";
+		const value = String.raw`{"value":"a  \"b\\",`;
+		const number = '"n":9007199254740993}';
+		const argumentsText = `\r\n${value}${" ".repeat(1_048_576)}\n\t${number}\r`;
+		const input = responsesInput(gpt5Mini, {
+			messages: [
+				nativeTurn([
+					{ type: "function_call", id: "fc_padded", call_id: callId, name: "lookup", arguments: argumentsText },
+					{ type: "function_call_output", call_id: callId, output: "72F" },
+				]),
+			],
+		});
+
+		expect(findItem(input, "function_call")).toMatchObject({ call_id: callId, arguments: value + number });
+		expect(findItem(input, "function_call_output")).toMatchObject({ call_id: callId, output: "72F" });
+	});
+
+	it("does not truncate a function argument whose value alone exceeds the replay limit", () => {
+		const argumentsText = `{"value":"${" ".repeat(1_048_576)}end"}`;
+		const input = responsesInput(gpt5Mini, {
+			messages: [
+				nativeTurn([
+					{
+						type: "function_call",
+						id: "fc_large",
+						call_id: "call_large",
+						name: "lookup",
+						arguments: argumentsText,
+					},
+					{ type: "function_call_output", call_id: "call_large", output: "72F" },
+				]),
+			],
+		});
+
+		expect(findItem(input, "function_call")?.arguments).toBe(argumentsText);
+	});
+
 	it("strips output-only replay metadata while echoing opaque call_id values verbatim", async () => {
 		const messageId = `item_${"copilot/message+opaque=".repeat(8)}`;
 		const callId = `googleai-ts1:${"function-signature.".repeat(12)}`;

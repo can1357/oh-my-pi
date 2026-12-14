@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI Responses replay rejecting tool calls padded with oversized JSON whitespace. Whitespace inside argument values and paired tool results are preserved ([#22900](https://github.com/can1357/oh-my-pi/issues/22900)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

@@ -625,10 +625,40 @@ interface FunctionCallReplayItem extends Record<string, unknown> {
 	[kReplayArguments]?: { raw: unknown; replay: string };
 }
 
+const RESPONSES_FUNCTION_ARGUMENTS_LIMIT = 1_048_576;
+
+/** Strip whitespace outside strings in validated JSON without re-encoding numbers or escapes. */
+function compactResponsesFunctionArguments(raw: string): string {
+	let compact = "";
+	let start = 0;
+	let inString = false;
+	for (let index = 0; index < raw.length; index++) {
+		switch (raw[index]) {
+			case '"':
+				inString = !inString;
+				break;
+			case "\\":
+				// In valid JSON a backslash can only occur inside a string.
+				index++;
+				break;
+			case " ":
+			case "\n":
+			case "\r":
+			case "\t":
+				if (!inString) {
+					if (start < index) compact += raw.slice(start, index);
+					start = index + 1;
+				}
+				break;
+		}
+	}
+	return start === 0 ? raw : compact + raw.slice(start);
+}
+
 /**
- * `arguments` to replay for a native `function_call`: the stored string when it
- * parses, `{}` when absent/blank, else the bounded `{__parseError, __rawJson}`
- * diagnostic the transcript (and the cold replay path) already carries.
+ * `arguments` to replay for a native `function_call`: valid JSON (without
+ * insignificant whitespace if over the wire limit), `{}` when absent/blank,
+ * else the bounded `{__parseError, __rawJson}` diagnostic already in the transcript.
  *
  * Unparsable text (stream cut off mid-JSON) 400s the whole request, but dropping
  * the call orphans its recorded tool result into an assistant note that can end
@@ -642,7 +672,7 @@ function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
 	if (typeof raw === "string" && raw.trim().length > 0) {
 		try {
 			JSON.parse(raw);
-			replay = raw;
+			replay = raw.length > RESPONSES_FUNCTION_ARGUMENTS_LIMIT ? compactResponsesFunctionArguments(raw) : raw;
 		} catch (error) {
 			replay = JSON.stringify(invalidToolCallArguments(raw, error));
 		}
