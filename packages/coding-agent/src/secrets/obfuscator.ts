@@ -213,14 +213,6 @@ const NON_ASCII_RE = /[^\x00-\x7F]/;
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
 
-/**
- * Shortest dropped prefix that can spell part of a known secret for
- * `#prefixSpellsKnownSecretPart`. Below this, a prefix is too short to carry
- * meaningful secret material; at or above it, only a known friendly label
- * (see `#isKnownFriendlyPrefix`) exempts the prefix.
- */
-const PREFIX_SPELLING_MIN_LEN = 4;
-
 /** Distinct shared-values contents remembered at once; see `#sharedEpoch`. */
 const MAX_SHARED_EPOCHS = 64;
 
@@ -1316,14 +1308,18 @@ export class SecretObfuscator {
 	// containing a whole known secret, so a forged prefix spelling only the
 	// opening of a longer secret (e.g. `GITHUBPATABC123` for a 43-char
 	// `github_pat_abc123…` secret) slipped through at every length above the
-	// exact-fit fixture. A prefix of at least `PREFIX_SPELLING_MIN_LEN`
+	// exact-fit fixture. A prefix of at least `MIN_OBFUSCATE_SECRET_LEN`
 	// occurring inside any known secret's normalized form is secret-shaped
 	// for this fallback regardless of the secret's total length — unless it is
 	// a known friendly label for the bare alias's owner (a legitimate label
 	// that happens to be a substring of its own secret still restores; see
 	// `#isKnownFriendlyPrefix`). Normalized forms are memoized per raw value.
+	// The floor is `MIN_OBFUSCATE_SECRET_LEN`: a 4-7 char forged prefix is
+	// indistinguishable from a legitimately minted 4-7 char old friendly label
+	// spelling part of its secret (which must still restore on a fresh
+	// instance that never minted it), so sub-floor forgeries stay allowed here.
 	#prefixSpellsKnownSecretPart(prefix: string, ownerSecret: string | undefined): boolean {
-		if (prefix.length < PREFIX_SPELLING_MIN_LEN) return false;
+		if (prefix.length < MIN_OBFUSCATE_SECRET_LEN) return false;
 		if (ownerSecret !== undefined && this.#isKnownFriendlyPrefix(prefix, ownerSecret)) return false;
 		for (const values of [
 			this.#configuredSecretValues,
