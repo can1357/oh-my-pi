@@ -241,8 +241,30 @@ describe("hostCommandUrls", () => {
 		const anyBacking: UrlBacking = async url => `/host/${url.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "")}`;
 		const hostAny = (command: string) => hostCommandUrls(command, anyBacking);
 		expect(await hostAny("eval omp read skill://tdd")).toBe("eval omp read skill://tdd");
+		expect(await hostAny("eval -- omp read skill://tdd")).toBe("eval -- omp read skill://tdd");
+		expect(await hostAny("eval -x omp read skill://tdd")).toBe("eval -x omp read /host/tdd");
 		expect(await hostAny("eval 'omp read' skill://tdd")).toBe("eval 'omp read' skill://tdd");
 		expect(await hostAny("eval cat skill://tdd")).toBe("eval cat /host/tdd");
+		expect(await hostCommandUrls("repeat 1 omp read skill://tdd", anyBacking, "/bin/zsh")).toBe(
+			"repeat 1 omp read skill://tdd",
+		);
+		expect(await hostCommandUrls("eval -- 'repeat 1 omp read skill://tdd'", anyBacking, "/bin/zsh")).toBe(
+			"eval -- 'repeat 1 omp read skill://tdd'",
+		);
+		expect(await hostCommandUrls("repeat 1 omp read skill://tdd", anyBacking, "/bin/bash")).toBe(
+			"repeat 1 omp read /host/tdd",
+		);
+		expect(await hostAny("/usr/bin/xargs -E STOP omp read skill://tdd </dev/null")).toBe(
+			"/usr/bin/xargs -E STOP omp read skill://tdd </dev/null",
+		);
+		expect(await hostAny("xargs -e omp read skill://tdd")).toBe("xargs -e omp read skill://tdd");
+		expect(await hostAny("xargs --eof=STOP omp read skill://tdd")).toBe("xargs --eof=STOP omp read skill://tdd");
+		expect(await hostAny("xargs --process-slot-var SLOT omp read skill://tdd")).toBe(
+			"xargs --process-slot-var SLOT omp read skill://tdd",
+		);
+		expect(await hostAny("xargs --process-sl SLOT omp read skill://tdd")).toBe(
+			"xargs --process-sl SLOT omp read skill://tdd",
+		);
 		expect(await hostAny("xargs --max-ar 1 omp read skill://tdd")).toBe("xargs --max-ar 1 omp read skill://tdd");
 		expect(await hostAny("xargs --max-ar 1 grep omp skill://tdd")).toBe("xargs --max-ar 1 grep omp /host/tdd");
 		expect(await hostAny("npm exec -- omp read skill://tdd")).toBe("npm exec -- omp read skill://tdd");

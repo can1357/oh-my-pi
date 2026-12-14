@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import { ShellFsOp, shellOmpWords } from "@oh-my-pi/pi-natives";
 import { isCmdShell } from "@oh-my-pi/pi-utils/procmgr";
 import type { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
+import { bashApprovalDialect } from "./bash-approval-policy";
 import { lexShellCommand } from "./shell-tokenize";
 
 /** The host path backing `url`, or `undefined` when nothing backs it or it cannot be resolved. */
@@ -110,7 +111,8 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 	// where its words start, wherever a command runs it: behind launchers, in compound commands and
 	// functions, in `$(…)`, or in the script `eval` runs. Its launchers' options, redirections, and
 	// the commands it substitutes are not its own.
-	const ompWords = shellOmpWords(command, cmd || undefined);
+	const dialect = bashApprovalDialect(shell) ?? undefined;
+	const ompWords = shellOmpWords(command, cmd || undefined, dialect);
 	/** Whether `command[start, end)`, one lexed word, holds the start of one of `omp`'s words. */
 	const ompWord = (start: number, end: number): boolean => {
 		let low = 0;

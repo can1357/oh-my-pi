@@ -9,6 +9,7 @@
 mod api;
 pub(crate) mod arith;
 mod builtins;
+pub(crate) use builtins::flow::eval_operands;
 mod callstack;
 mod command;
 mod control;

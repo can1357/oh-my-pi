@@ -19,12 +19,34 @@ use crate::bash::{
 	},
 };
 
+/// The operands `eval` runs after bash's `no_options` parse: a leading `--`
+/// is the delimiter and any other `-x` is rejected. A bare `-` or `+x` is an
+/// operand. The command walk reads the same operands, so `eval -- omp …`
+/// still names the script `omp` runs.
+pub fn eval_operands<W: AsRef<[u8]>>(args: &[W]) -> Result<&[W], u8> {
+	let Some(first) = args.first() else {
+		return Ok(args);
+	};
+	let first: &[u8] = first.as_ref();
+	if first == b"--" {
+		return Ok(&args[1..]);
+	}
+	if first.len() > 1 && first[0] == b'-' {
+		return Err(first[1]);
+	}
+	Ok(args)
+}
+
 /// `eval arg …`: run the joined arguments as a script in this shell.
 pub fn eval(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// bash's `no_options`: `--` is skipped, any option is invalid.
-	let args = match opts(ctx, args, b"", b"", false) {
-		Ok(o) => o.rest,
-		Err(st) => return done(st),
+	let args = match eval_operands(args) {
+		Ok(operands) => operands,
+		Err(option) => {
+			ctx.err(Diag::Usage { msg: format!("-{}: invalid option", option as char).into() });
+			ctx.builtin_usage();
+			return done(2);
+		},
 	};
 	if args.is_empty() {
 		return done(0);

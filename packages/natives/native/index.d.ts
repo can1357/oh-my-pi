@@ -5029,10 +5029,11 @@ export interface ShellJobInfo {
  * They are the arguments of each command that runs `omp` locally behind its
  * launchers (`nice`, `env -S`, `xargs`, `npm exec`, `uv run`, …), in compound
  * commands, functions, `$(…)` and the script `eval` runs alike, as the
- * shell's parser reads `script`. `windows` reads paths with `\` separators
- * and `.exe` suffixes (default: the host's convention).
+ * shell's parser reads `script` under `dialect` (`"bash"` or `"zsh"`,
+ * default `"bash"`). `windows` reads paths with `\` separators and `.exe`
+ * suffixes (default: the host's convention).
  */
-export declare function shellOmpWords(script: string, windows?: boolean | undefined | null): Array<number>
+export declare function shellOmpWords(script: string, windows?: boolean | undefined | null, dialect?: 'bash' | 'zsh'): Array<number>
 
 /** Options for configuring a persistent shell session. */
 export interface ShellOptions {

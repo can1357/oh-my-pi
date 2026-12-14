@@ -10,9 +10,15 @@
 //!
 //! Additions or option changes here affect all three callers.
 
-use crate::bash::syntax::{
-	ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, Features, List,
-	NO_ALIASES, Parser, Part, RedirTarget, Seq, Simple, Word, WordPart, ansi_decode_all,
+use crate::{
+	approval::{ApprovalDialect, ZshNestedSub, scan_zsh_nested_subs, zsh_has_nested_sub},
+	bash::{
+		syntax::{
+			ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, List, NO_ALIASES,
+			Parser, Part, RedirTarget, Seq, Simple, Span, Word, WordPart, command_value,
+		},
+		vm::eval_operands,
+	},
 };
 
 /// A command line past its launchers (`env`, `timeout`, `sudo`, `uv run`,
@@ -418,11 +424,11 @@ pub fn is_omp(word: &[u8], windows: bool) -> bool {
 /// launcher is handed them first). Compound commands, function and `coproc`
 /// bodies, `$(…)` and `<(…)` count, and so does the script `eval` joins its
 /// arguments into: an argument holding part of an `omp` command there is
-/// `omp`'s. The script is read as bash reads it, up to its first syntax
-/// error.
-pub fn omp_words(script: &[u8], windows: bool) -> Vec<u32> {
-	let mut walk = OmpWords { windows, starts: Vec::new() };
-	let mut parser = Parser::new(script, Features::NONE, NO_ALIASES);
+/// `omp`'s. The script is read under `dialect` (bash or zsh), up to its first
+/// syntax error.
+pub fn omp_words(script: &[u8], windows: bool, dialect: ApprovalDialect) -> Vec<u32> {
+	let mut walk = OmpWords { script, windows, dialect, starts: Vec::new() };
+	let mut parser = Parser::new(script, dialect.features(), NO_ALIASES);
 	while let Some(Ok(command)) = parser.next_command() {
 		walk.list(command.list());
 	}
@@ -432,12 +438,14 @@ pub fn omp_words(script: &[u8], windows: bool) -> Vec<u32> {
 }
 
 /// The walk behind [`omp_words`]: the start of each word found so far.
-struct OmpWords {
+struct OmpWords<'a> {
+	script:  &'a [u8],
 	windows: bool,
+	dialect: ApprovalDialect,
 	starts:  Vec<u32>,
 }
 
-impl OmpWords {
+impl OmpWords<'_> {
 	fn list(&mut self, list: List<'_>) {
 		for item in list.items() {
 			for pipeline in item.and_or().pipelines() {
@@ -515,14 +523,18 @@ impl OmpWords {
 		for word in words {
 			self.word(word);
 		}
-		let values: Vec<Vec<u8>> = words.iter().map(word_value).collect();
+		let values: Vec<Vec<u8>> = words.iter().map(command_value).collect();
 		let builtin = values
 			.iter()
 			.position(|value| value != b"builtin" && value != b"command");
 		if let Some(at) = builtin
 			&& values[at] == b"eval"
 		{
-			self.eval(words.skip(at + 1), &values[at + 1..]);
+			let eval_values = &values[at + 1..];
+			if let Ok(operands) = eval_operands(eval_values) {
+				let skip = eval_values.len() - operands.len();
+				self.eval(words.skip(at + 1 + skip), operands);
+			}
 			return;
 		}
 		let launch = launch_with(&values, self.windows);
@@ -565,7 +577,7 @@ impl OmpWords {
 			offsets.push(script.len());
 			script.extend_from_slice(value);
 		}
-		for start in omp_words(&script, self.windows) {
+		for start in omp_words(&script, self.windows, self.dialect) {
 			// The first argument starts at 0, so one always holds the word.
 			let arg = offsets.partition_point(|&offset| offset <= start as usize) - 1;
 			self.starts.extend(args.get(arg).map(|word| word.span().lo));
@@ -606,13 +618,13 @@ impl OmpWords {
 	/// The commands `word` substitutes (`$(…)`, `<(…)`, also inside
 	/// `${…}` and array values).
 	fn word(&mut self, word: Word<'_>) {
-		self.parts(word.parts());
+		self.parts(word.parts(), word.span());
 	}
 
-	fn parts(&mut self, parts: Seq<'_, WordPart<'_>>) {
+	fn parts(&mut self, parts: Seq<'_, WordPart<'_>>, word_span: Span) {
 		for part in parts {
 			match part.get() {
-				Part::DQuote(parts) | Part::Locale(parts) => self.parts(parts),
+				Part::DQuote(parts) | Part::Locale(parts) => self.parts(parts, word_span),
 				Part::Comsub(comsub) => self.list(comsub.body()),
 				Part::ProcSub(procsub) => self.list(procsub.body()),
 				Part::Param(param) => {
@@ -621,55 +633,44 @@ impl OmpWords {
 					}
 				},
 				Part::Compound(elems) => self.elems(elems),
+				Part::Zsh(bytes) if zsh_has_nested_sub(bytes) => {
+					self.zsh_nested_subs(word_span.slice(self.script), word_span.lo);
+				},
 				_ => {},
 			}
 		}
 	}
-}
 
-/// What `word` hands its command once the shell removes the quotes. An
-/// expansion, known only when the shell runs it, stands as `$`, so the word
-/// still reads as an option or a path by its literal text (`--registry=$URL`,
-/// `"$HOME/bin/omp"`).
-fn word_value(word: Word<'_>) -> Vec<u8> {
-	let mut value = Vec::new();
-	append_value(word.parts(), &mut value);
-	value
-}
-
-fn append_value(parts: Seq<'_, WordPart<'_>>, value: &mut Vec<u8>) {
-	for part in parts {
-		match part.get() {
-			Part::Lit(bytes) | Part::Escaped(bytes) | Part::SQuote(bytes) => {
-				value.extend_from_slice(bytes);
+	fn zsh_nested_subs(&mut self, bytes: &[u8], base_lo: u32) {
+		scan_zsh_nested_subs(bytes, self.dialect.features(), false, &mut |sub| match sub {
+			ZshNestedSub::Parsed { offset, slice, .. } | ZshNestedSub::Slice { offset, slice } => {
+				let base = base_lo + offset as u32;
+				for start in omp_words(slice, self.windows, self.dialect) {
+					self.starts.push(base + start);
+				}
 			},
-			Part::DQuote(parts) | Part::Locale(parts) => append_value(parts, value),
-			// Bash ends `$'…'` at a NUL.
-			Part::AnsiC(bytes) => {
-				let decoded = ansi_decode_all(bytes);
-				value.extend_from_slice(decoded.split(|&b| b == 0).next().unwrap_or_default());
+			ZshNestedSub::Backtick { offset, raw, unescaped } if unescaped == raw => {
+				let base = base_lo + offset as u32;
+				for start in omp_words(raw, self.windows, self.dialect) {
+					self.starts.push(base + start);
+				}
 			},
-			Part::DroppedQuote => {},
-			Part::Param(_)
-			| Part::Comsub(_)
-			| Part::Arith(_)
-			| Part::ProcSub(_)
-			| Part::Compound(_)
-			| Part::BadSubst(_)
-			| Part::BadComsub(_)
-			| Part::Zsh(_) => value.push(b'$'),
-		}
+			ZshNestedSub::Arith { offset, slice } => {
+				self.zsh_nested_subs(slice, base_lo + offset as u32);
+			},
+			ZshNestedSub::Backtick { .. } | ZshNestedSub::Unparsed(_) | ZshNestedSub::Incomplete => {},
+		});
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{launch, omp_words};
+	use super::{ApprovalDialect, launch, omp_words};
 
-	/// The words of `script` `omp` takes as its own, each cut at the blank,
-	/// `;` or `)` after its start.
-	fn omp_owned(script: &str) -> Vec<&str> {
-		omp_words(script.as_bytes(), false)
+	/// The words of `script` `omp` takes as its own under `dialect`, each cut at
+	/// the blank, `;` or `)` after its start.
+	fn omp_owned_in(script: &str, dialect: ApprovalDialect) -> Vec<&str> {
+		omp_words(script.as_bytes(), false, dialect)
 			.into_iter()
 			.map(|start| {
 				let rest = &script[start as usize..];
@@ -678,14 +679,36 @@ mod tests {
 			.collect()
 	}
 
+	fn omp_owned(script: &str) -> Vec<&str> {
+		omp_owned_in(script, ApprovalDialect::Bash)
+	}
+
 	#[test]
 	fn eval_arguments_holding_an_omp_command_are_omps() {
 		assert_eq!(omp_owned("eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned("eval -- omp read skill://tdd"), ["read", "skill://tdd"]);
 		assert_eq!(omp_owned(r#"eval "omp read skill://tdd""#), [r#""omp"#]);
 		assert_eq!(omp_owned("eval 'omp read' skill://tdd"), ["'omp", "skill://tdd"]);
 		assert_eq!(omp_owned("builtin eval eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert!(omp_owned("eval -x omp read skill://tdd").is_empty());
 		assert!(omp_owned("eval cat skill://tdd").is_empty());
 		assert!(omp_owned("eval 'cat skill://tdd; echo omp'").is_empty());
+	}
+
+	#[test]
+	fn zsh_dialect_parses_zsh_compound_commands_including_inside_eval() {
+		assert_eq!(omp_owned_in("repeat 1 omp read skill://tdd", ApprovalDialect::Zsh), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned_in("eval -- 'repeat 1 omp read skill://tdd'", ApprovalDialect::Zsh), [
+			"'repeat"
+		]);
+		assert_eq!(
+			omp_owned_in("cat $(omp read skill://a) <(omp read skill://b)", ApprovalDialect::Zsh),
+			["read", "skill://a", "read", "skill://b"]
+		);
+		assert!(omp_owned_in("repeat 1 omp read skill://tdd", ApprovalDialect::Bash).is_empty());
 	}
 
 	#[test]
@@ -717,7 +740,15 @@ mod tests {
 		// A packed `env -S` line holds `omp`'s words.
 		assert_eq!(omp_owned(r#"env -S "omp read" skill://a"#), [r#""omp"#, "skill://a"]);
 		assert!(omp_owned("ssh host omp read skill://a").is_empty());
-		assert_eq!(omp_words(br#""C:\Tools\OMP.EXE" read x"#, true), [19, 24]);
+		assert_eq!(omp_owned("/usr/bin/xargs -E STOP omp read skill://tdd </dev/null"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned("xargs --process-slot-var SLOT omp read skill://tdd"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_words(br#""C:\Tools\OMP.EXE" read x"#, true, ApprovalDialect::Bash), [19, 24]);
 	}
 
 	#[test]

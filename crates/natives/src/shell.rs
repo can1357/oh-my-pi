@@ -238,12 +238,24 @@ pub fn repair_heredoc_continuations(script: String) -> Option<String> {
 /// They are the arguments of each command that runs `omp` locally behind its
 /// launchers (`nice`, `env -S`, `xargs`, `npm exec`, `uv run`, …), in compound
 /// commands, functions, `$(…)` and the script `eval` runs alike, as the
-/// shell's parser reads `script`. `windows` reads paths with `\` separators
-/// and `.exe` suffixes (default: the host's convention).
+/// shell's parser reads `script` under `dialect` (`"bash"` or `"zsh"`,
+/// default `"bash"`). `windows` reads paths with `\` separators and `.exe`
+/// suffixes (default: the host's convention).
 #[napi]
-pub fn shell_omp_words(script: String, windows: Option<bool>) -> Vec<u32> {
-	let starts =
-		omp_shell::bash::launch::omp_words(script.as_bytes(), windows.unwrap_or(cfg!(windows)));
+pub fn shell_omp_words(
+	script: String,
+	windows: Option<bool>,
+	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
+) -> Vec<u32> {
+	let dialect = match dialect.as_deref() {
+		Some("zsh") => ApprovalDialect::Zsh,
+		_ => ApprovalDialect::Bash,
+	};
+	let starts = omp_shell::bash::launch::omp_words(
+		script.as_bytes(),
+		windows.unwrap_or(cfg!(windows)),
+		dialect,
+	);
 	let mut offsets = Vec::with_capacity(starts.len());
 	let mut pending = starts.into_iter().peekable();
 	let mut units = 0u32;
