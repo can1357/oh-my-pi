@@ -18,4 +18,8 @@ provider "fluence" {
 	supports-store #false
 	// Qwen models default to `enable_thinking`, which is not an accepted field.
 	thinking-format "openai"
+	// Fluence admits a request on a byte-based estimate plus output and
+	// overhead, and tells coding clients to fill 70% of the window.
+	// https://inference.fluence.cloud/docs#context-windows
+	context-window-share 0.7
 }

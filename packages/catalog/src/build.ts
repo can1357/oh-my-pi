@@ -304,14 +304,15 @@ function scheduledRates(
 /**
  * Applies reviewed catalog-data value corrections (`cost-patch`,
  * `cache-read-at-input-rate`, `cache-write-rate`, `limits-patch`,
- * `long-context-cost`, `context-window-floor`, `input-modalities`) onto an
+ * `long-context-cost`, `context-window-floor`, `context-window-share`,
+ * `input-modalities`) onto an
  * upstream-sourced spec. Applied by
  * `buildModel` to every upstream-sourced spec; user-authored overrides are
  * recomposed after building by the override applicators, so explicit user
  * limits and pricing still win.
  */
 export function applyCatalogCorrections(
-	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "maxTokens" | "input">,
+	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "advertisedContextWindow" | "maxTokens" | "input">,
 	catalog: Record<string, unknown>,
 ): void {
 	const upstream = model.cost;
@@ -353,6 +354,18 @@ export function applyCatalogCorrections(
 	const contextWindowFloor = catalog.contextWindowFloor;
 	if (typeof contextWindowFloor === "number") {
 		model.contextWindow = Math.max(model.contextWindow ?? 0, contextWindowFloor);
+	}
+	// A share compounds, unlike the absolute corrections above: the recorded
+	// window marks a row that already had it, so a rebuild leaves it alone.
+	const contextWindowShare = catalog.contextWindowShare;
+	if (
+		typeof contextWindowShare === "number" &&
+		model.advertisedContextWindow === undefined &&
+		model.contextWindow !== null
+	) {
+		model.advertisedContextWindow = model.contextWindow;
+		model.contextWindow = Math.floor(model.contextWindow * contextWindowShare);
+		if (model.maxTokens !== null) model.maxTokens = Math.min(model.maxTokens, model.contextWindow);
 	}
 	const inputModalities = catalog.inputModalities;
 	if (isInputModalities(inputModalities)) {

@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../src/build";
+import { toPiNativeModelSpec } from "../src/discovery/pi-native";
 import { resolveProviderModels } from "../src/model-manager";
+import { toModelSpec } from "../src/provider-models/bundled-references";
 import { fluenceModelManagerOptions } from "../src/provider-models/openai-compat";
 
 const ROSTER = {
@@ -47,7 +49,7 @@ function listFetch(data: object[]) {
 }
 
 describe("Fluence discovery", () => {
-	test("maps the client window, prices and capabilities, and skips non-chat rows", async () => {
+	test("maps live limits, prices and capabilities, and skips non-chat rows", async () => {
 		const { fetch, seen } = listFetch(ROSTER.data);
 
 		const models = await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.();
@@ -58,13 +60,32 @@ describe("Fluence discovery", () => {
 			provider: "fluence",
 			api: "openai-completions",
 			baseUrl: "https://api.fluence.cloud/v1",
-			// 70% of the 1,048,576-token route window.
-			contextWindow: 734003,
+			contextWindow: 1048576,
 			maxTokens: 384000,
 			reasoning: true,
 			supportsTools: true,
 			cost: { input: 0.065, output: 0.018, cacheRead: 0.007, cacheWrite: 0.065 },
 		});
+	});
+
+	test("fills 70% of the reported window, once however often the row is rebuilt", async () => {
+		const { fetch } = listFetch([
+			{
+				id: "vendor/output-as-wide-as-window",
+				protocols: ["chat/completions"],
+				protocol_limits: { "chat/completions": { context_length: 131072, max_output_tokens: 131072 } },
+			},
+		]);
+
+		const [spec] = (await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
+		const built = buildModel(spec!);
+		const rebuilt = buildModel(toModelSpec(built));
+
+		for (const model of [built, rebuilt]) {
+			expect(model).toMatchObject({ contextWindow: 91750, maxTokens: 91750, advertisedContextWindow: 131072 });
+		}
+		// A gateway client rebuilds from the picked wire fields only.
+		expect(buildModel({ ...toPiNativeModelSpec(built), baseUrl: built.baseUrl }).contextWindow).toBe(91750);
 	});
 
 	test("prices requests above a tier threshold at the tier's rates", async () => {

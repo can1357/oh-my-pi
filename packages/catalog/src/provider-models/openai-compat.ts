@@ -1340,13 +1340,6 @@ export function coralbricksModelManagerOptions(
 	});
 }
 
-/**
- * Share of a route's `context_length` that Fluence tells coding clients to use: it admits a request on a
- * byte-based estimate of the input plus output and overhead, so the full window overflows before
- * compaction runs. https://inference.fluence.cloud/docs#context-windows
- */
-const FLUENCE_CLIENT_WINDOW_SHARE = 0.7;
-
 /** A Fluence rate card: USD-per-million price strings. */
 function fluenceTokenCost(value: unknown): TokenCost {
 	const pricing = isRecord(value) ? value : {};
@@ -1388,17 +1381,13 @@ function mapFluenceModel(
 ): ModelSpec<"openai-completions"> {
 	const limits = isRecord(entry.protocol_limits) ? entry.protocol_limits["chat/completions"] : undefined;
 	const chatLimits = isRecord(limits) ? limits : entry;
-	const routeWindow = toPositiveNumber(chatLimits.context_length, null);
-	const contextWindow =
-		routeWindow === null ? defaults.contextWindow : Math.floor(routeWindow * FLUENCE_CLIENT_WINDOW_SHARE);
-	const maxTokens = toPositiveNumber(chatLimits.max_output_tokens, defaults.maxTokens);
 	const cost = fluenceTokenCost(entry.pricing);
 	const longContext = fluenceLongContextCost(entry.pricing_tiers, cost);
 	return {
 		...defaults,
 		name: toModelName(entry.name, defaults.name),
-		contextWindow,
-		maxTokens: maxTokens === null || contextWindow === null ? maxTokens : Math.min(maxTokens, contextWindow),
+		contextWindow: toPositiveNumber(chatLimits.context_length, defaults.contextWindow),
+		maxTokens: toPositiveNumber(chatLimits.max_output_tokens, defaults.maxTokens),
 		cost: longContext ? { ...cost, longContext } : cost,
 		...(typeof entry.tools === "boolean" && { supportsTools: entry.tools }),
 	};
