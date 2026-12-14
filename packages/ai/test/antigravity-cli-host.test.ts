@@ -20,6 +20,7 @@ import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-write
 import type { AssistantMessage, Context, Message, Model, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type { PromptRequest, PromptResponse, SessionConfigOption, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
@@ -171,7 +172,8 @@ afterEach(async () => {
 });
 
 async function fixture(options: AgyHostOptions = {}) {
-	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-host-test-"));
+	const tempDir = await TempDir.create("agy-host-test-");
+	const dir = tempDir.path();
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
 	const host = new AgyHost(dir, {
@@ -188,7 +190,7 @@ async function fixture(options: AgyHostOptions = {}) {
 	});
 	cleanup.push(async () => {
 		await host.dispose();
-		await fs.promises.rm(dir, { recursive: true, force: true });
+		await tempDir.remove();
 	});
 	return { host, started, dir };
 }
