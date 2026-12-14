@@ -606,7 +606,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				`UPDATE auth_credentials SET disabled_cause = NULL, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause = ?`,
 			);
 			this.#deleteByProviderStmt = prepare(
-				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND (disabled_cause IS NULL OR disabled_cause = '${MANUAL_DISABLED_CAUSE}')`,
 			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);

@@ -35,6 +35,7 @@ export async function requestUsageReports(session: {
 	return session.fetchUsageReports();
 }
 
+/** Display lines for the manually disabled OAuth logins; empty when the credential store is unavailable. */
 export async function listManualUsageDisables(authStorage: AuthStorage | undefined): Promise<string[]> {
 	try {
 		const rows = (await authStorage?.credentials.listDisabled()) ?? [];

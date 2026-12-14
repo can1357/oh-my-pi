@@ -1,10 +1,12 @@
 import { type DisabledCredentialSummary, MANUAL_DISABLED_CAUSE, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 
+/** Whether a disabled row is an OAuth login the user parked with `omp auth disable`. */
 export function isManuallyDisabledOAuthAccount(summary: DisabledCredentialSummary): boolean {
 	return summary.type === "oauth" && summary.cause === MANUAL_DISABLED_CAUSE;
 }
 
+/** One display line for a manually disabled OAuth login: provider, account label, and `disabled (manual)`. */
 export function formatManuallyDisabledOAuthAccount(summary: DisabledCredentialSummary): string {
 	return `${sanitizeDisplayLine(summary.provider)} · ${accountChoice(summary.id, summary).label} — disabled (manual)`;
 }

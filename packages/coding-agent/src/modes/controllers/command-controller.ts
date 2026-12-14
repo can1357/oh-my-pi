@@ -1025,7 +1025,8 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
-		const manualDisables = await listManualUsageDisables(this.ctx.session.modelRegistry?.authStorage);
+		// Fetched beside the reports: a slow auth broker must not delay the dashboard.
+		const manualDisablesPending = listManualUsageDisables(this.ctx.session.modelRegistry?.authStorage);
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1033,6 +1034,7 @@ export class CommandController {
 			};
 			if (!provider.fetchUsageReports) {
 				const sessionAiu = this.ctx.session.getSessionStats().aiu;
+				const manualDisables = await manualDisablesPending;
 				if (sessionAiu || manualDisables.length > 0) this.ctx.showUsageDashboard([], sessionAiu, manualDisables);
 				else this.ctx.showWarning("Usage reporting is not configured for this session.");
 				return;
@@ -1048,7 +1050,7 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu, manualDisables);
+		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu, await manualDisablesPending);
 	}
 
 	async handleChangelogCommand(args = ""): Promise<void> {

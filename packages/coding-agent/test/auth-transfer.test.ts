@@ -134,3 +134,21 @@ it("leaves the pool unchanged for an ambiguous selector and never enables an aut
 		store.close();
 	}
 });
+
+it("logs out a manually disabled account with its provider, so enable cannot restore it", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-logout-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		await store.upsertAuthCredential("anthropic", login);
+		await store.upsertAuthCredential("anthropic", other);
+		expect((await toggleAuthAccount(store, "disable", "anthropic", "dev")).changed).toBe(true);
+
+		await store.deleteProvider("anthropic");
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
+		expect((await store.listDisabledCredentials("anthropic")).map(row => row.cause)).not.toContain("manual");
+		expect((await toggleAuthAccount(store, "enable", "anthropic", "dev")).changed).toBe(false);
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
+	} finally {
+		store.close();
+	}
+});
