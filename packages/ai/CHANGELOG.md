@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Claude replays through LiteLLM separating a thinking block from its signature when a `<think>` section streamed between them, repeated reasoning from one channel disappearing from Chat Completions and Ollama turns, and exact-replay hosts such as DeepSeek receiving recovered or emptied `reasoning_content` ([#22891](https://github.com/can1357/oh-my-pi/pull/22891) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
