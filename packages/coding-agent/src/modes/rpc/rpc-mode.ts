@@ -1231,6 +1231,7 @@ export function requestRpcSelect(
 			selectionMarker: dialogOptions?.selectionMarker,
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
+			...(dialogOptions?.approval ? { approval: true } : {}),
 			timeout: dialogOptions?.timeout,
 		},
 		response => parseValueDialogResponse(response, dialogOptions),

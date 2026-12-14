@@ -169,7 +169,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		const config = ModelsConfigFile.relocate(writeModelsFile(videoModel));
 		const result = config.tryLoad();
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(firstInput(result)).toEqual(catalogModalities);
+		expect(firstInput(result)).toEqual(["text", "image"]);
 		const [warning] = result.warnings;
 		const parts = ['provider "openrouter"', `model "${videoModel.id}"`, 'modality "video"', ...catalogModalities];
 		for (const part of parts) expect(warning).toContain(part);
@@ -206,7 +206,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();
 			const input: readonly string[] = registry.getAll().find(entry => entry.id === videoModel.id)?.input ?? [];
-			expect(input).toEqual(catalogModalities);
+			expect(input).toEqual(["text", "image"]);
 			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "video"'));
 			expect(warnings).toHaveLength(1);
 			expect(warnings[0]).toContain(`model "${videoModel.id}"`);

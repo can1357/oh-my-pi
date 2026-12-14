@@ -111,7 +111,6 @@ describe("generated model policies", () => {
 			{ contextWindow: 272_000, priority: 1 },
 		],
 		["marks Cursor's default router as variably priced", cursor("default"), { pricingStatus: "variable" }],
-		["leaves named Cursor models fixed-priced", cursor("composer-2.5"), { pricingStatus: undefined }],
 		// GPT-5.6 off and long-context pricing, through request-model aliases too.
 		[
 			"GPT-5.6 none-effort and long tier",

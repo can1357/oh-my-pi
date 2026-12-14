@@ -220,7 +220,7 @@ describe("parseModelPattern", () => {
 	});
 
 	test("accepts every thinking level suffix", () => {
-		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh, Effort.Max];
+		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh, Effort.Max, Effort.Persistent];
 		for (const level of levels) {
 			expect(parseModelPattern(`sonnet:${level}`, allModels)).toMatchObject({
 				model: sonnet,
@@ -607,6 +607,19 @@ describe("resolveModelOverride", () => {
 	const registry = lookup(allModels);
 	const exact = (pattern: string) => resolveModelOverride([pattern], registry, undefined, { exactOnly: true });
 
+	test("resolves :persistent per model for roles, per-call grants and scopes", async () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const supported = `openai-codex/${astra.id}:persistent`;
+		expect(resolveModelRoleValue(supported, [astra]).thinkingLevel).toBe(Effort.Persistent);
+		expect(exact(`${SONNET}:persistent`)).toMatchObject({
+			model: sonnet,
+			thinkingLevel: undefined,
+			explicitThinkingLevel: true,
+		});
+		const scope = await resolveModelScope([supported, `${SONNET}:persistent`], lookup([astra, sonnet]));
+		expect(scope.map(row => row.thinkingLevel)).toEqual([Effort.Persistent, undefined]);
+	});
+
 	test("exactOnly keeps an @upstream pin and accepts OpenRouter route variants of catalog models", () => {
 		expect(exact("openrouter/z-ai/glm-4.7@cerebras:high")).toMatchObject({ thinkingLevel: Effort.High });
 		expect(route(exact("openrouter/z-ai/glm-4.7@cerebras:high").model)).toBe(GLM_CEREBRAS);
@@ -848,6 +861,8 @@ describe("resolveCliModel", () => {
 	test.each<[string, string | undefined, string, Level]>([
 		["openai/gpt-4o", undefined, "openai/gpt-4o", undefined],
 		["sonnet:high", undefined, SONNET, Effort.High],
+		["sonnet:persistent", undefined, SONNET, undefined],
+		[`${SONNET}:persistent`, undefined, SONNET, undefined],
 		// Exact flat ids beat provider inference; route suffixes clone a cataloged base model.
 		["openai/gpt-4o:extended", undefined, "openrouter/openai/gpt-4o:extended", undefined],
 		["openrouter/z-ai/glm-4.7-20251222:nitro", undefined, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],

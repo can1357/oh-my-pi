@@ -42,7 +42,12 @@ it.each<
 	],
 	[
 		"keeps a colon payload inside a retired replacement inert",
-		[{ type: "text", text: `*** Begin Patch\n*** Edit File: src/old.ts\n*** Find\nold\n*** Replace\n${payload}\n*** End Patch` }],
+		[
+			{
+				type: "text",
+				text: `*** Begin Patch\n*** Edit File: src/old.ts\n*** Find\nold\n*** Replace\n${payload}\n*** End Patch`,
+			},
+		],
 		"stop",
 		0,
 		["text"],

@@ -124,6 +124,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `chutes`                         | `CHUTES_API_KEY`                                                                    |
 | `commandcode`                    | `COMMAND_CODE_API_KEY`, then `COMMANDCODE_API_KEY`                                  |
 | `coralbricks`                    | `CORAL_API_KEY`, then `CORALBRICKS_API_KEY`                                         |
+| `coralbricks-subscription`       | `CORAL_SUBSCRIPTION_KEY`, then `CORALBRICKS_SUBSCRIPTION_KEY`                       |
 | `deepinfra`                      | `DEEPINFRA_API_KEY`                                                                 |
 | `deepseek`                       | `DEEPSEEK_API_KEY`                                                                  |
 | `siliconflow`                    | `SILICONFLOW_API_KEY`                                                               |

@@ -1,4 +1,5 @@
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
+import { mentionedPrelude } from "../eval/mentionable-preludes";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
 import { MODEL_MENTION_RE, resolveModelMentionToken } from "../session/model-mention-syntax";
 import { splitCardTitle } from "../utils/title-card";
@@ -8,7 +9,7 @@ type ModelAtom = Extract<RichTextAtom, { type: "model" }>;
 type MentionAtom = Extract<RichTextAtom, { type: "mention" }>;
 
 export const SECRET_MENTION_RE = /(^|[\s"'`(<=])@s:([a-z0-9][a-z0-9._-]{0,63})(?![a-z0-9._-])/g;
-const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
+const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh|help):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
 const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
 const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
 
@@ -96,7 +97,11 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 			return /^[1-9]\d*$/.test(rest) ? make("vcs", `#${rest}`) : undefined;
 		case "mcp": {
 			const tail = rest.replace(/\/+$/, "").split("/").at(-1) || rest;
-			return make("mcp", tail, tail === rest ? undefined : rest);
+			return make("integrations", tail, tail === rest ? undefined : rest);
+		}
+		case "help": {
+			const prelude = mentionedPrelude(url);
+			return prelude && make("integrations", prelude.name);
 		}
 		case "ssh": {
 			const slash = rest.indexOf("/");

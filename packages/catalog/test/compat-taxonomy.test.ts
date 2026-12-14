@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { billingVariantPlain, classifyModel, collapseVariantId, routingVariantPlain } from "../src/compat/taxonomy";
+import {
+	billingVariantPlain,
+	classifyModel,
+	collapseVariantId,
+	frontierMarkerPlain,
+	routingVariantPlain,
+} from "../src/compat/taxonomy";
 import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
@@ -14,7 +20,11 @@ describe("classifyModel", () => {
 		["openai", "o3", { class: "openai", family: "o-series" }],
 		["openai", "o3-mini", { class: "openai", family: "o-series", revision: "3.0.0" }],
 		// Reviewed DeepSeek Flash aliases resolve to V4.1 on declared providers only.
-		["deepseek", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
+		[
+			"deepseek",
+			"deepseek-flash",
+			{ class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1017" },
+		],
 		["opencode-go", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
 		["custom", "deepseek-flash", { class: "deepseek", family: "flash" }],
 		["deepseek", "deepseek-r1", { class: "deepseek", family: "r1" }],
@@ -101,6 +111,15 @@ describe("collapse and variant vocabulary", () => {
 		expect(routingVariantPlain("openai", "gpt-5.6-luna-wm")).toBeUndefined();
 		expect(billingVariantPlain("gpt-5.5-pro-free")).toBe("gpt-5.5-pro");
 		expect(billingVariantPlain("-free")).toBeUndefined();
+	});
+
+	test("frontier-fold markers strip after either separator; other reference-only markers stay", () => {
+		expect(frontierMarkerPlain("qwen4-35b-a3b:tee")).toBe("qwen4-35b-a3b");
+		expect(frontierMarkerPlain("Qwen3.8-27B-TEE")).toBe("Qwen3.8-27B");
+		expect(frontierMarkerPlain("deepseek-v4.1-flash-1017-maas")).toBe("deepseek-v4.1-flash-1017");
+		expect(frontierMarkerPlain("sonar-pro-search")).toBeUndefined();
+		expect(frontierMarkerPlain("guarantee")).toBeUndefined();
+		expect(frontierMarkerPlain("-tee")).toBeUndefined();
 	});
 
 	test("collapse assigns effort tier from the declared suffix", () => {

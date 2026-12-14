@@ -439,6 +439,7 @@ impl AxRegistry {
 			*read_as = Some(ReadAs {
 				reference: reference.to_owned(),
 				fingerprint,
+				role: None,
 				checked: false,
 				tripped: false,
 			});
@@ -554,28 +555,44 @@ fn label_fingerprint(role: &str, label: Option<&str>) -> u64 {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct AxReadAs {
-	role:  String,
-	label: Option<String>,
+	role:          String,
+	label:         Option<String>,
+	/// Whether its label and value both read the text a write left in it;
+	/// only a read after a write compares them.
+	reads_written: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl AxReadAs {
 	/// Callers pass only an answered role and fully answered chosen labels.
-	pub(crate) fn from_labels(role: String, labels: [Option<String>; 3]) -> Self {
-		Self {
-			role,
-			label: labels
-				.into_iter()
-				.flatten()
-				.find(|label| !label.trim().is_empty()),
-		}
+	/// After a write, `holds` is the text it left; `value_reads` tells whether
+	/// the element's value reads it, asked only when the label does.
+	pub(crate) fn from_labels(
+		role: String,
+		labels: [Option<String>; 3],
+		holds: Option<&str>,
+		value_reads: impl FnOnce(&str) -> bool,
+	) -> Self {
+		let label = labels
+			.into_iter()
+			.flatten()
+			.find(|label| !label.trim().is_empty());
+		let reads_written =
+			holds.is_some_and(|holds| label.as_deref() == Some(holds) && value_reads(holds));
+		Self { role, label, reads_written }
 	}
 
 	#[cfg(test)]
-	pub(crate) fn from_props(props: AxProps) -> Option<Self> {
-		props
-			.label_complete
-			.then(|| Self::from_labels(props.role, [props.title, props.description, props.role_name]))
+	pub(crate) fn from_props(props: AxProps, holds: Option<&str>) -> Option<Self> {
+		let value = props.value;
+		props.label_complete.then(|| {
+			Self::from_labels(
+				props.role,
+				[props.title, props.description, props.role_name],
+				holds,
+				|holds| value.as_deref() == Some(holds),
+			)
+		})
 	}
 }
 
@@ -584,6 +601,8 @@ impl AxReadAs {
 struct ReadAs {
 	reference:   String,
 	fingerprint: u64,
+	/// The role the element answered when a backend checked it.
+	role:        Option<String>,
 	/// Whether a backend has checked the element it acts on, so the elements
 	/// the action goes on to touch (a menu's items) are not held to it.
 	checked:     bool,
@@ -630,15 +649,21 @@ fn read_as_state() -> Option<bool> {
 /// Compares the element `props` reads with the current request's ref: what
 /// it reads as now when that is another role or label. A read the app did
 /// not answer, or left the role or a field needed for its label unanswered,
-/// cannot tell, so it passes.
+/// cannot tell, so it passes. After a write, an element with its checked
+/// role whose label and value both read the text the write left passes: a
+/// field naming itself by its content is relabelled by the write.
 #[cfg(any(target_os = "macos", test))]
-fn check_read_as(props: Option<&AxReadAs>) -> Option<String> {
+fn check_read_as(props: Option<AxReadAs>) -> Option<String> {
 	READ_AS.with_borrow_mut(|read_as| {
 		let read_as = read_as.as_mut()?;
 		read_as.checked = true;
 		let props = props?;
 		let label = props.label.as_deref().map(str::trim);
 		if read_as.fingerprint == label_fingerprint(&props.role, label) {
+			read_as.role = Some(props.role);
+			return None;
+		}
+		if props.reads_written && read_as.role.as_ref() == Some(&props.role) {
 			return None;
 		}
 		read_as.tripped = true;
@@ -666,7 +691,7 @@ pub(crate) fn require_read_as(
 	if read_as_state() != Some(false) {
 		return Ok(());
 	}
-	match check_read_as(props()?.as_ref()) {
+	match check_read_as(props()?) {
 		None => Ok(()),
 		Some(message) => Err(DesktopError::stale_ref(format!(
 			"{message}, not with the role and label it was read with; nothing was sent"
@@ -678,16 +703,19 @@ pub(crate) fn require_read_as(
 /// element: a write it confirmed while it reads as another control may have
 /// gone to that one, so it is unconfirmed. A read that fails after the write,
 /// as when the app rebuilt the element, cannot tell: the write's own
-/// read-back stands. `written` names what was written ("the text").
+/// read-back stands. `written` names what was written ("the text"); `holds`
+/// is the text the read-back confirmed the element holds, if any, passed on
+/// to `props`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn confirm_read_as(
 	written: &str,
-	props: impl FnOnce() -> CoreResult<Option<AxReadAs>>,
+	holds: Option<&str>,
+	props: impl FnOnce(Option<&str>) -> CoreResult<Option<AxReadAs>>,
 ) -> CoreResult<()> {
 	if read_as_state() != Some(true) {
 		return Ok(());
 	}
-	match check_read_as(props().ok().flatten().as_ref()) {
+	match check_read_as(props(holds).ok().flatten()) {
 		None => Ok(()),
 		Some(message) => Err(DesktopError::new(
 			ErrorCode::AxUnconfirmed,

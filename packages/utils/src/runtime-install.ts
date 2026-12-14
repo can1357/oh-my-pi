@@ -4,6 +4,8 @@ import * as Module from "node:module";
 import * as path from "node:path";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
+import * as postmortem from "./postmortem";
+import * as ptree from "./ptree";
 import { isRecord } from "./type-guards";
 
 /**
@@ -338,6 +340,7 @@ export interface EnsureRuntimeInstalledOptions {
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
 	lockSleepMs?: number;
+	timeoutMs?: number;
 }
 
 /** No runtime install plausibly runs this long, so older legacy lock directories are crash orphans. */
@@ -410,10 +413,18 @@ export async function writeRuntimeManifest(runtimeDir: string, install: RuntimeI
 	await Bun.write(path.join(runtimeDir, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
 }
 
+/**
+ * Hard wall-clock deadline for a single `bun install` attempt, matching
+ * {@link STALE_LEGACY_LOCK_MS}. Slow installs that exceed this cap are
+ * terminated with their descendant tree and retried on the next call.
+ */
+const RUNTIME_INSTALL_TIMEOUT_MS = STALE_LEGACY_LOCK_MS;
+
 /** Exit code of a {@link runAsBun} child, with combined diagnostic output on failure. */
 export interface BunRunResult {
 	readonly exitCode: number;
 	readonly output: string;
+	readonly timedOut: boolean;
 }
 
 /**
@@ -422,29 +433,69 @@ export interface BunRunResult {
  */
 export async function runAsBun(
 	args: readonly string[],
-	options: { readonly cwd?: string; readonly env?: Record<string, string> } = {},
+	options: { readonly cwd?: string; readonly env?: Record<string, string>; readonly timeoutMs?: number } = {},
 ): Promise<BunRunResult> {
+	// The child leads its own process group (`detached`) so a timeout can end its whole tree, which
+	// also keeps a terminal's Ctrl-C from reaching it: our exit must end that tree itself, or it keeps
+	// installing beside the next attempt.
+	const abort = new AbortController();
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const proc = Bun.spawn([process.execPath, ...args], {
+	const run = ptree.exec([process.execPath, ...args], {
 		cwd: options.cwd,
 		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
-		stdout: "pipe",
-		stderr: "pipe",
+		timeout: options.timeoutMs,
+		signal: abort.signal,
+		detached: true,
+		subreaper: true,
+		allowNonZero: true,
+		allowAbort: true,
+		stderr: "full",
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
-	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
+	const unregister = postmortem.register(
+		"runtime-install-bun",
+		async () => {
+			abort.abort();
+			await run;
+		},
+		{ exitOnly: true },
+	);
+	let result: ptree.ExecResult;
+	try {
+		result = await run;
+	} finally {
+		unregister();
+	}
+	const timedOut = result.exitError instanceof ptree.TimeoutError;
+	const exitCode = result.exitCode ?? -1;
+	const output = !timedOut && exitCode === 0 ? "" : `${result.stdout}\n${result.stderr}`.trim();
+	return { exitCode, output, timedOut };
 }
 
-async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
-	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
+async function runRuntimeInstall(
+	runtimeDir: string,
+	install: RuntimeInstallSpec,
+	timeoutMs: number = RUNTIME_INSTALL_TIMEOUT_MS,
+): Promise<void> {
+	const { exitCode, output, timedOut } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
 		env: install.env,
+		timeoutMs,
 	});
-	if (exitCode === 0) return;
+	if (!timedOut && exitCode === 0) return;
+	if (timedOut) {
+		// Invalidate any partially extracted packages so a subsequent call does not treat
+		// an interrupted install (e.g. during a trusted postinstall) as complete.
+		await fsp.rm(path.join(runtimeDir, "node_modules"), {
+			recursive: true,
+			force: true,
+			maxRetries: 3,
+			retryDelay: 50,
+		});
+		const details = output ? `: ${output}` : "";
+		throw new Error(
+			`Timed out installing runtime at ${runtimeDir} with ${process.execPath} install after ${timeoutMs}ms${details}`,
+		);
+	}
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
 	);
@@ -462,7 +513,7 @@ async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec
  * new install so older processes cannot cross the migration boundary.
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
-	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
+	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250, timeoutMs } = options;
 	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
 	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
 	const probePackages =
@@ -488,7 +539,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 				if (await allInstalled()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir, install);
+				await runRuntimeInstall(runtimeDir, install, timeoutMs);
 				onPhase?.("done");
 				return runtimeDir;
 			}),
