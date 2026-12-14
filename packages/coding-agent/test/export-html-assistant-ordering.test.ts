@@ -405,6 +405,35 @@ describe("HTML export assistant content ordering", () => {
 		expect(cardText("cost-only")).not.toContain("$0.020000");
 	});
 
+	test("shows empty attempts billed only for provider orchestration tokens", () => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("prompt", null, { role: "user", content: "go" }),
+				messageEntry("empty", "prompt", {
+					role: "assistant",
+					content: [],
+					stopReason: "stop",
+					usage: { orchestration: { input: 3 }, cost: { total: 0.04 } },
+				}),
+				messageEntry("aborted", "empty", {
+					role: "assistant",
+					content: [],
+					stopReason: "aborted",
+					usage: { orchestration: { cacheRead: 2 }, cost: { total: 0.05 } },
+				}),
+				messageEntry("follow-up", "aborted", { role: "user", content: "next" }),
+			],
+			"follow-up",
+			{ immediateTimers: true },
+		);
+		const cardText = (id: string) => rendered.document.getElementById(`entry-${id}`)?.textContent;
+		expect(treeStatus(rendered)).toBe("4 / 4 rows");
+		expect(cardText("empty")).toContain("No visible response");
+		expect(cardText("empty")).toContain("$0.040000");
+		expect(cardText("aborted")).toContain("Aborted attempt");
+		expect(cardText("aborted")).toContain("$0.050000");
+	});
+
 	test("keeps the error style on billed aborted attempts", () => {
 		const rendered = renderExportViewer(
 			[
