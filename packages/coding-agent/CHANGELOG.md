@@ -5,6 +5,9 @@
 ### Added
 
 - Set `memory.backend: cognee` (with `cognee.apiUrl` and optional `cognee.apiKey`) to back long-term memory with a Cognee 1.6.x server for first-turn recall, per-turn session capture and graph improvement, `retain`/`recall`/`reflect`/`learn` tools, and `/memory view|clear|enqueue|diagnose` ([#22743](https://github.com/can1357/oh-my-pi/pull/22743) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 
 ## [19.6.1] - 2026-12-14
 
