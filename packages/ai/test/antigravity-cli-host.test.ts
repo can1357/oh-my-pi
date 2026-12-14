@@ -9,10 +9,11 @@ import {
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { kTransientControl } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
-import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import type { ContentBlock, PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -42,6 +43,7 @@ class Harness {
 	readonly timers: FakeTimer[] = [];
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
+	readonly prompts: ContentBlock[][] = [];
 	readonly sessions: string[] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
 
@@ -68,7 +70,8 @@ class Harness {
 			},
 			closeSession: async () => ({}),
 			setSessionConfigOption: async () => ({ configOptions: [] }),
-			prompt: async (params: { sessionId: string }) => {
+			prompt: async (params: { sessionId: string; prompt: ContentBlock[] }) => {
+				this.prompts.push(params.prompt);
 				this.emitText(options, params.sessionId, "ok");
 				return { stopReason: "end_turn" };
 			},
@@ -136,6 +139,28 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
 		);
 		expect(harness.sessions).toEqual([]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("revokes plan restrictions once when continuing a native conversation after mode exit", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, { schedule: harness.schedule, startTransport: harness.startTransport });
+	try {
+		const request = user("plan a change");
+		const first = await harness.step(
+			[{ role: "developer", content: "read only", timestamp: 0, [kTransientControl]: "plan" }, request],
+			host,
+		);
+		const history = [request, first.output, user("implement now")];
+		const second = await harness.step(history, host);
+		await harness.step([...history, second.output, user("test it")], host);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.prompts[0]).toContainEqual({ type: "text", text: "read only" });
+		expect(harness.prompts[1]).toContainEqual({ type: "text", text: expect.stringContaining("Plan mode has ended") });
+		expect(harness.prompts[2]).toEqual([{ type: "text", text: "test it" }]);
 	} finally {
 		host.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });

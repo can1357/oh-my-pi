@@ -43,6 +43,7 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	activeModes,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
@@ -803,7 +804,12 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.usage(this.#contextTokens, this.#takeUnreportedUsage(conversationId, step.writer.output.model));
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
-		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
+		step.writer.finish("toolUse", {
+			type: "antigravityCli",
+			conversationId,
+			digest,
+			modes: activeModes(step.messages),
+		});
 		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id };
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.
@@ -947,6 +953,7 @@ export class AgyHost implements ProviderSessionState {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
 			digest,
+			modes: activeModes(step.messages),
 			checkpoint,
 		});
 		this.#ledger = { entries: ledgerEntries(transcript) };

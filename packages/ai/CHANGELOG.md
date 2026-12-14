@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI now resumes long conversations after tool-result pruning or a session reload without replaying the entire history because of temporary mode or continuation instructions ([#22793](https://github.com/can1357/oh-my-pi/issues/22793), [#22855](https://github.com/can1357/oh-my-pi/pull/22855) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

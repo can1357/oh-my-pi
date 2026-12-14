@@ -58,7 +58,7 @@ import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICodexResponsesOptions } from "./providers/openai-codex-responses";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import type { OpenAIResponsesOptions } from "./providers/openai-responses";
-import type { kStreamingPartialJson } from "./utils/block-symbols";
+import type { kStreamingPartialJson, kTransientControl } from "./utils/block-symbols";
 import type { AssistantMessageEventStream } from "./utils/event-stream";
 
 export type { StopDetails } from "./providers/anthropic-wire";
@@ -1544,8 +1544,10 @@ export interface AntigravityCliPayload {
 	type: "antigravityCli";
 	/** agy conversation (ACP session) the step ran in. */
 	conversationId: string;
-	/** Structural digest of the transcript through this message. */
+	/** Structural digest of the durable transcript through this message. */
 	digest: string;
+	/** Modes agy still holds, so a resume can revoke their rules without saving the directives. */
+	modes?: { plan?: true; vibe?: true };
 	/** Present on the step that ended agy's turn. */
 	checkpoint?: AntigravityCliCheckpoint;
 }
@@ -1592,6 +1594,8 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
+	/** In-memory instruction, delivered normally but not part of durable history. */
+	[kTransientControl]?: "plan" | "vibe" | "continuation";
 	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
