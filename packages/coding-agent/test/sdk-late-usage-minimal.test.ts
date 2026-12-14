@@ -5,12 +5,11 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { kUsageLimitRequestProvider } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { type IssuedAssistantMessage, kIssuedRequest } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const SOURCE = "sdk-late-usage-minimal-test";
 const QUOTA_ERROR = "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.";
-type TaggedMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
 
 describe("SDK delayed quota error after a provider switch", () => {
 	let kit: LeanSessionKit | undefined;
@@ -58,10 +57,10 @@ describe("SDK delayed quota error after a provider switch", () => {
 			session.agent.setModel(getBundledModel("anthropic", "claude-sonnet-4-5"));
 			release.resolve();
 			await prompting;
-			const failed = messages.find(message => message.stopReason === "error") as TaggedMessage | undefined;
+			const failed = messages.find(message => message.stopReason === "error") as IssuedAssistantMessage | undefined;
 			expect(failed?.provider).toBe("openai-codex");
 			expect(failed?.model).toBe(oldModel.id);
-			expect(failed?.[kUsageLimitRequestProvider]).toBe("openai-codex");
+			expect(failed?.[kIssuedRequest]?.model.provider).toBe("openai-codex");
 			expect(mark).not.toHaveBeenCalled();
 		},
 	);

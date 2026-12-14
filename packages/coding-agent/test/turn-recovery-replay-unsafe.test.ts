@@ -9,8 +9,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
+	type IssuedAssistantMessage,
+	type IssuedRequest,
+	kIssuedRequest,
 	type RecoveryCompactionResult,
-	kUsageLimitRequestProvider,
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -102,9 +104,20 @@ function msg(content: Block[], extra: Partial<AssistantMessage> = {}, from: Mode
 
 function codexQuota(content: Block[] = []): AssistantMessage {
 	const failed = msg(content, { errorMessage: QUOTA }, codex);
-	(failed as AssistantMessage & { [kUsageLimitRequestProvider]?: string })[kUsageLimitRequestProvider] =
-		codex.provider;
+	(failed as IssuedAssistantMessage)[kIssuedRequest] = {
+		model: codex,
+		thinkingLevel: undefined,
+		isFallback: false,
+		sequence: 1,
+	};
 	return failed;
+}
+
+/** A finished text reply tagged with the request it answers. */
+function servedReply(issued: IssuedRequest): AssistantMessage {
+	const message = msg([TEXT], { stopReason: "stop", errorMessage: undefined }, issued.model);
+	(message as IssuedAssistantMessage)[kIssuedRequest] = issued;
+	return message;
 }
 
 function reminderText(message: AgentMessage | undefined): string {
@@ -733,6 +746,37 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"advisor",
 		]);
 		expect(recovery.retryFallbackChainKeys(SONNET, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+	});
+
+	it("credits each reply to its request and waits for the armed fallback's own reply", async () => {
+		const host = createHost(mini);
+		const succeeded: unknown[] = [];
+		host.emitSessionEvent = async event => {
+			if (event.type === "retry_fallback_succeeded") succeeded.push(event.model);
+		};
+		const recovery = new TurnRecovery(host, {
+			initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined },
+		});
+		// The primary took this request before the fallback was armed.
+		await recovery.onAssistantSettledSuccessfully(
+			servedReply({ model, thinkingLevel: undefined, isFallback: false, sequence: 0 }),
+		);
+		expect(recovery.servingModel).toMatchObject({ selector: SONNET, isFallback: false });
+		expect(succeeded).toEqual([]);
+
+		await recovery.onAssistantSettledSuccessfully(servedReply(recovery.issuedRequest(mini)));
+		expect(recovery.servingModel).toMatchObject({ selector: MINI, isFallback: true });
+		expect(succeeded).toEqual([MINI]);
+	});
+
+	it("keeps a newer reply's credit when an older reply settles after it", async () => {
+		const recovery = rec({}, mini);
+		const older = recovery.issuedRequest(model);
+		const newer = recovery.issuedRequest(mini);
+
+		await recovery.onAssistantSettledSuccessfully(servedReply(newer));
+		await recovery.onAssistantSettledSuccessfully(servedReply(older));
+		expect(recovery.servingModel).toMatchObject({ selector: MINI });
 	});
 
 	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text
