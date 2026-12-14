@@ -1,6 +1,6 @@
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, DaemonTimeoutError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
@@ -39,11 +39,21 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
 	ensuring = (async () => {
 		if (!daemon) {
 			if (performance.now() < nextProbeAt) return undefined;
-			const client = await probeDaemon({
-				strict: true,
-				capability: SESSION_LEASES_CAPABILITY,
-				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
-			});
+			let client: DaemonClient | undefined;
+			try {
+				client = await probeDaemon({
+					strict: true,
+					capability: SESSION_LEASES_CAPABILITY,
+					onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+				});
+			} catch (error) {
+				// No connection or claim exists yet (the probe closes its own
+				// client), so a silent endpoint is no-daemon, not a lost connection:
+				// back off like the graceful path instead of tearing the bridge down.
+				if (!(error instanceof DaemonTimeoutError) || daemon) throw error;
+				nextProbeAt = performance.now() + 1_000;
+				return undefined;
+			}
 			if (!client) {
 				// A legacy daemon can stay up for hours; don't handshake on every append.
 				nextProbeAt = performance.now() + 1_000;

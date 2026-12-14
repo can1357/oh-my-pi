@@ -5,6 +5,7 @@
 ### Fixed
 
 - Session lease claims against a silent or stuck daemon now fail fast to the offline path at a per-method soft budget instead of freezing every storage write for 10s and tearing down the bridge, so one hung endpoint no longer poisons every held lease in the realm ([#22868](https://github.com/can1357/oh-my-pi/issues/22868) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- A silent endpoint no longer tears down and recreates the session lease bridge on every claim: a hello timeout before any connection exists is treated as no daemon, backed off for 1s, and retried on the same bridge instead of paying a fresh connection and poisoned leases each time.
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
