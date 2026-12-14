@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
@@ -245,4 +245,117 @@ it.each([
 	const complete = await session.request({ url: server.url.href, maxBytes: 10 });
 	expect(complete.body?.toString()).toBe("0123456789");
 	expect(complete.truncated).toBe(false);
+});
+
+describe("stallMs", () => {
+	const STALL_MS = 200;
+	const HOP_DELAY_MS = 120;
+	const BODY_DELAY_MS = 600;
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	/** Let promise continuations queued by an advanced timer run before the clock moves again. */
+	async function settle(): Promise<void> {
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+	}
+
+	/**
+	 * A transport on the fake clock. Each hop's headers arrive HOP_DELAY_MS after the request, except
+	 * `/stuck`, which never answers. `/slow-body` sends its first chunk with the headers and its second
+	 * BODY_DELAY_MS later. Like real fetch, an aborted signal also errors a body still streaming, and
+	 * `signals` records each request's signal in dispatch order.
+	 */
+	function transport(): { fetchImpl: FetchImpl; requested: () => Promise<void>; signals: AbortSignal[] } {
+		const signals: AbortSignal[] = [];
+		let seen = 0;
+		let waiter = Promise.withResolvers<void>();
+		const fetchImpl: FetchImpl = (input, init) => {
+			seen++;
+			if (init?.signal) signals.push(init.signal);
+			waiter.resolve();
+			waiter = Promise.withResolvers<void>();
+			const pathname = new URL(String(input)).pathname;
+			const response = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => response.reject(init.signal?.reason));
+			if (pathname === "/stuck") return response.promise;
+			setTimeout(() => {
+				if (pathname === "/slow-body") {
+					const body = new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode("late "));
+							const timer = setTimeout(() => {
+								controller.enqueue(new TextEncoder().encode("body"));
+								controller.close();
+							}, BODY_DELAY_MS);
+							init?.signal?.addEventListener("abort", () => {
+								clearTimeout(timer);
+								controller.error(init.signal?.reason);
+							});
+						},
+					});
+					response.resolve(new Response(body));
+				} else {
+					response.resolve(redirect(pathname === "/hop" ? "/slow-body" : "/stuck"));
+				}
+			}, HOP_DELAY_MS);
+			return response.promise;
+		};
+		return {
+			fetchImpl,
+			signals,
+			requested: async () => {
+				if (seen === 0) await waiter.promise;
+				seen--;
+			},
+		};
+	}
+
+	it("fails a hop whose headers never arrive", async () => {
+		vi.useFakeTimers();
+		const { fetchImpl, requested, signals } = transport();
+		const pending = new HttpSession(fetchImpl).request({ url: "https://stall.test/stuck", stallMs: STALL_MS });
+		await requested();
+
+		vi.advanceTimersByTime(STALL_MS);
+		const stuck = await pending;
+
+		expect(stuck.status).toBe(0);
+		expect(stuck.error).toBe(`No response headers within ${STALL_MS} ms`);
+		// The abandoned request is cancelled, not left running.
+		expect(signals[0].aborted).toBe(true);
+	});
+
+	it("gives each redirect hop its own budget and leaves the body unbounded", async () => {
+		vi.useFakeTimers();
+		const { fetchImpl, requested, signals } = transport();
+		const pending = new HttpSession(fetchImpl).request({ url: "https://stall.test/hop", stallMs: STALL_MS });
+		await requested();
+		vi.advanceTimersByTime(HOP_DELAY_MS);
+		await requested();
+		// Two hops of HOP_DELAY_MS exceed STALL_MS together, so only a budget that restarts per hop passes.
+		vi.advanceTimersByTime(HOP_DELAY_MS);
+		await settle();
+		vi.advanceTimersByTime(BODY_DELAY_MS);
+		const result = await pending;
+
+		expect(result.body?.toString()).toBe("late body");
+		// Headers arrived in time, so the stall timer is gone and never cancelled the streaming body.
+		expect(signals.map(signal => signal.aborted)).toEqual([false, false]);
+	});
+
+	it("fails a redirect hop that stalls after a hop that answered", async () => {
+		vi.useFakeTimers();
+		const { fetchImpl, requested } = transport();
+		const pending = new HttpSession(fetchImpl).request({ url: "https://stall.test/hop-stuck", stallMs: STALL_MS });
+		await requested();
+		vi.advanceTimersByTime(HOP_DELAY_MS);
+		await requested();
+		vi.advanceTimersByTime(STALL_MS);
+		const result = await pending;
+
+		expect(result.status).toBe(0);
+		expect(result.error).toBe(`No response headers within ${STALL_MS} ms`);
+	});
 });
