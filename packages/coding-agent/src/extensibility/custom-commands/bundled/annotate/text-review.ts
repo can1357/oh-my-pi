@@ -1,4 +1,5 @@
 import { prompt } from "@oh-my-pi/pi-utils";
+import fileReviewTemplate from "./prompts/file-review.md" with { type: "text" };
 import textReviewTemplate from "./prompts/text-review.md" with { type: "text" };
 import type { TextReviewAnnotation, TextReviewSource } from "./annotation-types";
 
@@ -22,8 +23,7 @@ export function normalizeTextReviewContextSummary(text: string): string {
 }
 
 function sanitizePreviewLabel(value: string, maxLength = 96): string {
-	const withoutAnsi = value.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-	const oneLine = withoutAnsi
+	const oneLine = Bun.stripANSI(value)
 		.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -47,6 +47,14 @@ export function buildTextReviewPrompt(
 	contextSummary?: string,
 ): string | undefined {
 	if (annotations.length === 0) return undefined;
+	// The agent reads a local file itself: point at its lines instead of pasting it.
+	if (source.provenance?.kind === "file") {
+		return prompt.render(fileReviewTemplate, {
+			// Control characters only: whitespace is part of the path.
+			path: source.label.replace(/[\u0000-\u001f\u007f-\u009f]/g, ""),
+			annotations,
+		});
+	}
 	const summary = shouldSummarizeTextReviewSource(source)
 		? normalizeTextReviewContextSummary(contextSummary ?? "")
 		: "";

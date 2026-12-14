@@ -9,7 +9,9 @@
  * task's intent and caption) or the command it runs, its facts, its live
  * widget, and its output: the run's own output, or — for a traced command —
  * the output of a step the user picked in the command's step view or a pipe
- * or file it writes, chosen from the source menu.
+ * or file it writes, chosen from the source menu. Until the user picks one,
+ * the pane follows where the command writes now: `just e2e > e2e.log 2>&1`
+ * shows `e2e.log` while the run's own output stays quiet.
  *
  * The sheet reads the session through {@link JobsPanelSource} whenever
  * `refresh` changes (the host ticks it while the sheet is open). A selected
@@ -165,16 +167,21 @@ interface OutputSource {
 	readonly id: string;
 	readonly label: string;
 	readonly detail?: string;
-	readonly text: string | undefined;
+	/** Nothing written to it yet. */
+	readonly empty: boolean;
 	readonly open: boolean;
 	readonly modified?: number;
 	/** Execution node that writes it (a stream's producer). */
 	readonly node?: string;
+	/** Its newest text; undefined for binary data. Read for the shown source only. */
+	tail(): string | undefined;
 }
 
-/** What the output pane shows: the source the user pinned, else the run's own output. */
+/** What the output pane shows: the source the user pinned, else the one the command writes now. */
 interface ShownOutput {
 	readonly source: OutputSource;
+	/** The source's newest text; undefined for binary data. */
+	readonly text: string | undefined;
 	readonly sources: readonly OutputSource[];
 	readonly pinned: boolean;
 	/** Execution nodes the command highlights as writing the shown source. */
@@ -182,44 +189,67 @@ interface ShownOutput {
 }
 
 function outputSources(detail: JobsPanelDetail | undefined, running: boolean): OutputSource[] {
+	const output = detail?.output ?? "";
 	const own: OutputSource = {
 		id: OWN_OUTPUT,
 		label: "Output",
-		text: detail?.output ?? "",
+		empty: output === "",
 		open: running,
 		modified: detail?.outputModified,
+		tail: () => output,
 	};
 	const streams = (detail?.streams ?? []).map((stream): OutputSource => ({
 		id: stream.id,
 		label: stream.kind === "file" ? stream.consumer : `${stream.producer} | ${stream.consumer}`,
 		detail: stream.kind === "file" ? `written by ${stream.producer}` : "pipe",
-		text: stream.tail(),
+		empty: stream.bytes === 0,
 		open: stream.open,
 		modified: stream.modified || undefined,
 		node: stream.node,
+		tail: () => stream.tail(),
 	}));
 	return [own, ...streams];
+}
+
+/**
+ * The source the unpinned pane follows: the run's own output while it flows,
+ * else the open stream written last when that is newer than the own output
+ * (`make > build.log`, or `cargo build 2>&1 | tail -3` until `tail` prints).
+ * With no own output at all, a finished stream with text stands in for it too.
+ */
+function liveSource(sources: readonly OutputSource[], now: number): OutputSource {
+	const own = sources[0]!;
+	if (own.modified !== undefined && now - own.modified < FLOW_WINDOW_MS) return own;
+	let live: OutputSource | undefined;
+	for (let i = 1; i < sources.length; i++) {
+		const source = sources[i]!;
+		if (!source.open && (source.empty || !own.empty)) continue;
+		if (!live || (source.modified ?? 0) > (live.modified ?? 0)) live = source;
+	}
+	if (!live || (!own.empty && (live.modified ?? 0) <= (own.modified ?? 0))) return own;
+	return live;
 }
 
 /** Pin of the output pane: a source picked from the menu, or a step of the command. */
 type OutputPin = { readonly source: string } | { readonly step: string };
 
-function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefined): ShownOutput {
-	const own = sources[0]!;
+function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefined, now: number): ShownOutput {
+	const shown = (source: OutputSource, pinned: boolean, focus = source.node ? [source.node] : []): ShownOutput => ({
+		source,
+		text: source.tail(),
+		sources,
+		pinned,
+		focus,
+	});
 	if (pin && "source" in pin) {
 		const source = sources.find(entry => entry.id === pin.source);
-		if (source) return { source, sources, pinned: true, focus: source.node ? [source.node] : [] };
+		if (source) return shown(source, true);
 	}
 	if (pin && "step" in pin) {
 		const stream = sources.find(entry => entry.node === pin.step);
-		return {
-			source: stream ?? own,
-			sources,
-			pinned: true,
-			focus: [pin.step],
-		};
+		return shown(stream ?? sources[0]!, true, [pin.step]);
 	}
-	return { source: own, sources, pinned: false, focus: [] };
+	return shown(liveSource(sources, now), false);
 }
 
 /** The tree in display order and the jobs that can be selected. */
@@ -313,10 +343,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (act === "close") source.close();
 		else if (act === "cancel") cancel();
 		else if (act === "follow") pin.set(undefined);
-		else if (act.startsWith(SOURCE_ACT)) {
-			const id = act.slice(SOURCE_ACT.length);
-			pin.set(id === OWN_OUTPUT ? undefined : { source: id });
-		} else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
+		else if (act.startsWith(SOURCE_ACT)) pin.set({ source: act.slice(SOURCE_ACT.length) });
+		else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
 		else preferences.set(changePreferences(preferences(), act));
 	};
 
@@ -368,7 +396,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const shown = computed((): ShownOutput | undefined => {
 		const job = selectedJob();
 		if (!job) return undefined;
-		return shownOutput(outputSources(detail(), job.status === "running"), pin());
+		return shownOutput(outputSources(detail(), job.status === "running"), pin(), snapshot().now);
 	});
 
 	return (
@@ -629,9 +657,9 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number })
 				}
 			: undefined;
 	const note =
-		source.text === undefined
+		shown.text === undefined
 			? "Binary data"
-			: source.text === ""
+			: shown.text === ""
 				? source.open
 					? "No output yet"
 					: "No output"
@@ -644,7 +672,7 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number })
 				) : (
 					<text role="omp.jobs.label" text={source.label} />
 				)}
-				{source.detail && shown.pinned && (
+				{source.detail && (
 					<text
 						key="stream"
 						role="omp.jobs.stream"
@@ -686,7 +714,7 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number })
 				<ansi
 					key={`text-${stableKey(source.id)}`}
 					role="omp.jobs.output"
-					text={source.text ?? ""}
+					text={shown.text ?? ""}
 					follow={source.open}
 					max={{ h: "16lines" }}
 				/>
@@ -712,6 +740,6 @@ function termDetail(
 		command,
 		facts: facts.join(" · "),
 		widget: detail?.widget,
-		output: shown?.source.text,
+		output: shown?.text,
 	};
 }

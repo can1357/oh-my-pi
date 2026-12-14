@@ -10,7 +10,7 @@ const secret = "fixture-private-token";
 const name = "omp-commit";
 
 beforeEach(() => {
-	dir = utils.TempDir.createSync("@omp-plugin-lock-");
+	dir = utils.TempDir.createSync("omp-plugin-lock-");
 	lockfile = dir.join("omp-plugins.lock.json");
 	spyOn(utils, "getPluginsDir").mockReturnValue(dir.path());
 	spyOn(utils, "getPluginsLockfile").mockReturnValue(lockfile);

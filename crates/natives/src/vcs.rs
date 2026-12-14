@@ -154,12 +154,36 @@ pub struct VcsCommitDetails {
 	pub author:  VcsCommitAuthor,
 	pub message: String,
 }
+/// Commit log query options.
+#[napi(object)]
+#[derive(Default)]
+pub struct VcsLogOptions {
+	pub rev:   Option<String>,
+	pub base:  Option<String>,
+	pub path:  Option<String>,
+	pub grep:  Option<String>,
+	pub limit: Option<u32>,
+}
+/// Commit log entry.
+#[napi(object)]
+pub struct VcsLogEntry {
+	pub sha:         String,
+	pub short_sha:   String,
+	pub author_name: String,
+	pub date:        String,
+	pub subject:     String,
+}
 /// Per-file line counts.
 #[napi(object)]
 pub struct VcsNumstatEntry {
 	pub path:    String,
+	/// `undefined` for binary or skipped files.
 	pub added:   Option<u32>,
+	/// `undefined` for binary or skipped files.
 	pub removed: Option<u32>,
+	/// Not counted because its input exceeded `maxInputBytes` with
+	/// `skipLargeFiles`.
+	pub skipped: bool,
 }
 /// One blob or symlink of a tree listing.
 #[napi(object)]
@@ -174,6 +198,31 @@ pub struct VcsTreeEntry {
 pub struct VcsShowResult {
 	pub data:      Buffer,
 	pub truncated: bool,
+}
+/// Entry kind inside a git tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum VcsTreeNodeKind {
+	#[napi(value = "blob")]
+	Blob,
+	#[napi(value = "tree")]
+	Tree,
+	#[napi(value = "symlink")]
+	Symlink,
+	#[napi(value = "submodule")]
+	Submodule,
+}
+/// Metadata for a single entry inside a git tree.
+#[napi(object)]
+pub struct VcsTreeEntryInfo {
+	pub kind: VcsTreeNodeKind,
+	pub size: f64,
+}
+/// Immediate child entry of a git tree directory.
+#[napi(object)]
+pub struct VcsTreeDirEntry {
+	pub name: String,
+	pub kind: VcsTreeNodeKind,
 }
 /// One same-path change between blobs already stored in the object database.
 #[napi(object)]
@@ -195,17 +244,27 @@ pub struct VcsWorktreeContent {
 #[napi(object)]
 #[derive(Default)]
 pub struct VcsDiffOptions {
-	pub cached:    Option<bool>,
-	pub base:      Option<String>,
-	pub head:      Option<String>,
-	pub files:     Option<Vec<String>>,
-	pub context:   Option<u32>,
-	pub binary:    Option<bool>,
+	pub cached:           Option<bool>,
+	pub base:             Option<String>,
+	pub head:             Option<String>,
+	pub files:            Option<Vec<String>>,
+	pub context:          Option<u32>,
+	pub binary:           Option<bool>,
 	/// Fail with an `OutputTooLarge` `VcsError` once the rendered patch exceeds
 	/// this many bytes, instead of buffering an arbitrarily large string.
 	/// Carried as a double so a budget past 2^32 reaches the renderer intact
 	/// (a `u32` field would wrap it); values beyond `usize` saturate.
-	pub max_bytes: Option<f64>,
+	pub max_bytes:        Option<f64>,
+	/// Pre-render input blob memory guard in bytes on the in-process `gix`
+	/// renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+	/// is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
+	/// Ignored on reftable repos, where `git diff` runs in a subprocess and
+	/// `maxBytes` caps captured stdout.
+	pub max_input_bytes:  Option<f64>,
+	/// When `true`, individual files whose input blobs exceed `maxInputBytes`
+	/// emit a skip notice instead of failing the diff (in-process `gix`
+	/// renderer only).
+	pub skip_large_files: Option<bool>,
 }
 /// Status query options.
 #[napi(object)]
@@ -373,14 +432,56 @@ impl From<core::CommitDetails> for VcsCommitDetails {
 		Self { sha: v.sha, parents: v.parents, author: v.author.into(), message: v.message }
 	}
 }
+impl From<core::LogEntry> for VcsLogEntry {
+	fn from(v: core::LogEntry) -> Self {
+		Self {
+			sha:         v.sha,
+			short_sha:   v.short_sha,
+			author_name: v.author_name,
+			date:        v.date,
+			subject:     v.subject,
+		}
+	}
+}
+impl From<VcsLogOptions> for core::LogOptions {
+	fn from(v: VcsLogOptions) -> Self {
+		Self {
+			rev:   v.rev,
+			base:  v.base,
+			path:  v.path,
+			grep:  v.grep,
+			limit: v.limit.map_or(30, |n| n as usize),
+		}
+	}
+}
 impl From<core::TreeEntry> for VcsTreeEntry {
 	fn from(v: core::TreeEntry) -> Self {
 		Self { path: v.path, mode: format!("{:06o}", v.mode) }
 	}
 }
+impl From<core::TreeNodeKind> for VcsTreeNodeKind {
+	fn from(v: core::TreeNodeKind) -> Self {
+		match v {
+			core::TreeNodeKind::Blob => Self::Blob,
+			core::TreeNodeKind::Tree => Self::Tree,
+			core::TreeNodeKind::Symlink => Self::Symlink,
+			core::TreeNodeKind::Submodule => Self::Submodule,
+		}
+	}
+}
+impl From<core::TreeEntryInfo> for VcsTreeEntryInfo {
+	fn from(v: core::TreeEntryInfo) -> Self {
+		Self { kind: v.kind.into(), size: v.size as f64 }
+	}
+}
+impl From<core::TreeDirEntry> for VcsTreeDirEntry {
+	fn from(v: core::TreeDirEntry) -> Self {
+		Self { name: v.name, kind: v.kind.into() }
+	}
+}
 impl From<core::NumstatEntry> for VcsNumstatEntry {
 	fn from(v: core::NumstatEntry) -> Self {
-		Self { path: v.path, added: v.added, removed: v.removed }
+		Self { path: v.path, added: v.added, removed: v.removed, skipped: v.skipped }
 	}
 }
 impl From<core::ShowResult> for VcsShowResult {
@@ -402,13 +503,15 @@ impl From<VcsBlobChange> for core::BlobChange {
 impl From<VcsDiffOptions> for core::DiffOptions {
 	fn from(v: VcsDiffOptions) -> Self {
 		Self {
-			cached:    v.cached.unwrap_or(false),
-			base:      v.base,
-			head:      v.head,
-			files:     v.files.unwrap_or_default(),
-			context:   v.context,
-			binary:    v.binary.unwrap_or(false),
-			max_bytes: v.max_bytes.map(|v| v as usize),
+			cached:           v.cached.unwrap_or(false),
+			base:             v.base,
+			head:             v.head,
+			files:            v.files.unwrap_or_default(),
+			context:          v.context,
+			binary:           v.binary.unwrap_or(false),
+			max_bytes:        v.max_bytes.map(|v| v as usize),
+			max_input_bytes:  v.max_input_bytes.map(|v| v as usize),
+			skip_large_files: v.skip_large_files.unwrap_or(false),
 		}
 	}
 }
@@ -785,10 +888,30 @@ pub struct VcsGitRepo {
 	inner: Arc<omp_vcs::git::GitRepo>,
 }
 
+/// Git discovery options.
+#[napi(object)]
+pub struct VcsGitDiscoverOptions {
+	/// Stop at a git directory (a bare repository, or a `.git` directory) the
+	/// walk reaches, as git does, instead of climbing to an enclosing checkout.
+	/// The repository found that way has no work tree: use it only for
+	/// operations that need none, such as `worktreeAdd`.
+	pub git_dirs: Option<bool>,
+}
+
 /// Discover the Git checkout containing a directory.
 #[napi]
-pub fn vcs_git_discover(env: Env, dir: String) -> Result<Option<VcsGitRepo>> {
-	omp_vcs::git::GitRepo::discover(Path::new(&dir))
+pub fn vcs_git_discover(
+	env: Env,
+	dir: String,
+	options: Option<VcsGitDiscoverOptions>,
+) -> Result<Option<VcsGitRepo>> {
+	let dir = Path::new(&dir);
+	let discovered = if options.and_then(|options| options.git_dirs) == Some(true) {
+		omp_vcs::git::GitRepo::discover_with_git_dirs(dir)
+	} else {
+		omp_vcs::git::GitRepo::discover(dir)
+	};
+	discovered
 		.map(|v| v.map(|inner| VcsGitRepo { inner: Arc::new(inner) }))
 		.map_err(|err| rich_error(env, err))
 }
@@ -1028,6 +1151,29 @@ impl VcsGitRepo {
 		})
 	}
 
+	/// Structured commit log with optional range, path, and grep filters.
+	#[napi]
+	pub fn log_commits(
+		&self,
+		options: VcsLogOptions,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsLogEntry>> {
+		const TAG: &str = "vcs.logCommits";
+		let options = options.into();
+		// Same deadline the reftable CLI fallback applies to `git log`.
+		let timeout_ms = u32::try_from(omp_vcs::git::COMMAND_TIMEOUT.as_millis()).unwrap_or(u32::MAX);
+		let repo = self.inner.clone();
+		let ct = task::CancelToken::new(Some(timeout_ms), signal);
+		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
+			if ct.heartbeat().is_err() {
+				return Err(omp_vcs::Error::Canceled);
+			}
+			let stop = ct.cancellation();
+			catch_panic(TAG, || repo.log_commits(&options, stop.token()))
+				.map(|v| v.into_iter().map(Into::into).collect())
+		})
+	}
+
 	/// Commits in a range.
 	#[napi]
 	pub fn rev_list_range(
@@ -1117,6 +1263,50 @@ impl VcsGitRepo {
 	) -> Promise<VcsShowResult> {
 		blocking("vcs.showBlob", self.inner.clone(), signal, move |r| {
 			r.show_blob(&spec, max_bytes.map(|v| v as usize))
+				.map(Into::into)
+		})
+	}
+
+	/// Inspect a single entry in the tree at `rev` without reading blob bytes.
+	#[napi]
+	pub fn tree_entry_info(
+		&self,
+		rev: String,
+		path: String,
+		signal: Option<Unknown>,
+	) -> Promise<Option<VcsTreeEntryInfo>> {
+		blocking("vcs.treeEntryInfo", self.inner.clone(), signal, move |r| {
+			Ok(r.tree_entry_info(&rev, &path)?.map(Into::into))
+		})
+	}
+
+	/// List immediate children of a directory inside the tree at `rev`, sorted
+	/// by name.
+	#[napi]
+	pub fn read_tree_dir(
+		&self,
+		rev: String,
+		dir_path: String,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsTreeDirEntry>> {
+		blocking("vcs.readTreeDir", self.inner.clone(), signal, move |r| {
+			r.read_tree_dir(&rev, &dir_path)
+				.map(|v| v.into_iter().map(Into::into).collect())
+		})
+	}
+
+	/// Read a blob or symlink target inside the tree at `rev`, optionally capped
+	/// at `maxBytes`.
+	#[napi]
+	pub fn read_tree_blob(
+		&self,
+		rev: String,
+		path: String,
+		max_bytes: Option<f64>,
+		signal: Option<Unknown>,
+	) -> Promise<VcsShowResult> {
+		blocking("vcs.readTreeBlob", self.inner.clone(), signal, move |r| {
+			r.read_tree_blob(&rev, &path, max_bytes.map(|v| v as usize))
 				.map(Into::into)
 		})
 	}

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -189,7 +189,7 @@ const wrap = (tool: AgentTool, runner: ExtensionRunner) => new ExtensionToolWrap
 const exec = (tool: AgentTool, runner: ExtensionRunner, params: object = {}, context?: AgentToolContext) =>
 	wrap(tool, runner).execute("call", params, undefined, undefined, context);
 
-const firstText = (result: { content: readonly (TextContent | ImageContent)[] }): string | undefined => {
+const firstText = (result: { content: ReadonlyArray<{ type: string; text?: string }> }): string | undefined => {
 	const block = result.content[0];
 	return block?.type === "text" ? block.text : undefined;
 };
@@ -218,7 +218,7 @@ describe("ExtensionRunner", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-runner-shared-");
+		sharedTempDir = TempDir.createSync("pi-runner-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);
 	});
@@ -229,7 +229,7 @@ describe("ExtensionRunner", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-runner-test-");
+		tempDir = TempDir.createSync("pi-runner-test-");
 		extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
 		fs.mkdirSync(extensionsDir, { recursive: true });
 		sessionManager = SessionManager.inMemory();
@@ -484,7 +484,7 @@ describe("ExtensionRunner", () => {
 			const { loaded } = await setup({
 				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
 			});
-			expect(makeRunner(loaded, { settings: Settings.isolated({}) }).getAssistantTextRenderers()).toEqual([]);
+			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
@@ -517,7 +517,7 @@ describe("ExtensionRunner", () => {
 			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
 			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
 
-			const off = makeRunner(loaded, { settings: Settings.isolated({}) });
+			const off = makeRunner(loaded, { settings: Settings.isolated() });
 			expect(off.getLinkSchemes()).toEqual([]);
 			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
 
@@ -1221,7 +1221,7 @@ describe("ExtensionRunner", () => {
 					const session: ToolSession = {
 						cwd: tempDir.path(),
 						hasUI: false,
-						settings: Settings.isolated({ "eval.autoBackground.enabled": false, "eval.tools.enabled": true }),
+						settings: Settings.isolated({ "eval.tools.enabled": true }),
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
 						getEvalSessionId: () => owner,
@@ -1286,7 +1286,7 @@ describe("ExtensionRunner", () => {
 				const bash = new BashTool({
 					cwd: tempDir.path(),
 					hasUI: false,
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					settings: Settings.isolated(),
 					getSessionFile: () => null,
 					getSessionSpawns: () => null,
 					toolCommands,
@@ -1866,7 +1866,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal) },
+				{ signal: expect.any(AbortSignal), approval: true },
 			);
 		});
 
@@ -1926,6 +1926,7 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
+				approval: true,
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -2579,6 +2580,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const context = toolContext("yolo", { toolSecrets });
@@ -2640,6 +2642,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const { runner } = await setup({

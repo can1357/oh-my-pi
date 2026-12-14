@@ -72,7 +72,7 @@ describe("task review findings and agents", () => {
 		};
 		discoverSpy.mockResolvedValueOnce({ agents: [task], projectAgentsDir: null });
 		discoverSpy.mockResolvedValue({ agents: [], projectAgentsDir: null });
-		const tool = await TaskTool.create(toolSession({ settings: Settings.isolated({ "async.enabled": true }) }));
+		const tool = await TaskTool.create(toolSession({ settings: Settings.isolated() }));
 
 		const result = await tool.execute("tool-1", { agent: "task", name: "One", task: "Do the thing." });
 		const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");

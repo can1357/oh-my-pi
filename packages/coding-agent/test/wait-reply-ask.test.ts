@@ -70,7 +70,7 @@ describe("a reply wait on an agent in `ask`", () => {
 			agentDir: tempDir,
 			modelRegistry,
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "async.enabled": false }),
+			settings: Settings.isolated(),
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			hasUI: true,
 			disableExtensionDiscovery: true,

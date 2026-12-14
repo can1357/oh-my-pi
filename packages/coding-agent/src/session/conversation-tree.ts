@@ -33,7 +33,13 @@ export interface ConversationStep {
 }
 
 /** A persisted entry, as far as the conversation tree reads it. */
-export type ConversationEntry = { readonly id: string; readonly parentId: string | null; readonly type: string } & (
+export type ConversationEntry = {
+	readonly id: string;
+	readonly parentId: string | null;
+	readonly type: string;
+	/** Set on an entry journaled off the branch: the leaf the session stayed on. */
+	readonly activeLeafId?: string | null;
+} & (
 	| { readonly type: "message"; readonly message: { readonly role: string; readonly stopReason?: string } }
 	| { readonly content?: unknown }
 );
@@ -113,7 +119,13 @@ export function sessionConversationTree(
 	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
 }
 
-/** An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). */
+/** Entry types journaled beside the conversation, never part of it: a subtree of only these is no branch. */
+const BOOKKEEPING_ENTRIES: Readonly<Record<string, true>> = { model_usage: true, custom: true, sampling_change: true };
+
+/**
+ * An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). A
+ * bookkeeping-only subtree ends no branch, yet a branch ends on the bookkeeping it left behind on itself.
+ */
 interface EntryTreeWalk {
 	readonly parentOf: Map<string, string | null>;
 	readonly entryOf: Map<string, ConversationEntry>;
@@ -121,18 +133,46 @@ interface EntryTreeWalk {
 }
 
 /** Walks an entry tree iteratively: a long linear session nests thousands of entries deep. */
-function walkEntryTree(roots: readonly SessionTreeLike[]): EntryTreeWalk {
+function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string | null): EntryTreeWalk {
 	const parentOf = new Map<string, string | null>();
 	const entryOf = new Map<string, ConversationEntry>();
-	const leaves: string[] = [];
+	const order: SessionTreeLike[] = [];
 	const unvisited = roots.map(root => ({ node: root, parent: null as string | null }));
 	for (let next = unvisited.pop(); next; next = unvisited.pop()) {
 		const { node, parent } = next;
 		parentOf.set(node.entry.id, parent);
 		entryOf.set(node.entry.id, node.entry);
-		if (node.children.length === 0) leaves.push(node.entry.id);
+		order.push(node);
 		for (let index = node.children.length - 1; index >= 0; index--)
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
+	}
+	// Children before parents: an entry carries the conversation on when it is not bookkeeping, is the current
+	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, extension state)
+	// ends no branch of its own.
+	const live = new Set<SessionTreeLike>();
+	for (let index = order.length - 1; index >= 0; index--) {
+		const node = order[index]!;
+		if (
+			!BOOKKEEPING_ENTRIES[node.entry.type] ||
+			node.entry.id === currentLeafId ||
+			node.children.some(child => live.has(child))
+		)
+			live.add(node);
+	}
+	const leaves: string[] = [];
+	for (const node of order) {
+		if (!live.has(node) || node.children.some(child => live.has(child))) continue;
+		// Down the bookkeeping the branch left on itself (newest first), so switching back restores it. Entries
+		// journaled off the branch record the leaf they left in place (`activeLeafId`). The current leaf stays put.
+		let end = node;
+		if (node.entry.id !== currentLeafId)
+			for (
+				let tail = end.children.findLast(child => child.entry.activeLeafId === undefined);
+				tail;
+				tail = end.children.findLast(child => child.entry.activeLeafId === undefined)
+			)
+				end = tail;
+		leaves.push(end.entry.id);
 	}
 	return { parentOf, entryOf, leaves };
 }
@@ -145,7 +185,7 @@ export function sessionLeafCounts(
 	roots: readonly SessionTreeLike[],
 	currentLeafId: string | null,
 ): Map<string, number> {
-	const { parentOf, leaves } = walkEntryTree(roots);
+	const { parentOf, leaves } = walkEntryTree(roots, currentLeafId);
 	if (currentLeafId !== null && parentOf.has(currentLeafId) && !leaves.includes(currentLeafId))
 		leaves.push(currentLeafId);
 	const counts = new Map<string, number>();
@@ -160,7 +200,7 @@ export function sessionConversationPaths(
 	roots: readonly SessionTreeLike[],
 	currentLeafId: string | null,
 ): ConversationPath[] {
-	const { parentOf, entryOf, leaves } = walkEntryTree(roots);
+	const { parentOf, entryOf, leaves } = walkEntryTree(roots, currentLeafId);
 	if (currentLeafId !== null && entryOf.has(currentLeafId) && !leaves.includes(currentLeafId))
 		leaves.push(currentLeafId);
 	const current = new Set<string>();
@@ -189,7 +229,8 @@ interface TreeNode extends ConversationStep {
  * branches of one session share their entries): where branches part, each split snapped to the user turn it
  * lies in (splits within one turn merge), and where each path ends. Paths ending on the same entry share one
  * leaf. Paths sharing no entry with the first (a fork back to the start, a copy that renumbered its entries) part
- * from it at a split before any prompt. Branches keep the order their paths came in.
+ * from it at a split before any prompt. Where the first path goes on, its branch comes first; elsewhere the largest
+ * branch (the newest of equals) does, the rest keeping the order their paths came in.
  */
 export function buildConversationTree(paths: readonly ConversationPath[]): ConversationNode | undefined {
 	const nodes = new Map<string, TreeNode>();
@@ -252,8 +293,31 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 			midTurn,
 		};
 	};
-	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for paths ending at it. */
+	const firstPath = new Set(paths[0]?.steps.map(step => step.id));
+	const sizes = new Map<ConversationNode, number>();
+	/** Rows under and at `node`: its splits and leaves. */
+	const sizeOf = (node: ConversationNode): number => {
+		let size = sizes.get(node);
+		if (size === undefined) {
+			size = node.kind === "leaf" ? 1 : node.children.reduce((sum, child) => sum + sizeOf(child), 1);
+			sizes.set(node, size);
+		}
+		return size;
+	};
+	/**
+	 * The branches leaving `id`, splits later in the same turn folded in, and a leaf for paths ending at it. The
+	 * first path's branch stays first where it passes; elsewhere the largest branch (the newest of equals) goes first,
+	 * so the line that went on, not an abandoned stub beside it, is the one a lane layout continues.
+	 */
 	const branches = (id: string): ConversationNode[] => {
+		const out = parting(id);
+		// Where the first path goes on below `id`, its branch is already first (paths are inserted in order).
+		if (firstPath.has(nodes.get(id)!.children[0]!) || out.length < 2) return out;
+		let main = 0;
+		for (let at = 1; at < out.length; at++) if (sizeOf(out[at]!) >= sizeOf(out[main]!)) main = at;
+		return main === 0 ? out : [out[main]!, ...out.slice(0, main), ...out.slice(main + 1)];
+	};
+	const parting = (id: string): ConversationNode[] => {
 		const node = nodes.get(id)!;
 		const out: ConversationNode[] = [];
 		for (const child of node.children) {

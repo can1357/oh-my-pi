@@ -8,7 +8,7 @@ use url::Url;
 use crate::{
 	Hidden, dom, embedded,
 	facts::{self, Facts},
-	select,
+	select, strategy,
 	wall::{self, Verdict},
 	write,
 };
@@ -77,24 +77,61 @@ impl Default for Options {
 pub struct Rendered {
 	/// Written content (Markdown from embedded data or the body's `<noscript>`
 	/// content when `strategy` is `"embedded"`, whatever the requested format).
-	pub content:  String,
+	pub content:                String,
 	/// Document title.
-	pub title:    Option<String>,
+	pub title:                  Option<String>,
 	/// Page verdict; a JS shell keeps `JsShell` even when embedded data
 	/// supplied the content.
-	pub verdict:  Verdict,
+	pub verdict:                Verdict,
 	/// `"reader"`, `"full"` or `"embedded"`.
-	pub strategy: &'static str,
+	pub strategy:               &'static str,
 	/// A script shell's Open Graph summary when embedded data supplied
 	/// nothing: what a reader returns once nothing better is found, never part
 	/// of `content`.
-	pub summary:  Option<String>,
+	pub summary:                Option<String>,
 	/// Facts collected from the document.
-	pub facts:    Facts,
+	pub facts:                  Facts,
+	/// Document to probe based on the reader selection, with a whole-page
+	/// fallback when both the reader selection and requested output are empty.
+	pub(crate) linked_document: Option<Url>,
+}
+
+impl Rendered {
+	pub(crate) fn renders_to_nothing(&self) -> bool {
+		renders_to_nothing(&self.content, self.strategy, &self.verdict)
+	}
+}
+
+fn renders_to_nothing(content: &str, method: &str, verdict: &Verdict) -> bool {
+	method != "embedded"
+		&& (!matches!(verdict, Verdict::Ok)
+			|| !strategy::longer_than(content, wall::MIN_RENDERED_CHARS))
+}
+
+struct Rendering {
+	content:  String,
+	verdict:  Verdict,
+	strategy: &'static str,
+	summary:  Option<String>,
+}
+
+impl Rendering {
+	fn renders_to_nothing(&self) -> bool {
+		renders_to_nothing(&self.content, self.strategy, &self.verdict)
+	}
 }
 
 /// Render `html` fetched from `page_url` under `options`.
 pub fn render(html: &str, page_url: Option<&Url>, options: &Options) -> Rendered {
+	render_for_read(html, page_url, options, false)
+}
+
+pub(crate) fn render_for_read(
+	html: &str,
+	page_url: Option<&Url>,
+	options: &Options,
+	probe_documents: bool,
+) -> Rendered {
 	// Parsing fails only past the tokenizer's 4 GiB capacity; such input
 	// renders as an empty page.
 	let nodes = dom::parse(html).unwrap_or_default();
@@ -102,37 +139,78 @@ pub fn render(html: &str, page_url: Option<&Url>, options: &Options) -> Rendered
 		Some(url) => facts::collect(&nodes, url),
 		None => facts::collect(&nodes, &Url::parse("about:blank").expect("valid URL")),
 	};
-	let hidden = options.hidden;
-	let (selection, strategy) = match options.mode {
-		Mode::Reader => (select::reader(&nodes, hidden), "reader"),
-		Mode::Full => (select::full(&nodes, hidden), "full"),
-	};
 	let base = facts.base.as_ref().or(page_url);
+	let output = render_selection(&nodes, &facts, base, options);
+	let links = &facts.document_links;
+	let linked_document = if !probe_documents || links.is_empty() {
+		None
+	} else {
+		let reader_output;
+		let reader = if options.mode == Mode::Reader {
+			&output
+		} else {
+			let reader_options = Options { mode: Mode::Reader, ..*options };
+			reader_output = render_selection(&nodes, &facts, base, &reader_options);
+			&reader_output
+		};
+		// A short reader selection must not let a link it dropped replace
+		// useful full output.
+		if reader.renders_to_nothing()
+			&& (options.mode == Mode::Reader || output.renders_to_nothing())
+		{
+			links.first()
+		} else {
+			strategy::wrapped_document(&reader.content, links)
+		}
+		.cloned()
+	};
+	let Rendering { content, verdict, strategy, summary } = output;
+	Rendered {
+		content,
+		title: facts.title.clone(),
+		verdict,
+		strategy,
+		summary,
+		facts,
+		linked_document,
+	}
+}
+
+fn render_selection(
+	nodes: &[dom::Node],
+	facts: &Facts,
+	base: Option<&Url>,
+	options: &Options,
+) -> Rendering {
+	let (selection, strategy) = match options.mode {
+		Mode::Reader => (select::reader(nodes, options.hidden), "reader"),
+		Mode::Full => (select::full(nodes, options.hidden), "full"),
+	};
 	let content = match options.format {
-		Format::Markdown => write::markdown::write(&nodes, &selection, base, options.images),
-		Format::Text => write::text::write(&nodes, &selection, options.width),
+		Format::Markdown => write::markdown::write(nodes, &selection, base, options.images),
+		Format::Text => write::text::write(nodes, &selection, options.width),
 	};
 	// Judged on the selection's text, not the writer's output: link toolbars and
 	// control notation exist in one format only.
-	let visible = visible_text(&nodes, &selection);
-	let mut verdict = wall::page(&nodes, &facts, &visible);
+	let visible = visible_text(nodes, &selection);
+	let mut verdict = wall::page(nodes, facts, &visible);
 	let mut summary = None;
 	let (content, strategy) = match verdict {
 		Verdict::JsShell | Verdict::Empty => {
 			let extracted = match verdict {
-				Verdict::JsShell => embedded::extract(&nodes, &facts),
+				Verdict::JsShell => embedded::extract(nodes, facts),
 				_ => None,
 			};
 			if let Some(markdown) = extracted {
 				(markdown, "embedded")
-			} else if let Some(markdown) = noscript(&nodes, base) {
+			} else if let Some(markdown) = noscript(nodes, base) {
 				// The page shows this only to readers without scripts: it is script
 				// driven, and this is its content.
 				verdict = Verdict::JsShell;
 				(markdown, "embedded")
 			} else {
 				if verdict == Verdict::JsShell {
-					summary = embedded::summary(&nodes, &facts);
+					summary = embedded::summary(nodes, facts);
 				}
 				(content, strategy)
 			}
@@ -140,11 +218,11 @@ pub fn render(html: &str, page_url: Option<&Url>, options: &Options) -> Rendered
 		// A wall's challenge text is never page content.
 		Verdict::Wall(_) => (String::new(), strategy),
 		Verdict::Ok if options.mode == Mode::Reader => {
-			(with_faq(content, &facts, &visible, options.format), strategy)
+			(with_faq(content, facts, &visible, options.format), strategy)
 		},
 		Verdict::Ok => (content, strategy),
 	};
-	Rendered { content, title: facts.title.clone(), verdict, strategy, summary, facts }
+	Rendering { content, verdict, strategy, summary }
 }
 
 /// Markdown of the largest `<noscript>` in the body when it holds content
@@ -475,6 +553,42 @@ fn visible_in(nodes: &[dom::Node], root: Range<usize>, dropped: &[bool]) -> Stri
 mod tests {
 	use super::*;
 
+	#[test]
+	fn source_listing_keeps_rows_that_its_own_controls_reveal() {
+		let rendered = render(
+			"<pre><code>first\n<a href='#' \
+			 onclick=\"show(document.getElementById('rest'))\">+</a><span id='rest' \
+			 style='display:none'>\n    second</span><span hidden>decorative</span><button \
+			 aria-controls='accessible duplicate'>More</button><span id='accessible' hidden>\n    \
+			 third</span><span id='duplicate' \
+			 aria-hidden='true'>duplicate</span></code></pre><pre><span id='rest' \
+			 hidden>unrelated</span>last</pre>",
+			None,
+			&Options { mode: Mode::Full, ..Options::default() },
+		);
+		assert_eq!(rendered.content, "```\nfirst\n+\n    second\n    third\n```\n\n```\nlast\n```\n");
+	}
+
+	#[test]
+	fn hidden_editor_surfaces_are_not_source_blocks() {
+		for hidden in [Hidden::Drop, Hidden::Reachable] {
+			let rendered = render(
+				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n<textarea>editable \
+				 copy</textarea></div><pre>visible sample</pre><div \
+				 class='v-note-read-model'><pre>inactive copy</pre></div><div \
+				 class='v-show-content-html' style='display:none'>&lt;code&gt;alternate \
+				 source&lt;/code&gt;</div><div class='v-note-read-model show'><pre>active read \
+				 view</pre></div>",
+				None,
+				&Options { mode: Mode::Full, hidden, ..Options::default() },
+			);
+			assert_eq!(
+				rendered.content,
+				"editable copy\n\n```\nvisible sample\n```\n\n```\nactive read view\n```\n",
+			);
+		}
+	}
+
 	fn page() -> String {
 		let prose: String = (0..8).fold(String::new(), |mut prose, i| {
 			let _ = write!(
@@ -513,6 +627,35 @@ mod tests {
 			assert_eq!(rendered.strategy, "full");
 			assert!(rendered.content.contains("Paragraph 3 tells the story"));
 			assert!(rendered.content.contains("Copyright Example"));
+		}
+	}
+
+	#[test]
+	fn full_mode_does_not_replace_a_short_page_with_its_footer_pdf() {
+		let nav = (0..60).fold(String::new(), |mut nav, i| {
+			let _ = write!(nav, "<li><a href='/doc/{i}'>Reference page {i} of the manual</a></li>");
+			nav
+		});
+		let html = format!(
+			"<nav><ul>{nav}</ul></nav><main><p>Short body.</p></main><footer><a \
+			 href='/terms.pdf'>Terms</a></footer>"
+		);
+		let url = Url::parse("https://example.com/").unwrap();
+		for format in [Format::Markdown, Format::Text] {
+			let options = Options { mode: Mode::Full, format, ..Options::default() };
+			let rendered = render_for_read(&html, Some(&url), &options, true);
+			assert!(rendered.linked_document.is_none(), "{format:?}");
+		}
+	}
+
+	#[test]
+	fn document_only_page_is_a_wrapper_in_either_mode() {
+		let url = Url::parse("https://example.com/").unwrap();
+		let html = "<main><a href='/manual.pdf'>Download the manual</a></main>";
+		for mode in [Mode::Reader, Mode::Full] {
+			let options = Options { mode, ..Options::default() };
+			let rendered = render_for_read(html, Some(&url), &options, true);
+			assert_eq!(rendered.linked_document.as_ref().map(Url::path), Some("/manual.pdf"));
 		}
 	}
 

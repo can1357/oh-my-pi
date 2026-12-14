@@ -1,5 +1,8 @@
 /** Behavior-compatible reimplementation of header-generator's used surface. */
 
+/** Content codings advertised by Chrome and Firefox, in wire order. */
+export const BROWSER_ACCEPT_ENCODING = "gzip, deflate, br, zstd";
+
 /** A browser family supported by the curated header profiles. */
 export type BrowserName = "chrome" | "firefox" | "safari";
 
@@ -10,7 +13,7 @@ export type OperatingSystem = "windows" | "macos" | "linux";
 export interface HeaderGeneratorOptions {
 	/** Browser families eligible for a draw. */
 	browsers: BrowserName[];
-	/** Browser selection query; the supported `last 3 versions` query uses the curated versions. */
+	/** Browser selection query; draws always use the three newest majors (Safari: curated versions). */
 	browserListQuery: string;
 	/** Desktop operating systems eligible for a draw. */
 	operatingSystems: OperatingSystem[];
@@ -48,11 +51,32 @@ const DEFAULT_OPTIONS: ResolvedOptions = {
 	strict: false,
 };
 
-const VERSIONS: Readonly<Record<BrowserName, readonly number[]>> = {
-	chrome: [149, 150, 151],
-	firefox: [147, 148, 149],
-	safari: [26, 26.1, 26.2],
+/** A browser that ships a stable major every four weeks. */
+type CadenceBrowser = Exclude<BrowserName, "safari">;
+
+/** One known stable release per four-week-cadence browser, counted forward by {@link latestMajor}. */
+const RELEASES: Readonly<Record<CadenceBrowser, { major: number; releasedMs: number }>> = {
+	chrome: { major: 131, releasedMs: Date.UTC(2024, 10, 12) },
+	firefox: { major: 133, releasedMs: Date.UTC(2024, 10, 26) },
 };
+const RELEASE_MS = 28 * 86_400_000;
+const SAFARI_VERSIONS: readonly number[] = [26, 26.1, 26.2];
+
+/**
+ * Newest stable major of Chrome or Firefox at `now` (ms since the epoch), so generated user agents
+ * never go stale: Akamai refuses a Chrome major a few releases old. Mirrors `agent_ladder` in
+ * `crates/web/src/reader.rs`.
+ */
+export function latestMajor(browser: CadenceBrowser, now = Date.now()): number {
+	const { major, releasedMs } = RELEASES[browser];
+	return major + Math.max(0, Math.floor((now - releasedMs) / RELEASE_MS));
+}
+
+function versions(browser: BrowserName): readonly number[] {
+	if (browser === "safari") return SAFARI_VERSIONS;
+	const latest = latestMajor(browser);
+	return [latest - 2, latest - 1, latest];
+}
 
 function pick<T>(values: readonly T[], rng: () => number): T {
 	const random = rng();
@@ -73,21 +97,31 @@ function formatLocales(locales: readonly string[]): string {
 		.join(",");
 }
 
+function platformToken(operatingSystem: OperatingSystem): string {
+	return operatingSystem === "windows"
+		? "Windows NT 10.0; Win64; x64"
+		: operatingSystem === "macos"
+			? "Macintosh; Intel Mac OS X 10_15_7"
+			: "X11; Linux x86_64";
+}
+
+/**
+ * Desktop Chrome user agent on `operatingSystem`, at the current stable major unless `version` (a
+ * launched browser's real major) is given. The one Chrome user agent template for page fetches,
+ * search providers, usage scrapers and launched browsers.
+ */
+export function chromeUserAgent(operatingSystem: OperatingSystem, version = latestMajor("chrome")): string {
+	return `Mozilla/5.0 (${platformToken(operatingSystem)}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36`;
+}
+
 function makeUserAgent(browser: BrowserName, operatingSystem: OperatingSystem, version: number): string {
 	if (browser === "safari") {
 		return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${version.toFixed(1)} Safari/605.1.15`;
 	}
-
-	const platform =
-		operatingSystem === "windows"
-			? "Windows NT 10.0; Win64; x64"
-			: operatingSystem === "macos"
-				? "Macintosh; Intel Mac OS X 10_15_7"
-				: "X11; Linux x86_64";
 	if (browser === "firefox") {
-		return `Mozilla/5.0 (${platform}; rv:${version}.0) Gecko/20100101 Firefox/${version}.0`;
+		return `Mozilla/5.0 (${platformToken(operatingSystem)}; rv:${version}.0) Gecko/20100101 Firefox/${version}.0`;
 	}
-	return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36`;
+	return chromeUserAgent(operatingSystem, version);
 }
 
 function makeProfile(options: ResolvedOptions, rng: () => number): BrowserProfile {
@@ -105,7 +139,7 @@ function makeProfile(options: ResolvedOptions, rng: () => number): BrowserProfil
 	}
 
 	const candidate = pick(candidates, rng);
-	const version = pick(VERSIONS[candidate.browser], rng);
+	const version = pick(versions(candidate.browser), rng);
 	return {
 		...candidate,
 		version,
@@ -141,7 +175,7 @@ export class HeaderGenerator {
 					? "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
 					: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 			"user-agent": profile.userAgent,
-			"accept-encoding": profile.browser === "safari" ? "gzip, deflate, br" : "gzip, deflate, br, zstd",
+			"accept-encoding": profile.browser === "safari" ? "gzip, deflate, br" : BROWSER_ACCEPT_ENCODING,
 			"accept-language": formatLocales(resolved.locales.length > 0 ? resolved.locales : DEFAULT_OPTIONS.locales),
 			"upgrade-insecure-requests": "1",
 			"sec-fetch-dest": "document",

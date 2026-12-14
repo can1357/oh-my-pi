@@ -23,7 +23,7 @@ import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOp
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
-import { isTernPane } from "./driver/caps/identity";
+import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
@@ -35,6 +35,7 @@ import {
 	type TranscriptScroll,
 } from "./term/backend";
 import type { Theme } from "./theme/contract";
+import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
@@ -150,6 +151,13 @@ export interface Host {
 	 * dropped its description, gets it again (a plain terminal replays history instead).
 	 */
 	redescribe(node: UiNode): void;
+	/**
+	 * The main region shows another document from the next frame on (another session's
+	 * transcript): Tern gets its nodes under fresh wire ids and starts the view at its end instead
+	 * of holding the old reading position on whatever took the old nodes' places. Nothing in a
+	 * plain terminal, where a history replay already starts at the end.
+	 */
+	renew(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
@@ -177,6 +185,11 @@ export interface Host {
 	 * listeners hear one (a no-op natively).
 	 */
 	requestFrame(): void;
+	/**
+	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
+	 * synchronous work that would hold the timer back. Nothing when no change is pending.
+	 */
+	presentNow(): void;
 	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
@@ -274,6 +287,7 @@ type Renderer = Pick<
 	| "contentInHistory"
 	| "replayHistory"
 	| "redescribe"
+	| "renew"
 	| "dispatch"
 	| "feature"
 	| "checkoutShown"
@@ -284,6 +298,7 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
+	| "presentNow"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
@@ -296,12 +311,18 @@ type Renderer = Pick<
  * In a Tern pane (`TERM_PROGRAM=tern`) the surface opens natively right after
  * the driver starts, on an assumed `hello` (`TspConnection.assume`), instead
  * of waiting for the reply: on a loaded machine the reply can come after a
- * fixed wait gave up. The reply then replaces what was assumed. When the
- * terminal answers DA1 without it, answers a version this build does not
- * speak, or stays silent for {@link HELLO_CONFIRM_MS}, the surface closes and
- * the host falls back to the terminal renderer ({@link Host.onChange}).
+ * fixed wait gave up. The reply then replaces what was assumed. A pane that
+ * answered DA1 without it while the driver started never opens the surface
+ * (its `TERM_PROGRAM=tern` was inherited: another emulator draws it, and
+ * would print the TSP messages). When the terminal answers DA1 without it
+ * later, answers a version this build does not speak, or stays silent for
+ * {@link HELLO_CONFIRM_MS}, the surface closes and the host falls back to the
+ * terminal renderer ({@link Host.onChange}).
  */
 export async function startHost(options: HostOptions): Promise<Host> {
+	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
+	// not on this thread when the first blocks of a resumed transcript paint.
+	void prepareHighlighting();
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
@@ -347,7 +368,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	if (options.title) driver.setTitle(options.title);
 	let connection = await connecting;
 	if (assumed) {
-		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it.
+		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it
+		// (DA1 came first, or the reply named a version this build does not speak).
 		if (driver.tspExpected && assumed.confirmation !== "unsupported") connection = assumed;
 		else assumed.close();
 	}
@@ -413,6 +435,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: () => false,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
+			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
@@ -422,6 +445,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
+			presentNow: () => backend.flush(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -449,6 +473,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
+			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
@@ -486,10 +511,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: node => backend.contentInHistory(node),
 			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
+			renew: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
+			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -541,11 +568,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		contentInHistory: node => renderer.contentInHistory(node),
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
+		renew: () => renderer.renew(),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);

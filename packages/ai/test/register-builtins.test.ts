@@ -189,4 +189,56 @@ describe("register-builtins lazy streams", () => {
 			}
 		},
 	);
+
+	describe("stallSignal", () => {
+		function hungProvider() {
+			const parked = Promise.withResolvers<void>();
+			setBedrockProviderModule({
+				streamBedrock: () =>
+					({
+						async *[Symbol.asyncIterator]() {
+							yield { type: "start", partial: message() } as const;
+							parked.resolve();
+							// Ignores its abort signal entirely: only the forwarder's race can end the stream.
+							await new Promise<never>(() => {});
+						},
+					}) as unknown as AssistantMessageEventStream,
+			});
+			return parked.promise;
+		}
+
+		it("fails a hung request as a retriable stall", async () => {
+			const parked = hungProvider();
+			const stall = new AbortController();
+			const result = streamBedrock(createModel(), baseContext, {
+				stallSignal: stall.signal,
+				streamIdleTimeoutMs: 0,
+				streamFirstEventTimeoutMs: 0,
+			}).result();
+			await parked;
+			stall.abort();
+			const final = await result;
+			expect(final).toMatchObject({
+				stopReason: "error",
+				errorMessage: "Provider stream stalled while waiting for the next event",
+			});
+			expect(final.errorId).toBeDefined();
+			expect(AIError.retriable(final.errorId)).toBe(true);
+		});
+
+		it("still reports a caller abort as aborted", async () => {
+			const parked = hungProvider();
+			const controller = new AbortController();
+			const stall = new AbortController();
+			const result = streamBedrock(createModel(), baseContext, {
+				signal: controller.signal,
+				stallSignal: stall.signal,
+				streamIdleTimeoutMs: 0,
+				streamFirstEventTimeoutMs: 0,
+			}).result();
+			await parked;
+			controller.abort();
+			expect(await result).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
+		});
+	});
 });

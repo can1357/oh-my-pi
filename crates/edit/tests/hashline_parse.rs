@@ -780,6 +780,7 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		changed_anchors:    Vec::new(),
 		removed_anchors:    Vec::new(),
 		hash_recognized:    true,
+		anchors_relocated:  true,
 		tag_origin_paths:   Vec::new(),
 	};
 	let message = format_mismatch_message(&stale);
@@ -802,6 +803,7 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		changed_anchors:    Vec::new(),
 		removed_anchors:    Vec::new(),
 		hash_recognized:    false,
+		anchors_relocated:  false,
 		tag_origin_paths:   vec!["/build/x/wt/crates/a/mcp.rs".into()],
 	};
 	let message = format_mismatch_message(&known_elsewhere);
@@ -812,9 +814,12 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 	assert!(message.contains("#3C4D"));
 }
 
+/// Rows at the numbers the edit wrote (an unknown tag, or one whose version
+/// the store evicted) are offered for a resend only when shown and when no
+/// other file holds the tag. Rows relocated from a retained version are not.
 #[test]
-fn unknown_tag_rejection_offers_resend_only_for_shown_rows_of_this_file() {
-	let details = |anchors: Vec<u32>, origins: Vec<String>| MismatchDetails {
+fn unrelocated_rows_are_offered_for_resend_only_when_shown_for_this_file() {
+	let details = |recognized: bool, anchors: Vec<u32>, origins: Vec<String>| MismatchDetails {
 		path:               Some("a.ts".into()),
 		expected_file_hash: "7E21".into(),
 		actual_file_hash:   "3C4D".into(),
@@ -823,13 +828,21 @@ fn unknown_tag_rejection_offers_resend_only_for_shown_rows_of_this_file() {
 		moved_anchors:      Vec::new(),
 		changed_anchors:    Vec::new(),
 		removed_anchors:    Vec::new(),
-		hash_recognized:    false,
+		hash_recognized:    recognized,
+		anchors_relocated:  false,
 		tag_origin_paths:   origins,
 	};
-	let offers_resend = |message: &str| message.contains("resend the edit under #3C4D");
-	assert!(offers_resend(&format_mismatch_message(&details(vec![1], Vec::new()))));
-	assert!(!offers_resend(&format_mismatch_message(&details(Vec::new(), Vec::new()))));
-	assert!(!offers_resend(&format_mismatch_message(&details(vec![1], vec!["/w/b.ts".into()]))));
+	let offers_resend = |details: &MismatchDetails| {
+		format_mismatch_message(details).contains("resend the edit under #3C4D")
+	};
+	for recognized in [false, true] {
+		assert!(offers_resend(&details(recognized, vec![1], Vec::new())));
+		assert!(!offers_resend(&details(recognized, Vec::new(), Vec::new())));
+		assert!(!offers_resend(&details(recognized, vec![1], vec!["/w/b.ts".into()])));
+	}
+	let relocated =
+		MismatchDetails { anchors_relocated: true, ..details(true, vec![1], Vec::new()) };
+	assert!(!offers_resend(&relocated));
 }
 
 #[test]

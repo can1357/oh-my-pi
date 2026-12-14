@@ -288,10 +288,6 @@ export class PageConsoleCapture {
 	#consoleHandler?: (message: ConsoleMessage) => void;
 	#pageErrorHandler?: (error: unknown) => void;
 	#requestFailedHandler?: (request: HTTPRequest) => void;
-	#protocolRequestHandler?: (event: Protocol.Network.RequestWillBeSentEvent) => void;
-	#protocolRequestFinishedHandler?: (event: Protocol.Network.LoadingFinishedEvent) => void;
-	#protocolRequestFailedHandler?: (event: Protocol.Network.LoadingFailedEvent) => void;
-	#frameNavigatedHandler?: (event: Protocol.Page.FrameNavigatedEvent) => void;
 	readonly #requests = new Map<Protocol.Network.RequestId, { method: string; url: string }>();
 
 	constructor(limit = DEFAULT_CAPTURE_LIMIT) {
@@ -358,48 +354,23 @@ export class PageConsoleCapture {
 
 		let session: CDPSession | undefined;
 		try {
-			const activeSession = await page.createCDPSession();
-			session = activeSession;
-			this.#protocolRequestHandler = event => {
-				this.#requests.set(event.requestId, { method: event.request.method, url: event.request.url });
-				this.#onNavigationRequest(event);
-			};
-			this.#protocolRequestFinishedHandler = event => {
-				this.#requests.delete(event.requestId);
-			};
-			this.#protocolRequestFailedHandler = event => {
-				if (event.requestId === this.#navigationRequestId) this.#onNavigationFailed();
-				const request = this.#requests.get(event.requestId);
-				this.#requests.delete(event.requestId);
-				if (!request) return;
-				this.#push({
-					seq: this.#allocateSequence(),
-					ts: Date.now(),
-					type: "requestfailed",
-					level: "error",
-					text: boundedText(`${request.method} ${request.url}: ${event.errorText}`, MAX_TEXT_CHARS),
-					location: request.url,
-				});
-			};
-			this.#frameNavigatedHandler = event => this.#onFrameNavigated(event);
-			activeSession.on("Network.requestWillBeSent", this.#protocolRequestHandler);
-			activeSession.on("Network.loadingFinished", this.#protocolRequestFinishedHandler);
-			activeSession.on("Network.loadingFailed", this.#protocolRequestFailedHandler);
-			activeSession.on("Page.frameNavigated", this.#frameNavigatedHandler);
+			// Puppeteer already receives Page and Network events on this session. A second subscription
+			// makes Chromium (and the relay) deliver another copy of the page's traffic to the worker.
+			session = page.mainFrame().client;
+			session.on("Network.requestWillBeSent", this.#onRequest);
+			session.on("Network.loadingFinished", this.#onRequestFinished);
+			session.on("Network.loadingFailed", this.#onRequestFailed);
+			session.on("Page.frameNavigated", this.#onFrameNavigated);
 			const [{ frameTree }] = await Promise.all([
-				activeSession.send("Page.getFrameTree"),
-				activeSession.send("Network.enable"),
-				activeSession.send("Page.enable"),
+				session.send("Page.getFrameTree"),
+				// Puppeteer tolerates an unsupported Network.enable; retain page-event fallback in that case.
+				session.send("Network.enable"),
 			]);
 			this.#mainFrameId = frameTree.frame.id;
 			this.#documentUrl = frameTree.frame.url;
-			this.#cdp = activeSession;
+			this.#cdp = session;
 		} catch {
-			await session?.detach().catch(() => undefined);
-			this.#protocolRequestHandler = undefined;
-			this.#protocolRequestFinishedHandler = undefined;
-			this.#protocolRequestFailedHandler = undefined;
-			this.#frameNavigatedHandler = undefined;
+			if (session) this.#stopProtocolCapture(session);
 			this.#documentUrl = page.url();
 		}
 		if (this.#generation === generation) await this.#setRuntime(isLocalDocumentUrl(this.#documentUrl), true);
@@ -459,19 +430,8 @@ export class PageConsoleCapture {
 		if (this.#page && this.#consoleHandler) this.#page.off("console", this.#consoleHandler);
 		if (this.#page && this.#pageErrorHandler) this.#page.off("pageerror", this.#pageErrorHandler);
 		if (this.#page && this.#requestFailedHandler) this.#page.off("requestfailed", this.#requestFailedHandler);
-		if (this.#cdp && this.#protocolRequestHandler) {
-			this.#cdp.off("Network.requestWillBeSent", this.#protocolRequestHandler);
-		}
-		if (this.#cdp && this.#protocolRequestFinishedHandler) {
-			this.#cdp.off("Network.loadingFinished", this.#protocolRequestFinishedHandler);
-		}
-		if (this.#cdp && this.#protocolRequestFailedHandler) {
-			this.#cdp.off("Network.loadingFailed", this.#protocolRequestFailedHandler);
-		}
-		if (this.#cdp && this.#frameNavigatedHandler) {
-			this.#cdp.off("Page.frameNavigated", this.#frameNavigatedHandler);
-		}
-		await Promise.all([this.#cdp?.detach().catch(() => undefined), this.#disarm()]);
+		if (this.#cdp) this.#stopProtocolCapture(this.#cdp);
+		await this.#disarm();
 		this.#page = undefined;
 		this.#cdp = undefined;
 		this.#mainFrameId = undefined;
@@ -482,15 +442,38 @@ export class PageConsoleCapture {
 		this.#consoleHandler = undefined;
 		this.#pageErrorHandler = undefined;
 		this.#requestFailedHandler = undefined;
-		this.#protocolRequestHandler = undefined;
-		this.#protocolRequestFinishedHandler = undefined;
-		this.#protocolRequestFailedHandler = undefined;
-		this.#frameNavigatedHandler = undefined;
 		this.#requests.clear();
 		this.clear();
 	}
 
-	#onNavigationRequest(event: Protocol.Network.RequestWillBeSentEvent): void {
+	#stopProtocolCapture(session: CDPSession): void {
+		session.off("Network.requestWillBeSent", this.#onRequest);
+		session.off("Network.loadingFinished", this.#onRequestFinished);
+		session.off("Network.loadingFailed", this.#onRequestFailed);
+		session.off("Page.frameNavigated", this.#onFrameNavigated);
+	}
+
+	#onRequestFinished = (event: Protocol.Network.LoadingFinishedEvent): void => {
+		this.#requests.delete(event.requestId);
+	};
+
+	#onRequestFailed = (event: Protocol.Network.LoadingFailedEvent): void => {
+		if (event.requestId === this.#navigationRequestId) this.#onNavigationFailed();
+		const request = this.#requests.get(event.requestId);
+		this.#requests.delete(event.requestId);
+		if (!request) return;
+		this.#push({
+			seq: this.#allocateSequence(),
+			ts: Date.now(),
+			type: "requestfailed",
+			level: "error",
+			text: boundedText(`${request.method} ${request.url}: ${event.errorText}`, MAX_TEXT_CHARS),
+			location: request.url,
+		});
+	};
+
+	#onRequest = (event: Protocol.Network.RequestWillBeSentEvent): void => {
+		this.#requests.set(event.requestId, { method: event.request.method, url: event.request.url });
 		if (event.type !== "Document" || event.frameId !== this.#mainFrameId || event.loaderId !== event.requestId)
 			return;
 		this.#navigationRequestId = event.requestId;
@@ -498,9 +481,9 @@ export class PageConsoleCapture {
 		// readies the next document carries Runtime into it (a `Runtime.disable` sent now lands after its scripts ran),
 		// so the session is detached instead.
 		if (!this.#explicit && !isLocalDocumentUrl(event.request.url)) void this.#disarm();
-	}
+	};
 
-	#onFrameNavigated(event: Protocol.Page.FrameNavigatedEvent): void {
+	#onFrameNavigated = (event: Protocol.Page.FrameNavigatedEvent): void => {
 		const frame = event.frame;
 		if (frame.id !== this.#mainFrameId) return;
 		// A commit reported after a newer navigation started must not re-arm Runtime for that newer document.
@@ -509,7 +492,7 @@ export class PageConsoleCapture {
 		this.#documentUrl = frame.url;
 		// Arming after commit loses nothing: Runtime.enable replays what this document logged before it.
 		void this.#setRuntime(this.#explicit || isLocalDocumentUrl(frame.url), true);
-	}
+	};
 
 	#onNavigationFailed(): void {
 		this.#navigationRequestId = undefined;

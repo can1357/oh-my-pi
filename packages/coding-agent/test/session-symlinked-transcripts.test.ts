@@ -27,7 +27,7 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 	let real = "";
 
 	beforeEach(async () => {
-		root = TempDir.createSync("@omp-session-symlink-");
+		root = TempDir.createSync("omp-session-symlink-");
 		sessionsDir = root.join("sessions");
 		await fs.mkdir(sessionsDir);
 		real = await writeJsonl(root.join("src", "transcript.jsonl"), [
@@ -78,8 +78,12 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 		await fs.link(real, hardlink);
 
 		const listing = await listAllSessionsForPicker(storage, new Set(), sessionsDir);
-		const paths = await Promise.all((await listing.complete).map(session => fs.realpath(session.path)));
-		expect(paths.sort()).toEqual([await fs.realpath(real), await fs.realpath(hardlink)].sort());
+		// Compare listed names, not realpaths: on macOS, realpath of a hardlink may
+		// return a sibling hardlink's path (here `real`, which the aliases resolve to).
+		const names = (await listing.complete).map(session => path.basename(session.path));
+		expect(names).toHaveLength(2);
+		expect(names).toContain("hard.jsonl");
+		expect(names.filter(name => name.startsWith("alias-"))).toHaveLength(1);
 	});
 
 	it("does not follow a bucket symlink out of the sessions root", async () => {

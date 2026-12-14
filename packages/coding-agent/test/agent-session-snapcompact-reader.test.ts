@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -66,7 +68,7 @@ function requestContent(messages: readonly Message[] = []): { text: string; imag
 	);
 	return {
 		text: blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
-		images: blocks.flatMap(block => (block.type === "text" ? [] : [block.data])),
+		images: blocks.flatMap(block => (block.type === "image" ? [block.data] : [])),
 	};
 }
 
@@ -131,7 +133,7 @@ function startSession(
 	settings?: Record<string, unknown>,
 ): harness.TestSession {
 	const registry = harness.createTestRegistry();
-	for (const provider of ["openai", "fireworks", "opencode-go", "google"])
+	for (const provider of ["openai", "fireworks", "opencode-go", "google", "google-custom"])
 		registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
 	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
@@ -318,6 +320,61 @@ describe("snapcompact archive read by another model", () => {
 		},
 	);
 
+	/** A session on a 2048px `8on22-bw` reader with no dense cutoff, its overflowing archive read once (128-row middle). */
+	async function warmDenseMiddle() {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept.", timestamp: Date.now() });
+		const text = Array.from({ length: 8_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n");
+		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+		const archive = { frames: [frame], text, textHead: "", textTail: "", totalChars: text.length, truncatedChars: 0 };
+		sessionManager.appendCompaction("Archived.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+			preserveData: { snapcompact: archive },
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept." }]));
+		const { identity: _id, ...base } = getBundledModel("google", "gemini-3.5-flash")!;
+		const gemma = buildModel({
+			...base,
+			provider: "google-custom",
+			id: "gemma-3-27b-it",
+			snapcompactShape: { variant: "8on22-bw", frameSize: 2048 },
+		});
+		const { session, mock } = startSession(sessionManager, gemma, {
+			"compaction.enabled": false,
+			"contextPromotion.enabled": false,
+		});
+		const statedRows = async (prompt: string) => {
+			await session.prompt(prompt);
+			return requestContent(mock.calls.at(-1)?.context.messages).text.match(/up to \d+ rows tall/g);
+		};
+		expect(await statedRows("Warm.")).toEqual(["up to 93 rows tall", "up to 128 rows tall"]);
+		return { session, statedRows, base };
+	}
+
+	it("does not serve a cached dense-middle render to a reader whose dense shape forbids it", async () => {
+		const { session, statedRows, base } = await warmDenseMiddle();
+		await session.setModel(buildModel({ ...base, provider: "google-custom", id: "gemini-4-neon" }));
+		expect(await statedRows("Read.")).toEqual(["up to 93 rows tall"]);
+	});
+
+	it("re-renders for a dense cutoff its provider registers later, even when the rule changes mid-render", async () => {
+		const { statedRows } = await warmDenseMiddle();
+		const cutoff = { "snapcompact-dense-max-frame-size": 1568 };
+		setRuntimeProviderRule("google-custom", cutoff);
+		try {
+			const render = snapcompact.compact;
+			vi.spyOn(snapcompact, "compact").mockImplementationOnce((...args) => {
+				setRuntimeProviderRule("google-custom", undefined);
+				return render(...args);
+			});
+			await statedRows("Rule dropped mid-render.");
+			setRuntimeProviderRule("google-custom", cutoff);
+			expect(await statedRows("After cutoff.")).toEqual(["up to 93 rows tall"]);
+		} finally {
+			setRuntimeProviderRule("google-custom", undefined);
+		}
+	});
+
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
 		const reader = await setup(gpt);
 		const alias: Model = {
@@ -383,19 +440,29 @@ describe("snapcompact archive read by another model", () => {
 		await turn(reader, deepseek, { contains: [imagedReply(reader.archive)], absent: [OMITTED], frames: "none" });
 	});
 
-	it("sends DeepSeek V4.1 Flash the archive's text in place of its frames, and the user's image as an image", async () => {
-		const reader = await setup(gpt);
+	it.each([
+		// Already in the shape DeepSeek would read: text still wins over keeping the frames.
+		["GPT", gpt, true],
+		// Drawn at Claude's 1932px, not the shape DeepSeek would read: text still wins over a re-render.
+		["Claude Opus 5.5", claude, false],
+	] as const)(
+		"sends DeepSeek V4.1 Flash the archive's text in place of its frames after %s, and the user's image as an image",
+		async (_, archiveModel, sameShape) => {
+			const edge = snapcompact.resolveShape(deepseekFlash).frameSize;
+			expect(snapcompact.resolveShape(archiveModel).frameSize === edge).toBe(sameShape);
+			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
 
-		await reader.session.setModel(deepseekFlash);
-		await reader.session.prompt("What is in this image?", { images: [IMAGE] });
-		const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
-		const { text, images } = requestContent(sent);
-		// The image the user attached, in the user's own turn; no archive frames beside it.
-		expect(images).toHaveLength(1);
-		expect(requestContent(sent.slice(-1)).images).toEqual(images);
-		expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
-		expectOriginalIntact(reader);
-	});
+			await reader.session.setModel(deepseekFlash);
+			await reader.session.prompt("What is in this image?", { images: [IMAGE] });
+			const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
+			const { text, images } = requestContent(sent);
+			// The image the user attached, in the user's own turn; no archive frames beside it.
+			expect(images).toHaveLength(1);
+			expect(requestContent(sent.slice(-1)).images).toEqual(images);
+			expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
+			expectOriginalIntact(reader);
+		},
+	);
 
 	// Written before `Archive.text` (or by an extension): its middle exists only as frames, or not at all.
 	const framesOnly = (archive: snapcompact.Archive) => delete archive.text;
