@@ -90,6 +90,50 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 	return models ? (Array.from(models.values()) as Model<Api>[]) : [];
 }
 
+const bundledHosts = new Map<string, string | null>();
+
+/** Hostname of the provider's bundled base URL; every provider bundles one origin. */
+function bundledHost(provider: string): string | null {
+	let host = bundledHosts.get(provider);
+	if (host !== undefined) return host;
+	host = null;
+	if (isGeneratedProvider(provider)) {
+		for (const row of getBundledModels(provider)) {
+			try {
+				host = new URL(row.baseUrl).hostname;
+				break;
+			} catch {}
+		}
+	}
+	bundledHosts.set(provider, host);
+	return host;
+}
+
+/**
+ * Whether {@link url} is HTTPS to {@link provider}'s own endpoint: the host of
+ * its bundled base URL or one of its `endpoint-hosts`, which
+ * {@link endpointHosts} reads only when the URL passes the earlier checks. A
+ * custom provider, or a catalog provider whose `baseUrl` points at a gateway,
+ * proxy, or local server, is not.
+ */
+export function isProviderEndpointUrl(
+	provider: string,
+	url: string | undefined,
+	endpointHosts: () => unknown,
+): boolean {
+	if (!url) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== "https:") return false;
+	if (parsed.hostname === bundledHost(provider)) return true;
+	const hosts = endpointHosts();
+	return Array.isArray(hosts) && hosts.includes(parsed.hostname);
+}
+
 const bundledSlices = new Map<string, readonly Model<Api>[]>();
 const kSliceProvider = Symbol("bundledSlice.provider");
 const emptySlice: readonly Model<Api>[] = Object.freeze([]);

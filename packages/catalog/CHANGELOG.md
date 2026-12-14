@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kimi at an address omp does not know as a Kimi host (a gateway, a proxy, or Azure AI Foundry) no longer gets a `.` placeholder in a tool-call turn that has no text, a placeholder Kimi copied into its next reply; Moonshot, OpenRouter, OpenCode and the other known hosts keep it ([#22834](https://github.com/can1357/oh-my-pi/pull/22834) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
