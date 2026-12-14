@@ -6,6 +6,7 @@ import type {
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
+	buildApprovalPrompt,
 	type ApprovalMode,
 	canToolAllowAvoidPrompt,
 	denyError,
@@ -1082,5 +1083,20 @@ describe("presentApproval", () => {
 		);
 		expect(answer).toBe("session");
 		expect(calls).toEqual([]);
+	});
+});
+
+describe("buildApprovalPrompt", () => {
+	it("sanitizes sessionLabel via sanitizeText", async () => {
+		const prompt = await buildApprovalPrompt(
+			tool("bash", "exec"),
+			{ command: "cd /tmp/dir && pwd" },
+			{
+				reason: "test",
+				sessionLabel: "Trust /tmp/SECRET_TOKEN/dir for this session",
+				sanitizeText: text => text.replace("SECRET_TOKEN", "[REDACTED]"),
+			},
+		);
+		expect(prompt.session).toBe("Trust /tmp/[REDACTED]/dir for this session");
 	});
 });

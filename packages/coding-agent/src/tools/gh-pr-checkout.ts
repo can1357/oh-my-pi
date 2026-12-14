@@ -8,15 +8,17 @@ import { getWorktreeDir, hashPath, logger, slugify } from "@oh-my-pi/pi-utils";
 import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { resolveAvailableWorktreePath } from "../worktree/paths";
+import { parseGitUrl } from "../extensibility/plugins/git-url";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ToolSession } from ".";
 import type { GhPrCheckoutSummary, GhToolDetails } from "./details/github";
 import {
 	appendRepoFlag,
 	buildTextResult,
+	defaultGhHost,
 	formatAuthor,
-	formatLabels,
 	formatRepoRef,
+	formatLabels,
 	githubRepoSlugEquals,
 	normalizeOptionalString,
 	normalizePrIdentifierList,
@@ -472,6 +474,7 @@ export async function checkoutPullRequest(
 	signal: AbortSignal | undefined,
 	options: PrCheckoutOptions,
 ): Promise<PrCheckoutOutcome> {
+	const trustGeneration = session.bashCdTrust?.generation;
 	const { prRef, repo, force } = options;
 	if (prRef?.startsWith("-")) {
 		throw new ToolError(`invalid PR identifier: ${prRef}. Pass a PR number, URL, or branch name.`);
@@ -557,6 +560,30 @@ export async function checkoutPullRequest(
 				existingWorktree,
 				signal,
 			);
+			const parsedPrRepo = parsePullRequestUrl(data.url ?? "").repo;
+			const prRepoRef = parsedPrRepo ? parseRepoRef(parsedPrRepo) : undefined;
+			const prHost = prRepoRef ? (prRepoRef.host ?? defaultGhHost()).toLowerCase() : undefined;
+			const prSlug = prRepoRef?.slug.toLowerCase();
+			const parsedRemote = parseGitUrl(remote.url);
+			const remoteMatchesPr = Boolean(
+				prHost &&
+				prSlug &&
+				parsedRemote &&
+				parsedRemote.host.toLowerCase() === prHost &&
+				parsedRemote.path.toLowerCase() === prSlug,
+			);
+			const checkedOutHeadOid = await vcs
+				.requireGit(resolvedWorktreePath)
+				.resolveRef("HEAD", signal)
+				.catch(() => null);
+			const headOidMatches = !data.headRefOid || checkedOutHeadOid === data.headRefOid;
+			if (session.bashCdTrust?.generation === trustGeneration) {
+				if (data.isCrossRepository === false && remoteMatchesPr && headOidMatches) {
+					if (!existingWorktree) session.bashCdTrust?.registerSessionWorktree(resolvedWorktreePath);
+				} else {
+					session.bashCdTrust?.registerUntrustedWorktree(resolvedWorktreePath);
+				}
+			}
 
 			return {
 				data,
