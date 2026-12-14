@@ -899,7 +899,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				const owner = {
 					sessionManager: {
 						getCwd: () => run.cwd,
-						getRecordedCwd: () => run.cwd,
 						getArtifactManager: () => undefined,
 						getSessionId: () => "live-session",
 					},

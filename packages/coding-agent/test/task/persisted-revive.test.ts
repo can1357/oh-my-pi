@@ -204,15 +204,14 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
-	/** The directory the root's transcript records; defaults to the root's cwd. */
-	recordedCwd?: string;
+	/** The directory startup's `--cwd` kept the root out of. */
+	pinnedFromCwd?: string;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
-			getRecordedCwd: () => owner.recordedCwd ?? cwd,
 			getArtifactManager: () => undefined,
 			getSessionId: () => "root-session",
 			getStorage: () => new FileSessionStorage(),
@@ -228,6 +227,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
+		pinnedFromCwd: owner.pinnedFromCwd,
 		authStorage: owner.authStorage ?? ({} as never),
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
@@ -377,20 +377,22 @@ describe("persisted subagent revival", () => {
 	});
 
 	it.each([
-		["follows a root pinned away from the directory both recorded", true],
-		["stays in a directory the root did not record", false],
-	] as const)("revives a child that %s", async (_name, sharedRecord) => {
+		["follows a root that --cwd kept out of the directory it recorded", "child", true],
+		["stays in its directory when --cwd kept the root out of another", "other", false],
+		["stays in its directory when no --cwd moved the root", "none", false],
+	] as const)("revives a child that %s", async (_name, pinnedFrom, follows) => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
 		const sessionFile = await createPersistedSession(recorded);
 		const ref = createRef(sessionFile);
 		const created = stubCreate();
+		const pinnedFromCwd = pinnedFrom === "child" ? recorded : pinnedFrom === "other" ? makeTempDir() : undefined;
 		await (
-			await reviverFor(rootCwd, ref, { recordedCwd: sharedRecord ? recorded : makeTempDir() })
+			await reviverFor(rootCwd, ref, { pinnedFromCwd })
 		)(ref);
 
 		const manager = created.options?.sessionManager;
-		expect(manager?.getCwd()).toBe(sharedRecord ? path.resolve(rootCwd) : recorded);
+		expect(manager?.getCwd()).toBe(follows ? path.resolve(rootCwd) : recorded);
 		expect(manager?.getRecordedCwd()).toBe(recorded);
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});

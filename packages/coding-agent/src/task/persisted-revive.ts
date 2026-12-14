@@ -72,6 +72,11 @@ import type { AgentDefinition } from "./types";
  */
 export interface PersistedSubagentReviveContext {
 	session: AgentSession;
+	/**
+	 * The directory startup's explicit `--cwd` kept the resumed root session out of. A subagent recorded there ran
+	 * where the root ran, so it is revived where the root runs now.
+	 */
+	pinnedFromCwd?: string;
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
 	settings: Settings;
@@ -105,8 +110,8 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
-	/** The directory {@link root}'s transcript records, which a resume pinned to `--cwd` runs it outside of. */
-	readonly rootRecordedCwd: string | undefined;
+	/** {@link PersistedSubagentReviveContext.pinnedFromCwd}. */
+	readonly pinnedFromCwd: string | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -231,7 +236,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
-				rootRecordedCwd: root.sessionManager.getRecordedCwd(),
+				pinnedFromCwd: ctx.pinnedFromCwd,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -473,14 +478,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
-		// A child recorded in the root's recorded directory ran where the root ran, so it follows a root that a
-		// resume pinned to --cwd runs elsewhere: tools take the cwd from the manager, which reopened in the recorded
-		// one. A child recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
+		// A child recorded in the directory startup's --cwd kept the root out of ran where the root ran, so it
+		// follows the root: tools take the cwd from the manager, which reopened in the recorded directory. The
+		// move is recorded once at startup, so a later /new or /fork, which rewrites the root's header, keeps it.
+		// A child recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
 		const childRecordedCwd = reopened.getRecordedCwd();
 		if (
-			spec.rootRecordedCwd &&
+			spec.pinnedFromCwd &&
 			childRecordedCwd &&
-			path.resolve(childRecordedCwd) === path.resolve(spec.rootRecordedCwd) &&
+			path.resolve(childRecordedCwd) === path.resolve(spec.pinnedFromCwd) &&
 			path.resolve(reopened.getCwd()) !== path.resolve(cwd)
 		) {
 			reopened.setCwdWithoutRelocation(cwd);
