@@ -6,6 +6,10 @@
 
 - `omp -p --mode json --output-schema` now reports its result as an `output_schema_result` event, the same JSON text mode prints, including a result the model sent in sections ([#22602](https://github.com/can1357/oh-my-pi/pull/22602) by [@Dangerboi](https://github.com/Dangerboi)).
 
+### Fixed
+
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes
