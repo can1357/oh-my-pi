@@ -123,6 +123,16 @@ jobs:
           CARGO_PROFILE="$CARGO_PROFILE" \
             bash scripts/android-termux/build-natives.sh --compress
 
+      - name: Fetch prebuilt Bionic Bun from bun-v${{ env.BUN_VERSION }} release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "bun-v${BUN_VERSION}" \
+            --repo "${{ github.repository }}" \
+            -p "bun-v${BUN_VERSION}-android-arm64.xz" \
+            --dir "$OUT_DIR" \
+            --clobber
+
       - name: Finalize SHA256SUMS.txt
         run: |
           cd "$OUT_DIR"
@@ -139,6 +149,7 @@ jobs:
         with:
           name: oh-my-pi-termux-${{ steps.version.outputs.omp_version }}-android-arm64
           path: |
+            ${{ env.OUT_DIR }}/bun-v*-android-arm64.xz
             ${{ env.OUT_DIR }}/omp-js-bundle-*.tar.xz
             ${{ env.OUT_DIR }}/pi_natives.android-arm64.node.xz
             ${{ env.OUT_DIR }}/SHA256SUMS.txt
@@ -155,13 +166,12 @@ jobs:
 
           - **Commit:** \`${{ github.sha }}\`
           - **Artifacts:**
+            - \`bun-v${BUN_VERSION}-android-arm64.xz\` (fetched from \`bun-v${BUN_VERSION}\` release)
             - \`omp-js-bundle-${OMP_VERSION}.tar.xz\`
             - \`pi_natives.android-arm64.node.xz\`
             - \`SHA256SUMS.txt\`
 
-          > Note: Reuse your existing Bionic-native \`bun-v1.4.5-android-arm64\` binary in \`~/.local/bin/bun\`.
-
-          To update locally in Termux:
+          To install or update locally in Termux:
           \`\`\`sh
           gh release download ${TAG} --repo ${{ github.repository }} --dir ~/downloads/oh-my-pi-android-arm64 --clobber
           sh scripts/android-termux/install-termux.sh ~/downloads/oh-my-pi-android-arm64
@@ -171,6 +181,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              "$OUT_DIR"/bun-v*-android-arm64.xz \
               "$OUT_DIR"/omp-js-bundle-*.tar.xz \
               "$OUT_DIR"/pi_natives.android-arm64.node.xz \
               "$OUT_DIR"/SHA256SUMS.txt \
@@ -180,6 +191,7 @@ jobs:
               --notes "$NOTES"
           else
             gh release create "$TAG" \
+              "$OUT_DIR"/bun-v*-android-arm64.xz \
               "$OUT_DIR"/omp-js-bundle-*.tar.xz \
               "$OUT_DIR"/pi_natives.android-arm64.node.xz \
               "$OUT_DIR"/SHA256SUMS.txt \
