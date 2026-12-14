@@ -5526,6 +5526,21 @@ export function modelsDevCatalogFallback(
 	};
 }
 
+/** Skip only the discovered row whose identity or matching policy rules are ambiguous. */
+export function skipAmbiguousModel<T>(provider: string, id: string, classify: () => T): T | undefined {
+	try {
+		return classify();
+	} catch (error) {
+		if (!(error instanceof AmbiguousIdentityError || error instanceof AmbiguousOverlapError)) throw error;
+		logger.warn("Skipping discovered model with ambiguous catalog rules", {
+			provider,
+			model: id,
+			error: error.message,
+		});
+		return undefined;
+	}
+}
+
 const COMMAND_CODE_PROVIDER_BASE_PATH = "https://api.commandcode.ai/provider";
 
 /** Command Code: mixed-protocol discovery; `api-routes` pin each row's transport, `commandcode.kdl` its policy. */
@@ -5580,7 +5595,13 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 							}
 						}
 					}
-					const model = withAdvertisedEfforts(spec, advertised, spec.api === "anthropic-messages");
+					// Effort preparation can classify the id before the model manager's per-row build guard.
+					const model = advertised
+						? skipAmbiguousModel(spec.provider, spec.id, () =>
+								withAdvertisedEfforts(spec, advertised, spec.api === "anthropic-messages"),
+							)
+						: spec;
+					if (!model) return null;
 					const input = isRecord(entry.modalities) ? entry.modalities.input : undefined;
 					if (Array.isArray(input) || typeof entry.attachment === "boolean") {
 						model.inputAuthoritative = true;

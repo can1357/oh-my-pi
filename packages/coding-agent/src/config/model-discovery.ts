@@ -10,7 +10,6 @@ import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
-import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -27,6 +26,7 @@ import {
 	OPENROUTER_BASE_URL,
 	perTokenPricingCost,
 	resolveLiteLLMApi,
+	skipAmbiguousModel,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
 	extractAdvertisedReasoning,
@@ -40,7 +40,7 @@ import {
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
 import { resolveProviderEndpointType } from "./provider-endpoint-type";
 
@@ -1322,25 +1322,6 @@ export async function discoverOpenAIModelsList(
 		if (model) built.push(model);
 	}
 	return built;
-}
-
-/**
- * Runs one discovered model's catalog classification. Classification stays
- * strict, so an upstream id that names two vendors (`amazon/openai.gpt-...`)
- * throws; skip that one model rather than losing the provider's whole list.
- */
-function skipAmbiguousModel<T>(provider: string, id: string, classify: () => T): T | undefined {
-	try {
-		return classify();
-	} catch (error) {
-		if (!(error instanceof AmbiguousIdentityError)) throw error;
-		logger.warn("Skipping discovered model with an ambiguous identity", {
-			provider,
-			model: id,
-			error: error.message,
-		});
-		return undefined;
-	}
 }
 
 export async function discoverLiteLLMModels(

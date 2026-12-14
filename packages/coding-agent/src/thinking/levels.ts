@@ -143,11 +143,13 @@ export function takesPerMessageEffort(model: Model): boolean {
 }
 
 /**
- * Resolves a selector against the current model while preserving explicit "off".
+ * Resolves a selector while preserving explicit "off". Request callers also
+ * retain the on signal for binary switches and the original key for wire aliases.
  */
 export function resolveThinkingLevelForModel(
 	model: Model | undefined,
 	level: ThinkingLevel | undefined,
+	purpose: "selection" | "request" = "selection",
 ): ResolvedThinkingLevel | undefined {
 	if (level === undefined || level === ThinkingLevel.Inherit) {
 		return undefined;
@@ -155,7 +157,7 @@ export function resolveThinkingLevelForModel(
 	if (level === ThinkingLevel.Off) {
 		return ThinkingLevel.Off;
 	}
-	return clampThinkingLevelForModel(model, level);
+	return clampThinkingLevelForModel(model, level, purpose);
 }
 
 /**

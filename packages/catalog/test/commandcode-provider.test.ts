@@ -232,6 +232,18 @@ describe("Command Code provider support", () => {
 		expect(anonymous.requests[0].headers.has("authorization")).toBe(false);
 	});
 
+	test("an ambiguous advertised id does not discard live updates or new models", async () => {
+		const ambiguous = "amazon/openai.gpt-6.1-sol";
+		const models = await resolveRoster([
+			{ id: "gpt-5.6-sol", supported_reasoning_levels: ["medium"] },
+			{ id: ambiguous, supported_reasoning_levels: ["low", "high"] },
+			{ id: "vendor/new", attachment: true },
+		]);
+		expect(byId(models, "gpt-5.6-sol")?.thinking?.efforts).toEqual([Effort.Medium]);
+		expect(byId(models, ambiguous)).toBeUndefined();
+		expect(byId(models, "vendor/new")?.input).toEqual(["text", "image"]);
+	});
+
 	test("uses advertised effort tiers, defaults and off switches on new Command Code routes", async () => {
 		const models = await resolveRoster([
 			{

@@ -333,7 +333,7 @@ export async function resolveBenchTargets(
 		return {
 			selector,
 			model,
-			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(result.thinkingLevel)),
+			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(result.thinkingLevel), "request"),
 		};
 	};
 	let outcomes = resolvePass();
