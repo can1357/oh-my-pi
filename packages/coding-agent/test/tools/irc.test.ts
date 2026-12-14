@@ -3,6 +3,7 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -417,6 +418,36 @@ describe("IRC", () => {
 			});
 			expect(replica.delivered).toEqual([]);
 			expect(bus.take("0-Replica")).toBeUndefined();
+		});
+
+		it("executeSend renders a remote collab guest refusal as could-not-receive, not not-running, when the recipient is absent locally", async () => {
+			// Cross-process: the recipient lives in another omp instance (addressed by
+			// pid) and refuses as a collab guest replica. It is absent from this
+			// sender-local registry, so local absence alone would previously render
+			// 'is not running'; the failed receipt's error is authoritative.
+			const remotePid = process.pid + 4242;
+			const remoteTo = `${remotePid}/0-Replica`;
+			const collabError = `Agent "${remoteTo}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`;
+			vi.spyOn(mesh, "agentMesh").mockReturnValue({
+				send: async (_to: unknown, _from: string, _body: string) => ({
+					to: remoteTo,
+					outcome: "failed",
+					error: collabError,
+				}),
+			} as never);
+			expect(registry.get(remoteTo)).toBeUndefined();
+
+			const result = await executeSend(
+				{ registry, senderId: "0-Main" },
+				{ to: remoteTo, message: "run with guest creds?", remote: true },
+			);
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+			expect(result.isError).toBe(true);
+			expect(text).toContain("could not receive the message");
+			expect(text).not.toContain("is not running");
+			expect(text).toContain("collab guest replica");
+			expect(result.details).toMatchObject({ op: "send", from: "0-Main", to: remoteTo });
+			expect(result.details.receipts).toEqual([{ to: remoteTo, outcome: "failed", error: collabError }]);
 		});
 
 		it("does not hand a collab guest replica's message to a pending waiter", async () => {
