@@ -799,23 +799,32 @@ describe("Cursor modern exec frames: Pi tools", () => {
 		expect(toolBlocks(output)).toMatchObject([{ arguments: { pattern: "hit", context: 3, limit: 50 } }]);
 	});
 
-	it("serves miniSweAgentBash from the existing shell handler under its own frame", async () => {
+	it.each([
+		["/repo", "/repo"],
+		// Unset stays unset: the host runs it in its session cwd and reports that, never the provider process's cwd.
+		["", "/session"],
+	])("serves miniSweAgentBash in working directory %p from the existing shell handler", async (dir, ranIn) => {
 		// Frame 52 carries the same ShellArgs/ShellResult pair as `shellArgs`, answered under result field 55.
-		const { frames } = await dispatch(
+		let handlerDir: string | undefined;
+		const { frames, output } = await dispatch(
 			{
 				case: "miniSweAgentBashArgs",
-				value: create(ShellArgsSchema, { command: "echo hi", workingDirectory: "/repo", toolCallId: "c1" }),
+				value: create(ShellArgsSchema, { command: "echo hi", workingDirectory: dir, toolCallId: "c1" }),
 			},
 			{
 				execHandlers: {
 					async shell(args) {
-						expect(args.command).toBe("echo hi");
-						return toolResult("hi", { toolCallId: "c1", toolName: "bash" });
+						handlerDir = args.workingDirectory;
+						return toolResult("hi", { toolCallId: "c1", toolName: "bash", details: { cwd: ranIn } });
 					},
 				},
 			},
 		);
-		expect(answer(frames, "miniSweAgentBashResult").result.case).toBe("success");
+		const result = answer(frames, "miniSweAgentBashResult").result;
+		expect(pick(result, "success").workingDirectory).toBe(ranIn);
+		expect(handlerDir).toBe(dir);
+		// The recorded call is the call that runs: the directory travels beside the command, not inside it.
+		expect(toolBlocks(output)).toMatchObject([{ arguments: { command: "echo hi" } }]);
 	});
 });
 

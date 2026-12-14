@@ -2434,25 +2434,20 @@ async function runExecServerMessage(
 		const toolCallId = crypto.randomUUID();
 		return runTool(resultCase, toolCallId, toolName, display, { args, toolCallId }, handler, ok, rejected, error);
 	};
-	// Shell frames display as the bridge maps them: `workingDirectory` → `cwd`, the ms budget as bash-tool seconds.
-	const runShell = (
-		resultCase: "shellResult" | "miniSweAgentBashResult",
-		args: proto.ShellArgs,
-		handlerGetsCwd: boolean,
-	): Promise<void> => {
+	// Shell frames display as the bridge maps them: the ms budget as bash-tool seconds. The host carries
+	// `workingDirectory` beside the command, never inside it, so approval rules see the command the model wrote. An
+	// unset directory stays unset so the host runs in its session cwd, which need not be `process.cwd()`
+	// (worktree-isolated subagents); `normalizedArgs` only fills the result frames Cursor requires a directory in.
+	const runShell = (resultCase: "shellResult" | "miniSweAgentBashResult", args: proto.ShellArgs): Promise<void> => {
 		const toolCallId = (args.toolCallId ||= crypto.randomUUID());
 		const normalizedArgs: proto.ShellArgs = { ...args, workingDirectory: args.workingDirectory || process.cwd() };
-		const display = {
-			command: args.command,
-			cwd: args.workingDirectory || undefined,
-			timeout: shellDeadlineSeconds(args),
-		};
+		const display = { command: args.command, timeout: shellDeadlineSeconds(args) };
 		return runTool(
 			resultCase,
 			toolCallId,
 			"bash",
 			display,
-			handlerGetsCwd ? normalizedArgs : args,
+			args,
 			execHandlers?.shell?.bind(execHandlers),
 			toolResult => buildShellResultFromToolResult(normalizedArgs, toolResult),
 			reason => buildShellRejectedResult(normalizedArgs.command, normalizedArgs.workingDirectory, reason),
@@ -2607,15 +2602,14 @@ async function runExecServerMessage(
 			);
 		}
 		case "shellArgs":
-			return runShell("shellResult", message.value, false);
-		// Same `ShellArgs`/`ShellResult` pair as `shellArgs` under its own frame number; the handler gets the cwd.
+			return runShell("shellResult", message.value);
+		// Same `ShellArgs`/`ShellResult` pair as `shellArgs` under its own frame number.
 		case "miniSweAgentBashArgs":
-			return runShell("miniSweAgentBashResult", message.value, true);
+			return runShell("miniSweAgentBashResult", message.value);
 		case "shellStreamArgs": {
 			const args = message.value;
 			synthesize((args.toolCallId ||= crypto.randomUUID()), "bash", {
 				command: args.command,
-				cwd: args.workingDirectory || undefined,
 				timeout: shellDeadlineSeconds(args),
 			});
 			return handleShellStreamArgs(args, execMsg, ctx);
@@ -3313,24 +3307,27 @@ function buildDeleteRejectedResult(path: string, reason: string) {
 	});
 }
 
+/**
+ * The Cursor result for a shell run. The host reports where the command ran as the bash result's `details.cwd`; the
+ * frame's own directory (or the provider's cwd, for an unset one) only stands in when it does not.
+ */
 function buildShellResultFromToolResult(
 	args: { command: string; workingDirectory: string },
 	toolResult: ToolResultMessage,
 ) {
 	const output = toolResultToText(toolResult);
+	const details = asRecord(toolResult.details);
+	const ranIn = details?.cwd;
+	const workingDirectory = typeof ranIn === "string" && ranIn.length > 0 ? ranIn : args.workingDirectory;
 	if (toolResult.isError) {
-		const code = asRecord(toolResult.details)?.exitCode;
+		const code = details?.exitCode;
 		const exitCode = typeof code === "number" && Number.isInteger(code) ? code : 1;
-		return buildShellFailureResult(args.command, args.workingDirectory, output || "Shell failed", exitCode);
+		return buildShellFailureResult(args.command, workingDirectory, output || "Shell failed", exitCode);
 	}
 	return create(proto.ShellResultSchema, {
 		result: {
 			case: "success",
-			value: create(proto.ShellSuccessSchema, {
-				command: args.command,
-				workingDirectory: args.workingDirectory,
-				stdout: output,
-			}),
+			value: create(proto.ShellSuccessSchema, { command: args.command, workingDirectory, stdout: output }),
 		},
 	});
 }
