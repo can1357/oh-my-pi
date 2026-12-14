@@ -8,6 +8,7 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
+- Fixed HTML exports hiding billed empty assistant attempts from the sidebar and omitting empty or aborted attempt labels and costs ([#22143](https://github.com/can1357/oh-my-pi/pull/22143) by [@brainage04](https://github.com/brainage04))
 
 ## [19.8.9] - 2026-12-22
 
