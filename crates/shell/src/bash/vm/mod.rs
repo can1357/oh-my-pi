@@ -9,8 +9,10 @@
 mod api;
 pub(crate) mod arith;
 mod builtins;
+pub(crate) use builtins::flow::eval_operands;
 mod callstack;
 mod command;
+pub(crate) use self::command::zsh_precommand_prefix;
 mod control;
 mod exec;
 mod expand;

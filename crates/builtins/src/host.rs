@@ -52,13 +52,12 @@ use futures::{
 	future::BoxFuture,
 	stream::{FuturesUnordered, StreamExt},
 };
-use parking_lot::Mutex;
 use omp_vfs::{BlockingFs, Metadata, absolute_path};
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::openfile::DescriptorPath;
 use crate::{
-	openfile::{self, Fd, OpenFile},
+	openfile::{self, DescriptorPath, Fd, OpenFile},
 	speech::SpeechHost,
 	stdio::{AsyncOut, Source},
 };
@@ -165,55 +164,55 @@ pub(crate) trait AsyncUtility: clap::Parser + Send + Sync + 'static {
 pub(crate) struct Host {
 	/// Standard input. Reads observe cancellation, so a blocked pipe read
 	/// fails with the cancellation error on abort instead of hanging the shell.
-	pub stdin:  Stdin,
+	pub stdin:       Stdin,
 	/// Standard output; the null device when fd 1 is closed. Raw: utilities
 	/// with bulk output buffer it themselves via [`Host::stdout_writer`].
-	pub stdout: OpenFile,
+	pub stdout:      OpenFile,
 	/// Standard error, buffered with the destination-aware policy of
 	/// [`StreamWriter`]; the null device when fd 2 is closed. When fd 2 shares
 	/// fd 1's destination (`2>&1`, or the default capture pipe), this is the
 	/// same serialized writer [`Host::stdout_writer`] returns, so interleaving
 	/// follows write order exactly.
-	pub stderr: StreamWriter,
+	pub stderr:      StreamWriter,
 	/// Whether stdout is a regular file, sampled before the SIGPIPE guard hid
 	/// its descriptor; picks [`Host::stdout_writer`]'s buffering.
-	stdout_is_file:        bool,
+	stdout_is_file:  bool,
 	/// Unwrapped stdout retained for provider-aware self-read detection; only
 	/// kept for [`Utility::CHECKS_STDOUT_PATH`] utilities.
-	stdout_handle:         Option<OpenFile>,
+	stdout_handle:   Option<OpenFile>,
 	/// Populated on the utility worker, where virtual handle queries may block.
-	stdout_metadata:       OnceLock<Option<Metadata>>,
+	stdout_metadata: OnceLock<Option<Metadata>>,
 	/// The effective umask, read once per invocation (see [`Host::umask`]).
-	umask:                 OnceLock<u32>,
+	umask:           OnceLock<u32>,
 
-	name:                  String,
-	paths:                 ShellPaths,
-	env:                   HashMap<String, String>,
-	cancel:                Arc<AtomicBool>,
-	exit_code:             i32,
+	name: String,
+	paths: ShellPaths,
+	env: HashMap<String, String>,
+	cancel: Arc<AtomicBool>,
+	exit_code: i32,
 	stdin_is_search_input: bool,
 	/// The shared stdout/stderr writer when both fds point at one
 	/// destination; `None` when they diverge.
-	merged_out:            Option<Arc<Mutex<StreamWriter>>>,
+	merged_out: Option<Arc<Mutex<StreamWriter>>>,
 	/// Emulated SIGPIPE state shared with every guarded stream handed out by
 	/// this host; see [`Sigpipe`].
-	sigpipe:               Arc<Sigpipe>,
+	sigpipe: Arc<Sigpipe>,
 	/// Requests to the adapter's [`CommandRunner`]; `None` unless the utility
 	/// set [`Utility::RUNS_COMMANDS`].
-	commands:              Option<flume::Sender<CommandRequest>>,
+	commands: Option<flume::Sender<CommandRequest>>,
 	/// Raised when the utility reports an error yet goes on; `None` when the
 	/// shell asked for no such report.
-	reported_error:        Option<Arc<AtomicBool>>,
+	reported_error: Option<Arc<AtomicBool>>,
 	/// The embedding application's speech synthesizer; `None` when it has
 	/// none.
-	speech:                Option<Arc<dyn SpeechHost>>,
+	speech: Option<Arc<dyn SpeechHost>>,
 	/// Immutable input supplied by an enclosing command, if any.
 	pub(crate) source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// The memory-backed stdout and stderr of an async utility; `None` for a
 	/// sync one, whose writers deliver on every write.
-	async_out:             Option<AsyncStreams>,
+	async_out: Option<AsyncStreams>,
 	/// Stdin as an async [`Source`], opened by the first [`Host::read_stdin`].
-	stdin_source:          Option<Source>,
+	stdin_source: Option<Source>,
 	/// One invocation-local action at a filesystem race boundary.
 	#[cfg(all(test, unix, feature = "util.rm"))]
 	test_hook: Option<(PathBuf, Box<dyn FnOnce() + Send + Sync>)>,
@@ -293,7 +292,9 @@ pub(crate) struct StdoutFile(Metadata);
 impl StdoutFile {
 	/// Whether `path` on `fs` is this file.
 	pub async fn is(&self, fs: &omp_vfs::Fs, path: &Path) -> bool {
-		fs.metadata(path).await.is_ok_and(|candidate| self.0.same_file(&candidate))
+		fs.metadata(path)
+			.await
+			.is_ok_and(|candidate| self.0.same_file(&candidate))
 	}
 
 	/// Whether `candidate` — metadata read from an already-open handle — is
@@ -315,10 +316,10 @@ const PACED_CLOCK_STRIDE: u32 = 64;
 /// When a loop paced by [`Host::pace_output`] last delivered its output, and
 /// its calls since the last clock read. Made by [`Host::output_pace`].
 pub(crate) struct OutputPace {
-	since:  Instant,
-	calls:  u32,
+	since: Instant,
+	calls: u32,
 	/// Output to a terminal is delivered per unit, as it is produced.
-	paced:  bool,
+	paced: bool,
 }
 
 impl OutputPace {
@@ -461,14 +462,20 @@ impl Write for SigpipeGuard {
 		if self.discards() {
 			return Ok(buf.len());
 		}
-		self.inner.write(buf).inspect_err(|error| self.gate.record(error))
+		self
+			.inner
+			.write(buf)
+			.inspect_err(|error| self.gate.record(error))
 	}
 
 	fn flush(&mut self) -> io::Result<()> {
 		if self.discards() {
 			return Ok(());
 		}
-		self.inner.flush().inspect_err(|error| self.gate.record(error))
+		self
+			.inner
+			.flush()
+			.inspect_err(|error| self.gate.record(error))
 	}
 }
 
@@ -499,7 +506,11 @@ struct CommandCancel {
 
 impl CommandCancel {
 	fn fired(&self) -> bool {
-		self.flag.load(Ordering::Relaxed) || self.token.as_ref().is_some_and(CancellationToken::is_cancelled)
+		self.flag.load(Ordering::Relaxed)
+			|| self
+				.token
+				.as_ref()
+				.is_some_and(CancellationToken::is_cancelled)
 	}
 }
 
@@ -547,7 +558,14 @@ impl std::fmt::Debug for ShellPaths {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		let mut debug = f.debug_struct("ShellPaths");
 		debug.field("cwd", &self.cwd);
-		debug.field("fds", &self.descriptors.iter().map(|(fd, _)| *fd).collect::<Vec<_>>());
+		debug.field(
+			"fds",
+			&self
+				.descriptors
+				.iter()
+				.map(|(fd, _)| *fd)
+				.collect::<Vec<_>>(),
+		);
 		debug.finish()
 	}
 }
@@ -575,12 +593,14 @@ impl ShellPaths {
 		let descriptors: Arc<[(i32, OpenFile)]> = descriptors.into_iter().collect();
 		// Engine-backed descriptors (a process substitution's pipe) open by path
 		// on every platform; host descriptors only through Unix's `/dev/fd`.
-		let filesystem = descriptors.iter().fold(filesystem, |filesystem, (fd, file)| {
-			match file.as_vfs().and_then(|file| file.try_clone().ok()) {
-				Some(file) => filesystem.mount_file(virtual_descriptor_path(*fd), file),
-				None => filesystem,
-			}
-		});
+		let filesystem = descriptors
+			.iter()
+			.fold(filesystem, |filesystem, (fd, file)| {
+				match file.as_vfs().and_then(|file| file.try_clone().ok()) {
+					Some(file) => filesystem.mount_file(virtual_descriptor_path(*fd), file),
+					None => filesystem,
+				}
+			});
 		Self { cwd, filesystem, descriptors }
 	}
 
@@ -676,7 +696,10 @@ impl ShellPaths {
 			// terminal, like the external commands the shell detaches into
 			// their own session.
 			DescriptorPath::Terminal => {
-				return if self.file(openfile::STDIN_FD).is_some_and(OpenFile::is_terminal) {
+				return if self
+					.file(openfile::STDIN_FD)
+					.is_some_and(OpenFile::is_terminal)
+				{
 					PathBuf::from("/dev/tty")
 				} else {
 					PathBuf::from(UNAVAILABLE_DESCRIPTOR)
@@ -695,7 +718,8 @@ impl ShellPaths {
 
 	/// The shell's open descriptor `fd`; `None` when it is closed.
 	pub fn file(&self, fd: i32) -> Option<&OpenFile> {
-		self.descriptors
+		self
+			.descriptors
 			.iter()
 			.find(|(shell_fd, _)| *shell_fd == fd)
 			.map(|(_, file)| file)
@@ -755,8 +779,7 @@ fn read_umask_uncached() -> Option<u32> {
 				.lines()
 				.find_map(|line| line.strip_prefix("Umask:"))
 				.and_then(|mask| u32::from_str_radix(mask.trim(), 8).ok())
-		})
-	{
+		}) {
 		return Some(mask);
 	}
 	probe_process_umask()
@@ -785,7 +808,11 @@ fn probe_process_umask() -> Option<u32> {
 			libc::close(read_fd);
 			let bytes = u32::from(libc::umask(0)).to_ne_bytes();
 			let written = libc::write(write_fd, bytes.as_ptr().cast(), bytes.len());
-			libc::_exit(if written == bytes.len() as isize { 0 } else { 1 });
+			libc::_exit(if written == bytes.len() as isize {
+				0
+			} else {
+				1
+			});
 		}
 	}
 	drop(writer);
@@ -822,12 +849,14 @@ impl Host {
 		self.paths.cwd()
 	}
 
-	/// Native working directory for utility subprocesses; rejects virtual filesystem views.
+	/// Native working directory for utility subprocesses; rejects virtual
+	/// filesystem views.
 	pub fn native_cwd(&self) -> io::Result<&Path> {
 		native_working_dir(self.fs(), self.cwd())
 	}
 
-	/// Resolves `path` to what the shell would open; see [`ShellPaths::resolve`].
+	/// Resolves `path` to what the shell would open; see
+	/// [`ShellPaths::resolve`].
 	///
 	/// Every path argument must go through this (or [`Host::paths`]) before
 	/// touching the filesystem: the host process's working directory and
@@ -876,7 +905,8 @@ impl Host {
 	/// test paths against; `None` when stdout is no regular file or the
 	/// utility did not set [`Utility::CHECKS_STDOUT_PATH`].
 	pub fn stdout_file(&self) -> Option<StdoutFile> {
-		self.stdout_metadata
+		self
+			.stdout_metadata
 			.get_or_init(|| self.stdout_handle.as_ref().and_then(handle_metadata))
 			.as_ref()
 			.filter(|stdout| stdout.is_file())
@@ -895,7 +925,9 @@ impl Host {
 	/// between the check and the open.
 	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
 	pub fn opened_is_stdout(&self, opened: &Metadata) -> bool {
-		self.stdout_file().is_some_and(|stdout| stdout.matches(opened))
+		self
+			.stdout_file()
+			.is_some_and(|stdout| stdout.matches(opened))
 	}
 
 	/// Whether standard input is the regular file currently backing stdout.
@@ -966,9 +998,9 @@ impl Host {
 		self.paths.fs().to_async()
 	}
 
-	/// Whether stdin is a shell pipe, virtual file, or custom stream, and so should be treated
-	/// as implicit input rather than a terminal. `rg PATTERN` uses this to
-	/// decide between searching stdin and searching `.`.
+	/// Whether stdin is a shell pipe, virtual file, or custom stream, and so
+	/// should be treated as implicit input rather than a terminal. `rg PATTERN`
+	/// uses this to decide between searching stdin and searching `.`.
 	pub const fn stdin_is_search_input(&self) -> bool {
 		self.stdin_is_search_input
 	}
@@ -1012,7 +1044,8 @@ impl Host {
 	/// For usage errors found after parsing (operand combinations, invalid
 	/// option values); clap's own errors are rendered by [`run_utility`].
 	pub fn usage_error(&mut self, message: impl std::fmt::Display, code: i32) -> i32 {
-		let _ = writeln!(self.stderr, "{0}: {message}\nTry '{0} --help' for more information.", self.name);
+		let _ =
+			writeln!(self.stderr, "{0}: {message}\nTry '{0} --help' for more information.", self.name);
 		self.fail(code);
 		code
 	}
@@ -1062,7 +1095,9 @@ impl Host {
 		}
 	}
 
-	/// Delivers pending output of stdout and stderr: everything for non-file destinations, regular-file output once 64 KiB is pending; returns at once when nothing is due.
+	/// Delivers pending output of stdout and stderr: everything for non-file
+	/// destinations, regular-file output once 64 KiB is pending; returns at once
+	/// when nothing is due.
 	///
 	/// Output of an async utility sits in memory until this runs; the adapter
 	/// delivers whatever remains when the body ends. Sync utilities write
@@ -1138,7 +1173,8 @@ impl Host {
 		stdout.and(stderr)
 	}
 
-	/// Reads up to `buf.len()` bytes of stdin (0 at EOF): a provider file through its async API, a descriptor once the reactor reports it readable.
+	/// Reads up to `buf.len()` bytes of stdin (0 at EOF): a provider file
+	/// through its async API, a descriptor once the reactor reports it readable.
 	///
 	/// Dropping the future cancels the read; nothing keeps running.
 	///
@@ -1156,7 +1192,8 @@ impl Host {
 		until_cancelled(&self.stdin.cancel, source.read(buf)).await
 	}
 
-	/// Reads the rest of stdin into `buf`, failing with `io::ErrorKind::OutOfMemory` past `limit` bytes.
+	/// Reads the rest of stdin into `buf`, failing with
+	/// `io::ErrorKind::OutOfMemory` past `limit` bytes.
 	///
 	/// Returns the bytes appended; on an error, or when the future is dropped
 	/// mid-read, `buf` keeps what was read within the limit.
@@ -1179,16 +1216,16 @@ impl Host {
 	/// its compressor from inside the temp-file abstraction, for instance.
 	pub fn child_env(&self) -> ChildEnv {
 		ChildEnv {
-			cwd:    self.paths.cwd().to_path_buf(),
+			cwd:        self.paths.cwd().to_path_buf(),
 			filesystem: self.fs().clone(),
-			env:    Arc::new(
+			env:        Arc::new(
 				self
 					.env
 					.iter()
 					.map(|(k, v)| (k.clone(), v.clone()))
 					.collect(),
 			),
-			stderr: self.stderr.dup_file(),
+			stderr:     self.stderr.dup_file(),
 		}
 	}
 
@@ -1251,10 +1288,16 @@ impl Host {
 	/// # Errors
 	///
 	/// As for [`Host::spawn_command`], with [`AsyncUtility::RUNS_COMMANDS`].
-	pub async fn spawn_command_async(&mut self, command: ShellCommand) -> io::Result<RunningCommandAsync> {
+	pub async fn spawn_command_async(
+		&mut self,
+		command: ShellCommand,
+	) -> io::Result<RunningCommandAsync> {
 		let _ = self.drain_output(true).await;
 		let (commands, request, response) = self.enqueue(command)?;
-		commands.send_async(request).await.map_err(|_| cancelled_command())?;
+		commands
+			.send_async(request)
+			.await
+			.map_err(|_| cancelled_command())?;
 		Ok(RunningCommandAsync { response })
 	}
 
@@ -1263,7 +1306,11 @@ impl Host {
 	fn enqueue(
 		&mut self,
 		mut command: ShellCommand,
-	) -> io::Result<(flume::Sender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
+	) -> io::Result<(
+		flume::Sender<CommandRequest>,
+		CommandRequest,
+		flume::Receiver<io::Result<CommandStatus>>,
+	)> {
 		let Some(commands) = self.commands.clone() else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
@@ -1290,7 +1337,11 @@ impl RunningCommandAsync {
 	///
 	/// As for [`Host::run_command`].
 	pub async fn wait(self) -> io::Result<CommandStatus> {
-		self.response.recv_async().await.map_err(|_| cancelled_command())?
+		self
+			.response
+			.recv_async()
+			.await
+			.map_err(|_| cancelled_command())?
 	}
 }
 
@@ -1310,26 +1361,32 @@ impl RunningCommand {
 		self.response.recv().map_err(|_| cancelled_command())?
 	}
 
-	/// Removes a finished command without waiting, if one is ready.
-	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
-		let (index, response) = running.iter().enumerate().find_map(|(index, command)| {
-			match command.response.try_recv() {
-				Ok(status) => Some((index, status)),
-				Err(flume::TryRecvError::Disconnected) => Some((index, Err(cancelled_command()))),
-				Err(flume::TryRecvError::Empty) => None,
-			}
-		})?;
+	/// Removes a finished command without waiting, if one is ready, returning
+	/// the index it was `swap_remove`d from alongside its status.
+	pub fn try_wait_any_indexed(
+		running: &mut Vec<Self>,
+	) -> Option<(usize, io::Result<CommandStatus>)> {
+		let (index, response) =
+			running.iter().enumerate().find_map(|(index, command)| {
+				match command.response.try_recv() {
+					Ok(status) => Some((index, status)),
+					Err(flume::TryRecvError::Disconnected) => Some((index, Err(cancelled_command()))),
+					Err(flume::TryRecvError::Empty) => None,
+				}
+			})?;
 		drop(running.swap_remove(index));
-		Some(response)
+		Some((index, response))
 	}
 
-	/// Waits for whichever of `running` finishes first and removes it from
-	/// the list; `None` when `running` is empty.
-	///
-	/// # Errors
-	///
-	/// As for [`Host::run_command`], for the command that finished.
-	pub fn wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
+	/// Removes a finished command without waiting, if one is ready.
+	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
+		Self::try_wait_any_indexed(running).map(|(_, status)| status)
+	}
+
+	/// Waits for whichever of `running` finishes first and `swap_remove`s it
+	/// from the list, returning its prior index and status; `None` when
+	/// `running` is empty.
+	pub fn wait_any_indexed(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
 		if running.is_empty() {
 			return None;
 		}
@@ -1341,7 +1398,7 @@ impl RunningCommand {
 			})
 			.wait();
 		drop(running.swap_remove(index));
-		Some(response.map_err(|_| cancelled_command()).flatten())
+		Some((index, response.map_err(|_| cancelled_command()).flatten()))
 	}
 }
 
@@ -1367,8 +1424,8 @@ impl std::fmt::Debug for SourceSnapshot {
 /// kinds:
 ///
 /// - an argv ([`ShellCommand::new`]; `xargs`, `find -exec`, `env`, `ifne`):
-///   `argv[0]` names the builtin or program, which is looked up before it
-///   runs, so a missing one fails the request itself;
+///   `argv[0]` names the builtin or program, which is looked up before it runs,
+///   so a missing one fails the request itself;
 /// - a command line ([`ShellCommand::line`]; `awk`'s `system()` and pipes):
 ///   shell source the invoking shell parses and runs, like `sh -c` but in the
 ///   shell itself. Nothing is looked up beforehand: a missing command is the
@@ -1380,18 +1437,18 @@ impl std::fmt::Debug for SourceSnapshot {
 /// stderr are the utility's own unless overridden with
 /// [`ShellCommand::stdout`] and [`ShellCommand::stderr`].
 pub struct ShellCommand {
-	argv:    Vec<OsString>,
-	argv0:   Option<OsString>,
+	argv:            Vec<OsString>,
+	argv0:           Option<OsString>,
 	/// The source of a command-line command; `argv` is then empty.
-	line:    Option<OsString>,
-	cwd:     Option<PathBuf>,
-	stdin:   Option<Fd>,
-	stdout:  Option<Fd>,
-	stderr:  Option<Fd>,
-	env:     Vec<EnvChange>,
+	line:            Option<OsString>,
+	cwd:             Option<PathBuf>,
+	stdin:           Option<Fd>,
+	stdout:          Option<Fd>,
+	stderr:          Option<Fd>,
+	env:             Vec<EnvChange>,
 	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
-	signals: Option<flume::Receiver<i32>>,
+	signals:         Option<flume::Receiver<i32>>,
 }
 
 /// One environment change a [`ShellCommand`] makes for its own command,
@@ -1429,16 +1486,16 @@ impl ShellCommand {
 	#[must_use]
 	pub fn line(source: impl Into<OsString>) -> Self {
 		Self {
-			argv: Vec::new(),
-			argv0: None,
-			line: Some(source.into()),
-			cwd: None,
-			stdin: None,
-			stdout: None,
-			stderr: None,
-			env: Vec::new(),
+			argv:            Vec::new(),
+			argv0:           None,
+			line:            Some(source.into()),
+			cwd:             None,
+			stdin:           None,
+			stdout:          None,
+			stderr:          None,
+			env:             Vec::new(),
 			source_snapshot: None,
-			signals: None,
+			signals:         None,
 		}
 	}
 
@@ -1706,7 +1763,11 @@ impl StreamWriter {
 	/// otherwise. `regular_file` comes from the stream's [`Destination`],
 	/// sampled before any wrapper hides the descriptor.
 	pub fn new(file: OpenFile, regular_file: bool) -> Self {
-		if regular_file { Self::block(file) } else { Self::line(file) }
+		if regular_file {
+			Self::block(file)
+		} else {
+			Self::line(file)
+		}
 	}
 
 	/// Forces line buffering regardless of destination.
@@ -1872,10 +1933,10 @@ impl Destination {
 /// prompt on (and read keystrokes from) the user's terminal under the TUI.
 #[derive(Clone)]
 pub(crate) struct ChildEnv {
-	cwd:    PathBuf,
+	cwd:        PathBuf,
 	filesystem: BlockingFs,
-	env:    Arc<Vec<(String, String)>>,
-	stderr: OpenFile,
+	env:        Arc<Vec<(String, String)>>,
+	stderr:     OpenFile,
 }
 
 fn native_working_dir<'a>(filesystem: &BlockingFs, cwd: &'a Path) -> io::Result<&'a Path> {
@@ -1893,10 +1954,15 @@ impl ChildEnv {
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
-	pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> io::Result<std::process::Command> {
+	pub fn command(
+		&self,
+		program: impl AsRef<std::ffi::OsStr>,
+	) -> io::Result<std::process::Command> {
 		let cwd = native_working_dir(&self.filesystem, &self.cwd)?;
 		// The child runs outside the process: the filesystem's sink hears of it.
-		self.filesystem.note_access(omp_vfs::FileAccess::Execute, None);
+		self
+			.filesystem
+			.note_access(omp_vfs::FileAccess::Execute, None);
 		let mut command = std::process::Command::new(program);
 		command
 			.current_dir(cwd)
@@ -1943,7 +2009,10 @@ pub(crate) struct Stdin {
 	fd:     Option<i32>,
 	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
 	/// `GetFileType` before every read.
-	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
+	#[cfg_attr(
+		not(windows),
+		allow(dead_code, reason = "Windows pipes have no pollable descriptor")
+	)]
 	pipe:   bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
@@ -2001,7 +2070,8 @@ fn pollable_fd(file: &OpenFile) -> Option<i32> {
 	#[cfg(unix)]
 	{
 		use std::os::fd::AsRawFd;
-		file.try_borrow_as_fd()
+		file
+			.try_borrow_as_fd()
 			.ok()
 			.filter(|fd| omp_vfs::fd_reads_can_block(*fd))
 			.map(|fd| fd.as_raw_fd())
@@ -2182,7 +2252,8 @@ pub(crate) fn os_bytes(value: &std::ffi::OsStr) -> Option<&[u8]> {
 }
 
 /// Borrows an `OsStr` as raw bytes, substituting replacement characters for
-/// anything unrepresentable. For diagnostics, where losing a byte beats failing.
+/// anything unrepresentable. For diagnostics, where losing a byte beats
+/// failing.
 pub(crate) fn os_bytes_lossy(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
 	match os_bytes(value) {
 		Some(bytes) => std::borrow::Cow::Borrowed(bytes),
@@ -2238,34 +2309,34 @@ impl Spec {
 pub struct Invocation {
 	/// The name the extra was invoked as: selects the extra and names it in
 	/// diagnostics (`sg` runs `ast-grep` and still says `sg`).
-	pub name:           String,
+	pub name:            String,
 	/// The arguments, `argv[0]` included.
-	pub argv:           Vec<OsString>,
+	pub argv:            Vec<OsString>,
 	/// The exported environment.
-	pub env:            HashMap<String, String>,
+	pub env:             HashMap<String, String>,
 	/// The shell's working directory, which relative paths resolve against.
-	pub cwd:            PathBuf,
+	pub cwd:             PathBuf,
 	/// Descriptors 0, 1, and 2; [`Fd::Closed`] reads as end of input and
 	/// discards writes.
-	pub stdio:          [Fd; 3],
+	pub stdio:           [Fd; 3],
 	/// Further open descriptors (`exec 3<…`, process substitution) by number,
 	/// reachable through `/dev/fd/N` paths.
-	pub fds:            Vec<(i32, Fd)>,
+	pub fds:             Vec<(i32, Fd)>,
 	/// The filesystem every path goes through.
-	pub fs:             omp_vfs::Fs,
+	pub fs:              omp_vfs::Fs,
 	/// Fires when the invocation is cancelled (abort, `timeout`): the extra
 	/// stops and reports status 130. `None` is never cancelled.
-	pub cancel:         Option<CancellationToken>,
+	pub cancel:          Option<CancellationToken>,
 	/// Runs the command lines of `env`, `ifne`, `xargs`, and `find -exec`
 	/// (see [`ExtraKind::Utility`](crate::extras::ExtraKind::Utility)); without
 	/// one those utilities report that they cannot run commands.
-	pub commands:       Option<Box<dyn CommandRunner>>,
+	pub commands:        Option<Box<dyn CommandRunner>>,
 	/// Raised when the extra reports an error yet goes on (so a caller
 	/// minimizing output knows to keep it); `None` when nobody asks.
-	pub reported_error: Option<Arc<AtomicBool>>,
+	pub reported_error:  Option<Arc<AtomicBool>>,
 	/// The embedding application's speech synthesizer, which `say` speaks
 	/// through; `None` leaves `say` to the system's.
-	pub speech:         Option<Arc<dyn SpeechHost>>,
+	pub speech:          Option<Arc<dyn SpeechHost>>,
 	/// Immutable input carried by the invoking shell, for the snapshot loader.
 	pub source_snapshot: Option<Arc<SourceSnapshot>>,
 }
@@ -2275,7 +2346,10 @@ impl Invocation {
 	/// environment, closed stdio, no cancellation, and no command runner.
 	#[must_use]
 	pub fn new(argv: Vec<OsString>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
-		let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
+		let name = argv
+			.first()
+			.map(|arg| arg.to_string_lossy().into_owned())
+			.unwrap_or_default();
 		Self {
 			name,
 			argv,
@@ -2310,7 +2384,11 @@ impl Invocation {
 			source_snapshot,
 		} = self;
 		Opened {
-			name: if name.is_empty() { default_name.to_string() } else { name },
+			name: if name.is_empty() {
+				default_name.to_string()
+			} else {
+				name
+			},
 			argv,
 			env,
 			cwd,
@@ -2332,25 +2410,27 @@ impl Invocation {
 /// An [`Invocation`] whose descriptors are open as [`OpenFile`]s; `None` is a
 /// closed one.
 pub(crate) struct Opened {
-	pub name:           String,
-	pub argv:           Vec<OsString>,
-	pub env:            HashMap<String, String>,
-	pub cwd:            PathBuf,
-	pub stdio:          [Option<OpenFile>; 3],
-	pub fds:            Vec<(i32, OpenFile)>,
-	pub fs:             omp_vfs::Fs,
-	pub cancel:         Option<CancellationToken>,
-	pub commands:       Option<Box<dyn CommandRunner>>,
-	pub reported_error: Option<Arc<AtomicBool>>,
+	pub name:            String,
+	pub argv:            Vec<OsString>,
+	pub env:             HashMap<String, String>,
+	pub cwd:             PathBuf,
+	pub stdio:           [Option<OpenFile>; 3],
+	pub fds:             Vec<(i32, OpenFile)>,
+	pub fs:              omp_vfs::Fs,
+	pub cancel:          Option<CancellationToken>,
+	pub commands:        Option<Box<dyn CommandRunner>>,
+	pub reported_error:  Option<Arc<AtomicBool>>,
 	pub source_snapshot: Option<Arc<SourceSnapshot>>,
-	pub speech:         Option<Arc<dyn SpeechHost>>,
+	pub speech:          Option<Arc<dyn SpeechHost>>,
 }
 
 impl Opened {
 	/// The path resolver for this invocation: its working directory,
 	/// filesystem (scoped to its cancellation), and every open descriptor.
 	fn paths(&self) -> ShellPaths {
-		let stdio = (0..).zip(&self.stdio).filter_map(|(fd, file)| Some((fd, file.as_ref()?.clone())));
+		let stdio = (0..)
+			.zip(&self.stdio)
+			.filter_map(|(fd, file)| Some((fd, file.as_ref()?.clone())));
 		let fds = self.fds.iter().map(|(fd, file)| (*fd, file.clone()));
 		ShellPaths::new(self.cwd.clone(), &self.fs, self.cancel.clone(), stdio.chain(fds))
 	}
@@ -2411,12 +2491,12 @@ type Commands = (Box<dyn CommandRunner>, flume::Receiver<CommandRequest>);
 /// A utility ready to run: parsed arguments, its host, and the adapter's
 /// cancellation and command-serving state.
 struct Prepared<P> {
-	parsed:           P,
-	host:             Host,
-	commands:         Option<Commands>,
-	cancel:           Option<CancellationToken>,
-	cancel_flag:      Arc<AtomicBool>,
-	_cancel_on_drop:  CancelOnDrop,
+	parsed:          P,
+	host:            Host,
+	commands:        Option<Commands>,
+	cancel:          Option<CancellationToken>,
+	cancel_flag:     Arc<AtomicBool>,
+	_cancel_on_drop: CancelOnDrop,
 }
 
 /// Rewrites and parses `argv` and builds the host. `Err` carries the exit
@@ -2540,7 +2620,11 @@ fn closes_status(host: &mut Host, closes: io::Result<()>, code: i32) -> i32 {
 /// it owns its cancellation ([`Utility::OWNS_CANCELLATION`]); otherwise the
 /// body's status (1 when the body task itself failed).
 fn final_status(owns_cancellation: bool, cancelled: bool, body: Option<i32>) -> i32 {
-	if cancelled && !owns_cancellation { 130 } else { body.unwrap_or(1) }
+	if cancelled && !owns_cancellation {
+		130
+	} else {
+		body.unwrap_or(1)
+	}
 }
 
 /// Runs every command in `running` to completion.
@@ -2550,7 +2634,9 @@ async fn drain<F: Future>(running: &mut FuturesUnordered<F>) {
 
 /// The next [`Host::spawn_command`] request, or `None` once the utility has
 /// dropped its host (or never had a runner).
-async fn next_request(requests: Option<&flume::Receiver<CommandRequest>>) -> Option<CommandRequest> {
+async fn next_request(
+	requests: Option<&flume::Receiver<CommandRequest>>,
+) -> Option<CommandRequest> {
 	match requests {
 		Some(requests) => requests.recv_async().await.ok(),
 		None => None,
@@ -2604,10 +2690,15 @@ pub(crate) async fn run_caught_async<U: AsyncUtility>(parsed: U, host: &mut Host
 	let closes = host.vfs().drain_closes().await;
 	let code = closes_status(host, closes, code);
 	let _ = host.drain_output(true).await;
-	if host.sigpipe_hit() { SIGPIPE_EXIT_CODE } else { code }
+	if host.sigpipe_hit() {
+		SIGPIPE_EXIT_CODE
+	} else {
+		code
+	}
 }
 
-/// Marks the current thread as inside a utility body for [`panic_scope_active`].
+/// Marks the current thread as inside a utility body for
+/// [`panic_scope_active`].
 struct PanicScope;
 
 impl PanicScope {
@@ -2655,7 +2746,8 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		source_snapshot,
 		..
 	} = invocation;
-	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file)) {
+	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file))
+	{
 		(Ok(stdin), Ok(stdout), Ok(stderr_file)) => (stdin, stdout, stderr_file),
 		(stdin, stdout, stderr_file) => {
 			if let Ok(stderr_file) = &stderr_file
@@ -2673,13 +2765,14 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 	// One flag, shared: the adapter flips it on cancellation, and a blocked
 	// `Stdin::read` must observe the very same flag or it never wakes.
 	let cancel = Arc::new(AtomicBool::new(false));
-	let command_cancel = CommandCancel {
-		flag: Arc::clone(&cancel),
-		token,
-		silences: !owns_cancellation,
-	};
+	let command_cancel =
+		CommandCancel { flag: Arc::clone(&cancel), token, silences: !owns_cancellation };
 
-	let stdout_handle = if checks_stdout_path { output_handle(&stdout) } else { None };
+	let stdout_handle = if checks_stdout_path {
+		output_handle(&stdout)
+	} else {
+		None
+	};
 	// Classified before the SIGPIPE guard wraps them: the guard is an opaque
 	// stream, so a file behind it can no longer be told from a pipe on
 	// Windows, and one sample per stream serves every writer below.
@@ -2706,7 +2799,8 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 			async_out = Some(AsyncStreams { stdout: out.clone(), stderr: out.clone() });
 			(None, StreamWriter::Async(out))
 		} else {
-			let guarded = SigpipeGuard::wrap(stderr_file, GuardedStream::Stdout, &sigpipe, &command_cancel);
+			let guarded =
+				SigpipeGuard::wrap(stderr_file, GuardedStream::Stdout, &sigpipe, &command_cancel);
 			let shared =
 				Arc::new(Mutex::new(StreamWriter::new(guarded, stderr_destination.regular_file)));
 			(Some(Arc::clone(&shared)), StreamWriter::Shared(shared))
@@ -2729,7 +2823,8 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		async_out = Some(AsyncStreams { stdout: stdout_out, stderr: out.clone() });
 		(None, StreamWriter::Async(out))
 	} else {
-		let guarded = SigpipeGuard::wrap(stderr_file, GuardedStream::Stderr, &sigpipe, &command_cancel);
+		let guarded =
+			SigpipeGuard::wrap(stderr_file, GuardedStream::Stderr, &sigpipe, &command_cancel);
 		(None, StreamWriter::new(guarded, stderr_destination.regular_file))
 	};
 	let stdout = SigpipeGuard::wrap(stdout, GuardedStream::Stdout, &sigpipe, &command_cancel);
@@ -2821,8 +2916,9 @@ impl clap::builder::TypedValueParser for LossyString {
 	}
 }
 
-/// A process builtin (`ps`, `top`, `sleep`, `pgrep`, `pkill`, `pidwait`, `lsof`): an
-/// async body that needs nothing of the shell beyond a [`ProcContext`].
+/// A process builtin (`ps`, `top`, `sleep`, `pgrep`, `pkill`, `pidwait`,
+/// `lsof`): an async body that needs nothing of the shell beyond a
+/// [`ProcContext`].
 pub(crate) trait Process: clap::Parser + Send + Sync + 'static {
 	/// Whether the body resolves paths through [`ProcContext::paths`]; every
 	/// other builtin skips duplicating the descriptors that needs.
@@ -2930,7 +3026,8 @@ impl ProcContext {
 	///
 	/// # Errors
 	///
-	/// The first write failure; a closed reader is [`io::ErrorKind::BrokenPipe`].
+	/// The first write failure; a closed reader is
+	/// [`io::ErrorKind::BrokenPipe`].
 	pub async fn flush_output(&self) -> io::Result<()> {
 		let stdout = match &self.stdout {
 			Some(out) => out.drain(true).await,
@@ -2964,7 +3061,9 @@ impl ProcContext {
 
 	/// Standard descriptor `fd` (0, 1, or 2) when it is open.
 	pub fn try_fd(&self, fd: i32) -> Option<OpenFile> {
-		usize::try_from(fd).ok().and_then(|fd| self.stdio.get(fd)?.clone())
+		usize::try_from(fd)
+			.ok()
+			.and_then(|fd| self.stdio.get(fd)?.clone())
 	}
 
 	/// The token that fires when the builtin is cancelled.
@@ -2974,7 +3073,10 @@ impl ProcContext {
 
 	/// Whether the builtin has been cancelled.
 	pub fn is_cancelled(&self) -> bool {
-		self.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+		self
+			.cancel
+			.as_ref()
+			.is_some_and(CancellationToken::is_cancelled)
 	}
 
 	/// The path resolver; resolves against the process working directory
@@ -2994,7 +3096,8 @@ pub(crate) enum ProcStream {
 
 impl ProcStream {
 	fn of(out: &Option<AsyncOut>, closed: &'static str) -> Self {
-		out.as_ref().map_or(Self::Closed(closed), |out| Self::Open(out.clone()))
+		out.as_ref()
+			.map_or(Self::Closed(closed), |out| Self::Open(out.clone()))
 	}
 }
 
@@ -3041,7 +3144,11 @@ pub(crate) async fn run_process_in<P: Process>(argv: Vec<OsString>, context: &Pr
 		Ok(code) => code,
 		Err(error) => {
 			let _ = writeln!(context.stderr(), "{}: {error}", context.command_name);
-			if error.kind() == io::ErrorKind::BrokenPipe { SIGPIPE_EXIT_CODE } else { 1 }
+			if error.kind() == io::ErrorKind::BrokenPipe {
+				SIGPIPE_EXIT_CODE
+			} else {
+				1
+			}
 		},
 	};
 	drained_status(context, code).await
@@ -3078,7 +3185,8 @@ pub(crate) async fn report_async(file: Option<OpenFile>, text: String) {
 		return;
 	};
 	let sigpipe = Arc::new(Sigpipe::default());
-	let gate = CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: false };
+	let gate =
+		CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: false };
 	let regular_file = Destination::of(&file).regular_file;
 	let mut out = async_out_for(file, GuardedStream::Stderr, regular_file, &sigpipe, &gate);
 	let _ = out.write_all(text.as_bytes());
@@ -3132,9 +3240,10 @@ mod testing {
 	use parking_lot::Mutex;
 
 	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
-		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
-		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream,
+		HashMap, Host, OpenFile, OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec,
+		Stdin, StreamWriter, Utility, Write, async_out_for, io, openfile, output_handle, run_caught,
+		run_caught_async,
 	};
 
 	/// Captured in-memory output from [`Host::for_test`].
@@ -3180,11 +3289,7 @@ mod testing {
 			stdin: impl Into<Vec<u8>>,
 			cwd: impl Into<PathBuf>,
 		) -> (Self, Capture) {
-			Self::for_test_with_stdin(
-				name,
-				Box::new(MemStream::reader(stdin.into())),
-				cwd,
-			)
+			Self::for_test_with_stdin(name, Box::new(MemStream::reader(stdin.into())), cwd)
 		}
 
 		/// Builds a host backed by an arbitrary in-memory stdin stream.
@@ -3229,13 +3334,28 @@ mod testing {
 			};
 			let cancel = Arc::new(AtomicBool::new(false));
 			let sigpipe = Arc::new(Sigpipe::default());
-			let command_cancel =
-				CommandCancel { flag: Arc::clone(&cancel), token: None, silences: !owns_cancellation };
+			let command_cancel = CommandCancel {
+				flag:     Arc::clone(&cancel),
+				token:    None,
+				silences: !owns_cancellation,
+			};
 			let stdout = OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&capture.stdout))));
 			let stderr = OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&capture.stderr))));
 			let async_out = async_io.then(|| AsyncStreams {
-				stdout: async_out_for(stdout.clone(), GuardedStream::Stdout, false, &sigpipe, &command_cancel),
-				stderr: async_out_for(stderr.clone(), GuardedStream::Stderr, false, &sigpipe, &command_cancel),
+				stdout: async_out_for(
+					stdout.clone(),
+					GuardedStream::Stdout,
+					false,
+					&sigpipe,
+					&command_cancel,
+				),
+				stderr: async_out_for(
+					stderr.clone(),
+					GuardedStream::Stderr,
+					false,
+					&sigpipe,
+					&command_cancel,
+				),
 			});
 			let stderr_writer = match &async_out {
 				Some(streams) => StreamWriter::Async(streams.stderr.clone()),
@@ -3247,37 +3367,32 @@ mod testing {
 				)),
 			};
 			let host = Self {
-				stdin:                 Stdin {
+				stdin: Stdin {
 					pipe:   false,
 					file:   OpenFile::stream(stdin),
 					fd:     None,
 					cancel: command_cancel.clone(),
 				},
-				stdout:                SigpipeGuard::wrap(
-					stdout,
-					GuardedStream::Stdout,
-					&sigpipe,
-					&command_cancel,
-				),
-				stderr:                stderr_writer,
-				stdout_is_file:        false,
-				stdout_handle:         None,
-				stdout_metadata:       Default::default(),
-				umask:                 Default::default(),
-				name:                  name.to_string(),
-				paths:                 ShellPaths::with_cwd(cwd),
-				env:                   HashMap::new(),
+				stdout: SigpipeGuard::wrap(stdout, GuardedStream::Stdout, &sigpipe, &command_cancel),
+				stderr: stderr_writer,
+				stdout_is_file: false,
+				stdout_handle: None,
+				stdout_metadata: Default::default(),
+				umask: Default::default(),
+				name: name.to_string(),
+				paths: ShellPaths::with_cwd(cwd),
+				env: HashMap::new(),
 				cancel,
-				exit_code:             0,
+				exit_code: 0,
 				stdin_is_search_input: false,
-				merged_out:            None,
+				merged_out: None,
 				sigpipe,
-				commands:              None,
-				reported_error:        None,
-				speech:                None,
-				source_snapshot:       None,
+				commands: None,
+				reported_error: None,
+				speech: None,
+				source_snapshot: None,
 				async_out,
-				stdin_source:          None,
+				stdin_source: None,
 				#[cfg(all(unix, feature = "util.rm"))]
 				test_hook: None,
 			};
@@ -3302,7 +3417,8 @@ mod testing {
 					&command_cancel,
 				);
 			}
-			self.stdout = SigpipeGuard::wrap(file, GuardedStream::Stdout, &self.sigpipe, &command_cancel);
+			self.stdout =
+				SigpipeGuard::wrap(file, GuardedStream::Stdout, &self.sigpipe, &command_cancel);
 		}
 
 		/// Replaces stdin on a test host with a native descriptor, classified
@@ -3321,7 +3437,11 @@ mod testing {
 
 		/// Runs `hook` once when this invocation reaches `path`.
 		#[cfg(all(unix, feature = "util.rm"))]
-		pub(crate) fn hook_at(&mut self, path: impl Into<PathBuf>, hook: impl FnOnce() + Send + Sync + 'static) {
+		pub(crate) fn hook_at(
+			&mut self,
+			path: impl Into<PathBuf>,
+			hook: impl FnOnce() + Send + Sync + 'static,
+		) {
 			assert!(self.test_hook.is_none(), "a filesystem hook is already installed");
 			self.test_hook = Some((path.into(), Box::new(hook)));
 		}
@@ -3451,7 +3571,11 @@ mod testing {
 
 	/// Rewrites and parses `argv` as the adapter does; `Err` is the exit status
 	/// of an invocation that ends before the body (usage error, `--help`).
-	fn parse_for_test<P: clap::Parser>(spec: Spec, argv: &[&str], host: &mut Host) -> Result<P, i32> {
+	fn parse_for_test<P: clap::Parser>(
+		spec: Spec,
+		argv: &[&str],
+		host: &mut Host,
+	) -> Result<P, i32> {
 		let full: Vec<OsString> = std::iter::once(OsString::from(spec.name))
 			.chain(argv.iter().map(OsString::from))
 			.collect();
@@ -3529,7 +3653,10 @@ mod testing {
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
 		let mut vars: HashMap<String, String> = std::env::vars().collect();
-		vars.extend(env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())));
+		vars.extend(
+			env.iter()
+				.map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+		);
 		let runner = TestRunner::new(
 			vars.clone(),
 			cwd.to_path_buf(),
@@ -3576,7 +3703,8 @@ mod testing {
 			std::env::current_dir().expect("current dir"),
 			omp_vfs::Fs::native(),
 		);
-		let null = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).expect("null device");
+		let null =
+			std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).expect("null device");
 		invocation.stdio = [
 			crate::extras::Fd::File(null),
 			crate::extras::Fd::File(output.try_clone().expect("stdout")),
@@ -3604,7 +3732,10 @@ mod testing {
 	#[cfg(unix)]
 	pub(crate) fn sleeper(seconds: &str) -> std::process::Child {
 		#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-		let mut child = std::process::Command::new("sleep").arg(seconds).spawn().expect("spawn sleep");
+		let mut child = std::process::Command::new("sleep")
+			.arg(seconds)
+			.spawn()
+			.expect("spawn sleep");
 		#[cfg(target_os = "linux")]
 		{
 			let pid = child.id();
@@ -3613,7 +3744,10 @@ mod testing {
 			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 			loop {
 				let read = std::fs::read(&path);
-				if read.as_ref().is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes()) {
+				if read
+					.as_ref()
+					.is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes())
+				{
 					break;
 				}
 				if std::time::Instant::now() >= deadline {
@@ -3621,7 +3755,8 @@ mod testing {
 					let killed = child.kill();
 					let reaped = child.wait();
 					panic!(
-						"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
+						"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: \
+						 {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
 					);
 				}
 				std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3666,7 +3801,10 @@ mod testing {
 			if current != 65_534 {
 				// SAFETY: as above.
 				unsafe { libc::setfsuid(previous) };
-				eprintln!("skipped: setfsuid(65534) did not take, so this thread keeps file system user ID {current}");
+				eprintln!(
+					"skipped: setfsuid(65534) did not take, so this thread keeps file system user ID \
+					 {current}"
+				);
 				return None;
 			}
 			Some(Self { previous, _thread: std::marker::PhantomData })
@@ -3751,7 +3889,8 @@ mod testing {
 					}
 				}
 				// Like the shell's `cd`, the working directory is logical:
-				// `-execdir` hands over `<root>/./sub`, and `pwd` says `<root>/sub`.
+				// `-execdir` hands over `<root>/./sub`, and `pwd` says
+				// `<root>/sub`.
 				if let Some(dir) = command.dir() {
 					runner.cwd = omp_vfs::normalize_lexically(&runner.cwd.join(dir));
 				}
@@ -3768,7 +3907,8 @@ mod testing {
 					Some(Fd::File(file)) => runner.stdout = file,
 					Some(Fd::Closed) => match openfile::null()? {
 						OpenFile::File(file) => {
-							runner.stdout = Arc::try_unwrap(file).map_err(|_| io::Error::other("shared null device"))?;
+							runner.stdout = Arc::try_unwrap(file)
+								.map_err(|_| io::Error::other("shared null device"))?;
 						},
 						_ => return Err(io::Error::other("null device without a native descriptor")),
 					},
@@ -3778,7 +3918,8 @@ mod testing {
 					Some(Fd::File(file)) => runner.stderr = file,
 					Some(Fd::Closed) => match openfile::null()? {
 						OpenFile::File(file) => {
-							runner.stderr = Arc::try_unwrap(file).map_err(|_| io::Error::other("shared null device"))?;
+							runner.stderr = Arc::try_unwrap(file)
+								.map_err(|_| io::Error::other("shared null device"))?;
 						},
 						_ => return Err(io::Error::other("null device without a native descriptor")),
 					},
@@ -3788,14 +3929,13 @@ mod testing {
 			})();
 			// Outside the engine, a command line runs as `sh -c <source>`.
 			let mut argv: Vec<OsString> = match command.source() {
-				Some(source) => vec![
-					OsString::from("sh"),
-					OsString::from("-c"),
-					source.to_os_string(),
-				],
+				Some(source) => vec![OsString::from("sh"), OsString::from("-c"), source.to_os_string()],
 				None => command.args().to_vec(),
 			};
-			let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
+			let name = argv
+				.first()
+				.map(|arg| arg.to_string_lossy().into_owned())
+				.unwrap_or_default();
 			let argv0 = command.presented_argv0().map(|argv0| argv0.to_os_string());
 			let signals = command.take_signals();
 			Box::pin(async move {
@@ -3925,7 +4065,13 @@ mod testing {
 	fn builtin(runner: &TestRunner, argv: &[OsString]) -> io::Result<Option<u8>> {
 		let mut stdout = &runner.stdout;
 		let mut stderr = &runner.stderr;
-		let joined = || argv[1..].iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>().join(" ");
+		let joined = || {
+			argv[1..]
+				.iter()
+				.map(|arg| arg.to_string_lossy())
+				.collect::<Vec<_>>()
+				.join(" ")
+		};
 		Ok(Some(match argv.first().map(|arg| arg.to_string_lossy()).as_deref() {
 			Some("echo") => {
 				writeln!(stdout, "{}", joined())?;
@@ -3938,7 +4084,9 @@ mod testing {
 				0
 			},
 			Some("cd") => {
-				let dir = argv.get(1).map_or_else(|| PathBuf::from("/"), |dir| runner.cwd.join(dir));
+				let dir = argv
+					.get(1)
+					.map_or_else(|| PathBuf::from("/"), |dir| runner.cwd.join(dir));
 				if dir.is_dir() {
 					0
 				} else {
@@ -3953,7 +4101,8 @@ mod testing {
 	/// The program `name` names: a path when it has a separator, else the
 	/// first executable of that name on the command's `PATH`.
 	fn locate(runner: &TestRunner, name: &str) -> io::Result<PathBuf> {
-		let not_found = || io::Error::new(io::ErrorKind::NotFound, format!("{name}: command not found"));
+		let not_found =
+			|| io::Error::new(io::ErrorKind::NotFound, format!("{name}: command not found"));
 		if name.is_empty() {
 			return Err(not_found());
 		}
@@ -4119,7 +4268,8 @@ mod testing {
 		#[cfg(unix)]
 		#[test]
 		fn same_destination_detects_dup_pipes_only() {
-			let shared = |a: &OpenFile, b: &OpenFile| Destination::of(a).shares_with(&Destination::of(b));
+			let shared =
+				|a: &OpenFile, b: &OpenFile| Destination::of(a).shares_with(&Destination::of(b));
 
 			let (reader, writer) = std::io::pipe().unwrap();
 			let dup = writer.try_clone().unwrap();
@@ -4204,7 +4354,9 @@ mod testing {
 				bytes
 			});
 
-			let payload: Vec<u8> = (0..2_000_000_u32).map(|n| u8::try_from(n % 251).unwrap()).collect();
+			let payload: Vec<u8> = (0..2_000_000_u32)
+				.map(|n| u8::try_from(n % 251).unwrap())
+				.collect();
 			let mut out = host.stdout_writer();
 			out.write_all(&payload).unwrap();
 			host.flush_output().await.unwrap();
@@ -4220,8 +4372,8 @@ mod testing {
 
 		use super::MemStream;
 		use crate::host::{
-			Arc, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, Host, OpenFile, Sigpipe, StreamWriter,
-			Write, async_out_for,
+			Arc, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, Host, OpenFile, Sigpipe,
+			StreamWriter, Write, async_out_for,
 		};
 
 		/// Writes a line to stdout and a note to stderr, knowing nothing of
@@ -4246,8 +4398,11 @@ mod testing {
 		async fn merged_streams_keep_write_order() {
 			let buf = Arc::new(Mutex::new(Vec::new()));
 			let sigpipe = Arc::new(Sigpipe::default());
-			let cancel =
-				CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: true };
+			let cancel = CommandCancel {
+				flag:     Arc::new(AtomicBool::new(false)),
+				token:    None,
+				silences: true,
+			};
 			let out = async_out_for(
 				OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&buf)))),
 				GuardedStream::Stdout,
@@ -4357,11 +4512,13 @@ mod testing {
 				std::env::temp_dir(),
 				omp_vfs::Fs::native(),
 			);
-			invocation.stdio[2] = Fd::Vfs(omp_vfs::File::from_handle(YieldingSink(Arc::clone(&stored))));
+			invocation.stdio[2] =
+				Fd::Vfs(omp_vfs::File::from_handle(YieldingSink(Arc::clone(&stored))));
 
-			let code = tokio::time::timeout(Duration::from_secs(10), run_process::<SleepCommand>(invocation))
-				.await
-				.expect("process builtin must not block the runtime");
+			let code =
+				tokio::time::timeout(Duration::from_secs(10), run_process::<SleepCommand>(invocation))
+					.await
+					.expect("process builtin must not block the runtime");
 
 			assert_eq!(code, 1);
 			assert_eq!(
@@ -4472,8 +4629,10 @@ mod testing {
 			let (reader, writer) = std::io::pipe().unwrap();
 			drop(reader);
 			host.set_test_stdout(OpenFile::from(writer));
-			let argv: Vec<OsString> =
-				std::iter::once("naive").chain(args.iter().copied()).map(OsString::from).collect();
+			let argv: Vec<OsString> = std::iter::once("naive")
+				.chain(args.iter().copied())
+				.map(OsString::from)
+				.collect();
 			let parsed = <NaiveWriter as clap::Parser>::try_parse_from(argv).unwrap();
 			(run_caught::<NaiveWriter>(parsed, &mut host), capture)
 		}
@@ -4494,22 +4653,32 @@ mod testing {
 		fn ignored_sigpipe_leaves_error_handling_to_the_utility() {
 			let (code, capture) = closed_pipe_host(&["--ignore-sigpipe"]);
 			assert_eq!(code, 1);
-			assert!(capture.err().starts_with("naive: write error: Broken pipe"), "{:?}", capture.err());
+			assert!(
+				capture.err().starts_with("naive: write error: Broken pipe"),
+				"{:?}",
+				capture.err()
+			);
 		}
 	}
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[allow(
+	unused_imports,
+	reason = "used by the rm and touch test modules, which are feature-gated"
+)]
+pub(crate) use testing::AsNobody;
+#[cfg(all(test, unix))]
+#[allow(
+	unused_imports,
+	reason = "used by process utility test modules, which are feature-gated"
+)]
+pub(crate) use testing::sleeper;
+#[cfg(all(test, unix, feature = "util.grep"))]
+pub(crate) use testing::tree_with_sparse_file;
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
-	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable,
+	run_proc, run_util,
 };
-#[cfg(all(test, target_os = "linux"))]
-#[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
-pub(crate) use testing::AsNobody;
-#[cfg(all(test, unix, feature = "util.grep"))]
-pub(crate) use testing::tree_with_sparse_file;
-#[cfg(all(test, unix))]
-#[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
-pub(crate) use testing::sleeper;
-

@@ -295,6 +295,16 @@ mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
 
+/// Where the command `env` runs starts, behind its options, `-` and
+/// `NAME=VALUE` operands, and the words its `-S` splits a command line into.
+/// The shell's launcher walk shares `env`'s own option scan and splitter so
+/// an option's value is not mistaken for the command.
+#[cfg(feature = "util.env")]
+pub use env::{EnvCommand, EnvSplit, env_command, split_command_line};
+/// Where the command `xargs` runs starts, behind its options and their
+/// values as the builtin's own argument model reads them (`--max-ar 1`).
+#[cfg(feature = "util.xargs")]
+pub use xargs::xargs_command;
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};
 /// The process table the process builtins read, and the liveness state of an
