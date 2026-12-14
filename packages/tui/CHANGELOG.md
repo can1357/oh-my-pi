@@ -4,9 +4,24 @@
 
 ### Fixed
 
-- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
-- Fixed resuming a session in Tern uploading images Tern already holds.
-- Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
+- Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.6.1] - 2026-12-14
+
+### Added
+
+- Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
+- File references such as `src/foo.ts:42` appear as compact labels and link to the file when it exists.
+- Diff blocks highlight additions, deletions, and hunk headers and show the changed file’s path.
+
+### Changed
+
+- Markdown headings at levels 3–6 now use distinct styles instead of displaying hash marks.
+
+### Fixed
+
+- Tern no longer resends unchanged transcript content when forking or rebuilding long sessions, or reuploads images it already has when resuming a session.
+- Fixed stray text at startup and images appearing as rows of boxes in terminals launched from a Tern shell, including editor terminals that use xterm.js.
 
 ## [19.6.0] - 2026-12-12
 

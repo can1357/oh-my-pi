@@ -221,6 +221,7 @@ export function richTextToMarkdownView(
 	let text = "";
 	const marks: TspSpan[] = [];
 	const termChips: RichTextTermChip[] = [];
+	const expanded = new Set<string>();
 	const symbols = options.symbols ?? themeSymbols();
 	for (const part of flattenRichText(rich)) {
 		if (typeof part === "string" || part.type === "md") {
@@ -232,7 +233,13 @@ export function richTextToMarkdownView(
 		const from = text.length;
 		text += span.t;
 		const to = text.length;
-		marks.push({ ...span, from, to });
+		const mark: TspSpan = { ...span, from, to };
+		// A paste's first label carries its text (secrets masked); Tern shows it whole on a click.
+		if (part.type === "paste" && !expanded.has(span.t)) {
+			expanded.add(span.t);
+			mark.expansion = richTextToPlainCopy(part.content);
+		}
+		marks.push(mark);
 		termChips.push({
 			from,
 			to,
