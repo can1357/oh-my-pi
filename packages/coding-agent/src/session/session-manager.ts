@@ -4171,9 +4171,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * The sessions root whose project bucket `#sessionDir` is: the bucket of the runtime cwd, or, for a designated
-	 * folder of a session that runs elsewhere (a fallback, a `--cwd` pin), of the recorded one. A bucket-named folder a
-	 * file was merely opened from (a backup copy) is no sessions root.
+	 * The sessions root whose project bucket `#sessionDir` is: the bucket of the runtime cwd (as `/move` always read
+	 * it), or, for a designated folder of a session that runs elsewhere (a fallback, a `--cwd` pin), of the recorded
+	 * one. A bucket-named folder a pinned session's file was merely opened from (a backup copy) gives no root.
 	 */
 	#managedSessionRoot(): string | undefined {
 		const fromRuntime = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
