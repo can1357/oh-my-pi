@@ -4,4 +4,6 @@ provider "siliconflow" {
 	default-model "zai-org/GLM-5.1"
 	env "SILICONFLOW_API_KEY"
 	dynamic-models-authoritative #true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.siliconflow.com"
 }

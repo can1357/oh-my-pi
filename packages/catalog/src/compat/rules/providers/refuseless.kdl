@@ -9,6 +9,8 @@ provider "refuseless" {
 	// `max-tokens-fallback` below, not to another host's same-id limit.
 	skip-cross-provider-reference-fills #true
 	discovery label="Refuseless"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.refuseless.com"
 	// Image parts must be inline base64 data URLs; remote https URLs 400 with
 	// "Remote image URLs are not supported".
 	remote-image-urls #false

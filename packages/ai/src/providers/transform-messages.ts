@@ -667,7 +667,11 @@ export function dropsForeignReasoningPayload(
 	return !isSameModelTurn(turn, model);
 }
 
-/** Filler the chat encoder may use on tool turns with no readable reasoning. Exact-replay hosts reject it. */
+/**
+ * Filler the chat encoder may use on tool turns with no readable reasoning:
+ * `syntheticReasoningContentFallback` when set, else `"."`. Exact-replay hosts
+ * reject it.
+ */
 export function toolReasoningPlaceholder(compat: ResolvedOpenAISharedCompat): string | undefined {
 	if (!compat.requiresReasoningContentForToolCalls || !compat.allowsSyntheticReasoningContentForToolCalls) {
 		return undefined;
@@ -676,7 +680,7 @@ export function toolReasoningPlaceholder(compat: ResolvedOpenAISharedCompat): st
 		case "openai":
 		case "openrouter":
 		case "zai":
-			return ".";
+			return compat.syntheticReasoningContentFallback ?? ".";
 		default:
 			return undefined;
 	}
@@ -693,7 +697,7 @@ function foreignThinkingReplay(model: Model, compat: Model["compat"]): "all" | "
 	if (compat.thinkingFormat === "zai") return "all";
 	// Repeated synthetic dots can teach the model to emit just a dot. Fill only
 	// those required slots; other turns still need the visible-text fallback.
-	return toolReasoningPlaceholder(compat) && !compat.filterReasoningHistory ? "tools" : "none";
+	return toolReasoningPlaceholder(compat) !== undefined && !compat.filterReasoningHistory ? "tools" : "none";
 }
 
 /**

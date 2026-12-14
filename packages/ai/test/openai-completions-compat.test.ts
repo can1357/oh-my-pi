@@ -811,6 +811,34 @@ describe("kimi model detection via detectCompat", () => {
 				reasoning_text: undefined,
 			},
 		},
+		// After a switch to Kimi at a gateway, the earlier model's tool-turn thinking fills the required
+		// reasoning field, as at Fireworks, and does not become visible text Kimi could copy into its reply.
+		{
+			name: "Kimi at a gateway after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "moonshot",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
+			name: "Kimi at Fireworks after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "fireworks",
+				baseUrl: "https://api.fireworks.ai/inference/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: ".", reasoning: undefined },
+		},
 		// #1071 guard: thinking off keeps the override off.
 		{
 			name: "kimi with thinking off",
@@ -913,9 +941,10 @@ describe("kimi model detection via detectCompat", () => {
 	);
 
 	// A tool-call turn with no text and no reasoning keeps its "." placeholders at the Kimi hosts omp
-	// knows. At an address omp does not know (a gateway, Azure AI Foundry) it goes out empty: Kimi on
-	// Foundry accepts that and copies a "." it is given into its next reply. OpenCode takes no client
-	// reasoning_content (#1071).
+	// knows: a known host's URL other than Azure OpenAI's, or a host the provider lists in
+	// `endpoint-hosts`, bundled rows or not. At any other address (a gateway, any Azure address) it goes
+	// out empty: Kimi on Foundry accepts that and copies a "." it is given into its next reply. OpenCode
+	// takes no client reasoning_content (#1071).
 	it.each([
 		[
 			"a gateway, as moonshot",
@@ -933,6 +962,28 @@ describe("kimi model detection via detectCompat", () => {
 			fromGpt4oMini({
 				provider: "foundry",
 				baseUrl: "https://example.services.ai.azure.com/models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"Azure AI Foundry's OpenAI v1 route",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://example.services.ai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource's OpenAI v1 route",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://example.openai.azure.com/openai/v1",
 				id: "kimi-k3.1-pro",
 				reasoning: true,
 			}),
@@ -992,6 +1043,17 @@ describe("kimi model detection via detectCompat", () => {
 				provider: "novita",
 				baseUrl: "https://api.novita.ai/openai/v1",
 				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"SiliconFlow, an endpoint-hosts host with no bundled rows",
+			fromGpt4oMini({
+				provider: "siliconflow",
+				baseUrl: "https://api.siliconflow.com/v1",
+				id: "moonshotai/Kimi-K2.6",
 				reasoning: true,
 			}),
 			".",

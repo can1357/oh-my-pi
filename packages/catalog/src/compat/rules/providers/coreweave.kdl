@@ -5,6 +5,8 @@ provider "coreweave" {
 	env "COREWEAVE_API_KEY" "WANDB_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="CoreWeave Serverless Inference"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.inference.wandb.ai"
 
 	thinking-mode "effort"
 	class "unknown" {

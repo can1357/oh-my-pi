@@ -4,6 +4,8 @@ provider "huggingface" {
 	default-model "deepseek-ai/DeepSeek-R1"
 	env "HUGGINGFACE_HUB_TOKEN" "HF_TOKEN"
 	discovery label="Hugging Face"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "router.huggingface.co"
 
 	thinking-mode "effort"
 	class "unknown" {

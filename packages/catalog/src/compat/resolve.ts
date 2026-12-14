@@ -17,7 +17,6 @@
  */
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "../effort";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, type KnownHost, modelMatchesHost } from "../hosts";
-import { isProviderEndpointUrl } from "../models";
 import {
 	type Api,
 	type CatalogPolicyInputs,
@@ -306,8 +305,6 @@ class OpenAIEndpoint {
 	readonly loopback: boolean;
 	/** The provider id or URL matches some known host class. */
 	readonly knownHost: boolean;
-	/** The URL alone matches some known host class. */
-	readonly knownHostUrl: boolean;
 
 	constructor(provider: string, baseUrl: string) {
 		this.hosts = classifyEndpointHosts(provider, baseUrl);
@@ -316,9 +313,6 @@ class OpenAIEndpoint {
 		let knownHost = false;
 		for (const host in this.hosts.model) knownHost ||= this.hosts.model[host as KnownHost];
 		this.knownHost = knownHost;
-		let knownHostUrl = false;
-		for (const host in this.hosts.url) knownHostUrl ||= this.hosts.url[host as KnownHost];
-		this.knownHostUrl = knownHostUrl;
 	}
 }
 
@@ -344,20 +338,32 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
 }
 
 /**
- * Kimi's tool-turn placeholders — `"."` content and a synthetic
- * `reasoning_content` on a tool-call turn that has neither — were added for
- * Kimi on OpenRouter and OpenCode. They hold at every host omp knows: the
- * provider's own endpoint, or a known host's URL. An address omp does not know
- * (a gateway or proxy in front of another Kimi host, such as Azure AI Foundry)
- * gets the empty turn: Kimi on Foundry accepts it, and copies a `"."` it is
- * given into its next reply.
+ * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
+ * on a tool-call turn that has neither — were added for Kimi on OpenRouter and
+ * OpenCode. They hold at the hosts omp knows: a URL that matches a known host
+ * class other than Azure OpenAI's, or an HTTPS host the provider lists in
+ * `endpoint-hosts`. Every other address — a gateway, a proxy, any Azure
+ * address — gets the empty turn, both fields `""`: Kimi on Azure AI Foundry
+ * accepts it, and copies a `"."` it is given into its next reply. Kimi still
+ * reads reasoning it did not write there, so after a model switch the earlier
+ * model's reasoning fills that field instead of becoming visible text.
+ * The provider's bundled base URL does not count: `gen:models` bakes these
+ * flags while it rewrites `models.json`, so a provider new to that file would
+ * bake differently on its first and second run.
  */
-function kimiTakesToolTurnPlaceholders(
-	spec: Pick<ModelSpec<Api>, "provider" | "baseUrl">,
-	endpoint: OpenAIEndpoint,
-	axes: ResolvedAxes,
-): boolean {
-	return endpoint.knownHostUrl || isProviderEndpointUrl(spec.provider, spec.baseUrl, () => axes.catalog.endpointHosts);
+function kimiTakesToolTurnPlaceholders(baseUrl: string, endpoint: OpenAIEndpoint, axes: ResolvedAxes): boolean {
+	for (const host in endpoint.hosts.url) {
+		if (host !== "azureOpenAI" && endpoint.hosts.url[host as KnownHost]) return true;
+	}
+	// The rule compiler validates `endpoint-hosts` as an array of strings.
+	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
+	if (!declared) return false;
+	try {
+		const url = new URL(baseUrl);
+		return url.protocol === "https:" && declared.includes(url.hostname);
+	} catch {
+		return false;
+	}
 }
 
 interface OpenAIDetection {
@@ -417,7 +423,7 @@ function detectOpenAI(
 		isLocalOpenAICompatBackend,
 		isLocalServingBackend: isLocalOpenAICompatBackend || endpoint.loopback,
 		isOpenRouter: endpoint.hosts.model.openrouter,
-		isKimiPlaceholderHost: facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec, endpoint, axes),
+		isKimiPlaceholderHost: facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec.baseUrl, endpoint, axes),
 	};
 }
 
@@ -594,10 +600,10 @@ function detectOpenAICompat(
 			(d.isOpenRouter && reasoningCapable),
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls:
-			(!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo && (!facts.is("kimi") || d.isKimiPlaceholderHost),
-		// Present as a key so models.yml `compat` can set it; unset unless configured.
-		syntheticReasoningContentFallback: undefined,
+		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
+		// Present as a key so models.yml `compat` can set it; `""` for Kimi off its placeholder hosts, else unset
+		// unless configured.
+		syntheticReasoningContentFallback: facts.is("kimi") && !d.isKimiPlaceholderHost ? "" : undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
@@ -764,7 +770,7 @@ function resolveOpenAIResponsesPolicy(
 		endpoint.loopback;
 	const isAnthropicModel = facts.is("anthropic");
 	const isDeepseekFamily = facts.is("deepseek");
-	const isKimiPlaceholderHost = facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec, endpoint, axes);
+	const isKimiPlaceholderHost = facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec.baseUrl, endpoint, axes);
 
 	const compat: ResolvedOpenAIResponsesCompat = {
 		supportsDeveloperRole: isAzure || isOpenAIUrl || endpoint.hosts.url.githubCopilot,
@@ -818,8 +824,7 @@ function resolveOpenAIResponsesPolicy(
 			(facts.is("kimi") || (isDeepseekFamily && reasoningCapable) || (isOpenRouter && reasoningCapable)) &&
 			reasoningCapable,
 		requiresReasoningContentForAllAssistantTurns: isDeepseekFamily && reasoningCapable && !isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls:
-			(!isDeepseekFamily || !reasoningCapable) && (!facts.is("kimi") || isKimiPlaceholderHost),
+		allowsSyntheticReasoningContentForToolCalls: !isDeepseekFamily || !reasoningCapable,
 		syntheticReasoningContentFallback: undefined,
 		replayReasoningContent: false,
 		qwenPreserveThinking: false,

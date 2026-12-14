@@ -5,6 +5,8 @@ provider "aimlapi" {
 	env "AIMLAPI_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="AIML API"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.aimlapi.com"
 
 	thinking-mode "effort"
 	// residue: taxonomy ranks and exact globs do not isolate these models.

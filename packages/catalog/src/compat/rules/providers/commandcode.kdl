@@ -13,6 +13,8 @@ provider "commandcode" {
 	// backfill reasoning, input, or limits during generation.
 	skip-cross-provider-reference-fills #true
 	discovery label="Command Code" allow-unauthenticated=#true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.commandcode.ai"
 	// Command Code serves TypeSafe's jev only through the System One route
 	// (`POST /provider/v1/systemone`); `/provider/v1/models` omits it.
 	seed api="typesafe" base-url="https://api.commandcode.ai/provider" bundle="always" {

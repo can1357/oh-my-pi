@@ -5,6 +5,8 @@ provider "deepinfra" {
 	env "DEEPINFRA_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="DeepInfra" allow-unauthenticated=#true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.deepinfra.com"
 	kind-apis {
 		image "openai-images"
 		tts "openai-speech"

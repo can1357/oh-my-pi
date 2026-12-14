@@ -5,6 +5,8 @@ provider "aiand" {
 	env "AIAND_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="ai&"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.aiand.com"
 
 	// Documented ai& catalog (docs.aiand.com/models/catalog, 2026-08) bundled so
 	// the provider is usable when generation and first boot have no live key.
