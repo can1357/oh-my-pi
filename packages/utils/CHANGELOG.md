@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- esbuild can now bundle `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

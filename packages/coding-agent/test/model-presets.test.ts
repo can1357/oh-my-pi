@@ -34,13 +34,19 @@ import {
 	type SessionModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CfgProtocolHandler, setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 import { useSettingsSandbox, writeYaml } from "./helpers/tcodingagen35-settings";
 
@@ -49,6 +55,15 @@ const SONNET_46 = "anthropic/claude-sonnet-4-6";
 const OPUS = "anthropic/claude-opus-4-5";
 const GONE = "nosuch/gone-model";
 const teamPreset = (model: string) => `modelPresets:\n  team:\n    modelRoles:\n      default: ${model}\n`;
+
+/** An approved `cfg://` write by a main-agent session on `settings`, which also persist `/save` writes. */
+function cfgWrite(url: string, content: string, settings: Settings): Promise<InternalWriteResult> {
+	setCfgApprovalHost({ approve: async () => "once", applied: () => {}, persistentSettings: settings });
+	const session = { settings, hasUI: true, settingsApproval: true, taskDepth: 0 } as unknown as ToolSession;
+	return new CfgProtocolHandler().write(parseInternalUrl(url), content, { session });
+}
+
+const textOf = (result: InternalWriteResult) => (result.content[0]?.type === "text" ? result.content[0].text : "");
 
 function bundled(selector: string) {
 	const [, id] = selector.split("/");
@@ -74,6 +89,7 @@ describe("model presets", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		setCfgApprovalHost(null);
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 	});
@@ -224,6 +240,67 @@ describe("model presets", () => {
 		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET_46);
 	});
 
+	it("an approved session-only cfg:// role patch grants only the role it names, not a project preset's others", async () => {
+		const settings = await projectSettings({
+			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${OPUS}\n      review: ${SONNET_46}\n`,
+		});
+		settings.setSessionModelPreset({ preset: "team" });
+
+		await cfgWrite("cfg://modelRoles", `{"smol":"${SONNET}"}`, settings);
+
+		expect(settings.getModelRole("review")).toBe(SONNET_46);
+		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
+		expect(settings.grantAuthority().getModelRole("smol")).toBe(SONNET);
+		// The patch pinned no preset role: switching presets still takes the new preset's default.
+		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: SONNET_46 } });
+		settings.setSessionModelPreset({ preset: "deep" });
+		expect(settings.getModelRole("default")).toBe(SONNET_46);
+	});
+
+	it("a cfg:// save the session preset decides reports an unsaved preset edit, not a global config save", async () => {
+		const settings = isolated();
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.Low });
+		settings.setSessionModelPreset({ preset: "p" });
+
+		const level = await cfgWrite("cfg://defaultThinkingLevel/save", '"high"', settings);
+		expect(level.details?.cfg?.presetEdit).toBe("p");
+		expect(textOf(level)).toContain("unsaved edit of the session's model preset `p`");
+		expect(textOf(level)).not.toContain("to the global config (was");
+		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.High);
+		expect(settings.getGlobalSettings().defaultThinkingLevel).toBeUndefined();
+
+		// A patch naming a preset role and another saves the other and reports the preset's.
+		const roles = await cfgWrite(
+			"cfg://modelRoles/save",
+			`{"default":"${SONNET_46}","plan":"${SONNET_46}"}`,
+			settings,
+		);
+		expect(textOf(roles)).toContain("Saved `modelRoles` entries");
+		expect(textOf(roles)).toContain("Except default:");
+		expect(settings.getGlobalSettings().modelRoles).toEqual({ default: SONNET, plan: SONNET_46 });
+		expect(settings.getModelRole("default")).toBe(SONNET_46);
+	});
+
+	it("an overlay on its own preset leaves out the roles of the parent session's preset", () => {
+		const settings = isolated();
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS, smol: SONNET_46 } });
+		settings.setSessionModelPreset({ preset: "p" });
+		const overlay = settings.overlay({ modelPresets: { p: { modelRoles: { default: SONNET_46 } } } });
+		// Unbound, the overlay follows the parent session's preset.
+		expect(overlay.getModelRole("smol")).toBe(SONNET_46);
+
+		overlay.setSessionModelPreset({ preset: "p" });
+		expect(overlay.getModelRole("default")).toBe(SONNET_46);
+		expect(overlay.getModelRole("smol")).toBeUndefined();
+		expect(overlay.grantAuthority().getModelRole("smol")).toBeUndefined();
+
+		// Previewing a clear shows what clearing does: the overlay follows the parent session's preset again.
+		const preview = overlay.previewSessionModelPreset(undefined);
+		overlay.setSessionModelPreset(undefined);
+		expect(preview.getModelRole("smol")).toBe(SONNET_46);
+		expect({ ...preview.getModelRoles() }).toEqual({ ...overlay.getModelRoles() });
+	});
+
 	it("editing or deleting the session's preset reaches role listeners", async () => {
 		const settings = isolated();
 		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS } });
@@ -269,6 +346,42 @@ describe("model presets", () => {
 
 		expect(settings.getModelRole("default")).toBe(SONNET_46);
 		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "b" });
+	});
+
+	describe("a tool replay retry", () => {
+		const harness = useSessionHarness();
+
+		it("records the live preset where the replayed branch continues", async () => {
+			const model = sonnet();
+			const settings = isolated();
+			cfgModelPresets.setEntry(settings, "a", { modelRoles: { default: OPUS } });
+			cfgModelPresets.setEntry(settings, "b", { modelRoles: { default: SONNET_46 } });
+			const sessionManager = SessionManager.inMemory(harness.dir.path());
+			const { session } = harness.create({ sessionManager, settings, tools: [stubTool("probe")] });
+			session.setModelPreset({ preset: "a" });
+			// A fully failed tool batch whose follow-up model call failed: `/retry` replays the batch.
+			sessionManager.appendMessage({ role: "user", content: "run", timestamp: Date.now() });
+			sessionManager.appendMessage(
+				assistantMessage(model, [{ type: "toolCall", id: "c1", name: "probe", arguments: {} }]),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "c1",
+				toolName: "probe",
+				content: [{ type: "text", text: "boom" }],
+				isError: true,
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage(assistantMessage(model, [], { stopReason: "error", errorMessage: "overloaded" }));
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			session.setModelPreset({ preset: "b" });
+
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+
+			expect(settings.getModelRole("default")).toBe(SONNET_46);
+			expect(sessionManager.getModelPreset()).toEqual({ preset: "b" });
+		});
 	});
 
 	it("worker mirrors and cwd clones of the settings keep the session's preset roles", async () => {
@@ -657,6 +770,34 @@ describe("model presets", () => {
 			const fresh = await load();
 			expect(defaultSessionModelPreset(fresh)).toEqual({ preset: "other" });
 			expect(fresh.getModelRole("default")).toBe(SONNET);
+		});
+
+		it("SDK sessions created without settings each keep their own preset", async () => {
+			await writeYaml(box.configPath, {
+				modelRoles: { default: SONNET },
+				modelPresets: { opus: { modelRoles: { default: OPUS } }, other: { modelRoles: { default: SONNET_46 } } },
+			});
+			const start = async (modelPreset: string) => {
+				const { session } = await createAgentSession({
+					...bareSessionOptions(),
+					cwd: box.cwd,
+					agentDir: box.agentDir,
+					sessionManager: SessionManager.inMemory(box.cwd),
+					authStorage,
+					modelRegistry,
+					agentRegistry: new AgentRegistry(),
+					modelPreset,
+				});
+				sessions.push(session);
+				return session;
+			};
+			const first = await start("opus");
+			const second = await start("other");
+
+			expect(first.settings.getModelRole("default")).toBe(OPUS);
+			expect(second.settings.getModelRole("default")).toBe(SONNET_46);
+			second.setModelPreset(undefined);
+			expect(first.settings.getModelRole("default")).toBe(OPUS);
 		});
 	});
 

@@ -5,6 +5,12 @@
 ### Added
 
 - Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
 
 ## [19.6.0] - 2026-12-12
 
