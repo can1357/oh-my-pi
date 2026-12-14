@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ollama Cloud no longer offers models Ollama has retired server-side (which failed with HTTP 410 on use): a successful `/api/tags` fetch now prunes bundled entries absent from the live roster ([#22827](https://github.com/can1357/oh-my-pi/pull/22827) by [@rmorgans](https://github.com/rmorgans))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
