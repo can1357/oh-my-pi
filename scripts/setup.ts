@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * `bun setup` entrypoint. Chains the four setup steps (install → native
- * addon build → coding-agent link → omp link). The native host build uses
+ * `bun setup` entrypoint. Chains the five setup steps (install → native
+ * addon build → coding-agent link → omp link → git merge driver setup). The native host build uses
  * the local Cargo/N-API backend by default; set
  * `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel. Flags after `--` are
  * appended to the native build invocation.

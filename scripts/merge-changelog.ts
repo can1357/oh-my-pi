@@ -423,13 +423,18 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 	}
 
 	// Neither side changed released sections. Check for overlapping removals/edits.
-	const theirsRemovedByKey = new Map(theirsDelta.removed.map(entry => [entry.key, entry]));
+	const oursAddedKeys = new Set(oursDelta.added.map(entry => entry.key));
+	const theirsAddedKeys = new Set(theirsDelta.added.map(entry => entry.key));
+	const theirsRemovedByComposite = new Map(
+		theirsDelta.removed.map(entry => [`${entry.category}\0${entry.key}`, entry]),
+	);
 	for (const oursRem of oursDelta.removed) {
-		const theirsRem = theirsRemovedByKey.get(oursRem.key);
+		const theirsRem = theirsRemovedByComposite.get(`${oursRem.category}\0${oursRem.key}`);
 		if (!theirsRem) continue;
 
-		const oursIsPureDelete = !oursDelta.addedCategories.has(oursRem.category);
-		const theirsIsPureDelete = !theirsDelta.addedCategories.has(theirsRem.category);
+		const oursIsPureDelete = !oursDelta.addedCategories.has(oursRem.category) && !oursAddedKeys.has(oursRem.key);
+		const theirsIsPureDelete =
+			!theirsDelta.addedCategories.has(theirsRem.category) && !theirsAddedKeys.has(theirsRem.key);
 		if (oursIsPureDelete && theirsIsPureDelete) continue;
 
 		const oursRepl = oursDelta.replacements.find(

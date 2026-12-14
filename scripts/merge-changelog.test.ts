@@ -941,4 +941,26 @@ describe("git integration", () => {
 			await fs.rm(repo, { recursive: true, force: true });
 		}
 	});
+
+	test("merge-changelog.ts --install configures local git config and --if-git-repo skips outside git", async () => {
+		const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-merge-changelog-nogit-"));
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "omp-merge-changelog-install-"));
+		try {
+			const skipProc = await $`bun ${MERGE_SCRIPT} --install --if-git-repo`.cwd(nonGitDir).quiet().nothrow();
+			expect(skipProc.exitCode).toBe(0);
+
+			const failProc = await $`bun ${MERGE_SCRIPT} --install`.cwd(nonGitDir).quiet().nothrow();
+			expect(failProc.exitCode).toBe(1);
+
+			await runGit(repo, ["init", "-b", "main"]);
+			const installProc = await $`bun ${MERGE_SCRIPT} --install`.cwd(repo).quiet().nothrow();
+			expect(installProc.exitCode).toBe(0);
+
+			const driver = await runGit(repo, ["config", "--local", "--get", "merge.changelog.driver"]);
+			expect(driver.stdout.trim()).toBe("bun scripts/merge-changelog.ts %O %A %B %L %P");
+		} finally {
+			await fs.rm(nonGitDir, { recursive: true, force: true });
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
 });
