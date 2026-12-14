@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-	apply::{ApplyOptions, EmptyPaste, apply_edits},
+	apply::{ApplyOptions, EmptyPaste, apply_edits, phantom_line},
 	block::{Unresolved, has_block_edit, resolve_block_edits},
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
@@ -18,7 +18,7 @@ use super::{
 		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
-		MismatchDetails, format_header_only_message, mismatch_error, tag_from_other_file_error,
+		MismatchDetails, format_header_only_message, mismatch_with_rows, tag_from_other_file_error,
 		tag_path_missing_error,
 	},
 	parser::ParseFailure,
@@ -94,6 +94,12 @@ fn has_anchor_scoped_edit(edits: &[Edit]) -> bool {
 	})
 }
 
+/// A range through the final LF consumes the last physical row, not a row after
+/// it.
+fn ends_at_final_newline(anchors: &[u32], lines: &[&str]) -> bool {
+	matches!(anchors, [.., prev, last] if Some(*last) == phantom_line(lines) && *prev == *last - 1)
+}
+
 pub(super) fn mismatch(
 	section: &PatchSection,
 	canonical: &Location,
@@ -155,6 +161,9 @@ pub(super) fn mismatch(
 		},
 		None => anchor_lines = authored_anchors,
 	}
+	if ends_at_final_newline(&anchor_lines, &file_lines) {
+		anchor_lines.pop();
+	}
 	// When the tag isn't from this exact path, list the other paths in this
 	// session that *did* issue the same tag — so the rejection can name the
 	// file the tag was actually for and the model doesn't follow a wrong-tree
@@ -167,7 +176,7 @@ pub(super) fn mismatch(
 	// the oldest tag the path remembers, which may be the one this edit names.
 	let hash_recognized =
 		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
-	let (error, displayed) = mismatch_error(&MismatchDetails {
+	let (error, displayed) = mismatch_with_rows(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
 		actual_file_hash: actual,
@@ -550,6 +559,15 @@ fn assert_seen_lines(
 	if unseen.is_empty() {
 		return Ok(());
 	}
+	let source = snapshot.text.split('\n').collect::<Vec<_>>();
+	// A read cannot return the synthetic endpoint. Still require every physical
+	// row.
+	if unseen.last() == guarded.last() && ends_at_final_newline(&guarded, &source) {
+		unseen.pop();
+		if unseen.is_empty() {
+			return Ok(());
+		}
+	}
 	// A follow-up edit below an earlier shifting edit anchors moved lines at
 	// their new numbers. When the payload carries the anchored content, the
 	// model targeted the lines as numbered — accept them instead of forcing a
@@ -562,7 +580,6 @@ fn assert_seen_lines(
 			return Ok(());
 		}
 	}
-	let source = snapshot.text.split('\n').collect::<Vec<_>>();
 	let line_text = |line: u32| {
 		usize::try_from(line)
 			.ok()
@@ -590,9 +607,7 @@ fn assert_seen_lines(
 			));
 		}
 	}
-	// A terminal empty anchor is addressable, but never add it as a neighbour.
-	let physical_lines = source.len() - usize::from(snapshot.text.ends_with('\n'));
-	let displayed = retry_context(&unseen, &source, physical_lines);
+	let displayed = retry_context(&unseen, &source);
 	if displayed.is_none()
 		&& let Some(current) = current
 	{
@@ -609,7 +624,7 @@ fn assert_seen_lines(
 	};
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, cut),
+		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, None, cut),
 	))
 }
 

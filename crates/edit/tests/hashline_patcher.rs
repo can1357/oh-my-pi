@@ -349,14 +349,38 @@ async fn unseen_range_ending_at_trailing_newline_can_be_retried() {
 		.expect_err("the range was never displayed")
 		.to_string();
 	assert!(error.contains("resend the edit unchanged"), "{error}");
-	assert!(error.contains("\n*4:\n"), "{error}");
+	assert!(error.contains("\n*2:two\n*3:three\n"), "{error}");
+	assert!(!error.contains("*4:"), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some(text));
 
 	workspace
 		.apply_json(&args, &writer)
 		.await
-		.expect("one reveal should cover the range, including its trailing newline anchor");
+		.expect("one reveal should cover all physical lines");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("one\nchanged\n"));
+}
+
+#[tokio::test]
+async fn final_blank_line_still_needs_read_credit_but_the_terminator_does_not() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = "one\ntwo\n\n";
+	workspace.write("a.txt", text);
+	let tag = workspace.snapshot("a.txt", text, Some(&[1, 2]));
+	let args = json!({ "input": format!("[a.txt#{tag}]\nCUT 2.=4") });
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&args, &writer)
+		.await
+		.expect_err("blank line not read");
+	assert_eq!(error.kind(), "unseen_lines");
+	assert!(error.to_string().contains("\n*3:\n"));
+	assert!(writer.requests.lock().is_empty());
+	workspace
+		.apply_json(&args, &writer)
+		.await
+		.expect("all physical rows were displayed");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("one\n"));
 }
 
 #[tokio::test]

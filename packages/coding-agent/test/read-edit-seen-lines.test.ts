@@ -87,6 +87,30 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
 });
 
+it.each([
+	["terminated", "\n", 50],
+	["unterminated", "", 51],
+] as const)("retries a capped range in a %s file after one raw read", async (_, ending, physicalLines) => {
+	const original = lineCount(physicalLines).join("\n") + ending;
+	const file = await write("tail.txt", original);
+	const op = "PUT 2.=51:\n+done";
+	const rejected = await editTool.execute("first", { input: `[tail.txt]\n${op}` });
+	expect(rejected.isError).toBe(true);
+	const hint = textOutput(rejected);
+	const selector = /Read `([^`]+)`/.exec(hint)?.[1];
+	expect(selector).toBe(`tail.txt:2-${physicalLines}:raw`);
+	const header = /\[tail\.txt#[0-9A-F]{4}\]/.exec(hint)?.[0];
+	const args = { input: `${header}\n${op}` };
+	const blind = await editTool.execute("blind", args);
+	expect(blind.details?.errorKind).toBe("unseen_lines");
+	expect(textOutput(blind)).toContain(`Read \`tail.txt:2-${physicalLines}\``);
+	expect(await Bun.file(file).text()).toBe(original);
+	expect(await read(selector!)).toBe(original.slice("line 1\n".length));
+	const retry = await editTool.execute("retry", args);
+	expect(retry.isError).not.toBe(true);
+	expect(await Bun.file(file).text()).toBe(`line 1\ndone${ending}`);
+});
+
 it("recovers a capped notebook mismatch by reading the suggested cell range", async () => {
 	const source = Array.from({ length: 42 }, (_, i) => `x = ${i + 1}\n`);
 	const notebook = {

@@ -7,7 +7,9 @@ use super::{
 		HL_CUT_KEYWORD, HL_FILE_HASH_EXAMPLES, HL_GAP_AFTER, HL_GAP_BEFORE, HL_HEADER_COLON,
 		HL_PAYLOAD_REPLACE, HL_PUT_KEYWORD,
 	},
-	messages::{format_context_rows, json_quote, retry_context, retry_selector},
+	messages::{
+		anchored_context_lines, format_context_rows, json_quote, retry_context, retry_selector,
+	},
 };
 use crate::{
 	error::{EditError, Rejection},
@@ -123,7 +125,7 @@ fn render_mismatch(details: &MismatchDetails<impl AsRef<str>>) -> (String, BTree
 		&& centers
 			.last()
 			.is_none_or(|&n| n as usize <= details.file_lines.len());
-	let display_lines = retry_context(&centers, &details.file_lines, details.file_lines.len());
+	let display_lines = retry_context(&centers, &details.file_lines);
 	let capped = display_lines.is_none() && in_bounds;
 	let display_lines = display_lines.unwrap_or_default();
 	// A tag this session also issued for another file (often the same rows in
@@ -205,6 +207,18 @@ fn render_mismatch(details: &MismatchDetails<impl AsRef<str>>) -> (String, BTree
 		lines.extend(format_context_rows(&display_lines, &details.anchor_lines, &details.file_lines));
 	}
 	(lines.join("\n"), display_lines)
+}
+
+/// Candidate context before byte and row limits. Only rendered rows count as
+/// seen.
+pub fn mismatch_context_lines<'a>(
+	anchor_lines: &[u32],
+	estimates: impl IntoIterator<Item = &'a (u32, u32)>,
+	line_count: usize,
+) -> BTreeSet<u32> {
+	let mut centers = anchor_lines.to_vec();
+	centers.extend(estimates.into_iter().map(|&(_, near)| near));
+	anchored_context_lines(&centers, line_count)
 }
 
 /// `Changed since #T: line 20 (nearest current row 25). …` for one kind of
@@ -335,8 +349,13 @@ pub fn tag_from_other_file_error(
 	)
 }
 
-/// Construct a tag rejection and its displayed line numbers together.
-pub(super) fn mismatch_error(
+/// Construct a tag rejection from mismatch details.
+pub fn mismatch_error(details: &MismatchDetails) -> EditError {
+	mismatch_with_rows(details).0
+}
+
+/// Return the rejection and exactly the rows it displayed in one pass.
+pub(super) fn mismatch_with_rows(
 	details: &MismatchDetails<impl AsRef<str>>,
 ) -> (EditError, BTreeSet<u32>) {
 	let reason = if details.hash_recognized {
