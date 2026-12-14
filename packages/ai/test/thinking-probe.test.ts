@@ -5,19 +5,20 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
-import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { readThinkingCapability, withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import type { ModelSpec, ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
 const context: Context = { messages: [{ role: "user", content: "the real task", timestamp: 1 }] };
 
-function unknownModel<TApi extends Api>(api: TApi): Model<TApi> {
+function unknownModel<TApi extends Api>(api: TApi, thinking?: ThinkingConfig): Model<TApi> {
 	return buildModel({
 		id: "unlisted-reasoner",
 		name: "Unlisted reasoner",
 		provider: "thinking-probe-test",
 		api,
 		baseUrl: "https://thinking-probe.example/v1",
+		...(thinking && { reasoning: true, thinking }),
 		input: ["text"],
 		contextWindow: 128_000,
 		maxTokens: 65_536,
@@ -273,6 +274,67 @@ describe("unknown-dialect thinking off switch", () => {
 });
 
 describe("unknown-model thinking negotiation", () => {
+	it("offers and probes a newly declared tier, then remembers actual rejections on that ladder (#22803)", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const dbPath = temp.join("models.db");
+		const previous = unknownModel("openai-completions", {
+			mode: "effort",
+			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+		});
+		const first = harness(temp, () => chatSuccess(), previous);
+		await first.run(Effort.XHigh);
+		expect(first.saved()?.efforts).toEqual(previous.thinking?.efforts);
+
+		const current = unknownModel("openai-completions", {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			defaultLevel: Effort.Max,
+			requiresEffort: true,
+		});
+		const projected = withThinkingCapability(current, dbPath);
+		expect(projected.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		const next = harness(temp, body => (body.reasoning_effort === "high" ? rejection() : chatSuccess()), projected);
+		await next.run(Effort.Max);
+		expect(next.probes().some(body => body.reasoning_effort === "max")).toBe(true);
+		expect(next.sent().reasoning_effort).toBe("max");
+		expect(withThinkingCapability(current, dbPath).thinking?.efforts).toEqual([Effort.Low, Effort.Max]);
+
+		const count = next.probes().length;
+		await next.run(Effort.High);
+		expect(next.probes()).toHaveLength(count);
+		expect(next.sent().reasoning_effort).toBe("low");
+	});
+
+	it("retries a partial probe for a newly declared tier but not for the rate-limited tier", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const model = (efforts: Effort[]) => unknownModel("openai-completions", { mode: "effort", efforts });
+		const first = harness(
+			temp,
+			body => (body.reasoning_effort === "high" ? transientFailure() : chatSuccess()),
+			model([Effort.Low, Effort.High]),
+		);
+		await first.run(Effort.Low);
+		const count = first.probes().length;
+		await first.run(Effort.High);
+		expect(first.probes()).toHaveLength(count);
+		expect(first.sent().reasoning_effort).toBe("low");
+
+		const next = harness(temp, () => chatSuccess(), model([Effort.Low, Effort.High, Effort.Max]));
+		await next.run(Effort.Max);
+		expect(next.probes().some(body => body.reasoning_effort === "max")).toBe(true);
+		expect(next.sent().reasoning_effort).toBe("max");
+	});
+
+	it("does not clamp a concurrent request to a different ladder for the same wire model", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const run = (efforts: Effort[]) =>
+			harness(temp, () => chatSuccess(), unknownModel("openai-completions", { mode: "effort", efforts }));
+		const narrow = run([Effort.Low, Effort.High]);
+		const wide = run([Effort.Low, Effort.High, Effort.Max]);
+		await Promise.all([narrow.run(Effort.High), wide.run(Effort.Max)]);
+		expect(wide.sent().reasoning_effort).toBe("max");
+	});
+
 	it("tests the full string ladder concurrently, persists rejections, and clamps later turns without probing again", async () => {
 		await using temp = await TempDir.create("thinking-probe-");
 		const gate = Promise.withResolvers<void>();

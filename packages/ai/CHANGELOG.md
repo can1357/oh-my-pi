@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed requests falling back to a lower thinking effort without trying a newly configured tier ([#22803](https://github.com/can1357/oh-my-pi/issues/22803), [#22856](https://github.com/can1357/oh-my-pi/pull/22856) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
