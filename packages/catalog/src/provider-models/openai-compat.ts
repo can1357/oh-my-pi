@@ -1339,6 +1339,48 @@ export function coralbricksModelManagerOptions(
 	});
 }
 
+const FLUENCE_BASE_URL = "https://api.fluence.cloud/v1";
+
+/** Fluence `/models` rows: USD-per-million price strings and per-protocol limits. */
+function mapFluenceModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+): ModelSpec<"openai-completions"> {
+	const limits = isRecord(entry.protocol_limits) ? entry.protocol_limits["chat/completions"] : undefined;
+	const chatLimits = isRecord(limits) ? limits : entry;
+	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+	return {
+		...(defaults as ModelSpec<"openai-completions">),
+		name: toModelName(entry.name, defaults.name),
+		contextWindow: toPositiveNumber(chatLimits.context_length, defaults.contextWindow),
+		maxTokens: toPositiveNumber(chatLimits.max_output_tokens, defaults.maxTokens),
+		cost: {
+			input: toNumber(pricing.input) ?? 0,
+			output: toNumber(pricing.output) ?? 0,
+			cacheRead: toNumber(pricing.cache_read) ?? 0,
+			cacheWrite: toNumber(pricing.cache_write) ?? 0,
+		},
+		...(typeof entry.tools === "boolean" && { supportsTools: entry.tools }),
+	};
+}
+
+/** Fluence: the live `/models` roster is the whole catalog, filtered to Chat Completions rows. */
+export function fluenceModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "fluence",
+		defaultBaseUrl: FLUENCE_BASE_URL,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		filterModel: entry => Array.isArray(entry.protocols) && entry.protocols.includes("chat/completions"),
+		mapModel: mapFluenceModel,
+	});
+}
+
 const XAI_BASE_URL = "https://api.x.ai/v1";
 
 export function xaiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {

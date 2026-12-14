@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Fluence provider: `/login fluence` or `FLUENCE_API_KEY`, with models, limits and prices discovered live
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

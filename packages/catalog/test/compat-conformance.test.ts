@@ -18,7 +18,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"synthetic-search",
 	"openai-codex-device",
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
-	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
+	// charmHyper/singularityapi/otari/bifrost/modal/fluence ModelManagerOptions.
 	"charm-hyper",
 	"singularityapi-dev",
 	"singularityapi-tech",
@@ -26,6 +26,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"arkanecloud",
 	"bifrost",
 	"modal",
+	"fluence",
 	// KDL seeds served at runtime (factory-droid `bundle="never"`; the others gain rows at the next regen).
 	"factory-droid",
 	"refuseless",
