@@ -708,12 +708,15 @@ export class ExtensionUiController {
 								}),
 							)),
 					);
+					// The dialog holds focus, so the draft's terminal caret follows the dialog's focus.
+					const releaseCaretFocus = node ? composer.lendCaretFocus(node) : () => {};
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
+						releaseCaretFocus();
 						releaseComposerOwner();
 						slot.clear();
 						this.#focusComposer();

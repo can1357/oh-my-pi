@@ -1255,6 +1255,9 @@ export interface AgentTool<
 	 */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
 
+	/** Paths the call names (including move destinations), shown as locations on an approval card. */
+	approvalTargets?: (args: unknown) => readonly string[];
+
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.
 	 * The coding-agent wrapper calls this once with the final approval args, even without a prompt

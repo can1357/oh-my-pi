@@ -576,6 +576,7 @@ export class Composer {
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
 	readonly #caret: Signal<"drawn" | "terminal">;
+	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
 
@@ -2835,6 +2836,14 @@ export class Composer {
 		return this.#caret();
 	}
 
+	/** Show the terminal caret on the draft while `node` holds focus and forwards its input here; returns the release. */
+	lendCaretFocus(node: UiNode): () => void {
+		this.#caretFocus.set(node);
+		return () => {
+			if (this.#caretFocus.peek() === node) this.#caretFocus.set(undefined);
+		};
+	}
+
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	setImeSafeCursor(enabled: boolean): void {
 		this.#imeSafeCursor.set(enabled);
@@ -2980,6 +2989,7 @@ export class Composer {
 			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
 			const glyph = this.#caretGlyph();
 			const terminal = this.#caret() === "terminal" && glyph === undefined;
+			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
@@ -2990,6 +3000,7 @@ export class Composer {
 					: glyph !== undefined || m === null || m === "insert" || m === "replace"
 						? "bar"
 						: "block",
+				...(caretFocus ? { caretFocus } : {}),
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
