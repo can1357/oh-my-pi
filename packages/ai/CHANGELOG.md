@@ -2,19 +2,9 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- `CursorExecHandlers`' MCP concurrency classifier is replaced by `mcpEffect(call)`, which returns the call's `ToolEffect` (`undefined` when it runs nothing)
-
 ### Added
 
 - Added `CursorExecHandlers.askQuestion`: Cursor's native `AskQuestion` is answered through the host instead of being rejected, with option ids kept as form values and typed answers sent as `freeform_text`. Hosts without the handler, and async questions, are still rejected ([#18696](https://github.com/can1357/oh-my-pi/pull/18696) by [@morali](https://github.com/morali))
-- `ToolEffect` and `effectWaitsFor` exports: which earlier tool calls of a message a call waits for
-- `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
-
-### Changed
-
-- Cursor exec frames are ordered by their effect, like local tool calls: reads run together, shells run together, a read waits for an earlier shell, and file writes wait for and hold back every other call
 
 ## [19.6.1] - 2026-12-14
 

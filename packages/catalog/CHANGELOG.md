@@ -2,19 +2,9 @@
 
 ## [Unreleased]
 
-- `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
-- Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
-
 ### Added
 
 - Added `freeformText` to the generated Cursor `AskQuestionSuccess_Answer`, carrying typed answers to a native `AskQuestion` ([#18696](https://github.com/can1357/oh-my-pi/pull/18696) by [@morali](https://github.com/morali))
-- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
-- Bundled local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2, 21 languages) ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
-
-### Changed
-
-- Changed the default model for the google and google-vertex providers to gemini-4-neon
-- Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
 
 ## [19.6.1] - 2026-12-14
 
