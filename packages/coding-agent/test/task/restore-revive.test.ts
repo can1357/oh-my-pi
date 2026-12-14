@@ -16,6 +16,7 @@ import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -44,6 +45,9 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
  * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
+ * `workPoolBatch` makes the subagent a workpool worker cut off in its second batch: its
+ * spawn recorded the first batch's keyed schema, its last model call the second batch's
+ * item, which it answers with a keyed `yield`.
  */
 async function restoreInterruptedChild(
 	options: {
@@ -51,6 +55,7 @@ async function restoreInterruptedChild(
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
+		workPoolBatch?: boolean;
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -77,12 +82,20 @@ async function restoreInterruptedChild(
 			suppressBreadcrumb: true,
 		},
 	);
+	const workPoolItem = { id: "pool#3", index: 1 };
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: options.yields ? ["read", "yield"] : ["read"],
+		tools: options.yields || options.workPoolBatch ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
+		...(options.workPoolBatch
+			? {
+					outputSchema: buildWorkPoolOutputSchema([{ id: "pool#1", index: 1 }]),
+					outputSchemaMode: "strict" as const,
+					workPoolYieldItems: [workPoolItem],
+				}
+			: {}),
 	});
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
@@ -154,6 +167,9 @@ async function restoreInterruptedChild(
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					const answer = `restored: 42 (${id})`;
+					if (options.workPoolBatch) {
+						return { content: [{ type: "toolCall", name: "yield", arguments: { key: 1, data: answer } }] };
+					}
 					if (options.yields) {
 						return { content: [{ type: "toolCall", name: "yield", arguments: { data: answer } }] };
 					}
@@ -259,6 +275,15 @@ it("hands a revived subagent's still-running bash job to the parent and delivers
 	expect(deliveredIds).toEqual([AGENT_ID, "background"]);
 	expect(delivered).toMatch(/<handed-off-jobs>[\s\S]*`background`[\s\S]*<\/handed-off-jobs>/);
 	expect(workspace.manager.getJob("background")?.ownerId).toBe(MAIN_AGENT_ID);
+}, 20_000);
+
+it("completes a revived workpool worker's later batch against that batch's items, not its first batch's", async () => {
+	const { delivered, deliveredIds } = await restoreInterruptedChild({ workPoolBatch: true });
+
+	expect(deliveredIds).toEqual([AGENT_ID]);
+	expect(workspace.manager.getJob(AGENT_ID)?.status).toBe("completed");
+	expect(delivered).not.toContain("schema_violation");
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 }, 20_000);
 
 // While the run waits on its background job the session is idle; a turn started then belongs to the same run.

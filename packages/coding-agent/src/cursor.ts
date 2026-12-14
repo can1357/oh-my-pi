@@ -100,7 +100,7 @@ interface CursorExecBridgeOptions {
 	 * granted `edit` at all.
 	 *
 	 * `PiEditExecArgs` is that mode's schema verbatim, and the session's own
-	 * `edit` may be in any mode — `hashline` by default — whose schema rejects
+	 * `edit` may be in a mode whose schema rejects
 	 * `old_string`/`new_string` outright. {@link tools} therefore cannot be trusted
 	 * for this one frame: a session that starts on another provider keeps its
 	 * configured instance in the map (only Cursor sessions move `edit` out), and
@@ -1220,9 +1220,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				grouped.delete(phase.name);
 			}
 			for (const [name, tasks] of grouped) next.push({ name, tasks });
-			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
-				phases = undefined;
-			} else {
+			if (origin !== "read" || !Bun.deepEquals(next, existing)) {
 				commitPhases(next);
 				phases = next;
 			}

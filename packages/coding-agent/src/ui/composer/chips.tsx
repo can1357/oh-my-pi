@@ -14,6 +14,7 @@
 import { For, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { chipColor, richTextToSpans } from "../../atoms";
+import { FALLBACK_AUDIO_WAVEFORM, formatAudioDuration } from "../../utils/audio";
 import type { ChipCardTerm } from "../styles/composer/chips";
 import type { PositionedAttachment } from "./atom-doc";
 import { type DraftImage, draftImageBlob, type PixelSize, pictureDraftImage } from "./attachments";
@@ -41,7 +42,7 @@ interface CardAttachment {
 	/** Whether clicking the picture annotates it (reactive); absent for chips that never do. */
 	readonly annotate?: () => boolean;
 	/** Make `image` (the annotated picture, `size` pixels) what the chip stands for. */
-	readonly replace: (image: DraftImage, size: PixelSize) => void;
+	readonly replace?: (image: DraftImage, size: PixelSize) => void;
 	/** How far along the attachment is while it loads (0–1, `null` while unknown; reactive); undefined once in. */
 	readonly progress: () => number | null | undefined;
 }
@@ -67,7 +68,27 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 	const annotate = attachment?.annotate;
 	const term: ChipCardTerm = { color: chipColor(data.type, data.n), kind: data.type };
 	const spans = data.type === "paste" ? richTextToSpans(data.content) : [];
-	const size = data.type === "paste" ? undefined : data.dims;
+	const size = data.type === "image" || data.type === "video" ? data.dims : undefined;
+	const audioCaption =
+		data.type === "audio"
+			? [
+					formatAudioDuration(data.duration),
+					atom.audio?.mimeType
+						? atom.audio.mimeType
+								.split("/")[1]
+								?.replace(/^mpeg$/, "mp3")
+								.toUpperCase()
+						: undefined,
+				]
+					.filter((part): part is string => Boolean(part))
+					.join(" · ") || "Audio"
+			: undefined;
+	const audioPeaks =
+		data.type === "audio"
+			? data.waveform && data.waveform.length > 0
+				? data.waveform
+				: FALLBACK_AUDIO_WAVEFORM
+			: undefined;
 	// A loading attachment's chip is drawn anew once it lands (a new atom), with its picture.
 	const progress = attachment?.progress;
 	const loading = progress !== undefined && untrack(progress) !== undefined;
@@ -92,6 +113,8 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 				/>
 			) : loading ? (
 				<spinner />
+			) : data.type === "audio" ? (
+				<meter style="wave" value={null} peaks={audioPeaks} />
 			) : atom.image ? (
 				<image
 					blob={draftImageBlob(atom.image)}
@@ -105,7 +128,7 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 						annotate &&
 						(event => {
 							const picture = pictureDraftImage(event.value);
-							if (picture) attachment?.replace(picture.image, picture.size);
+							if (picture) attachment?.replace?.(picture.image, picture.size);
 						})
 					}
 				/>
@@ -116,6 +139,8 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 				<text spans={[{ s: "dim", t: LOADING_CAPTION }]} wrap="none" />
 			) : size ? (
 				<text spans={[{ s: "dim", t: `${size.w}x${size.h}` }]} wrap="none" />
+			) : audioCaption ? (
+				<text spans={[{ s: "dim", t: audioCaption }]} wrap="none" />
 			) : null}
 			{loading ? <progress value={() => progress() ?? null} /> : null}
 		</card>
@@ -134,12 +159,17 @@ export function ComposerChips(props: { composer: Composer; annotate?: () => bool
 				{atom =>
 					atom.data.type === "paste"
 						? card(atom)
-						: card(atom, {
-								link: () => props.composer.imageLink(atom),
-								annotate: atom.data.type === "image" ? props.annotate : undefined,
-								replace: (image, size) => props.composer.replaceImage(atom, image, size),
-								progress: () => props.composer.attachmentProgress(atom),
-							})
+						: atom.data.type === "audio"
+							? card(atom, {
+									link: () => props.composer.audioLink(atom),
+									progress: () => props.composer.attachmentProgress(atom),
+								})
+							: card(atom, {
+									link: () => props.composer.imageLink(atom),
+									annotate: atom.data.type === "image" ? props.annotate : undefined,
+									replace: (image, size) => props.composer.replaceImage(atom, image, size),
+									progress: () => props.composer.attachmentProgress(atom),
+								})
 				}
 			</For>
 		</row>

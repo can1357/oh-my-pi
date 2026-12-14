@@ -53,7 +53,7 @@ async function withSession(
 			agentDir: tempDir.path(),
 			authStorage,
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -107,6 +107,7 @@ describe("provider prompt-cache key session affinity", () => {
 		["thinking", { thinkingLevel: ThinkingLevel.High }],
 		["system", { customSystemPrompt: "Use a different provider prompt." }],
 		["tools", { toolNames: ["read"] }],
+		["yield", { requireYieldTool: true }],
 	])("does not auto-inherit parent prompt-cache affinity when fork startup changes %s", async (_name, extra) => {
 		using tempDir = TempDir.createSync("omp-prompt-cache-fork-");
 		const { cwd, manager } = await forkFixture(tempDir);
@@ -129,6 +130,27 @@ describe("provider prompt-cache key session affinity", () => {
 				Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			);
 			expect(options.model).toBe(OPENAI_TEST_MODEL);
+			expect(options.providerPromptCacheKey).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("does not pre-pin parent prompt-cache affinity when --output-schema adds the yield tool", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-output-schema-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		const authStorage = await AuthStorage.create(tempDir.join("schema-auth.db"));
+		try {
+			const options = await buildSessionOptions(
+				parseArgs(["--cwd", cwd]),
+				[],
+				manager,
+				new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				undefined,
+				undefined,
+				{ type: "object" },
+			);
 			expect(options.providerPromptCacheKey).toBeUndefined();
 		} finally {
 			authStorage.close();

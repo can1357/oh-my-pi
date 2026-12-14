@@ -616,6 +616,46 @@ const hasCustom = (manager: SessionManager, type: string) =>
 	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
 
 describe("SessionManager atomic entry batches", () => {
+	it("rolls back a shake whose append reached storage but reported failure", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage({
+			...assistant("answer"),
+			content: [
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "answer" },
+			],
+		});
+		await manager.ensureOnDisk();
+		const file = fileOf(manager);
+		const original = await storage.readText(file);
+		const delta = { at: Date.now(), ops: [{ kind: "thinking" as const, entryId: last }] };
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, text) => {
+			append(file, text);
+			throw new Error("could not confirm append");
+		});
+		try {
+			await expect(manager.appendShakeDelta(delta)).rejects.toThrow("could not confirm append");
+			expect(manager.getLeafId()).toBe(last);
+			expect(await storage.readText(file)).toEqual(original);
+
+			await manager.appendShakeDelta(delta);
+			expect(manager.buildSessionContext().messages[0]).toMatchObject({
+				content: [{ type: "text", text: "answer" }],
+			});
+			expect(manager.buildSessionContext({ transcript: true }).messages[0]).toMatchObject({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "text", text: "answer" },
+				],
+			});
+			expect((await storage.readText(file)).startsWith(original)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("restores the exact active branch when an atomic batch publish fails", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");
 		manager.branch(ids[0]);

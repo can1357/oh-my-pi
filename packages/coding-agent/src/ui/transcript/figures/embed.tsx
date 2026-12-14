@@ -2,13 +2,14 @@
 /**
  * Embeds of a reply's HTML: `<img src alt width height>` and `<iframe src>`.
  *
- * Natively an image is an `image` node (its bytes as a blob) and a frame a
- * `web` node. For the terminal the image's file is loaded (a path from the
- * session's working directory, a `data:` URL or an `http(s)` URL; SVG drawn
- * as a figure) and a frame's page captured as a still through the host;
- * until then, or when that fails, the embed is a one-row note naming it
- * (with why it is not shown where the terminal draws images). With images
- * off nothing is loaded.
+ * An image's file is loaded (a path from the session's working directory, a
+ * `data:` URL or an `http(s)` URL) into an `image` node: natively its bytes
+ * as a blob (an SVG too, which the host draws as a vector, sharp at any
+ * zoom), for the terminal a raster (an SVG drawn as a figure). Natively a
+ * frame is a `web` node; for the terminal its page is captured as a still
+ * through the host. Until then, or when that fails, the embed is a one-row
+ * note naming it (with why it is not shown where the terminal draws images).
+ * With images off nothing is loaded.
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.embed`).
  */
@@ -135,7 +136,7 @@ type Loaded =
 	| { readonly status: "idle" }
 	| { readonly status: "pending" }
 	| { readonly status: "image"; readonly raster: FigureRaster }
-	| { readonly status: "svg" }
+	| { readonly status: "svg"; readonly source: string; readonly blob: string }
 	| { readonly status: "failed"; readonly error: string };
 
 /** The bytes and type `src` names. */
@@ -203,8 +204,7 @@ export function EmbedFigure(
 				if (mime?.includes("svg") || /^\s*(?:<\?xml|<svg)/.test(Buffer.from(bytes.subarray(0, 256)).toString())) {
 					const source = Buffer.from(bytes).toString("utf8");
 					if (closePartialSvg(source) === null) return { status: "failed", error: "couldn't draw the SVG" };
-					svg.update(source, true);
-					return { status: "svg" };
+					return { status: "svg", source, blob: registerBlob(bytes, "image/svg+xml") };
 				}
 				return picture(bytes, mime) ?? { status: "failed", error: "couldn't decode the image" };
 			};
@@ -222,6 +222,11 @@ export function EmbedFigure(
 			);
 		});
 	});
+	// Only the terminal needs an SVG's raster: a native host draws the SVG itself.
+	effect(() => {
+		const state = loaded();
+		if (state.status === "svg" && !nativeRendering()) untrack(() => svg.update(state.source, true));
+	});
 	// The room follows the terminal's height without building the node again.
 	const sized = (term: EmbedTerm) => (): EmbedTerm => {
 		const rows = read(props.maxRows);
@@ -235,8 +240,11 @@ export function EmbedFigure(
 		const target = link();
 		const page = embed.kind === "iframe" ? url() : undefined;
 		const web = page !== undefined && read(props.showImages) && nativeSupports("web");
-		const vector = state.status === "svg" ? svg.state() : undefined;
+		const native = state.status === "svg" && nativeRendering();
+		const vector = state.status === "svg" && !native ? svg.state() : undefined;
 		const raster = state.status === "image" ? state.raster : vector?.status === "ready" ? vector.raster : undefined;
+		// A native SVG sizes itself from its own markup.
+		const shown: { blob: string; w?: number; h?: number } | undefined = native ? { blob: state.blob } : raster;
 		const error =
 			state.status === "failed" ? state.error : vector?.status === "failed" ? "couldn't draw the SVG" : undefined;
 		const max =
@@ -274,9 +282,9 @@ export function EmbedFigure(
 				<image
 					key={props.nodeKey}
 					role="omp.embed"
-					blob={raster?.blob}
-					w={raster?.w}
-					h={raster?.h}
+					blob={shown?.blob}
+					w={shown?.w}
+					h={shown?.h}
 					alt={label}
 					max={max}
 					term={sized(term)}

@@ -1,6 +1,8 @@
 //! `mv` builtin: move files and directories.
 //!
-//! Ported from uutils coreutils 0.8.0.
+//! Ported from uutils coreutils 0.8.0. Also takes BSD's `-h`, which scripts
+//! written for macOS use to replace a link to a directory (`mv -fh new link`),
+//! so help is `--help` only.
 
 use std::{
 	ffi::OsString,
@@ -111,6 +113,11 @@ pub struct Options {
 	/// '-T, --no-target-directory
 	pub no_target_dir: bool,
 
+	/// Replace a destination that is a symbolic link to a directory instead of
+	/// moving into the directory (BSD `-h`)
+	/// '-h'
+	pub no_follow_target: bool,
+
 	/// '-v, --verbose'
 	pub verbose: bool,
 
@@ -133,6 +140,7 @@ impl Default for Options {
 			update:        UpdateMode::default(),
 			target_dir:    None,
 			no_target_dir: false,
+			no_follow_target: false,
 			verbose:       false,
 			strip_slashes: false,
 			debug:         false,
@@ -161,6 +169,9 @@ static OPT_NO_CLOBBER: &str = "no-clobber";
 static OPT_STRIP_TRAILING_SLASHES: &str = "strip-trailing-slashes";
 static OPT_TARGET_DIRECTORY: &str = "target-directory";
 static OPT_NO_TARGET_DIRECTORY: &str = "no-target-directory";
+/// `-h`: BSD's, with no long spelling; it takes `-h` from `--help`.
+static OPT_NO_FOLLOW_TARGET: &str = "no-follow-target";
+static OPT_HELP: &str = "help";
 static OPT_VERBOSE: &str = "verbose";
 static ARG_FILES: &str = "files";
 static OPT_DEBUG: &str = "debug";
@@ -238,6 +249,7 @@ fn run_matches(matches: &ArgMatches, host: &mut Host) -> MvResult<()> {
 		update: update_mode,
 		target_dir,
 		no_target_dir: matches.get_flag(OPT_NO_TARGET_DIRECTORY),
+		no_follow_target: matches.get_flag(OPT_NO_FOLLOW_TARGET),
 		verbose: matches.get_flag(OPT_VERBOSE) || matches.get_flag(OPT_DEBUG),
 		strip_slashes: matches.get_flag(OPT_STRIP_TRAILING_SLASHES),
 		debug: matches.get_flag(OPT_DEBUG),
@@ -275,6 +287,13 @@ fn app() -> Command {
 			backup_control::BACKUP_CONTROL_LONG_HELP
 		))
 		.infer_long_args(true)
+		.disable_help_flag(true)
+		.arg(
+			Arg::new(OPT_HELP)
+				.long(OPT_HELP)
+				.help("Print help")
+				.action(ArgAction::Help),
+		)
 		.arg(
 			Arg::new(OPT_FORCE)
 				.short('f')
@@ -325,6 +344,12 @@ fn app() -> Command {
 				.short('T')
 				.long(OPT_NO_TARGET_DIRECTORY)
 				.help("treat DEST as a normal file")
+				.action(ArgAction::SetTrue),
+		)
+		.arg(
+			Arg::new(OPT_NO_FOLLOW_TARGET)
+				.short('h')
+				.help("replace DEST if it is a symbolic link to a directory, not move into it")
 				.action(ArgAction::SetTrue),
 		)
 		.arg(
@@ -430,10 +455,13 @@ fn handle_two_paths(host: &mut Host, source: &Path, target: &Path, opts: &Option
 	}
 
 	let source_is_dir = filesystem.is_dir(&source_fs) && !filesystem.is_symlink(&source_fs);
+	// With `-h`, a link is replaced like a file; `link/` still names the
+	// directory, as on the BSDs.
 	let target_is_dir = if filesystem.is_symlink(&target_fs) {
-		filesystem
-			.canonicalize(&target_fs)
-			.is_ok_and(|p| filesystem.is_dir(p))
+		(!opts.no_follow_target || path_ends_with_terminator(target))
+			&& filesystem
+				.canonicalize(&target_fs)
+				.is_ok_and(|p| filesystem.is_dir(p))
 	} else {
 		filesystem.is_dir(&target_fs)
 	};
@@ -1079,6 +1107,39 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(fs::read(fixture.path().join("target")).unwrap(), b"new");
 		assert_eq!(fs::read(fixture.path().join("target.old")).unwrap(), b"old");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bsd_h_replaces_a_link_to_a_directory_instead_of_moving_into_it() {
+		use std::os::unix::fs::symlink;
+
+		let fixture = tempdir().unwrap();
+		let root = fixture.path();
+		for dir in ["old", "new", "other"] {
+			fs::create_dir(root.join(dir)).unwrap();
+		}
+		symlink(root.join("old"), root.join("current")).unwrap();
+		symlink(root.join("new"), root.join("staged")).unwrap();
+		symlink(root.join("other"), root.join("another")).unwrap();
+
+		let (code, capture) = run_util::<Mv>(&["-fh", "staged", "current"], "", root);
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(fs::read_link(root.join("current")).unwrap(), root.join("new"));
+		assert!(fs::symlink_metadata(root.join("staged")).is_err());
+		assert!(!root.join("old/staged").exists());
+
+		// `link/` names the directory itself, so the source moves into it.
+		let (code, capture) = run_util::<Mv>(&["-h", "another", "current/"], "", root);
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(fs::read_link(root.join("new/another")).unwrap(), root.join("other"));
+
+		// Without `-h`, a link to a directory is followed, as by GNU `mv`.
+		fs::write(root.join("file"), b"payload").unwrap();
+		let (code, capture) = run_util::<Mv>(&["file", "current"], "", root);
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(fs::read(root.join("new/file")).unwrap(), b"payload");
+		assert_eq!(fs::read_link(root.join("current")).unwrap(), root.join("new"));
 	}
 
 	#[test]

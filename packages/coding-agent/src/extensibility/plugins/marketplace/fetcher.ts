@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, renameWithRetries } from "@oh-my-pi/pi-utils";
 import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 
 import {
@@ -331,6 +331,7 @@ async function cloneAndReadCatalog(url: string, source: string, cacheDir: string
 export async function promoteCloneToCache(tmpDir: string, cacheDir: string, name: string): Promise<string> {
 	const finalDir = path.join(cacheDir, name);
 	await fs.rm(finalDir, { recursive: true, force: true });
-	await fs.rename(tmpDir, finalDir);
+	// Windows scanners can hold the files of the fresh clone for a few seconds.
+	await renameWithRetries(tmpDir, finalDir);
 	return finalDir;
 }

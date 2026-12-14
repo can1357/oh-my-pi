@@ -1102,7 +1102,7 @@ describe("ChainJudge", () => {
 			using db = new Database(dbPath, { readonly: true });
 			const rows = db
 				.query<{ names: string; price: number }, []>(
-					"SELECT (SELECT group_concat(o.name) FROM oracle o, json_each(u.results) r WHERE o.id = r.value) AS names, u.price FROM usage u ORDER BY u.id",
+					"SELECT (SELECT group_concat(q.name ORDER BY r.key) FROM json_each(u.results) r JOIN judgment_answer a ON a.id=r.value JOIN judgment_question q ON q.id=a.question) AS names, u.price FROM judgment_usage u ORDER BY u.id",
 				)
 				.all();
 			expect(rows).toEqual([
@@ -1110,7 +1110,7 @@ describe("ChainJudge", () => {
 				{ names: "c", price: 0.01 },
 				{ names: "a", price: 0.01 },
 			]);
-			expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM states").get()?.n).toBe(1);
+			expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_state").get()?.n).toBe(1);
 		});
 
 		it("keeps a __proto__ question id as an own answer through a cache miss and a cache hit", async () => {
@@ -1145,7 +1145,7 @@ describe("ChainJudge", () => {
 			const cache = JudgmentCache.open(dbPath);
 			// Dropping the table makes the prepared lookup read fail inside lookup()'s try block.
 			using db = new Database(dbPath);
-			db.run("DROP TABLE oracle");
+			db.run("DROP TABLE judgment_state");
 			const { judge } = setup([JEV_PREVIEW]);
 			const sent: string[][] = [];
 			mockFetch((_url, body) => {
@@ -1209,7 +1209,7 @@ describe("ChainJudge", () => {
 			]);
 			for (const entry of journal) expect(entry.duration).toBeGreaterThanOrEqual(0);
 
-			// Both requests about one state carry the cache's `states.id`, under which the
+			// Both requests about one state carry the cache's `judgment_state.hash`, under which the
 			// state text and every rendered question live exactly once.
 			const stateId = journal[0]!.judgment!.state;
 			expect(journal[1]!.judgment!.state).toBe(stateId);
@@ -1217,12 +1217,16 @@ describe("ChainJudge", () => {
 			cache.close();
 			using db = new Database(dbPath, { readonly: true });
 			expect(
-				db.query<{ state: string }, [string]>("SELECT state FROM states WHERE id = ?").get(stateId)?.state,
+				Bun.zstdDecompressSync(
+					db
+						.query<{ content: Uint8Array }, [string]>("SELECT content FROM judgment_state WHERE hash=unhex(?)")
+						.get(stateId)!.content,
+				).toString(),
 			).toBe(JSON.stringify({ body: "x", file: "a.ts" }));
 			expect(
 				db
 					.query<{ name: string; instruction: string }, [string]>(
-						"SELECT name, instruction FROM oracle WHERE state = ? ORDER BY name",
+						"SELECT q.name, q.instruction FROM judgment_answer a JOIN judgment_question q ON q.id=a.question JOIN judgment_state s ON s.id=a.state WHERE s.hash=unhex(?) ORDER BY q.name",
 					)
 					.all(stateId),
 			).toEqual([
@@ -1304,9 +1308,10 @@ describe("ChainJudge", () => {
 			expect(spy).toHaveBeenCalledTimes(4);
 
 			using db = new Database(dbPath, { readonly: true });
-			const states = db.query<{ state: string }, []>("SELECT state FROM states").all();
+			const states = db.query<{ content: Uint8Array }, []>("SELECT content FROM judgment_state").all();
 			expect(states).toHaveLength(4);
-			for (const { state } of states) {
+			for (const { content } of states) {
+				const state = Bun.zstdDecompressSync(content).toString();
 				expect(state).toStartWith("multimodal-judgment-cache-v1:");
 				expect(state).toContain('"digest"');
 				expect(state).not.toContain(IMAGE_ONE.data);
