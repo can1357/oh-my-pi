@@ -694,6 +694,44 @@ describe("fallback-only thinking entries", () => {
 		}
 	});
 
+	test.each([
+		{ suffix: ":high", before: Effort.High, after: Effort.High },
+		{ suffix: "", before: Effort.Low, after: Effort.Medium },
+	])("persists restored selector effort across suffix-less role cycling ('$suffix')", async row => {
+		freshDir();
+		const transcript = SessionManager.inMemory(tempDir);
+		transcript.appendModelChange(`${PRIMARY}${row.suffix}`);
+		transcript.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		transcript.appendThinkingLevelChange(Effort.High, Effort.High, { retryFallback: true });
+		transcript.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const target = await writeTranscript(transcript);
+		const settings = (defaultThinkingLevel: Effort) =>
+			Settings.isolated({
+				defaultThinkingLevel,
+				modelRoles: { default: PRIMARY, slow: "anthropic/claude-sonnet-4-6" },
+			});
+		const manager = await SessionManager.open(target, path.join(tempDir, "active-role-cycle"));
+		const { session } = await createAgentSession(sessionOptions(manager, settings(Effort.Low)));
+		try {
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			const cycled = await session.cycleRoleModels(["default", "slow"]);
+			expect(cycled?.model.id).toBe("claude-sonnet-4-6");
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			await session.sessionManager.flush();
+		} finally {
+			await session.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-role-cycle"));
+		const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager, settings(Effort.Medium)));
+		try {
+			expect(reopened.model?.id).toBe("claude-sonnet-4-6");
+			expect(reopened.configuredThinkingLevel()).toBe(row.after);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
 	test("a recorded preset outranks the model default when only a retry fallback wrote effort", async () => {
 		freshDir();
 		const transcript = fallbackOnlyTranscript();

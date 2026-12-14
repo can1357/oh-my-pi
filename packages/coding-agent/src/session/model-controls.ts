@@ -308,6 +308,21 @@ export class ModelControls {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		return this.#setModel(model, role, options, true);
+	}
+
+	async #setModel(
+		model: Model,
+		role: string,
+		options:
+			| {
+					selector?: string;
+					thinkingLevel?: ThinkingLevel;
+					persist?: boolean;
+			  }
+			| undefined,
+		recordRestoredSelector: boolean,
+	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -334,7 +349,10 @@ export class ModelControls {
 		}
 		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
-		this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+		this.#reapplyThinkingLevel(
+			targetModel.thinking?.defaultLevel,
+			recordRestoredSelector && this.#restoredSelectorPending,
+		);
 		await this.#host.syncAfterModelChange(previousEditMode);
 		return { switched: true };
 	}
@@ -476,8 +494,9 @@ export class ModelControls {
 	 * settings. Shared with role cycling and the plan-approval model slider.
 	 */
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		await this.setModel(entry.model, entry.role);
-		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
+		const hasExplicitThinking = entry.explicitThinkingLevel && entry.thinkingLevel !== undefined;
+		await this.#setModel(entry.model, entry.role, undefined, !hasExplicitThinking);
+		if (hasExplicitThinking) {
 			this.setThinkingLevel(entry.thinkingLevel, false, { recordUnchanged: true });
 		}
 	}
