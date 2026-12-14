@@ -3,10 +3,11 @@
  * subagent worker links.
  *
  * Main side, per worker:
- * - exports the main `AgentRegistry`, `AgentLifecycleManager`, and `IrcBus`
- *   by reference; the worker installs proxies as its globals (see
- *   `./agents-remote`). Forwarding subscriptions, awaits holds, and IRC waits
- *   a worker opens are tracked and dropped when it dies.
+ * - exports the main `AgentRegistry` and `IrcBus` by reference, and serves
+ *   `AgentLifecycleManager` calls on the global manager as it is at each call;
+ *   the worker installs proxies as its globals (see `./agents-remote`).
+ *   Forwarding subscriptions, awaits holds, and IRC waits a worker opens are
+ *   tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
  *   and retains the worker while any is open or a command main awaits on one
@@ -327,16 +328,31 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 	};
 }
 
+/**
+ * The global manager now. An SDK or ACP host disposes and replaces the global per session while the worker pool
+ * outlives it, so the manager a worker booted under may be gone; main-thread callers already resolve it per call.
+ */
+function currentLifecycle(): AgentLifecycleManager {
+	const lifecycle = AgentLifecycleManager.global();
+	if (!(lifecycle instanceof AgentLifecycleManager)) {
+		throw new Error("Agent lifecycle must be a main-thread instance to serve a worker");
+	}
+	return lifecycle;
+}
+
 function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManager, AgentLifecycleProtocol> {
 	return {
-		adopt: (lifecycle, id, opts, expected) => lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected),
-		has: (lifecycle, id, expected) => lifecycle.has(id, expected),
-		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
-		manages: (lifecycle, registry) => lifecycle.manages(registry),
-		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
-		park: (lifecycle, id) => lifecycle.park(id),
-		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
-		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
+		adopt: (_booted, id, opts, expected) => {
+			const lifecycle = currentLifecycle();
+			return lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected);
+		},
+		has: (_booted, id, expected) => currentLifecycle().has(id, expected),
+		reclaimDeadCorpse: (_booted, id, expected) => currentLifecycle().reclaimDeadCorpse(id, expected),
+		manages: (_booted, registry) => currentLifecycle().manages(registry),
+		isParking: (_booted, id, expected) => currentLifecycle().isParking(id, expected),
+		park: (_booted, id) => currentLifecycle().park(id),
+		ensureLive: (_booted, id) => currentLifecycle().ensureLive(id),
+		release: (_booted, id, expected, options) => currentLifecycle().release(id, expected, options),
 	};
 }
 

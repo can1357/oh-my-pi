@@ -402,6 +402,55 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
+	it("serves a worker the current global lifecycle after the one it booted under was disposed", async () => {
+		const first = AgentLifecycleManager.global();
+		const { worker, probe } = await startWorker();
+		await first.dispose(Date.now() + 50);
+		const second = AgentLifecycleManager.global();
+		expect(second).not.toBe(first);
+		await probe.open("Late", {});
+		await probe.adopt("Late", { holdRelease: true });
+		await waitFor(() => second.has("Late"));
+		expect(first.has("Late")).toBe(false);
+
+		// A release the worker asks for must reach the manager that adopted, with its hook held for the worker.
+		const releasing = probe.release("Late");
+		await waitFor(async () => (await probe.held()) === 1);
+		expect(second.has("Late")).toBe(false);
+		expect(worker.load).toBe(1);
+
+		await probe.releaseTeardown();
+		expect(await releasing).toBe(true);
+		expect(worker.load).toBe(0);
+	});
+
+	it("runs the release hook of an agent a worker adopts while its manager disposes on that manager, leaving nothing for the next one", async () => {
+		const first = AgentLifecycleManager.global();
+		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Existing",
+			displayName: "Existing",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "idle",
+		});
+		const gate = Promise.withResolvers<void>();
+		first.adopt("Existing", { idleTtlMs: 0, onRelease: () => gate.promise }, registry.get("Existing"));
+		const disposing = first.dispose(Date.now() + 30_000);
+		await probe.open("Late", {});
+		await probe.adopt("Late");
+		gate.resolve();
+		await disposing;
+		expect(await probe.hookRuns()).toEqual(["Late"]);
+		const second = AgentLifecycleManager.global();
+		expect(second).not.toBe(first);
+
+		expect(await probe.release("Late")).toBe(false);
+		expect(await probe.hookRuns()).toEqual(["Late"]);
+	});
+
 	it.each([
 		{ held: "its dispose", hold: "dispose", before: undefined, signalled: 0 },
 		{ held: "its release hook", hold: "release", before: undefined, signalled: 1 },
