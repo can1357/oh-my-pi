@@ -18,7 +18,6 @@ function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecu
 		cwd,
 		hasUI: false,
 		settings: Settings.isolated({
-			"async.enabled": false,
 			"eval.autoProvision": autoProvision,
 			"task.isolation.enabled": false,
 			"task.enableLsp": true,
@@ -78,7 +77,7 @@ describe("persistent JavaScript package environments", () => {
 	});
 
 	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
-		using workspace = TempDir.createSync("@omp-js-package-policy-");
+		using workspace = TempDir.createSync("omp-js-package-policy-");
 		const environment = resolveJsPackageEnvironment(workspace.path());
 		managedRoots.push(environment.root);
 
@@ -92,8 +91,8 @@ describe("persistent JavaScript package environments", () => {
 	});
 
 	it("resolves file imports from the filename while preserving cwd and repeat execution", async () => {
-		using workspace = TempDir.createSync("@omp-js-file-workspace-");
-		using scriptDir = TempDir.createSync("@omp-js-file-script-");
+		using workspace = TempDir.createSync("omp-js-file-workspace-");
+		using scriptDir = TempDir.createSync("omp-js-file-script-");
 		const filename = path.join(scriptDir.path(), "loaded.ts");
 		const source = [
 			'import { amount } from "./sibling.ts";',
@@ -126,9 +125,10 @@ describe("persistent JavaScript package environments", () => {
 	it("does not resolve a missing project package from OMP's own dependencies", async () => {
 		// Dynamic import is the behavior under test: a static import would be
 		// resolved by this test module's own dependency graph.
-		using workspace = TempDir.createSync("@omp-js-package-missing-");
-		// The eval falls back to the managed environment, which lives under the agent dir (by default in HOME), so a
-		// `node_modules` beside HOME would supply the package. Root the agent dir in the workspace instead.
+		using workspace = TempDir.createSync("omp-js-package-missing-");
+		// The eval falls back to the managed environment, which lives under the agent cache dir (the agent dir, by
+		// default in HOME, unless XDG caching is on), so a `node_modules` beside it would supply the package. Root
+		// the agent dir in the workspace instead; a custom agent dir never takes the XDG location.
 		const settingsState = beginSettingsTest();
 		setAgentDir(workspace.join("agent"));
 		try {

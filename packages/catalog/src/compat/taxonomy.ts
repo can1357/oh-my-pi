@@ -506,6 +506,25 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 }
 
 /**
+ * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves, so the
+ * frontier chart plots that route as the model. The route is separately
+ * priced, so a reference found by stripping it lends no cost. Reference-only
+ * markers outside that set (`-search`) name a distinct model and stay on their
+ * own point.
+ */
+export function frontierMarkerPlain(wireModel: string): string | undefined {
+	const lower = wireModel.toLowerCase();
+	for (const marker of rules.taxonomy.discovery.frontierTrailingMarkers) {
+		const split = wireModel.length - marker.length - 1;
+		if (split <= 0 || !lower.endsWith(marker)) continue;
+		const separator = wireModel[split];
+		if (separator === "-" || separator === ":") return wireModel.slice(0, split);
+	}
+	return undefined;
+}
+
+/**
  * Returns the plain wire identifier when `wireModel` is a declared
  * provider-scoped routing variant (`gpt-5.6-luna-wm` → `gpt-5.6-luna`).
  */

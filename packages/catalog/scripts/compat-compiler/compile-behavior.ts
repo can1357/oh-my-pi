@@ -279,13 +279,11 @@ function parsePlanRequirement(node: KdlNodeView): CompiledPlanRequirement {
 
 function parsePricingPeer(node: KdlNodeView): CompiledPricingPeer {
 	validateProps(node, ["provider", "peers"]);
-	if (!node.children) malformed(node);
-	const children = node.children;
 	const provider = requiredProp(node, "provider");
 	// `peers="a" "b"` — first peer is the property value, the rest positional.
 	const peers = [requiredProp(node, "peers"), ...positionalStrings(node)];
 	const rule: CompiledPricingPeer = { provider, peers, aliases: [] };
-	for (const child of children) {
+	for (const child of node.children ?? []) {
 		if (child.name !== "alias") unexpected(child, "pricing-peer");
 		ensureLeaf(child, ["peer-id"]);
 		const values = positionalStrings(child);

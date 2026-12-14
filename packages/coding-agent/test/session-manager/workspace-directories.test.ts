@@ -63,7 +63,7 @@ describe("SessionManager workspace directories", () => {
 	});
 
 	it("keeps seeded roots in memory until durable, then persists them across reopen and fork", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-lazy-");
+		using tempDir = TempDir.createSync("pi-session-workspace-lazy-");
 		const root = tempDir.path();
 		const session = SessionManager.create(root, root);
 		await session.setAdditionalDirectories([path.join(root, "extra")]);
@@ -81,7 +81,7 @@ describe("SessionManager workspace directories", () => {
 	});
 
 	it("rewrites the header on a durable session, clearing the field when the last root is removed", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-resume-");
+		using tempDir = TempDir.createSync("pi-session-workspace-resume-");
 		const root = tempDir.path();
 		const session = SessionManager.create(root, root);
 		const file = await makeDurable(session);

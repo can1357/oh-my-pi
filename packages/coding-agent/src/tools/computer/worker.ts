@@ -37,7 +37,9 @@ import { truncate } from "@oh-my-pi/pi-utils/format";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
 import backgroundMoveNote from "../../prompts/tools/computer-background-move.md" with { type: "text" };
+import openInFrontNote from "../../prompts/tools/computer-open-in-front.md" with { type: "text" };
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { cloneSafe, RunOutput } from "../browser/run-output";
 import {
@@ -1315,6 +1317,7 @@ class Win extends WindowAccess {
 		strictOptions(options, dragKeys, "drag");
 		const context = this.#guardInput("drag");
 		let selection: AxTextSelection | undefined;
+		let note: string | undefined;
 		await this.#press(context, "drag", pointerOptions(options), async opts => {
 			const result = await this.#session.drag(
 				this.id,
@@ -1322,8 +1325,11 @@ class Win extends WindowAccess {
 				opts,
 			);
 			selection = result?.selection;
+			note = result?.note ?? undefined;
 			return result?.focusReturn;
 		});
+		// What the drag found about its outcome, such as the value a slider was left at.
+		if (note) context.output.push({ type: "text", text: note });
 		if (!selection) return undefined;
 		const quoted = truncate(JSON.stringify(selection.text).slice(1, -1), DRAG_SELECTION_PREVIEW_CHARS);
 		context.output.push({
@@ -1904,7 +1910,7 @@ export class ComputerWorkerCore {
 				open: async (
 					id: string,
 					options?: ApplicationOpenOptions,
-				): Promise<Application & { window: Win | null }> => {
+				): Promise<Omit<OpenedApplication, "window"> & { window: Win | null }> => {
 					strictOptions(options, applicationOpenKeys, "apps.open");
 					const context = getContext();
 					guardRun(context, "apps.open");
@@ -1938,6 +1944,12 @@ export class ComputerWorkerCore {
 					const { window: shown, ...application } = await nativeCall(context.signal, () =>
 						session.openApplication(target, open),
 					);
+					if (application.inFrontOf) {
+						const [app, user] = [application.name, application.inFrontOf.name].map(name =>
+							sanitizeText(name).replace(/[\t\n`]/g, " "),
+						);
+						context.output.push({ type: "text", text: prompt.render(openInFrontNote, { app, user }).trim() });
+					}
 					return { ...application, window: shown ? makeWin(shown) : null };
 				},
 			},

@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 it("collects image attachments before the provider-layer filter and still reads text files", async () => {
-	using dir = TempDir.createSync("@omp-block-images-");
+	using dir = TempDir.createSync("omp-block-images-");
 	const image = dir.join("image.png");
 	const text = dir.join("file.txt");
 	await Bun.write(image, Buffer.from(PNG, "base64"));

@@ -1,4 +1,4 @@
-import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import type { SlashCommandRuntime } from "../types";
 import { renderAsciiBar } from "../../modes/view-model/chrome/format";
 
@@ -10,7 +10,7 @@ import { renderAsciiBar } from "../../modes/view-model/chrome/format";
 export async function buildContextReportText(runtime: SlashCommandRuntime): Promise<string> {
 	try {
 		const session = runtime.session;
-		const breakdown = computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
+		const breakdown = await computeSessionContextBreakdownWithSavings(session);
 		if (breakdown.contextWindow <= 0) {
 			return "Context usage is unavailable: no model is selected for this session.";
 		}

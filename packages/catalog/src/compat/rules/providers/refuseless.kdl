@@ -9,6 +9,9 @@ provider "refuseless" {
 	// `max-tokens-fallback` below, not to another host's same-id limit.
 	skip-cross-provider-reference-fills #true
 	discovery label="Refuseless"
+	// Image parts must be inline base64 data URLs; remote https URLs 400 with
+	// "Remote image URLs are not supported".
+	remote-image-urls #false
 
 	// Lineup from keyed `GET /v1/models` (2026-11-25), bundled so the provider is
 	// usable before discovery runs. Keyed `/v1/models` also lists models private

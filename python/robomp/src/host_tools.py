@@ -14,7 +14,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
@@ -143,6 +143,11 @@ class ToolBindings:
     # without a live RpcClient.
     abort: AbortController | None = None
     release: ReleaseToolContext | None = None
+    # Tool call ids whose `execute()` was entered, recorded by the wrapper in
+    # `build`. The worker consults it on an errored `tool_execution_end` to
+    # tell calls rejected before `execute()` (no audit row yet) from failures
+    # `execute()` already audited, then drops the id.
+    entered_tool_calls: set[str] = field(default_factory=set)
 
     @property
     def issue_key(self) -> str:
@@ -2346,6 +2351,10 @@ def _filter_anchorable_comments(staged: list[Any], files: list[PullRequestFileIn
 def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         _require_review_mode(bindings, "submit_pr_review", args)
+        if not bindings.db.has_successful_tool_call(bindings.issue_key, "classify_pr"):
+            msg = "submit_pr_review requires a prior successful classify_pr for this PR; call classify_pr first."
+            _audit(bindings, "submit_pr_review", args, error=msg)
+            _raise_command(msg)
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             msg = "submit_pr_review requires a non-empty 'body'."
@@ -2736,7 +2745,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
     already-classified guards inside `_build_classify_issue` /
     `_build_set_issue_labels`.
     """
-    return (
+    tools = (
         _build_classify_issue(bindings),
         _build_set_issue_labels(bindings),
         _build_fetch_pr(bindings),
@@ -2758,6 +2767,18 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_search_issues(bindings),
         _build_search_commits(bindings),
     )
+    return tuple(_track_entry(bindings, tool) for tool in tools)
+
+
+def _track_entry(bindings: ToolBindings, tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
+    """Record each call id that reaches `execute()` in `bindings.entered_tool_calls`."""
+    inner = tool.execute
+
+    def execute(args: Any, ctx: HostToolContext[Any]) -> Any:
+        bindings.entered_tool_calls.add(ctx.tool_call_id)
+        return inner(args, ctx)
+
+    return replace(tool, execute=execute)
 
 
 __all__ = ["AbortController", "ReleaseToolContext", "ToolBindings", "build"]

@@ -1,4 +1,4 @@
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError, OpenAIResponsesRequestRejection } from "./openai-request-error";
 
@@ -366,6 +366,36 @@ const TEMPLATE_KWARG_EFFORT_PATTERN =
 const FIELD_REJECTION_PATTERN =
 	/invalid|unsupported|not supported|not permitted|unknown|unexpected|unrecognized|rejected|extra input/i;
 
+/**
+ * Server-side template render crash caused by the kwargs spelling: HF
+ * `apply_chat_template(..., reasoning_effort=..., **chat_template_kwargs)`
+ * receives the effort twice and raises a `TypeError`, surfaced as a 5xx.
+ */
+const TEMPLATE_KWARG_RENDER_CONFLICT_PATTERN =
+	/multiple values for (?:keyword )?argument \\?['"`]?reasoning[_]?effort/i;
+
+/**
+ * Whether a 5xx is the deterministic template render failure caused by
+ * `chat_template_kwargs.reasoning_effort` in `params`. Transport retries must
+ * skip it (replaying identical bytes cannot succeed) so the strip-kwarg
+ * fallback runs on the first response.
+ * @internal
+ */
+export function isTemplateKwargReasoningEffortRenderFailure(
+	params: unknown,
+	status: number | undefined,
+	message: string,
+): boolean {
+	return (
+		status !== undefined &&
+		status >= 500 &&
+		status <= 599 &&
+		isRecord(params) &&
+		readTemplateKwargReasoningEffort(params) !== undefined &&
+		TEMPLATE_KWARG_RENDER_CONFLICT_PATTERN.test(message)
+	);
+}
+
 function resolveStripTemplateKwargFallback(
 	error: unknown,
 	captured: CapturedHttpErrorResponse | undefined,
@@ -374,8 +404,12 @@ function resolveStripTemplateKwargFallback(
 	if (!isRecord(params)) return undefined;
 	const effort = readTemplateKwargReasoningEffort(params);
 	if (effort === undefined) return undefined;
-	if (!isOpenAIRequestValidationError(error, captured)) return undefined;
 	const message = collectMessageParts(error, captured);
+	const status = extractHttpStatusFromError(error) ?? captured?.status;
+	if (isTemplateKwargReasoningEffortRenderFailure(params, status, message)) {
+		return STRIP_TEMPLATE_KWARG_REASONING_EFFORT;
+	}
+	if (!isOpenAIRequestValidationError(error, captured)) return undefined;
 	if (!TEMPLATE_KWARG_EFFORT_PATTERN.test(message) || !FIELD_REJECTION_PATTERN.test(message)) return undefined;
 	// A value-level rejection listing allowed levels wants the value remapped
 	// (in every spelling) by the ordinary flow, not the kwarg stripped.

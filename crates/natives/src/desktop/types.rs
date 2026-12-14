@@ -104,7 +104,9 @@ pub struct DesktopCapabilities {
 	pub capture_permission: String,
 	pub input_permission: String,
 	pub ax_permission: String,
-	pub display_count: u32,
+	/// Displays capture and coordinate input can use; absent while the backend
+	/// cannot tell yet: Wayland learns its monitor from the first capture.
+	pub display_count: Option<u32>,
 	/// The session is locked, or on Windows disconnected or on a secure
 	/// desktop. Linux reports `false`.
 	pub screen_locked: bool,
@@ -133,7 +135,7 @@ impl DesktopCapabilities {
 			capture_permission: "unavailable".to_string(),
 			input_permission: "unavailable".to_string(),
 			ax_permission: "unavailable".to_string(),
-			display_count: 0,
+			display_count: Some(0),
 			screen_locked: false,
 			display_asleep: false,
 		}
@@ -237,9 +239,10 @@ pub struct HoldOptions {
 
 /// Where focus ended after a takeover input call.
 ///
-/// Input calls resolve to it on macOS and Windows when they took over, as
-/// the window server reports it; other backends and background delivery
-/// resolve to `null`.
+/// Input calls resolve to it on macOS, Windows and X11 when they took over, as
+/// the window server (on X11, the window manager's active window) reports it;
+/// an X11 window manager that names no active window, other backends and
+/// background delivery resolve to `null`.
 #[napi(object)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopFocusReturn {
@@ -291,6 +294,11 @@ pub struct DesktopDragResult {
 	/// Where focus ended when the drag ran in takeover; see
 	/// [`DesktopFocusReturn`].
 	pub focus_return: Option<DesktopFocusReturn>,
+	/// What the drag found about its outcome that it does not show by itself:
+	/// on macOS, the value a web slider with no thumb position reads after the
+	/// drag or after a press on its track at the path's end, and the
+	/// straight-line value under the path's end when the two differ.
+	pub note:         Option<String>,
 }
 
 /// What a typing call did.

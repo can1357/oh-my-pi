@@ -43,6 +43,9 @@ describe("visibleWidth — parity with the native width engine", () => {
 		["APC", `x${ESC}_marker${BEL}y`],
 		["tmux", `ab${ESC}Ptmux;${ESC}${ESC}_Ga=T,f=100;AAAA${ESC}${ESC}\\${ST}cd`],
 		["keycap", "0\ufe0f\u20e3"],
+		// #22037: `Bun.stringWidth` sums cluster code points; the native engine draws them narrower.
+		["Indic conjuncts", "रक्षा স্ত্রী క్ష"],
+		["Myanmar and Khmer clusters", "မြန်မာ ខ្មែរ"],
 	] as const)("%s matches the native width", (_kind, input) => {
 		expect(visibleWidth(input)).toBe(nativeVisibleWidth(input, TAB_WIDTH));
 	});
@@ -62,7 +65,7 @@ describe("visibleWidth — parity with the native width engine", () => {
 		expect(visibleWidth(line)).toBe(9);
 	});
 
-	it("keeps Bun width semantics for malformed escapes after a styled prefix", () => {
+	it("matches the native width for malformed escapes after a styled prefix", () => {
 		for (const suffix of [
 			"\x1b",
 			"\x1b[",
@@ -74,9 +77,7 @@ describe("visibleWidth — parity with the native width engine", () => {
 			"\x7f",
 		]) {
 			const text = `\x1b[31mASCII\x1b[0m${suffix}`;
-			expect(visibleWidth(text)).toBe(
-				Bun.stringWidth(text, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }),
-			);
+			expect(visibleWidth(text)).toBe(nativeVisibleWidth(text, TAB_WIDTH));
 		}
 		expect(visibleWidth("\x1b[31mASCII\x1b[0m\x1b_payload\x07")).toBe(5);
 		expect(visibleWidth("\x1b[31mASCII\x1b[0m\x1b]66;s=2;Hi\x07")).toBe(9);

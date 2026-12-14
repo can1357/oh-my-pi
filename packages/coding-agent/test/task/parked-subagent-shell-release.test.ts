@@ -16,7 +16,7 @@ const AGENT_ID = "ParkedShell";
 const MOCK_API_SOURCE = "test/parked-subagent-shell-release";
 const CHECK_PROMPT = "check the shell";
 
-const workspace = useMockWorkspace("@omp-parked-shell-", MOCK_API_SOURCE);
+const workspace = useMockWorkspace("omp-parked-shell-", MOCK_API_SOURCE);
 
 it("releases a parked subagent's persistent shell so a revive starts a fresh one", async () => {
 	const cwd = workspace.join("home", "work");
@@ -61,7 +61,6 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
-				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 			}),

@@ -27,7 +27,10 @@ function isLoopbackHost(hostname: string): boolean {
 	return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
-/** Set on the remote command by `auth-broker login --via` to pin a configurable listener to its SSH tunnel. */
+/**
+ * Set on the remote command by `auth-broker login --via` to the one port its SSH tunnel forwards:
+ * a configurable listener binds it, and no login moves to another port.
+ */
 export const BROKER_CALLBACK_PORT_ENV = "OMP_AUTH_BROKER_CALLBACK_PORT";
 
 function portFromEnv(name: string | undefined, provider: string, min: number): number | undefined {
@@ -58,12 +61,14 @@ export async function resolveCallbackOptions(
 	provider: string,
 	signal?: AbortSignal,
 ): Promise<OAuthCallbackFlowOptions> {
-	const forwardedPort = callback.portEnv ? portFromEnv(BROKER_CALLBACK_PORT_ENV, provider, 1) : undefined;
+	const tunnelledPort = portFromEnv(BROKER_CALLBACK_PORT_ENV, provider, 1);
+	const forwardedPort = callback.portEnv ? tunnelledPort : undefined;
 	const base: OAuthCallbackFlowOptions = {
 		preferredPort: forwardedPort ?? resolveCallbackPort(callback, provider),
 		callbackPath: callback.path,
 		callbackHostname: callback.hostname,
-		allowPortFallback: forwardedPort === undefined && callback.portFallback,
+		allowPortFallback: tunnelledPort === undefined && callback.portFallback,
+		fallbackPort: tunnelledPort === undefined ? callback.fallbackPort : undefined,
 		manualInputOnly: callback.manualOnly,
 		nativeScheme: callback.nativeScheme,
 	};

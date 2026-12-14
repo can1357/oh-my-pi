@@ -312,6 +312,14 @@ export class SessionMemory {
 		await request.done;
 	}
 
+	/**
+	 * Runs the session's initial backend start as a transition, so prompts and
+	 * disposal wait for the state it installs instead of racing it.
+	 */
+	start(work: () => Promise<void>): Promise<void> {
+		return this.#enqueueTransition(work);
+	}
+
 	/** Runs `work` after every earlier transition; its failure does not block later ones. */
 	#enqueueTransition<T>(work: () => Promise<T>): Promise<T> {
 		const transition = this.#memoryBackendTransition.then(work);

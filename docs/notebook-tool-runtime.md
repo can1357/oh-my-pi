@@ -68,7 +68,7 @@ A source line that itself looks like a cell marker is escaped on render by addin
 - If `cell:N` points at an unused existing cell, that cell is cloned, its `cell_type` and `source` are updated, and unrelated fields are preserved.
 - Existing code-cell `execution_count` and `outputs` are preserved rather than cleared, even when source changes; missing or null fields are initialized to `null` and `[]`. Editing therefore does not make stored outputs current.
 - Markdown/raw cells remove `execution_count` and `outputs`.
-- If no valid unused original index is present, a new cell with empty metadata is created.
+- If no valid unused original index is present, a new cell with empty metadata is created. In nbformat 4.5 or later, it gets a fresh random cell ID, independent of its position or prior saves.
 - Notebook-level metadata, format fields, and unrelated top-level fields survive because serialization clones the original document and replaces only `cells`.
 
 ## Error surfaces

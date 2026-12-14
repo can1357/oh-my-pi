@@ -9,6 +9,7 @@ import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
 import type { InteractiveModeContext } from "../modes/types";
+import { feedback } from "../modes/view-model/chrome/status-notice";
 import type { AgentSession } from "../session/agent-session";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "../modes/view-model/overlays/copy-targets";
@@ -19,7 +20,7 @@ import { openPath } from "../utils/open";
 import { copyToClipboard } from "../utils/clipboard";
 import { CollabQrCode } from "../ui/transcript/figures/collab";
 import { parseSubcommand, usage } from "./helpers/parse";
-import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
 import type { SlashCommandSpec } from "./types";
 
@@ -155,16 +156,17 @@ function copyTarget(arg: string, ctx: InteractiveModeContext): { text: string; s
 export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "advisor",
+		inline: true,
 		icon: "advisor",
 		description: "Toggle the advisor (a second model that reviews each turn and injects notes)",
 		acpDescription: "Toggle advisor",
 		acpInputHint: "[on|off|status|dump [raw]|configure]",
 		subcommands: subcommands({
-			on: "Enable the advisor",
-			off: "Disable the advisor",
-			status: "Show advisor status",
-			dump: ["Copy the advisor's transcript to clipboard", "[raw]"],
-			configure: "Open the advisor configuration editor (TUI)",
+			on: inlineChoice("Enable the advisor"),
+			off: inlineChoice("Disable the advisor"),
+			status: inlineChoice("Show advisor status"),
+			dump: inlineChoice("Copy the advisor's transcript to clipboard", "[raw]"),
+			configure: inlineChoice("Open the advisor configuration editor (TUI)"),
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
@@ -195,7 +197,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				ctx.showStatus(await toggleAdvisor(verb, ctx.session, text => ctx.showWarning(text)));
 				ctx.statusLine.refresh();
 			} else if (verb === "status") await ctx.handleAdvisorStatusCommand();
-			else if (verb === "dump") ctx.handleAdvisorDumpCommand(rest.toLowerCase() === "raw");
+			else if (verb === "dump") await ctx.handleAdvisorDumpCommand(rest.toLowerCase() === "raw");
 			else if (verb === "configure") ctx.showAdvisorConfigure();
 			else ctx.showStatus(ADVISOR_USAGE);
 		}),
@@ -519,12 +521,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				const localRoot = ctx.session.localRoot;
 				await fs.mkdir(localRoot, { recursive: true });
 				await copyToClipboard(localRoot);
-				ctx.showStatus(`Copied ${shortenPath(localRoot)} to clipboard`);
+				ctx.showStatus(`Copied ${shortenPath(localRoot)} to clipboard`, feedback.receipt);
 			} else {
 				const target = copyTarget(arg, ctx);
 				if (typeof target === "object") {
 					await copyToClipboard(target.text);
-					ctx.showStatus(target.status);
+					ctx.showStatus(target.status, feedback.receipt);
 				} else ctx.showStatus(target ?? "Usage: /copy [code|cmd|link|local]");
 			}
 			clearSubmittedText(runtime);

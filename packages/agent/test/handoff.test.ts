@@ -180,6 +180,22 @@ describe("handoff helpers", () => {
 		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: MAX_SUMMARY_TOKENS });
 	});
 
+	test("generateHandoffFromContext keeps a conversation-shaped request's reasoning", async () => {
+		const completeImpl = vi.fn(
+			async (_model: unknown, _context: unknown, _options: { maxTokens?: number; reasoning?: Effort }) =>
+				reply("## Goal\nContinue"),
+		);
+		await generateHandoffFromContext(handoffContext(), model, {
+			streamOptions: { apiKey: "test-key", reasoning: Effort.Low },
+			completeImpl,
+			thinkingLevel: ThinkingLevel.Medium,
+			conversationShaped: true,
+		});
+		const options = completeImpl.mock.calls[0]![2];
+		expect(options.reasoning).toBe(Effort.Low);
+		expect(options.maxTokens).toBe(MAX_SUMMARY_TOKENS);
+	});
+
 	test("generateHandoffFromContext rejects output cut off at the length limit without retrying", async () => {
 		const completeImpl = vi.fn(async () => reply("## Next Steps\nContinue by", "length"));
 		const promise = generateHandoffFromContext(handoffContext(), model, {

@@ -16,7 +16,7 @@ function rewriteOllamaToolCallJsonError(message: string): string {
 /** Matched on the provider's text, not the provider id, so custom providers fronting Zen get it too. */
 function rewriteOpenCodeFreeTierError(message: string): string {
 	if (!isOpenCodeFreeTierGateMessage(message)) return message;
-	return `OpenCode Zen only serves its free models to the OpenCode app, so omp cannot use this one; your key still works for paid Zen models. Pick another model with /model, or run this one in OpenCode.\n${message}`;
+	return `OpenCode Console only serves its free models to the OpenCode app, so omp cannot use this one; your key still works for paid Console models. Pick another model with /model, or run this one in OpenCode.\n${message}`;
 }
 
 /** Inputs that steer {@link formatMessage}'s formatter selection. */

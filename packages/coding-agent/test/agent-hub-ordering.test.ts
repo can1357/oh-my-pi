@@ -838,4 +838,42 @@ describe("Agent hub row ordering", () => {
 		hub.handleInput("1");
 		expect(text(hub)).toContain("Roster");
 	});
+
+	it("Home/End select the first and last roster row (#22675)", () => {
+		const agents = new AgentRegistry();
+		for (const id of ["Alpha", "Beta", "Gamma"]) reg(agents, id, { status: "running", runsElsewhere: true });
+		const openTranscript = vi.fn();
+		const hub = makeHub(agents, { openTranscript });
+
+		hub.press("home", "enter");
+		hub.press("down", "down", "enter");
+		hub.press("home", "end", "enter");
+		hub.press("end", "home", "enter");
+
+		const [first, last, end, home] = openTranscript.mock.calls.map(([id]) => id);
+		expect(first).not.toBe(last);
+		expect([end, home]).toEqual([last, first]);
+	});
+
+	it("Home/End select the first and last activity row (#22675)", () => {
+		const agents = new AgentRegistry();
+		reg(agents, "Worker", { parentId: "Main" });
+		const openTranscript = vi.fn();
+		const activity = new AgentActivityIndex();
+		const row = { agentId: "Worker", source: "live", kind: "tool", title: "read", status: "success" } as const;
+		activity.setLive("Worker", [
+			{ ...row, id: "first", timestamp: 1_000, summary: "first", entryId: "entry-1" },
+			{ ...row, id: "middle", timestamp: 2_000, summary: "middle", entryId: "entry-2" },
+			{ ...row, id: "last", timestamp: 3_000, summary: "last", entryId: "entry-3" },
+		] satisfies AgentActivityRow[]);
+		const hub = makeHub(agents, { openTranscript, activity, initialSection: "activity" });
+
+		hub.press("home", "enter");
+		hub.press("end", "enter");
+
+		expect(openTranscript.mock.calls).toEqual([
+			["Worker", "entry-1"],
+			["Worker", "entry-3"],
+		]);
+	});
 });

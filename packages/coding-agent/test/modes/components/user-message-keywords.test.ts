@@ -3,14 +3,18 @@ import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { imageLinksForMessage } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
+import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { formatAtomChip, legacyTextToRichText } from "../../../src/atoms";
+import { fileUriForTerminal } from "../../../src/utils/file-links";
 import { enabledMagicKeywords } from "../../../src/ui/composer/magic-keywords";
 import { printRows } from "../../../src/ui/print-rows";
 import "../../../src/ui/styles/messages";
 import { UserMessage, type UserMessageModel } from "../../../src/ui/transcript/messages/user-message";
+import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 
 const restoreTheme = currentTheme();
 
@@ -68,6 +72,36 @@ describe("user message bubble", () => {
 		).join("\n");
 		expect(Bun.stripANSI(raw)).toContain(`Keep [Image #7] literal and use ${formatAtomChip(secret).label}`);
 		expect(raw).not.toContain("opaque-token");
+	});
+
+	describe("with a truecolor theme, so chip and prose colors are distinct cells", () => {
+		useTruecolorTheme();
+		it("links a mid-prompt skill chip without lexing its SKILL.md path", () => {
+			const skillPath = "/home/user@host.example/.omp/agent/skills/typescript/SKILL.md";
+			const rows = printRows(
+				() =>
+					UserMessage({
+						model: {
+							richText: ["see ", { type: "skill", name: "typescript", path: skillPath }, " for example"],
+						},
+					}),
+				80,
+				{ hyperlinks: true },
+			);
+			const raw = rows.join("\n");
+			const chip = formatAtomChip({ type: "skill", name: "typescript", path: skillPath });
+			expect(Bun.stripANSI(raw)).toContain(`see ${chip.label} for example`);
+			const uri = fileUriForTerminal(skillPath, { line: 1 }, terminalIdentity().id)!;
+			expect(raw).toContain(`\x1b]8;;${uri}\x07`);
+			expect(raw).not.toContain("mailto:");
+			const cells = cellGrid(rows).flat();
+			const chipCells = cells.filter(cell => cell.link === uri);
+			const prose = cells.find(cell => cell.ch === "s" && cell.link === "")!;
+			expect(chipCells.length).toBeGreaterThan(0);
+			expect(chipCells.every(cell => cell.fg === chipCells[0]!.fg)).toBe(true);
+			expect(chipCells[0]!.fg).not.toBe(prose.fg);
+			expect(chipCells[0]!.bg).not.toBe(prose.bg);
+		});
 	});
 
 	it("collapses model tags to the model's visible label", () => {

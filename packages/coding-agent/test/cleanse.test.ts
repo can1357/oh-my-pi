@@ -65,7 +65,7 @@ describe("cleanse diagnostics", () => {
 	});
 
 	test("discovers package test scripts only when test mode is enabled", async () => {
-		using temp = TempDir.createSync("@omp-cleanse-tests-");
+		using temp = TempDir.createSync("omp-cleanse-tests-");
 		const root = temp.path();
 		// The suite runs the package's test script with the package manager it finds on PATH, as it
 		// must for a real project; the bun running this test goes first there, so the result does not
@@ -104,7 +104,7 @@ describe("cleanse diagnostics", () => {
 	});
 
 	test("excludes generated Bazel trees from checker discovery", async () => {
-		using temp = TempDir.createSync("@omp-cleanse-ignore-");
+		using temp = TempDir.createSync("omp-cleanse-ignore-");
 		const root = temp.path();
 		await Bun.write(path.join(root, "src", "index.ts"), "export const value = 1;\n");
 		await Bun.write(
@@ -491,7 +491,7 @@ describe("cleanse alternative-tooling parsers", () => {
 
 describe("cleanse custom suite", () => {
 	test("builds runnable plans from discovery specs and skips unrunnable ones", async () => {
-		using temp = TempDir.createSync("@omp-cleanse-custom-");
+		using temp = TempDir.createSync("omp-cleanse-custom-");
 		const root = temp.path();
 		await Bun.write(path.join(root, "src", "a.ts"), "export const value = 1;\n");
 		const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
@@ -518,7 +518,7 @@ describe("cleanse custom suite", () => {
 	});
 
 	test("select() narrows which checkers a run executes", async () => {
-		using temp = TempDir.createSync("@omp-cleanse-select-");
+		using temp = TempDir.createSync("omp-cleanse-select-");
 		const root = temp.path();
 		const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
 			{ label: "first", command: [process.execPath, "-e", "console.log('ok')"] },
@@ -530,7 +530,7 @@ describe("cleanse custom suite", () => {
 		expect(report.checks.map(check => check.id)).toEqual(["custom-2"]);
 	});
 	test("streams partial diagnostics before a long-running checker exits", async () => {
-		using temp = TempDir.createSync("@omp-cleanse-stream-");
+		using temp = TempDir.createSync("omp-cleanse-stream-");
 		const root = temp.path();
 		await Bun.write(path.join(root, "f.ts"), "export const a = 1;\n");
 		await Bun.write(path.join(root, "g.ts"), "export const b = 2;\n");

@@ -14,7 +14,7 @@ import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-db-");
+installStatsTestIsolation("pi-stats-db-");
 
 const codexModel = getBundledModels("openai")
 	.sort((a, b) => a.id.localeCompare(b.id))

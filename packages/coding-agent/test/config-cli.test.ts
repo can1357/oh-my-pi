@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { expectConfigExit, runConfig, runConfigJson, useTempAgentDir } from "./helpers/ucodingagen22";
 
-const agentDir = useTempAgentDir("@omp-config-cli-");
+const agentDir = useTempAgentDir("omp-config-cli-");
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
 async function runCliProcess(args: string[], env: Record<string, string>) {
@@ -104,7 +104,7 @@ describe("config list --scope", () => {
 		runConfigJson<Record<string, Record<string, unknown>>>({ action: "list", flags: { scope } });
 
 	beforeEach(() => {
-		projectDir = TempDir.createSync("@omp-config-cli-project-");
+		projectDir = TempDir.createSync("omp-config-cli-project-");
 		setProjectDir(projectDir.path());
 	});
 

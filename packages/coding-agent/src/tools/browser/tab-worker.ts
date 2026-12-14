@@ -22,6 +22,8 @@ import type {
 	SerializedAXNode,
 	Target,
 } from "puppeteer-core";
+import { CSSQueryHandler } from "puppeteer-core/internal/common/CSSQueryHandler.js";
+import { getQueryHandlerAndSelector } from "puppeteer-core/internal/common/GetQueryHandler.js";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { resolveToCwd } from "../path-utils";
@@ -81,9 +83,25 @@ import {
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "./readable";
-import { pressArgs, optionalSelectorArgs, type PendingElement, pendingElement, scrollDeltas } from "./tab-arguments";
-import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import { extractReadableFromHtml, type ReadableFormat } from "./readable";
+import {
+	type ExtractOptions,
+	extractArgs,
+	filterObservation,
+	type ObserveOptions,
+	pressArgs,
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	scrollDeltas,
+} from "./tab-arguments";
+import {
+	formatSelectorMatchHint,
+	selectorWaitOptions,
+	type SelectorWaitOptions,
+	waitForDetached,
+	waitForSelectorHandle,
+} from "./selector-wait";
 import {
 	type BrowserCookie,
 	type ClearCookiesOptions,
@@ -227,10 +245,9 @@ import {
 	formatScreenshotLegend,
 	installScreenshotAnnotations,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
 	screenshotArea,
@@ -339,6 +356,7 @@ declare global {
 	var document: {
 		elementFromPoint(x: number, y: number): Element | null;
 		readonly visibilityState: "visible" | "hidden";
+		createDocumentFragment(): { querySelector(selectors: string): Element | null };
 	};
 }
 
@@ -431,12 +449,7 @@ interface TabApi {
 		url: string,
 		opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2" },
 	): Promise<void>;
-	observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation>;
+	observe(opts?: ObserveOptions): Promise<Observation>;
 	ariaSnapshot(
 		selector?: string | AriaSnapshotOptions,
 		opts?: AriaSnapshotOptions,
@@ -444,8 +457,11 @@ interface TabApi {
 	screenshot(opts?: ScreenshotOptions): Promise<string | ScreenshotChangeResult>;
 	diffScreenshot(baselinePath: string, opts?: DiffScreenshotOptions): Promise<DiffScreenshotResult>;
 	pdf(opts?: PdfOptions): Promise<string>;
-	/** `format` null (Python `extract(None, selector=…)`) means the default, like an omitted one. */
-	extract(format?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string>;
+	/**
+	 * `format` null (Python `extract(None, selector=…)`) means the options' `format` or the default, like an omitted
+	 * one; an options object in its place (`extract({format: "text"})`, Python keywords) is the options.
+	 */
+	extract(format?: ReadableFormat | ExtractOptions | null, opts?: ExtractOptions): Promise<string>;
 	click(
 		selector: string,
 		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
@@ -1920,19 +1936,8 @@ async function collectObservationEntries(
 	}
 }
 
-/**
- * Hint appended to a selector op's fail-fast timeout, given the selector's current
- * match count: a missing element (consent wall, wrong page) reads differently from
- * a present-but-unactionable one.
- */
-export function formatSelectorMatchHint(count: number): string {
-	return count === 0
-		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
-		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
-}
-
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
-const INVALID_SELECTOR_RE = /is not a valid selector/;
+const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
 const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
 
@@ -2012,7 +2017,7 @@ export class WorkerCore {
 	#tracing?: BrowserTracingController;
 	#ariaSnapshotBaselines = new Map<string, AriaSnapshotBaseline>();
 	#emulation?: BrowserEmulationController;
-	#screenshotHistory = new Map<string, ScreenshotHistory>();
+	#screenshotHistory = new ScreenshotHistory();
 	readonly #pointerSpace = new PointerSpace();
 	#webmcp?: WebMcpController;
 	/** Session holding `insecure`; Chromium drops the override once it detaches. */
@@ -2971,15 +2976,16 @@ export class WorkerCore {
 		const opTimeout = capped ? AbortSignal.timeout(perOpTimeoutMs) : undefined;
 		const opSignal = opTimeout ? AbortSignal.any([cellSignal, opTimeout]) : cellSignal;
 		const selector = opts?.selector;
-		const watchdog =
-			selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
-				? { selector, afterMs: opts.zeroMatchAfterMs }
-				: undefined;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
 		// the finally (stops the watchdog's polling once the op settles either way).
 		const earlyAc = new AbortController();
 		const dialogs = opts?.dialog ? this.#dialogs : undefined;
 		try {
+			// Inside the try, so a selector `parseAriaRefSelector` refuses still leaves the in-flight list.
+			const watchdog =
+				selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
+					? { selector, afterMs: opts.zeroMatchAfterMs }
+					: undefined;
 			const openDialog = dialogs?.state();
 			if (openDialog?.open) throw dialogBlocksPageError(label, openDialog, "is open");
 			// A download this op starts before a pending `waitForDownload()` has enabled
@@ -3048,22 +3054,34 @@ export class WorkerCore {
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window.
+	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
+	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
 	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
+		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
+		// Selectors Puppeteer sends to a query handler (`role/`, `text=`, `>>>`, `::-p-*`) have only the wait's own query to
+		// read them, and a query here would repeat it in the top document rather than the wait's frame.
+		const probes = !parseOnly || getQueryHandlerAndSelector(resolved).QueryHandler === CSSQueryHandler;
 		const deadline = Date.now() + afterMs;
-		while (!signal.aborted) {
+		while (probes && !signal.aborted) {
 			let count: number | null = null;
 			try {
+				if (parseOnly) {
+					await page
+						.mainFrame()
+						.isolatedRealm()
+						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					break;
+				}
 				const handles = await page.$$(resolved);
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch (error) {
 				// A selector the page cannot parse never matches: say so now, not at the action deadline.
-				const message = (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!;
-				if (INVALID_SELECTOR_RE.test(message)) {
+				const message = INVALID_SELECTOR_RE.exec(error instanceof Error ? error.message : String(error))?.[0];
+				if (message) {
 					const prefix = LISTED_HANDLER_PREFIX_RE.exec(selector)?.[1];
 					throw new ToolError(
 						`${label}: ${message}${prefix ? `; a ${prefix} prefix applies to the whole selector and cannot join a CSS list: try each selector in its own call` : ""}`,
@@ -3300,9 +3318,9 @@ export class WorkerCore {
 			},
 			screenshot: opts =>
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
-			extract: (formatArg, opts) => {
-				const format = formatArg ?? "markdown";
-				return read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
+			extract: async (formatArg, optsArg) => {
+				const { format, opts } = extractArgs(formatArg, optsArg);
+				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
 					const html = (await untilAborted(sig, () => page.content())) as string;
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
@@ -3435,7 +3453,11 @@ export class WorkerCore {
 					`tab.waitFor(${JSON.stringify(selector)})`,
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
-					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
+					// An explicit timeout waits out zero matches; the endless window still refuses an unparseable selector.
+					{
+						selector,
+						zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : Number.POSITIVE_INFINITY,
+					},
 				);
 			},
 			waitForSelector: async (selector, opts) => {
@@ -3466,11 +3488,14 @@ export class WorkerCore {
 					},
 					{
 						selector,
-						// `hidden: true` waits for zero matches — that is success, never a fast-fail.
+						// `hidden: true` waits for zero matches — that is success, never a fast-fail — so it and an explicit
+						// timeout keep only the parse check; `detached` reports Puppeteer's own parse error at once.
 						zeroMatchAfterMs:
-							opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
-								? ZERO_MATCH_FAIL_FAST_MS
-								: undefined,
+							opts?.state === "detached"
+								? undefined
+								: opts?.timeout === undefined && !opts?.hidden
+									? ZERO_MATCH_FAIL_FAST_MS
+									: Number.POSITIVE_INFINITY,
 					},
 				);
 			},
@@ -4043,13 +4068,7 @@ export class WorkerCore {
 		}
 	}
 
-	async #collectObservation(options: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-		signal?: AbortSignal;
-	}): Promise<Observation> {
+	async #collectObservation(options: ObserveOptions & { signal?: AbortSignal }): Promise<Observation> {
 		const page = this.#requirePage();
 		this.#clearElementCache();
 		const includeAll = options.includeAll ?? false;
@@ -4120,13 +4139,16 @@ export class WorkerCore {
 				};
 			}),
 		)) as Observation["scroll"];
-		return {
-			url: page.url(),
-			title: (await untilAborted(options.signal, () => page.title())) as string,
-			viewport: await this.#viewport(options.signal),
-			scroll,
-			elements: entries,
-		};
+		return filterObservation(
+			{
+				url: page.url(),
+				title: (await untilAborted(options.signal, () => page.title())) as string,
+				viewport: await this.#viewport(options.signal),
+				scroll,
+				elements: entries,
+			},
+			options.filter,
+		);
 	}
 
 	/**
@@ -4217,14 +4239,8 @@ export class WorkerCore {
 		const { comparison: comparisonBuffer, image: buffer } = captured;
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparisonBuffer) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#screenshotHistory.set(scope, { png: comparisonBuffer, revision });
-			changeResult = { changed, revision, pixelChangeRatio };
-			if (!changed) return changeResult;
+			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{

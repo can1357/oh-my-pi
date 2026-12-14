@@ -56,6 +56,26 @@ fn zsh_read_and_a_stdin_script_report_the_input_limit() {
 	}
 }
 
+#[test]
+fn overlong_stdin_discards_pending_script_commands_but_eof_does_not() {
+	const LIMIT: usize = 4096;
+	let fs = MemFs::new();
+	let heredoc = "echo before\necho pending <<EOF\npartial body\n";
+	let continued = "echo before\necho pending \\\n";
+	let long = "x".repeat(LIMIT + 1);
+	for prefix in [heredoc, continued] {
+		fs.add_file("/tmp/script", format!("{prefix}{long}\nEOF\necho after\n").as_bytes(), 0o644);
+		let src = "bash < /tmp/script; echo \"st=$?\"";
+		let (out, err, status) = bash_with_limit(fs.clone(), LIMIT, src);
+		assert_eq!((out.as_str(), status), ("before\nst=1\n", 0), "{err}");
+		assert!(err.contains("input exceeds 4096 bytes"), "{err}");
+	}
+
+	fs.add_file("/tmp/script", format!("{heredoc}EOF\necho last").as_bytes(), 0o644);
+	let (out, err, status) = bash_with_limit(fs, LIMIT, "bash < /tmp/script");
+	assert_eq!((out.as_str(), err.as_str(), status), ("before\npending\nlast\n", "", 0));
+}
+
 /// `$(<file)`, `mapfile` and `read` of one byte past the bound fail there
 /// with a message and status 1, and keep nothing. They kept all of it, so
 /// `x=$(</dev/zero)` filled memory until the run was cancelled. `read`

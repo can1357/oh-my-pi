@@ -354,6 +354,13 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
+/** Controls a continuation without changing the model or the session's configured reasoning level. */
+export interface AgentContinueOptions {
+	queuedOnly?: boolean;
+	/** Apply to the first model dispatch only, and only if it still targets this model. */
+	firstRequestEffort?: { model: Model; effort: Effort };
+}
+
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
 	toolResult: ToolResultMessage;
@@ -682,12 +689,16 @@ export class Agent {
 		this.#inheritedToolDescriptions = new InheritedToolDescriptions(this.normalizedTools(), owner);
 	}
 
-	#toolOptions(): NormalizeToolsOptions {
+	#toolOptions(model: Model | undefined = this.#state.model): NormalizeToolsOptions {
 		return {
 			injectIntent: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneDescriptions: this.#pruneToolDescriptions,
 			inheritedDescriptions: this.#inheritedToolDescriptions,
+			supportsVideoRead:
+				model?.compat !== undefined &&
+				"supportsVideoRead" in model.compat &&
+				model.compat.supportsVideoRead === true,
 		};
 	}
 
@@ -970,19 +981,47 @@ export class Agent {
 	}
 
 	#toolsForModel(model: Model): AgentTool[] {
-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+		const supportsVideoRead =
+			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+		const baseTools = supportsVideoRead
+			? this.#state.tools
+			: this.#state.tools.filter(tool => tool.native?.type !== "video_read");
+		if (model.api !== "cursor-agent" || !this.#getCursorTools) return baseTools;
 		const cursorTools = this.#getCursorTools();
-		if (cursorTools.length === 0) return this.#state.tools;
+		if (cursorTools.length === 0) return baseTools;
 
-		const names = new Set(this.#state.tools.map(tool => tool.name));
+		const names = new Set(baseTools.map(tool => tool.name));
 		let merged: AgentTool[] | undefined;
 		for (const tool of cursorTools) {
 			if (names.has(tool.name)) continue;
-			merged ??= this.#state.tools.slice();
+			merged ??= baseTools.slice();
 			merged.push(tool);
 			names.add(tool.name);
 		}
-		return merged ?? this.#state.tools;
+		return merged ?? baseTools;
+	}
+
+	/**
+	 * Conversation-level stream options the loop sends on every request: reasoning, sampling, and
+	 * provider state. Side requests replaying this conversation start from these, so they send what the
+	 * loop sends; each caller layers its own routing (session ids, cache key, transport) on top.
+	 */
+	conversationStreamOptions(): SimpleStreamOptions {
+		return {
+			reasoning: this.#state.thinkingLevel,
+			disableReasoning: this.#state.disableReasoning,
+			temperature: this.#temperature,
+			topP: this.#topP,
+			topK: this.#topK,
+			minP: this.#minP,
+			presencePenalty: this.#presencePenalty,
+			repetitionPenalty: this.#repetitionPenalty,
+			hideThinkingSummary: this.#hideThinkingSummary,
+			providerSessionState: this.#providerSessionState,
+			thinkingBudgets: this.#thinkingBudgets,
+			maxRetryDelayMs: this.#maxRetryDelayMs,
+			kimiApiFormat: this.#kimiApiFormat,
+		};
 	}
 
 	/**
@@ -994,9 +1033,8 @@ export class Agent {
 	 * (and, in production, obfuscated) by the caller.
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
-	 * same cached prefix as the main loop. Callers that must pin a different prompt
-	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
-	 * `before_agent_start` hook override) pass it explicitly.
+	 * same cached prefix as the main loop. A caller that must pin a different prompt
+	 * passes it explicitly, and gives up that prefix.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
@@ -1598,10 +1636,10 @@ export class Agent {
 		return false;
 	}
 
-	/** Dequeued messages not yet in the transcript, e.g. steering a provider
-	 *  took into its in-flight response via live steering. Aborting the run
-	 *  requeues them, so the session's empty-submit interrupt counts them as
-	 *  pending input even though {@link peekSteeringQueue} no longer does. */
+	/** Dequeued messages not yet in the transcript: steering a provider took into its
+	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
+	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
+	 *  requeues them, though {@link peekSteeringQueue} no longer lists them. */
 	peekUndeliveredQueuedMessages(): AgentMessage[] {
 		return [...this.peekLiveSteeredMessages(), ...this.peekDeliveringMessages()];
 	}
@@ -1850,12 +1888,12 @@ export class Agent {
 	 * Retry the current context or start a turn with queued input. Set `queuedOnly`
 	 * to drain the queue without making a model call on its own when nothing is delivered.
 	 */
-	continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }): Promise<void> {
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
 		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
-	async #continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }) {
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -1905,7 +1943,7 @@ export class Agent {
 				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, undefined, signal, true);
+			await this.#runLoop(undefined, options, signal, true);
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
@@ -1934,7 +1972,7 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & AgentContinueOptions & { skipInitialSteeringPoll?: boolean },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
@@ -2068,18 +2106,13 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		let firstRequestEffort = options?.firstRequestEffort;
+		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const config: AgentLoopConfig = {
+			...this.conversationStreamOptions(),
 			model,
 			reasoning,
-			disableReasoning: this.#state.disableReasoning,
-			temperature: this.#temperature,
-			topP: this.#topP,
-			topK: this.#topK,
-			minP: this.#minP,
-			presencePenalty: this.#presencePenalty,
-			repetitionPenalty: this.#repetitionPenalty,
 			serviceTier: this.#serviceTier,
-			hideThinkingSummary: this.#hideThinkingSummary,
 			interruptMode: this.#interruptMode,
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
@@ -2087,10 +2120,6 @@ export class Agent {
 			promptCacheKey: this.#promptCacheKey,
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
-			providerSessionState: this.#providerSessionState,
-			thinkingBudgets: this.#thinkingBudgets,
-			maxRetryDelayMs: this.#maxRetryDelayMs,
-			kimiApiFormat: this.#kimiApiFormat,
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
@@ -2138,6 +2167,7 @@ export class Agent {
 			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
@@ -2169,7 +2199,16 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
-			getReasoning: () => this.#state.thinkingLevel,
+			getReasoning: () => {
+				const override = firstRequestEffort;
+				firstRequestEffort = undefined;
+				return override &&
+					override.model === requestModel &&
+					!this.#state.disableReasoning &&
+					lastContextMessage(this.#state.messages) === retryTail
+					? override.effort
+					: this.#state.thinkingLevel;
+			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
@@ -2307,6 +2346,14 @@ export class Agent {
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
+			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
+			// and its message alone does not locate it: the log keeps the stack.
+			const errorInternal =
+				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
+				undefined;
+			if (errorInternal) {
+				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
@@ -2337,6 +2384,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 						}
 					: {
 							role: "assistant",
@@ -2357,6 +2405,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 							timestamp: Date.now(),
 						};
 
@@ -2450,16 +2499,10 @@ export class Agent {
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
-					result.catch(err => {
-						logger.warn("Agent listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					result.catch(error => logger.warn("Agent listener rejected", { event: e.type, error }));
 				}
-			} catch (err) {
-				logger.warn("Agent listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+			} catch (error) {
+				logger.warn("Agent listener threw", { event: e.type, error });
 			}
 		}
 	}

@@ -144,7 +144,7 @@ describe("AgentSession aside delivery", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-aside-delivery-");
+		tempDir = TempDir.createSync("pi-aside-delivery-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
@@ -358,6 +358,23 @@ describe("AgentSession aside delivery", () => {
 		expect(startedTurn).toBe(true);
 		expect(mock.calls).toHaveLength(1);
 		expect(sent(mock, 0)).toContain("IDLE_ASIDE_BODY");
+	});
+
+	// #21768: a kept-alive subagent's agent-initiated turn ran unobserved, so its result never reached the parent.
+	it("an agent-initiated turn on an idle session is observed until it ends", async () => {
+		const { session } = createSession();
+		const events: string[] = [];
+		session.setIrcWakeTurnObserver(records => {
+			events.push(`start:${JSON.stringify(records).includes("ADVISOR_NOTE")}`);
+			return async () => {
+				events.push("finish");
+			};
+		});
+		await session.sendCustomMessage(extAside("ADVISOR_NOTE"), { triggerTurn: true });
+		await session.waitForIdle();
+		await session.waitForTurnObservations();
+
+		expect(events).toEqual(["start:true", "finish"]);
 	});
 
 	it("two asides sent back to back to an idle session both reach the model, in order", async () => {
@@ -656,6 +673,36 @@ describe("AgentSession aside delivery", () => {
 
 		expect(await dispatched).toBe(false);
 		expect(transcriptCount(session, "IDLE_GENERATION_ASIDE")).toBe(0);
+	});
+
+	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const { session } = createSession({ config: { sessionManager } });
+		await session.prompt("original session");
+		await session.waitForIdle();
+		await sessionManager.ensureOnDisk();
+		const originalFile = sessionManager.getSessionFile();
+		if (!originalFile) throw new Error("Expected original session file");
+
+		const marker = "DROPPED_CUSTOM_ASIDE";
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const aside = session.promptCustomMessage(
+			{ ...extAside(marker, true), content: [{ type: "text", text: marker }, image] },
+			{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+		);
+		try {
+			await normalize.started.promise;
+			expect(await session.newSession()).toBe(true);
+		} finally {
+			normalize.release.resolve();
+		}
+
+		await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+		await session.waitForIdle();
+		expect(await Bun.file(originalFile).text()).not.toContain(marker);
+		expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
+		expect(transcriptCount(session, marker)).toBe(0);
 	});
 
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {

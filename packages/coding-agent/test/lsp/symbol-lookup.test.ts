@@ -22,7 +22,7 @@ test("formatMatchingDocumentSymbols keeps matching symbols with their container 
 });
 
 test("findSymbolInFile finds the Nth whole-word occurrence when no line is given", async () => {
-	using temp = TempDir.createSync("@omp-lsp-find-symbol-");
+	using temp = TempDir.createSync("omp-lsp-find-symbol-");
 	const file = temp.join("a.ts");
 	await Bun.write(file, "const targetValue = 1;\nfunction target() {}\ntarget();\n");
 	expect(await findSymbolInFile(file, "target")).toEqual({ line: 2, character: 9 });
@@ -31,7 +31,7 @@ test("findSymbolInFile finds the Nth whole-word occurrence when no line is given
 });
 
 test("resolveDiagnosticTargets accepts a ;-separated list of paths and globs", async () => {
-	using temp = TempDir.createSync("@omp-lsp-diag-targets-");
+	using temp = TempDir.createSync("omp-lsp-diag-targets-");
 	const files = ["a.ts", path.join("lib", "b.ts"), path.join("lib", "c.ts")];
 	await Promise.all(files.map(file => Bun.write(temp.join(file), "")));
 	const { matches, truncated } = await resolveDiagnosticTargets("a.ts; lib/*.ts", temp.path(), 10);

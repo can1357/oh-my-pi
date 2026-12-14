@@ -13,7 +13,7 @@
  * trace sizes the plain result (`plainChars`, `plainTokens`); savings count against it.
  */
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	encodeHeat,
 	keptRanges,
@@ -183,7 +183,7 @@ export async function shapeToolBlocks(
 		// What counts as seen is what is in the model's context now, whatever left it since the last result.
 		const context = session.getContextMessages?.();
 		if (context) syncSeen(state, context);
-		noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
+		const cuts = noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
 		const shapedBlocks: ShapedBlock[] = [];
 		for (const [i, block] of blocks.entries()) {
 			const tokens = plainTokens[i];
@@ -193,6 +193,7 @@ export async function shapeToolBlocks(
 					ctx,
 					coins.scoreFree ? SCORE_FREE_SCORER : scorer,
 					state,
+					cuts,
 					experiment.sink,
 					signal,
 					coins.holdout,
@@ -321,7 +322,7 @@ async function originalOf(
 			...(trace.rank ? { rank: trace.rank } : {}),
 			...(read && !read.selected ? { wholeFile: true as const } : {}),
 		});
-		heat += encodeHeat(trace.scores).padEnd(lines, "-");
+		heat += encodeHeat(trace.scores, SPOTLIGHT_VIEW_LINES).padEnd(lines, "-");
 		kept.push(...trace.kept);
 		why.push(...trace.why);
 		at += lines;
@@ -464,7 +465,7 @@ async function plainResult<TDetails>(
 
 /** `result` with its text blocks replaced by one block of `text`, its other blocks after it. */
 function withShapedText<TDetails>(result: AgentToolResult<TDetails>, text: string): AgentToolResult<TDetails> {
-	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
+	const content: UserContentBlock[] = [{ type: "text", text }];
 	for (const block of result.content) {
 		if (block.type !== "text") content.push(block);
 	}
@@ -550,8 +551,8 @@ export async function shapeCalledTool(session: ToolSession, call: CalledToolResu
 }
 
 /** `content` with its text blocks replaced by one block of `text`, where the first was; other blocks stay in order. */
-function withText(content: readonly (TextContent | ImageContent)[], text: string): (TextContent | ImageContent)[] {
-	const out: (TextContent | ImageContent)[] = [];
+function withText(content: readonly UserContentBlock[], text: string): UserContentBlock[] {
+	const out: UserContentBlock[] = [];
 	let placed = false;
 	for (const block of content) {
 		if (block.type !== "text") out.push(block);

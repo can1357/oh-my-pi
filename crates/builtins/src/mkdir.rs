@@ -17,7 +17,7 @@ use uucore::{display::Quotable, fs};
 #[cfg(not(windows))]
 use uucore::mode;
 
-use crate::host::{Host, Utility, format_usage, matches_parser};
+use crate::host::{Host, Utility, format_usage, matches_parser, strip_errno};
 
 const DEFAULT_PERM: u32 = 0o777;
 
@@ -76,44 +76,9 @@ impl fmt::Display for MkdirError {
 				if let Some(context) = context {
 					write!(formatter, "{context}: ")?;
 				}
-				formatter.write_str(&normalized_io_message(source))
+				formatter.write_str(&strip_errno(source))
 			},
 		}
-	}
-}
-
-fn normalized_io_message(error: &io::Error) -> String {
-	if error.raw_os_error().is_none() {
-		return error.to_string();
-	}
-
-	use io::ErrorKind::{
-		AddrInUse, AddrNotAvailable, AlreadyExists, BrokenPipe, ConnectionAborted,
-		ConnectionRefused, ConnectionReset, Interrupted, InvalidData, InvalidInput, NotConnected,
-		NotFound, PermissionDenied, TimedOut, UnexpectedEof, WouldBlock, WriteZero,
-	};
-	match error.kind() {
-		NotFound => "No such file or directory".into(),
-		PermissionDenied => "Permission denied".into(),
-		ConnectionRefused => "Connection refused".into(),
-		ConnectionReset => "Connection reset".into(),
-		ConnectionAborted => "Connection aborted".into(),
-		NotConnected => "Not connected".into(),
-		AddrInUse => "Address in use".into(),
-		AddrNotAvailable => "Address not available".into(),
-		BrokenPipe => "Broken pipe".into(),
-		AlreadyExists => "Already exists".into(),
-		WouldBlock => "Would block".into(),
-		InvalidInput => "Invalid input".into(),
-		InvalidData => "Invalid data".into(),
-		TimedOut => "Timed out".into(),
-		WriteZero => "Write zero".into(),
-		Interrupted => "Interrupted".into(),
-		UnexpectedEof => "Unexpected end of file".into(),
-		_ => error
-			.to_string()
-			.split_once(" (os error ")
-			.map_or_else(|| error.to_string(), |(message, _)| message.to_string()),
 	}
 }
 
@@ -438,6 +403,21 @@ mod tests {
 		assert_eq!(code, 1);
 		assert_eq!(capture.err(), "mkdir: exists: File exists\n");
 		assert!(cwd.path().join("created").is_dir());
+	}
+
+	/// `EEXIST` prints the OS's text, `File exists`, as GNU's `mkdir` does,
+	/// not `Already exists`. A dangling symbolic link passes the existence
+	/// check, which follows it, and `mkdir(2)` then refuses its name with
+	/// `EEXIST`.
+	#[cfg(unix)]
+	#[test]
+	fn eexist_from_mkdir_is_file_exists() {
+		let cwd = tempfile::tempdir().unwrap();
+		std::os::unix::fs::symlink("missing", cwd.path().join("link")).unwrap();
+		let (code, capture) = run_util::<Mkdir>(&["link"], "", cwd.path());
+		let err = capture.err();
+		assert_eq!(code, 1);
+		assert!(err.ends_with(": File exists\n"), "{err}");
 	}
 
 	#[cfg(unix)]

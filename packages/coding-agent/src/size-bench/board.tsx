@@ -3,7 +3,7 @@
  * Live board and scoreboard for `omp size-bench`.
  *
  * Interactive TTY runs display a segmented real-time progress bar per model
- * (green correct, amber/dim wrong, muted refused, red errors, remaining budget)
+ * (green correct, amber/dim wrong, muted refused, red unscored, remaining budget)
  * alongside live factual/verbatim accuracies and a running parameter-count
  * estimate. Completed models scroll above the live board with T1→T6 tier
  * sparklines, followed by a ranked comparison table.
@@ -49,6 +49,7 @@ interface RowState {
 	verbDone: number;
 	verbCorrect: number;
 	errors: number;
+	truncated: number;
 }
 
 function outputWidth(output: LiveBoardOutput): number {
@@ -99,6 +100,7 @@ export function createSizeBenchBoard(
 				verbDone: 0,
 				verbCorrect: 0,
 				errors: 0,
+				truncated: 0,
 			});
 			board.repaint();
 		},
@@ -108,6 +110,8 @@ export function createSizeBenchBoard(
 			if (!row) return;
 			if (status === "error") {
 				row.errors += 1;
+			} else if (status === "truncated") {
+				row.truncated += 1;
 			} else if (kind === "fact") {
 				row.factDone += 1;
 				if (status === "correct") row.factCorrect += 1;
@@ -158,7 +162,7 @@ function SizeBenchLive(props: {
 				]}
 			/>
 			{rows.map(([label, row]) => {
-				const done = row.factDone + row.verbDone + row.errors;
+				const done = row.factDone + row.verbDone + row.errors + row.truncated;
 				const factAcc = row.factDone > 0 ? row.factCorrect / row.factDone : null;
 				const verbAcc = row.verbDone > 0 ? row.verbCorrect / row.verbDone : null;
 				const liveEst =
@@ -179,6 +183,7 @@ function SizeBenchLive(props: {
 				if (row.factRefused > 0 && row.factDone > 0) {
 					parts.push(dot, { s: "warning", t: `ref ${Math.round((row.factRefused / row.factDone) * 100)}%` });
 				}
+				if (row.truncated > 0) parts.push(dot, { s: "warning", t: `cut ${row.truncated}` });
 				return (
 					<row key={`size-${label}`} gap="sm">
 						<text text=" " />
@@ -195,12 +200,13 @@ function SizeBenchLive(props: {
 
 /**
  * Segmented probe meter: green for exact hits, dim-warning for wrong guesses,
- * muted for refusals, red for provider errors, dim empty cells for remaining probes.
+ * muted for refusals, red for unscored probes (provider errors or replies cut off at the output
+ * budget), dim empty cells for remaining probes.
  */
 function probeProgressBar(row: RowState, total: number): TspSpan[] {
 	const correct = row.factCorrect + row.verbCorrect;
 	const refused = row.factRefused;
-	const errors = row.errors;
+	const errors = row.errors + row.truncated;
 	const wrong = Math.max(0, row.factDone + row.verbDone - correct - refused);
 	const done = Math.min(total, correct + wrong + refused + errors);
 	const doneCols = total > 0 ? Math.round((done / total) * BAR_WIDTH) : 0;
@@ -225,7 +231,14 @@ function verdictLines(report: SizeBenchModelReport): TspSpan[][] {
 	if (estimate.totalB === null || estimate.pi90LowB === null || estimate.pi90HighB === null) {
 		const errText = report.preflightError
 			? truncateToWidth(replaceTabs(report.preflightError).replace(/\s+/g, " ").trim(), DETAIL_WIDTH)
-			: `${report.providerErrors} provider error${report.providerErrors === 1 ? "" : "s"}`;
+			: [
+					report.providerErrors > 0
+						? `${report.providerErrors} provider error${report.providerErrors === 1 ? "" : "s"}`
+						: "",
+					report.truncated > 0 ? cutOffText(report.truncated) : "",
+				]
+					.filter(Boolean)
+					.join(", ");
 		return [
 			[
 				{ s: "error", t: "✗ " },
@@ -269,6 +282,7 @@ function verdictLines(report: SizeBenchModelReport): TspSpan[][] {
 	} else if (estimate.profile !== "balanced") {
 		head.push({ s: "dim", t: ` · ${estimate.profile}` });
 	}
+	if (report.truncated > 0) head.push({ s: "dim", t: " · " }, { s: "warning", t: cutOffText(report.truncated) });
 
 	const spark = formatTierSparkline(report.tierAccuracy);
 	const tierPcts = report.tierAccuracy.map(v => (v === null ? "-" : `${Math.round(v * 100)}%`)).join(" ");
@@ -279,6 +293,10 @@ function verdictLines(report: SizeBenchModelReport): TspSpan[][] {
 		{ s: "dim", t: `  ${tierPcts}` },
 	];
 	return [head, tiersLine];
+}
+
+function cutOffText(count: number): string {
+	return `${count} cut off at output budget (unscored)`;
 }
 
 function shortProfile(report: SizeBenchModelReport): string {

@@ -403,4 +403,45 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		expect(draft.selection().map(change => change.path)).toEqual(["p1.txt", "p2.txt", "zz.end"]);
 		expect(draft.summary()).not.toContain("Unrecorded");
 	});
+
+	// Git's own writes are seen only through seccomp tracking.
+	it.skipIf(!hasSeccompTracking())("skips files Git leaves exactly as HEAD records them", async () => {
+		const root = await repoWith({ "f1.txt": "one\n", "f2.txt": "two\n" });
+		await commitFiles(root, { "f1.txt": "one\nchanged\n", "f3.txt": "three\n" });
+		await Bun.write(path.join(root, "draft.txt"), "uncommitted\n");
+		const parent = await tempDir(trackedFilesPrefix("omp-shell-journal-wt-"));
+		const added = path.join(parent, "added");
+		const moved = path.join(parent, "moved");
+		await Bun.$`git -C ${root} worktree add -q --detach ${moved} HEAD`.quiet();
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+		await runJournaled(
+			[
+				`git worktree add -q --detach '${added}' HEAD`,
+				`echo mine > '${added}/mine.txt'`,
+				`echo more >> '${added}/f2.txt'`,
+				// Rewrites f1.txt to HEAD~1's content and deletes f3.txt, which HEAD~1 lacks.
+				`git -C '${moved}' checkout -q --detach HEAD~1`,
+				// Content other than HEAD's is a change, whoever wrote it, and so is deleting a
+				// tracked or never-committed file.
+				"git checkout -q HEAD~1 -- f1.txt",
+				"rm f2.txt draft.txt",
+				"echo end > zz.end",
+			].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
+		expect(records.map(record => record.path).sort()).toEqual(
+			[
+				path.join(root, "draft.txt"),
+				path.join(root, "f1.txt"),
+				path.join(root, "f2.txt"),
+				path.join(root, "zz.end"),
+				path.join(added, "f2.txt"),
+				path.join(added, "mine.txt"),
+			].sort(),
+		);
+	});
 });

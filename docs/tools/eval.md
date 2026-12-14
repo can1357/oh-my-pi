@@ -82,8 +82,8 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 `execute()` returns one text content block plus any image blocks. `onUpdate` streams the active cell's output and details while it runs, coalesced at 50 ms intervals.
 
-- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes.
-- Image-only success reports `(displayed N image(s); no text output)`; a cell with no visible output reports `(no output)`.
+- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes, then the newest of the cell's `log()` lines under `log():` (failed and cancelled cells included), held to the inline output budget the rest of the result left. When the budget or the cell's bounded status-event list left lines out, the block keeps the newest that fit after a line saying earlier ones were not shown; when not even that line fits, the block is left out.
+- Image-only success reports `(displayed N image(s); no text output)`; a cell with neither text nor `log()` lines reports `(no output)`.
 - A nonzero backend exit appends `[exit code N]`, marks the cell `error`, and sets `details.isError`.
 - Cancellation returns the captured output or `[aborted]`, with `details.isError=true`.
 
@@ -132,13 +132,11 @@ Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when o
 
 ## Auto-backgrounding
 
-With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval.autoBackground.thresholdMs` (default 60000 ms) is converted into a managed async job instead of blocking the turn:
+By default, an `eval` cell still running after 60 seconds returns a background job ID and keeps running in the same kernel. The foreground window ends one second before the cell's timeout if that comes sooner. A steering message can also move the cell to the background early. If the job limit is reached, the cell stays in the foreground.
 
-- The tool foreground-waits for `resolveAutoBackgroundWaitMs(thresholdMs, clampedCellTimeoutMs)`: the configured threshold, limited to the effective timeout minus 1 s (floored at zero) when a deadline is enabled. Raising `timeout` does not extend the foreground wait beyond the threshold. A zero wait backgrounds the cell immediately.
-- On backgrounding, the tool returns the live output tail plus `[backgrounded as <id>, deadline <n>s total; …]` — `no deadline` when `timeout: 0` is not overridden by a positive `tools.maxTimeout` — and the no-polling instruction (`formatBackgroundNotice`), stating the cell's clamped timeout, with `details.async = { state: "running", jobId, type: "eval" }`. The number is the active-runtime timeout window, not the wall-clock time remaining. Foreground execution counts against that window while the watchdog is active. Agent/completion handle waits, `judge()`, judgment-batch drains, package installation, delegated `tool.task()`/`tool.wait()`, and browser/computer preludes pause the watchdog; ordinary `tool.*` calls, including MCP tools that report progress, do not. Resuming the watchdog starts a fresh window. The job's completion is delivered later like a backgrounded bash command.
-- A queued user/peer message (steer) arriving mid-wait backgrounds the cell immediately and adds `(incoming message)` after the job ID in the notice.
-- At the async-job manager's running-job capacity the tool falls through to ordinary foreground execution instead of failing.
-- A failed, cancelled, or timed-out cell is reported as a failed background job (an errored execution is re-entered into the job manager's failure path), never as a silent success.
+Use `wait` to get the job's result before relying on changes it makes. Backgrounding does not extend the cell's timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless the run uses `--wait-async`.
+
+The deadline in the background notice is the active-runtime timeout, not the wall-clock time remaining. Agent and completion handle waits, `judge()`, judgment-batch drains, package installation, `tool.task()`, `tool.wait()`, and browser and computer preludes pause the timeout. Resuming starts a fresh timeout window. Ordinary `tool.*` calls, including MCP calls that report progress, do not pause it.
 
 ## Runtime behavior
 
@@ -154,7 +152,7 @@ With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval
 ### Python (`py`)
 
 - Retained kernels are keyed by `python:${sessionId}`, normalized cwd, and interpreter. `python.kernelMode="per-call"` instead creates and shuts down a fresh kernel for each invocation.
-- The runner uses one persistent asyncio event loop, so top-level `await` works; `asyncio.run(...)` is invalid there.
+- The runner uses one persistent asyncio event loop, so top-level `await` works. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh loop, so main-thread-only APIs such as `loop.add_signal_handler()` fail inside it. An interrupt cancels the coroutine and settles the cell only once the call has stopped; a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second. The call's cleanup is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; one still running 5 s after the interrupt ends with the kernel.
 - The runner replaces `builtins.print` for stdout: printed images (omp image dicts, matplotlib figures, PIL images, `_repr_png_`/`_repr_jpeg_` objects) attach as images, and DataFrames/Series, Markdown objects, and large dicts/lists/tuples add views. A non-`None` trailing expression prints its `repr` the same way.
 - Interactive stdin is rejected with `[stdin unsupported]`.
 - Synchronous blocks use the default executor with copied ContextVars; Python bytecode still contends on the GIL.
@@ -165,7 +163,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 
 - `print(...)` (Python) / `print(...)` and `console.*` (JS)
 - `read(path, offset?, limit?)`, `write(path, content)`, `env(...)`, `output(...)`
-- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`)
+- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`). In JS eval cells, `tool.<name>(args, { signal })` takes an `AbortSignal`: aborting it cancels just that call on the host (a running `bash` command is killed), while the cell and its other calls carry on. The call rejects with the signal's `reason` at once, even while the host tool is still stopping or ignores the cancel; the run itself still ends only once that tool does. A signal that is already aborted rejects with its `reason` without starting the call. Cells run by the browser tab, in-process browser and computer runtimes honor only that already-aborted check; aborting later does not cancel their host call.
 - `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default off)
 - `judge(...)`, `judge_batch(...)` (Python) / `judgeBatch(...)` (JS), `completion(...)`
 - `wait(...)` for agent/completion handles

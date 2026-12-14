@@ -29,7 +29,7 @@ async function writeMarketplace(marketplace: string, version: string): Promise<v
 afterEach(() => vi.restoreAllMocks());
 
 test("plugin upgrade applies every explicit target (#16829)", async () => {
-	using dir = piUtils.TempDir.createSync("@omp-plugin-upgrade-");
+	using dir = piUtils.TempDir.createSync("omp-plugin-upgrade-");
 	const project = dir.join("project");
 	const stdout: string[] = [];
 	const stderr: string[] = [];

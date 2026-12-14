@@ -8,7 +8,7 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { buildExportViewer, type ExportViewerMetadata } from "../scripts/build-export-viewer";
 import { assistant, message, TIMESTAMP } from "./helpers/Ucollabweb1";
 
-const temp = TempDir.createSync("@omp-export-viewer-build-");
+const temp = TempDir.createSync("omp-export-viewer-build-");
 const outDir = temp.path();
 const output = (name: string) => Bun.file(path.join(outDir, name));
 const contentAddressed = (digit: string) => `export-viewer-${digit.repeat(64)}.js`;

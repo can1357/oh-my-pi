@@ -210,6 +210,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Texts that, submitted alone, are the continue shortcut (`resume`) rather than a prompt. */
+	continueShortcuts: string[];
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
@@ -855,6 +857,8 @@ export type RpcExtensionUIRequest =
 			checkedIndices?: number[];
 			/** Leading options that get a marker; trailing ones are actions. */
 			markableCount?: number;
+			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+			approval?: boolean;
 			timeout?: number;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }

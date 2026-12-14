@@ -16,13 +16,19 @@
  *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
- * - Markers draw as dividers; the rewound tag and usage line are native-only.
+ * - The live connection line (`omp.assistant.request`): a spinner frame and
+ *   its `term` head, then its details, each span in its theme color, after a
+ *   blank row.
+ * - The turn's usage footer (`omp.turn.usage`): its text, dim, after a blank
+ *   row; the copy action stays native.
+ * - Markers draw as dividers; the rewound tag is native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
 	type MarkdownLook,
@@ -40,6 +46,7 @@ import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
 import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
+import type { RequestRow, RequestTerm } from "../../transcript/messages/request-line";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
@@ -302,6 +309,14 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 					.spans?.map(span => span.t)
 					.join("") ?? "";
 			rows.push("", ...paddedText(theme.fg("error", text), cx.width));
+		} else if (role === "omp.assistant.request") {
+			pulse();
+			const term = termOf<RequestTerm>(child);
+			if (!term.head?.length) continue;
+			if (rows.length > 0) rows.push("");
+			const line = (row: RequestRow): string => row.map(span => theme.fg(span.s ?? "muted", span.t)).join("");
+			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width));
+			for (const row of term.details ?? []) rows.push(...paddedText(line(row), cx.width));
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
@@ -312,6 +327,11 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const message = child.children().find(c => propsOf<{ role: string }>(c).role === "omp.error.message");
 			const lines = message ? propsOf<{ lines: number }>(message).lines : undefined;
 			rows.push("", ...errorRows(theme, term.preview ?? "", cx.width, lines ?? Number.POSITIVE_INFINITY));
+		} else if (role === "omp.turn.usage") {
+			pulse();
+			const label = child.children().find(c => c.key() === "text");
+			const text = label ? propsOf<{ text: string }>(label).text : undefined;
+			if (text) rows.push("", ...paddedText(theme.fg("dim", text), cx.width));
 		} else if (role.startsWith("omp.marker.")) {
 			pulse();
 			rows.push(...cx.paint(child, cx.width).rows);

@@ -179,7 +179,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
-		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: <T>(operation: () => T): T => operation(),
 	};
 }
 
@@ -197,7 +197,7 @@ function continuationHost(message: AssistantMessage, options: HostOptions = {}, 
 
 describe("TurnRecovery replay-unsafe output classification", () => {
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-turn-recovery-replay-");
+		tempDir = TempDir.createSync("pi-turn-recovery-replay-");
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");

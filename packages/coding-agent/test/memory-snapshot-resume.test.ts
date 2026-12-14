@@ -14,7 +14,7 @@ describe("resumed session memory block (issue #15704)", () => {
 	// Failure mode: a resumed process reads learned.md again, so a lesson another
 	// session added in between changes the system prompt and the prompt cache is rewritten.
 	it("sends the same memory block after a resume when another session added a lesson", async () => {
-		const dir = TempDir.createSync("@memory-snapshot-resume-");
+		const dir = TempDir.createSync("memory-snapshot-resume-");
 		try {
 			const agentDir = dir.join("agent");
 			const cwd = dir.join("project");
@@ -58,7 +58,7 @@ describe("resumed session memory block (issue #15704)", () => {
 
 	// The SDK's first prompt build runs before the session object exists and passes only the session manager.
 	it("sends the same memory block from the first build of a resumed process, before the session exists", async () => {
-		const dir = TempDir.createSync("@memory-snapshot-initial-");
+		const dir = TempDir.createSync("memory-snapshot-initial-");
 		try {
 			const agentDir = dir.join("agent");
 			const cwd = dir.join("project");
@@ -104,7 +104,7 @@ describe("resumed session memory block (issue #15704)", () => {
 
 	// Failure mode: a session moved to another project keeps the old project's memory block.
 	it("does not reuse a recorded snapshot from another memory root", async () => {
-		const dir = TempDir.createSync("@memory-snapshot-root-");
+		const dir = TempDir.createSync("memory-snapshot-root-");
 		try {
 			const agentDir = dir.join("agent");
 			const projectA = dir.join("project-a");
@@ -144,7 +144,7 @@ describe("resumed session memory block (issue #15704)", () => {
 
 	// Failure mode: the startup refresh drops learned lessons when the first build had no session object.
 	it("keeps learned lessons when the startup refresh follows the SDK's first build", async () => {
-		const dir = TempDir.createSync("@memory-snapshot-refresh-");
+		const dir = TempDir.createSync("memory-snapshot-refresh-");
 		try {
 			const agentDir = dir.join("agent");
 			const cwd = dir.join("project");

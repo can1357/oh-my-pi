@@ -18,6 +18,7 @@ describe("idle compaction during Plan Review", () => {
 			settings: Settings.isolated({
 				"startup.quiet": true,
 				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["soft"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": IDLE_TIMEOUT_MS / 1000,
 			}),

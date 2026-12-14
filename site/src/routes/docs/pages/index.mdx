@@ -1,0 +1,55 @@
+---
+group: Get started
+slug: ""
+title: Overview
+lede: Bring a real coding task to your terminal with an agent wired into your editor tools, shell, and models.
+---
+
+omp is a terminal coding agent that runs directly inside your repository. Describe an outcome in plain language and omp searches the codebase, edits files, runs shell commands, queries language servers, drives debuggers, and verifies its changes in a local, resumable session.
+
+## Install in one command
+
+On macOS or Linux:
+
+```sh
+curl -fsSL https://omp.sh/install | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://omp.sh/install.ps1 | iex
+```
+
+Run `omp` inside a project folder to sign in, pick a default model, and start your first session. See [Install & update](/docs/install) for Homebrew, Bun, Nix, mise, and updating, or follow the [Quickstart](/docs/quickstart) for a guided first task.
+
+## Find what you need
+
+| You want to | Start with |
+|---|---|
+| Install, update, or learn how omp fits together | [Install & update](/docs/install), [Quickstart](/docs/quickstart), [How omp works](/docs/how-it-works), [Coming from other agents](/docs/coming-from), [Best practices](/docs/best-practices) |
+| Steer turns, plan changes, run autonomous loops, use Tern, or talk by voice | [Using omp](/docs/using), [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Tern](/docs/tern), [Voice](/docs/voice) |
+| Resume, branch, fork, compact, or keep memory across sessions | [Sessions](/docs/sessions), [Session tree](/docs/session-tree), [Context & compaction](/docs/context), [Memory](/docs/memory) |
+| Connect accounts, assign model roles, tune speed, or run local models | [Providers](/docs/providers), [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), [Custom & local models](/docs/custom-models), [Prewalk](/docs/prewalk) |
+| Read, edit, debug, browse, review code, commit, or work with GitHub and GitLab | [Files & shell](/docs/files), [Editing code](/docs/editing), [Code intelligence & debugging](/docs/code-intelligence), [Web & browser](/docs/web), [Desktop control](/docs/computer), [Code review](/docs/review), [Commits & git](/docs/commit), [GitHub & GitLab](/docs/github) |
+| Delegate to parallel subagents, add a reviewer model, or share a live session | [Subagents](/docs/subagents), [Advisor](/docs/advisor), [Vibe mode](/docs/vibe), [Collab & streaming](/docs/collab) |
+| Control approvals, secrets redaction, data flow, and security scans | [Tool approvals](/docs/approvals), [What leaves your machine](/docs/privacy), [Credentials & secrets](/docs/secrets), [Security scans](/docs/security) |
+| Configure settings, project instructions, skills, templates, stream rules, MCP, plugins, or themes | [Settings](/docs/settings), [Ways to extend omp](/docs/extend), [Context files](/docs/context-files), [Skills](/docs/skills), [Prompt templates & keywords](/docs/prompt-templates), [Stream rules](/docs/ttsr), [MCP servers](/docs/mcp), [Plugins & marketplaces](/docs/plugins), [Themes & status line](/docs/themes) |
+| Write extensions, custom subagents, MCP servers, CI scripts, SDK apps, or editor integrations | [Authoring extensions](/docs/extension-authoring), [Authoring subagents](/docs/subagent-authoring), [Authoring MCP servers](/docs/mcp-authoring), [Headless & CI](/docs/headless), [SDK](/docs/sdk), [RPC](/docs/rpc), [Editors (ACP)](/docs/acp) |
+| Look up flags, slash commands, shortcuts, env vars, tools, session files, or fixes | [CLI reference](/docs/cli), [Slash commands](/docs/slash), [Keybindings](/docs/keybindings), [Environment variables](/docs/env), [Built-in tools](/docs/tools), [Session format](/docs/session-format), [Troubleshooting](/docs/troubleshooting) |
+
+## What sets omp apart
+
+- **IDE capabilities built in:** Alongside file reading, search, editing, and shell execution, omp queries language servers over LSP, attaches debuggers over DAP (`lldb-dap`, `dlv`, `debugpy`, and more), runs persistent Python and JavaScript `eval` cells that can call agent tools directly, and controls browsers or desktop apps.
+- **Provider freedom and model roles:** Connect subscription sign-ins, API keys, gateways, or local models, then assign separate models to roles such as default, fast (`smol`), deep reasoning (`slow`), planning (`plan`), subagents (`task`), commits (`commit`), and live review (`advisor`).
+- **Tree-structured, resumable sessions:** Every turn is saved locally. Resume across projects, rewind or branch with `/tree`, fork into a new terminal pane or isolated worktree (`/wt`), compact long histories, or hand off cleanly to a fresh session.
+- **Parallel subagents and live oversight:** Split independent work across in-process subagents, monitor and steer them in Agent Hub (`Alt+A`), attach a second reviewer model with [Advisor](/docs/advisor), or share a live session with teammates using `/collab`.
+- **Git-aware review and selective commits:** Inspect diffs and stage hunks in `/git`, review local changes or GitHub PRs and GitLab MRs with `/review`, and commit only the edits omp and its subagents made with `/commit`.
+- **On-demand rules and deep extensibility:** Dormant [stream rules](/docs/ttsr) interrupt and correct the model mid-stream only when it drifts. Extend omp with project context files, skills, Jinja prompt templates, MCP servers, plugins, TypeScript extensions, and native surface integration in [Tern](/docs/tern).
+
+## Related
+
+- [Install & update](/docs/install): all install methods, auto-update settings, and terminal requirements.
+- [Quickstart](/docs/quickstart): install omp, sign in, and finish a first coding task.
+- [How omp works](/docs/how-it-works): the full mental model in one page.
+- [Coming from other agents](/docs/coming-from): what omp reads from Claude Code, Codex, OpenCode, and pi.

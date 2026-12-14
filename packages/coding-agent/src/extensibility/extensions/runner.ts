@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -51,6 +52,8 @@ import {
 	dropMalformedContextMessages,
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
+import { startExtensionAgent } from "./agent-run";
+import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -76,6 +79,7 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
+	ContextBreakdown,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
@@ -133,6 +137,7 @@ import type {
 	UserPythonEvent,
 	UserPythonEventResult,
 } from "./types";
+import type { ExtensionUISearchSource } from "./search-select";
 
 import {
 	cfgExtensionAssistantTextRenderers,
@@ -272,6 +277,13 @@ function createHandlerUIContext(
 	const dialogMethods = {
 		select: (title, options, dialogOptions) =>
 			runDialog(() => ui.select(title, options, attachHandlerSignal(dialogOptions, handlerSignal))),
+		// A method call keeps `searchSelect` generic (`.call` would erase its type parameter).
+		searchSelect: ui.searchSelect
+			? <T>(title: string, source: ExtensionUISearchSource<T>, dialogOptions?: ExtensionUIDialogOptions) =>
+					runDialog(async () =>
+						ui.searchSelect?.(title, source, attachHandlerSignal(dialogOptions, handlerSignal)),
+					)
+			: undefined,
 		confirm: (title, message, dialogOptions) =>
 			runDialog(() => ui.confirm(title, message, attachHandlerSignal(dialogOptions, handlerSignal))),
 		input: (title, placeholder, dialogOptions) =>
@@ -320,6 +332,7 @@ function createHandlerUIContext(
 	} satisfies Pick<
 		ExtensionUIContext,
 		| "select"
+		| "searchSelect"
 		| "confirm"
 		| "input"
 		| "askDialog"
@@ -566,6 +579,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		await extensionRunner.closeExtensionAgents();
 	}
 }
 
@@ -639,6 +653,8 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Set by the owning session while its ACP client can answer permission requests. */
+	acpToolApprovals: AcpToolApprovals | undefined;
 	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
@@ -662,10 +678,13 @@ export class ExtensionRunner {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
+	/** Closers of `ctx.startAgent` agents that outlive their turns; run at session shutdown. */
+	#agentTeardowns = new Set<() => Promise<void>>();
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -1069,6 +1088,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#getSkillsFn = contextActions.getSkills;
 		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 
@@ -2158,10 +2178,21 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const jobManager = this.#asyncJobs?.manager;
+		const agentAccess = this.#asyncJobs?.agents;
+		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
+		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
+		const jobHost = jobManager && {
+			manager: jobManager,
+			ownerId: this.agent.id,
+			settings: this.settings,
+			sessionManager: this.sessionManager,
+		};
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
+			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
@@ -2185,8 +2216,9 @@ export class ExtensionRunner {
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
+			// Main-session controls: an advisor's handlers share this runner but must not drive them.
 			get sessionModes() {
-				return getSessionModes();
+				return agent.kind === "sub" ? undefined : getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
 			// Live: the session's list after a reload or re-point.
@@ -2225,6 +2257,24 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
+			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
+			startAgent:
+				jobHost && agentAccess
+					? (spec, run) =>
+							startExtensionAgent(
+								{
+									...jobHost,
+									...agentAccess,
+									cwd: this.cwd,
+									onTeardown: close => {
+										this.#agentTeardowns.add(close);
+										return () => this.#agentTeardowns.delete(close);
+									},
+								},
+								spec,
+								run,
+							)
+					: undefined,
 			localProtocolOptions: this.localProtocolOptions,
 			memory: this.#getMemoryFn?.(),
 			// A getter, not a value: `createHandlerContext` scopes a handler via `Object.create(ctx)`, and
@@ -2271,6 +2321,13 @@ export class ExtensionRunner {
 	 */
 	clearManagedTimers(): void {
 		this.#managedTimers.clearAll();
+	}
+
+	/** Close `ctx.startAgent` agents idle between turns; running ones end with their job at teardown. */
+	async closeExtensionAgents(): Promise<void> {
+		const closers = [...this.#agentTeardowns];
+		this.#agentTeardowns.clear();
+		await Promise.all(closers.map(close => close()));
 	}
 
 	/**
@@ -2483,7 +2540,22 @@ export class ExtensionRunner {
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {
-						result = handlerResult as SessionCompactingResult;
+						const next = handlerResult as SessionCompactingResult;
+						const prior = result as SessionCompactingResult | undefined;
+						// context: concatenated in handler order. prompt: last handler that sets it wins.
+						// preserveData: shallow-merged by key, later handlers win on a colliding key.
+						const context =
+							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
+						const prompt = next.prompt ?? prior?.prompt;
+						result = {
+							...prior,
+							...next,
+							...(context ? { context } : {}),
+							...(prompt !== undefined ? { prompt } : {}),
+							...(prior?.preserveData || next.preserveData
+								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
+								: {}),
+						};
 					}
 
 					if (event.type === "session_stop" && handlerResult) {
@@ -2900,7 +2972,14 @@ export class ExtensionRunner {
 		}
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
-			if (message) setContextHistoryIndex(message, index);
+			if (!message) continue;
+			// `structuredClone` drops symbol-keyed provenance (per-call context, side-request
+			// boundaries); carry the message-level markers over. Block-level ones stay dropped.
+			const source = messages[index]!;
+			if (message !== source) {
+				for (const key of Object.getOwnPropertySymbols(source)) Reflect.set(message, key, Reflect.get(source, key));
+			}
+			setContextHistoryIndex(message, index);
 		}
 
 		for (const ext of this.extensions) {
@@ -2943,7 +3022,8 @@ export class ExtensionRunner {
 			}
 		}
 
-		for (const message of currentMessages) {
+		for (let index = 0; index < currentMessages.length; index++) {
+			const message = currentMessages[index]!;
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
@@ -2952,6 +3032,9 @@ export class ExtensionRunner {
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
 				this.#contextProjections.set(historyMessage, null);
+				// Hand back the original: `structuredClone` drops symbol-keyed provenance (per-call
+				// context, side-turn boundaries), and conversion caches key on message identity.
+				currentMessages[index] = historyMessage;
 				continue;
 			}
 			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {

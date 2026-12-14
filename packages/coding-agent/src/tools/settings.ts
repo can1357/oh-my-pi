@@ -595,7 +595,7 @@ export const cfgTodoReminders = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Todo Reminders",
-		description: "Remind the agent to complete todos before stopping",
+		description: "Remind the agent about open todos before stopping and mid-run; off also disables mid-run nudges",
 	},
 });
 
@@ -626,7 +626,8 @@ export const cfgTodoMidRunNudges = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Mid-Run Todo Nudges",
-		description: "How often a long turn is reminded to update its todo list while it keeps changing things",
+		description:
+			"Requires Todo Reminders. How often a long turn is reminded to update its todo list while it keeps changing things",
 		options: [
 			{ value: "off", label: "Off", description: "Never nudge mid-run" },
 			{
@@ -1285,19 +1286,6 @@ export const cfgAskEnabled = register({
 	},
 });
 
-export const cfgOutEnabled = register({
-	id: "out.enabled",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "Out",
-		description:
-			"Let the agent reply mid-task by writing to out://, shown like a response without ending its turn. Unset: on in the interactive TUI, off in print, RPC, and ACP",
-	},
-});
-
 // Tool execution
 export const cfgToolsIntentTracing = register({
 	id: "tools.intentTracing",
@@ -1346,21 +1334,6 @@ export const cfgToolsMaxTimeout = register({
 	},
 });
 
-// Async jobs. RPC hosts start from the neutral background-job defaults (`protocolDefault`), as do the
-// bash/eval auto-background settings.
-export const cfgAsyncEnabled = register({
-	id: "async.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Async Execution",
-		description: "Enable async bash commands and background task execution",
-	},
-});
-
 export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],
@@ -1370,7 +1343,7 @@ export const cfgAsyncMaxJobs = register({
 
 // Print mode waits for the run's background jobs by default: each job's async-result wakes the
 // same session, as the TUI does, and `-p` exits once nothing can resume the run. Turning it off
-// makes `-p` single-shot again: it disposes after the last prompt, cancelling running jobs
+// makes `-p` single-shot again: it disposes after the last prompt
 // (issues #10363, #20971).
 export const cfgAsyncPrintWake = register({
 	id: "async.printWake",
@@ -1381,7 +1354,7 @@ export const cfgAsyncPrintWake = register({
 		group: "Execution",
 		label: "Wake Print Mode on Job Results",
 		description:
-			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs, and slow bash/eval calls are not auto-backgrounded",
+			"In print mode (-p, --mode json), keep running after the last prompt for managed job results and wake the session to handle them. Shell children left running with & do not hold the final answer. Off: print mode exits after its prompts, and slow bash/eval calls stay in the foreground",
 	},
 });
 
@@ -1570,7 +1543,6 @@ export const cfgBuiltinToolGates = combine({
 	ask: cfgAskEnabled,
 	astEdit: cfgAstEditEnabled,
 	astGrep: cfgAstGrepEnabled,
-	async: cfgAsyncEnabled,
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,

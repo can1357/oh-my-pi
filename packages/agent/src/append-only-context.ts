@@ -14,13 +14,11 @@
  *    message delta is a cache miss each turn.
  */
 
-import type { AgentTool } from "./types";
 import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { normalizeTools } from "./agent-loop";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
-import { messageEstimateVersion } from "./compaction/message-cache";
-import type { AgentContext, AgentMessage } from "./types";
+import type { AgentContext, AgentTool } from "./types";
 
 // ---------------------------------------------------------------------------
 // StablePrefix (formerly ImmutablePrefix)
@@ -35,7 +33,9 @@ import type { AgentContext, AgentMessage } from "./types";
  * `examples` contribute by reference: both are treated as immutable config
  * (a registry swap replaces the object), matching how the snapshot consumes
  * them. `intent` functions are compared by reference — same closure means
- * same mode resolution.
+ * same mode resolution. `deferLoading` and `native` change the request shape
+ * without touching name, description, or schema, so they key the fast path
+ * by value.
  */
 function toolKeyForPrefix(tool: AgentTool): string {
 	const params = toolWireSchema(tool);
@@ -47,6 +47,8 @@ function toolKeyForPrefix(tool: AgentTool): string {
 		tool.name ?? "",
 		tool.description ?? "",
 		String(tool.strict ?? ""),
+		String(tool.deferLoading ?? ""),
+		tool.native ? JSON.stringify(tool.native) : "",
 		tool.customWireName ?? "",
 		typeof tool.intent === "function" ? `fn:${objectId(tool.intent)}` : `mode:${tool.intent ?? "require"}`,
 		objectId(params),
@@ -89,6 +91,8 @@ export interface BuildOptions {
 	pruneToolDescriptions?: boolean;
 	/** A fork's owner-worded descriptions (must match normalizeTools). */
 	inheritedToolDescriptions?: InheritedToolDescriptions;
+	/** Keep native `video_read` tools only when the active model supports them (must match normalizeTools). */
+	supportsVideoRead?: boolean;
 }
 
 /**
@@ -158,7 +162,7 @@ export class StablePrefix {
 		}
 		const snapshot = takeSnapshot(context, options);
 		this.#recordFastPathKey(context, options, toolKeys);
-		if (prev && prev.fingerprint === snapshot.fingerprint) {
+		if (prev && prev.fingerprint === snapshot.fingerprint && Bun.deepEquals(prev, snapshot, true)) {
 			// Identity changed but bytes did not (e.g. equivalent rebuild):
 			// keep serving the cached snapshot so downstream memo identity
 			// (stamp-keyed schema caches) stays stable.
@@ -312,34 +316,6 @@ export class AppendOnlyContextManager {
 	readonly log = new AppendOnlyLog();
 	/** How many normalized messages were synced into the log as of the last sync. */
 	#lastSyncCount = 0;
-	/**
-	 * Per-message digests of the synced log. Lets a deep or tail rewrite
-	 * (per-turn pruning, image strip, transformContext re-render) preserve
-	 * the byte-stable prefix instead of re-sending the entire conversation
-	 * — keeps the provider's prompt-cache hit rate up to the divergence
-	 * point on every subsequent turn.
-	 */
-	#messageDigests: number[] = [];
-	/**
-	 * Digests memoized by message object identity, validated by the message's
-	 * estimate version ({@link messageEstimateVersion}). Synced message objects
-	 * are stable between calls: converted fragments are cached per session
-	 * message identity and handed back unchanged on every call, so an unchanged
-	 * history re-hits this memo instead of re-serializing every previously-
-	 * synced message on each LLM call.
-	 *
-	 * Owner-side rewrites (prune/shake/strip-images) mutate messages IN PLACE
-	 * under stable identity — for assistant pass-through fragments the log
-	 * aliases the very object being mutated — so a bare identity memo would
-	 * serve pre-mutation bytes forever. Those owners MUST call
-	 * `invalidateMessageCache`, which bumps the symbol-keyed version tag
-	 * this memo validates before every hit; a version mismatch recomputes from
-	 * actual bytes and the sync diverges exactly as if a fresh object had
-	 * arrived. Mutating a synced message without that bump violates the
-	 * cache-coherence contract shared with the tokenizer and convert caches
-	 * (see `compaction/message-cache.ts`) and is unsupported.
-	 */
-	#digestMemo = new WeakMap<object, { version: number; digest: number }>();
 
 	build(context: AgentContext, options: BuildOptions): Context {
 		this.prefix.build(context, options);
@@ -371,7 +347,6 @@ export class AppendOnlyContextManager {
 		if (normalizedMessages.length < this.#lastSyncCount) {
 			this.log.clear();
 			this.#lastSyncCount = 0;
-			this.#messageDigests = [];
 		}
 
 		// In-place rewrite: trim the log down to the longest byte-stable prefix
@@ -380,19 +355,16 @@ export class AppendOnlyContextManager {
 		// (advisor reset) can leave the sync cursor ahead of the physical log.
 		// Anything past that point will be re-appended below with the new bytes.
 		if (this.#lastSyncCount > 0) {
-			const stableCount = Math.min(this.#longestStablePrefix(normalizedMessages), this.log.length);
+			const stableCount = this.#longestStablePrefix(normalizedMessages);
 			if (stableCount < this.#lastSyncCount) {
 				this.log.truncate(stableCount);
 				this.#lastSyncCount = stableCount;
-				this.#messageDigests.length = stableCount;
 			}
 		}
 
 		// Append the diverged tail (or the full delta on a normal turn).
 		for (let i = this.#lastSyncCount; i < normalizedMessages.length; i++) {
-			const msg = normalizedMessages[i];
-			this.log.append(msg);
-			this.#messageDigests.push(this.#messageDigest(msg));
+			this.log.append(normalizedMessages[i]);
 		}
 		this.#lastSyncCount = normalizedMessages.length;
 	}
@@ -402,14 +374,12 @@ export class AppendOnlyContextManager {
 		this.prefix.invalidate();
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
 	}
 
 	/** Reset the sync cursor AND clear the log. */
 	resetSyncCursor(): void {
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
 	}
 
 	appendMessage(message: any): void {
@@ -428,51 +398,23 @@ export class AppendOnlyContextManager {
 		this.prefix.invalidate();
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
 		this.prefix.build(context, options);
 	}
 
-	/** Index of the first message whose serialized bytes differ from the
-	 * previously-synced log; equals `min(lastSyncCount, normalizedMessages.length)`
+	/** Index of the first message that is not deep-equal to its previously-synced
+	 * log entry; equals `min(lastSyncCount, normalizedMessages.length, log.length)`
 	 * when nothing diverged. */
 	#longestStablePrefix(normalizedMessages: readonly unknown[]): number {
-		const bound = Math.min(this.#lastSyncCount, normalizedMessages.length);
+		const entries = this.log.entries();
+		const bound = Math.min(this.#lastSyncCount, normalizedMessages.length, entries.length);
 		for (let i = 0; i < bound; i++) {
-			if (this.#messageDigest(normalizedMessages[i]) !== this.#messageDigests[i]) {
+			// The log holds the actual message object, so an in-place change is already
+			// reflected there. For a replacement, compare content, not a lossy hash.
+			if (entries[i] !== normalizedMessages[i] && !Bun.deepEquals(entries[i], normalizedMessages[i], true)) {
 				return i;
 			}
 		}
 		return bound;
-	}
-
-	/** Deterministic digest over every field the provider may serialize — role,
-	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
-	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), and assistant `id` — so an in-place rewrite
-	 * of *any* of these fields is visible to {@link #longestStablePrefix}. */
-	#messageDigest(msg: unknown): number {
-		if (!msg || typeof msg !== "object") return 0;
-		const m = msg as Record<string, unknown>;
-		const version = messageEstimateVersion(msg as AgentMessage);
-		const cached = this.#digestMemo.get(m);
-		if (cached !== undefined && cached.version === version) return cached.digest;
-		const payload = JSON.stringify({
-			r: m.role ?? null,
-			c: m.content ?? null,
-			pp: m.providerPayload ?? null,
-			tc: m.toolCalls ?? m.tool_calls ?? null,
-			tcid: m.toolCallId ?? m.tool_call_id ?? null,
-			tn: m.toolName ?? m.name ?? null,
-			err: m.isError ?? null,
-			id: m.id ?? null,
-		});
-		let hash = 0;
-		for (let j = 0; j < payload.length; j++) {
-			hash = ((hash << 5) - hash + payload.charCodeAt(j)) | 0;
-		}
-		const hash32 = hash >>> 0;
-		this.#digestMemo.set(m, { version, digest: hash32 });
-		return hash32;
 	}
 }
 
@@ -497,6 +439,7 @@ function normalizeWireTools(tools: AgentContext["tools"], options: BuildOptions)
 			intentDescription: options.intentDescription,
 			pruneDescriptions: options.pruneToolDescriptions,
 			inheritedDescriptions: options.inheritedToolDescriptions,
+			supportsVideoRead: options.supportsVideoRead,
 		}) ?? []
 	);
 }
@@ -508,6 +451,8 @@ function wireToolFields(t: Tool) {
 		d: t.description,
 		p: t.parameters,
 		s: t.strict,
+		dl: t.deferLoading,
+		nt: t.native,
 		cf: t.customFormat,
 		cw: t.customWireName,
 	};
@@ -517,7 +462,8 @@ function wireToolFields(t: Tool) {
  * Fingerprint of the tool specs a request built with `options` sends: the
  * tools half of the prefix fingerprint, for a caller that compares tool sets
  * across requests. A same-name tool whose description, schema, examples,
- * `strict`, `customFormat` or `customWireName` changed makes another one.
+ * `strict`, `deferLoading`, `native`, `customFormat` or `customWireName`
+ * changed makes another one.
  */
 export function wireToolsFingerprint(tools: AgentContext["tools"], options: BuildOptions): string {
 	return hashPayload(JSON.stringify(normalizeWireTools(tools, options).map(wireToolFields)));

@@ -34,7 +34,7 @@ case " $* " in
 		esac
 		echo "Master running" >&2
 		exit 0 ;;
-	*" -O exit "*) if [ "\${!#}" = idle-host ]; then rm -f "__USER_MASTER__"; fi; exit 0 ;;
+	*" -O exit "*|*" -O stop "*) if [ "\${!#}" = idle-host ]; then rm -f "__USER_MASTER__"; fi; exit 0 ;;
 	*" -M "*)
 		case " $* " in *" idle-host "*) exit 0 ;; esac
 		echo "Permission denied (keyboard-interactive)." >&2; exit 255 ;;
@@ -48,7 +48,7 @@ async function callsFor(destination: string): Promise<string[]> {
 }
 
 beforeAll(async () => {
-	binDir = TempDir.createSync("@omp-ssh-control-path-");
+	binDir = TempDir.createSync("omp-ssh-control-path-");
 	fakeSsh = binDir.join("ssh");
 	logPath = binDir.join("calls.log");
 	userMaster = binDir.join("user-master");
@@ -85,7 +85,7 @@ describe.skipIf(process.platform === "win32")("ssh_config ControlPath (#15974)",
 
 			const calls = await callsFor(destination);
 			expect(calls.some(call => call.includes("-O check") && !call.includes("ControlPath="))).toBe(true);
-			expect(calls.some(call => call.startsWith("-M ") || call.includes("-O exit"))).toBe(false);
+			expect(calls.some(call => call.startsWith("-M ") || /-O (?:stop|exit)\b/.test(call))).toBe(false);
 			expect(args.some(arg => arg.startsWith("ControlPath=") || arg.startsWith("ControlPersist="))).toBe(false);
 			expect(args).toContain("BatchMode=yes");
 		},
