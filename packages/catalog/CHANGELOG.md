@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Hopscotch provider, an OpenAI-compatible gateway whose live roster lists `<serving-provider>/<model>` ids. Sign in with `/login hopscotch` or set `HOPSCOTCH_API_KEY`.
+
 ### Changed
 
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again

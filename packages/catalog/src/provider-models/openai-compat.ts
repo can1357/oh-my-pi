@@ -5802,6 +5802,26 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** Hopscotch: authoritative `/models` roster of `<serving-provider>/<model>` ids. */
+export function hopscotchModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	// The serving-provider prefix (`google-aistudio`, `z-ai`, ...) is not an omp
+	// provider id, so the model part after the first `/` names the reference.
+	const resolveBareReference = createReferenceResolver<"openai-completions">(new Map());
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "hopscotch",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("hopscotch")!,
+		config,
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		mapModel: (entry, defaults, reference) => {
+			const slash = defaults.id.indexOf("/");
+			const prefixed = slash > 0 ? resolveBareReference(defaults.id.slice(slash + 1)) : undefined;
+			return mapWithBundledReference(entry, defaults, reference ?? prefixed);
+		},
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
