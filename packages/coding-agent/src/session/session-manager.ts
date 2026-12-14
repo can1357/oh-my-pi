@@ -2225,11 +2225,29 @@ export class SessionManager {
 		const reason = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
 		const target = reason ? this.#moveOffSessionFile(reason) : sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		let ownershipRefused = false;
+		const guardedCommit = () => {
+			if (commitGuard && !commitGuard()) return false;
+			if (sessionFile === this.#sessionFile && this.#continuationReason()) {
+				ownershipRefused = true;
+				return false;
+			}
+			return true;
+		};
+		const options = { expectedSize: this.#expectedDiskSize, commitGuard: guardedCommit };
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
+			if (ownershipRefused) {
+				// Ownership moved to a peer while this body staged: retry so the
+				// start-of-publish continuation check moves the repair off the
+				// peer-owned journal instead of overwriting it.
+				if (recoveries < MAX_WRITE_CONFLICT_RECOVERIES) {
+					return this.#publishAuthoritativeBody(sessionFile, operationError, commitGuard, recoveries + 1);
+				}
+				throw new Error("Session ownership was lost during authoritative repair.");
+			}
 		} catch (error) {
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);

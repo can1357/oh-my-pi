@@ -685,4 +685,42 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it("does not let an authoritative repair overwrite a peer journal claimed during the repair", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-authoritative-fence-");
+		const storage = new GatedAtomicStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "zzzzzz";
+
+			const gate = Promise.withResolvers<void>();
+			storage.gate = gate.promise;
+			storage.entered = Promise.withResolvers<void>();
+			const repairing = manager.recoverPersistenceFromCurrentState();
+			await storage.entered.promise;
+			const peer = await daemon.restart();
+			expect(
+				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
+			).toBe(true);
+			const original = await Bun.file(file).text();
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			new FileSessionStorage().writeTextSync(file, peerBody);
+			gate.resolve();
+			await repairing;
+
+			storage.gate = undefined;
+			// The peer-owned original journal keeps the peer rewrite; the repair
+			// lands in a lease-lost sibling instead of overwriting it.
+			expect(await Bun.file(file).text()).toContain("befoxe");
+			const files = storage.listFilesSync(dir.path(), "*.jsonl");
+			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
+			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
 });
