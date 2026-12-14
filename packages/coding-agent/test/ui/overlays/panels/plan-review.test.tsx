@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { describe, expect, it } from "bun:test";
 import type { UiEvent } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { PlanReview } from "../../../../src/ui/overlays/panels/plan-review";
@@ -204,4 +205,32 @@ panelSuite({
 			},
 		};
 	},
+});
+
+describe("PlanReviewModel.setChoices", () => {
+	it("keeps Save selected in design mode when prewalk is inserted at index 0", () => {
+		const env = corpusEnvironment("dark");
+		const noop = () => {};
+		const initialChoices: PlanReviewOverlayChoice[] = [
+			{ id: "keep", label: "Approve and keep context" },
+			{ id: "compact", label: "Approve and compact context" },
+			{ id: "execute", label: "Approve and execute" },
+		];
+		const model = new PlanReviewModel(
+			PLAN,
+			{ options: initialChoices, refine: { id: "refine", label: "Refine plan" } },
+			{ onPick: noop, onCancel: noop, onSave: noop },
+			{ theme: env.theme, size: () => ({ columns: 100, rows: 30 }) },
+		);
+		const saveIndex = model.entries().findIndex(entry => entry.kind === "save");
+		expect(saveIndex).toBeGreaterThanOrEqual(0);
+		model.selected = saveIndex;
+		model.hovered = saveIndex;
+
+		model.setChoices([{ id: "prewalk", label: "Approve and prewalk" }, ...initialChoices]);
+
+		const nextEntries = model.entries();
+		expect(nextEntries[model.selected]?.kind).toBe("save");
+		expect(model.hovered).toBeUndefined();
+	});
 });

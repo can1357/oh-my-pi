@@ -84,3 +84,13 @@ describe("status line model segment", () => {
 		});
 	});
 });
+
+describe("status line mode segment", () => {
+	it("renders Design when plan is true and planStyle is design", () => {
+		const settings = effectiveStatusSettings({ preset: "custom", sessionAccent: false });
+		const label = segmentView("mode", { ...corpusStatusFacts(), plan: true, planStyle: "design" }, settings)
+			?.spans.map(part => part.t)
+			.join("");
+		expect(label).toBe("Design");
+	});
+});
