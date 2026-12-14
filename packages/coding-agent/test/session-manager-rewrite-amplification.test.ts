@@ -123,6 +123,34 @@ describe("session rewrite amplification", () => {
 		}
 	});
 
+	it("does not join a queued rewrite that flushSync superseded", async () => {
+		storage.publishes = 0;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		storage.parkNextAtomic = { started, release };
+		const first = manager.rewriteEntries();
+		await started.promise;
+		const second = manager.rewriteEntries();
+		manager.appendCustomEntry("during_first", { note: "during-first" });
+		manager.flushSync();
+		const entry = manager.getEntries().find(e => e.type === "custom");
+		if (entry?.type !== "custom") throw new Error("seed custom entry missing");
+		entry.data = { index: -1, note: "after-supersede" };
+		const third = manager.rewriteEntries();
+		release.resolve();
+		await Promise.all([first, second, third]);
+
+		const reopened = await SessionManager.open(manager.getSessionFile()!, tempDir.path(), storage);
+		try {
+			const notes = reopened
+				.getEntries()
+				.flatMap(e => (e.type === "custom" ? [(e.data as { note?: string })?.note] : []));
+			expect(notes).toContain("after-supersede");
+		} finally {
+			await reopened.close();
+		}
+	});
+
 	it("does not leave a failed queued rewrite for later rewrites to join", async () => {
 		storage.publishes = 0;
 		const started = Promise.withResolvers<void>();
