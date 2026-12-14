@@ -236,6 +236,7 @@ type PromptTurnState = {
 	 * "turn in flight" predicate (`isPromptTurnInFlight`) every consumer gates on.
 	 */
 	cleanup: Promise<void> | undefined;
+	publishedToolCalls: Map<string, { name: string; delivered: Promise<boolean> }>;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
@@ -1337,6 +1338,7 @@ export class AcpAgent implements Agent {
 					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
 					cleanup: undefined,
+					publishedToolCalls: new Map(),
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
@@ -2068,6 +2070,12 @@ export class AcpAgent implements Agent {
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
 			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
+			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
+				const entry = record.promptTurn?.publishedToolCalls.get(toolCallId);
+				return entry && (entry.name === toolName || entry.name === customWireName || entry.name === emittedName)
+					? entry.delivered
+					: false;
+			},
 			get deferAgentInitiatedTurns() {
 				const promptTurn = record.promptTurn;
 				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
@@ -2261,6 +2269,11 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
+		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
+		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+			promptTurn.publishedToolCalls.delete(event.toolCallId);
+		}
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}
@@ -2296,6 +2309,20 @@ export class AcpAgent implements Agent {
 				record.openToolCallIds.delete(notification.update.toolCallId);
 			}
 			const delivery = this.#connection.sessionUpdate(notification);
+			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
+				const calls = promptTurn.publishedToolCalls;
+				if (calls.size >= 4096) {
+					const oldest = calls.keys().next().value;
+					if (oldest !== undefined) calls.delete(oldest);
+				}
+				calls.set(event.toolCallId, {
+					name: event.toolName,
+					delivered: delivery.then(
+						() => true,
+						() => false,
+					),
+				});
+			}
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
 				// client — a failed delivery keeps the agent_end fallback armed.

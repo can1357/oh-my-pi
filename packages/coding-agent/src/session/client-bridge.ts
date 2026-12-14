@@ -22,11 +22,12 @@ export interface ClientBridgeCapabilities {
 
 export interface ClientBridgePermissionToolCall {
 	toolCallId: string;
-	toolName: string;
-	title: string;
+	toolName?: string;
+	title?: string;
 	kind?: string;
 	status?: "pending" | "in_progress" | "completed" | "failed";
 	rawInput?: unknown;
+	_meta?: Record<string, unknown> | null;
 	content?: unknown[];
 	locations?: { path: string; line?: number }[];
 }
@@ -74,6 +75,15 @@ export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
+	/** Whether this tool call start was delivered to the ACP client in the current turn. */
+	isToolCallPublished?(
+		toolCallId: string,
+		toolName: string,
+		customWireName?: string,
+		emittedName?: string,
+	): boolean | Promise<boolean>;
+	/** Finish a permission-only tool call without exposing tool output. */
+	finishPermissionToolCall?(toolCallId: string, status: "completed" | "failed"): Promise<void>;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
 	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
@@ -87,5 +97,7 @@ export interface ClientBridge {
 		 * dialog and resolve cancelled instead of waiting behind the steer.
 		 */
 		steeringSignal?: AbortSignal,
+		/** Called only after the permission request is opened on the wire. */
+		onRequestOpened?: () => void,
 	): Promise<ClientBridgePermissionOutcome>;
 }
