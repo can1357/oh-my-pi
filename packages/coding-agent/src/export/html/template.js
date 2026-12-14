@@ -310,8 +310,10 @@
       }
 
       function assistantUsageIsBilled(usage) {
+        const orchestration = usage && usage.orchestration;
         return usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 ||
-          usage.cacheWrite > 0 || usage.premiumRequests > 0);
+          usage.cacheWrite > 0 || usage.premiumRequests > 0 ||
+          (orchestration && (orchestration.input > 0 || orchestration.output > 0 || orchestration.cacheRead > 0)));
       }
 
       function assistantAttemptLabel(msg) {
