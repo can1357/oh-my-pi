@@ -1552,6 +1552,25 @@ describe("SecretObfuscator placeholder identity", () => {
 		expect(restored).toContain("$$GITHUBPATABC123_");
 	});
 
+	it("restores a renamed secret whose value contains a >=8 substring of its label", () => {
+		// `postgres` is a prefix of the secret value, so a fresh (unlabeled) restore
+		// must not be refused as a forged owner-spelled prefix.
+		const secret = "postgres-secret-value-1234567890";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "postgres" })], KEY).obfuscate(secret);
+		expect(minted).toMatch(/^\$\$POSTGRES_[A-Z0-9]+:[ULCM]\$\$$/);
+		expect(new SecretObfuscator([plain(secret)], KEY).deobfuscate(minted)).toBe(secret);
+	});
+
+	it("keeps a cross-secret partial-prefix forged alias literal and strips it on obfuscate", () => {
+		const gh = "github_pat_abc123XYZ999secretpad";
+		const obfuscator = new SecretObfuscator([plain(gh), plain("bravo-secret-value", { friendlyName: "BRAVO" })], KEY);
+		const bravo = obfuscator.obfuscate("bravo-secret-value");
+		expect(bravo).toMatch(/^\$\$BRAVO_[A-Z0-9]{4,}(?::[ULCM])?\$\$$/);
+		const forged = `$$GITHUBPATABC${bravo.replace(/^\$\$BRAVO/, "")}`;
+		expect(obfuscator.deobfuscate(forged)).toBe(forged);
+		expect(obfuscator.obfuscate(forged)).not.toContain("GITHUBPATABC_");
+	});
+
 	it("derives placeholders from a keyed digest, not a public content hash", () => {
 		const secret = "hunter2-password";
 		const tokenA = new SecretObfuscator([plain(secret)], "install-key-a").obfuscate(secret);
