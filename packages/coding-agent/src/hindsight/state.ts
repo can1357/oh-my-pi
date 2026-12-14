@@ -129,7 +129,9 @@ export interface HindsightSessionStateOptions {
  * transcript as one item and already runs `async: true` server-side. Their
  * session-end `remaining` run is the exception: the payload is persisted here
  * before the direct send, so a shutdown deadline can abort the send without
- * losing the turns.
+ * losing the turns. In `last-turn` mode that covers the windows the run reached:
+ * turns after an unfinished window it could not resend stay in the session file
+ * for the session's next retain.
  */
 export class HindsightRetainQueue {
 	readonly #state: HindsightSessionState;
@@ -681,7 +683,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * `remaining`: retains once this process added a user turn since then. In `last-turn`
 	 * mode either sends what no earlier retain sent ({@link #retainSinceMarker}).
 	 * A `remaining` run persists its payload to the outbox before sending, so an abort only
-	 * stops the direct send: the turns are delivered from the outbox on the next start.
+	 * stops the direct send: the turns are delivered from the outbox on the next start. In
+	 * `last-turn` mode that covers the windows the run reached; turns after an unfinished
+	 * window it could not resend stay in the session file for the session's next retain.
 	 */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
 		if (!this.config.autoRetain) return;
@@ -749,6 +753,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * reaches the bank and a longer one loses its last turns. Honors `autoRetain`; subagent
 	 * aliases, which never auto-retain, do nothing. Aborting `signal` cancels the retain,
 	 * also mid-request; the turns are already in the outbox and the next start sends them.
+	 * In `last-turn` mode that holds for the windows the run reached; turns after an
+	 * unfinished window it could not resend stay in the session file for its next retain.
 	 */
 	retainRemainingTurns(signal?: AbortSignal): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
