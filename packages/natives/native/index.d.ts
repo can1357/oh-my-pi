@@ -4624,6 +4624,11 @@ export interface ShellExecuteOptions {
   env?: Record<string, string>
   /** Environment variables to apply once per session. */
   sessionEnv?: Record<string, string>
+  /**
+   * Start the session with an empty environment instead of inheriting the
+   * host process environment; only `sessionEnv` is applied.
+   */
+  clearEnv?: boolean
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
   /** Optional snapshot file to source on session creation. */
@@ -5026,6 +5031,11 @@ export interface ShellJobInfo {
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
   sessionEnv?: Record<string, string>
+  /**
+   * Start the session with an empty environment instead of inheriting the
+   * host process environment; only `sessionEnv` is applied.
+   */
+  clearEnv?: boolean
   /** Optional snapshot file to source on session creation. */
   snapshotPath?: string
   /** Optional per-command output minimizer configuration. */

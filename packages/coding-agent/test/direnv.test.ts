@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { applyDirenvPreflight, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { clearDirenvCachesForTests, findEnvrc, loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { filterShellEnv } from "@oh-my-pi/pi-coding-agent/exec/env-policy";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
@@ -34,6 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const [key, value] of savedEnv) {
 		if (value === undefined) delete Bun.env[key];
 		else Bun.env[key] = value;
@@ -412,6 +414,34 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		});
 		expect(result.output).toContain("rc=1");
 		expect(result.output).not.toContain("leaked");
+	});
+});
+
+describe("loadDirenvEnv with a bash.envPolicy base environment", () => {
+	/** The live host environment as a plain record, the input `bash.envPolicy` filters. */
+	function hostEnv(): Record<string, string> {
+		const env: Record<string, string> = {};
+		for (const [key, value] of Object.entries(Bun.env)) if (value !== undefined) env[key] = value;
+		return env;
+	}
+
+	it("keeps loading under inherit: 'core' when DIRENV_CONFIG points at a custom direnv config", async () => {
+		const configDir = path.join(tmp(), "direnv-config");
+		setEnv("DIRENV_CONFIG", configDir);
+		const root = tmp();
+		await allowedEnvrc(root, "export PI_DIRENV_CORE_POLICY=loaded\n");
+		const base = filterShellEnv(hostEnv(), { inherit: "core" });
+		expect(base.DIRENV_CONFIG).toBe(configDir);
+		expect((await loadDirenvEnv(root, { baseEnv: base }))?.set.PI_DIRENV_CORE_POLICY).toBe("loaded");
+	});
+
+	it("logs the trust root a policy changes and refuses to auto-load against it", async () => {
+		const root = tmp();
+		await allowedEnvrc(root, "export PI_DIRENV_SPOOFED_ROOT=loaded\n");
+		const debug = vi.spyOn(logger, "debug");
+		const base = { ...hostEnv(), HOME: path.join(root, "fake-home") };
+		expect(await loadDirenvEnv(root, { baseEnv: base })).toBeNull();
+		expect(debug).toHaveBeenCalledWith(expect.stringContaining("trust root"), { variable: "HOME", cwd: root });
 	});
 });
 
