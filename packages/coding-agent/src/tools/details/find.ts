@@ -35,7 +35,7 @@ export interface FindLexicalMatch {
 /**
  * How much of a search the judge actually covered. `unavailable`: every judge
  * request failed, so an empty result is not evidence of absence. `partial`:
- * some requests failed, or the call's deadline cut verification short.
+ * some requests failed, or a time limit interrupted scanning or judging.
  * `complete`: none failed (or none were needed).
  */
 export type FindCoverage = "complete" | "partial" | "unavailable";
@@ -81,7 +81,7 @@ export interface FindToolDetails {
 	/** Verified-passage probability at or above which a file is a hit. */
 	threshold: number;
 	hits: FindHit[];
-	/** Literal keyword lines from the already-read files, present when every judge request failed. */
+	/** Literal keyword lines when every judge failed or the deadline left no verified hits. */
 	lexicalFallback?: FindLexicalMatch[];
 	coverage: FindCoverage;
 	stats: FindStats;

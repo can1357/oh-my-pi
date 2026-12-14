@@ -12,6 +12,8 @@ import type {
 	ExtensionComposerVimState,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
+	ExtensionUISearchPage,
+	ExtensionUISearchSource,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
@@ -932,5 +934,83 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes).toEqual([blocked("permission", "Your agent wants to change tui.theme")]);
 		h.press("escape");
 		expect(await answer).toBeUndefined();
+	});
+});
+
+describe("ExtensionUiController search selector", () => {
+	it("lists the source's results for the typed query as returned, drops a superseded one, and pages on demand", async () => {
+		const h = makeHarness();
+		const calls: {
+			query: string;
+			cursor: string | undefined;
+			signal: AbortSignal;
+			resolve(page: ExtensionUISearchPage<number>): void;
+		}[] = [];
+		const source: ExtensionUISearchSource<number> = {
+			noun: "changes",
+			minQueryLength: 2,
+			debounceMs: 0,
+			search: (query, cursor, signal) => {
+				const { promise, resolve } = Promise.withResolvers<ExtensionUISearchPage<number>>();
+				calls.push({ query, cursor, signal, resolve });
+				return promise;
+			},
+		};
+		const picked = h.controller.showSearchSelector("Open changes", source);
+		calls[0]!.resolve({ items: [{ label: "Alpha", value: 1 }] });
+		await flushMicrotasks();
+		expect(h.screen()).toContain("Alpha");
+
+		// One character is below the minimum and sends nothing; each longer edit supersedes the last.
+		h.term.type("abc");
+		expect(calls.map(call => call.query)).toEqual(["", "ab", "abc"]);
+		expect(calls[1]!.signal.aborted).toBe(true);
+		expect(h.screen()).toContain("Searching changes…");
+		calls[1]!.resolve({ items: [{ label: "Stale", value: 9 }] });
+		// The source decides what matches: its results show even though they do not contain the text.
+		calls[2]!.resolve({ items: [{ label: "Zeta", value: 2 }], next: "2" });
+		await flushMicrotasks();
+		const results = h.screen();
+		expect(results).toContain("Zeta");
+		expect(results).toContain("Load more…");
+		expect(results).not.toContain("Stale");
+		expect(results).not.toContain("Alpha");
+
+		h.press("down", "enter");
+		expect(calls[3]).toMatchObject({ query: "abc", cursor: "2" });
+		calls[3]!.resolve({ items: [{ label: "Omega", value: 3 }] });
+		await flushMicrotasks();
+		const paged = h.screen();
+		expect(paged).toContain("Zeta");
+		expect(paged).toContain("Omega");
+		expect(paged).not.toContain("Load more…");
+
+		h.press("enter");
+		expect(await picked).toBe(3);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("shows a failed search in the list and retries it on the next edit", async () => {
+		const h = makeHarness();
+		let fail = true;
+		const source: ExtensionUISearchSource<string> = {
+			debounceMs: 0,
+			search: async query => {
+				if (query && fail) throw new Error("gh: rate\nlimited");
+				return { items: [{ label: query ? `hit ${query}` : "first", value: query }] };
+			},
+		};
+		const picked = h.controller.showSearchSelector("Search", source);
+		await flushMicrotasks();
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("gh: rate limited");
+		fail = false;
+		h.press("backspace");
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("hit x");
+		h.press("enter");
+		expect(await picked).toBe("x");
 	});
 });

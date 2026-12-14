@@ -822,8 +822,16 @@ impl Vproc {
 		})
 	}
 
-	pub const fn has_work(&self) -> bool {
+	/// Code left to run: a run or a frame.
+	pub const fn has_code(&self) -> bool {
 		!self.runs.is_empty() || !self.frames.is_empty()
+	}
+
+	/// Code or queued output left to settle. A fatal error can unwind every
+	/// frame while its diagnostic still waits for a writable descriptor, so
+	/// the vproc must keep getting turns until that output is out.
+	pub const fn has_work(&self) -> bool {
+		self.has_code() || !self.out.is_empty()
 	}
 
 	/// Bash defers trapped signals while waiting for a foreground command.

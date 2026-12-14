@@ -826,3 +826,17 @@ export function resolveCacheRetention(
 	if (env === "long" || env === "short" || env === "none") return env;
 	return fallback;
 }
+
+/**
+ * Session a side request routes under so it reaches the worker holding its
+ * parent conversation's prompt cache. Undefined when the request routes under
+ * its own session: no parent, or caching disabled (nothing to reuse, so the
+ * request stays isolated from the parent's route).
+ */
+export function resolveCacheAffinitySessionId(
+	options: { parentSessionId?: string; cacheRetention?: CacheRetention } | undefined,
+): string | undefined {
+	const parentSessionId = options?.parentSessionId;
+	if (!parentSessionId || resolveCacheRetention(options.cacheRetention) === "none") return undefined;
+	return parentSessionId;
+}
