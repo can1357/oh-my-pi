@@ -8,10 +8,12 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	type JobsPanelDetail,
 	JobsPanel,
+	type JobsPanelJob,
 	type JobsPanelSnapshot,
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
 import type { JobWidgetView } from "../../../../src/tools/details/job-widget";
+import type { ShellStream } from "../../../../src/tools/shell-steps";
 import { type Driver, keyFromRaw, nodeAtKeypath, pickerSuite } from "./harness";
 
 // The capture's own clock (its cases ran in order: `jobs` moved it 1.5s for the rest).
@@ -201,6 +203,70 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
 		bubbleKey([root], keyFromRaw("x"));
 		expect(cancelled).toEqual(["main"]);
+	});
+});
+
+test("follows the log a running command redirects into until its own output takes over or the user picks it", () => {
+	createRoot(dispose => {
+		try {
+			const clock = signal(NOW);
+			let own = { text: "", modified: undefined as number | undefined };
+			let logModified = NOW - 100;
+			const job: JobsPanelJob = {
+				id: "e2e",
+				type: "bash",
+				status: "running",
+				label: "just e2e >/tmp/e2e.log 2>&1",
+				startTime: NOW - 5_000,
+			};
+			const log = (): ShellStream => ({
+				id: "file:1",
+				kind: "file",
+				producer: "just e2e >/tmp/e2e.log 2>&1",
+				consumer: "/tmp/e2e.log",
+				node: "1:0:15",
+				bytes: 14,
+				open: true,
+				modified: logModified,
+				tail: () => "e2e: 3 passed\n",
+			});
+			const source: JobsPanelSource = {
+				load: () => ({ running: [job], recent: [] }),
+				inspect: () => ({
+					command: job.label,
+					pids: [7],
+					output: own.text,
+					outputModified: own.modified,
+					streams: [log()],
+				}),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} refresh={clock} now={() => clock()} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const painted = () => paintNode(env, root, 80).rows.join("\n");
+
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// The run's own output flows: it leads until the log is written after it.
+			own = { text: "rebuilding\n", modified: NOW + 1_000 };
+			clock.set(NOW + 1_200);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+
+			logModified = NOW + 2_000;
+			clock.set(NOW + 3_000);
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// Picking Output from the source menu holds it while the log keeps flowing.
+			bubbleEvent([root], { type: "action", key: "", act: "source:out", mods: [] });
+			logModified = NOW + 4_000;
+			clock.set(NOW + 4_500);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+		} finally {
+			dispose();
+		}
 	});
 });
 

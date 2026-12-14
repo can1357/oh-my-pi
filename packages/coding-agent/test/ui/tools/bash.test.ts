@@ -114,3 +114,13 @@ test.each([
 );
 
 export type { BashArgs };
+
+test("names the changed files a run lists no card for", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "rm", name: "bash", presenter: bashPresenter, args: { command: "rm -rf build" } });
+	call.updateResult(
+		{ content: [{ type: "text", text: "" }], details: { access: "write", changesOmitted: 1968 } },
+		false,
+	);
+	expect(plainToolRows(call, env).join("\n")).toContain("+1968 more files changed");
+});

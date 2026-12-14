@@ -99,7 +99,6 @@ async function skillParent(): Promise<SkillParent> {
 		hasUI: false,
 		settings: quietWorkerSettings({
 			"task.isolation.enabled": false,
-			"async.enabled": false,
 			"todo.enabled": false,
 			modelRoles: { default: selector, task: selector },
 		}),

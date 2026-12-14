@@ -70,6 +70,10 @@
 	border-right: 2px solid var(--lc);
 	border-top-right-radius: 9px;
 }
+/* A fork from a node left of the lanes shown: its curve comes in from the left edge (`wN` reaches lane N - 1). */
+.sg-fork.edge {
+	left: -1px;
+}
 /* Branches leaving a split that the graph leaves out: the fork's curve, cut short and dashed. */
 .sg-fork.stub {
 	bottom: auto;

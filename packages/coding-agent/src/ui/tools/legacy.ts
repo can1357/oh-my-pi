@@ -25,6 +25,7 @@ export type ToolRenderPart = ExtensionRows | UiNode;
 export interface LegacyRenderOptions {
 	readonly expanded: boolean;
 	readonly isPartial: boolean;
+	readonly cancelled?: boolean;
 	readonly argsComplete?: boolean;
 	readonly executionStarted?: boolean;
 	readonly elapsedMs?: number;
@@ -58,9 +59,10 @@ export interface LegacyDrawing {
 function optionsOf(state: ToolViewState, partial = state.isPartial): LegacyRenderOptions {
 	return {
 		expanded: state.expanded,
-		isPartial: partial,
+		isPartial: partial && !state.cancelled,
 		argsComplete: state.argsComplete,
 		executionStarted: state.executionStarted,
+		...(state.cancelled ? { cancelled: true } : {}),
 		...(state.elapsedMs !== undefined ? { elapsedMs: state.elapsedMs } : {}),
 		...(state.renderContext ? { renderContext: state.renderContext } : {}),
 	};

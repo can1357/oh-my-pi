@@ -57,6 +57,7 @@ import {
 	type CollabHostPublication,
 	type CollabHostRegistrySource,
 	type CollabHostSnapshot,
+	type CollabInputKind,
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
@@ -81,6 +82,11 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	manual_compaction_end: true,
+	manual_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -108,7 +114,7 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	thinking_level_changed: true,
 };
 
-const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
+const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
 	message: true,
 	custom_message: true,
 	compaction: true,
@@ -202,13 +208,15 @@ const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
 export type CollabGuestUiResult = { kind: "answered"; value: CollabUiResponseValue } | { kind: "unavailable" };
 
 interface PendingCollabUiRequest {
-	request: CollabUiRequest;
+	reqId: number;
+	frame: EncodedFrame;
 	promise: Promise<CollabGuestUiResult>;
 	settle(result: CollabGuestUiResult): void;
 	responsePending?: boolean;
 	/** Peers that were handed this dialog and can still answer it. */
 	recipients: Set<number>;
 	retainOnReconnect?: boolean;
+	inputKind: CollabInputKind;
 }
 
 /**
@@ -303,6 +311,9 @@ export class CollabHost {
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
+	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
+	#compactionEndSeen = false;
+	#retryEndSeen = false;
 	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
 	#unnotified = new Set<number>();
 	#resyncRetry: Timer | null = null;
@@ -371,6 +382,16 @@ export class CollabHost {
 		return this.#pendingUi.size > 0;
 	}
 
+	#inputKind(): CollabHostSnapshot["inputKind"] {
+		let kind: CollabInputKind | null = null;
+		for (const { inputKind } of this.#pendingUi.values()) {
+			if (inputKind === "approval") return inputKind;
+			if (inputKind === "ask") kind = inputKind;
+			else kind ??= inputKind;
+		}
+		return kind;
+	}
+
 	get relayConnected(): boolean {
 		return this.#relayConnected;
 	}
@@ -422,12 +443,22 @@ export class CollabHost {
 	requestGuestUi(
 		request: CollabUiRequestDraft,
 		signal?: AbortSignal,
-		options?: { retainOnReconnect?: boolean },
+		options?: { retainOnReconnect?: boolean; ask?: boolean },
 	): Promise<CollabGuestUiResult> | null {
 		if (!this.#guestTrafficAllowed() || signal?.aborted || this.#pendingUi.size >= MAX_PENDING_UI_REQUESTS)
 			return null;
 		const reqId = ++this.#uiReqSeq;
 		const fullRequest: CollabUiRequest = { ...request, reqId };
+		// Never send or retain a truncated approval. Measure the actual JSON (including
+		// escaping and options); an already oversized title needn't be serialized at all.
+		const frame =
+			request.title.length <= MAX_REPLICATED_PAYLOAD_BYTES
+				? encodeFrame({ t: "ui-request", request: fullRequest })
+				: undefined;
+		if (!frame || Buffer.byteLength(frame) > MAX_REPLICATED_PAYLOAD_BYTES) {
+			this.#ctx.session.emitNotice("warning", "Prompt too large to share; answer on the host terminal.", "collab");
+			return null;
+		}
 		const { promise, resolve } = Promise.withResolvers<CollabGuestUiResult>();
 		const recipients = new Set<number>();
 		let settled = false;
@@ -445,13 +476,15 @@ export class CollabHost {
 		// who actually holds the dialog. With no writer connected yet, the ask waits for
 		// the first one to join; writers that all refused it can never answer.
 		const hadWritable = this.#hasWritablePeers();
-		for (const peerId of this.#sendWritablePeers({ t: "ui-request", request: fullRequest })) recipients.add(peerId);
+		for (const peerId of this.#sendWritablePeers(frame)) recipients.add(peerId);
 		this.#pendingUi.set(reqId, {
-			request: fullRequest,
+			reqId,
+			frame,
 			promise,
 			recipients,
 			settle,
 			retainOnReconnect: options?.retainOnReconnect,
+			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
 		});
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;
@@ -465,7 +498,7 @@ export class CollabHost {
 	}
 
 	/** @returns the writable peers outside {@link skip} the frame was admitted for. */
-	#sendWritablePeers(frame: CollabFrame, skip?: ReadonlySet<number>): number[] {
+	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlySet<number>): number[] {
 		const socket = this.#socket;
 		if (!socket || this.#sendSuppressed(frame)) return [];
 		const admitted: number[] = [];
@@ -734,6 +767,8 @@ export class CollabHost {
 		this.#registryUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
+		this.#compactionEndSeen = false;
+		this.#retryEndSeen = false;
 		this.#unnotified.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
@@ -805,6 +840,7 @@ export class CollabHost {
 			participants: this.participants.length,
 			relayConnected: this.#relayConnected,
 			inputRequired: this.inputRequired,
+			inputKind: this.#inputKind(),
 			// Same source as the guest footer's `isStreaming`, read at query time:
 			// true for the whole turn, including tool execution, and false once
 			// the agent ends — so a poller sees the session stop while the room
@@ -832,8 +868,10 @@ export class CollabHost {
 		this.#socket?.send(frame, toPeer);
 	}
 
-	#sendSuppressed(frame: CollabFrame): boolean {
-		return this.ending || (!this.#sessionStillCurrent() && frame.t !== "ui-request-end");
+	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
+		return (
+			this.ending || (!this.#sessionStillCurrent() && (typeof frame === "string" || frame.t !== "ui-request-end"))
+		);
 	}
 
 	/**
@@ -1006,7 +1044,7 @@ export class CollabHost {
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
 		const replayed = canWrite ? [...this.#pendingUi.values()].filter(pending => !pending.responsePending) : [];
-		const asks = replayed.map(pending => encodeFrame({ t: "ui-request", request: pending.request }));
+		const asks = replayed.map(pending => pending.frame);
 		let retainedBytes = Buffer.byteLength(welcome);
 		for (const bytes of snapshotEntries.bytes) retainedBytes += bytes;
 		for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
@@ -1180,7 +1218,7 @@ export class CollabHost {
 		// At most one answer per existing request; stop/local cancellation wakes
 		// the wait even if a session hook never finishes.
 		pending.responsePending = true;
-		const { reqId } = pending.request;
+		const { reqId } = pending;
 		const peer = this.#peers.get(fromPeer);
 		try {
 			do {
@@ -1199,7 +1237,7 @@ export class CollabHost {
 			// Re-pose only to writers not already holding it, and record who took it.
 			const hadWritable = this.#hasWritablePeers();
 			const holders = new Set(pending.recipients);
-			for (const peerId of this.#sendWritablePeers({ t: "ui-request", request: pending.request }, holders)) {
+			for (const peerId of this.#sendWritablePeers(pending.frame, holders)) {
 				pending.recipients.add(peerId);
 			}
 			if (hadWritable && pending.recipients.size === 0) pending.settle({ kind: "unavailable" });
@@ -1408,6 +1446,8 @@ export class CollabHost {
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
@@ -1425,6 +1465,17 @@ export class CollabHost {
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		// A new start supersedes an unsettled end: its own end settles the guest, and the
+		// snapshot stays unchanged meanwhile, so polling for the flag to fall would only spin.
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			this.#compactionEndSeen = false;
+		} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			this.#compactionEndSeen = true;
+		} else if (event.type === "auto_retry_start") {
+			this.#retryEndSeen = false;
+		} else if (event.type === "auto_retry_end") {
+			this.#retryEndSeen = true;
+		}
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {
 			this.#streamingInterval = setInterval(() => this.#scheduleStateBroadcast(), STREAMING_STATE_INTERVAL_MS);
@@ -1602,11 +1653,24 @@ export class CollabHost {
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
 			const state = this.#buildState();
+			// An observed end whose flag has fallen is sent even when it matches the last broadcast:
+			// a start and end inside one window never changed the snapshot, and a guest that saw the
+			// start but lost the end has only this settled frame to clear its row.
+			const compactionSettled = this.#compactionEndSeen && !state.isCompacting;
+			const retrySettled = this.#retryEndSeen && !state.isRetrying;
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			// A dropped `state` is retried and never becomes the dedupe baseline.
-			if (this.#broadcast({ t: "state", state }, true)) this.#lastStateJson = json;
-			else this.#scheduleStateBroadcast();
+			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
+				// A dropped `state` is retried and never becomes the dedupe baseline.
+				if (!this.#broadcast({ t: "state", state }, true)) {
+					this.#scheduleStateBroadcast();
+					return;
+				}
+				this.#lastStateJson = json;
+				if (compactionSettled) this.#compactionEndSeen = false;
+				if (retrySettled) this.#retryEndSeen = false;
+			}
+			// The end event can precede its flag falling: poll until the settled snapshot goes out.
+			if (this.#compactionEndSeen || this.#retryEndSeen) this.#scheduleStateBroadcast();
 		}, STATE_DEBOUNCE_MS);
 	}
 

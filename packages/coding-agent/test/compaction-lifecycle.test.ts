@@ -14,6 +14,7 @@ describe("executeCompaction UI lifecycle", () => {
 		let working: string | undefined;
 		// Working row at the instant the rebuild runs: proves cleanup happens BEFORE the rebuild.
 		let workingAtRebuild: string | undefined | null = null;
+		const session = { compact };
 		const ctx = {
 			showWorking: vi.fn((kind: string) => {
 				working = kind;
@@ -25,13 +26,20 @@ describe("executeCompaction UI lifecycle", () => {
 			}),
 			maintenanceInterruptKey: () => "escape",
 			present: vi.fn(),
-			session: { compact },
+			session,
+			viewSession: session,
+			eventController: {
+				compactionWorkingSpec: () => undefined,
+				setManualCompactionSpec() {},
+				clearManualCompactionSpec() {},
+			},
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),
 			statusLine: { refresh: vi.fn() },
 			shell: { host: { replayHistory: vi.fn() } },
 			showError: vi.fn(),
+			showStatus: vi.fn(),
 			flushCompactionQueue: vi.fn(async () => undefined),
 			keybindings: { keysFor: () => ["escape"] },
 			settings: Settings.isolated({ "display.collapseCompacted": true }),
@@ -49,11 +57,19 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(ctx.present).not.toHaveBeenCalled();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"maintenance",
-			expect.objectContaining({ label: "Compacting context…" }),
+			expect.objectContaining({ label: expect.stringMatching(/Compacting…$/) }),
 		);
 		expect(working()).toBeUndefined();
-		expect(ctx.showError).toHaveBeenCalledWith("Compaction cancelled");
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringMatching(/Compaction cancelled$/));
 		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
+	});
+
+	it.each(["shake", "spotlight"])("keeps scrollback and clears the working row after %s", async method => {
+		const { ctx, run, working } = buildCtx(async () => ({ details: { method } }));
+		expect(await run()).toBe("ok");
+		expect(working()).toBeUndefined();
+		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
 	});
 
 	it("drains the working row before the rebuild after success", async () => {

@@ -12,7 +12,7 @@ import {
 	type CompactionMethod,
 	DEFAULT_COMPACTION_METHOD_ORDER,
 	resolveSpeculationMethod,
-} from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+} from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";

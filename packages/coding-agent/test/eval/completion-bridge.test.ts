@@ -97,7 +97,7 @@ interface SessionOptions {
 }
 
 function makeSession(opts: SessionOptions = {}): ToolSession {
-	const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+	const settings = Settings.isolated({ "task.isolation.enabled": false });
 	const roles = opts.roles ?? { smol: "p/smol", slow: "p/slow" };
 	for (const role in roles) {
 		const value = roles[role as keyof typeof roles];
@@ -187,7 +187,7 @@ import { executePython } from ${JSON.stringify(executorPath)};
 import { Settings } from ${JSON.stringify(settingsPath)};
 
 const SMOL = ${JSON.stringify(SMOL)};
-const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+const settings = Settings.isolated({ "task.isolation.enabled": false });
 settings.setModelRole("smol", "p/smol");
 settings.setModelRole("slow", "p/slow");
 const session = {
@@ -277,6 +277,12 @@ describe("runEvalCompletion", () => {
 		slow("explicit :off", [makeReasoningModel("x")], "p/x:off", undefined, { disabled: true }),
 		slow(":auto", [makeReasoningModel("x")], "p/x:auto", Effort.High),
 		slow("bare selector", [makeReasoningModel("x")], "p/x", Effort.High),
+		slow(
+			"slow fallback uses the highest ordinary depth, never Persistent",
+			[makeReasoningModel("x", [Effort.Low, Effort.Persistent])],
+			"p/x",
+			Effort.Low,
+		),
 		slow("literal :max model id", [makeReasoningModel("slow:max")], "p/slow:max", Effort.High),
 		...["p/slow:max", "P/Slow:max", "P/slow:max"].map(selector =>
 			slow(`case-insensitive literal ${selector}`, [makeReasoningModel("Slow:max")], selector, Effort.High),

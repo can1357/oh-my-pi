@@ -18,8 +18,8 @@ use super::{
 	filter::WorktreeFilter,
 	normalize_path,
 	open::{
-		load_index_at, load_index_or_empty, load_index_or_head, status_with_fresh_index,
-		status_with_index,
+		load_index_at, load_index_or_empty, load_index_or_head, lock_index, status_with_fresh_index,
+		status_with_index, write_index_to_lock,
 	},
 	read::literal_pathspec,
 };
@@ -139,6 +139,7 @@ impl GitRepo {
 	/// and distinct NFC/NFD files when precompose is off stay separate.
 	pub fn stage_files(&self, files: &[String]) -> Result<()> {
 		let repo = self.gix()?;
+		let lock = lock_index(&repo, None)?;
 		let mut index = load_index_or_head(&repo, "git add")?;
 		// Whole seconds since the epoch before any file is stat'ed (see
 		// `stage_one`).
@@ -213,9 +214,10 @@ impl GitRepo {
 			);
 		}
 		index.sort_entries();
-		index
-			.write(INDEX_WRITE)
-			.map_err(|err| Error::backend("git add", err))
+		write_index_to_lock(&index, lock, INDEX_WRITE, "git add")?
+			.commit()
+			.map_err(|err| Error::backend("git add", err.error))?;
+		Ok(())
 	}
 
 	/// Reset selected index entries to HEAD while preserving the worktree.
@@ -298,18 +300,9 @@ impl GitRepo {
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
 		}
-		let mut head = repo
-			.head()
-			.map_err(|err| Error::backend("git commit", err))?;
-		let old_commit = head
-			.try_peel_to_id()
-			.map_err(|err| Error::backend("git commit", err))?
-			.map(|id| id.detach());
+		let old_commit = self.head_commit(&repo)?;
 		if let Some(expected) = options.expected_head.as_deref() {
-			let expected = repo
-				.rev_parse_single(expected)
-				.map_err(|err| Error::backend("git commit resolve expected HEAD", err))?
-				.detach();
+			let expected = self.commit_id(&repo, expected)?;
 			if old_commit != Some(expected) {
 				return Err(Error::HeadMoved {
 					expected: commit_head_label(Some(expected)),
@@ -446,39 +439,16 @@ impl GitRepo {
 		} else {
 			None
 		};
-		let expected = old_commit
-			.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
-				gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
-			});
-		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
-			change: gix::refs::transaction::Change::Update {
-				log: gix::refs::transaction::LogChange {
-					mode:                gix::refs::transaction::RefLog::AndReference,
-					force_create_reflog: false,
-					message:             if options.amend {
-						"commit (amend)"
-					} else {
-						"commit"
-					}
-					.into(),
-				},
-				expected,
-				new: gix::refs::Target::Object(id),
+		self.swap_head(
+			&repo,
+			id,
+			old_commit,
+			if options.amend {
+				"commit (amend)"
+			} else {
+				"commit"
 			},
-			name:   "HEAD"
-				.try_into()
-				.map_err(|err| Error::backend("git commit", err))?,
-			deref:  true,
-		});
-		if let Err(err) = edit {
-			// HEAD moved after the check above, inside the hook/signing window:
-			// the swap lost, which is the `HeadMoved` this option documents, not
-			// a backend failure. Everything else keeps its backend error.
-			if let Some(moved) = head_moved_at_commit(old_commit, &err) {
-				return Err(moved);
-			}
-			return Err(Error::backend("git commit", err));
-		}
+		)?;
 		let notes = if let Some((lock, mut notes)) = prepared_index {
 			// As in Git, publish the written index after the ref swap succeeds.
 			// A failed swap drops the lock and leaves the original index in place.
@@ -495,6 +465,111 @@ impl GitRepo {
 		};
 		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
 		Ok((id.to_hex().to_string(), notes))
+	}
+
+	/// The commit `HEAD` names, `None` while it is unborn.
+	fn head_commit(&self, repo: &gix::Repository) -> Result<Option<gix::hash::ObjectId>> {
+		if self.is_reftable() {
+			return self
+				.head_sha()?
+				.map(|sha| parse_object_id(&sha, "git commit read HEAD"))
+				.transpose();
+		}
+		Ok(repo
+			.head()
+			.map_err(|err| Error::backend("git commit", err))?
+			.try_peel_to_id()
+			.map_err(|err| Error::backend("git commit", err))?
+			.map(|id| id.detach()))
+	}
+
+	/// The commit object `rev` names.
+	fn commit_id(&self, repo: &gix::Repository, rev: &str) -> Result<gix::hash::ObjectId> {
+		if self.is_reftable() {
+			let sha = self
+				.resolve_ref(&format!("{rev}^{{commit}}"))?
+				.ok_or_else(|| Error::ObjectNotFound { spec: rev.to_owned() })?;
+			return parse_object_id(&sha, "git commit resolve expected HEAD");
+		}
+		Ok(repo
+			.rev_parse_single(rev)
+			.map_err(|err| Error::backend("git commit resolve expected HEAD", err))?
+			.detach())
+	}
+
+	/// The tree object `treeish` names.
+	fn tree_id(&self, repo: &gix::Repository, treeish: &str) -> Result<gix::hash::ObjectId> {
+		if !self.is_reftable() {
+			return resolve_tree(repo, treeish);
+		}
+		let sha = self
+			.resolve_ref(&format!("{treeish}^{{tree}}"))?
+			.ok_or_else(|| Error::ObjectNotFound { spec: treeish.to_owned() })?;
+		parse_object_id(&sha, "git read-tree")
+	}
+
+	/// Move `HEAD` (through its branch) from `old` to `new`, failing with
+	/// [`Error::HeadMoved`] when it no longer names `old`.
+	fn swap_head(
+		&self,
+		repo: &gix::Repository,
+		new: gix::hash::ObjectId,
+		old: Option<gix::hash::ObjectId>,
+		message: &str,
+	) -> Result<()> {
+		if self.is_reftable() {
+			// The null id as the old value requires `HEAD` to be unborn.
+			let old_value = old.unwrap_or_else(|| repo.object_hash().null());
+			let args = vec![
+				"update-ref".to_owned(),
+				"-m".to_owned(),
+				message.to_owned(),
+				"HEAD".to_owned(),
+				new.to_hex().to_string(),
+				old_value.to_hex().to_string(),
+			];
+			let input = super::cli::SyncWrite { stdin: &[], env: &[] };
+			let output =
+				super::cli::run_sync_write(self.root(), &args, super::cli::COMMAND_TIMEOUT, &input)?;
+			if output.exit_code == 0 {
+				return Ok(());
+			}
+			// Only a lost swap moves HEAD; anything else keeps git's error.
+			let actual = self.head_sha()?;
+			if actual != old.map(|id| id.to_hex().to_string()) {
+				return Err(Error::HeadMoved { expected: commit_head_label(old), actual });
+			}
+			output.into_checked(&args)?;
+			return Ok(());
+		}
+		let expected = old.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
+			gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
+		});
+		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
+			change: gix::refs::transaction::Change::Update {
+				log: gix::refs::transaction::LogChange {
+					mode:                gix::refs::transaction::RefLog::AndReference,
+					force_create_reflog: false,
+					message:             message.into(),
+				},
+				expected,
+				new: gix::refs::Target::Object(new),
+			},
+			name:   "HEAD"
+				.try_into()
+				.map_err(|err| Error::backend("git commit", err))?,
+			deref:  true,
+		});
+		if let Err(err) = edit {
+			// HEAD moved after the check above, inside the hook/signing window:
+			// the swap lost, which is the `HeadMoved` this option documents, not
+			// a backend failure. Everything else keeps its backend error.
+			if let Some(moved) = head_moved_at_commit(old, &err) {
+				return Err(moved);
+			}
+			return Err(Error::backend("git commit", err));
+		}
+		Ok(())
 	}
 
 	/// Write a commit object for `tree` on top of `parents` without touching
@@ -782,7 +857,7 @@ impl GitRepo {
 	/// Write bytes as a blob and return its full object id.
 	pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
 		self
-			.gix()?
+			.gix_objects()?
 			.write_blob(bytes)
 			.map(|id| id.detach().to_hex().to_string())
 			.map_err(|err| Error::backend("git write blob", err))
@@ -794,8 +869,8 @@ impl GitRepo {
 	/// Hooks run against the private index; without skip-worktree bits they see
 	/// excluded paths as deletions.
 	pub fn read_tree_keeping_sparse(&self, treeish: &str, index_path: &Path) -> Result<()> {
-		let repo = self.gix()?;
-		let tree = resolve_tree(&repo, treeish)?;
+		let repo = self.gix_objects()?;
+		let tree = self.tree_id(&repo, treeish)?;
 		let mut index = repo
 			.index_from_tree(&tree)
 			.map_err(|e| Error::backend("git read-tree", e))?;
@@ -1700,6 +1775,11 @@ fn resolve_commit(repo: &gix::Repository, spec: &str) -> Result<gix::hash::Objec
 		.peel_to_commit()
 		.map(|commit| commit.id)
 		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })
+}
+
+/// An object id the git CLI printed.
+fn parse_object_id(hex: &str, op: &'static str) -> Result<gix::hash::ObjectId> {
+	gix::hash::ObjectId::from_hex(hex.trim().as_bytes()).map_err(|err| Error::backend(op, err))
 }
 
 fn resolve_tree(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
@@ -3514,6 +3594,26 @@ mod tests {
 		assert_ne!(stat("a").mtime, gix::index::entry::stat::Time::default(), "a records its mtime");
 		assert_eq!(stat("b"), gix::index::entry::Stat::default(), "a racy stat is not recorded");
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  a");
+	}
+
+	#[test]
+	fn stage_files_waits_for_another_process_to_release_the_index_lock() {
+		// Regression: `git add` gave up at once on a held `index.lock` (an
+		// agent's `git status`), so AI staging left its new files unstaged.
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("new.txt"), "new\n").unwrap();
+		let lock = temp.path().join(".git/index.lock");
+		fs::write(&lock, b"").unwrap();
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				std::thread::sleep(std::time::Duration::from_millis(150));
+				fs::remove_file(&lock).unwrap();
+			});
+			repo
+				.stage_files(&["new.txt".to_owned()])
+				.expect("stage once the lock is free");
+		});
+		assert_eq!(git(temp.path(), &["status", "--porcelain", "new.txt"]), "A  new.txt");
 	}
 
 	#[test]

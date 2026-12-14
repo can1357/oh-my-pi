@@ -32,13 +32,17 @@ export function formatCoarseDuration(ms: number): string {
 }
 
 /**
- * A plain-text progress bar with a trailing percent label (`[██████░░░░] 60%`).
+ * A plain-text progress bar with an optional percent label (`[██████░░░░] 60%`).
  * `fraction` is clamped to `[0, 1]`; `undefined` draws a dotted placeholder without a label.
  */
-export function renderAsciiBar(fraction: number | undefined, width = 24): string {
-	const cells = Math.max(0, Math.trunc(width));
+export function renderAsciiBar(
+	fraction: number | undefined,
+	options?: { width?: number; showPercent?: boolean },
+): string {
+	const cells = Math.max(0, Math.trunc(options?.width ?? 24));
 	if (fraction === undefined || !Number.isFinite(fraction)) return `[${"·".repeat(cells)}]`;
 	const value = Math.min(1, Math.max(0, fraction));
 	const filled = Math.round(value * cells);
-	return `[${"█".repeat(filled)}${"░".repeat(cells - filled)}] ${Math.round(value * 100)}%`;
+	const bar = `[${"█".repeat(filled)}${"░".repeat(cells - filled)}]`;
+	return options?.showPercent === false ? bar : `${bar} ${Math.round(value * 100)}%`;
 }
