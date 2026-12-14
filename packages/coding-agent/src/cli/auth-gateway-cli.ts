@@ -44,7 +44,14 @@ import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
-import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
+import {
+	disabledModelPatterns,
+	formatModelString,
+	resolveDisabledModelKeys,
+	resolveExplicitModelRole,
+	resolveProviderModelReference,
+	resolveRoleChain,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
 import {
@@ -250,11 +257,18 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
  */
 export interface GatewayModelIndex {
 	/**
-	 * Every served model, catalog order. One array per rebuild, never mutated:
-	 * `resolveProviderModelReference` caches its lookups on the array identity,
-	 * and it is the pool role selectors resolve in.
+	 * Every served model the `disabledModels` denylist allows, catalog order. One
+	 * array per rebuild, never mutated. `/v1/models` and request resolution read it.
 	 */
 	readonly models: Model<Api>[];
+	/**
+	 * Every credentialed served model before the denylist. Role selectors and
+	 * re-enabled synthesized variants resolve here; the settings-aware resolvers
+	 * still refuse the denied rows themselves.
+	 */
+	readonly catalog: Model<Api>[];
+	/** `formatModelString(model)` keys of the served models `disabledModels` denies. */
+	readonly denied: ReadonlySet<string>;
 	/** `provider/id` → model. */
 	readonly qualified: ReadonlyMap<string, Model<Api>>;
 	/**
@@ -277,8 +291,11 @@ export function indexModelsByRequestId(
 	models: readonly Model<Api>[],
 	providersWithCreds: ReadonlySet<string>,
 	providerOrder?: readonly string[],
+	settings?: Settings,
 ): GatewayModelIndex {
-	const served = models.filter(model => providersWithCreds.has(model.provider));
+	const catalog = models.filter(model => providersWithCreds.has(model.provider));
+	const denied = resolveDisabledModelKeys(catalog, disabledModelPatterns(settings));
+	const served = denied.size === 0 ? catalog : catalog.filter(model => !denied.has(formatModelString(model)));
 	const priority = buildModelProviderPriorityRank(providerOrder);
 	const rankOf = (model: Model<Api>): number => priority.get(model.provider.toLowerCase()) ?? Number.POSITIVE_INFINITY;
 	const qualified = new Map<string, Model<Api>>();
@@ -302,7 +319,7 @@ export function indexModelsByRequestId(
 		}
 		bare.set(id, tiers);
 	}
-	return { models: served, qualified, bare };
+	return { models: served, catalog, denied, qualified, bare };
 }
 
 /**
@@ -333,7 +350,7 @@ export function resolveGatewayModel(
 	if (exact) return accepts(exact) ? exact : undefined;
 	const role = settings ? resolveExplicitModelRole(id, settings) : undefined;
 	if (settings && role) {
-		return resolveRoleChain(role, settings, index.models).find(({ model }) => accepts(model))?.model;
+		return resolveRoleChain(role, settings, index.catalog).find(({ model }) => accepts(model))?.model;
 	}
 	for (const tier of index.bare.get(id) ?? []) {
 		const admitted = tier.filter(accepts);
@@ -341,7 +358,7 @@ export function resolveGatewayModel(
 	}
 	const prefix = "openrouter/";
 	if (!id.startsWith(prefix)) return undefined;
-	const variant = resolveProviderModelReference("openrouter", id.slice(prefix.length), index.models);
+	const variant = resolveProviderModelReference("openrouter", id.slice(prefix.length), index.catalog, settings);
 	return variant && accepts(variant) ? variant : undefined;
 }
 
@@ -436,6 +453,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			gatewayRoutableModels(registry),
 			gatewayRoutableProviders(storage, settings),
 			cfgModelProviderOrder.get(settings),
+			settings,
 		);
 	});
 	await rebuildCatalog();

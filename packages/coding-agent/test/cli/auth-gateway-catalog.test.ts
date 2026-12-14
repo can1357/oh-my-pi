@@ -314,6 +314,37 @@ describe("resolveGatewayModel", () => {
 			expect(resolveSmol("venice/claude-x", [], undefined, "@no-such-role")).toBeUndefined();
 		});
 	});
+
+	describe("disabledModels", () => {
+		const denied = servedModel("anthropic", "claude-denied", "anthropic-messages");
+		const allowed = servedModel("anthropic", "claude-allowed", "anthropic-messages");
+
+		test("a denied model is neither served nor selectable by exact or bare id", () => {
+			const settings = Settings.isolated({ disabledModels: ["anthropic/claude-denied"] });
+			const index = indexModelsByRequestId([denied, allowed], new Set(["anthropic"]), undefined, settings);
+
+			expect(index.models).toEqual([allowed]);
+			expect(index.qualified.has("anthropic/claude-denied")).toBe(false);
+			expect(resolveGatewayModel("anthropic/claude-denied", index)).toBeUndefined();
+			expect(resolveGatewayModel("claude-denied", index)).toBeUndefined();
+			expect(resolveGatewayModel("claude-allowed", index)).toBe(allowed);
+		});
+
+		test("a re-enabled synthesized route variant still resolves from its denied base row", () => {
+			const base = servedModel("openrouter", "vendor/model", "openai-completions");
+			const settings = Settings.isolated({
+				disabledModels: ["openrouter/*", "!openrouter/vendor/model:floor"],
+			});
+			const index = indexModelsByRequestId([base], new Set(["openrouter"]), undefined, settings);
+
+			expect(index.models).toEqual([]);
+			expect(index.catalog).toEqual([base]);
+			expect(resolveGatewayModel("openrouter/vendor/model:floor", index, undefined, settings)).toMatchObject({
+				provider: "openrouter",
+				id: "vendor/model:floor",
+			});
+		});
+	});
 });
 
 describe("createSerializedRebuilder", () => {

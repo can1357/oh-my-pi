@@ -25,7 +25,13 @@ import {
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import {
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
+	getModelMatchPreferences,
+	modelIsDisabled,
+	resolveModelRoleValue,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
@@ -1475,7 +1481,8 @@ function computeModelTokenBudget(model: Model, config: MemoryRuntimeConfig): num
 	return Math.max(2048, Math.floor(maxTokens));
 }
 
-async function resolveMemoryModel(options: {
+/** Exported for testing. */
+export async function resolveMemoryModel(options: {
 	modelRegistry: ModelRegistry;
 	session: AgentSession;
 	fallbackRole: string;
@@ -1494,7 +1501,11 @@ async function resolveMemoryModel(options: {
 		});
 		if (resolved.model) return resolved.model;
 	}
-	return session.model ?? models[0];
+	const fallback =
+		session.model && !modelIsDisabled(session.model, session.settings)
+			? session.model
+			: filterAvailableModelsByDisabledPatterns(models, disabledModelPatterns(session.settings))[0];
+	return fallback;
 }
 
 function loadMemoryConfig(settings: Settings): MemoryRuntimeConfig {
