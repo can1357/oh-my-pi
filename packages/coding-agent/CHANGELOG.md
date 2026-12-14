@@ -5,6 +5,9 @@
 ### Added
 
 - Z.AI (GLM Coding Plan) accounts now auto-claim coding-plan reset opportunities before their ~2-hour claim window closes and spend granted resets before they expire, with the same consent, salvage, and last-chance rules as Codex/Claude; controlled by the new `zaiResets.autoRedeem` setting (Settings → Providers → Services), `/usage reset`, and `omp usage reset` ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 
 ## [19.6.1] - 2026-12-14
 
