@@ -88,6 +88,26 @@ describe("Fluence discovery", () => {
 		expect(buildModel({ ...toPiNativeModelSpec(built), baseUrl: built.baseUrl }).contextWindow).toBe(91750);
 	});
 
+	test("keeps the 70% share when a limits patch resets the window on rebuild", async () => {
+		const { fetch } = listFetch([
+			{
+				id: "openai/gpt-5.1-codex",
+				protocols: ["chat/completions"],
+				protocol_limits: { "chat/completions": { context_length: 400000, max_output_tokens: 128000 } },
+			},
+		]);
+
+		const [spec] = (await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
+		const built = buildModel(spec!);
+		const rebuilt = buildModel(toModelSpec(built));
+		const overGateway = buildModel({ ...toPiNativeModelSpec(built), baseUrl: built.baseUrl });
+
+		// The OpenAI class rule caps Codex at 272000; the share applies to that cap.
+		for (const model of [built, rebuilt, overGateway]) {
+			expect(model).toMatchObject({ contextWindow: 190400, advertisedContextWindow: 272000 });
+		}
+	});
+
 	test("prices requests above a tier threshold at the tier's rates", async () => {
 		const { fetch } = listFetch(ROSTER.data);
 

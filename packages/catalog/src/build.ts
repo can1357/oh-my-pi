@@ -337,9 +337,10 @@ export function applyCatalogCorrections(
 		model.cost = { ...model.cost, timeBased: recurring };
 	}
 	const limitsPatch = objectPayload(catalog.limitsPatch);
+	let patchedContextWindow: number | undefined;
 	if (limitsPatch !== undefined) {
-		const contextWindow = numberField(limitsPatch, "contextWindow");
-		if (contextWindow !== undefined) model.contextWindow = contextWindow;
+		patchedContextWindow = numberField(limitsPatch, "contextWindow");
+		if (patchedContextWindow !== undefined) model.contextWindow = patchedContextWindow;
 		const maxTokens = numberField(limitsPatch, "maxTokens");
 		if (maxTokens !== undefined) model.maxTokens = maxTokens;
 	}
@@ -356,11 +357,12 @@ export function applyCatalogCorrections(
 		model.contextWindow = Math.max(model.contextWindow ?? 0, contextWindowFloor);
 	}
 	// A share compounds, unlike the absolute corrections above: the recorded
-	// window marks a row that already had it, so a rebuild leaves it alone.
+	// window marks a row that already had it, so a rebuild leaves it alone,
+	// unless a limits patch has just restored the unshared window.
 	const contextWindowShare = catalog.contextWindowShare;
 	if (
 		typeof contextWindowShare === "number" &&
-		model.advertisedContextWindow === undefined &&
+		(model.advertisedContextWindow === undefined || patchedContextWindow !== undefined) &&
 		model.contextWindow !== null
 	) {
 		model.advertisedContextWindow = model.contextWindow;
