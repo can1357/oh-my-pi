@@ -30,6 +30,8 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 	const ctx = {
 		session: {
 			isStreaming: false,
+			// A session with history: its moves are announced.
+			messages: [{ role: "user", content: "Fix the build", timestamp: 0 }],
 			moveSession: vi.fn(async (cwd: string) => {
 				state.cwd = cwd;
 				state.movedTo = cwd;
@@ -277,6 +279,18 @@ describe("CommandController /move", () => {
 			const notice = sendCustomMessage.mock.calls[0]?.[0];
 			expect(notice?.content).toContain(sourceDir);
 			expect(notice?.content).toContain(targetDir);
+		});
+	});
+
+	it("moves an empty session without a word, as if it had started there", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			Object.assign(ctx.session, { messages: [] });
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+			expect(state.movedTo).toBe(targetDir);
+			expect(ctx.applyCwdChange).toHaveBeenCalledWith(targetDir, expect.objectContaining({ restore: false }));
+			expect(ctx.present).not.toHaveBeenCalled();
+			expect(sendCustomMessage).not.toHaveBeenCalled();
 		});
 	});
 

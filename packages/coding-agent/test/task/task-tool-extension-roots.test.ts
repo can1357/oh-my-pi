@@ -50,7 +50,6 @@ describe("a session's task tool after another session in its directory discovere
 			modelRegistry,
 			sessionManager: SessionManager.inMemory(cwd),
 			settings: Settings.isolated({
-				"async.enabled": false,
 				"advisor.enabled": false,
 				"compaction.enabled": false,
 				"retry.enabled": false,

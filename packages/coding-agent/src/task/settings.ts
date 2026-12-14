@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
 	validateAgentCompactionThresholdOverrides,
@@ -10,7 +11,7 @@ import {
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
 import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
@@ -19,6 +20,7 @@ import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
+const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
@@ -317,7 +319,7 @@ export const cfgTaskBatch = register({
 		group: "Subagents",
 		label: "Batch Task Calls",
 		description:
-			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. With async.enabled=true, each spawn runs as an independent background agent with the normal idle/parked lifecycle; otherwise the call blocks for merged results. Disable to restore the flat single-spawn schema.",
+			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. Nonblocking agents return job IDs; blocking agents return inline. Disable to restore the flat single-spawn schema.",
 	},
 });
 
@@ -631,7 +633,20 @@ export const cfgTaskAgentIdleTtlMs = register({
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 keeps idle agents live until exit.",
+			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 turns the timer off; Max Idle Agents still applies.",
+	},
+});
+
+export const cfgTaskMaxIdleAgents = register({
+	id: "task.maxIdleAgents",
+	type: "number",
+	default: 16,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Max Idle Agents",
+		description:
+			"How many finished subagents stay live in memory at once. Beyond this, the ones idle longest are parked to disk right away, even before their idle TTL; they are revived automatically when messaged or resumed. 0 removes the limit.",
 	},
 });
 
@@ -698,15 +713,15 @@ export const cfgTaskSoftRequestBudgetNotice = register({
 export const cfgTaskMaxEffort = register({
 	id: "task.maxEffort",
 	type: "enum",
-	values: THINKING_EFFORTS,
+	values: STANDARD_EFFORTS,
 	default: "max",
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Maximum Per-Spawn Effort",
 		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; the default preserves the model's full range.",
-		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
+			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
+		options: STANDARD_EFFORTS.map(getThinkingLevelMetadata),
 	},
 });
 
@@ -717,8 +732,13 @@ export const cfgTaskMaxEffortByModel = register({
 	default: EMPTY_EFFORT_RECORD,
 });
 
-/** {@link cfgTaskMaxEffortByModel} compiled for `matchModelPattern`; entries naming an unknown effort are dropped. */
-const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings => compileModelPatterns(ceilings, parseEffort));
+/** Only reasoning depths can cap a spawn; persistent is a separate, opt-in mode. */
+const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings =>
+	compileModelPatterns(ceilings, value => {
+		const effort = parseEffort(value);
+		return effort === Effort.Persistent ? undefined : effort;
+	}),
+);
 
 /**
  * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
@@ -730,7 +750,7 @@ export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
 	if (patterns.length === 0) return maxEffort;
 	return model => {
 		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
-		return modelMax && THINKING_EFFORTS.indexOf(modelMax) < THINKING_EFFORTS.indexOf(maxEffort)
+		return modelMax && STANDARD_EFFORTS.indexOf(modelMax) < STANDARD_EFFORTS.indexOf(maxEffort)
 			? modelMax
 			: maxEffort;
 	};
@@ -764,6 +784,14 @@ export const cfgTaskAgentCompactionThresholdOverrides = register({
 	type: "record",
 	default: EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES,
 	validate: validateAgentCompactionThresholdOverrides,
+});
+
+export const cfgTaskAgentCacheRetentionOverrides = register({
+	id: "task.agentCacheRetentionOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
+	validate: validateAgentCacheRetentionOverrides,
 });
 
 export const cfgTaskAgentAccountPools = register({

@@ -9,6 +9,12 @@ export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
+	/** Pass `update` to `deliver` as {@link transformResult} would; downstream redaction inside `deliver` may reuse this pass. */
+	deliverUpdate(
+		update: AgentToolResult<unknown>,
+		toolName: string,
+		deliver: (update: AgentToolResult<unknown>) => void,
+	): void;
 	sanitizeText(text: string): string;
 }
 
@@ -20,6 +26,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolCall?: ToolCallContext;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
+		/**
+		 * Called when a tool's approval dialog opens: the calling run's deadline pauses, since the user's
+		 * time is not the run's, until the returned release runs as the approval settles.
+		 */
+		awaitingApproval?(): () => void;
 		/**
 		 * Called when a tool waits on a user's verdict that the calling run must return in its own
 		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until

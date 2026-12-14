@@ -184,7 +184,7 @@ function detailRows(theme: Theme, detail: DetailView | undefined, width: number)
 	const facts = truncate(theme.style("muted", `  ${detail.facts.join(" · ")}`), width, symbols.ellipsis);
 	if (detail.overContext) {
 		const [session, window] = detail.overContext;
-		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts with current model, then switches`;
+		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts before the next turn`;
 		return [facts, truncate(theme.style("warning", warning), width, symbols.ellipsis)];
 	}
 	const chips: string[] = [];

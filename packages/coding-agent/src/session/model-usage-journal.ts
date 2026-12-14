@@ -62,7 +62,7 @@ export interface CompletionJournalOptions {
 	purpose: string;
 	/** Model role the call resolved through, such as `smol`. */
 	role?: string;
-	/** Journal usage and timing only, for a call whose result the session already stores (a compaction summary). */
+	/** Omit `completion` (prompt/reply payloads) while still recording usage, timing, and error status (e.g. compaction summaries or calls carrying file content). */
 	usageOnly?: boolean;
 }
 

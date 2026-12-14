@@ -73,6 +73,26 @@ const messages = [
 ];
 
 describe("formatSessionHistoryMarkdown", () => {
+	it("shows structured display-only compaction markers to readers without changing advisor input", () => {
+		const history = [
+			{ role: "compactionSummary", summary: "resume point", method: "remote", tokensBefore: 720, timestamp: 1 },
+			{
+				role: "custom",
+				customType: "idle-compaction-marker",
+				content: "\uF017 stale label",
+				display: true,
+				excludeFromContext: true,
+				details: { method: "spotlight", trigger: "cold-resume", tokensBefore: 720, tokensAfter: 320 },
+				timestamp: 2,
+			},
+		];
+		const display = formatSessionHistoryMarkdown(history, { audience: "human" });
+		expect(display).toContain("[☁️ Server compacted] resume point");
+		expect(display).toContain("🔦 Spotlighted ❄️ · 720 → 320 tokens");
+		expect(display).not.toContain("stale label");
+		expect(formatSessionHistoryMarkdown(history).trim()).toBe("[compaction] resume point");
+	});
+
 	it("renders role headers, collapses tool pairs to one line, and elides thinking", () => {
 		const output = formatSessionHistoryMarkdown(messages);
 
@@ -228,9 +248,9 @@ describe("formatSessionHistoryMarkdown", () => {
 	});
 });
 
-describe("advisor-view shortening label (#12777)", () => {
-	const ADVISOR_ONLY = "shortened here for advisor view only";
-	const ELIDED_HERE = `${ADVISOR_ONLY}; the omitted lines were part of the result the main thread received`;
+describe("shortening label (#12777)", () => {
+	const SHORTENED_HERE = "shortened here";
+	const ELIDED_HERE = `${SHORTENED_HERE}; the omitted lines were part of the result the agent received`;
 	const TOOL_ITSELF = "the tool itself truncated its output";
 	const complete = numberedLines("line ", 150).join("\n");
 	const small = numberedLines("line ", 20).join("\n");
@@ -241,17 +261,17 @@ describe("advisor-view shortening label (#12777)", () => {
 	const limits = { meta: { limits: { matchLimit: { reached: 150, suggestion: 300 } } } };
 
 	it.each([
-		["the advisor-only cut", complete, undefined, `Tool result (${ELIDED_HERE}):\n`],
-		["the advisor-only cut despite tool-side metadata", complete, limits, `Tool result (${ELIDED_HERE}):\n`],
+		["this view's cut", complete, undefined, `Tool result (${ELIDED_HERE}):\n`],
+		["this view's cut despite tool-side metadata", complete, limits, `Tool result (${ELIDED_HERE}):\n`],
 		["the tool's own truncation on a small result", small, truncated, `Tool result (${TOOL_ITSELF}):\n`],
-		["both cuts", complete, truncated, `Tool result (${ADVISOR_ONLY}; ${TOOL_ITSELF}):\n`],
+		["both cuts", complete, truncated, `Tool result (${SHORTENED_HERE}; ${TOOL_ITSELF}):\n`],
 		["nothing on an unshortened result", "const a = 1;", undefined, "Tool result:\n"],
 	])("labels %s", (_label, text, details, label) => {
 		const output = formatSessionHistoryMarkdown(readTranscript(text, details), { expandToolIO: true });
 		expect(output).toContain(label);
 	});
 
-	it("labels the advisor-only cut on the chunked path the advisor receives", () => {
+	it("labels this view's cut on the chunked path the advisor receives", () => {
 		const chunks = renderAdvisorDeltaChunks(readTranscript(complete) as AgentMessage[], {
 			wip: false,
 			includeThinking: false,
