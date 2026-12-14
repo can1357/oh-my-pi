@@ -755,5 +755,37 @@ describe("register-builtins lazy streams", () => {
 			controller.abort();
 			expect(await result).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
 		});
+
+		it("settles on caller cancel even when an already-settled provider result has a throwing errorStatus getter", async () => {
+			const parked = Promise.withResolvers<void>();
+			const poisonedMessage = { ...message("upstream error"), stopReason: "error" as const };
+			Object.defineProperty(poisonedMessage, "errorStatus", {
+				get() {
+					throw new Error("errorStatus getter exploded");
+				},
+			});
+			setBedrockProviderModule({
+				streamBedrock: () =>
+					({
+						async *[Symbol.asyncIterator]() {
+							yield { type: "start", partial: message() } as const;
+							parked.resolve();
+							await Promise.withResolvers<never>().promise;
+						},
+						result: () => Promise.resolve(poisonedMessage),
+					}) as unknown as AssistantMessageEventStream,
+			});
+			const controller = new AbortController();
+			const result = streamBedrock(createModel(), baseContext, {
+				signal: controller.signal,
+				streamIdleTimeoutMs: 0,
+				streamFirstEventTimeoutMs: 0,
+			}).result();
+			await parked.promise;
+			controller.abort();
+			const settled = await Promise.race([result, Bun.sleep(500).then(() => "timeout" as const)]);
+			expect(settled).not.toBe("timeout");
+			expect(settled).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
+		});
 	});
 });

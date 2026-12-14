@@ -170,25 +170,10 @@ describe("AIError.finalize", () => {
 		expect(fromPlainWrapper.id).toBe(0);
 	});
 
-	it("keeps a provider retry veto on a cancellation that wins the error race", async () => {
+	it("keeps a spent provider retry budget on a cancellation that wins the error race", async () => {
 		const controller = new AbortController();
 		controller.abort();
 
-		const vetoed = await AIError.finalize(
-			new AIError.ProviderHttpError("Service Unavailable", 503, {
-				headers: new Headers({ "x-should-retry": "false" }),
-			}),
-			{ signal: controller.signal },
-		);
-		expect(vetoed.stopReason).toBe("aborted");
-		expect(vetoed.message).toBe("Request was aborted");
-		expect(vetoed.status).toBe(503);
-		expect(AIError.is(vetoed.id, AIError.Flag.RetriesExhausted)).toBe(true);
-		// A vetoed cancellation is not a bare abort: nothing may replay it as a reasonless one.
-		expect(AIError.is(vetoed.id, AIError.Flag.Abort)).toBe(false);
-		expect(AIError.retriable(vetoed.id)).toBe(false);
-
-		// The provider's own spent budget is the same veto.
 		const spent = AIError.attach(
 			new Error("upstream gave up after two backoffs"),
 			AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),

@@ -50,6 +50,7 @@ function hasFinalResult(
 }
 
 function providerErrorFromSettledMessage(message: AssistantMessage): unknown {
+	if (!message || typeof message !== "object") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
 	const httpStatus = AIError.statusFromAssistantError(message, { rawId: true, skipAbortedMessage: true });
 	return httpStatus === undefined ? undefined : { status: httpStatus };
@@ -78,7 +79,13 @@ async function peekSettledProviderError(source: AsyncIterable<AssistantMessageEv
 		Promise.resolve().then(() => ({ state: "pending" as const })),
 	]);
 	if (settled.state === "rejected") return settled.reason;
-	if (settled.state === "fulfilled") return providerErrorFromSettledMessage(settled.value);
+	if (settled.state === "fulfilled") {
+		try {
+			return providerErrorFromSettledMessage(settled.value);
+		} catch (reason) {
+			return reason;
+		}
+	}
 	return undefined;
 }
 
