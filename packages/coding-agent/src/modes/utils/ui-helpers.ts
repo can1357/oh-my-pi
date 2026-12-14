@@ -87,7 +87,7 @@ import {
 import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
-import { displaceableBy } from "./displaceable";
+import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "./displaceable";
 import { UpdateNotice } from "../interactive/update-notice";
 
 /** What a history replay draws into and reads: the live mode, or a replica with a transcript of its own. */
@@ -639,20 +639,21 @@ export class UiHelpers {
 			pendingUsage = undefined;
 			pendingReadUsageCallIds = undefined;
 		};
-		// Rebuild-time mirror of the event controller's displaceable-poll
-		// bookkeeping: a `wait` that found every watched job still running is
-		// superseded by the next `wait` call, so a rebuilt transcript collapses a
-		// repeated-poll run to its final snapshot instead of replaying the spam.
+		// Rebuild-time mirror of the event controller's open-wait bookkeeping
+		// (`displaceable.ts`): a `wait` that found every watched job still running
+		// is superseded by the next `wait` call, and one the job output woke takes
+		// that output in and hands it to the next `wait`, so a rebuilt transcript
+		// collapses repeated polls and runs of waits to their final card instead of
+		// replaying the spam.
 		let waitingPoll: PendingTool | null = null;
 		const resolveWaitingPoll = (nextToolName?: string) => {
 			const previous = waitingPoll;
-			if (!previous) return;
+			if (!previous) return undefined;
 			waitingPoll = null;
-			if (nextToolName === "wait" && displaceableBy(previous) === "wait" && !transcript.retired(previous.block)) {
-				transcript.remove(previous.block);
-			}
-			// Sealing finalizes the block and stops the waiting-poll spinner.
-			previous.seal();
+			return settleOpenWait(previous, nextToolName, transcript);
+		};
+		const closeWaitingPoll = () => {
+			if (waitingPoll && closeOpenWait(waitingPoll)) waitingPoll = null;
 		};
 		let todoSnapshot: PendingTool | null = resume?.todo ?? null;
 		const resolveTodoSnapshot = (nextToolName?: string) => {
@@ -747,7 +748,10 @@ export class UiHelpers {
 				assistant.servedModelMismatch.set(ctx.servedModelTracker.check(message));
 				// Rebuild reconstructs immutable history; seal (not finalize) because
 				// a pending entry otherwise keeps the group active indefinitely.
-				if (assistantHasVisibleContent(message)) sealReadGroup();
+				if (assistantHasVisibleContent(message)) {
+					sealReadGroup();
+					closeWaitingPoll();
+				}
 				const errorPresentation = resolveAssistantErrorPresentation(message, ctx.viewSession.retryAttempt);
 				const errorMessage = errorPresentation.kind === "full" ? errorPresentation.text : null;
 				// The turn's footer goes under the last answer drawn, as live.
@@ -773,7 +777,7 @@ export class UiHelpers {
 					}
 					const tool = ctx.viewSession.getToolByName(content.name);
 					const renderToolName = toolRenderName(content.name, tool);
-					resolveWaitingPoll(renderToolName);
+					const run = resolveWaitingPoll(renderToolName);
 
 					if (renderToolName === "read" && readArgsCollapseIntoGroup(content.arguments)) {
 						if (errorMessage) {
@@ -827,6 +831,8 @@ export class UiHelpers {
 						timestamp: message.timestamp,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
+					// A card a repair reuses may hold the run it had live: the replay's own run replaces it.
+					if (renderToolName === "wait") pending.call?.setRun(run);
 					if (errorMessage) {
 						pending.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
@@ -986,9 +992,12 @@ export class UiHelpers {
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
 				// is counted whole.
 				if (turnUsage.observe(message)) runStartUnseen = false;
-				if (irc && (message.role === "custom" || message.role === "hookMessage"))
-					irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
-				else this.addMessageToChat(message, undefined, ctx);
+				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
+					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
+					if (irc && (message.role === "custom" || message.role === "hookMessage"))
+						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
+					else this.addMessageToChat(message, undefined, ctx);
+				}
 			}
 		}
 		flushPendingUsage();
