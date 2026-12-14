@@ -1003,6 +1003,40 @@ describe("kimi model detection via detectCompat", () => {
 			"",
 			"",
 		],
+		// An Azure resource name can carry another host class's marker (Copilot's `copilot-api.`).
+		[
+			"an Azure OpenAI resource named copilot-api",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.openai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.services.ai.azure.com/models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"a proxy whose path names Fireworks",
+			fromGpt4oMini({
+				provider: "my-kimi",
+				baseUrl: "https://gw.example/api.fireworks.ai/inference/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
 		["Moonshot", moonshot("kimi-k3.1-pro"), ".", "."],
 		["OpenRouter", openrouter("moonshotai/kimi-k2.6"), ".", "."],
 		["OpenCode Go", opencodeGo("kimi-k2.6"), ".", undefined],
@@ -1077,6 +1111,32 @@ describe("kimi model detection via detectCompat", () => {
 		const assistant = wireAssistant(convertMessages(model, { messages: [turn] }, model.compat));
 		expect(assistant.content).toBe(content);
 		expect(assistant.reasoning_content).toBe(reasoning);
+	});
+
+	// Kimi under the `deepseek` provider id sends a text-only turn as Kimi at any gateway does, and its
+	// flags say so: no reasoning field is required on turns without tool calls.
+	it("treats Kimi under the deepseek provider at a gateway as Kimi on a text-only turn", () => {
+		const asDeepseek = fromGpt4oMini({
+			provider: "deepseek",
+			baseUrl: "https://gw.example/v1",
+			id: "kimi-k3.1-pro",
+			reasoning: true,
+		});
+		const asMoonshot = fromGpt4oMini({
+			provider: "moonshot",
+			baseUrl: "https://gw.example/v1",
+			id: "kimi-k3.1-pro",
+			reasoning: true,
+		});
+		const send = (model: Model<"openai-completions">) => {
+			const turn = assistantMessage([{ type: "text", text: "Done." }], {
+				provider: model.provider,
+				model: model.id,
+			});
+			return wireAssistant(convertMessages(model, { messages: [turn] }, model.compat));
+		};
+		expect(asDeepseek.compat.requiresReasoningContentForAllAssistantTurns).toBe(false);
+		expect(send(asDeepseek)).toEqual(send(asMoonshot));
 	});
 
 	// Moonshot K2.6 `thinking.keep: "all"` preserves historical reasoning across tool calls.
