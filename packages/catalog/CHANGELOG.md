@@ -5,6 +5,12 @@
 ### Fixed
 
 - Fixed a loopback or LAN base URL, such as a local proxy at `http://127.0.0.1:8787/v1`, switching off the first-event stream timeout: a request its upstream never answered waited until the run was killed instead of timing out and being retried. The llama.cpp, LM Studio, vLLM and Ollama providers still wait for the first event without a limit ([#22092](https://github.com/can1357/oh-my-pi/pull/22092) by [@abilliontokens](https://github.com/abilliontokens))
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
 
 ## [19.6.0] - 2026-12-12
 
