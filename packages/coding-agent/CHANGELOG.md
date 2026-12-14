@@ -5,6 +5,7 @@
 ### Fixed
 
 - MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath`. `cd` doesn't change an MCP server's own directory, so pass absolute paths to reach local files from the shell's directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
+- Tool commands run in `bash` after `cd` no longer refuse fields whose names merely look like paths but whose type can't hold one, such as a numeric `max_per_file` ([#22656](https://github.com/can1357/oh-my-pi/issues/22656)).
 
 ## [19.6.0] - 2026-12-12
 

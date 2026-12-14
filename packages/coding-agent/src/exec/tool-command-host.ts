@@ -21,8 +21,28 @@ import { requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
 const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
 
 /**
+ * Whether a property schema can hold a path: a string, or an array of them. Schemas that don't say (no type,
+ * `$ref`) may; a field typed only as a number, boolean, or object can't, whatever its name (`max_per_file`).
+ */
+function mayHoldPath(schema: unknown): boolean {
+	if (!isRecord(schema)) return true;
+	for (const key of ["anyOf", "oneOf"] as const) {
+		const variants = schema[key];
+		if (Array.isArray(variants) && !variants.some(mayHoldPath)) return false;
+	}
+	const allOf = schema.allOf;
+	if (Array.isArray(allOf) && !allOf.every(mayHoldPath)) return false;
+	const values = "const" in schema ? [schema.const] : Array.isArray(schema.enum) ? schema.enum : undefined;
+	if (values && !values.some(value => typeof value === "string")) return false;
+	const types = typeof schema.type === "string" ? [schema.type] : Array.isArray(schema.type) ? schema.type : undefined;
+	if (!types) return true;
+	return types.includes("string") || (types.includes("array") && mayHoldPath(schema.items));
+}
+
+/**
  * The first argument that may resolve against the session cwd, including omitted path parameters
- * whose defaults may use it. Explicitly non-local paths and values with a scheme or host are exempt.
+ * whose defaults may use it. Only path-named fields whose schema can hold a string count. Explicitly
+ * non-local paths and values with a scheme or host are exempt.
  */
 function cwdRelativePathArgument(
 	args: Record<string, unknown>,
@@ -33,6 +53,7 @@ function cwdRelativePathArgument(
 		if (!PATH_ARGUMENT.test(key)) continue;
 		const property = properties?.[key];
 		if (isRecord(property) && property["x-omp-path"] === false) continue;
+		if (!mayHoldPath(property)) continue;
 		const value = args[key];
 		if (value === undefined) return `--${key} (omitted)`;
 		for (const item of Array.isArray(value) ? value : [value]) {

@@ -324,6 +324,36 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 		expect(reply).toEqual({ exitCode: 0, stdout: `${expected}\n`, stderr: "" });
 	});
 
+	it.each([
+		["a number", { type: "integer" }, [], 0],
+		["a boolean", { type: "boolean" }, [], 0],
+		["a nullable number", { anyOf: [{ type: "number" }, { type: "null" }] }, [], 0],
+		["a string enum", { enum: ["all", "one"] }, [], 2],
+		["an array of strings", { type: "array", items: { type: "string" } }, [], 2],
+		["a nullable string", { type: ["string", "null"] }, [], 2],
+		["untyped", {}, [], 2],
+		["a number given explicitly", { type: "number" }, ["--max-per-file", "3"], 0],
+	] as const)(
+		"checks a path-named field typed as %s only if it can hold a path",
+		async (_name, property, args, exitCode) => {
+			const executed: unknown[] = [];
+			const tool: Tool = {
+				name: "symbols",
+				label: "Symbols",
+				description: "Lists symbols.",
+				parameters: { type: "object", properties: { max_per_file: property } },
+				async execute(_id, received) {
+					executed.push(received);
+					return { content: [{ type: "text", text: "listed" }] };
+				},
+			};
+			const handler = createToolCommandHandler({ session: commandSession([tool]), toolCallId: "call" });
+			const reply = await handler({ ...request(tool.name, [...args]), cwd: elsewhere });
+			expect(reply).toMatchObject({ exitCode });
+			expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
+		},
+	);
+
 	it("forwards the shell directory into an MCP tool's cwd marked x-omp-path: cwd", async () => {
 		const received: unknown[] = [];
 		const runner: Tool & { mcpServerName: string; mcpToolName: string } = {
