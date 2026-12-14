@@ -202,6 +202,7 @@ export class EnhancedPasteController {
 		this.#readTimer = undefined;
 		if (this.#state?.phase === "reading") {
 			this.#state.image?.resolve(null);
+			this.#keepConfirmed(this.#state);
 			this.#state = undefined;
 		} else if (this.#state?.phase === "abandoned") {
 			this.#state = undefined;
@@ -255,6 +256,13 @@ export class EnhancedPasteController {
 		const listing = state.tentative;
 		state.tentative = undefined;
 		this.#startIncoming(listing);
+	}
+
+	/** A read that ends without its reply keeps the set-aside listings that carry a password; a passwordless one may have been the reply. */
+	#keepConfirmed(state: PasteReadState): void {
+		const aside = state.aside;
+		state.aside = undefined;
+		for (const listing of aside ?? []) if (listing.pw) this.#enqueue(listing);
 	}
 
 	#flushAside(state: PasteReadState): void {
@@ -311,7 +319,7 @@ export class EnhancedPasteController {
 			// Without id echo, a passwordless OK may be the reply's.
 			if (!pw && !this.#echoesReadId) {
 				if (state.phase === "reading") state.tentative = listing;
-				this.#restartReadTimer(state);
+				else this.#restartReadTimer(state);
 			} else this.#startIncoming(listing);
 			return;
 		}
@@ -327,19 +335,21 @@ export class EnhancedPasteController {
 			this.#restartReadTimer(state);
 			return;
 		}
-		if (state.phase === "reading") this.#restartReadTimer(state);
-		else if (target === "incoming") this.#restartIncomingTimer(state);
+		if (state.phase !== "reading" && target === "incoming") this.#restartIncomingTimer(state);
 		const encodedMime = packet.metadata.get("mime");
-		if (!encodedMime) return;
-		const mimeType = decodeBase64Utf8(encodedMime);
+		const mimeType = encodedMime ? decodeBase64Utf8(encodedMime) : undefined;
+		// A packet that lists a waiting paste event's types is not the reply's, so it keeps the read's deadline.
+		const tentative = state.phase === "reading" ? state.tentative : undefined;
+		const listsTentative = tentative && mimeType && (!packet.payload || mimeType === MIME_LISTING_TARGET);
+		if (state.phase === "reading" && !listsTentative) this.#restartReadTimer(state);
 		if (!mimeType) return;
 
 		if (state.phase === "listing") {
 			this.#addToListing(state, mimeType, packet.payload);
 			return;
 		}
-		if (state.tentative && (!packet.payload || mimeType === MIME_LISTING_TARGET)) {
-			this.#addToListing(state.tentative, mimeType, packet.payload);
+		if (tentative && listsTentative) {
+			this.#addToListing(tentative, mimeType, packet.payload);
 			return;
 		}
 		if (packet.payload) state.tentative = undefined;
@@ -397,13 +407,13 @@ export class EnhancedPasteController {
 		state.tentative = undefined;
 		if (closed && closed.mimes.length > 0 && state.chunks.length === 0) {
 			this.#enqueue(closed, state);
-			this.#restartReadTimer(state);
 			return;
 		}
 		clearTimeout(this.#readTimer);
 		this.#readTimer = undefined;
 		this.#state = undefined;
 		if (state.chunks.length > 0) this.#flushAside(state);
+		else this.#keepConfirmed(state);
 		let pending: void | Promise<void>;
 		try {
 			pending = this.#deliver(state);
