@@ -3498,7 +3498,7 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
-		const managedRoot = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
+		const managedRoot = this.#managedSessionRoot();
 		const nextSessionDir =
 			resolvedTargetDir ??
 			(managedRoot
@@ -4156,16 +4156,12 @@ export class SessionManager {
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			const recordedCwd = this.#header?.cwd;
 			const designated = this.#sessionStorageDirs.includes(this.#sessionDir);
 			// A bucket-named folder a file was merely opened from (a backup copy) is no sessions root.
-			const managedRoot = designated
-				? (resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
-					(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined))
-				: undefined;
+			const managedRoot = designated ? this.#managedSessionRoot() : undefined;
 			if (managedRoot) {
-				// A bucket under a designated root is session storage too, as `moveTo` records it (file-change
-				// privacy excludes only designated folders and the default sessions root).
+				// A bucket under a designated root is session storage too, as `moveTo` records it: file-change
+				// privacy reads that list for folders outside the default sessions root.
 				this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage, managedRoot);
 				this.#rememberSessionStorageDir(this.#sessionDir);
 			} else if (!designated) {
@@ -4173,6 +4169,18 @@ export class SessionManager {
 			}
 			this.#fallbackRuntimeOnly = false;
 		}
+	}
+
+	/**
+	 * The sessions root whose project bucket `#sessionDir` is: the bucket of the runtime cwd, or of the recorded one
+	 * for a session that runs elsewhere (a fallback, a `--cwd` pin).
+	 */
+	#managedSessionRoot(): string | undefined {
+		const recordedCwd = this.#header?.cwd;
+		return (
+			resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
+			(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined)
+		);
 	}
 
 	/** Additional workspace directories beyond cwd (multi-root), absolute and normalized. */
