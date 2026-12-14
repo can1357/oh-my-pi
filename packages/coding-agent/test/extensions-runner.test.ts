@@ -2352,6 +2352,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const context = toolContext("yolo", { toolSecrets });
@@ -2413,6 +2414,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const { runner } = await setup({
