@@ -512,7 +512,8 @@ export interface InteractiveModeContext {
 	setTerminalProgress(busy: boolean): void;
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
+	 * approval or login prompt); focus moves into it unless `options.focus` is false, and a focus
+	 * selector keeps following its pick as in `Overlays.show`. Closing the
 	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
