@@ -9,6 +9,7 @@ import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-resc
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
+import { feedback } from "../modes/view-model/chrome/status-notice";
 import {
 	COMPACT_MODES,
 	findCompactMode,
@@ -164,6 +165,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.updatePendingMessagesDisplay();
 		ctx.showStatus(
 			`${compactionLabel(parsed.mode, "pending", currentTheme().symbols)} queued for when the agent yields`,
+			feedback.state,
 		);
 		ctx.runYieldCompaction();
 	} else {

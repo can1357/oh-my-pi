@@ -11,7 +11,7 @@
  * and OpenRouter response-cache hits across advisor calls.
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -161,7 +161,7 @@ export function createSettingsAwareStreamFn(
 		// after a concurrent response may have warmed the session, so it is
 		// fitted as replaying.
 		const nativeHistoryReplay =
-			Object.hasOwn(maxInFlightRequests, model.provider) ||
+			providerHasInFlightLimit(model.provider, maxInFlightRequests) ||
 			openAIResponsesReplaysNativeHistory(model, streamOptions?.providerSessionState);
 		const tokenizerKey = `${model.provider}\0${model.api}\0${model.id}\0${nativeHistoryReplay}`;
 		let tokenizer = tokenizers.get(tokenizerKey);

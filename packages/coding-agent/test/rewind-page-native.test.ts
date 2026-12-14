@@ -5,6 +5,7 @@
  */
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
@@ -13,7 +14,7 @@ import { interactiveFixture } from "./helpers/ucodingagen25";
 const UP = "\x1b[A";
 const RIGHT = "\x1b[C";
 const LEFT = "\x1b[D";
-const ESCAPE = "\x1b";
+const ESCAPE = "\x1b[27u";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 1 };
@@ -129,6 +130,26 @@ describe("native rewind page and session reset", () => {
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("4/4");
 		// The page is no sheet of the fixture.session.
 		expect(ui.surface("inline")?.layer).toEqual([]);
+	});
+
+	it("keeps a rapid third Escape on the last item and reveals its bottom", async () => {
+		fixture.session.sessionManager.appendMessage(assistant("final paragraph\n\n".repeat(90)));
+		await using ui = await nativeShell(fixture.mode.shell);
+		new InputController(fixture.mode).setupKeyHandlers();
+		fixture.mode.shell.focus(fixture.mode.composer.field);
+		ui.type(ESCAPE);
+		ui.type(ESCAPE);
+		expect(ui.surface("screen")?.role).toBe("omp.rewind");
+		ui.type(ESCAPE);
+
+		const page = ui.surface("screen")!;
+		const last = page.main.at(-1)!;
+		const pick = ui.children(last).find(node => node.p.mark === "pick")!;
+		expect(textOf(ui, pick)).toContain("final paragraph");
+		expect(page.reveals.at(-1)).toEqual([pick.id, "end"]);
+
+		ui.type(ESCAPE);
+		expect(ui.surface("screen")).toBeUndefined();
 	});
 
 	it("moves the outline with the keys: the turns a rewind drops are marked", async () => {
