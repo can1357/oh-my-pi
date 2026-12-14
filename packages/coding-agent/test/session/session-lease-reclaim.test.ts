@@ -1,0 +1,598 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import {
+	SessionManager,
+	SessionMoveRefusedError,
+	type SessionPersistenceNotice,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	FileSessionStorage,
+	probeSessionLeases,
+	tryAcquireSessionLease,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import type { DaemonClient } from "../../src/daemon/protocol";
+import { SESSION_LEASES_KIND } from "../../src/session/move-control";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+
+async function restartDaemon(daemon: IsolatedDaemon, whileStopped?: () => Promise<void>) {
+	const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
+	if (!witness) throw new Error("Could not acquire a restart witness");
+	try {
+		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+		await waitFor(() => {
+			try {
+				witness.assertHeld();
+				return false;
+			} catch (error) {
+				if (error instanceof Error && error.message.includes("connection was lost")) return true;
+				throw error;
+			}
+		}, "lease connection loss");
+	} finally {
+		witness.release();
+	}
+	await closeDaemonClient();
+	await whileStopped?.();
+	return startDaemon(daemon);
+}
+
+async function startDaemon(daemon: IsolatedDaemon) {
+	const peer = await daemonClient();
+	daemon.track(peer.welcome.daemon.pid);
+	return peer;
+}
+
+async function expectPeerCanClaim(peer: DaemonClient, key: string, whileHeld?: () => Promise<void>) {
+	const claim = { profile: getSessionsDir(), key };
+	expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+	try {
+		await whileHeld?.();
+	} finally {
+		await peer.call(SESSION_LEASES_KIND, "release", claim);
+	}
+}
+
+async function openJournal(manager: SessionManager, content = "before") {
+	await manager.ensureOnDisk();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Expected a session journal");
+	const id = manager.getSessionId();
+	const entryId = manager.appendMessage({ role: "user", content, timestamp: 1 });
+	manager.flushSync();
+	const original = await Bun.file(file).text();
+	return { file, id, entryId, original };
+}
+
+async function restartWithForeignJournal(daemon: IsolatedDaemon, file: string, id: string) {
+	const root = path.dirname(file);
+	const foreign = SessionManager.create(root, root, new FileSessionStorage());
+	const replacement = await openJournal(foreign, "theirs").finally(() => foreign.close());
+	expect(replacement.id).not.toBe(id);
+	const peer = await restartDaemon(daemon, () => fs.rename(replacement.file, file));
+	return { peer, replacement: replacement.original };
+}
+
+async function prepareMove(manager: SessionManager, root: string) {
+	const source = await openJournal(manager);
+	const artifacts = manager.getArtifactsDir();
+	if (!artifacts) throw new Error("Missing source artifacts directory");
+	await Bun.write(path.join(artifacts, "1.bash.log"), "tool output");
+	const target = path.join(root, "target");
+	await fs.mkdir(target);
+	return { ...source, artifacts, target };
+}
+
+function journal(content: string) {
+	const { entries, malformedRecords } = parseSessionContent(content);
+	expect(malformedRecords).toBe(0);
+	const header = entries[0];
+	if (header?.type !== "session") throw new Error("Missing session header");
+	const turns = entries.flatMap(entry =>
+		entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+	);
+	return { id: header.id, continuationOf: header.continuationOf, turns };
+}
+
+function reserveWithoutRetry(id: string) {
+	// Cancel the background enrollment before yielding, so only the explicit probe can contact the daemon.
+	const intervals = spyOn(globalThis, "setInterval");
+	try {
+		return tryAcquireSessionLease(id);
+	} finally {
+		for (const result of intervals.mock.results) {
+			if (result.type === "return") clearInterval(result.value);
+		}
+		intervals.mockRestore();
+	}
+}
+
+async function expectLeaseLostOnAppend(manager: SessionManager, file: string, id: string, unchanged: string) {
+	const notices: SessionPersistenceNotice[] = [];
+	const errors: Error[] = [];
+	manager.onPersistenceNotice(notice => notices.push(notice));
+	manager.onPersistenceError(error => errors.push(error));
+	manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+	manager.flushSync();
+
+	const sibling = manager.getSessionFile();
+	if (!sibling) throw new Error("Missing continuation journal");
+	expect(errors).toEqual([]);
+	expect(await Bun.file(file).text()).toBe(unchanged);
+	expect(sibling).not.toBe(file);
+	expect(path.dirname(sibling)).toBe(path.dirname(file));
+	expect(manager.getSessionId()).not.toBe(id);
+	expect(notices).toEqual([{ reason: "lease-lost", from: file, to: sibling }]);
+	expect(journal(await Bun.file(sibling).text())).toEqual({
+		id: manager.getSessionId(),
+		continuationOf: id,
+		turns: ["before", "after"],
+	});
+}
+
+describe("session leases after a daemon restart", () => {
+	it.each(["append", "rewrite"])(
+		"keeps the original journal and reclaims its lease on an uncontested %s",
+		async operation => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-reclaim-");
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, entryId, original } = await openJournal(manager);
+				const peer = await restartDaemon(daemon);
+				if (operation === "rewrite") {
+					const entry = manager.getEntry(entryId);
+					if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+					entry.message.content = "revised";
+					await manager.rewriteEntries();
+				} else {
+					manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+				}
+				manager.flushSync();
+
+				expect(manager.getSessionFile()).toBe(file);
+				expect(manager.getSessionId()).toBe(id);
+				expect(manager.getHeader()?.continuationOf).toBeUndefined();
+				expect(storage.listFilesSync(dir.path(), "*.jsonl")).toEqual([file]);
+				const saved = await Bun.file(file).text();
+				if (operation === "append") expect(saved.startsWith(original)).toBe(true);
+				expect(journal(saved)).toEqual({
+					id,
+					continuationOf: undefined,
+					turns: operation === "append" ? ["before", "after"] : ["revised"],
+				});
+				const probe = { profile: getSessionsDir(), ids: [id] };
+				expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true]);
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
+	it("continues as lease-lost without touching a foreign journal swapped in during restart", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-replaced-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			const { file, id } = await openJournal(manager);
+			const { replacement } = await restartWithForeignJournal(daemon, file, id);
+			await expectLeaseLostOnAppend(manager, file, id, replacement);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not reclaim a replaced journal's session lease on pathless inspection", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-pathless-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id } = await openJournal(manager);
+			const { peer, replacement } = await restartWithForeignJournal(daemon, file, id);
+			const held = storage.hasSessionClaim(id);
+			await expectPeerCanClaim(peer, `session:${id}`);
+			expect(held).toBe(false);
+			await expectLeaseLostOnAppend(manager, file, id, replacement);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it.each(["session", "publish"])(
+		"continues the first append as lease-lost when a peer took only the %s lease",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-contended-");
+			const root = await fs.realpath(dir.path());
+			const manager = SessionManager.create(root, root, new FileSessionStorage());
+			try {
+				const { file, id, original } = await openJournal(manager);
+				const peer = await restartDaemon(daemon);
+				const key = kind === "session" ? `session:${id}` : `publish:${file}`;
+				const claim = { profile: getSessionsDir(), key };
+				expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+				try {
+					await expectLeaseLostOnAppend(manager, file, id, original);
+				} finally {
+					await peer.call(SESSION_LEASES_KIND, "release", claim);
+				}
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
+	it.each(["first", "second"])(
+		"continues as lease-lost on publish contention when the %s manager appends after a local reopen",
+		async appender => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-reopen-contended-");
+			const root = await fs.realpath(dir.path());
+			const first = SessionManager.create(root, root, new FileSessionStorage());
+			try {
+				const { file, id, original } = await openJournal(first);
+				const peer = await restartDaemon(daemon);
+				const claim = { profile: getSessionsDir(), key: `publish:${file}` };
+				expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+				try {
+					const second = await SessionManager.open(file, root, new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					try {
+						expect(second.getSessionFile()).toBe(file);
+						expect(second.getSessionId()).toBe(id);
+						await expectLeaseLostOnAppend(appender === "first" ? first : second, file, id, original);
+					} finally {
+						await second.close();
+					}
+				} finally {
+					await peer.call(SESSION_LEASES_KIND, "release", claim);
+				}
+			} finally {
+				await first.close();
+			}
+		},
+		30_000,
+	);
+
+	it("releases the idle writer's provisional publish lease when a local reopen loses the session", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-rollback-");
+		const root = await fs.realpath(dir.path());
+		const first = SessionManager.create(root, root, new FileSessionStorage());
+		try {
+			const { file, id, original } = await openJournal(first);
+			const peer = await restartDaemon(daemon);
+			await expectPeerCanClaim(peer, `session:${id}`, async () => {
+				const second = await SessionManager.open(file, root, new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					await expectLeaseLostOnAppend(second, file, id, original);
+					await expectPeerCanClaim(peer, `publish:${file}`);
+				} finally {
+					await second.close();
+				}
+			});
+		} finally {
+			await first.close();
+		}
+	}, 30_000);
+
+	it("refuses a move without mutation when a peer holds only the source publish lease", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-contended-");
+		const root = await fs.realpath(dir.path());
+		const manager = SessionManager.create(root, root, new FileSessionStorage());
+		try {
+			const { file, id, original, artifacts, target } = await prepareMove(manager, root);
+			const originalArtifacts = await fs.readdir(artifacts);
+			const peer = await restartDaemon(daemon);
+			await expectPeerCanClaim(peer, `publish:${file}`, async () => {
+				await expect(manager.moveTo(target, target)).rejects.toBeInstanceOf(SessionMoveRefusedError);
+				expect(manager.getCwd()).toBe(root);
+				expect(manager.getSessionFile()).toBe(file);
+				expect(await Bun.file(file).text()).toBe(original);
+				expect(await fs.readdir(artifacts)).toEqual(originalArtifacts);
+				expect(await Bun.file(path.join(artifacts, "1.bash.log")).text()).toBe("tool output");
+				expect(await fs.readdir(target)).toEqual([]);
+
+				await expectLeaseLostOnAppend(manager, file, id, original);
+			});
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("moves the journal and artifacts after reclaiming an uncontested source", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-");
+		const root = await fs.realpath(dir.path());
+		const manager = SessionManager.create(root, root, new FileSessionStorage());
+		try {
+			const { file, id, artifacts, target } = await prepareMove(manager, root);
+			await restartDaemon(daemon);
+			await manager.moveTo(target, target);
+
+			const moved = path.join(target, path.basename(file));
+			expect(manager.getCwd()).toBe(target);
+			expect(manager.getSessionFile()).toBe(moved);
+			expect(await Bun.file(file).exists()).toBe(false);
+			expect(journal(await Bun.file(moved).text())).toEqual({ id, continuationOf: undefined, turns: ["before"] });
+			const movedArtifact = path.join(target, path.basename(artifacts), "1.bash.log");
+			expect(await Bun.file(movedArtifact).text()).toBe("tool output");
+			expect(await Bun.file(path.join(artifacts, "1.bash.log")).exists()).toBe(false);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not reclaim a lost session lease when inspecting journal ownership", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-inspect-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id } = await openJournal(manager);
+			const peer = await restartDaemon(daemon);
+			expect(storage.isSessionOwnedElsewhere(file)).toBe(false);
+
+			const claim = { profile: getSessionsDir(), key: `session:${id}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+			await peer.call(SESSION_LEASES_KIND, "release", claim);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not enroll an offline reservation when probing an unrelated session", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		const id = Bun.randomUUIDv7();
+		const reservation = reserveWithoutRetry(id);
+		if (!reservation) throw new Error("Could not reserve offline session");
+		try {
+			const peer = await startDaemon(daemon);
+			const profile = getSessionsDir();
+			const otherId = Bun.randomUUIDv7();
+			const other = { profile, key: `session:${otherId}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", other)).toBe(true);
+			try {
+				// Observe a real remote result, even if the bridge briefly caches a failed startup probe.
+				await waitFor(() => probeSessionLeases([otherId]).held.includes(otherId), "unrelated peer lease");
+				const claim = { profile, key: `session:${id}` };
+				expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+				await peer.call(SESSION_LEASES_KIND, "release", claim);
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "release", other);
+			}
+		} finally {
+			reservation.release();
+		}
+	}, 30_000);
+
+	it("retains the append rejected by a move fence and persists every turn once after thaw", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-fenced-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			const { file, id, original } = await openJournal(manager);
+			const peer = await restartDaemon(daemon);
+			const { token } = await peer.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", {
+				profile: getSessionsDir(),
+			});
+			try {
+				const entryId = manager.appendMessage({ role: "user", content: "during", timestamp: 2 });
+				expect(manager.getEntry(entryId)).toMatchObject({ type: "message", message: { content: "during" } });
+				expect(await Bun.file(file).text()).toBe(original);
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "endMove", { token });
+			}
+
+			manager.appendMessage({ role: "user", content: "after", timestamp: 3 });
+			manager.flushSync();
+			expect(manager.getSessionFile()).toBe(file);
+			expect(journal(await Bun.file(file).text())).toEqual({
+				id,
+				continuationOf: undefined,
+				turns: ["before", "during", "after"],
+			});
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("lets a second local manager reclaim the journal and holds it until both managers close", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-shared-");
+		const first = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const id = first.getSessionId();
+		try {
+			const { file } = await openJournal(first);
+			const peer = await restartDaemon(daemon);
+			const storage = new FileSessionStorage();
+			expect(storage.isSessionOwnedElsewhere(file)).toBe(false);
+			const second = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			try {
+				second.appendMessage({ role: "user", content: "second manager", timestamp: 2 });
+				second.flushSync();
+				expect(second.getSessionFile()).toBe(file);
+				expect(second.getSessionId()).toBe(id);
+			} finally {
+				await second.close();
+			}
+			const probe = { profile: getSessionsDir(), ids: [id] };
+			expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true]);
+			first.appendMessage({ role: "user", content: "first manager", timestamp: 3 });
+			first.flushSync();
+			expect(first.getSessionFile()).toBe(file);
+			expect(journal(await Bun.file(file).text())).toEqual({
+				id,
+				continuationOf: undefined,
+				turns: ["before", "second manager", "first manager"],
+			});
+		} finally {
+			await first.close();
+		}
+		expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [] });
+	}, 30_000);
+
+	it("reclaims the publish lease before appending through an already-open managed writer", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-publish-reclaim-");
+		const file = dir.join("session.jsonl");
+		const writer = new FileSessionStorage().openWriter(file, { managed: true });
+		try {
+			await writer.append("before\n");
+			const peer = await restartDaemon(daemon);
+			await writer.append("after\n");
+			const claim = { profile: getSessionsDir(), key: `publish:${file}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(false);
+			await writer.flush();
+			expect(await Bun.file(file).text()).toBe("before\nafter\n");
+		} finally {
+			await writer.close();
+		}
+	}, 30_000);
+
+	it("rejects a managed writer append while a peer holds only the publish lease", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-writer-contended-");
+		const file = dir.join("session.jsonl");
+		const writer = new FileSessionStorage().openWriter(file, { managed: true });
+		try {
+			await writer.append("before\n");
+			const peer = await restartDaemon(daemon);
+			const claim = { profile: getSessionsDir(), key: `publish:${file}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+			try {
+				expect(() => writer.appendSync!("blocked\n")).toThrow();
+				expect(await Bun.file(file).text()).toBe("before\n");
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "release", claim);
+			}
+		} finally {
+			await writer.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("fails closed through a stale managed writer after a foreign journal replacement", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-writer-foreign-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id } = await openJournal(manager);
+			const stale = storage.openWriter(file, { managed: true });
+			try {
+				const { peer, replacement } = await restartWithForeignJournal(daemon, file, id);
+				// Direct append first: the descriptor must fail closed before any
+				// session-level recovery gets a chance to quarantine the binding.
+				expect(() => stale.appendSync!("corrupt\n")).toThrow();
+				expect(await Bun.file(file).text()).toBe(replacement);
+				expect(storage.hasSessionClaim(id, file)).toBe(false);
+				expect(() => stale.appendSync!("corrupt-again\n")).toThrow();
+				expect(await Bun.file(file).text()).toBe(replacement);
+				await expectPeerCanClaim(peer, `publish:${file}`);
+			} finally {
+				await stale.close().catch(() => undefined);
+			}
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("fails closed through the first writer after a second writer rebinds the publish lease", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-writer-generation-");
+		const file = dir.join("session.jsonl");
+		const storage = new FileSessionStorage();
+		const first = storage.openWriter(file, { managed: true });
+		try {
+			await first.append("before\n");
+			const peer = await restartDaemon(daemon, async () => {
+				const staging = dir.join("staging.jsonl");
+				await Bun.write(staging, "foreign\n");
+				await fs.rename(staging, file);
+			});
+			void peer;
+			const second = storage.openWriter(file, { managed: true });
+			try {
+				// The second writer rebinds the shared publish binding; the first
+				// writer must still notice the binding changed under its descriptor.
+				expect(() => first.appendSync!("corrupt\n")).toThrow();
+				expect(await Bun.file(file).text()).toBe("foreign\n");
+			} finally {
+				await second.close().catch(() => undefined);
+			}
+		} finally {
+			await first.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("claims a confirmed empty file on a first claim", async () => {
+		using dir = TempDir.createSync("omp-empty-claim-");
+		const file = dir.join("empty.jsonl");
+		await Bun.write(file, "");
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(Bun.randomUUIDv7(), file);
+		expect(release).not.toBeNull();
+		release?.();
+	}, 30_000);
+
+	it("recovers the first manager after a second manager rewrites the journal", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-two-managers-");
+		const storage = new FileSessionStorage();
+		const first = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, entryId } = await openJournal(first);
+			const second = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				await restartDaemon(daemon);
+				const entry = second.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = "revised";
+				await second.rewriteEntries();
+				second.flushSync();
+
+				first.appendMessage({ role: "user", content: "from first", timestamp: 3 });
+				first.flushSync();
+				expect(first.getSessionFile()).toBe(file);
+				const saved = journal(await Bun.file(file).text());
+				expect(saved.turns).toContain("revised");
+				expect(saved.turns).toContain("from first");
+			} finally {
+				await second.close();
+			}
+		} finally {
+			await first.close();
+		}
+	}, 30_000);
+
+	it("refuses recovery against a copy at the wrong path and still recovers the owner path", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-wrongpath-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id } = await openJournal(manager);
+			const peer = await restartDaemon(daemon);
+			const copy = dir.join("copy.jsonl");
+			await fs.copyFile(file, copy);
+			expect(storage.hasSessionClaim(id, copy)).toBe(false);
+			await expectPeerCanClaim(peer, `session:${id}`);
+			expect(storage.hasSessionClaim(id, file)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+});

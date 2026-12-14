@@ -6,9 +6,13 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	tryAcquireSessionLease,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
+import { closeDaemonClient, daemonClient } from "../src/daemon/client";
+import { SESSION_LEASES_KIND } from "../src/session/move-control";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 
 const tempDirs: TempDir[] = [];
 
@@ -76,6 +80,29 @@ function createFileSession(storage?: FileSessionStorage) {
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile) throw new Error("Expected a persisted session file path");
 	return { cwd, sessionDir, manager, sessionFile };
+}
+
+async function restartDaemon(daemon: IsolatedDaemon) {
+	const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
+	if (!witness) throw new Error("Could not acquire a restart witness");
+	try {
+		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+		await waitFor(() => {
+			try {
+				witness.assertHeld();
+				return false;
+			} catch (error) {
+				if (error instanceof Error && error.message.includes("connection was lost")) return true;
+				throw error;
+			}
+		}, "lease connection loss");
+	} finally {
+		witness.release();
+	}
+	await closeDaemonClient();
+	const peer = await daemonClient();
+	daemon.track(peer.welcome.daemon.pid);
+	return peer;
 }
 
 describe("SessionManager JSONL software-crash durability", () => {
@@ -248,6 +275,66 @@ describe("SessionManager JSONL software-crash durability", () => {
 		expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
 		expect(failures).toHaveLength(1);
 	});
+
+	it("continues exactly once in order when ENOSPC follows a lost session claim", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const { manager, sessionDir, sessionFile } = createFileSession(new FileSessionStorage());
+		try {
+			manager.appendMessage(assistant("seed"));
+			manager.appendMessage(user("before"));
+			manager.flushSync();
+			const original = fs.readFileSync(sessionFile);
+			const id = manager.getSessionId();
+			const peer = await restartDaemon(daemon);
+			const claim = { profile: getSessionsDir(), key: `session:${id}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+
+			const failures: Error[] = [];
+			manager.onPersistenceError(error => failures.push(error));
+			let continuation: string;
+			const failWrite = () => {
+				throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+			};
+			const writeSpy = spyOn(fs, "writeSync").mockImplementation(failWrite);
+			const writeFileSpy = spyOn(fs, "writeFileSync").mockImplementation(failWrite);
+			try {
+				manager.appendMessage(user("during-enospc"));
+				const target = manager.getSessionFile();
+				if (!target) throw new Error("Missing continuation journal");
+				continuation = target;
+				expect(continuation).not.toBe(sessionFile);
+				expect(() => manager.flushSync()).toThrow("ENOSPC");
+				expect(fs.readFileSync(sessionFile)).toEqual(original);
+
+				manager.appendMessage(user("still-enospc"));
+				expect(manager.getSessionFile()).toBe(continuation);
+				expect(() => manager.flushSync()).toThrow("ENOSPC");
+				expect(fs.readFileSync(sessionFile)).toEqual(original);
+			} finally {
+				writeFileSpy.mockRestore();
+				writeSpy.mockRestore();
+				await peer.call(SESSION_LEASES_KIND, "release", claim);
+			}
+
+			manager.appendMessage(user("after-enospc"));
+			manager.flushSync();
+			expect(manager.getSessionFile()).toBe(continuation);
+			const siblings = fs
+				.readdirSync(sessionDir)
+				.filter(name => name.endsWith(".jsonl"))
+				.map(name => path.join(sessionDir, name))
+				.filter(file => file !== sessionFile);
+			expect(siblings).toEqual([continuation]);
+			expect(fs.readFileSync(sessionFile)).toEqual(original);
+			const entries = readEntries(continuation);
+			expect(entries[0]).toMatchObject({ type: "session", continuationOf: id });
+			const users = entries.filter(entry => entry.message?.role === "user").map(entry => entry.message?.content);
+			expect(users).toEqual(["before", "during-enospc", "still-enospc", "after-enospc"]);
+			expect(failures.length).toBeGreaterThan(0);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
 
 	describe("discardEntryDurably", () => {
 		async function discardAfter(appendChildren: (manager: SessionManager) => string) {
