@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `wait` now shows the time left for a `bash` command that moved to the background instead of saying `no deadline`. It also shows when the timer is paused for approval.
+- `wait` now shows the time left for a `bash` command that moved to the background instead of saying `no deadline`. It also shows when the timer is paused for approval ([#22843](https://github.com/can1357/oh-my-pi/pull/22843) by [@dikmri](https://github.com/dikmri)).
 
 ## [19.6.1] - 2026-12-14
 
