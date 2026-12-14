@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - `/fork` and `/new` now save to `--session-dir` in a session picked from `omp --resume`, and in one resumed outside its recorded directory unless `--session-dir` is named like the recorded project's session folder ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - `--continue` on a volume without file IDs (which reports inode 0 for every directory) no longer takes an unrelated directory on the same volume for the session's moved project ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
