@@ -254,29 +254,42 @@ export function appendSubsectionLines(target: Subsection, sourceLines: readonly 
 }
 
 export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
-	let minIndent = Number.POSITIVE_INFINITY;
-	for (const line of lines) {
-		if (isListItemLine(line.text)) {
-			const indent = leadingIndent(line.text);
-			if (indent < minIndent) minIndent = indent;
-		}
-	}
-	if (!Number.isFinite(minIndent)) return [];
-
-	const isTopLevelItemLine = (text: string): boolean => isListItemLine(text) && leadingIndent(text) === minIndent;
 	const items: ParsedItem[] = [];
 	let index = 0;
 
 	while (index < lines.length) {
 		const line = lines[index];
-		if (!line || !isTopLevelItemLine(line.text)) {
+		if (!line || !isListItemLine(line.text)) {
 			index++;
 			continue;
 		}
 
+		const currentItemIndent = leadingIndent(line.text);
 		const start = index;
 		index++;
-		while (index < lines.length && !isTopLevelItemLine(lines[index]?.text ?? "")) {
+		let sawBlankLine = false;
+		while (index < lines.length) {
+			const nextText = lines[index]?.text ?? "";
+			if (nextText.trim() === "") {
+				sawBlankLine = true;
+				index++;
+				continue;
+			}
+			if (isListItemLine(nextText)) {
+				if (leadingIndent(nextText) < currentItemIndent + 2) {
+					break;
+				}
+				sawBlankLine = false;
+				index++;
+				continue;
+			}
+			if (
+				leadingIndent(nextText) < currentItemIndent + 2 &&
+				(sawBlankLine || /^(?:[*+] |1[.)] )/.test(nextText.trimStart()))
+			) {
+				break;
+			}
+			sawBlankLine = false;
 			index++;
 		}
 
@@ -623,14 +636,17 @@ function dedupeSubsectionItems(lines: readonly NumberedLine[]): string[] {
 
 /**
  * Splice an updated `[Unreleased]` section into `rawContent` while preserving
- * the raw released tail verbatim. `releasedLinesToDelete` uses 1-based line
- * numbers from `rawContent`, and `## [Unreleased]` is assumed to precede
- * released sections.
+ * untouched released section lines verbatim (line endings and final trailing
+ * newline are normalized). `releasedLinesToDelete` uses 1-based line numbers
+ * from `rawContent`, `## [Unreleased]` is assumed to precede released sections,
+ * and `prefixLinesOverride` replaces the pre-`[Unreleased]` prefix lines when
+ * provided.
  */
 export function spliceUnreleasedSection(
 	rawContent: string,
 	unreleased: ReleaseSection,
 	releasedLinesToDelete?: ReadonlySet<number>,
+	prefixLinesOverride?: readonly string[],
 ): string {
 	const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
 	const { body, archiveLink } = splitArchiveFooter(rawContent);
@@ -653,7 +669,14 @@ export function spliceUnreleasedSection(
 	}
 
 	const output: string[] = [];
-	if (unreleasedStart !== -1) {
+	if (prefixLinesOverride !== undefined) {
+		if (trimBlankLines(prefixLinesOverride).length > 0) {
+			output.push(...prefixLinesOverride);
+			if ((prefixLinesOverride[prefixLinesOverride.length - 1] ?? "").trim() !== "") {
+				output.push("");
+			}
+		}
+	} else if (unreleasedStart !== -1) {
 		output.push(...bodyLines.slice(0, unreleasedStart));
 	} else if (releasedStart < bodyLines.length) {
 		output.push(...bodyLines.slice(0, releasedStart));
@@ -926,9 +949,7 @@ function collectPromotableAddedItemLines(diffText: string): Map<string, Set<numb
 	for (const candidate of candidates) {
 		const key = hunkKey(candidate.hunk);
 		if (candidate.pairedWithRemoval || addedReleaseHeadingHunks.has(key)) continue;
-		const unpairedRemovalCount = unpairedRemovalCountByHunk.get(key) ?? 0;
-		if (unpairedRemovalCount > 0) {
-			unpairedRemovalCountByHunk.set(key, unpairedRemovalCount - 1);
+		if ((unpairedRemovalCountByHunk.get(key) ?? 0) > 0) {
 			continue;
 		}
 

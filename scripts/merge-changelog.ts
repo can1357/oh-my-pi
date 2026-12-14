@@ -5,7 +5,6 @@ import {
 	appendSubsectionLines,
 	type ChangelogDocument,
 	collectReleasedItemKeys,
-	collectSectionItemKeys,
 	getOrCreateSubsection,
 	getOrCreateUnreleasedSection,
 	itemTextKey,
@@ -26,7 +25,9 @@ import {
 export const MERGE_DRIVER_NAME = "Keep-a-Changelog semantic merge driver";
 export const MERGE_DRIVER_CMD = "bun scripts/merge-changelog.ts %O %A %B %L %P";
 
-export type MergeChangelogResult = { status: "merged"; content: string } | { status: "fallback"; reason: string };
+export type MergeChangelogResult =
+	| { status: "merged"; content: string }
+	| { status: "fallback"; reason: string; semantic?: boolean };
 
 interface ChangelogEntry {
 	category: string;
@@ -54,7 +55,7 @@ interface UnreleasedDelta {
 	addedCategories: Set<string>;
 }
 
-const CONFLICT_MARKER_RE = /^<{7} |^={7}$|^>{7} /m;
+const CONFLICT_MARKER_RE = /^(?:<{7,} |={7,}$|>{7,} )/m;
 
 function compositeKey(category: string, key: string): string {
 	return `${category}\0${key}`;
@@ -103,6 +104,60 @@ function groupSubsectionsByTitle(section: ReleaseSection): Map<string, Subsectio
 		}
 	}
 	return byTitle;
+}
+
+function hasUnreleasedNonBulletChange(baseDoc: ChangelogDocument, sideDoc: ChangelogDocument): boolean {
+	const baseUnreleased = baseDoc.sections.find(section => section.title === "Unreleased");
+	const sideUnreleased = sideDoc.sections.find(section => section.title === "Unreleased");
+
+	const baseByTitle = baseUnreleased ? groupSubsectionsByTitle(baseUnreleased) : new Map<string, Subsection[]>();
+	const sideByTitle = sideUnreleased ? groupSubsectionsByTitle(sideUnreleased) : new Map<string, Subsection[]>();
+
+	const allTitles = new Set([...baseByTitle.keys(), ...sideByTitle.keys()]);
+	for (const title of allTitles) {
+		const baseNonBullet = collectSubsectionAnalysis(baseByTitle.get(title) ?? []).nonBulletLines;
+		const sideNonBullet = collectSubsectionAnalysis(sideByTitle.get(title) ?? []).nonBulletLines;
+		if (!arraysEqual(baseNonBullet, sideNonBullet)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function haveIdenticalReleases(
+	leftArchive: string | undefined,
+	leftDoc: ChangelogDocument,
+	rightArchive: string | undefined,
+	rightDoc: ChangelogDocument,
+): boolean {
+	if (leftArchive !== rightArchive) return false;
+	const leftReleased = leftDoc.sections.filter(section => section.title !== "Unreleased");
+	const rightReleased = rightDoc.sections.filter(section => section.title !== "Unreleased");
+	if (leftReleased.length !== rightReleased.length) return false;
+
+	for (let i = 0; i < leftReleased.length; i++) {
+		const leftSec = leftReleased[i]!;
+		const rightSec = rightReleased[i]!;
+		if (leftSec.heading !== rightSec.heading) return false;
+		if (
+			!arraysEqual(
+				trimBlankLines(numberedText(leftSec.leadingLines)),
+				trimBlankLines(numberedText(rightSec.leadingLines)),
+			)
+		) {
+			return false;
+		}
+		if (leftSec.subsections.length !== rightSec.subsections.length) return false;
+		for (let j = 0; j < leftSec.subsections.length; j++) {
+			const leftSub = leftSec.subsections[j]!;
+			const rightSub = rightSec.subsections[j]!;
+			if (leftSub.title !== rightSub.title) return false;
+			if (!arraysEqual(trimBlankLines(numberedText(leftSub.lines)), trimBlankLines(numberedText(rightSub.lines)))) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 function analyzeReleasedDiff(
@@ -205,6 +260,7 @@ function computeUnreleasedDelta(
 	baseDoc: ChangelogDocument,
 	sideDoc: ChangelogDocument,
 	misplacedAdditions: readonly ChangelogEntry[],
+	releasedKeysToIgnore: ReadonlySet<string> = new Set<string>(),
 ): UnreleasedDelta {
 	const baseUnreleased = baseDoc.sections.find(section => section.title === "Unreleased");
 	const sideUnreleased = sideDoc.sections.find(section => section.title === "Unreleased");
@@ -218,6 +274,8 @@ function computeUnreleasedDelta(
 
 	const baseComposite = new Set(baseEntries.map(entry => compositeKey(entry.category, entry.key)));
 	const sideComposite = new Set(sideEntries.map(entry => compositeKey(entry.category, entry.key)));
+	const baseKeys = new Set(baseEntries.map(entry => entry.key));
+	const misplacedKeys = new Set(misplacedAdditions.map(entry => entry.key));
 
 	const added: ChangelogEntry[] = [];
 	for (const entry of sideEntries) {
@@ -229,13 +287,18 @@ function computeUnreleasedDelta(
 	if (misplacedAdditions.length > 0) {
 		const sideKeys = new Set(sideEntries.map(entry => entry.key));
 		for (const misplaced of misplacedAdditions) {
-			if (sideKeys.has(misplaced.key)) continue;
+			if (sideKeys.has(misplaced.key) || baseKeys.has(misplaced.key)) continue;
 			sideKeys.add(misplaced.key);
 			added.push(misplaced);
 		}
 	}
 
-	const removed = baseEntries.filter(entry => !sideComposite.has(compositeKey(entry.category, entry.key)));
+	const removed = baseEntries.filter(
+		entry =>
+			!sideComposite.has(compositeKey(entry.category, entry.key)) &&
+			!misplacedKeys.has(entry.key) &&
+			!releasedKeysToIgnore.has(entry.key),
+	);
 
 	const addedByCategory = new Map<string, ChangelogEntry[]>();
 	for (const entry of added) {
@@ -255,7 +318,7 @@ function computeUnreleasedDelta(
 	const replacements: InCategoryReplacement[] = [];
 	for (const [category, catRemoved] of removedByCategory) {
 		const catAdded = addedByCategory.get(category);
-		if (catRemoved.length === 1 && catAdded && catAdded.length === 1) {
+		if (catRemoved.length === 1 && catAdded && catAdded.length === 1 && catRemoved[0]!.key !== catAdded[0]!.key) {
 			replacements.push({
 				category,
 				oldKey: catRemoved[0]!.key,
@@ -280,25 +343,62 @@ function replaceItemInCategory(
 	category: string,
 	oldKey: string,
 	newLines: readonly string[] | undefined,
-): boolean {
+): number {
+	const replacement = newLines ? trimBlankLines(newLines) : undefined;
+	let replacedFirst = false;
+	let removedCount = 0;
+
 	for (const subsection of unreleased.subsections) {
 		if (subsection.title !== category) continue;
 		const indexed = reindexLines(subsection.lines);
 		const items = parseItems(indexed);
-		const target = items.find(item => itemTextKey(item.lines) === oldKey);
-		if (!target) continue;
+		const matches = items.filter(item => itemTextKey(item.lines) === oldKey);
+		if (matches.length === 0) continue;
 
-		const before = indexed.slice(0, target.startLine - 1).map(line => line.text);
-		const after = indexed.slice(target.endLine).map(line => line.text);
-		const replacement = newLines ? trimBlankLines(newLines) : [];
-		subsection.lines = syntheticLines([...before, ...replacement, ...after]);
-		return true;
+		const nextLines: string[] = [];
+		let pos = 0;
+		for (const match of matches) {
+			for (let i = pos; i < match.startLine - 1; i++) {
+				nextLines.push(indexed[i]!.text);
+			}
+			if (replacement !== undefined && !replacedFirst) {
+				nextLines.push(...replacement);
+				replacedFirst = true;
+			}
+			pos = match.endLine;
+			removedCount++;
+		}
+		for (let i = pos; i < indexed.length; i++) {
+			nextLines.push(indexed[i]!.text);
+		}
+		subsection.lines = syntheticLines(nextLines);
 	}
-	return false;
+
+	return removedCount;
 }
 
-function removeItemInCategory(unreleased: ReleaseSection, category: string, key: string): boolean {
+function removeItemInCategory(unreleased: ReleaseSection, category: string, key: string): number {
 	return replaceItemInCategory(unreleased, category, key, undefined);
+}
+
+function collectSectionItemKeyCounts(section: ReleaseSection): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const subsection of section.subsections) {
+		for (const item of parseItems(subsection.lines)) {
+			const key = itemTextKey(item.lines);
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+	}
+	return counts;
+}
+
+function decrementKeyCount(counts: Map<string, number>, key: string, amount: number): void {
+	const remaining = (counts.get(key) ?? 0) - amount;
+	if (remaining <= 0) {
+		counts.delete(key);
+	} else {
+		counts.set(key, remaining);
+	}
 }
 
 function applyDeltaToUnreleased(
@@ -310,51 +410,73 @@ function applyDeltaToUnreleased(
 	if (delta.leadingChanged) {
 		unreleased.leadingLines = syntheticLines(delta.leadingLines);
 	}
-	const unreleasedKeys = collectSectionItemKeys(unreleased);
+	const unreleasedKeyCounts = collectSectionItemKeyCounts(unreleased);
 
 	const handledRemovedComposites = new Set<string>();
 	const handledAddedComposites = new Set<string>();
-
 	for (const replacement of delta.replacements) {
-		const { category, oldKey, newEntry } = replacement;
-		handledRemovedComposites.add(compositeKey(category, oldKey));
-		handledAddedComposites.add(compositeKey(newEntry.category, newEntry.key));
-
-		const alreadyExists = unreleasedKeys.has(newEntry.key) || releasedKeys.has(newEntry.key);
-		const replaced = replaceItemInCategory(unreleased, category, oldKey, alreadyExists ? undefined : newEntry.lines);
-		if (replaced) {
-			unreleasedKeys.delete(oldKey);
-			if (!alreadyExists) {
-				unreleasedKeys.add(newEntry.key);
-			}
-		} else if (mode === "release-trunk") {
-			if (releasedKeys.has(oldKey)) {
-				return { status: "fallback", reason: "incoming modifies or removes an already-released entry" };
-			}
-			return { status: "fallback", reason: "conflicting edit against rewritten unreleased section" };
-		}
+		handledRemovedComposites.add(compositeKey(replacement.category, replacement.oldKey));
+		handledAddedComposites.add(compositeKey(replacement.newEntry.category, replacement.newEntry.key));
 	}
 
 	for (const rem of delta.removed) {
 		if (handledRemovedComposites.has(compositeKey(rem.category, rem.key))) continue;
-		const removed = removeItemInCategory(unreleased, rem.category, rem.key);
-		if (removed) {
-			unreleasedKeys.delete(rem.key);
+		const removedCount = removeItemInCategory(unreleased, rem.category, rem.key);
+		if (removedCount > 0) {
+			decrementKeyCount(unreleasedKeyCounts, rem.key, removedCount);
 		} else if (mode === "release-trunk") {
 			if (releasedKeys.has(rem.key)) {
-				return { status: "fallback", reason: "incoming modifies or removes an already-released entry" };
+				return {
+					status: "fallback",
+					reason: "incoming modifies or removes an already-released entry",
+					semantic: true,
+				};
 			}
 			if (delta.addedCategories.has(rem.category)) {
-				return { status: "fallback", reason: "conflicting edit against rewritten unreleased section" };
+				return {
+					status: "fallback",
+					reason: "conflicting edit against rewritten unreleased section",
+					semantic: true,
+				};
 			}
+		}
+	}
+
+	for (const replacement of delta.replacements) {
+		const { category, oldKey, newEntry } = replacement;
+		const alreadyExists = (unreleasedKeyCounts.get(newEntry.key) ?? 0) > 0 || releasedKeys.has(newEntry.key);
+		const replacedCount = replaceItemInCategory(
+			unreleased,
+			category,
+			oldKey,
+			alreadyExists ? undefined : newEntry.lines,
+		);
+		if (replacedCount > 0) {
+			decrementKeyCount(unreleasedKeyCounts, oldKey, replacedCount);
+			if (!alreadyExists) {
+				unreleasedKeyCounts.set(newEntry.key, (unreleasedKeyCounts.get(newEntry.key) ?? 0) + 1);
+			}
+		} else if (mode === "release-trunk") {
+			if (releasedKeys.has(oldKey)) {
+				return {
+					status: "fallback",
+					reason: "incoming modifies or removes an already-released entry",
+					semantic: true,
+				};
+			}
+			return {
+				status: "fallback",
+				reason: "conflicting edit against rewritten unreleased section",
+				semantic: true,
+			};
 		}
 	}
 
 	for (const add of delta.added) {
 		if (handledAddedComposites.has(compositeKey(add.category, add.key))) continue;
-		if (unreleasedKeys.has(add.key) || releasedKeys.has(add.key)) continue;
+		if ((unreleasedKeyCounts.get(add.key) ?? 0) > 0 || releasedKeys.has(add.key)) continue;
 		appendSubsectionLines(getOrCreateSubsection(unreleased, add.category), add.lines);
-		unreleasedKeys.add(add.key);
+		unreleasedKeyCounts.set(add.key, (unreleasedKeyCounts.get(add.key) ?? 0) + 1);
 	}
 
 	return undefined;
@@ -381,51 +503,58 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 		return { status: "fallback", reason: "no changelog headings" };
 	}
 
+	if (
+		baseDoc.sections.filter(section => section.title === "Unreleased").length > 1 ||
+		oursDoc.sections.filter(section => section.title === "Unreleased").length > 1 ||
+		theirsDoc.sections.filter(section => section.title === "Unreleased").length > 1
+	) {
+		return { status: "fallback", reason: "duplicate Unreleased headings" };
+	}
+
+	if (hasUnreleasedNonBulletChange(baseDoc, oursDoc) || hasUnreleasedNonBulletChange(baseDoc, theirsDoc)) {
+		return { status: "fallback", reason: "non-bullet content modified in unreleased subsection" };
+	}
+
+	const basePrefix = trimBlankLines(numberedText(baseDoc.prefixLines));
+	const oursPrefix = trimBlankLines(numberedText(oursDoc.prefixLines));
+	const theirsPrefix = trimBlankLines(numberedText(theirsDoc.prefixLines));
+	const oursPrefixChanged = !arraysEqual(basePrefix, oursPrefix);
+	const theirsPrefixChanged = !arraysEqual(basePrefix, theirsPrefix);
+	if (oursPrefixChanged && theirsPrefixChanged && !arraysEqual(oursPrefix, theirsPrefix)) {
+		return { status: "fallback", reason: "conflicting changelog prefix edits", semantic: true };
+	}
+	const prefixLinesOverride =
+		theirsPrefixChanged && !oursPrefixChanged
+			? numberedText(theirsDoc.prefixLines)
+			: oursPrefixChanged
+				? numberedText(oursDoc.prefixLines)
+				: undefined;
+
 	const oursRel = analyzeReleasedDiff(baseDoc, baseSplit.archiveLink, oursDoc, oursSplit.archiveLink);
 	const theirsRel = analyzeReleasedDiff(baseDoc, baseSplit.archiveLink, theirsDoc, theirsSplit.archiveLink);
 
-	if (oursRel.changedReleases && theirsRel.changedReleases) {
+	const bothChangedIdenticalReleases =
+		oursRel.changedReleases &&
+		theirsRel.changedReleases &&
+		haveIdenticalReleases(oursSplit.archiveLink, oursDoc, theirsSplit.archiveLink, theirsDoc);
+
+	if (oursRel.changedReleases && theirsRel.changedReleases && !bothChangedIdenticalReleases) {
 		return { status: "fallback", reason: "both sides modified released sections" };
 	}
 
-	const oursDelta = computeUnreleasedDelta(baseDoc, oursDoc, oursRel.misplacedAdditions);
-	const theirsDelta = computeUnreleasedDelta(baseDoc, theirsDoc, theirsRel.misplacedAdditions);
+	const identicalReleaseKeys = bothChangedIdenticalReleases ? collectReleasedItemKeys(oursDoc) : new Set<string>();
+	const oursDelta = computeUnreleasedDelta(baseDoc, oursDoc, oursRel.misplacedAdditions, identicalReleaseKeys);
+	const theirsDelta = computeUnreleasedDelta(baseDoc, theirsDoc, theirsRel.misplacedAdditions, identicalReleaseKeys);
 
 	if (
 		oursDelta.leadingChanged &&
 		theirsDelta.leadingChanged &&
 		!arraysEqual(oursDelta.leadingLines, theirsDelta.leadingLines)
 	) {
-		return { status: "fallback", reason: "conflicting unreleased leading text" };
+		return { status: "fallback", reason: "conflicting unreleased leading text", semantic: true };
 	}
 
-	if (oursRel.changedReleases) {
-		const trunkUnreleased = getOrCreateUnreleasedSection(oursDoc);
-		const failure = applyDeltaToUnreleased(
-			trunkUnreleased,
-			collectReleasedItemKeys(oursDoc),
-			theirsDelta,
-			"release-trunk",
-		);
-		if (failure) return failure;
-		normalizeSection(trunkUnreleased);
-		return { status: "merged", content: spliceUnreleasedSection(ours, trunkUnreleased) };
-	}
-
-	if (theirsRel.changedReleases) {
-		const trunkUnreleased = getOrCreateUnreleasedSection(theirsDoc);
-		const failure = applyDeltaToUnreleased(
-			trunkUnreleased,
-			collectReleasedItemKeys(theirsDoc),
-			oursDelta,
-			"release-trunk",
-		);
-		if (failure) return failure;
-		normalizeSection(trunkUnreleased);
-		return { status: "merged", content: spliceUnreleasedSection(theirs, trunkUnreleased) };
-	}
-
-	// Neither side changed released sections. Check for overlapping removals/edits.
+	// Check for overlapping removals/edits across all merge modes (including release-trunk).
 	const oursAddedKeys = new Set(oursDelta.added.map(entry => entry.key));
 	const theirsAddedKeys = new Set(theirsDelta.added.map(entry => entry.key));
 	const theirsRemovedByComposite = new Map(
@@ -450,28 +579,65 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 			continue;
 		}
 
-		return { status: "fallback", reason: "both sides modified the same unreleased entry" };
+		return { status: "fallback", reason: "both sides modified the same unreleased entry", semantic: true };
+	}
+
+	if (oursRel.changedReleases && !bothChangedIdenticalReleases) {
+		const trunkUnreleased = getOrCreateUnreleasedSection(oursDoc);
+		const failure = applyDeltaToUnreleased(
+			trunkUnreleased,
+			collectReleasedItemKeys(oursDoc),
+			theirsDelta,
+			"release-trunk",
+		);
+		if (failure) return failure;
+		normalizeSection(trunkUnreleased);
+		return {
+			status: "merged",
+			content: spliceUnreleasedSection(ours, trunkUnreleased, undefined, prefixLinesOverride),
+		};
+	}
+
+	if (theirsRel.changedReleases && !bothChangedIdenticalReleases) {
+		const trunkUnreleased = getOrCreateUnreleasedSection(theirsDoc);
+		const failure = applyDeltaToUnreleased(
+			trunkUnreleased,
+			collectReleasedItemKeys(theirsDoc),
+			oursDelta,
+			"release-trunk",
+		);
+		if (failure) return failure;
+		normalizeSection(trunkUnreleased);
+		return {
+			status: "merged",
+			content: spliceUnreleasedSection(theirs, trunkUnreleased, undefined, prefixLinesOverride),
+		};
 	}
 
 	// Use `base` as the released tail only when `ours` had poisoned bullets in released sections;
 	// if only `theirs` was poisoned, `ours` has a clean tail and may have a modified prefix.
-	const oursHasMisplaced = oursRel.misplacedAdditions.length > 0;
+	const oursHasMisplaced = !bothChangedIdenticalReleases && oursRel.misplacedAdditions.length > 0;
 	const trunkRawForTail = oursHasMisplaced ? base : ours;
 	const releasedKeys = collectReleasedItemKeys(oursHasMisplaced ? baseDoc : oursDoc);
 	const mergedUnreleased = getOrCreateUnreleasedSection(oursDoc);
 
-	const mergedKeys = collectSectionItemKeys(mergedUnreleased);
-	for (const misplaced of oursRel.misplacedAdditions) {
-		if (mergedKeys.has(misplaced.key) || releasedKeys.has(misplaced.key)) continue;
-		appendSubsectionLines(getOrCreateSubsection(mergedUnreleased, misplaced.category), misplaced.lines);
-		mergedKeys.add(misplaced.key);
+	if (!bothChangedIdenticalReleases) {
+		const mergedKeys = collectSectionItemKeyCounts(mergedUnreleased);
+		for (const misplaced of oursRel.misplacedAdditions) {
+			if ((mergedKeys.get(misplaced.key) ?? 0) > 0 || releasedKeys.has(misplaced.key)) continue;
+			appendSubsectionLines(getOrCreateSubsection(mergedUnreleased, misplaced.category), misplaced.lines);
+			mergedKeys.set(misplaced.key, 1);
+		}
 	}
 
 	const failure = applyDeltaToUnreleased(mergedUnreleased, releasedKeys, theirsDelta, "unreleased-merge");
 	if (failure) return failure;
 
 	normalizeSection(mergedUnreleased);
-	return { status: "merged", content: spliceUnreleasedSection(trunkRawForTail, mergedUnreleased) };
+	return {
+		status: "merged",
+		content: spliceUnreleasedSection(trunkRawForTail, mergedUnreleased, undefined, prefixLinesOverride),
+	};
 }
 
 async function installMergeDriver(ifGitRepo: boolean): Promise<number> {
@@ -546,12 +712,13 @@ async function main(): Promise<void> {
 		process.exit(await installMergeDriver(ifGitRepo));
 	}
 
-	const [basePath, oursPath, theirsPath, markerSize] = args;
+	const [basePath, oursPath, theirsPath, markerSize, pathname] = args;
 	if (!basePath || !oursPath || !theirsPath) {
 		console.error(usage());
 		process.exit(2);
 	}
 
+	let semanticConflictReason: string | undefined;
 	try {
 		const [base, ours, theirs] = await Promise.all([
 			Bun.file(basePath).text(),
@@ -562,6 +729,9 @@ async function main(): Promise<void> {
 		if (merged.status === "merged") {
 			await Bun.write(oursPath, merged.content);
 			process.exit(0);
+		}
+		if (merged.semantic) {
+			semanticConflictReason = merged.reason;
 		}
 	} catch {
 		// Fall through to standard 3-way merge-file on any unexpected read/parse error.

@@ -36,7 +36,8 @@ async function initTempRepo(): Promise<string> {
 	await runGit(dir, ["config", "user.email", "test@example.com"]);
 	await runGit(dir, ["config", "commit.gpgsign", "false"]);
 	await runGit(dir, ["config", "merge.changelog.name", "Keep-a-Changelog semantic merge driver"]);
-	await runGit(dir, ["config", "merge.changelog.driver", `bun ${MERGE_SCRIPT} %O %A %B %L %P`]);
+	const quotedScript = `'${MERGE_SCRIPT.replaceAll("\\", "/").replaceAll("'", "'\\''").replaceAll("%", "%%")}'`;
+	await runGit(dir, ["config", "merge.changelog.driver", `bun ${quotedScript} %O %A %B %L %P`]);
 	await Bun.write(path.join(dir, ".gitattributes"), "packages/*/CHANGELOG.md merge=changelog\n");
 	return dir;
 }
@@ -893,7 +894,11 @@ describe("mergeChangelogContent", () => {
 			"## [Unreleased]\n\n### Fixed",
 			"## [Unreleased]\n\nOurs leading note.\n\n### Fixed",
 		);
-		expect(mergeChangelogContent(base, oursDivergentLeading, theirsWithLeading).status).toBe("fallback");
+		expect(mergeChangelogContent(base, oursDivergentLeading, theirsWithLeading)).toEqual({
+			status: "fallback",
+			reason: "conflicting unreleased leading text",
+			semantic: true,
+		});
 	});
 });
 
@@ -1256,6 +1261,153 @@ describe("git integration", () => {
 			expect(missingProc.stderr.toString().length).toBeGreaterThan(0);
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps changelog unmerged in git when release cut conflicts semantically with unreleased edit (F4)", async () => {
+		const repo = await initTempRepo();
+		try {
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const base = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Context one",
+				"- Context two",
+				"- Context three",
+				"- Shared bullet",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, base, "chore: base");
+
+			// Branch edits Shared bullet in [Unreleased]
+			await runGit(repo, ["checkout", "-b", "feature-edit"]);
+			await commitFile(
+				repo,
+				changelogRel,
+				base.replace("- Shared bullet", "- Shared bullet (edited on branch)"),
+				"docs: edit shared bullet",
+			);
+
+			// Main cuts 19.6.0 above ### Fixed (non-overlapping textual hunks so plain merge-file would exit 0)
+			await runGit(repo, ["checkout", "main"]);
+			await commitFile(
+				repo,
+				changelogRel,
+				base.replace("## [Unreleased]\n\n### Fixed", "## [Unreleased]\n\n## [19.6.0] - 2026-12-10\n\n### Fixed"),
+				"chore: release 19.6.0",
+			);
+
+			const merge = await runGit(repo, ["merge", "feature-edit"], true);
+			expect(merge.exitCode).not.toBe(0);
+			expect(merge.stderr).toContain(`merge-changelog: `);
+			expect(merge.stderr).toContain(changelogRel);
+
+			const unmerged = await runGit(repo, ["ls-files", "-u"]);
+			expect(unmerged.stdout).toContain(changelogRel);
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("fix-changelogs.ts --branch main ignores historical corrections in mixed replace+add hunks (F6) and handles diff prefix configs (F10)", async () => {
+		const repo = await initTempRepo();
+		try {
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const base = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased entry",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"- Untouched historical fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, base, "chore: base");
+
+			await runGit(repo, ["checkout", "-b", "mixed-and-pure"]);
+			const updated = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased entry",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- New misplaced fix",
+				"- Corrected old fix",
+				"- Untouched historical fix",
+				"",
+				"### Added",
+				"",
+				"- Pure misplaced feature",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, updated, "fix: mixed edit and pure misplaced addition");
+
+			// Test with diff.noPrefix=true (F10)
+			await runGit(repo, ["config", "diff.noPrefix", "true"]);
+			const noPrefixProc = await $`bun ${FIX_SCRIPT} --branch main --repo-root ${repo}`.quiet().nothrow();
+			expect(noPrefixProc.exitCode).toBe(0);
+
+			const afterNoPrefix = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(afterNoPrefix).toBe(
+				[
+					"# Changelog",
+					"",
+					"## [Unreleased]",
+					"",
+					"### Added",
+					"",
+					"- Pure misplaced feature",
+					"",
+					"### Fixed",
+					"",
+					"- Clean unreleased entry",
+					"",
+					"## [19.5.0] - 2026-12-01",
+					"",
+					"### Fixed",
+					"",
+					"- New misplaced fix",
+					"- Corrected old fix",
+					"- Untouched historical fix",
+					"",
+				].join("\n"),
+			);
+
+			// Also verify diff.mnemonicPrefix=true (F10) when resetting and adding a pure misplaced fix
+			await runGit(repo, ["checkout", "--", changelogRel]);
+			await runGit(repo, ["config", "--unset", "diff.noPrefix"]);
+			await runGit(repo, ["config", "diff.mnemonicPrefix", "true"]);
+			const mnemonicProc = await $`bun ${FIX_SCRIPT} --branch main --repo-root ${repo}`.quiet().nothrow();
+			expect(mnemonicProc.exitCode).toBe(0);
+			const afterMnemonic = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(afterMnemonic).toBe(afterNoPrefix);
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
 		}
 	});
 });
