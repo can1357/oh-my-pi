@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Devin preserves prompt signature bytes when a payload hook returns their JSON object representation ([#22229](https://github.com/can1357/oh-my-pi/pull/22229) by [koeria](https://github.com/koeria)).
 - A gateway's `400 … read body failed` rejection of an oversized request is treated as context overflow, so compaction shrinks the session instead of retrying the same request forever ([#22302](https://github.com/can1357/oh-my-pi/issues/22302), [#22349](https://github.com/can1357/oh-my-pi/pull/22349) by [@koeria](https://github.com/koeria))
 - Fixed GLM 4.7+ on Z.ai and Zhipu endpoints losing earlier reasoning between turns ([#22340](https://github.com/can1357/oh-my-pi/pull/22340) by [@brainage04](https://github.com/brainage04))
 - Kiro responses now report billed credits and show missing token counts as unknown rather than zero ([#22200](https://github.com/can1357/oh-my-pi/issues/22200)).

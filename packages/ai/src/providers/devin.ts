@@ -297,6 +297,12 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			);
 			const replacementRequest = await options?.onPayload?.(request, model);
 			if (replacementRequest !== undefined) request = replacementRequest as typeof request;
+			if (
+				options?.onPayload &&
+				request.chatMessagePrompts?.some(p => !(p.geminiThoughtSignature instanceof Uint8Array))
+			) {
+				request = { ...request, chatMessagePrompts: request.chatMessagePrompts.map(restorePromptSignature) };
+			}
 			const reqBytes = toBinary(GetChatMessageRequestSchema, request);
 			// A small request goes out plain and without `connect-content-encoding`,
 			// so no server sees an encoding it never has to decode.
@@ -601,6 +607,21 @@ interface DevinTurn {
 	cascadeId: string;
 	/** History already run through {@link transformMessages}, shared by both calls. */
 	messages: Message[];
+}
+
+/** A payload hook may serialize just the bytes. Leave malformed values for the strict protobuf encoder. */
+function restorePromptSignature(prompt: ChatMessagePrompt): ChatMessagePrompt {
+	const value: unknown = prompt.geminiThoughtSignature;
+	if (value instanceof Uint8Array || !isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype)
+		return prompt;
+	const entries = Object.entries(value);
+	const bytes = new Uint8Array(entries.length);
+	for (const [index, [key, byte]] of entries.entries()) {
+		if (key !== String(index) || typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255)
+			return prompt;
+		bytes[index] = byte;
+	}
+	return { ...prompt, geminiThoughtSignature: bytes };
 }
 
 async function fetchDevinAuthMetadata(

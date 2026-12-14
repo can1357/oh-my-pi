@@ -45,8 +45,8 @@ async function captureRequest(context: Context, onPayload?: StreamOptions["onPay
 		return new Response(new Uint8Array());
 	}) as typeof fetch;
 
-	await streamDevin(model, context, { apiKey: "token", fetch: fetchImpl, onPayload }).result();
-	if (!requestPayload) throw new Error("Devin chat request was not captured");
+	const result = await streamDevin(model, context, { apiKey: "token", fetch: fetchImpl, onPayload }).result();
+	if (!requestPayload) throw new Error(result.errorMessage ?? "Devin chat request was not captured");
 	const length = new DataView(requestPayload.buffer, requestPayload.byteOffset, requestPayload.byteLength).getUint32(
 		1,
 		false,
@@ -173,6 +173,40 @@ describe("streamDevin history handoff", () => {
 		});
 
 		expect(request.prompt).toBe("You are a test.");
+	});
+
+	it("preserves JSON-serialized prompt signatures returned by onPayload", async () => {
+		const request = await captureRequest(
+			{ messages: [userMessage("hi"), assistant({ content: [{ type: "text", text: "ok" }] }), userMessage("next")] },
+			payload => {
+				const original = payload as GetChatMessageRequest;
+				return {
+					...original,
+					chatMessagePrompts: original.chatMessagePrompts.map((prompt, index) => ({
+						...prompt,
+						geminiThoughtSignature: JSON.parse(
+							JSON.stringify(index === 0 ? prompt.geminiThoughtSignature : new Uint8Array([0, 255, 3])),
+						),
+					})),
+				};
+			},
+		);
+		expect(request.chatMessagePrompts[0].geminiThoughtSignature).toEqual(new Uint8Array());
+		expect(request.chatMessagePrompts.at(-1)?.geminiThoughtSignature).toEqual(new Uint8Array([0, 255, 3]));
+	});
+
+	it("rejects a sparse signature instead of silently encoding a zero byte", async () => {
+		const pending = captureRequest({ messages: [userMessage("hi")] }, payload => {
+			const original = payload as GetChatMessageRequest;
+			return {
+				...original,
+				chatMessagePrompts: original.chatMessagePrompts.map(prompt => ({
+					...prompt,
+					geminiThoughtSignature: { 1: 255 },
+				})),
+			};
+		});
+		await expect(pending).rejects.toThrow("Expected Uint8Array");
 	});
 
 	it("passes the chat request through onPayload and sends its replacement", async () => {
