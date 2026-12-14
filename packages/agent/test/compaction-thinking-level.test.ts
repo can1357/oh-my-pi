@@ -28,32 +28,50 @@ const cases: [string, () => Model, ThinkingLevel | undefined, Effort | undefined
 
 const reasoningOf = (calls: unknown[][]) => calls.map(call => call[2] as SimpleStreamOptions | undefined);
 
+async function summaryRequests(row: { id: string; [key: string]: unknown }, levels: (ThinkingLevel | undefined)[]) {
+	const discovery = commandCodeModelManagerOptions({
+		fetch: async () => Response.json({ data: [{ ...row, context_length: 128_000 }] }),
+	});
+	const specs = await discovery.fetchDynamicModels!();
+	const model = buildModel(specs!.find(spec => spec.id === row.id)!);
+	const messages = [userMessage("start work", 1)];
+	const bodies: Record<string, unknown>[] = [];
+	for (const thinkingLevel of levels) {
+		await generateSummary(messages, model, 10_000, "test-key", undefined, undefined, undefined, {
+			thinkingLevel,
+			fetch: async (_, init) => {
+				bodies.push(JSON.parse(String(init?.body)));
+				return new Response(
+					'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+	}
+	return bodies;
+}
+
 describe("compaction thinking-level resolution (regression)", () => {
 	test("default high and explicit medium use their own advertised wire efforts", async () => {
-		const row = {
-			id: "vendor/chat",
-			context_length: 128_000,
-			supported_reasoning_levels: ["low", "medium"],
-			reasoning_effort_map: { high: "medium", medium: "low" },
-		};
-		const discovery = commandCodeModelManagerOptions({ fetch: async () => Response.json({ data: [row] }) });
-		const specs = await discovery.fetchDynamicModels!();
-		const model = buildModel(specs!.find(spec => spec.id === row.id)!);
-		const messages = [userMessage("start work", 1)];
-		const efforts: string[] = [];
-		for (const thinkingLevel of [undefined, ThinkingLevel.Medium]) {
-			await generateSummary(messages, model, 10_000, "test-key", undefined, undefined, undefined, {
-				thinkingLevel,
-				fetch: async (_, init) => {
-					efforts.push(JSON.parse(String(init?.body)).reasoning_effort);
-					return new Response(
-						'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-						{ headers: { "content-type": "text/event-stream" } },
-					);
-				},
-			});
-		}
-		expect(efforts).toEqual(["medium", "low"]);
+		const bodies = await summaryRequests(
+			{
+				id: "vendor/chat",
+				supported_reasoning_levels: ["low", "medium"],
+				reasoning_effort_map: { high: "medium", medium: "low" },
+			},
+			[undefined, ThinkingLevel.Medium],
+		);
+		expect(bodies.map(body => body.reasoning_effort)).toEqual(["medium", "low"]);
+	});
+
+	test("default and explicit high enable binary thinking while off disables it without a depth", async () => {
+		const bodies = await summaryRequests({ id: "Qwen/Qwen3.8-Max", reasoning: true }, [
+			undefined,
+			ThinkingLevel.High,
+			ThinkingLevel.Off,
+		]);
+		expect(bodies.map(body => body.enable_thinking)).toEqual([true, true, false]);
+		for (const body of bodies) expect(body.reasoning_effort).toBeUndefined();
 	});
 
 	test.each(cases)("generateHandoff: %s", async (_name, model, thinkingLevel, effort) => {

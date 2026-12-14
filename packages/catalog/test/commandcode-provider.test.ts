@@ -304,6 +304,9 @@ describe("Command Code provider support", () => {
 		}
 		expect(byId(models, "vendor/silent")).toMatchObject({ reasoning: false, input: ["text"] });
 		const toggle = byId(models, "Qwen/Qwen3.8-Max")!;
+		expect(clampThinkingLevelForModel(toggle, Effort.High)).toBeUndefined();
+		expect(clampThinkingLevelForModel(toggle, Effort.Persistent, "request")).toBeUndefined();
+		expect(clampThinkingLevelForModel(byId(models, "vendor/yes"), Effort.High, "request")).toBeUndefined();
 		const binary = captureBodies();
 		await binary.send(toggle, { reasoning: Effort.High });
 		expect(binary.last().enable_thinking).toBe(true);

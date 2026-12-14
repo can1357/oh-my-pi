@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { commandCodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -272,6 +273,41 @@ describe("memories runtime", () => {
 			return threadId === "thread-missing" && typeof reason === "string" && reason.length > 0;
 		});
 		expect(matching).toBeDefined();
+	});
+
+	test("memory extraction and consolidation turn on binary reasoning without sending a depth", async () => {
+		const fx = await createFixture();
+		const row = { id: "Qwen/Qwen3.8-Max", reasoning: true, context_length: 128_000 };
+		const discovery = commandCodeModelManagerOptions({ fetch: async () => Response.json({ data: [row] }) });
+		const specs = await discovery.fetchDynamicModels!();
+		const model = buildModel(specs!.find(spec => spec.id === row.id)!);
+		fx.session.model = model;
+		fx.modelRegistry.find = vi.fn(() => model);
+		fx.modelRegistry.getAll = vi.fn(() => [model]);
+		await fx.rollout("thread-toggle");
+		const bodies: Record<string, unknown>[] = [];
+		const complete = ai.completeSimple;
+		vi.spyOn(ai, "completeSimple").mockImplementation((target, context, options) =>
+			complete(target, context, {
+				...options,
+				fetch: async (_, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					const content = JSON.stringify(
+						bodies.length === 1
+							? { rollout_summary: "Summary", rollout_slug: "alpha", raw_memory: "Remember this" }
+							: { memory_md: "# Memory", memory_summary: "Summary", skills: [] },
+					);
+					const chunk = { choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] };
+					return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			}),
+		);
+		fx.start();
+		await settle(fx.whenSettled, "binary memory requests");
+		expect(bodies.map(body => body.enable_thinking)).toEqual([true, true]);
+		for (const body of bodies) expect(body.reasoning_effort).toBeUndefined();
 	});
 
 	test("runs both phases, clamps effort (#1480), and writes consolidated outputs", async () => {

@@ -11,6 +11,7 @@ import {
 import {
 	defaultSupportedEffort,
 	GOOGLE_THINKING_BUDGETS,
+	isReasoningToggleOnly,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
@@ -1810,7 +1811,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-completions": {
 			// On a binary route, preserve the session's explicit `false` (auto/on) even though
 			// there is no effort to forward. A direct positive effort also requests the on state.
-			const toggleOnly = model.compat && "reasoningToggleOnly" in model.compat && model.compat.reasoningToggleOnly;
+			const toggleOnly = isReasoningToggleOnly(model);
 			return castApi<"openai-completions">({
 				...base,
 				reasoning: resolveOpenAiReasoningEffort(model, options),

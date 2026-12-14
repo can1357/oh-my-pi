@@ -661,12 +661,8 @@ function formatAdditionalContext(context: string[] | undefined): string {
  *   (preserves current behavior for users who never touched the dial).
  * - Explicit effort → respect user choice → clamped per model.
  *
- * The clamp routes through `clampThinkingLevelForModel`, which returns
- * `undefined` for reasoning models without a thinking config — the build-time
- * encoding of `compat.supportsReasoningEffort: false` (e.g.
- * `xai-oauth/grok-build`). That `undefined` then flows through to the
- * openai-responses mapper, which omits the wire param — no
- * `requireSupportedEffort` throw.
+ * Request clamping preserves a positive effort as an on signal for binary
+ * switches. Models with no controls (e.g. `xai-oauth/grok-build`) get no effort.
  */
 function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined): Effort | undefined {
 	if (level === ThinkingLevel.Off) return undefined;

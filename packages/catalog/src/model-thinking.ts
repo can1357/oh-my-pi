@@ -58,6 +58,12 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
 	return { ...rest, reasoning: false } as T;
 }
 
+/** A binary switch can honor a positive reasoning request without accepting a depth. */
+export function isReasoningToggleOnly(model: ApiModel): boolean {
+	const compat = model.compat;
+	return compat !== undefined && "reasoningToggleOnly" in compat && compat.reasoningToggleOnly === true;
+}
+
 /**
  * Clamps a requested thinking level against explicit model metadata.
  *
@@ -82,17 +88,24 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return undefined;
 	}
 
-	const levels = getSupportedEfforts(model);
+	if (!model.thinking) {
+		// The chat encoder consumes the positive effort as an on signal, not a wire tier.
+		return purpose === "request" && requested !== Effort.Persistent && isReasoningToggleOnly(model)
+			? requested
+			: undefined;
+	}
+
+	const levels = model.thinking.efforts;
 	if (levels.includes(requested)) {
 		return requested;
 	}
 
 	if (requested === Effort.Persistent) {
-		const fallback = model.thinking?.defaultLevel;
+		const fallback = model.thinking.defaultLevel;
 		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
 	}
 
-	const effortMap = model.thinking?.effortMap;
+	const effortMap = model.thinking.effortMap;
 	const aliased = effortMap?.[requested] as Effort | undefined;
 	if (aliased !== undefined && aliased !== Effort.Persistent && levels.includes(aliased)) {
 		if ((effortMap?.[aliased] ?? aliased) === aliased) return aliased;
