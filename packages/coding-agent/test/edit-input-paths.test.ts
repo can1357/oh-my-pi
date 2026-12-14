@@ -43,7 +43,8 @@ it("reads an indented first header the apply patch parser trims", () => {
 	}
 });
 
-const contextRowPatch = "*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** End Patch";
+const contextRowPatch =
+	"*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** End Patch";
 
 it("keeps header-shaped update context rows out of patchInputPaths", () => {
 	for (const input of [contextRowPatch, `<<EOF\n${contextRowPatch}\nEOF`]) {
