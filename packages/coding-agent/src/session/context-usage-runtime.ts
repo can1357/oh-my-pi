@@ -3,9 +3,11 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	computeCompactionBoundaries,
 	computeContextBreakdown,
+	computeContextUsageDetails,
 	type CompactionBoundaries,
 	type ContextBreakdown,
 	type ContextSavingsEstimate,
+	type ContextUsageDetails,
 } from "./context-usage";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
@@ -76,4 +78,9 @@ export function computeSessionContextBreakdown(
 /** The breakdown with its snapcompact savings estimate, as `/context` shows it. */
 export async function computeSessionContextBreakdownWithSavings(session: AgentSession): Promise<ContextBreakdown> {
 	return computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
+}
+
+/** Resolve per-tool and per-skill estimates with the same attribution as the aggregate breakdown. */
+export function computeSessionContextUsageDetails(session: AgentSession): ContextUsageDetails {
+	return computeContextUsageDetails(session, { sourceRevision: session.settings.revision });
 }
