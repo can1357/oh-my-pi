@@ -203,6 +203,39 @@ const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 };
 
 /**
+ * `/new` also drops the startup provider session id (the child mints its own request lineage) and the
+ * startup session id (the child gets a fresh one, see `handleNewTerminalCommand`).
+ */
+const NEW_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
+	...FORK_LAUNCH_OVERRIDES,
+	"--provider-session-id": true,
+	"--session-id": true,
+};
+
+/** What one `/fork` or `/new` launch adds to the shared launch path. */
+interface TerminalChildSpec {
+	/** Words for messages: `fork` or `new session`. */
+	noun: "fork" | "new session";
+	/** Startup flags the child must not inherit (see `restartArgv`). */
+	overrides: Readonly<Record<string, true>>;
+	/** Reports refusals and launch failures. */
+	fail: (message: string) => void;
+	/** Asked first when a response is running. */
+	streamingConfirm: { title: string; body: string };
+	/** Refusal reason checked before any confirmation, or undefined to continue. */
+	precheck?: () => string | undefined;
+	/** Runs after every confirmation: child-only args, or a refusal. */
+	prepare: () => Promise<{ args: string[] } | { refusal: string }>;
+}
+
+/** A launched child: where it opened and any warning the launcher raised. */
+interface TerminalChildLaunch {
+	displayName: string;
+	placementLabel: string;
+	warning?: string;
+}
+
+/**
  * `env` prefix pinning each scope variable for the fork child. Multiplexer
  * servers keep stale environment snapshots, so every variable is pinned:
  * defined values are assigned, absent (or empty) ones are unset with `-u`
@@ -1609,6 +1642,140 @@ export class CommandController {
 		if (modelPresetWarning) this.ctx.showWarning(modelPresetWarning);
 	}
 
+	/**
+	 * `/new pane|window`: a fresh omp session in a new pane or tab. Nothing is saved or copied and this
+	 * session keeps running; the child drops session selectors and the startup provider session id.
+	 */
+	async handleNewTerminalCommand(placement: "pane" | "window"): Promise<void> {
+		const launched = await this.#launchTerminalChild(placement, {
+			noun: "new session",
+			overrides: NEW_LAUNCH_OVERRIDES,
+			// showWarning keeps a running turn's progress row; showError would clear it.
+			fail: message => this.ctx.showWarning(message),
+			streamingConfirm: {
+				title: "Open a new session while a response is running?",
+				body: "The current session will keep running here; the new session starts with no prior context.",
+			},
+			// An explicit session id starts a new session and skips auto-resume, which would otherwise reopen the newest transcript.
+			prepare: async () => ({ args: ["--session-id", Bun.randomUUIDv7()] }),
+		});
+		if (!launched) return;
+		if (launched.warning) {
+			this.ctx.showWarning(`Opened a new session in ${launched.displayName}, but ${launched.warning}`);
+			return;
+		}
+		this.ctx.showStatus(`Opened a new session in ${launched.displayName} (${launched.placementLabel}).`);
+	}
+
+	/**
+	 * Shared launch path for `/fork` and `/new`: placement, confirmations, refusals, child argv, and the
+	 * multiplexer launch. Refusals go through `spec.fail`; resolves undefined when nothing launched.
+	 */
+	async #launchTerminalChild(
+		placement: "pane" | "window",
+		spec: TerminalChildSpec,
+	): Promise<TerminalChildLaunch | undefined> {
+		const dependencies = this.#forkTerminalDependencies;
+		const environment = dependencies.environment();
+		const multiplexer = detectTerminalLaunchMultiplexer(environment, dependencies.classifyMultiplexer(environment));
+		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
+		if ("error" in placementInfo) {
+			spec.fail(placementInfo.error);
+			return undefined;
+		}
+
+		if (this.ctx.session.isStreaming) {
+			const confirmed = await this.ctx.showHookConfirm(spec.streamingConfirm.title, spec.streamingConfirm.body);
+			if (!confirmed) return undefined;
+		}
+
+		const refusal = spec.precheck?.();
+		if (refusal !== undefined) {
+			spec.fail(refusal);
+			return undefined;
+		}
+
+		const childArgs = restartArgv(dependencies.argv(), spec.overrides);
+		if (hasForkApiKeyOverride(childArgs)) {
+			spec.fail(
+				`Cannot open a ${spec.noun} in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.`,
+			);
+			return undefined;
+		}
+		const shellGrammar = placementInfo.shellGrammar;
+		if (shellGrammar === "posix") {
+			const confirmed = await this.ctx.showHookConfirm(
+				"Confirm destination shell compatibility",
+				`This ${spec.noun} command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.`,
+			);
+			if (!confirmed) {
+				this.ctx.showWarning(
+					`${spec.noun[0].toUpperCase()}${spec.noun.slice(1)} cancelled: POSIX shell compatibility was not confirmed for the destination.`,
+				);
+				return undefined;
+			}
+		}
+
+		const prepared = await spec.prepare();
+		if ("refusal" in prepared) {
+			spec.fail(prepared.refusal);
+			return undefined;
+		}
+
+		const activeProfile = dependencies.getActiveProfile();
+		const activeModel = this.ctx.session.model;
+		if (activeProfile) childArgs.push("--profile", activeProfile);
+		if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+		const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
+		if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
+		childArgs.push(...prepared.args);
+		// Pin only non-secret scope variables.
+		const command = [
+			...forkScopeEnvCommand({
+				PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
+				PI_CONFIG_DIR: getConfigDirName(),
+				OMP_PROFILE: activeProfile,
+				PI_PROFILE: activeProfile,
+				PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
+				PI_CODING_AGENT_SESSION_DIR: environment.PI_CODING_AGENT_SESSION_DIR,
+				XDG_DATA_HOME: environment.XDG_DATA_HOME,
+				XDG_STATE_HOME: environment.XDG_STATE_HOME,
+				XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
+			}),
+			...dependencies.resolveCliEntryCmd(),
+			...childArgs,
+		];
+		const launchPlan = createDefaultTerminalLaunchRequest(
+			multiplexer,
+			placement,
+			command,
+			this.ctx.sessionManager.getCwd(),
+			shellGrammar,
+		);
+		if ("error" in launchPlan) {
+			spec.fail(launchPlan.error);
+			return undefined;
+		}
+
+		try {
+			const result = await dependencies.launchTerminal(launchPlan.request);
+			return {
+				displayName: placementInfo.displayName,
+				placementLabel: placementInfo.placementLabel,
+				warning: result.warning,
+			};
+		} catch (error) {
+			logger.error(`Failed to open a terminal ${spec.noun}`, { multiplexer, error });
+			const { displayName } = placementInfo;
+			spec.fail(
+				error instanceof TerminalLaunchError
+					? `Could not open a ${spec.noun} in ${displayName}: ${error.message}`
+					: `Could not open a ${spec.noun} in ${displayName}. See logs for details.`,
+			);
+			return undefined;
+		}
+	}
+
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
@@ -1620,135 +1787,69 @@ export class CommandController {
 			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
 			return;
 		}
-		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
-		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
-		if ("error" in placementInfo) {
-			this.ctx.showError(placementInfo.error);
-			return;
-		}
 
-		if (this.ctx.session.isStreaming) {
-			const confirmed = await this.ctx.showHookConfirm(
-				"Fork while a response is running?",
-				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
-				undefined,
-				{ kind: "user" },
-			);
-			if (!confirmed) return;
-		}
-
-		const initialSessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!initialSessionFile) {
-			this.ctx.showError("Cannot open a fork in another terminal: the current session has not been persisted yet.");
-			return;
-		}
-
-		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
-		if (hasForkApiKeyOverride(childArgs)) {
-			this.ctx.showError(
-				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
+		const launched = await this.#launchTerminalChild(placement, {
+			noun: "fork",
+			overrides: FORK_LAUNCH_OVERRIDES,
+			fail: message => this.ctx.showError(message),
+			streamingConfirm: {
+				title: "Fork while a response is running?",
+				body: "The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+			},
+			precheck: () =>
+				this.ctx.sessionManager.getSessionFile()
+					? undefined
+					: "Cannot open a fork in another terminal: the current session has not been persisted yet.",
+			prepare: () => this.#prepareFork(),
+		});
+		if (!launched) return;
+		if (launched.warning) {
+			this.ctx.showWarning(
+				`Opened a fork in ${launched.displayName}, but ${launched.warning} This session continues here.`,
 			);
 			return;
 		}
-		const shellGrammar = placementInfo.shellGrammar;
-		if (shellGrammar === "posix") {
-			const confirmed = await this.ctx.showHookConfirm(
-				"Confirm destination shell compatibility",
-				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
-				undefined,
-				{ kind: "user" },
-			);
-			if (!confirmed) {
-				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
-				return;
-			}
-		}
+		this.ctx.showStatus(
+			`Opened a fork in ${launched.displayName} (${launched.placementLabel}); this session continues here.`,
+		);
+	}
 
+	/**
+	 * `/fork`'s child-only steps, run after every refusal check: save the transcript the child reads,
+	 * then point the child at it.
+	 */
+	async #prepareFork(): Promise<{ args: string[] } | { refusal: string }> {
 		let saved: boolean;
 		try {
 			saved = await this.#saveForFork();
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
-			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
-			return;
+			return { refusal: "Cannot open a fork in another terminal: failed to save the current session." };
 		}
 
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
 		if (!saved || !sessionFile) {
-			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
-			return;
+			return { refusal: "Cannot open a fork in another terminal: the current session is no longer persisted." };
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
 		try {
 			await fs.access(sourceSessionFile);
 		} catch {
-			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
-			return;
+			return { refusal: "Cannot open a fork in another terminal: the persisted session transcript is unavailable." };
 		}
 
-		try {
-			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
-			if (activeProfile) childArgs.push("--profile", activeProfile);
-			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
-			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
-			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
-			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
-			// drop the inherited key. Automatic candidates travel in the source header;
-			// forwarding them as --prompt-cache-key would bypass their model gate.
-			if (
-				this.ctx.session.agent.promptCacheKey !== undefined ||
-				this.ctx.sessionManager.getHeader()?.taskPromptCacheKey === undefined
-			) {
-				childArgs.push("--prompt-cache-key", this.ctx.session.agent.promptCacheKey ?? this.ctx.session.sessionId);
-			}
-			childArgs.push("--fork", sourceSessionFile);
-			// Pin only non-secret scope variables.
-			const command = [
-				...forkScopeEnvCommand({
-					PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
-					PI_CONFIG_DIR: getConfigDirName(),
-					OMP_PROFILE: activeProfile,
-					PI_PROFILE: activeProfile,
-					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
-					PI_CODING_AGENT_SESSION_DIR: environment.PI_CODING_AGENT_SESSION_DIR,
-					XDG_DATA_HOME: environment.XDG_DATA_HOME,
-					XDG_STATE_HOME: environment.XDG_STATE_HOME,
-					XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
-				}),
-				...dependencies.resolveCliEntryCmd(),
-				...childArgs,
-			];
-			const launchPlan = createDefaultTerminalLaunchRequest(
-				multiplexer,
-				placement,
-				command,
-				this.ctx.sessionManager.getCwd(),
-				shellGrammar,
-			);
-			if ("error" in launchPlan) {
-				this.ctx.showError(launchPlan.error);
-				return;
-			}
-
-			const result = await dependencies.launchTerminal(launchPlan.request);
-			if (result.warning) {
-				this.ctx.showWarning(
-					`Opened a fork in ${placementInfo.displayName}, but ${result.warning} This session continues here.`,
-				);
-				return;
-			}
-			this.ctx.showStatus(
-				`Opened a fork in ${placementInfo.displayName} (${placementInfo.placementLabel}); this session continues here.`,
-			);
-		} catch (error) {
-			logger.error("Failed to open a terminal fork", { multiplexer, error });
-			this.ctx.showError(
-				error instanceof TerminalLaunchError
-					? `Could not open a fork in ${placementInfo.displayName}: ${error.message}`
-					: `Could not open a fork in ${placementInfo.displayName}. See logs for details.`,
-			);
+		const args: string[] = [];
+		// Forcing --model/--thinking marks the fork's cache shape as changed, which would
+		// drop the inherited key. Automatic candidates travel in the source header;
+		// forwarding them as --prompt-cache-key would bypass their model gate.
+		if (
+			this.ctx.session.agent.promptCacheKey !== undefined ||
+			this.ctx.sessionManager.getHeader()?.taskPromptCacheKey === undefined
+		) {
+			args.push("--prompt-cache-key", this.ctx.session.agent.promptCacheKey ?? this.ctx.session.sessionId);
 		}
+		args.push("--fork", sourceSessionFile);
+		return { args };
 	}
 
 	/**

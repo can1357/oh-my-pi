@@ -517,8 +517,21 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "new",
 		icon: "plus",
-		description: "Start a new session",
-		handleTui: clearThen(ctx => ctx.handleNewCommand()),
+		description: "Start a new session, or open one in a multiplexer pane or window",
+		subcommands: subcommands({
+			pane: "Open a new session in a new terminal pane",
+			window: "Open a new session in a new multiplexer window",
+			tab: "Alias for window",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: clearThen(async (ctx, command) => {
+			const args = command.args.trim().toLowerCase();
+			if (!args) return ctx.handleNewCommand();
+			const placement = args === "pane" ? "pane" : args === "window" || args === "tab" ? "window" : undefined;
+			if (placement) await ctx.handleNewTerminalCommand(placement);
+			else ctx.showError("Usage: /new [pane|window|tab]");
+		}),
 	},
 	{
 		name: "fresh",

@@ -515,3 +515,120 @@ describe("/fork inside Tern", () => {
 		expect(tern.forks).toHaveLength(0);
 	});
 });
+
+describe("/new terminal placement", () => {
+	it("launches a fresh omp in a new pane without saving, forking or touching this session", async () => {
+		const { controller, launchTerminal, flush, ctx, session, launched } = createContext();
+		await controller.handleNewTerminalCommand("pane");
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(ctx.showHookConfirm).not.toHaveBeenCalled();
+		expect(flush).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
+		expect(session.abort).not.toHaveBeenCalled();
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
+		const { app } = launched();
+		expect(app).not.toContain("--fork");
+		expect(app).toEqual([
+			"--profile",
+			"active-profile",
+			"--model",
+			"provider/model",
+			"--session-id",
+			expect.stringMatching(/^[0-9a-f-]{36}$/),
+		]);
+		expect(ctx.showStatus).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks before opening a new session while a response runs, and launches nothing when declined", async () => {
+		const declined = createContext({ streaming: true });
+		await declined.controller.handleNewTerminalCommand("window");
+		expect(declined.showHookConfirm).toHaveBeenCalledTimes(1);
+		expect(declined.launchTerminal).not.toHaveBeenCalled();
+		expect(declined.session.abort).not.toHaveBeenCalled();
+
+		const accepted = createContext({ streaming: true, confirmed: true });
+		await accepted.controller.handleNewTerminalCommand("window");
+		expect(accepted.launchTerminal).toHaveBeenCalledTimes(1);
+		expect(accepted.session.abort).not.toHaveBeenCalled();
+		expect(accepted.session.fork).not.toHaveBeenCalled();
+	});
+
+	it("opens a fresh session in a window even when the current session is not persisted", async () => {
+		const { controller, launchTerminal, ctx } = createContext({ persisted: false });
+		await controller.handleNewTerminalCommand("window");
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ placement: "window" });
+	});
+
+	it("drops session selectors from the relaunch argv so the child cannot resume an old session", async () => {
+		const { controller, launched } = createContext({
+			argv: ["--resume", "old-session", "--continue", "--model", "provider/model", "prompt text"],
+		});
+		await controller.handleNewTerminalCommand("pane");
+		const { app } = launched();
+		expect(app).not.toContain("--resume");
+		expect(app).not.toContain("--continue");
+		expect(app).not.toContain("old-session");
+		expect(app).not.toContain("prompt text");
+	});
+
+	it("reports an unsupported multiplexer as a warning and launches nothing", async () => {
+		const { controller, launchTerminal, ctx } = createContext({ classifyMultiplexer: () => null });
+		await controller.handleNewTerminalCommand("pane");
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(launchTerminal).not.toHaveBeenCalled();
+	});
+
+	it("drops the startup provider session id so the child mints its own, while /fork keeps it", async () => {
+		const argv = ["--provider-session-id", "parent-provider-session", "--model", "provider/model", "prompt text"];
+		const fresh = createContext({ argv });
+		await fresh.controller.handleNewTerminalCommand("pane");
+		expect(fresh.launched().app).not.toContain("parent-provider-session");
+		expect(parseArgs(fresh.launched().app).providerSessionId).toBeUndefined();
+
+		const forked = createContext({ argv });
+		await forked.controller.handleForkCommand("pane");
+		expect(parseArgs(forked.launched().app).providerSessionId).toBe("parent-provider-session");
+	});
+
+	it("starts the child under a fresh session id, never the startup one, so auto-resume cannot reopen an old transcript", async () => {
+		const parentSessionId = "00000000-0000-7000-8000-000000000001";
+		const { controller, launched } = createContext({
+			argv: ["--session-id", parentSessionId, "--model", "provider/model", "prompt text"],
+		});
+		await controller.handleNewTerminalCommand("pane");
+		const child = parseArgs(launched().app);
+		expect(child.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+		expect(child.sessionId).not.toBe(parentSessionId);
+		expect(child.resume).toBeUndefined();
+		expect(launched().app).not.toContain(parentSessionId);
+	});
+
+	it("refuses --api-key and an unconfirmed POSIX destination for /fork and /new alike, launching nothing", async () => {
+		const secret = "do-not-include-this-key";
+		const commands = [
+			{ run: (controller: CommandController) => controller.handleForkCommand("pane"), report: "showError" as const },
+			{
+				run: (controller: CommandController) => controller.handleNewTerminalCommand("pane"),
+				report: "showWarning" as const,
+			},
+		];
+		for (const { run, report } of commands) {
+			const apiKey = createContext({ argv: ["--api-key", secret, "prompt"] });
+			await run(apiKey.controller);
+			const reporter = report === "showError" ? apiKey.ctx.showError : apiKey.ctx.showWarning;
+			expect(reporter).toHaveBeenCalledWith(expect.stringContaining("--api-key"));
+			expect(reporter).not.toHaveBeenCalledWith(expect.stringContaining(secret));
+			apiKey.expectNothingLaunched();
+
+			const posix = createContext({ classifyMultiplexer: () => "cmux" });
+			await run(posix.controller);
+			expect(posix.ctx.showHookConfirm).toHaveBeenCalledWith(
+				"Confirm destination shell compatibility",
+				expect.any(String),
+			);
+			posix.expectNothingLaunched();
+		}
+	});
+});
