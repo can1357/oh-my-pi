@@ -19,7 +19,7 @@ export function useJsCellSandbox(prefix: string) {
 	let sessionFile: string;
 	let cells = 0;
 	beforeAll(() => {
-		tempDir = TempDir.createSync(`@${prefix}-`);
+		tempDir = TempDir.createSync(`${prefix}-`);
 		sessionFile = path.join(tempDir.path(), "session.jsonl");
 	});
 	afterAll(async () => {

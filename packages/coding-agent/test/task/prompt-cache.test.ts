@@ -86,7 +86,7 @@ describe("task sibling prompt-cache routing", () => {
 	 * yield; all others answer with text.
 	 */
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
-		const directory = TempDir.createSync("@omp-task-cache-");
+		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 		const authStorage = await AuthStorage.create(directory.join("auth.db"));
 		cleanups.push(() => directory.remove().catch(() => {}));
@@ -106,7 +106,6 @@ describe("task sibling prompt-cache routing", () => {
 		});
 		if (online) await modelRegistry.refreshProvider(online[0], "online");
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.structured": true,
 			"marketplace.autoUpdate": "off",
 			"compaction.enabled": false,
@@ -191,12 +190,19 @@ describe("task sibling prompt-cache routing", () => {
 				spawns: "*",
 			});
 		}
-		async function runTask(tool: TaskTool, name: string): Promise<void> {
+		async function runTask(parent: AgentSession, name: string): Promise<void> {
+			const manager = parent.asyncJobManager;
+			if (!manager) throw new Error("Missing parent job manager");
 			inTask = true;
 			try {
-				const result = await tool.execute(name, { name, task: `Review ${name}.`, outputSchema: {} });
-				expect(result.isError, JSON.stringify(result)).not.toBe(true);
-				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
+				const result = await taskTool(parent).execute(name, { name, task: `Review ${name}.`, outputSchema: {} });
+				const id = result.details?.async?.jobId;
+				const job = id && manager.getJob(id);
+				if (!job) throw new Error(`Task did not register a job: ${JSON.stringify(result)}`);
+				// This harness joins the task itself; a follow-up to the idle parent would be an unrelated request.
+				manager.acknowledgeDeliveries([job.id]);
+				await job.promise;
+				expect(job.status, job.errorText).toBe("completed");
 			} finally {
 				inTask = false;
 			}
@@ -303,7 +309,7 @@ describe("task sibling prompt-cache routing", () => {
 				parentCacheKey,
 				parentTaskKey,
 			);
-			for (const sibling of ["SiblingA", "SiblingB"]) await h.runTask(taskTool(parent), sibling);
+			for (const sibling of ["SiblingA", "SiblingB"]) await h.runTask(parent, sibling);
 			const { requests } = h;
 			expect(requests.map(request => [request.modelId, request.cacheKey, request.hadSiblingState])).toEqual([
 				[modelId, expected, false],
@@ -354,7 +360,7 @@ describe("task sibling prompt-cache routing", () => {
 			const parent = await h.createParent(`parent-lineage-${suffix}`, model, "");
 			// The empty key survives the nullish fallbacks into the Task boundary verbatim.
 			expect(parent.getPromptCacheKeyForModel(parent.agent.state.model)).toBe("");
-			await h.runTask(taskTool(parent), `sibling-${suffix}`);
+			await h.runTask(parent, `sibling-${suffix}`);
 		}
 		expect(h.requests.map(request => request.cacheKey)).toEqual([undefined, undefined]);
 		expect(h.requests[0]?.sessionId).not.toBe(h.requests[1]?.sessionId);
@@ -371,7 +377,7 @@ describe("task sibling prompt-cache routing", () => {
 		const optedModel = h.find("opencode-go", "gpt-6-luna");
 		const parent = await h.createParent("parent-lineage", h.find("openai", "gpt-5.4"));
 		const spawnChild = async (name: string) => {
-			await h.runTask(taskTool(parent), name);
+			await h.runTask(parent, name);
 			return h.childFor(h.requests.at(-1)?.sessionId);
 		};
 		return { ...h, optedModel, spawnChild };
@@ -407,7 +413,7 @@ describe("task sibling prompt-cache routing", () => {
 
 		const emptyParent = await h.createParent("parent-lineage-empty", h.find("openai", "gpt-5.4"), "");
 		expect(emptyParent.getPromptCacheKeyForModel(emptyParent.agent.state.model)).toBe("");
-		await h.runTask(taskTool(emptyParent), "SiblingC");
+		await h.runTask(emptyParent, "SiblingC");
 		const childC = h.childFor(requests[5]?.sessionId);
 		expect(requests[5]?.sessionId).not.toBe("parent-lineage-empty");
 		childC.agent.setModel(optedModel);

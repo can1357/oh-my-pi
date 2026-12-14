@@ -10,13 +10,13 @@
 import * as nodePath from "node:path";
 import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import type { FindCoverage, FindLexicalMatch } from "../../tools/details/find";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 import { fileHref } from "./file-common";
-import { countText, inlineErrorView, pathSpans } from "./search-common";
+import { countText, FileRow, inlineErrorView, pathSpans } from "./search-common";
 
 /** The args find shows. */
 export interface FindArgs {
@@ -61,15 +61,11 @@ export interface FindDetails {
 	readonly cwd?: string;
 	readonly elapsedMs?: number;
 	readonly hits?: readonly FindHit[];
-	readonly coverage?: "complete" | "partial";
+	readonly coverage?: FindCoverage;
 	readonly stats?: FindStats;
 	readonly scopePath?: string;
 	readonly timeout?: { readonly verified: number; readonly passages: number };
-	readonly lexicalFallback?: readonly {
-		readonly rel: string;
-		readonly line: number;
-		readonly snippet: string;
-	}[];
+	readonly lexicalFallback?: readonly FindLexicalMatch[];
 }
 
 /** Hits listed while collapsed. */
@@ -185,7 +181,8 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 	call: args => callView(args),
 	result(result, state, args): ToolView {
 		const details = result.details;
-		if (result.isError) {
+		const lexical = details?.lexicalFallback ?? [];
+		if (result.isError && lexical.length === 0) {
 			const message = resultText(result) || "Unknown error";
 			return inlineErrorView(findHead(args?.query, []), message, {
 				term: { look: "find", result: true, error: message } satisfies FindTerm,
@@ -193,8 +190,8 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		}
 		if (!details?.hits) {
 			const progress = resultText(result);
-			if (state.isPartial || !progress) {
-				return callView(args, progress ? [[{ s: "muted", t: progress, fx: "shimmer" }]] : undefined);
+			if (state.isPartial && !state.cancelled && progress) {
+				return callView(args, [[{ s: "muted", t: progress, fx: "shimmer" }]]);
 			}
 			return callView(args);
 		}
@@ -206,7 +203,9 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		if (details.timeout)
 			warnings.push(`timed out, ${details.timeout.verified}/${details.timeout.passages} passages verified`);
 		const warningMeta = warnings.map((text): TspText => [{ s: "warning", t: text }]);
-		const failures = stats?.failures ?? [];
+		const reason = result.isError ? resultText(result).split("\n", 1)[0] : undefined;
+		const errors = stats?.failures ?? [];
+		const failures = reason ? [reason, ...errors] : errors;
 		const failureNodes = failures.map((failure, i) => (
 			<text key={`fail${i}`} role="omp.tool.notice" spans={[{ s: "warning", t: failure }]} wrap="word" />
 		));
@@ -221,27 +220,31 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 			failures,
 		};
 		if (hits.length === 0) {
-			const lexical = details.lexicalFallback ?? [];
+			const status = details.coverage === "unavailable" ? "unavailable" : countText(0, "hit");
+			const empty =
+				lexical.length > 0
+					? "Unranked literal keyword matches (not semantically judged)"
+					: "No relevant passages found";
 			return {
-				head: findHead(args?.query, [countText(0, "hit"), ...warningMeta]),
-				tone: "warning",
+				head: findHead(args?.query, [status, ...warningMeta]),
+				tone: result.isError ? "error" : "warning",
 				body: [
-					lexical.map((match, i) => (
-						<text
-							key={`lex${i}`}
-							spans={[{ s: "muted", t: `${match.rel}:${match.line}` }, { t: ` ${replaceTabs(match.snippet)}` }]}
-							wrap="word"
-						/>
+					lexical.length > 0 && <text role="omp.tool.notice" spans={[{ s: "muted", t: empty }]} wrap="word" />,
+					lexical.map(match => (
+						<col key={`${match.rel}:${match.line}`} role="omp.tool.search.file" gap="xs">
+							<FileRow
+								path={match.rel}
+								cwd={splitUrlScheme(match.rel) === undefined ? details.cwd : undefined}
+							/>
+							<code path={match.rel} start={match.line} numbers wrap text={match.snippet} />
+						</col>
 					)),
 					failureNodes,
 				],
 				term: {
 					...base,
-					facts: [countText(0, "hit"), ...[cost, took].filter((fact): fact is string => fact !== undefined)],
-					empty:
-						lexical.length > 0
-							? "Unranked literal keyword matches (not semantically judged)"
-							: "No relevant passages found",
+					facts: [status, ...[cost, took].filter((fact): fact is string => fact !== undefined)],
+					empty,
 					lexical: lexical.map(match => ({
 						label: `${match.rel}:${match.line}`,
 						text: match.snippet,

@@ -22,6 +22,14 @@ export interface SessionMoveDetails {
 	readonly cwd: string;
 }
 
+/**
+ * Whether a move of `session` goes unannounced: no message yet and no turn running, so its system
+ * prompt names the new directory and the session reads as if it had started there.
+ */
+export function isEmptySession(session: Pick<AgentSession, "messages" | "isStreaming">): boolean {
+	return session.messages.length === 0 && !session.isStreaming;
+}
+
 /** Render the model-facing notice text for a move. */
 export function renderSessionMoveNotice(details: SessionMoveDetails): string {
 	return prompt.render(moveNoticeTemplate, details).trim();

@@ -12,6 +12,7 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
@@ -167,7 +168,10 @@ export function renderProviderModels(
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
-	const configWarning = "Warning: models.yml validation failed — custom providers disabled";
+	const configWarning =
+		configError?.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
+			? "Warning: models.yml validation failed — the entries named below were skipped"
+			: "Warning: models.yml validation failed — custom providers disabled";
 
 	if (json) {
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);

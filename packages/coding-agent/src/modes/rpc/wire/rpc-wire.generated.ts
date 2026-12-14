@@ -36,6 +36,18 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+/** Inline audio attachment carried in user or tool-result messages. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	mimeType: string;
+	format?: string;
+	sampleRate?: number;
+	durationSeconds?: number;
+	sourcePath?: string;
+}
+
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -60,7 +72,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent;
+export type UserContent = TextContent | ImageContent | AudioContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -92,6 +104,8 @@ export interface Usage {
 	aiu?: Record<string, unknown>;
 	/** The model reports AI credits and this call's billing frame never arrived. */
 	aiuMissing?: boolean;
+	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
+	tokensMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -329,13 +343,13 @@ export interface AssistantErrorEvent {
 /** Streaming update for one assistant message, discriminated by `type`. */
 export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
 
-export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Thinking selector; `inherit` defers to a higher-level selector. */
-export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** User-configured thinking selector, including automatic selection. */
-export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Per-million-token USD rates. */
 export interface ModelCost {
@@ -506,6 +520,8 @@ export interface SessionState {
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	interruptMode?: InterruptMode;
+	/** Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`. */
+	continueShortcuts?: string[];
 	sessionFile?: string;
 	sessionName?: string;
 	autoCompactionEnabled?: boolean;
@@ -536,6 +552,16 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 }
 
+export interface PublishedShellJob {
+	id: string;
+	token: number;
+	label: string;
+	observeOnly: boolean;
+	streams: boolean;
+	pid?: number;
+	deadlineAt?: number;
+}
+
 export interface BashResult {
 	output: string;
 	cancelled: boolean;
@@ -544,6 +570,8 @@ export interface BashResult {
 	totalBytes: number;
 	outputLines: number;
 	outputBytes: number;
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: PublishedShellJob[];
 	exitCode?: number;
 	timedOut?: boolean;
 	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
@@ -680,6 +708,7 @@ export interface RestoredQueuedMessage {
 	text: string;
 	richText?: unknown;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -744,6 +773,8 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Calls whose provider reported no token counts: `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree. */
 	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
@@ -890,7 +921,7 @@ export interface PromptAck {
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
 
-export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 
 export type CacheWarmingPhase = "streaming" | "idle";
 
@@ -1092,6 +1123,18 @@ export interface AdvisorYieldedEvent {
 	type: "advisor_yielded";
 }
 
+/** The primary loop is parked at a turn boundary until its advisors catch up on review. */
+export interface AdvisorCatchupStartEvent {
+	type: "advisor_catchup_start";
+	/** Named advisors being waited on; the default advisor is not listed. */
+	advisors: string[];
+}
+
+/** The wait announced by the matching `advisor_catchup_start` ended. */
+export interface AdvisorCatchupEndEvent {
+	type: "advisor_catchup_end";
+}
+
 /** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
@@ -1148,7 +1191,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -1389,6 +1432,8 @@ export interface SelectUiRequest {
 	checkedIndices?: number[];
 	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
+	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+	approval?: boolean;
 	timeout?: number;
 }
 

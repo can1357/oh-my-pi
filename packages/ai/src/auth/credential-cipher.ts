@@ -20,9 +20,10 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, type FileLockHandle, getBaseConfigRoot, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
 const VAULT_ENTRY = { service: "sh.omp.agent", name: "credential-key" } as const;
@@ -130,22 +131,16 @@ async function vaultWritable(): Promise<boolean> {
 /**
  * The cipher for the master key in the OS credential vault; with `create`, a
  * missing key is generated and stored first. Memoized once found. `undefined`
- * when the vault is unavailable or, without `create`, holds no key. Callers that
- * create serialize across processes themselves (`SqliteAuthCredentialStore.unlock`
- * holds the database write lock), or two first runs could each seal rows under a
- * key the other overwrote. Test processes and {@link vaultTrusted untrusted}
- * builds get no cipher.
+ * when the vault is unavailable or, without `create`, holds no key, or when
+ * another process is still creating it. Test processes and
+ * {@link vaultTrusted untrusted} builds get no cipher.
  */
 export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
 	if (unlocked) return unlocked;
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
 	try {
 		let stored = await Bun.secrets.get(VAULT_ENTRY);
-		if (stored === null && options.create && (await vaultWritable())) {
-			await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
-			// Seal under what the vault returns, not what was handed to it.
-			stored = await Bun.secrets.get(VAULT_ENTRY);
-		}
+		if (stored === null && options.create && (await vaultWritable())) stored = await createVaultKey();
 		if (stored === null) return undefined;
 		const key = Buffer.from(stored, "base64");
 		if (key.length !== KEY_BYTES) {
@@ -160,6 +155,39 @@ export async function loadCredentialCipher(options: { create?: boolean } = {}): 
 	} catch (error) {
 		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
 		return undefined;
+	}
+}
+
+/**
+ * Store a fresh master key in the vault unless another process stored one first;
+ * the stored key, base64, or `null` when the creation lock cannot be taken.
+ * Two first runs creating keys at once would each seal rows under a key the other
+ * overwrote, so creation is serialized across processes by a file lock under the
+ * base config root, which every profile and agent dir shares like the vault entry
+ * does. Never a database lock: a vault call can wait on a keyring prompt for as
+ * long as the user leaves it, and a write lock held that long blocks every other
+ * omp (#21953).
+ */
+async function createVaultKey(): Promise<string | null> {
+	const root = getBaseConfigRoot();
+	await fs.mkdir(root, { recursive: true, mode: 0o700 });
+	let lock: FileLockHandle;
+	try {
+		lock = await acquireFileLock(path.join(root, "credential-key"));
+	} catch (error) {
+		logger.warn("Could not take the credential master key creation lock; credentials stay unencrypted", {
+			error,
+		});
+		return null;
+	}
+	try {
+		const stored = await Bun.secrets.get(VAULT_ENTRY);
+		if (stored !== null) return stored;
+		await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
+		// Seal under what the vault returns, not what was handed to it.
+		return await Bun.secrets.get(VAULT_ENTRY);
+	} finally {
+		lock.release();
 	}
 }
 
@@ -196,7 +224,7 @@ export async function readCredentialMasterKey(): Promise<string | null> {
 
 /**
  * Replace the master key in the OS vault and use it for the rest of this process.
- * `SqliteAuthCredentialStore.rekey` calls it while holding re-sealed rows uncommitted.
+ * `SqliteAuthCredentialStore.rekey` calls it before writing the re-sealed rows.
  * @throws {Error} when the vault is unavailable, or in a test process.
  */
 export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<CredentialCipher> {

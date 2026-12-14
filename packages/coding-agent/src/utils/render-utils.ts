@@ -5,6 +5,7 @@ import { Ellipsis } from "@oh-my-pi/pi-natives";
 import { expandWindowsLongPath, getWindowsShortPath } from "@oh-my-pi/pi-natives/path";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import { replaceTabs, truncateToWidth } from "./text-width";
 
 /** A thinking selector configured as a concrete level or automatic selection. */
@@ -542,6 +543,47 @@ export function nextPathSeparator(entry: string, mode: DelimitedPathSplitMode, s
 		if (braceDepth === 0 && isDelimitedPathSeparator(ch, mode)) return i;
 	}
 	return -1;
+}
+
+/** One line of model-written or tool text for a card or receipt: sanitised, home paths shortened, cut to `width`. */
+export function cardLine(value: string, width: number): string {
+	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
+}
+
+/** {@link plainLine}'s result lines, cut to {@link TRUNCATE_LENGTHS.CONTENT}. */
+const plainLineTexts = new HomeTextMemo(text => cardLine(text, TRUNCATE_LENGTHS.CONTENT));
+
+/** A code fence's opening or closing line. */
+const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
+/** A thematic break (`---`, `***`, `___`). */
+const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+/** A markdown heading (`## Files changed`): a section's name, not what was done. */
+const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
+
+/**
+ * The first line of model-written markdown that says something, as plain
+ * text: fences and rules skipped, quote, heading and list markers dropped,
+ * inline markup stripped. Empty when no line has text. The tray's outcome
+ * lines and the fleet's receipts read through it.
+ */
+export function plainLine(lines: readonly string[]): string {
+	for (const raw of lines) {
+		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
+		const text = raw
+			.trim()
+			.replace(/^(>\s?)+/, "")
+			.replace(/^#{1,6}(\s+|$)/, "")
+			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
+			.replace(/^\[[ xX]\](\s+|$)/, "");
+		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
+		if (plain) return plainLineTexts.get(plain);
+	}
+	return "";
+}
+
+/** What a receipt says of an agent's report: its first line that says something and is no heading, plainly. */
+export function reportLine(lines: readonly string[]): string {
+	return plainLine(lines.filter(line => !HEADING_LINE.test(line))) || plainLine(lines);
 }
 
 /** Split a flattened path list at its top-level separators. */

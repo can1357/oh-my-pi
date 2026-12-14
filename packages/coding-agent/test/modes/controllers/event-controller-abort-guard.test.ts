@@ -18,6 +18,7 @@ import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { feed } from "../../helpers/tcodingagen17";
+import { sessionEvents } from "../../helpers/ucodingagen14";
 
 type StopReason = "stop" | "aborted" | "error";
 type AgentEnd = Extract<AgentSessionEvent, { type: "agent_end" }>;
@@ -155,22 +156,30 @@ describe("EventController error toast while auto-retry is pending", () => {
 describe("EventController terminal title across agent_pause", () => {
 	const pause = (yielded: boolean) => ({ type: "agent_pause", messages: [message("stop")], yielded, awaiting: false });
 
+	/** A controller subscribed to the main session; `send` emits events from it and lets their handling settle. */
 	function spied(session?: object) {
 		const title = vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
+		const events = sessionEvents();
 		const ctx = createInteractiveModeContext({
 			sessionManager: { getSessionName: () => "test-session" },
 			viewSession: { getLastAssistantMessage: () => undefined },
-			...(session ? { session } : {}),
+			session: { ...session, subscribe: events.subscribe },
 		});
 		const activityEnd = vi.spyOn(ctx.statusLine, "markActivityEnd");
-		return { ctx, title, activityEnd, controller: new EventController(ctx) };
+		const controller = new EventController(ctx);
+		controller.subscribeToAgent();
+		const send = async (event: object) => {
+			events.emit(event as AgentSessionEvent);
+			await controller.runSerialized(async () => {});
+		};
+		return { ctx, title, activityEnd, send };
 	}
 
 	it("keeps the working title and skips teardown at a pause, but flushes a deferred model switch and queued command output", async () => {
-		const { ctx, title, activityEnd, controller } = spied();
+		const { ctx, title, activityEnd, send } = spied();
 		const modelSwitch = vi.spyOn(ctx, "flushPendingModelSwitch");
 		const commandOutput = vi.spyOn(ctx, "flushPendingCommandOutput");
-		await feed(controller, pause(false));
+		await send(pause(false));
 		expect(title).not.toHaveBeenCalledWith("idle");
 		expect(activityEnd).not.toHaveBeenCalled();
 		expect(modelSwitch).toHaveBeenCalledTimes(1);
@@ -178,15 +187,15 @@ describe("EventController terminal title across agent_pause", () => {
 	});
 
 	it("keeps the working title at a yielded pause that queued input resumes", async () => {
-		const { title, activityEnd, controller } = spied({ queuedMessageCount: 1, isRunActive: true });
-		await feed(controller, pause(true));
+		const { title, activityEnd, send } = spied({ queuedMessageCount: 1, isRunActive: true });
+		await send(pause(true));
 		expect(title).not.toHaveBeenCalledWith("idle");
 		expect(activityEnd).not.toHaveBeenCalled();
 	});
 
 	it("transitions to idle and tears down on the terminal agent_end", async () => {
-		const { title, activityEnd, controller } = spied();
-		await feed(controller, agentEnd("stop"));
+		const { title, activityEnd, send } = spied();
+		await send(agentEnd("stop"));
 		expect(title).toHaveBeenCalledWith("idle");
 		expect(activityEnd).toHaveBeenCalledTimes(1);
 	});

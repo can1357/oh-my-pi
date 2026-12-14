@@ -49,6 +49,8 @@ export interface AgentRecordLike {
 	status: AgentStatus;
 	session: AgentHubSession | null;
 	sessionFile: string | null;
+	/** Driven by an extension that runs it elsewhere: no local session to focus or revive. */
+	runsElsewhere?: true;
 	createdAt: number;
 	lastActivity: number;
 	activity?: string;

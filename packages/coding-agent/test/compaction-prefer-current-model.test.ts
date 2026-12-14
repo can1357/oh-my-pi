@@ -15,6 +15,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
@@ -59,6 +60,8 @@ async function createSession(
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		modelRegistry,
+		// Compaction requests go through the session's side transport; recovery tests stub `completeSimple`.
+		sideStreamFn: completeSimpleSideStream,
 	});
 	session = created;
 	created.subscribe(() => {});
@@ -96,7 +99,7 @@ function stubCompact(
 }
 
 beforeEach(() => {
-	tempDir = TempDir.createSync("@pi-compact-current-");
+	tempDir = TempDir.createSync("pi-compact-current-");
 });
 
 afterEach(async () => {

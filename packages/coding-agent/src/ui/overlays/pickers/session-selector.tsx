@@ -87,10 +87,8 @@ export interface SessionSelectorProps {
 	readonly pinnedIds?: ReadonlySet<string>;
 	/** The folder named in the search placeholder (default: the project directory's name). */
 	readonly scopeLabel?: string;
-	/** Heading in place of `Resume Session (…)` (an import picker's). */
+	/** Heading in place of `Resume Session` (an import picker's); the scope still follows it. */
 	readonly title?: string;
-	/** Name each session's folder even without an All projects toggle (foreign imports). */
-	readonly showCwd?: boolean;
 	readonly projectName?: string;
 	/** Terminal rows: the list's row budget, and how far Page Up/Down jump. */
 	readonly terminalRows?: Reactive<number>;
@@ -236,6 +234,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	>(undefined);
 	let settleTimer: Timer | undefined;
 	let fuzzyTimer: Timer | undefined;
+	let settleCancelledForSelection = false;
 	const cancelSettle = (): void => {
 		clearTimeout(settleTimer);
 		clearTimeout(fuzzyTimer);
@@ -247,19 +246,26 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
-	/** Swaps a listing's full scan into `target` when it settles, unless the picker closed first. */
+	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
 	const adoptComplete = (
 		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
-		target: (sessions: readonly SessionSelectorEntry[]) => void,
+		listingScope: "folder" | "all",
 	): void => {
 		void complete?.then(
 			sessions => {
-				if (alive) target(sessions);
+				const target = listingScope === "folder" ? folderSessions : global;
+				if (!alive || target.peek() === sessions) return;
+				batch(() => {
+					target.set(sessions);
+					if (scope() !== listingScope) return;
+					fuzzy.set(undefined);
+					if (!settleCancelledForSelection) scheduleSettle(query());
+				});
 			},
 			() => {},
 		);
 	};
-	adoptComplete(props.completeSessions, sessions => folderSessions.set(sessions));
+	adoptComplete(props.completeSessions, "folder");
 
 	const withEdits = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] =>
 		list
@@ -269,7 +275,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return title === undefined ? session : { ...session, title };
 			});
 	const all = structural(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
-	const showFolder = structural(() => scope() === "all" || props.showCwd === true);
+	const showFolder = structural(() => scope() === "all");
 	const pinnedFirst = (list: SessionSelectorEntry[]): SessionSelectorEntry[] => {
 		if (!pins().size) return list;
 		const pinned = list.filter(session => pins().has(session.id));
@@ -440,6 +446,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const target = visible()[index];
 		if (!target || target.path === selectedPath()) return;
 		// The user picked a row: a late history/fuzzy merge must not reorder the list under it.
+		settleCancelledForSelection = true;
 		cancelSettle();
 		ensureWindow(index);
 		selectedPath.set(target.path);
@@ -460,6 +467,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
+			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
 			resetWindow(0);
 			scheduleSettle(line.text);
@@ -581,6 +589,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const switchScope = (next: "folder" | "all"): void => {
 		const prevSelected = selected()?.path;
 		cancelSettle();
+		settleCancelledForSelection = false;
 		batch(() => {
 			scope.set(next);
 			fuzzy.set(undefined);
@@ -613,12 +622,18 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
+				if (!alive) {
+					// The picker is gone, but its completion promise must still
+					// consume a late rejection.
+					void listing.complete?.catch(() => {});
+					return;
+				}
 				global.set(listing.sessions);
-				adoptComplete(listing.complete, sessions => global.set(sessions));
+				adoptComplete(listing.complete, "all");
 				message.set(undefined);
 			} catch (err) {
 				toggling = false;
-				showError(err);
+				if (alive) showError(err);
 				return;
 			}
 			toggling = false;
@@ -892,10 +907,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						: {}),
 				facts: {
 					when: pickerAge(session.modified.getTime(), at),
-					size: formatBytes(session.size),
+					...(session.size > 0 ? { size: formatBytes(session.size) } : {}),
 					...(session.model ? { model: session.model } : {}),
 				},
-				title: `${session.cwd ? `${shortenPath(session.cwd)} · ` : ""}${pickerDate(session.modified.getTime())} · ${formatBytes(session.size)}`,
+				title: [
+					session.cwd ? shortenPath(session.cwd) : "",
+					pickerDate(session.modified.getTime()),
+					session.size > 0 ? formatBytes(session.size) : "",
+				]
+					.filter(Boolean)
+					.join(" · "),
 			};
 		});
 	});
@@ -1144,7 +1165,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const placeholder = (): string =>
 		message()?.kind === "loading" || scope() === "all"
 			? "Search all sessions…"
-			: folder && !props.title
+			: folder
 				? `Search sessions in ${folder}…`
 				: "Search sessions…";
 	const state = (): "ready" | "loading" | "error" =>
@@ -1181,9 +1202,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const view = families();
 		return {
 			look: "omp.sessions",
-			title:
-				props.title ??
-				`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
+			title: `${props.title ?? "Resume Session"} (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
 			field: search(),
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
@@ -1217,7 +1236,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						folder && passage ? `${folder}${FOLDER_SEPARATOR}${passage.text}` : folder || (passage?.text ?? ""),
 					detailHits: passage?.hits.map(([from, to]) => [from + shift, to + shift] as const) ?? [],
 					age: pickerAge(session.modified.getTime(), at),
-					size: formatBytes(session.size),
+					// An imported session's size is unknown (0), not empty.
+					size: session.size > 0 ? formatBytes(session.size) : "",
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
 					status: session.status,

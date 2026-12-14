@@ -6,6 +6,7 @@
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -52,7 +53,14 @@ export function wrapStreamFnWithBlobUrlFallback(
 						}
 						continue;
 					}
-					if (event.type === "error" && !sawAttemptContent && event.error.stopReason === "error") {
+					// A request over the context window fails whatever carries its images, and inline data only
+					// makes it larger: that error goes to the caller's overflow recovery as it is.
+					if (
+						event.type === "error" &&
+						!sawAttemptContent &&
+						event.error.stopReason === "error" &&
+						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
+					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,

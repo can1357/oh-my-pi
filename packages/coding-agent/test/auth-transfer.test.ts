@@ -22,7 +22,7 @@ const other = { ...login, email: "other@example.com", accountId: "acct-2" };
 it.each([[false], [true]])(
 	"round-trips refreshable credentials and replaces matching accounts (seeded: %s)",
 	async seeded => {
-		using dir = TempDir.createSync("@omp-auth-transfer-");
+		using dir = TempDir.createSync("omp-auth-transfer-");
 		const laptop = await SqliteAuthCredentialStore.open(dir.join("laptop.db"));
 		const cloud = await SqliteAuthCredentialStore.open(dir.join("cloud.db"));
 		try {

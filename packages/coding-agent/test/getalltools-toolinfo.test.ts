@@ -25,7 +25,7 @@ function createTool(name: string): AgentTool {
 
 describe("AgentSession.getAllToolInfos", () => {
 	it("reports built-in, extension and MCP provenance for downstream extension consumers", async () => {
-		using tempDir = TempDir.createSync("@getalltools-toolinfo-");
+		using tempDir = TempDir.createSync("getalltools-toolinfo-");
 		const authStorage = createInMemoryAuthStorage();
 		const sourcePath = tempDir.join("tools", "git.ts");
 		const read = createTool("read");
@@ -96,7 +96,7 @@ describe("AgentSession.getAllToolInfos", () => {
 	// the session's built-in set came from createTools and used to omit them.
 	for (const commands of [true, false]) {
 		it(`reports host special tools as builtin with tools.commands=${commands}`, async () => {
-			using tempDir = TempDir.createSync("@getalltools-special-");
+			using tempDir = TempDir.createSync("getalltools-special-");
 			const authStorage = createInMemoryAuthStorage();
 			const { session } = await createAgentSession({
 				cwd: tempDir.path(),

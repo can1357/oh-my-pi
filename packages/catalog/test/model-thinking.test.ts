@@ -189,6 +189,11 @@ describe("derived thinking metadata", () => {
 			completions("qwen3.8-27b", "vllm", VLLM, { thinking: th("effort", "minimal low medium high") }),
 			th("effort", "minimal low medium high", { requiresEffort: true }),
 		],
+		// Qwen4 template: low/high/xhigh, and `medium` raises (#22030).
+		...(["llama.cpp", "lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
+			completions("Qwen4-35B-A3B-Q4_K_M.gguf", provider, VLLM),
+			th("effort", "low high xhigh", { requiresEffort: true }),
+		]),
 	];
 	for (const [model, expected] of rows) it(label(model), () => expect(model.thinking).toEqual(expected));
 });
@@ -563,6 +568,15 @@ describe("model thinking runtime helpers", () => {
 		["climbs down past a missing tier", oxAlpha, Effort.Medium, Effort.Low],
 		["climbs down from xhigh on a gapped ladder", oxAlpha, Effort.XHigh, Effort.High],
 		["clamps max onto xhigh", bedrock("xai.grok-4.6"), Effort.Max, Effort.XHigh],
+		["never ranks persistent above max", gateway("low high max", {}), Effort.Persistent, undefined],
+		[
+			"uses the declared default when persistent is unavailable",
+			completions("example", "example", VLLM, {
+				thinking: th("effort", "low high max", { defaultLevel: Effort.High }),
+			}),
+			Effort.Persistent,
+			Effort.High,
+		],
 		["clamps from explicit metadata instead of the id", customReasoner, Effort.Minimal, Effort.Medium],
 		// Qwen 3.8: xhigh is a deliberate opt-in, so high floors to medium.
 		["keeps xhigh opt-in on the Qwen 3.8 ladder", qwenLlamaCpp, Effort.High, Effort.Medium],
@@ -603,6 +617,14 @@ describe("model thinking runtime helpers", () => {
 		it(`clampThinkingLevelForModel ${name}`, () =>
 			expect(clampThinkingLevelForModel(model, requested)).toBe(expected));
 	}
+
+	it("does not copy Codex persistent mode to another Responses provider", () => {
+		const model = mk("gpt-6.3-astra", "openai-responses", "openai", {
+			thinking: th("effort", "low high persistent", { effortMap: { persistent: "disabled" } }),
+		});
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
+		expect(model.thinking?.effortMap).toBeUndefined();
+	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {
 		const codexMini = mk("gpt-5.1-codex-mini", "openai-codex-responses", "openai-codex");

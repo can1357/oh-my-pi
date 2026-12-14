@@ -385,7 +385,7 @@ describe("persisted endpoint-type detection", () => {
 	let temp: TempDir;
 	let dbPath: string;
 	beforeEach(async () => {
-		temp = await TempDir.create("@pi-endpoint-detection-");
+		temp = await TempDir.create("pi-endpoint-detection-");
 		dbPath = temp.join("models.db");
 	});
 	afterEach(async () => {

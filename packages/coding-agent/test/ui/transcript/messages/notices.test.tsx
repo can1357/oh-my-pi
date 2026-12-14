@@ -116,7 +116,12 @@ screenSuite("status-notice", corpusCase => {
 	};
 	return {
 		node: single(
-			<StatusNotice message={inputs.message} color={inputs.styleFn} toast={inputs.toast} action={inputs.action} />,
+			<StatusNotice
+				message={inputs.message}
+				color={inputs.styleFn}
+				delivery={inputs.toast === false ? "terminal" : "success"}
+				action={inputs.action}
+			/>,
 		),
 	};
 });

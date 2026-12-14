@@ -118,6 +118,9 @@ fn scroll_steps(delta: f64) -> i32 {
 }
 
 const WHEEL_DELTA: i32 = 120;
+/// Largest `background_wheel` notch count; `wheel_amount` reuses it as the UIA
+/// step cap.
+pub(super) const MAX_BACKGROUND_WHEEL_STEPS: u32 = (i16::MAX as i32 / WHEEL_DELTA) as u32;
 
 /// Both background routes accept only wheel steps that fit one posted message.
 pub(super) fn background_wheel(steps: i32) -> CoreResult<i16> {

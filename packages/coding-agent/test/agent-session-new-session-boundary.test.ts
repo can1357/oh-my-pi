@@ -46,7 +46,7 @@ function gate(): Gate {
 async function createHarness(
 	on?: (pi: ExtensionAPI) => void,
 ): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
-	const tempDir = TempDir.createSync("@pi-new-session-boundary-");
+	const tempDir = TempDir.createSync("pi-new-session-boundary-");
 	const cwd = tempDir.path();
 	const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 	const agent = new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } });
@@ -109,7 +109,7 @@ function texts(messages: readonly AgentMessage[]): Array<string | undefined> {
 
 describe("AgentSession.newSession boundary", () => {
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-new-session-boundary-shared-");
+		sharedDir = TempDir.createSync("pi-new-session-boundary-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
 	});

@@ -49,7 +49,7 @@ describe("primary-agent provider settings changed mid-session", () => {
 			contextWindow: 32_768,
 			maxTokens: 1024,
 		} as ModelSpec<Api>) as Model<Api>;
-		kit = new LeanSessionKit("@pi-live-provider-settings-", { keys: [model.provider] });
+		kit = new LeanSessionKit("pi-live-provider-settings-", { keys: [model.provider] });
 		const settings = Settings.isolated({ "compaction.enabled": false });
 		const session = await kit.start({ settings, model, taskDepth: 1, agentId: "SubAgent" });
 

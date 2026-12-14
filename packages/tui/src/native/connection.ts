@@ -9,7 +9,8 @@
  * ({@link TspConnection.assume}) instead of waiting for the reply; the real
  * reply, when it comes, replaces what was assumed ({@link TspConnection.onHello}).
  *
- * Blob delivery: on the connection's first frame, blobs are asked about with a
+ * Blob delivery: on the connection's first frame referencing blobs (a resumed
+ * transcript's, built after the surface opened), they are asked about with a
  * `blobs` query (when the terminal lists the `blobs` feature) so ones it kept
  * from an earlier session are not resent; unanswered for
  * {@link BLOB_REPLY_MS}, they are uploaded anyway. Later blobs are uploaded
@@ -33,6 +34,7 @@ import {
 	encodeHelloQuery,
 	encodeTsp,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 	type TspHelloOptions,
 	type TspHelloReply,
@@ -284,7 +286,7 @@ export class TspConnection {
 	}
 
 	sendJson(verb: TspVerb, value: unknown): void {
-		this.send(verb, JSON.stringify(value));
+		this.send(verb, stringifyTspJson(value));
 	}
 
 	/**
@@ -297,9 +299,9 @@ export class TspConnection {
 			if (this.#held.has(id) || this.#asking.has(id) || !getBlob(id)) continue;
 			if (!fresh.includes(id)) fresh.push(id);
 		}
+		if (fresh.length === 0) return;
 		const first = this.#firstPass;
 		this.#firstPass = false;
-		if (fresh.length === 0) return;
 		if (!first || !this.hasFeature("blobs")) {
 			for (const id of fresh) this.#upload(id);
 			return;

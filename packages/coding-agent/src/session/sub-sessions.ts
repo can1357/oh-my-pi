@@ -13,6 +13,7 @@ import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { getAgentTombstonePath } from "../registry/agent-tombstone";
 import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./session-entries";
 import { loadSessionFile, parseSessionContent, type SessionLoadResult } from "./session-loader";
+import { customSessionStorage, directChildKeyName, type SessionStorage } from "./session-storage";
 
 const utf8Decoder = new TextDecoder();
 
@@ -53,6 +54,7 @@ export interface SubSessionScope {
 	includeAdvisors?: boolean;
 	/** Include gc-compressed transcripts for read-only exports. */
 	includeCompressed?: boolean;
+	storage?: SessionStorage;
 }
 
 /** Read-only discovery scope and malformed-transcript reporting for child collectors. */
@@ -74,7 +76,7 @@ export async function collectSubSessions(
 ): Promise<Record<string, SubSession>> {
 	const result: Record<string, SubSession> = {};
 	for (const found of await listSubSessionFiles(sessionFile, options)) {
-		const loaded = await loadCollectedSession(found.file);
+		const loaded = await loadCollectedSession(found.file, options.storage);
 		if (!loaded) continue;
 		const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
 		// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
@@ -108,7 +110,13 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 	const transcriptName =
 		scope.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	if (!transcriptName.endsWith(".jsonl")) return found;
-	await listSubSessionDir(transcriptName.slice(0, -6), null, found, scope);
+	const dir = transcriptName.slice(0, -6);
+	const storage = customSessionStorage(scope.storage);
+	if (storage) {
+		listStoredSubSessions(dir, null, found, scope, storage);
+	} else {
+		await listSubSessionDir(dir, null, found, scope);
+	}
 	return found;
 }
 
@@ -129,14 +137,35 @@ export function isSubSessionTranscriptName(name: string, scope: SubSessionScope 
 }
 
 /** Decompress archives before handing their JSONL to the central session parser. */
-async function loadCollectedSession(file: string): Promise<SessionLoadResult | null> {
-	if (!file.endsWith(".jsonl.gz")) return loadSessionFile(file);
+async function loadCollectedSession(file: string, storage?: SessionStorage): Promise<SessionLoadResult | null> {
+	if (!file.endsWith(".jsonl.gz")) return loadSessionFile(file, storage);
 	try {
 		return parseSessionContent(utf8Decoder.decode(Bun.gunzipSync(await Bun.file(file).bytes())));
 	} catch (err) {
 		// Match the plain loader when gc removes a transcript after discovery.
 		if (isEnoent(err)) return null;
 		throw err;
+	}
+}
+
+/** Custom backends list transcript keys, not directories; only descend through a known transcript. */
+function listStoredSubSessions(
+	dir: string,
+	parentKey: string | null,
+	out: SubSessionFile[],
+	scope: SubSessionScope,
+	storage: SessionStorage,
+): void {
+	const resolvedDir = path.resolve(dir);
+	for (const file of storage.listFilesSync(dir, "*.jsonl").sort()) {
+		const name = directChildKeyName(resolvedDir, file);
+		if (!name || !isSubSessionTranscriptName(name, scope)) continue;
+		const agentId = name.slice(0, -6);
+		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
+		out.push({ key, agentId, parent: parentKey, file, aborted: storage.existsSync(getAgentTombstonePath(file)) });
+		if (agentId && agentId !== "." && agentId !== "..") {
+			listStoredSubSessions(file.slice(0, -6), key, out, scope, storage);
+		}
 	}
 }
 

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { STATS_ALLOWED_HOSTS_ENV, type StatsServerHandle, startServer } from "../src/server";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-host-guard-");
+installStatsTestIsolation("pi-stats-host-guard-");
 
 let server: StatsServerHandle | undefined;
 afterEach(() => {

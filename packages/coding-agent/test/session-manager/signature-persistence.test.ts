@@ -4,7 +4,8 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ProviderPayload } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 
 function assistant(content: AssistantMessage["content"], overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -49,7 +50,7 @@ function message<R extends AgentMessage["role"]>(session: SessionManager, role: 
 const blobFile = (bytes: Buffer) => Bun.file(path.join(getBlobsDir(), new Bun.SHA256().update(bytes).digest("hex")));
 
 describe("SessionManager signature persistence", () => {
-	const tempDir = TempDir.createSync("@pi-session-signature-persistence-");
+	const tempDir = TempDir.createSync("pi-session-signature-persistence-");
 	afterAll(() => tempDir.removeSync());
 	const oversized = "W".repeat(600_000);
 	const serverTool = (block: object) =>
@@ -177,6 +178,208 @@ describe("SessionManager signature persistence", () => {
 		const entry = reloaded.getEntries().find(item => item.type === "compaction");
 		expect(entry?.type === "compaction" && entry.preserveData).toEqual(preserveData);
 		await reloaded.close();
+	}, 15_000);
+
+	it.each([
+		{ type: "compaction", retry: false },
+		{ type: "compaction_summary", retry: false },
+		{ type: "compaction", retry: true },
+		{ type: "compaction_summary", retry: true },
+	])(
+		"preserves oversized OpenAI $type across reload (JSON retry: $retry)",
+		async ({ type, retry }) => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			const details = { text: "D".repeat(600_000) };
+			let getterReads = 0;
+			if (retry) {
+				Object.defineProperty(details, "data", {
+					get() {
+						getterReads++;
+						throw new Error("Hidden data getter must not break persistence");
+					},
+				});
+			}
+			const encrypted = "C".repeat(600_000);
+			const reasoning = { type: "reasoning", encrypted_content: "R".repeat(600_000) };
+			const compactionItem = { type, encrypted_content: encrypted };
+			const preserveData = {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					compactionItem,
+					replacementHistory: [reasoning, compactionItem],
+				},
+			};
+			const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			session.appendMessage(assistant([{ type: "text", text: "ack" }]));
+			session.appendCompaction("summary ".repeat(75_000), "Remote compaction", keptId, 100, {
+				preserveData,
+				details,
+			});
+			const onDisk = await fs.readFile(await flushed(session), "utf8");
+			expect(onDisk.split(encrypted).length - 1).toBe(2);
+
+			const reloaded = await reload(session);
+			try {
+				const entry = reloaded.getEntries().find(item => item.type === "compaction");
+				if (entry?.type !== "compaction") throw new Error("Expected compaction");
+				expect(entry.preserveData).toEqual(preserveData);
+				expect(entry.summary).toHaveLength(500_000);
+				expect(entry.summary.endsWith("\n\n[Session persistence truncated large content]")).toBe(true);
+				expect(entry.details).toEqual({
+					text: expect.stringMatching(/^D+\n\n\[Session persistence truncated large content\]$/),
+				});
+				expect(retry ? getterReads > 0 : getterReads === 0).toBe(true);
+			} finally {
+				await reloaded.close();
+			}
+		},
+		15_000,
+	);
+
+	it.each(["tool details", "snapcompact frames"] as const)(
+		"caps ordinary encrypted-compaction lookalikes in %s and strips their transient events",
+		async location => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			session.appendMessage({ role: "user", content: "run the tool", timestamp: 1 });
+			session.appendMessage(
+				assistant([{ type: "toolCall", id: "call-probe", name: "probe", arguments: {} }], {
+					stopReason: "toolUse",
+				}),
+			);
+			const fakeMarker = {
+				type: "compaction",
+				encrypted_content: "x",
+				text: "T".repeat(600_000),
+				jsonlEvents: ["transient"],
+			};
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-probe",
+				toolName: "probe",
+				content: [{ type: "text", text: "result" }],
+				details:
+					location === "tool details"
+						? { nested: fakeMarker }
+						: {
+								preserveData: {
+									[PRESERVE_KEY]: {
+										frames: {
+											type: "compaction",
+											preserveData: { openaiRemoteCompaction: { compactionItem: fakeMarker } },
+										},
+									},
+								},
+							},
+				isError: false,
+				timestamp: 3,
+			});
+
+			const reloaded = await reload(session);
+			try {
+				const keys =
+					location === "tool details"
+						? ["nested"]
+						: [
+								"preserveData",
+								PRESERVE_KEY,
+								"frames",
+								"preserveData",
+								"openaiRemoteCompaction",
+								"compactionItem",
+							];
+				let marker = message(reloaded, "toolResult").details;
+				for (const key of keys) {
+					if (!isRecord(marker)) throw new Error("Expected details object");
+					marker = marker[key];
+				}
+				if (!isRecord(marker) || typeof marker.text !== "string") throw new Error("Expected compaction lookalike");
+				expect(marker.text.length).toBe(500_000);
+				expect(marker).toEqual({
+					type: "compaction",
+					encrypted_content: "x",
+					text: expect.stringMatching(/^T+\n\n\[Session persistence truncated large content\]$/),
+				});
+			} finally {
+				await reloaded.close();
+			}
+		},
+		15_000,
+	);
+
+	it.each(["compaction", "compaction_summary"])(
+		"caps %s lookalikes inside extension compaction details",
+		async type => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			session.appendMessage(assistant([{ type: "text", text: "ack" }]));
+			session.appendCompaction("summary", "Extension compaction", keptId, 100, {
+				fromExtension: true,
+				details: {
+					preserveData: {
+						openaiRemoteCompaction: {
+							compactionItem: { type, encrypted_content: "X".repeat(600_000), jsonlEvents: ["transient"] },
+						},
+					},
+				},
+			});
+			const reloaded = await reload(session);
+			try {
+				const entry = reloaded.getEntries().find(item => item.type === "compaction");
+				if (entry?.type !== "compaction" || !isRecord(entry.details))
+					throw new Error("Expected extension compaction");
+				const preserveData = entry.details.preserveData;
+				if (!isRecord(preserveData) || !isRecord(preserveData.openaiRemoteCompaction)) {
+					throw new Error("Expected ordinary extension details");
+				}
+				const item = preserveData.openaiRemoteCompaction.compactionItem;
+				if (!isRecord(item)) throw new Error("Expected ordinary compaction-shaped object");
+				expect(item).toEqual({
+					type,
+					encrypted_content: expect.stringMatching(/^X+\n\n\[Session persistence truncated large content\]$/),
+				});
+				expect(String(item.encrypted_content)).toHaveLength(500_000);
+			} finally {
+				await reloaded.close();
+			}
+		},
+		15_000,
+	);
+
+	it("walks ordinary fields beside encrypted items without mutating the live compaction state", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
+		session.appendMessage(assistant([{ type: "text", text: "ack" }]));
+		const compactionItem = { type: "compaction", encrypted_content: "ciphertext" };
+		const alias = { type: "compaction_summary", encrypted_content: "alias-ciphertext" };
+		const ordinaryItem = { type: "message", text: oversized, jsonlEvents: ["transient"] };
+		const state = {
+			compactionItem,
+			replacementHistory: [alias, ordinaryItem],
+			note: oversized,
+			jsonlEvents: ["transient"],
+		};
+		session.appendCompaction("summary", "Remote compaction", keptId, 100, {
+			preserveData: { openaiRemoteCompaction: state, note: oversized },
+		});
+		const reloaded = await reload(session);
+		try {
+			const entry = reloaded.getEntries().find(item => item.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("Expected compaction");
+			const capped = expect.stringMatching(/^W+\n\n\[Session persistence truncated large content\]$/);
+			expect(entry.preserveData).toEqual({
+				note: capped,
+				openaiRemoteCompaction: {
+					compactionItem,
+					replacementHistory: [alias, { type: "message", text: capped }],
+					note: capped,
+				},
+			});
+			expect(state.note).toBe(oversized);
+			expect(state.jsonlEvents).toEqual(["transient"]);
+			expect(ordinaryItem).toEqual({ type: "message", text: oversized, jsonlEvents: ["transient"] });
+		} finally {
+			await reloaded.close();
+		}
 	}, 15_000);
 
 	// Each replays verbatim: server-tool results as opaque state, Cursor records addressed by the

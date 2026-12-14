@@ -318,6 +318,27 @@ describe("TerminalImages: fallback and SIXEL", () => {
 		]);
 	});
 
+	it("lays a SIXEL image out in the displayed cell shape, encoding the raster stretched to the protocol cell", async () => {
+		// The terminal reports 10x20 cells but shows them 0.8 wide as tall (16x20): a square takes 10x8 cells,
+		// its raster encoded 100x160 so the terminal's stretch shows it square.
+		const requests: [number, number][] = [];
+		const { images } = rig(
+			{ images: "sixel", cell: { w: 10, h: 20 }, cellAspect: 0.8 },
+			{
+				encodeSixel: async (_bytes, w, h) => {
+					requests.push([w, h]);
+					return "\x1bPq#0~\x1b\\";
+				},
+			},
+		);
+		const block = paint(images, { ...image("s"), widthPx: 160, heightPx: 160 }, { fallback: "[s]" });
+		expect(block.block()).toMatchObject({ state: "pending", columns: 10, rows: Array(8).fill(RESERVED_ROW) });
+		await images.whenEncoded();
+		expect(block.block()).toMatchObject({ state: "image", columns: 10 });
+		expect(block.block().rows).toHaveLength(8);
+		expect(requests).toEqual([[100, 160]]);
+	});
+
 	it("sends an iTerm2 image taller than the screen at the screen's height, at its natural size once it fits", () => {
 		const screenRows = signal(12);
 		const { images } = rig({ images: "iterm", cell: { w: 10, h: 20 } }, { screenRows });

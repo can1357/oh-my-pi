@@ -122,7 +122,7 @@ function diffRows(diff: string, options: CardOptions = {}, details: { path?: str
 
 describe("edit tool card", () => {
 	it("names the sibling Git worktree edited without modifying the session checkout", async () => {
-		using temp = TempDir.createSync("@omp-edit-checkout-");
+		using temp = TempDir.createSync("omp-edit-checkout-");
 		const f = await checkoutFixture(temp);
 		expect((await f.replace(f.target)).rendered).toContain(checkoutNotice);
 		expect(await Bun.file(f.target).text()).toBe("after\n");
@@ -133,7 +133,7 @@ describe("edit tool card", () => {
 	});
 
 	it.skipIf(!SYMLINKS_USABLE)("attributes symlinked sessions and writes but not deletion of a symlink", async () => {
-		using temp = TempDir.createSync("@omp-edit-symlink-");
+		using temp = TempDir.createSync("omp-edit-symlink-");
 		const f = await checkoutFixture(temp);
 		const alias = temp.join("alias");
 		await fs.symlink(f.cwd, alias);
@@ -152,7 +152,7 @@ describe("edit tool card", () => {
 	});
 
 	it("attributes moves between two sibling worktrees, to the session, and from the session", async () => {
-		using temp = TempDir.createSync("@omp-edit-move-");
+		using temp = TempDir.createSync("omp-edit-move-");
 		const f = await checkoutFixture(temp, true);
 		const release = path.join(f.paths.release, "moved.txt");
 		const local = path.join(f.cwd, "returned.txt");
@@ -167,7 +167,7 @@ describe("edit tool card", () => {
 	});
 
 	it("does not report a worktree edit on a hashline no-op", async () => {
-		using temp = TempDir.createSync("@omp-edit-noop-");
+		using temp = TempDir.createSync("omp-edit-noop-");
 		const f = await checkoutFixture(temp);
 		const result = await f.edit([f.target, lesson, "PUT 1.=1:\n+before"]);
 		expect(result.details?.checkoutNotice).toBeUndefined();
@@ -177,7 +177,7 @@ describe("edit tool card", () => {
 	it.skipIf(!SYMLINKS_USABLE)(
 		"keeps a batched symlink move's notice even if a later removal deletes the referent",
 		async () => {
-			using temp = TempDir.createSync("@omp-edit-batch-");
+			using temp = TempDir.createSync("omp-edit-batch-");
 			const f = await checkoutFixture(temp);
 			await fs.symlink(f.target, path.join(f.cwd, "dest-link.txt"));
 			const result = await f.edit(["lesson.txt", lesson, "MV dest-link.txt"], [f.target, lesson, "REM"]);
@@ -193,7 +193,7 @@ describe("edit tool card", () => {
 	});
 
 	it("does not fail a completed edit when session HEAD is unreadable during checkout attribution", async () => {
-		using temp = TempDir.createSync("@omp-edit-unreadable-head-");
+		using temp = TempDir.createSync("omp-edit-unreadable-head-");
 		const f = await checkoutFixture(temp);
 		const { cwd, target } = f;
 
@@ -254,8 +254,18 @@ describe("edit tool card", () => {
 		expect(rendered).not.toContain("more hunks");
 	});
 
+	it("names an apply_patch payload's files whatever the live edit mode (an imported Codex patch)", () => {
+		const input =
+			"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** Add File: src/b.ts\n+b\n*** End Patch";
+		for (const editMode of ["sloppy", "hashline", "replace"]) {
+			const rendered = callText({ input }, { editMode });
+			expect(rendered).toContain("src/a.ts");
+			expect(rendered).toContain("(+1 more)");
+		}
+	});
+
 	it("counts extra sloppy sections in the streaming call header", () => {
-		const input = "*** Edit File: a.ts\n*** Find\nfoo\n*** Edit File: b.ts\n*** Find\nbar";
+		const input = "@@:open a.ts\n@@:find\nfoo\n@@:rep\n@@:open b.ts\n@@:find\nbar\n@@:rep";
 		const rendered = callText({ input }, { editMode: "sloppy" });
 		expect(rendered).toContain("a.ts");
 		expect(rendered).toContain("(+1 more)");

@@ -247,11 +247,7 @@ export abstract class OAuthCallbackFlow {
 	 * Generate CSRF state token. Override if provider needs custom state generation.
 	 */
 	generateState(): string {
-		const bytes = new Uint8Array(16);
-		crypto.getRandomValues(bytes);
-		return Array.from(bytes)
-			.map(value => value.toString(16).padStart(2, "0"))
-			.join("");
+		return crypto.getRandomValues(new Uint8Array(16)).toHex();
 	}
 
 	#loginCancelledError(): AIError.LoginCancelledError {

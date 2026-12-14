@@ -27,6 +27,47 @@ it("offers host choices and their descriptions to mobile guests", () => {
 	for (const label of ["Continue?", "Yes", "Stop here"]) expect(html).toContain(label);
 });
 
+/** Each option row's marker, in order ("" for a row without one). */
+function markers(html: string): string[] {
+	return [...html.matchAll(/<span class="sh-ask-option-marker">([^<]*)<\/span>/g)].map(match => match[1]!);
+}
+
+it("fills the radio row the host preselected, as the terminal does", () => {
+	const html = render({
+		reqId: 3,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "C"],
+		initialIndex: 1,
+		selectionMarker: "radio",
+	});
+	expect(markers(html)).toEqual(["○", "◉", "○"]);
+	expect(html.match(/sh-ask-option-checked/g)?.length).toBe(1);
+});
+
+it("leaves action rows after markableCount without a marker", () => {
+	const radio = render({
+		reqId: 4,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "Other (type your own)", "Discuss in chat"],
+		initialIndex: 0,
+		selectionMarker: "radio",
+		markableCount: 2,
+	});
+	expect(markers(radio)).toEqual(["◉", "○", "", ""]);
+	const checkbox = render({
+		reqId: 5,
+		kind: "select",
+		title: "Pick some",
+		options: ["A", "B", "Next"],
+		selectionMarker: "checkbox",
+		checkedIndices: [1],
+		markableCount: 2,
+	});
+	expect(markers(checkbox)).toEqual(["☐", "☑", ""]);
+});
+
 it("preserves a whitespace-only host editor draft and keeps submit enabled", () => {
 	const html = render({ reqId: 2, kind: "editor", title: "Other", prefill: "   " });
 	expect(html).toContain("Other");

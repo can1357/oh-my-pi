@@ -42,7 +42,7 @@ afterEach(async () => {
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
 function agentDir(): string {
-	const dir = TempDir.createSync("@omp-changelog-marker-");
+	const dir = TempDir.createSync("omp-changelog-marker-");
 	dirs.push(dir);
 	return dir.path();
 }
@@ -117,8 +117,7 @@ describe("selectStartupChangelog", () => {
 			selectedEntries: RECENT_CHANGELOG_ENTRY_LIMIT,
 			totalUnseenEntries: 5,
 			latestVersion: "1.0.5",
-			changeCount: 3,
-			categoryCounts: { Added: 3 },
+			groups: [{ name: "Added", items: ["- Unseen 5.", "- Unseen 4.", "- Unseen 3."] }],
 		});
 		expect(firstHeading(selection.markdown)).toBe("1.0.5");
 		for (const shown of ["1.0.4", "1.0.3"]) expect(selection.markdown).toContain(`## [${shown}]`);

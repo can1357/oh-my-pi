@@ -9,7 +9,7 @@ afterEach(() => {
 });
 
 it("rejects overflow before a UTF-8 spool exceeds its byte budget and cleans up once", async () => {
-	await using dir = await TempDir.create("@rpc-output-budget-");
+	await using dir = await TempDir.create("rpc-output-budget-");
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	const sink = new Writable({ highWaterMark: 1, write() {} });
 	const failures: Error[] = [];
@@ -72,7 +72,7 @@ it("keeps serving a reader that drains slower than output arrives, past the spoo
 });
 
 it("fails close when a connected reader stops draining and removes its spool", async () => {
-	await using dir = await TempDir.create("@rpc-output-close-stall-");
+	await using dir = await TempDir.create("rpc-output-close-stall-");
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	const sink = new Writable({ highWaterMark: 1, write() {} });
 	const failures: Error[] = [];

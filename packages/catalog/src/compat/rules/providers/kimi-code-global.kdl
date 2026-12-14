@@ -18,6 +18,9 @@ provider "kimi-code-global" {
 	// transports (OpenAI completions, Anthropic messages) share one prompt-cache
 	// affinity identity.
 	kimi-code-endpoint #true
+	// Image parts must be inline data URLs on both the OpenAI and the
+	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
+	remote-image-urls #false
 	discovery label="Kimi Code (Global)"
 
 	class "kimi" {

@@ -10,6 +10,7 @@ import { cfgUpdateChannel } from "../../src/modes/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { signedManifestRoutes, TEST_RELEASE_KEY } from "./build-manifest-fixture";
 
 const npmjs = fixedNpmRegistry();
 const NOT_FOUND = () => new Response(null, { status: 404, statusText: "Not Found" });
@@ -97,36 +98,66 @@ describe("runUpdateCommand version source", () => {
 		for (const request of requests) expect(request.signal).toBeInstanceOf(AbortSignal);
 	});
 
+	/**
+	 * Installs a standalone `omp` on PATH and a build service offering `version`
+	 * (signed with the test release key), then runs `omp update` with `force`.
+	 */
+	async function updateStandalone(version: string, force: boolean) {
+		const ompPath = path.join(await isolatePath(), "omp");
+		const installed = "#!/bin/sh\necho omp/1.0.0\n";
+		await Bun.write(ompPath, installed);
+		await fs.chmod(ompPath, 0o755);
+		const next = `#!/bin/sh\necho omp/${version}\n`;
+		const host = await currentBuildHost();
+		const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
+		const file = {
+			name: OMP_BUILD.fileName(host, version),
+			size: Buffer.byteLength(next),
+			sha256: Bun.SHA256.hash(next, "hex"),
+		};
+		const signed = signedManifestRoutes("https://build.test", {
+			product: "omp",
+			version,
+			channel: "stable",
+			source: `can1357/oh-my-pi@${"b".repeat(40)}`,
+			files: [{ ...file, target: host.target }],
+		});
+		const logs = quiet();
+		const requests = stubFetch(url => {
+			if (url === check) return Response.json({ build: { version }, file, download: "https://r2.test/omp" });
+			const manifestFile = signed.get(url);
+			if (manifestFile) return new Response(manifestFile);
+			return url === "https://r2.test/omp" ? new Response(next) : NOT_FOUND();
+		});
+		const trustedKeys = OMP_BUILD.trustedKeys;
+		OMP_BUILD.trustedKeys = [TEST_RELEASE_KEY];
+		try {
+			await runUpdateCommand({ force, check: false });
+		} finally {
+			OMP_BUILD.trustedKeys = trustedKeys;
+		}
+		return { urls: urlsOf(requests), check, signed, installed, next, logs, binary: await Bun.file(ompPath).text() };
+	}
+
 	it.skipIf(process.platform === "win32")(
 		"updates a standalone binary from the build service without asking npm",
 		async () => {
-			const ompPath = path.join(await isolatePath(), "omp");
-			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
-			await fs.chmod(ompPath, 0o755);
-			const next = "#!/bin/sh\necho omp/999.0.0\n";
-			const host = await currentBuildHost();
-			const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
-			const logs = quiet();
-			const requests = stubFetch(url => {
-				if (url === check) {
-					return Response.json({
-						build: { version: "999.0.0" },
-						file: {
-							name: OMP_BUILD.fileName(host, "999.0.0"),
-							size: Buffer.byteLength(next),
-							sha256: Bun.SHA256.hash(next, "hex"),
-						},
-						download: "https://r2.test/omp",
-					});
-				}
-				return url === "https://r2.test/omp" ? new Response(next) : NOT_FOUND();
-			});
+			const run = await updateStandalone("999.0.0", false);
 
-			await runUpdateCommand({ force: false, check: false });
+			expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
+			expect(run.binary).toBe(run.next);
+			expect(run.logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+		},
+	);
 
-			expect(urlsOf(requests)).toEqual([check, "https://r2.test/omp"]);
-			expect(await Bun.file(ompPath).text()).toBe(next);
-			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+	it.skipIf(process.platform === "win32")(
+		"never downgrades on --force, even to a validly signed older build",
+		async () => {
+			const run = await updateStandalone("0.0.1", true);
+
+			expect(run.urls).not.toContain("https://r2.test/omp");
+			expect(run.binary).toBe(run.installed);
+			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
 		},
 	);
 });

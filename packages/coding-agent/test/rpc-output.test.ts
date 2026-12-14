@@ -182,7 +182,7 @@ it.each([
 	["spool exhaustion", "disk full"],
 	["truncated spool", "RPC output spool ended before delivery completed"],
 ] as const)("reports %s without leaving spilled output", async (scenario, message) => {
-	await using dir = await TempDir.create("@rpc-output-failure-");
+	await using dir = await TempDir.create("rpc-output-failure-");
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	let release: (() => void) | undefined;
 	const sink = new Writable({

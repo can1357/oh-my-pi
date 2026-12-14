@@ -1,5 +1,42 @@
+import { types } from "node:util";
 import { ToolError } from "../tool-errors";
 import type { ReadableExtractOptions, ReadableFormat } from "./readable";
+import type { Observation } from "./tab-protocol";
+
+export interface ObserveOptions {
+	includeAll?: boolean;
+	viewportOnly?: boolean;
+	selector?: string;
+	compact?: boolean;
+	filter?: string | RegExp;
+}
+
+/** Filter the finished observation, after paths and the id registry have been assigned. */
+export function filterObservation(observation: Observation, filter?: string | RegExp): Observation {
+	if (filter === undefined) return observation;
+	const total = observation.elements.length;
+	if (typeof filter === "string") {
+		const match = filter.toLowerCase();
+		observation.elements = observation.elements.filter(
+			({ role, name, path, value }) =>
+				role.toLowerCase().includes(match) ||
+				(name?.toLowerCase().includes(match) ?? false) ||
+				(path?.toLowerCase().includes(match) ?? false) ||
+				(value !== undefined && String(value).toLowerCase().includes(match)),
+		);
+		observation.filter = { label: JSON.stringify(filter), total };
+	} else {
+		if (!types.isRegExp(filter)) throw new ToolError("tab.observe() filter must be a string or RegExp");
+		// Treat each entry independently without modifying the caller's regexp, even for g/y.
+		const match = new RegExp(filter);
+		observation.elements = observation.elements.filter(({ role, name, path }) => {
+			match.lastIndex = 0;
+			return match.test(`${role} ${name} ${path ?? ""}`);
+		});
+		observation.filter = { label: String(match), total };
+	}
+	return observation;
+}
 
 /** `tab.press(key, {selector})`; a `press(selector, key)` call (a string second argument) means the same. */
 export function pressArgs<S>(
@@ -13,8 +50,11 @@ export function pressArgs<S>(
 /**
  * An element lookup that can be used before it settles: every method call waits for the handle, then calls it, so
  * `tab.id(n).click()` works inside `tab.run` the way it does in the cell, and `(await tab.id(n)).click()` still does.
+ *
+ * It is a thenable, not a `Promise`: `bindRunFacade` collapses a native promise to its settled value, which would
+ * strip the element methods from the `tab` a run receives.
  */
-export type PendingElement<T extends object> = Promise<T> & {
+export type PendingElement<T extends object> = Pick<Promise<T>, "then" | "catch" | "finally"> & {
 	[K in keyof T]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 };
 
@@ -22,15 +62,17 @@ export type PendingElement<T extends object> = Promise<T> & {
 export function pendingElement<T extends object>(pending: Promise<T>): PendingElement<T> {
 	// A rejection surfaces where the caller awaits a method or the lookup; an unused lookup must not crash the run.
 	pending.catch(() => undefined);
-	return new Proxy(pending, {
+	const settlement: Record<PropertyKey, unknown> = {
+		// oxlint-disable-next-line unicorn/no-thenable -- the lookup is awaitable by design: `await tab.id(n)` resolves the handle.
+		then: pending.then.bind(pending),
+		catch: pending.catch.bind(pending),
+		finally: pending.finally.bind(pending),
+	};
+	return new Proxy(settlement, {
 		get(target, property) {
-			if (property === "then" || property === "catch" || property === "finally") {
-				const method = Reflect.get(target, property) as (...args: unknown[]) => unknown;
-				return method.bind(target);
-			}
-			if (typeof property === "symbol") return Reflect.get(target, property);
+			if (typeof property === "symbol" || Object.hasOwn(target, property)) return target[property];
 			return async (...args: unknown[]) => {
-				const handle = (await target) as Record<string, unknown>;
+				const handle = (await pending) as Record<string, unknown>;
 				const method = handle[property];
 				if (typeof method !== "function") throw new ToolError(`element.${property} is not a function`);
 				return await method.apply(handle, args);
