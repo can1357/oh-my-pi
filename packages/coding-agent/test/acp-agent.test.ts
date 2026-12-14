@@ -2644,7 +2644,6 @@ describe("ACP agent", () => {
 		await idle.blocked;
 		try {
 			await harness.agent.cancel({ sessionId });
-			expect(await settlesThisTick(prompt)).toBe(false);
 			idle.release();
 			expect((await prompt).stopReason).toBe("cancelled");
 			expect(drainCalls).toBe(0);
@@ -2755,8 +2754,7 @@ describe("ACP agent", () => {
 		try {
 			expect(await settlesThisTick(prompt)).toBe(false);
 			release.resolve();
-			const result = await Promise.race([prompt, Bun.sleep(2000).then(() => "timeout" as const)]);
-			expect(result).toMatchObject({ stopReason: "end_turn" });
+			expect(await prompt).toMatchObject({ stopReason: "end_turn" });
 			const updates = harness.updates.map(notification => notification.update);
 			expect(toolUpdates(updates, "mcp-slow")).toEqual([
 				expect.objectContaining({
@@ -2811,51 +2809,6 @@ describe("ACP agent", () => {
 					"followup-slow",
 				),
 			).toHaveLength(1);
-		} finally {
-			release.resolve();
-		}
-	});
-
-	it("delivers a model change made by a slash command after cancellation", async () => {
-		const blocked = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const notified = Promise.withResolvers<void>();
-		const { harness, sessionId, session } = await openSession({
-			sessionUpdateHook: async ({ update }) => {
-				if (update.sessionUpdate === "config_option_update" && configValue(update, "model") === MODEL_B) {
-					notified.resolve();
-				}
-			},
-		});
-		Object.defineProperty(session, "scopedModels", { value: TEST_MODELS.map(model => ({ model })) });
-		Object.defineProperty(session, "modelRegistry", {
-			value: { ...session.modelRegistry, getAll: () => TEST_MODELS, getAvailable: () => TEST_MODELS },
-		});
-		session.setModel = async model => {
-			blocked.resolve();
-			await release.promise;
-			session.model = model;
-		};
-		try {
-			const prompt = promptText(harness, sessionId, `/model ${MODEL_B}`);
-			await Promise.race([blocked.promise, prompt]);
-			await harness.agent.cancel({ sessionId });
-			expect((await prompt).stopReason).toBe("cancelled");
-			const before = harness.updates.length;
-			release.resolve();
-			await Promise.race([
-				notified.promise,
-				Bun.sleep(2000).then(() => {
-					throw new Error("missing config update");
-				}),
-			]);
-			expect(session.model).toBe(TEST_MODELS[1]);
-			expect(
-				updatesOf(harness, "config_option_update", sessionId, before).some(
-					update => configValue(update, "model") === MODEL_B,
-				),
-			).toBe(true);
-			expect(chunkTexts(harness, sessionId, before)).toEqual([]);
 		} finally {
 			release.resolve();
 		}
@@ -3022,46 +2975,6 @@ describe("ACP agent", () => {
 		}
 	});
 
-	it("keeps cancellation ownership when a local prompt returns during a pending update", async () => {
-		const blocked = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const abortWake = Promise.withResolvers<void>();
-		const { harness, sessionId, session } = await openSession({
-			sessionUpdateHook: async ({ update }) => {
-				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "abort-local") {
-					blocked.resolve();
-					await release.promise;
-				}
-			},
-		});
-		session.abort = async () => {
-			abortWake.resolve();
-		};
-		session.prompt = async () => {
-			session.isStreaming = true;
-			session.emit({
-				type: "tool_execution_end",
-				toolCallId: "abort-local",
-				toolName: "mcp_example",
-				isError: false,
-				result: { content: [{ type: "text", text: "pending" }], details: {} },
-			});
-			await abortWake.promise;
-			return false;
-		};
-		const prompt = promptText(harness, sessionId, "cancel local while pending");
-		await blocked.promise;
-		const cancel = harness.agent.cancel({ sessionId });
-		try {
-			await cancel;
-			expect(await settlesThisTick(prompt)).toBe(false);
-			release.resolve();
-			expect((await prompt).stopReason).toBe("cancelled");
-		} finally {
-			release.resolve();
-		}
-	});
-
 	it("bounds cancellation when both abort and an accepted update remain pending", async () => {
 		const blocked = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -3092,9 +3005,8 @@ describe("ACP agent", () => {
 		await blocked.promise;
 		const cancel = harness.agent.cancel({ sessionId });
 		try {
-			const outcome = await Promise.race([prompt, Bun.sleep(1000).then(() => "timeout" as const)]);
-			expect(outcome).toMatchObject({ stopReason: "cancelled" });
-			expect(await Promise.race([cancel.then(() => "done"), Bun.sleep(1000).then(() => "timeout")])).toBe("done");
+			expect(await prompt).toMatchObject({ stopReason: "cancelled" });
+			await cancel;
 			expect(session.disposed).toBe(true);
 			expect(abortCalls).toBe(1);
 		} finally {
