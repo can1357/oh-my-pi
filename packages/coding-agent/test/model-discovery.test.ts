@@ -1044,6 +1044,24 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(available).toContain("ollama-cloud/gpt-oss:120b");
 	});
 
+	test("prunes bundled ollama-cloud models that the live /api/tags roster no longer offers", async () => {
+		// minimax-m2.7 is in the bundled ollama-cloud catalog but Ollama retired it
+		// server-side (HTTP 410 on use). A successful live roster fetch must drop it
+		// rather than leave it selectable.
+		authStorage.keys.setRuntime("ollama-cloud", "cloud-test-key");
+		const fetch = routes({
+			...ollamaRoutes([], OLLAMA),
+			...ollamaRoutes(["gpt-oss:120b"], "https://ollama.com"),
+		});
+		const registry = newRegistry(fetch);
+		await registry.refresh();
+
+		const cloudIds = registry.getAvailable().filter(m => m.provider === "ollama-cloud").map(m => m.id);
+		expect(cloudIds).toContain("gpt-oss:120b");
+		expect(cloudIds).not.toContain("minimax-m2.7");
+		expect(registry.find("ollama-cloud", "minimax-m2.7")).toBeUndefined();
+	});
+
 	test("discovers configured ollama models at runtime and treats auth:none providers as available", async () => {
 		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama") });
 		const fetch = routes({

@@ -116,6 +116,10 @@ export function ollamaCloudModelManagerOptions(
 	const resolveReference = createReferenceResolver(getProviderReferences);
 	return {
 		providerId: "ollama-cloud",
+		// Ollama retires cloud models server-side; a successful /api/tags fetch is the
+		// complete roster, so prune bundled statics that are no longer offered instead
+		// of leaving them selectable (they fail with HTTP 410 at request time).
+		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
 			if (!apiKey) {
 				return [];
