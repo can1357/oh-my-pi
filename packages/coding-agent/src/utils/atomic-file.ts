@@ -144,7 +144,11 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  * The source remains authoritative while the copy is staged. Publication and
  * source removal are synchronous so in-process writers cannot land between them.
  */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
+export async function moveFileAcrossDevices(
+	source: string,
+	destination: string,
+	shouldPublish?: () => boolean,
+): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		for (;;) {
@@ -159,6 +163,11 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 				fs.fsyncSync(fd);
 			} finally {
 				fs.closeSync(fd);
+			}
+			// Checked in the same turn as the publish/remove pair below, so the
+			// caller can fence the move against ownership lost during the copy.
+			if (shouldPublish && !shouldPublish()) {
+				throw new Error("Cross-device move aborted: ownership was lost during the copy");
 			}
 			fs.linkSync(staging, destination);
 			try {

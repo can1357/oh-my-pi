@@ -8,13 +8,28 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	enrollLocalLease,
+	forfeitPublishLease,
+	type LeaseHandle,
+	localLeaseHeld,
+	localLeaseLost,
+	localLeaseOwnerFile,
+	probeSessionLeases,
+	reclaimLocalLease,
+	localSessionOwnerInfo,
+	restoreLocalOwnerInfo,
+	sameJournalPath,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
 	tryAcquireSessionLease,
 	type SessionLeaseReport,
 } from "./lease-client";
+import type { SessionOwnerInfo } from "./move-control";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
@@ -130,6 +145,24 @@ export class SessionFileMissingError extends Error {
 	constructor(path: string) {
 		super(`Session file was deleted while open: ${path}`);
 		this.name = "SessionFileMissingError";
+		this.path = path;
+	}
+}
+
+/**
+ * The session path stopped naming this writer's inode across a lease loss:
+ * another writer replaced the journal while the publish binding was lost or
+ * rebound by someone else. The descriptor must not append into the
+ * replacement; the caller decides from session ownership whether the same
+ * session legitimately rewrote the journal (republish) or a foreign session
+ * replaced it (continue elsewhere).
+ */
+export class SessionFileReplacedError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file was replaced while its publish lease was lost: ${path}`);
+		this.name = "SessionFileReplacedError";
 		this.path = path;
 	}
 }
@@ -264,14 +297,20 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
-	/** False when this writer lost its lease and must continue in a new journal. Omit to trust the original claim. */
-	hasSessionClaim?(sessionId: string): boolean;
+	/** Check this writer's lease. Only a caller supplying the journal path may reclaim a lost lease. */
+	hasSessionClaim?(sessionId: string, sessionPath?: string): boolean;
+	/** Distinguish a failed local reclaim from a first claim refused by another writer. */
+	isSessionClaimLost?(sessionId: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
 		sessionPath: string,
 		options: { draftCwd: string; draftDirectories: readonly string[] },
 	): void;
+	/** Reset only local owner metadata after a refused relocation, without contacting the broker. */
+	restoreSessionOwnerInfo?(owner: SessionOwnerInfo): void;
+	/** This realm's stored owner metadata for a held session lease, if any. */
+	localSessionOwnerInfo?(sessionId: string): SessionOwnerInfo | undefined;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the
@@ -360,6 +399,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
 	#fpath: string;
 	readonly #lease: LeaseHandle | undefined;
+	#leaseGeneration: number;
 	readonly #publishPath: string;
 	readonly #profile: string;
 	#closed = false;
@@ -377,6 +417,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#publishPath = publishPath;
 		this.#profile = profile;
 		this.#lease = lease;
+		this.#leaseGeneration = lease?.bindingGeneration() ?? 0;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -428,6 +469,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (live.ino !== held.ino || live.dev !== held.dev) return false;
 		this.#pathIdentity = { ino: named.ino, dev: named.dev };
 		return true;
+	}
+
+	/** Fail closed when the path no longer names the inode this descriptor opened, across a lease loss. */
+	#assertDescriptorKeptAcrossLeaseLoss(): void {
+		const named = this.#pathNamesHeld();
+		if (named === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
+		if (named !== true) throw new SessionFileReplacedError(this.#fpath);
 	}
 
 	/**
@@ -540,8 +588,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
-				// per-line IPC, open or release. A lost daemon connection fails closed.
+				// per-line IPC, open or release. A lease lost since this descriptor
+				// opened may only rebind over the same inode it opened: a replaced
+				// path now names another session's journal, and reopening it would
+				// append there. A quarantined lease fails in assertHeld even when
+				// the inode still matches.
+				const leaseWasLost = localLeaseLost(this.#profile, `publish:${this.#publishPath}`);
+				if (leaseWasLost || this.#lease.bindingGeneration() !== this.#leaseGeneration)
+					this.#assertDescriptorKeptAcrossLeaseLoss();
 				this.#lease.assertHeld();
+				const generation = this.#lease.bindingGeneration();
+				if (generation !== this.#leaseGeneration) this.#assertDescriptorKeptAcrossLeaseLoss();
+				this.#leaseGeneration = generation;
 				this.#writeNow(line, this.#reopenIfReplaced());
 			} else {
 				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
@@ -1099,8 +1157,22 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null {
-		const onDisk = readSessionHeaderIdSync(sessionPath);
-		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		if (this.isSessionClaimLost(sessionId)) {
+			if (!this.hasSessionClaim(sessionId, sessionPath)) return null;
+		} else {
+			const onDisk = readSessionHeaderIdSync(sessionPath);
+			if (onDisk !== sessionId && this.existsSync(sessionPath)) {
+				// A confirmed empty file is explicit fresh initialization, not an
+				// unidentifiable journal: claiming it lets the caller write its header.
+				let empty = false;
+				try {
+					empty = fs.statSync(sessionPath).size === 0;
+				} catch {
+					empty = false;
+				}
+				if (!empty) return null;
+			}
+		}
 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
 			share: true,
 			managed: options?.managed,
@@ -1114,8 +1186,48 @@ export class FileSessionStorage implements SessionStorage {
 		return lease?.release ?? null;
 	}
 
-	hasSessionClaim(sessionId: string): boolean {
-		return localLeaseHeld(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	isSessionClaimLost(sessionId: string): boolean {
+		return localLeaseLost(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	}
+
+	hasSessionClaim(sessionId: string, sessionPath?: string): boolean {
+		const profile = this.profile ?? getSessionsDir();
+		const key = `session:${sessionId}`;
+		if (localLeaseHeld(profile, key)) {
+			// Write-intent checks enroll an offline lease now that a daemon may be
+			// reachable; contention proves the claim is not ours. Pathless
+			// inspection stays non-acquiring.
+			if (sessionPath !== undefined && !enrollLocalLease(profile, key)) return false;
+			return true;
+		}
+		if (sessionPath === undefined || !localLeaseLost(profile, key)) return false;
+
+		// Recovery may only revive the journal the stored owner metadata names:
+		// a copy of this session at another path stays refused.
+		const ownerFile = localLeaseOwnerFile(profile, key);
+		if (ownerFile !== undefined && !sameJournalPath(ownerFile, sessionPath)) return false;
+
+		// A lost session key says nothing about who now publishes to its old path.
+		const target = path.resolve(sessionPublishTarget(sessionPath));
+		const publishKey = `publish:${target}` as const;
+		const publishWasLost = localLeaseLost(profile, publishKey);
+		const publish = claimLease(profile, publishKey, { share: true, recoverQuarantined: true });
+		if (!publish) return false;
+		let reclaimed = false;
+		try {
+			const onDisk = readSessionHeaderIdSync(sessionPath);
+			if (onDisk !== sessionId && this.existsSync(sessionPath)) return false;
+			reclaimed = reclaimLocalLease(profile, key);
+			return reclaimed;
+		} finally {
+			try {
+				publish.release();
+			} catch {
+				// Dropping the scoped reference must not skip the quarantine below.
+			}
+			// The scoped reference is gone, but an idle writer can still hold the restored binding.
+			if (publishWasLost && !reclaimed) forfeitPublishLease(profile, publishKey);
+		}
 	}
 
 	updateSessionOwner(
@@ -1123,6 +1235,9 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options: { draftCwd: string; draftDirectories: readonly string[] },
 	): void {
+		if (this.isSessionClaimLost(sessionId) && !this.hasSessionClaim(sessionId, sessionPath)) {
+			throw new Error(`No ownership claim on ${sessionId}`);
+		}
 		updateSessionOwner(this.profile ?? getSessionsDir(), {
 			id: sessionId,
 			file: path.resolve(sessionPath),
@@ -1131,11 +1246,20 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
+	restoreSessionOwnerInfo(owner: SessionOwnerInfo): void {
+		restoreLocalOwnerInfo(this.profile ?? getSessionsDir(), owner);
+	}
+
+	localSessionOwnerInfo(sessionId: string): SessionOwnerInfo | undefined {
+		return localSessionOwnerInfo(this.profile ?? getSessionsDir(), sessionId);
+	}
+
 	/** A session claimed by this realm is not owned elsewhere. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
-		if (sessionId === undefined || this.hasSessionClaim(sessionId)) return false;
+		if (sessionId === undefined) return false;
 		const profile = this.profile ?? getSessionsDir();
+		if (localLeaseHeld(profile, `session:${sessionId}`)) return false;
 		const { held, unknown } = probeSessionLeases([sessionId], profile);
 		return held.length !== 0 || unknown.length !== 0;
 	}

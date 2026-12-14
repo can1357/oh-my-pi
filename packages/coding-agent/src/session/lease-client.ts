@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
@@ -8,7 +9,7 @@ import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
-import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
+import { SESSION_LEASES_KIND, remapMovePath, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
 export type LeaseRequest =
 	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
@@ -68,6 +69,17 @@ class LeaseBridge {
 			// The runtime depends on storage. Load it in the claiming realm only on an inbound move.
 			const { applyMoveControl }: typeof LiveProjectMove = require("./live-project-move");
 			await applyMoveControl(control);
+			if (control.phase === "moved") {
+				for (const held of heldKeys.values()) {
+					if (!held.session) continue;
+					held.session = {
+						...held.session,
+						file: remapMovePath(held.session.file, control.paths),
+						cwd: held.session.cwd ? remapMovePath(held.session.cwd, control.paths) : held.session.cwd,
+						directories: held.session.directories?.map(dir => remapMovePath(dir, control.paths)),
+					};
+				}
+			}
 			if (!this.#closed) this.#worker.postMessage({ type: "ack", id } satisfies LeaseWorkerInput);
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
@@ -138,16 +150,20 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 
 export interface LeaseHandle {
 	assertHeld(): void;
+	bindingGeneration(): number;
 	release(): void;
 }
 interface HeldLease {
 	key: string;
 	profile: string;
 	session?: SessionOwnerInfo;
-	client?: LeaseBridge;
+	// Undefined starts offline; null forfeits a binding and requires a new broker claim.
+	client: LeaseBridge | null | undefined;
 	share: boolean;
 	refs: number;
 	rawHolders: number;
+	quarantined?: boolean;
+	generation: number;
 	error?: Error;
 }
 const heldKeys = new Map<string, HeldLease>();
@@ -183,6 +199,7 @@ function enrollOffline(client: LeaseBridge): void {
 			if (granted === null) return; // Endpoint present but still no running daemon.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
+			lease.generation++;
 		} catch (error) {
 			failEnrollment(lease, error);
 		}
@@ -217,19 +234,109 @@ function assertProfile(profile: string): void {
 	if (failed) throw failed.values().next().value!.error;
 }
 
+function bindingLost(lease: HeldLease): boolean {
+	return lease.quarantined === true || lease.client === null || lease.client?.lost === true;
+}
+
+function releaseBinding(lease: HeldLease): void {
+	const client = lease.client;
+	if (!client || client.lost) return;
+	lease.client = null;
+	client.request({ method: "release", params: { profile: lease.profile, key: lease.key } });
+}
+
+/** Whether two journal paths name the same file, through symlinks when both exist. */
+export function sameJournalPath(left: string, right: string): boolean {
+	if (path.resolve(left) === path.resolve(right)) return true;
+	try {
+		return fs.realpathSync(left) === fs.realpathSync(right);
+	} catch {
+		return false;
+	}
+}
+
+function rebindLease(held: HeldLease, allowQuarantined = false): "held" | "contended" | "unavailable" {
+	if (held.quarantined && !allowQuarantined) return "unavailable";
+	if (!bindingLost(held)) return "held";
+	if (!held.share || held.refs === 0) return "unavailable";
+	const client = bridge();
+	if (!client) return "unavailable";
+	try {
+		const granted = client.request({
+			method: "claim",
+			params: { profile: held.profile, key: held.key, session: held.session },
+		});
+		if (granted === false) return "contended";
+		if (granted !== true || client.lost) return "unavailable";
+	} catch (error) {
+		if (client.lost) return "unavailable";
+		throw error;
+	}
+	held.client = client;
+	held.quarantined = false;
+	held.generation++;
+	return "held";
+}
+
+function enrollOfflineLease(lease: HeldLease): void {
+	if (lease.client !== undefined || lease.error) return;
+	const client = bridge();
+	if (!client) return;
+	if (offline.has(lease)) {
+		enrollOffline(client);
+	} else {
+		const granted = client.request({
+			method: "claim",
+			params: { profile: lease.profile, key: lease.key, session: lease.session },
+		});
+		if (granted === true && !client.lost) {
+			lease.client = client;
+			lease.generation++;
+		} else if (granted === false) failEnrollment(lease, new Error(`Another writer holds ${lease.key}`));
+	}
+	assertProfile(lease.profile);
+}
+
+/** Enroll an offline-held lease now that a daemon may be reachable; false when contention proves it is not held. */
+export function enrollLocalLease(profile: string, key: string): boolean {
+	const lease = localWriterLease(profile, key);
+	if (!lease) return false;
+	if (lease.client === undefined && !lease.quarantined) {
+		try {
+			enrollOfflineLease(lease);
+		} catch {
+			return false;
+		}
+	}
+	return !bindingLost(lease);
+}
+
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
 export function claimLease(
 	profile: string,
 	key: string,
-	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
+	{
+		share,
+		session,
+		managed,
+		recoverQuarantined,
+	}: { share: boolean; session?: SessionOwnerInfo; managed?: boolean; recoverQuarantined?: boolean },
 ): LeaseHandle | null {
 	assertProfile(profile);
 	let held = heldKeys.get(key);
 	if (held) {
-		if (!share || !held.share || held.profile !== profile || held.client?.lost) return null;
-		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
+		if (!share || !held.share || held.profile !== profile) return null;
+		if (held.session && session && !sameJournalPath(held.session.file, session.file)) return null;
+		const owner = managed && held.refs === held.rawHolders ? session : undefined;
+		if (bindingLost(held)) {
+			// Only storage can validate the journal before reclaiming a session.
+			if (held.session || rebindLease(held, recoverQuarantined === true) !== "held") return null;
+		} else {
+			if (held.client === undefined) enrollOfflineLease(held);
+			if (owner) updateSessionOwner(profile, owner);
+		}
 		held.refs++;
-		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
+		if (managed && held.client === undefined && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
 	} else {
 		const target = daemonTarget();
 		const client = bridge(target);
@@ -239,7 +346,16 @@ export function claimLease(
 		}
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		held = {
+			key,
+			profile,
+			session,
+			client: granted === true ? client : undefined,
+			refs: 1,
+			rawHolders: 0,
+			generation: granted === true ? 1 : 0,
+			share,
+		};
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
@@ -250,8 +366,12 @@ export function claimLease(
 	return {
 		assertHeld: () => {
 			assertProfile(profile);
-			claim.client?.assertConnected();
+			if (claim.client === undefined) enrollOfflineLease(claim);
+			const state = rebindLease(claim);
+			if (state === "contended") throw new Error(`Another writer holds ${key}`);
+			if (state === "unavailable") throw new Error("Session lease daemon connection was lost");
 		},
+		bindingGeneration: () => claim.generation,
 		release: () => {
 			if (released) return;
 			released = true;
@@ -264,8 +384,7 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			// A lost connection already released the claim daemon-side.
-			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
+			releaseBinding(claim);
 		},
 	};
 }
@@ -287,10 +406,51 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	held.session = session;
 }
 
+function localWriterLease(profile: string, key: string): HeldLease | undefined {
+	const lease = heldKeys.get(key);
+	return lease?.profile === profile && lease.share ? lease : undefined;
+}
+
 /** This realm owns the session as a writer, not as a GC reservation. */
 export function localLeaseHeld(profile: string, key: string): boolean {
-	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share && !lease.client?.lost;
+	const lease = localWriterLease(profile, key);
+	return lease !== undefined && !bindingLost(lease);
+}
+
+export function localLeaseLost(profile: string, key: string): boolean {
+	const lease = localWriterLease(profile, key);
+	return lease !== undefined && bindingLost(lease);
+}
+
+/** Undo a provisional publish rebind without dropping the managed writers' references, and quarantine the binding so no surviving writer can silently reacquire it. Only storage's validated recovery may lift the quarantine. */
+export function forfeitPublishLease(profile: string, key: `publish:${string}`): void {
+	const lease = localWriterLease(profile, key);
+	if (!lease) return;
+	lease.quarantined = true;
+	releaseBinding(lease);
+}
+
+/** The journal path stored owner metadata names for a held session lease, if any. */
+export function localLeaseOwnerFile(profile: string, key: string): string | undefined {
+	return localWriterLease(profile, key)?.session?.file;
+}
+
+/** Reset local owner metadata without contacting the broker (a refused relocation restores the source). */
+export function restoreLocalOwnerInfo(profile: string, owner: SessionOwnerInfo): void {
+	const lease = localWriterLease(profile, `session:${owner.id}`);
+	if (lease) lease.session = { ...owner };
+}
+
+/** This realm's stored owner metadata for a held session lease, if any. */
+export function localSessionOwnerInfo(profile: string, sessionId: string): SessionOwnerInfo | undefined {
+	const session = localWriterLease(profile, `session:${sessionId}`)?.session;
+	return session ? { ...session } : undefined;
+}
+
+/** Rebind an existing writer in place, without taking another reference. */
+export function reclaimLocalLease(profile: string, key: string): boolean {
+	const lease = localWriterLease(profile, key);
+	return lease !== undefined && rebindLease(lease) === "held";
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
@@ -302,16 +462,20 @@ export interface SessionLeaseReport {
 	unknown: string[];
 }
 
+function hasLocalReservation(id: string): boolean {
+	const lease = heldKeys.get(`session:${id}`);
+	return lease !== undefined && !bindingLost(lease);
+}
+
 /** One non-acquiring broker probe for the whole batch. Local reservations count even offline. */
 export function probeSessionLeases(ids: readonly string[], profile = getSessionsDir()): SessionLeaseReport {
 	const report: SessionLeaseReport = { held: [], unknown: [] };
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
-	if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	if (!ids.every(hasLocalReservation)) {
 		try {
 			const client = bridge();
-			if (client && offline.size) enrollOffline(client);
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
 		} catch {
@@ -319,7 +483,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 		}
 	}
 	for (const [index, id] of ids.entries()) {
-		if (heldKeys.has(`session:${id}`) || remote?.[index]) report.held.push(id);
+		if (hasLocalReservation(id) || remote?.[index]) report.held.push(id);
 		else if (failed) report.unknown.push(id);
 	}
 	return report;

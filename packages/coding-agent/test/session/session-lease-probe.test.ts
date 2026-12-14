@@ -187,7 +187,7 @@ describe("session lease bridge", () => {
 	}, 30_000);
 
 	it.each(["append", "rewrite"])(
-		"continues in a separate journal on the first %s after losing ownership",
+		"continues in a separate journal on the first %s after losing ownership to a peer",
 		async operation => {
 			await using daemon = await IsolatedDaemon.running();
 			using dir = TempDir.createSync("omp-lease-continuation-");
@@ -206,42 +206,41 @@ describe("session lease bridge", () => {
 				const peer = await daemonClient();
 				daemon.track(peer.welcome.daemon.pid);
 				const profile = getSessionsDir();
-				if (operation === "rewrite") {
-					const granted = await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
-						profile,
-						key: `session:${id}`,
-					});
-					expect(granted).toBe(true);
-					await manager.rewriteEntries();
-				}
-				manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
-				manager.flushSync();
-				const continuation = manager.getSessionFile()!;
-				expect(continuation).not.toBe(original);
-				if (operation === "append") {
-					expect(fs.readFileSync(path.join(manager.getArtifactsDir()!, artifact), "utf8")).toBe("saved output");
-				}
-				expect(manager.getHeader()?.continuationOf).toBe(id);
-				const ids = [manager.getSessionId()];
-				const held = await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids });
-				expect(held).toEqual([true]);
-				manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
-				await manager.flush();
-				expect(await Bun.file(path.join(manager.getArtifactsDir()!, artifact)).text()).toBe("saved output");
-				expect(manager.getSessionFile()).toBe(continuation);
-				expect(fs.readFileSync(original)).toEqual(bytes);
-				const saved = await SessionManager.open(continuation, dir.path(), new FileSessionStorage(), {
-					suppressBreadcrumb: true,
-				});
+				const claim = { profile, key: `session:${id}` };
+				expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
 				try {
-					const turns = saved
-						.getEntries()
-						.flatMap(entry =>
-							entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
-						);
-					expect(turns).toEqual(["before", "after", "later"]);
+					if (operation === "rewrite") await manager.rewriteEntries();
+					manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+					manager.flushSync();
+					const continuation = manager.getSessionFile()!;
+					expect(continuation).not.toBe(original);
+					if (operation === "append") {
+						expect(fs.readFileSync(path.join(manager.getArtifactsDir()!, artifact), "utf8")).toBe("saved output");
+					}
+					expect(manager.getHeader()?.continuationOf).toBe(id);
+					const ids = [manager.getSessionId()];
+					const held = await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids });
+					expect(held).toEqual([true]);
+					manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
+					await manager.flush();
+					expect(await Bun.file(path.join(manager.getArtifactsDir()!, artifact)).text()).toBe("saved output");
+					expect(manager.getSessionFile()).toBe(continuation);
+					expect(fs.readFileSync(original)).toEqual(bytes);
+					const saved = await SessionManager.open(continuation, dir.path(), new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					try {
+						const turns = saved
+							.getEntries()
+							.flatMap(entry =>
+								entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+							);
+						expect(turns).toEqual(["before", "after", "later"]);
+					} finally {
+						await saved.close();
+					}
 				} finally {
-					await saved.close();
+					await peer.call(SESSION_LEASES_KIND, "release", claim);
 				}
 			} finally {
 				witness.release();
