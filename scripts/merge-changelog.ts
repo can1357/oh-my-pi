@@ -23,7 +23,8 @@ import {
 } from "./fix-changelogs";
 
 export const MERGE_DRIVER_NAME = "Keep-a-Changelog semantic merge driver";
-export const MERGE_DRIVER_CMD = "bun scripts/merge-changelog.ts %O %A %B %L %P";
+export const MERGE_DRIVER_CMD =
+	'sh -c \'if command -v bun >/dev/null 2>&1 && [ -f scripts/merge-changelog.ts ]; then exec bun scripts/merge-changelog.ts "$@"; else exec git merge-file -L ours -L base -L theirs --marker-size "$4" "$2" "$1" "$3"; fi\' merge-changelog %O %A %B %L %P';
 
 export type MergeChangelogResult =
 	| { status: "merged"; content: string }

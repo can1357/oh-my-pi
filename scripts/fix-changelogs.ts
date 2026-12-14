@@ -371,7 +371,7 @@ function subsectionHasItem(subsection: Subsection, itemLines: readonly string[])
 	return false;
 }
 
-export function collectSectionItemKeys(section: ReleaseSection): Set<string> {
+function collectSectionItemKeys(section: ReleaseSection): Set<string> {
 	const keys = new Set<string>();
 	for (const subsection of section.subsections) {
 		for (const item of parseItems(subsection.lines)) {
@@ -888,7 +888,7 @@ function itemKey(pathName: string, text: string): string {
 	return `${pathName}\0${normalizeItemText(text)}`;
 }
 
-function collectPromotableAddedItemLines(diffText: string): Map<string, Set<number>> {
+function collectPromotableAddedItemLines(diffText: string, strictMixedHunks = false): Map<string, Set<number>> {
 	const candidates: AddedItemCandidate[] = [];
 	const removals: RemovedItemOccurrence[] = [];
 	const addedReleaseHeadingHunks = new Set<string>();
@@ -985,7 +985,11 @@ function collectPromotableAddedItemLines(diffText: string): Map<string, Set<numb
 	for (const candidate of candidates) {
 		const key = hunkKey(candidate.hunk);
 		if (candidate.pairedWithRemoval || addedReleaseHeadingHunks.has(key)) continue;
-		if ((unpairedRemovalCountByHunk.get(key) ?? 0) > 0) {
+		const unpairedRemovals = unpairedRemovalCountByHunk.get(key) ?? 0;
+		if (unpairedRemovals > 0) {
+			if (!strictMixedHunks) {
+				unpairedRemovalCountByHunk.set(key, unpairedRemovals - 1);
+			}
 			continue;
 		}
 
@@ -1154,7 +1158,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		if (!mergeBase) {
 			throw new Error(`Unable to resolve merge-base between '${options.branchBase}' and HEAD`);
 		}
-		const addedItemLines = collectPromotableAddedItemLines(await changelogDiff(repoRoot, mergeBase, paths));
+		const addedItemLines = collectPromotableAddedItemLines(await changelogDiff(repoRoot, mergeBase, paths), true);
 		const changedFiles: ChangedChangelogSummary[] = [];
 
 		for (const changelogPath of paths) {

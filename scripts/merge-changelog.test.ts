@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { parseItems, syntheticLines } from "./fix-changelogs";
-import { mergeChangelogContent } from "./merge-changelog";
+import { MERGE_DRIVER_CMD, mergeChangelogContent } from "./merge-changelog";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const MERGE_SCRIPT = path.join(REPO_ROOT, "scripts", "merge-changelog.ts");
@@ -2040,7 +2040,7 @@ describe("git integration", () => {
 			expect(installProc.exitCode).toBe(0);
 
 			const driver = await runGit(repo, ["config", "--local", "--get", "merge.changelog.driver"]);
-			expect(driver.stdout.trim()).toBe("bun scripts/merge-changelog.ts %O %A %B %L %P");
+			expect(driver.stdout.trim()).toBe(MERGE_DRIVER_CMD);
 		} finally {
 			await fs.rm(nonGitDir, { recursive: true, force: true });
 			await fs.rm(repo, { recursive: true, force: true });
@@ -2211,6 +2211,35 @@ describe("git integration", () => {
 			expect(mnemonicProc.exitCode).toBe(0);
 			const afterMnemonic = await Bun.file(path.join(repo, changelogRel)).text();
 			expect(afterMnemonic).toBe(afterNoPrefix);
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("MERGE_DRIVER_CMD falls back to git merge-file with conflict markers when scripts/merge-changelog.ts is absent", async () => {
+		const repo = await initTempRepo();
+		try {
+			await runGit(repo, ["config", "merge.changelog.driver", MERGE_DRIVER_CMD]);
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const base = ["# Changelog", "", "## [Unreleased]", "", "### Fixed", "", "- Shared bullet", ""].join("\n");
+			await commitFile(repo, changelogRel, base, "chore: base");
+
+			await runGit(repo, ["checkout", "-b", "branch-a"]);
+			await commitFile(repo, changelogRel, base.replace("- Shared bullet", "- Shared bullet (A)"), "fix: a");
+
+			await runGit(repo, ["checkout", "main"]);
+			await commitFile(repo, changelogRel, base.replace("- Shared bullet", "- Shared bullet (main)"), "fix: main");
+
+			// Neither branch has scripts/merge-changelog.ts in the working tree; driver must fall back cleanly
+			const merge = await runGit(repo, ["merge", "branch-a"], true);
+			expect(merge.exitCode).not.toBe(0);
+
+			const conflicted = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(conflicted).toContain("<<<<<<< ours");
+			expect(conflicted).toContain("- Shared bullet (main)");
+			expect(conflicted).toContain("=======");
+			expect(conflicted).toContain("- Shared bullet (A)");
+			expect(conflicted).toContain(">>>>>>> theirs");
 		} finally {
 			await fs.rm(repo, { recursive: true, force: true });
 		}
