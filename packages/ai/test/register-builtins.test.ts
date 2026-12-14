@@ -734,7 +734,7 @@ describe("register-builtins lazy streams", () => {
 						async *[Symbol.asyncIterator]() {
 							yield { type: "start", partial: message() } as const;
 							parked.resolve();
-							await new Promise<never>(() => {});
+							await Promise.withResolvers<never>().promise;
 						},
 					};
 					Object.defineProperty(stream, "result", {

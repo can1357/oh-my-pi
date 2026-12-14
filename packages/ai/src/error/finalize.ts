@@ -145,10 +145,21 @@ function safeModelScopedLimit(error: unknown): boolean {
 }
 
 /**
- * Whether the provider already ruled out replaying this failure on the same model: its own
- * spent retry budget ({@link Flag.RetriesExhausted}), or `x-should-retry: false` on a transient
- * status. Usage limits stay with credential rotation, which sends a different request.
+ * Classify a caller's abort reason structurally. Bare cancellations get
+ * {@link Flag.Abort}; non-bare reasons keep only explicit classification flags
+ * (`Flag.Class`) so status-looking text never invents a raw HTTP status code.
+ * Shared by provider stream finalization and synthesized agent aborts.
  */
+export function classifyCallerAbort(reason: unknown, api?: Api): number {
+	if (isBareAbortReason(reason)) return create(Flag.Abort);
+	try {
+		const classified = classify(reason, api);
+		return is(classified, Flag.Class) ? classified : 0;
+	} catch {
+		return 0;
+	}
+}
+
 /**
  * Whether a classified failure carries a provider retry veto: either its own
  * spent retry budget or `x-should-retry: false` on a transient non-usage-limit
@@ -233,16 +244,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 
 	let id: number;
 	if (aborted) {
-		if (bareAbort) {
-			id = create(Flag.Abort);
-		} else {
-			try {
-				const classified = classify(callerError, opts.api);
-				id = is(classified, Flag.Class) ? classified : 0;
-			} catch {
-				id = 0;
-			}
-		}
+		id = classifyCallerAbort(callerError, opts.api);
 	} else {
 		let errorId: number;
 		try {

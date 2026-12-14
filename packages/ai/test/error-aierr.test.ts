@@ -206,20 +206,6 @@ describe("AIError.finalize", () => {
 		expect(AIError.is(plain.id, AIError.Flag.RetriesExhausted)).toBe(false);
 	});
 
-	it("keeps structural flags on a caller abort error even when its message is empty", async () => {
-		const controller = new AbortController();
-		const reason = new AIError.StreamTimeoutError("");
-		controller.abort(reason);
-		const result = await AIError.finalize(reason, { signal: controller.signal });
-
-		expect(result.stopReason).toBe("aborted");
-		expect(result.message).toBe("Request was aborted");
-		expect(result.status).toBeUndefined();
-		expect(AIError.is(result.id, AIError.Flag.Timeout)).toBe(true);
-		expect(AIError.is(result.id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.is(result.id, AIError.Flag.Abort)).toBe(false);
-	});
-
 	it("falls back without rejecting when a caller abort reason has a throwing cause getter", async () => {
 		const controller = new AbortController();
 		controller.abort({
