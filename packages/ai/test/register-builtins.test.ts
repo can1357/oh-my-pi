@@ -649,6 +649,32 @@ describe("register-builtins lazy streams", () => {
 		expect(result.errorId).toBe(AIError.create(AIError.Flag.Abort));
 	});
 
+	it("settles the stream when a provider error throws from its errorModelScoped getter", async () => {
+		const error = new Error("fetch failed");
+		Object.defineProperty(error, "errorModelScoped", {
+			get() {
+				throw new Error("getter exploded");
+			},
+		});
+		setBedrockProviderModule({
+			streamBedrock: () =>
+				({
+					async *[Symbol.asyncIterator]() {
+						throw error;
+					},
+				}) as unknown as AssistantMessageEventStream,
+		});
+
+		const result = await streamBedrock(createModel(), baseContext, {
+			streamIdleTimeoutMs: 0,
+			streamFirstEventTimeoutMs: 0,
+		}).result();
+		expect(result).toMatchObject({
+			stopReason: "error",
+			errorMessage: "fetch failed",
+		});
+	});
+
 	describe("stallSignal", () => {
 		function hungProvider() {
 			const parked = Promise.withResolvers<void>();

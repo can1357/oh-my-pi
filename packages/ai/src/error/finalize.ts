@@ -119,6 +119,32 @@ function headersDenyRetry(error: unknown, opts: FinalizeOptions): boolean {
 }
 
 /**
+ * Classify `error` with captured-status precedence: when `error` carries no
+ * status of its own, put `currentStatus` at the root of the cause chain so
+ * terminal 4xx policy governs nested diagnostics before they can contribute
+ * transient flags.
+ */
+function classifyProviderError(
+	error: unknown,
+	errorStatus: number | undefined,
+	currentStatus: number | undefined,
+	api: Api | undefined,
+): number {
+	return classify(
+		errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error,
+		api,
+	);
+}
+
+function safeModelScopedLimit(error: unknown): boolean {
+	try {
+		return isModelScopedLimit(error);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Whether the provider already ruled out replaying this failure on the same model: its own
  * spent retry budget ({@link Flag.RetriesExhausted}), or `x-should-retry: false` on a transient
  * status. Usage limits stay with credential rotation, which sends a different request.
@@ -131,10 +157,7 @@ function providerDeniesRetry(
 ): boolean {
 	let providerId: number;
 	try {
-		providerId = classify(
-			errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error,
-			opts.api,
-		);
+		providerId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
 	} catch {
 		return false;
 	}
@@ -210,15 +233,9 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 			}
 		}
 	} else {
-		// A captured status is transport context for the original error. Put it at
-		// the root of the classification cause chain so terminal 4xx policy governs
-		// nested diagnostics before they can contribute transient flags.
 		let errorId: number;
 		try {
-			errorId = classify(
-				errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error,
-				opts.api,
-			);
+			errorId = classifyProviderError(error, errorStatus, currentStatus, opts.api);
 		} catch {
 			errorId = currentStatus ?? 0;
 		}
@@ -256,7 +273,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
-		modelScoped: isModelScopedLimit(error),
+		modelScoped: safeModelScopedLimit(error),
 	};
 }
 
