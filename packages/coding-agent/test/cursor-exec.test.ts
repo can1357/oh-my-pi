@@ -663,6 +663,22 @@ describe("CursorExecHandlers error results", () => {
 	const failing = (name: string) =>
 		stubTool(name, async () => ({ content: guidance, details: { enriched: true }, isError: true }));
 
+	it("settles a provider-owned card under the reported name rather than always ending an edit", () => {
+		const events: AgentEvent[] = [];
+		const handlers = bridge({ emitEvent: event => events.push(event) });
+		handlers.editSettled({
+			role: "toolResult",
+			toolCallId: "read-1",
+			toolName: "read",
+			content: [{ type: "text", text: "missing" }],
+			isError: true,
+			timestamp: Date.now(),
+		});
+		expect(events).toMatchObject([
+			{ type: "tool_execution_end", toolCallId: "read-1", toolName: "read", isError: true },
+		]);
+	});
+
 	it("propagates returned isError through the exec and shell stream bridges", async () => {
 		const events: AgentEvent[] = [];
 		const stdout: string[] = [];

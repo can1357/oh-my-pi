@@ -346,6 +346,41 @@ one stable session id to one child conversation, and convert non-zero exits into
 a stream error. `models.yml` remains HTTP/configuration-only; extensions are the
 supported escape hatch for non-HTTP transports.
 
+#### Reporting tools run by the provider
+
+When your child process owns a tool call, use `options.providerTools` in `streamSimple`.
+Call `start` **before** streaming the `toolCall` block. Keep that same block in the final
+assistant message. Ordinary, unmarked calls still run locally, even in a mixed response.
+
+```ts
+const tools = options?.providerTools;
+if (tools) {
+	const call: ToolCall = { type: "toolCall", id, name, arguments: args };
+	tools.start(call);
+	// Include call in the assistant content and emit the usual toolcall_start/delta/end events.
+	tools.update(id, { content: [{ type: "text", text: partialOutput }] });
+	await tools.settle({
+		role: "toolResult", toolCallId: id, toolName: name,
+		content: [{ type: "text", text: output }], isError, timestamp: Date.now(),
+	});
+}
+```
+
+Use a unique ID per call in a response. Pass that same ID to `update` and `settle`;
+if another response reused it, OMP assigns a distinct ID to the card, hooks, and history.
+Updates are display-only. Settle once before the
+stream ends; the host emits the final event under the original tool name and stores the
+result after the assistant message. Missing outcomes are recorded as errors. Ownership
+survives a session reload: `/retry` keeps mixed batches intact rather than re-running
+provider work locally. `turn_end` includes both provider and local results. If the
+channel is absent (for example, a standalone inference request), do **not** emit a
+runnable block for work the child already performed.
+
+The provider is responsible for authorizing its own work **before execution**. Reporting
+does not invoke a local tool, its approval gate, or `tool_call` hooks. The SDK applies
+`tool_result` hooks and secret filtering to the reported result. A result hook can change
+what is shown and saved, not undo work the provider performed.
+
 In interactive mode, `input` handlers run before the built-in first-message auto-title check. Extensions that call `await pi.setSessionName(...)` from `input` can set the persisted session name and prevent the default auto-generated title from running for that session.
 
 Also exposed:

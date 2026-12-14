@@ -18,6 +18,7 @@ import {
 	streamSimple,
 	stripSchemaDescriptions,
 	type Tool,
+	type ToolCall,
 	type ToolCallProviderMetadata,
 	type ToolChoice,
 	type ToolEffect,
@@ -43,10 +44,9 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
-	type CursorExecResolvedCarrier,
 	copyCursorExecResolved,
 	getStreamingPartialJson,
-	kCursorExecResolved,
+	isCursorExecResolved,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
@@ -66,6 +66,7 @@ import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { pairProviderCalls, ProviderToolReporter } from "./provider-tools";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -92,6 +93,7 @@ import {
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	providerToolEndEvent,
 	transformToolResultMessage,
 } from "./tool-context";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
@@ -251,8 +253,8 @@ const STEERING_INTERRUPT_POLL_MS = 250;
 class HarmonyLeakInterruption extends Error {
 	constructor(
 		readonly detection: HarmonyDetection,
-		readonly removed: string,
-		readonly recovered?: HarmonyRecoveredToolCall,
+		readonly response: AssistantMessage,
+		readonly partial: AssistantMessage | null,
 	) {
 		super(`Detected GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`);
 		this.name = "HarmonyLeakInterruption";
@@ -845,9 +847,7 @@ export function unpairedToolCallTail(messages: readonly AgentMessage[]): Assista
 	if (tail?.role !== "assistant") return undefined;
 	// Mirrors the loop's `runnableStop` rule for fresh turns.
 	if (tail.stopReason !== "toolUse" && tail.stopReason !== "stop") return undefined;
-	const hasRunnable = tail.content.some(
-		c => c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
-	);
+	const hasRunnable = tail.content.some(c => c.type === "toolCall" && !isCursorExecResolved(c));
 	return hasRunnable ? tail : undefined;
 }
 
@@ -1701,11 +1701,13 @@ async function runLoopBody(
 				// Stream assistant response
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
+				const toolResults: ToolResultMessage[] = [];
 				let inputsEmitted = false;
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await streamAssistantResponse(
 						currentContext,
+						toolResults,
 						config,
 						signal,
 						stream,
@@ -1729,8 +1731,7 @@ async function runLoopBody(
 						message => {
 							const finalToolCalls = message.content.filter(
 								(content): content is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
-									content.type === "toolCall" &&
-									(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+									content.type === "toolCall" && !isCursorExecResolved(content),
 							);
 							if (
 								finalToolCalls.length === 0 ||
@@ -1758,17 +1759,17 @@ async function runLoopBody(
 						emitTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
-					if (err.recovered) {
+					recovered = recoverHarmonyToolCall(err.response, err.detection);
+					if (recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
-							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt, recovered);
 							throw new Error(
 								`GPT-5 Harmony leak recurred after truncate-and-resume recovery (${signalListLabel(err.detection.signals)}).`,
 							);
 						}
 						harmonyTruncateResumeCount++;
-						recovered = err.recovered;
 						message = recovered.message;
-						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt);
+						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt, recovered);
 						// A recovered message completes the turn, so the abort-retry counter
 						// resets like the normal success path (the truncate-resume counter
 						// keeps accumulating for its cross-turn cap).
@@ -1806,7 +1807,7 @@ async function runLoopBody(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
-				newMessages.push(message);
+				newMessages.push(message, ...toolResults);
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -1824,8 +1825,7 @@ async function runLoopBody(
 					// for out-of-band emission; a placeholder aborted result here would
 					// pair a duplicate to the same toolCallId (issue #4348 codex review).
 					const toolCalls = message.content.filter(
-						(c): c is ToolCallContent =>
-							c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+						(c): c is ToolCallContent => c.type === "toolCall" && !isCursorExecResolved(c),
 					);
 					// Provider-built aborted messages (stream error events) carry no
 					// per-tool labels; derive them from a tool-scoped abort signal so
@@ -1834,7 +1834,6 @@ async function runLoopBody(
 					const toolCallAbortMessages =
 						message.toolCallAbortMessages ??
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
-					const toolResults: ToolResultMessage[] = [];
 					for (const toolCall of toolCalls) {
 						const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
 						const result = createAbortedToolResult(
@@ -1886,8 +1885,7 @@ async function runLoopBody(
 				// out-of-band emission — running it here again would duplicate the
 				// same side-effecting call (issue #4348 review by @chatgpt-codex-connector).
 				const toolCalls = message.content.filter(
-					(c): c is ToolCallContent =>
-						c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+					(c): c is ToolCallContent => c.type === "toolCall" && !isCursorExecResolved(c),
 				);
 				const runnableStop = message.stopReason === "toolUse" || message.stopReason === "stop";
 				hasMoreToolCalls = runnableStop && toolCalls.length > 0;
@@ -1909,7 +1907,6 @@ async function runLoopBody(
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
 
-				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
 				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
@@ -1973,7 +1970,8 @@ async function runLoopBody(
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
-					for (const result of toolResults) {
+					// Provider results already entered the context with the assistant message.
+					for (const result of executionResult.toolResults) {
 						currentContext.messages.push(result);
 						newMessages.push(result);
 					}
@@ -2178,6 +2176,7 @@ async function emitHarmonyAudit(
 	interruption: HarmonyLeakInterruption,
 	action: "truncate_resume" | "abort_retry" | "escalated",
 	retryN: number,
+	recovered?: HarmonyRecoveredToolCall,
 ): Promise<void> {
 	await config.onHarmonyLeak?.(
 		createHarmonyAuditEvent({
@@ -2185,7 +2184,7 @@ async function emitHarmonyAudit(
 			detection: interruption.detection,
 			model: config.getModel?.() ?? config.model,
 			retryN,
-			removed: interruption.removed,
+			removed: recovered?.removed ?? extractHarmonyRemoved(interruption.response, interruption.detection),
 		}),
 	);
 }
@@ -2379,6 +2378,7 @@ async function prepareProviderCall(
  */
 async function streamAssistantResponse(
 	context: AgentContext,
+	toolResults: ToolResultMessage[],
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
@@ -2484,9 +2484,8 @@ async function streamAssistantResponse(
 		return userOnResponse?.(response, modelInfo);
 	};
 
-	// Cursor executes its tools server-side during the stream and hands each
-	// result to `cursorOnToolResult`; the host persists them after the assistant
-	// message, so this loop never runs them and never sees them. A follow-up the
+	// Providers can execute tools during the stream. The host persists their
+	// results after the assistant message, outside dispatch. A follow-up the
 	// loop picks up after this turn needs them in its own context, or the next
 	// request rebuilds this turn with every call unpaired. The host follows the
 	// results with one message carrying their passive context, so that is
@@ -2495,40 +2494,61 @@ async function streamAssistantResponse(
 	// (issue #15749), the newer result replaces the earlier one, matching the
 	// single result the host persists.
 	const cursorToolResults: {
-		result: ToolResultMessage;
+		result: ToolResultWithAdditionalContext;
+		providerCall?: ToolCall;
 		additionalContext: string | undefined;
 		/** The host transform, which the provider does not always await. */
 		pending: Promise<void>;
 	}[] = [];
-	const userCursorOnToolResult = config.cursorOnToolResult;
-	const collectCursorToolResult: AgentLoopConfig["cursorOnToolResult"] = userCursorOnToolResult
-		? async rawResult => {
-				const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
-				const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
-				if (superseded >= 0) cursorToolResults.splice(superseded, 1);
-				// Read before the transform, which may return a message without it.
-				const additionalContext = (result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT];
-				const { promise: pending, resolve: settle } = Promise.withResolvers<void>();
-				const entry = { result, additionalContext, pending };
-				cursorToolResults.push(entry);
-				try {
-					const settled = await userCursorOnToolResult(result);
-					entry.result = transformToolResultMessage(
-						settled ?? result,
-						config.transformToolResult,
-						config.sanitizeToolText,
-					);
-					return settled ? entry.result : settled;
-				} finally {
-					settle();
-				}
+	const collectResult = async (rawResult: ToolResultMessage, call?: ToolCall) => {
+		const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
+		const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
+		if (superseded >= 0) cursorToolResults.splice(superseded, 1);
+		// Read before the transform, which may return a message without it.
+		const additionalContext = result[TOOL_RESULT_ADDITIONAL_CONTEXT];
+		const { promise: pending, resolve: settle } = Promise.withResolvers<void>();
+		const entry = { result, additionalContext, pending, providerCall: call };
+		cursorToolResults.push(entry);
+		try {
+			const settled = call
+				? await config.onProviderToolResult!(result, call)
+				: await config.cursorOnToolResult!(result);
+			entry.result = transformToolResultMessage(
+				settled ?? result,
+				config.transformToolResult,
+				config.sanitizeToolText,
+			);
+			if (call) {
+				entry.additionalContext = entry.result[TOOL_RESULT_ADDITIONAL_CONTEXT] ?? entry.additionalContext;
+				reporter?.publish(providerToolEndEvent(entry.result));
 			}
+			return settled ? entry.result : settled;
+		} finally {
+			settle();
+		}
+	};
+	const reporter = config.onProviderToolResult
+		? new ProviderToolReporter(
+				config,
+				id => claimProviderToolCallId(context, id),
+				event => stream.push(event),
+				async (result, call) => {
+					await collectResult(result, call);
+				},
+			)
 		: undefined;
 	// Like the host before it persists, wait for transforms still running so the
 	// next request carries the result the transcript stores.
-	const appendCursorToolResults = async (): Promise<void> => {
-		await Promise.all(cursorToolResults.map(entry => entry.pending));
-		for (const { result } of cursorToolResults) context.messages.push(result);
+	const drainProviderTools = async (): Promise<void> => {
+		reporter?.close();
+		if (cursorToolResults.length) await Promise.all(cursorToolResults.map(entry => entry.pending));
+	};
+	const appendProviderResults = (message: AssistantMessage): void => {
+		pairProviderCalls(message, cursorToolResults);
+		for (const { result } of cursorToolResults) {
+			context.messages.push(result);
+			toolResults.push(result);
+		}
 		const additionalContext = joinAdditionalContext(cursorToolResults.map(entry => entry.additionalContext));
 		if (additionalContext !== undefined) context.messages.push(createAdditionalContextMessage(additionalContext));
 	};
@@ -2561,7 +2581,8 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
-				cursorOnToolResult: collectCursorToolResult,
+				cursorOnToolResult: config.cursorOnToolResult ? collectResult : undefined,
+				providerTools: reporter ?? config.providerTools,
 				liveSteering: providerCall.liveSteering,
 			});
 			if (promptToolWireTools && ownedDialect) {
@@ -2620,6 +2641,7 @@ async function streamAssistantResponse(
 				}
 				await speculationCoordinator?.close("run aborted");
 				speculationSettled = true;
+				await drainProviderTools();
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
 					addedPartial,
@@ -2628,6 +2650,7 @@ async function streamAssistantResponse(
 					config,
 					stream,
 					requestSignal,
+					appendProviderResults,
 				);
 				await finishChat(aborted);
 				return aborted;
@@ -2666,9 +2689,10 @@ async function streamAssistantResponse(
 						break;
 					}
 
-					const event = next.value;
+					const event = reporter?.projectEvent(next.value) ?? next.value;
 					if (event.type === "done" || event.type === "error") {
-						const result = await response.result();
+						const raw = await response.result();
+						const result = reporter?.projectMessage(raw) ?? raw;
 						const streamedContent = turnSnapshot?.content;
 						// The shared watchdog can finish with an empty error after the UI
 						// received output. Preserve the last snapshot so recovery sees it.
@@ -2684,23 +2708,7 @@ async function streamAssistantResponse(
 									retainCompletedToolCalls(result, completedToolCallIds),
 									context.tools ?? [],
 								);
-						if (harmonyMitigationEnabled) {
-							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
-							if (detection) {
-								const recovered = recoverHarmonyToolCall(finalMessage, detection);
-								const removed = recovered?.removed ?? extractHarmonyRemoved(finalMessage, detection);
-								if (addedPartial) {
-									emitDiscardedHarmonyPartial(
-										partialMessage,
-										stream,
-										`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-									);
-									context.messages.pop();
-									addedPartial = false;
-								}
-								throw new HarmonyLeakInterruption(detection, removed, recovered);
-							}
-						}
+						if (harmonyMitigationEnabled) checkHarmonyLeak(finalMessage, partialMessage);
 						finalMessage = snapshotAssistantMessage(finalMessage);
 						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
@@ -2709,6 +2717,8 @@ async function streamAssistantResponse(
 						if (config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 						}
+						// Rewrites can reconstruct tool blocks without their ownership marker.
+						reporter?.markReportedCalls(finalMessage);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching
@@ -2740,10 +2750,11 @@ async function streamAssistantResponse(
 						} else {
 							context.messages.push(finalMessage);
 						}
-						await appendCursorToolResults();
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
+						await drainProviderTools();
+						appendProviderResults(finalMessage);
 						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
 						speculationSettled = true;
@@ -2756,7 +2767,7 @@ async function streamAssistantResponse(
 
 					if (event.type === "toolcall_start") {
 						const block = event.partial.content[event.contentIndex];
-						if (block?.type === "toolCall") {
+						if (block?.type === "toolCall" && !isCursorExecResolved(block)) {
 							const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
 							if (tool?.openArgStream) {
 								try {
@@ -2843,7 +2854,7 @@ async function streamAssistantResponse(
 									// differ, so any speculative work started from the original would
 									// be phantom I/O.
 									const toolCall = event.partial.content[event.contentIndex];
-									if (toolCall?.type === "toolCall") {
+									if (toolCall?.type === "toolCall" && !isCursorExecResolved(toolCall)) {
 										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
 										try {
 											const session = await tool?.speculation?.stream?.open({
@@ -2932,6 +2943,7 @@ async function streamAssistantResponse(
 									assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
 									message: messageSnapshot,
 								});
+								if (event.type === "toolcall_end") reporter?.reveal(event.toolCall.id);
 							}
 							break;
 					}
@@ -2946,32 +2958,18 @@ async function streamAssistantResponse(
 			}
 
 			try {
+				const raw = await response.result();
 				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
+					retainCompletedToolCalls(reporter?.projectMessage(raw) ?? raw, completedToolCallIds),
 					context.tools ?? [],
 				);
-				if (harmonyMitigationEnabled) {
-					const detection = detectHarmonyLeakInAssistantMessage(trailing);
-					if (detection) {
-						const recovered = recoverHarmonyToolCall(trailing, detection);
-						const removed = recovered?.removed ?? extractHarmonyRemoved(trailing, detection);
-						if (addedPartial) {
-							emitDiscardedHarmonyPartial(
-								partialMessage,
-								stream,
-								`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-							);
-							context.messages.pop();
-							addedPartial = false;
-						}
-						throw new HarmonyLeakInterruption(detection, removed, recovered);
-					}
-				}
+				if (harmonyMitigationEnabled) checkHarmonyLeak(trailing, partialMessage);
 				const dsmlLeakNudge = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
 				trailing = snapshotAssistantMessage(trailing);
+				reporter?.markReportedCalls(trailing);
 				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
@@ -3001,7 +2999,8 @@ async function streamAssistantResponse(
 					context.messages.push(trailing);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
-				await appendCursorToolResults();
+				await drainProviderTools();
+				appendProviderResults(trailing);
 				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
 				await finishChat(trailing);
 				speculationSettled = true;
@@ -3015,6 +3014,41 @@ async function streamAssistantResponse(
 			}
 		});
 	} catch (err) {
+		if (err instanceof HarmonyLeakInterruption) {
+			if (err.partial) context.messages.pop();
+			if (reporter?.hasReports) {
+				// Even an unfinished call may have had side effects. Neither retry nor
+				// truncate-and-resume is safe. Rebuild from the reports alone: the
+				// discarded response (including native replay data) is contaminated.
+				const { api, provider, model, usage, timestamp } = err.response;
+				const stopped: AssistantMessage = {
+					role: "assistant",
+					api,
+					provider,
+					model,
+					usage,
+					timestamp,
+					content: [],
+					stopReason: "error",
+					errorFromAgentLoop: true,
+					errorMessage: `${err.message}. Stopped without retry because the provider started executing tools.`,
+				};
+				context.messages.push(stopped);
+				if (!err.partial) stream.push({ type: "message_start", message: snapshotAssistantMessage(stopped) });
+				await drainProviderTools();
+				appendProviderResults(stopped);
+				stream.push({ type: "message_end", message: snapshotAssistantMessage(stopped) });
+				await finishChat(stopped);
+				await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+				return stopped;
+			}
+			emitDiscardedHarmonyPartial(
+				err.partial,
+				stream,
+				`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(err.detection.signals)})`,
+			);
+		}
+		await drainProviderTools();
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
 			responseHeaders: capturedHeaders,
@@ -3032,7 +3066,7 @@ function retainCompletedToolCalls(
 	let droppedIncompleteToolCall = false;
 	const content = message.content.filter(block => {
 		if (block.type !== "toolCall") return true;
-		const keep = completedToolCallIds.has(block.id);
+		const keep = block.providerExecuted === true || completedToolCallIds.has(block.id);
 		if (!keep) droppedIncompleteToolCall = true;
 		return keep;
 	});
@@ -3056,7 +3090,9 @@ function recoverTransientErrorToolTurn(
 	availableTools: ReadonlyArray<Pick<AgentTool, "name" | "customWireName">>,
 ): AssistantMessage {
 	if (message.stopReason !== "error") return message;
-	const toolCalls = message.content.filter(block => block.type === "toolCall");
+	const toolCalls = message.content.filter(
+		(block): block is ToolCall => block.type === "toolCall" && !isCursorExecResolved(block),
+	);
 	if (toolCalls.length === 0) return message;
 	const stopDetailType = message.stopDetails?.type;
 	const stopDetailCategory = message.stopDetails?.category;
@@ -3096,6 +3132,11 @@ function recoverTransientErrorToolTurn(
 		errorId: undefined,
 		errorStatus: undefined,
 	};
+}
+
+function checkHarmonyLeak(response: AssistantMessage, partial: AssistantMessage | null): void {
+	const detection = detectHarmonyLeakInAssistantMessage(response);
+	if (detection) throw new HarmonyLeakInterruption(detection, response, partial);
 }
 
 function emitDiscardedHarmonyPartial(
@@ -3156,6 +3197,7 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	appendProviderResults?: (message: AssistantMessage) => void,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -3200,6 +3242,7 @@ function emitAbortedAssistantMessage(
 		context.messages.push(abortedMessage);
 		stream.push({ type: "message_start", message: snapshotAssistantMessage(abortedMessage) });
 	}
+	appendProviderResults?.(abortedMessage);
 	stream.push({ type: "message_end", message: snapshotAssistantMessage(abortedMessage) });
 	return abortedMessage;
 }
@@ -3385,15 +3428,30 @@ type ToolCallIdsRepairedCarrier = AssistantMessage & { [kToolCallIdsRepaired]?: 
  * assistant turn of the run rather than resetting per message. Each run gets a
  * fresh loop context, so minted ids use the process-unique `mintToolCallId`.
  */
-const dispatchedToolCallIdsByContext = new WeakMap<AgentContext, Set<string>>();
+const dispatchedToolCallIdsByContext = new WeakMap<AgentContext, { ids: Set<string>; indexedHistory: boolean }>();
 
-function toolCallIdsDispatchedUnder(context: AgentContext): Set<string> {
+function toolCallIdsDispatchedUnder(context: AgentContext, includeHistory = false): Set<string> {
 	let dispatched = dispatchedToolCallIdsByContext.get(context);
 	if (!dispatched) {
-		dispatched = new Set();
+		dispatched = { ids: new Set(), indexedHistory: false };
 		dispatchedToolCallIdsByContext.set(context, dispatched);
 	}
-	return dispatched;
+	// Only reporting adapters need to reserve response-local ids against prior
+	// prompts. Read paired results once, not the live partial of this response.
+	if (includeHistory && !dispatched.indexedHistory) {
+		for (const message of context.messages) {
+			if (message.role === "toolResult") dispatched.ids.add(message.toolCallId);
+		}
+		dispatched.indexedHistory = true;
+	}
+	return dispatched.ids;
+}
+
+function claimProviderToolCallId(context: AgentContext, id: string): string {
+	const ids = toolCallIdsDispatchedUnder(context, true);
+	while (ids.has(id)) id = mintToolCallId();
+	ids.add(id);
+	return id;
 }
 
 function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatchedIds: Set<string>): void {
@@ -3406,7 +3464,7 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
 	const seen = new Set<string>();
 	for (const block of content) {
 		if (block.type !== "toolCall") continue;
-		if ((block as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
+		if (isCursorExecResolved(block)) {
 			if (block.id?.trim()) dispatchedIds.add(block.id);
 			continue;
 		}
@@ -3461,7 +3519,7 @@ async function prepareToolCallDispatch(
 	const prepared = new Map<string, PreparedToolCall>();
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
-		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (isCursorExecResolved(toolCall)) continue;
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`recal`, a mis-separated MCP name)
 		// that providers reject when replayed as a function-call name.
@@ -3581,7 +3639,7 @@ function speculativeFinalCalls(
 ): Map<string, AgentToolCall> {
 	const calls = new Map<string, AgentToolCall>();
 	for (const content of assistantMessage.content) {
-		if (content.type !== "toolCall" || (content as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
+		if (content.type !== "toolCall" || isCursorExecResolved(content)) {
 			continue;
 		}
 		const prepared = preparedDispatch.get(content.id);
@@ -3643,8 +3701,7 @@ async function executeToolCalls(
 	// deciding to invoke `executeToolCalls`, but skip them here too so the
 	// guarantee lives with the code that would re-run the tool.
 	const toolCalls = assistantMessage.content.filter(
-		(c): c is ToolCallContent =>
-			c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+		(c): c is ToolCallContent => c.type === "toolCall" && !isCursorExecResolved(c),
 	);
 	const emittedToolResults: ToolResultMessage[] = [];
 	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));

@@ -8,6 +8,7 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	joinAdditionalContext,
+	providerToolEndEvent,
 	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
@@ -795,13 +796,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 
 	/** Ends the live card of a native StrReplace or Write the server completed without writing. */
 	editSettled(result: ToolResultMessage): void {
-		this.options.emitEvent?.({
-			type: "tool_execution_end",
-			toolCallId: result.toolCallId,
-			toolName: "edit",
-			result: { content: sanitizedContent(result.content), details: result.details },
-			isError: result.isError,
-		});
+		this.options.emitEvent?.(providerToolEndEvent(result));
 	}
 
 	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {

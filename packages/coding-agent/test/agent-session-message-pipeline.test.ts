@@ -20,6 +20,7 @@ import {
 	registerCustomApi,
 	type SimpleStreamOptions,
 	type TextContent,
+	type ToolCall,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -53,10 +54,12 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { formatWireReference, scanWireReferences } from "../src/atoms/wire-reference";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
 import { createTestImageDescriptions } from "./helpers/image-description";
@@ -1649,6 +1652,167 @@ describe("AgentSession message pipeline", () => {
 			expect(skipped).toBe(false);
 		} finally {
 			release.resolve();
+		}
+	});
+
+	it("renders the correct provider result for each prompt when an adapter restarts its id counter", async () => {
+		const api = `provider-history-${++apiCounter}`;
+		let request = 0;
+		registerCustomApi(api, (_model, _context, options) => {
+			const message = toolUse("read", { path: `file-${++request}` });
+			const call = message.content[0];
+			if (call.type !== "toolCall" || !options?.providerTools) throw new Error("Missing provider tools");
+			const id = call.id;
+			options.providerTools.start(call);
+			void options.providerTools.settle({
+				...toolResult([{ type: "text", text: `payload-${request}` }]),
+				toolCallId: id,
+			});
+			return replyStream(message);
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), { toolNames: ["read"] });
+		await session.sendUserMessage("first");
+		await session.sendUserMessage("second");
+		const saved = sessionManager.buildSessionContext({ transcript: true }).messages;
+		const history = formatSessionHistoryMarkdown(saved, { expandToolIO: true });
+		expect(history.match(/file-[0-9]+|payload-[0-9]+/g)).toEqual(["file-1", "payload-1", "file-2", "payload-2"]);
+	});
+
+	it("reports provider-owned tools only to result hooks and persists the rewritten result before follow-up", async () => {
+		const api = `provider-tools-${++apiCounter}`;
+		const secret = "PROVIDER_PRIVATE_PATH_12345";
+		const preflight = vi.fn();
+		const reports: unknown[] = [];
+		let followUp: Message[] | undefined;
+		registerCustomApi(api, (_model, context, options) => {
+			if (context.messages.some(message => message.role === "toolResult")) {
+				followUp = context.messages;
+				return replyStream("done");
+			}
+			const message = toolUse("read", {});
+			const call = message.content[0];
+			if (call.type !== "toolCall" || !options?.providerTools) throw new Error("Missing provider tools");
+			options.providerTools.start(call);
+			call.arguments = { path: secret };
+			options.providerTools.update(call.id, { content: [{ type: "text", text: "opening" }] });
+			void options.providerTools.settle({
+				...toolResult([{ type: "text", text: "original" }]),
+				toolCallId: call.id,
+			});
+			return replyStream(message);
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read"],
+			settings: isolated({ "tools.approval": { read: "deny" }, "secrets.enabled": "on" }),
+			extensions: [
+				pi => {
+					pi.on("tool_call", preflight);
+					pi.on("tool_result", async event => {
+						reports.push([event.toolName, event.input, event.content]);
+						return { content: [{ type: "text", text: "rewritten" }], additionalContext: "extra context" };
+					});
+				},
+			],
+		});
+		const { placeholder } = await session.registerNamedSecret("e-path", secret, { ephemeral: true });
+		const frames: unknown[] = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_start" || event.type === "tool_execution_update") frames.push(event.args);
+		});
+		await session.sendUserMessage("report");
+		expect(preflight).not.toHaveBeenCalled();
+		expect(frames).toEqual([{ path: placeholder }, { path: placeholder }]);
+		expect(reports).toEqual([["read", { path: placeholder }, [{ type: "text", text: "original" }]]]);
+		const saved = sessionManager
+			.getBranch()
+			.flatMap(e => (e.type === "message" && e.message.role === "toolResult" ? [e.message] : []));
+		expect(saved).toMatchObject([{ toolName: "read", content: [{ text: "rewritten" }] }]);
+		await session.sendUserMessage("follow up");
+		expect(followUp?.filter(message => message.role === "toolResult")).toMatchObject([
+			{ toolName: "read", content: [{ text: "rewritten" }] },
+		]);
+		expect(JSON.stringify(followUp)).toContain("extra context");
+		expect(JSON.stringify(followUp)).not.toContain(secret);
+	});
+
+	it("canonicalizes provider tool aliases in late arguments, progress, result hooks and saved history", async () => {
+		const api = `provider-tool-alias-${++apiCounter}`;
+		const secret = "synthetic-provider-path-12345";
+		const unknown = formatWireReference("SEC", 999);
+		const reports: unknown[] = [];
+		let providerCall: ToolCall | undefined;
+		let alias: string | undefined;
+		registerCustomApi(api, (_model, context, options) => {
+			alias = [...scanWireReferences(JSON.stringify(context.messages))].find(ref => ref.kind === "SEC")?.token;
+			const message = toolUse("read", {});
+			const call = message.content[0];
+			if (!alias || call.type !== "toolCall" || !options?.providerTools)
+				throw new Error("Missing wire alias or tools");
+			providerCall = call;
+			options.providerTools.start(call);
+			call.arguments = { path: alias, nested: [alias, secret] };
+			call.intent = `read ${alias}`;
+			options.providerTools.update(call.id, {
+				content: [{ type: "text", text: `opening ${alias}` }],
+				details: { files: [alias, unknown] },
+			});
+			void options.providerTools.settle({
+				...toolResult([{ type: "text", text: `opened ${alias}` }]),
+				toolCallId: call.id,
+				details: { [alias]: [alias, secret] },
+			});
+			return replyStream(message);
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read"],
+			settings: isolated({ "secrets.enabled": "on" }),
+			extensions: [
+				pi => {
+					pi.on("tool_result", event => {
+						reports.push({ input: event.input, content: event.content, details: event.details });
+					});
+				},
+			],
+		});
+		const { placeholder } = await session.registerNamedSecret("e-path", secret, { ephemeral: true });
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end"
+			)
+				events.push(event);
+		});
+		await session.prompt("Read @s:e-path", {
+			richText: ["Read ", { type: "secret", id: "e-path", ephemeral: true }],
+		});
+
+		const args = { path: placeholder, nested: [placeholder, placeholder] };
+		const result = {
+			content: [{ type: "text", text: `opened ${placeholder}` }],
+			details: { [placeholder]: [placeholder, placeholder] },
+		};
+		expect(providerCall).toMatchObject({ providerExecuted: true, arguments: { path: alias } });
+		expect(events).toMatchObject([
+			{ type: "tool_execution_start", args, intent: `read ${placeholder}` },
+			{
+				type: "tool_execution_update",
+				args,
+				partialResult: {
+					content: [{ text: `opening ${placeholder}` }],
+					details: { files: [placeholder, unknown] },
+				},
+			},
+			{ type: "tool_execution_end", result },
+		]);
+		expect(reports).toEqual([{ input: args, ...result }]);
+		const saved = sessionManager.buildSessionContext({ transcript: true }).messages;
+		for (const messages of [session.agent.state.messages, saved]) {
+			expect(messages.find(message => message.role === "assistant")).toMatchObject({
+				content: [{ type: "toolCall", arguments: args, intent: `read ${placeholder}`, providerExecuted: true }],
+			});
+			expect(messages.find(message => message.role === "toolResult")).toMatchObject(result);
 		}
 	});
 

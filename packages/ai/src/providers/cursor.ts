@@ -72,7 +72,6 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import {
-	type CursorExecResolvedCarrier,
 	clearStreamingPartialJson,
 	isCursorExecResolved,
 	kCursorExecResolved,
@@ -81,6 +80,7 @@ import {
 	kStreamingEnvelopeId,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markProviderExecuted,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -1947,10 +1947,6 @@ export interface BlockState {
 	holdExternalCall?: (execMsg: proto.ExecServerMessage, call: CursorMcpCall) => void;
 }
 
-function markCursorExecResolved(block: CursorExecResolvedCarrier): void {
-	block[kCursorExecResolved] = true;
-}
-
 export interface UsageState {
 	sawTokenDelta: boolean;
 }
@@ -2982,7 +2978,7 @@ async function runMcpExec(
 		if (unheld) streamHeldExternalCall(output, stream, state, unheld, mcpCall.args);
 		const existingBlock = output.content.find(block => block.type === "toolCall" && block.id === mcpCall.toolCallId);
 		if (existingBlock) {
-			if (!externalHandoff) markCursorExecResolved(existingBlock);
+			if (!externalHandoff) markProviderExecuted(existingBlock);
 		} else {
 			synthesizeCursorExecToolCall(
 				output,

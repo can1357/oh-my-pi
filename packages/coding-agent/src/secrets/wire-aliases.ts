@@ -1,4 +1,5 @@
-import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, ProviderTools } from "@oh-my-pi/pi-ai";
+import { markProviderExecuted } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	formatWireReference,
@@ -6,6 +7,7 @@ import {
 	isReservedWireReferenceBase,
 	scanWireReferences,
 } from "../atoms/wire-reference";
+import { transformToolResultText } from "./message-transform";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { PLACEHOLDER_RE, placeholderWithoutFriendlyName } from "./placeholder";
 import { mapJsonStrings } from "./placeholder-scan";
@@ -64,6 +66,31 @@ export class SecretWireRequest {
 	/** A registered stream receives Context, rather than a built-in serialized payload. */
 	projectContext(context: Context): Context {
 		return this.#project(context, mapContext, this.#eligible);
+	}
+
+	/** Provider-owned tools report outside the assistant stream, but share its wire vocabulary. */
+	projectProviderTools(tools: ProviderTools): ProviderTools {
+		if (!this.#eligible.size) return tools;
+		const { canonicalize } = this;
+		return {
+			start(call) {
+				// The provider streams the original block. The reporter snapshots a live
+				// view: arguments can be replaced or filled in place right up to settle.
+				markProviderExecuted(call);
+				tools.start({
+					...call,
+					get arguments() {
+						return mapJsonStrings(call.arguments as JsonValue, canonicalize) as Record<string, unknown>;
+					},
+					get intent() {
+						return call.intent === undefined ? undefined : canonicalize(call.intent);
+					},
+				});
+			},
+			update: (id, partial) =>
+				tools.update(id, this.#sent.size ? transformToolResultText(partial, canonicalize) : partial),
+			settle: result => tools.settle(this.#sent.size ? transformToolResultText(result, canonicalize) : result),
+		};
 	}
 
 	/** Bind only supported prompt fields surviving conversion AND the extension payload hook. */

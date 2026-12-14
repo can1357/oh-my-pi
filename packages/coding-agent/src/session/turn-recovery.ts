@@ -23,6 +23,7 @@ import type {
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -294,7 +295,11 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	if (anchor.stopReason !== "toolUse" && anchor.stopReason !== "stop") return undefined;
 	const callIds = new Set<string>();
 	for (const block of anchor.content) {
-		if (block.type === "toolCall") callIds.add(block.id);
+		if (block.type !== "toolCall") continue;
+		// Replay strips the whole batch. A failed provider call still belongs to
+		// its provider; leave both its result and its local siblings in history.
+		if (isCursorExecResolved(block)) return undefined;
+		callIds.add(block.id);
 	}
 	if (end - start !== callIds.size) return undefined;
 	for (let i = start; i < end; i++) {

@@ -99,6 +99,7 @@ const OPTION_TIERS = {
 	onProviderRetry: "server",
 	stallSignal: "server",
 	execHandlers: "server",
+	providerTools: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",
 	cursorExternalToolExecutor: "server",

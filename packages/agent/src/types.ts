@@ -13,6 +13,7 @@ import type {
 	Static,
 	streamSimple,
 	Tool,
+	ToolCall,
 	ToolCallProviderMetadata,
 	ToolChoice,
 	ToolEffect,
@@ -279,6 +280,8 @@ export interface AgentToolCallingOptions {
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
+	/** Host sink for a provider-owned call. Reserve its result before awaiting any rewrite. */
+	onProviderToolResult?: (result: ToolResultMessage, call: ToolCall) => Promise<ToolResultMessage>;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Message, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type { Message, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
 	type MockContent,
@@ -271,6 +271,42 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		).toBe(true);
 		expect(hasToolResult(nextTurn, "rewind")).toBe(false);
 		expect(hasToolResult(session.sessionManager.buildSessionContext().messages, "task")).toBe(true);
+	});
+
+	it("reparents a provider-owned sibling and its result once on rewind", async () => {
+		const task: ToolCall = { type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } };
+		const { session, mock, reload } = await createHarness([
+			checkpoint("checkpoint"),
+			async (_context, options) => {
+				options?.providerTools?.start(task);
+				await options?.providerTools?.settle({
+					role: "toolResult",
+					toolCallId: task.id,
+					toolName: task.name,
+					isError: false,
+					content: [{ type: "text", text: "provider reply" }],
+					timestamp: Date.now(),
+				});
+				return siblingTurn("complete");
+			},
+			DONE,
+		]);
+		await session.prompt("investigate");
+		for (const messages of [mock.calls[2].context.messages, (await reload()).agent.state.messages]) {
+			expect(messages.filter(message => message.role === "toolResult")).toMatchObject([
+				{ toolCallId: "checkpoint" },
+				{ toolCallId: task.id, content: [{ text: "provider reply" }] },
+			]);
+			expect(
+				messages.some(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(
+							block => block.type === "toolCall" && block.id === task.id && block.providerExecuted,
+						),
+				),
+			).toBe(true);
+		}
 	});
 
 	it("records the prompt a rewound sibling reply was produced under on the rewind branch", async () => {

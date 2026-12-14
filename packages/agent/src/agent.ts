@@ -20,6 +20,7 @@ import {
 	type TextContent,
 	type ThinkingBudgets,
 	type Tool,
+	type ToolCall,
 	type ToolChoice,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
@@ -45,6 +46,7 @@ import {
 } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
+import { pairProviderCalls } from "./provider-tools";
 import { filterProviderReplayMessages } from "./replay-policy";
 import { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { SentToolDefinitions } from "./sent-tool-definitions";
@@ -304,6 +306,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * hit this hook.
 	 */
 	cursorOnToolResult?: CursorToolResultHandler;
+	/** Rewrite a sanitized provider report before it reaches the live card, transcript and follow-up. */
+	onProviderToolResult?: AgentLoopConfig["onProviderToolResult"];
 
 	/** Current working directory used by local tool execution. */
 	cwd?: string;
@@ -363,7 +367,8 @@ export interface AgentContinueOptions {
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
-	toolResult: ToolResultMessage;
+	toolResult: ToolResultWithAdditionalContext;
+	providerCall?: ToolCall;
 	/**
 	 * Set while an async `cursorOnToolResult` transformer is still running for
 	 * this entry, and cleared once it settles. The drain awaits it so a
@@ -467,6 +472,7 @@ export class Agent {
 	#loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	#getCursorTools?: () => AgentTool[];
 	#cursorOnToolResult?: CursorToolResultHandler;
+	#onProviderToolResult?: AgentOptions["onProviderToolResult"];
 	#cwd?: string;
 	#cwdResolver?: () => string | undefined;
 
@@ -601,6 +607,7 @@ export class Agent {
 		}
 		this.#getCursorTools = opts.getCursorTools;
 		this.#cursorOnToolResult = opts.cursorOnToolResult;
+		this.#onProviderToolResult = opts.onProviderToolResult;
 		this.#cwd = opts.cwd;
 		this.#cwdResolver = opts.cwdResolver;
 		this.#kimiApiFormat = opts.kimiApiFormat;
@@ -2011,18 +2018,9 @@ export class Agent {
 			standbyTools: this.#standbyTools,
 		};
 
-		// Installed unconditionally. Both `cursorExecHandlers` and
-		// `cursorOnToolResult` are optional, but the Cursor provider resolves
-		// native todo calls server-side and synthesizes exec blocks regardless,
-		// marking both `kCursorExecResolved` — `agent-loop.ts` then emits no
-		// placeholder result for them. The provider always offers a paired result
-		// for those blocks (its todo fallback, and every `resolveExecHandler`
-		// exit including the no-handler one), but only through this sink: without
-		// it the result is dropped on the floor, the assistant block is left
-		// unpaired, and `buildSessionContext` strips the whole interaction on
-		// replay. A non-Cursor provider never calls this, so the closure costs
-		// nothing.
-		const cursorOnToolResult = async (message: ToolResultMessage) => {
+		// Provider-owned calls are skipped by dispatch even when the host supplied no
+		// transformer. Always install the sink or replay will strip their unpaired blocks.
+		const bufferToolResult = async (message: ToolResultWithAdditionalContext, call?: ToolCall) => {
 			// Cursor executes tools server-side during streaming. We buffer each
 			// toolResult and emit them right after the assistant message closes
 			// (see `#emitCursorSplitAssistantMessage`), so replay receives
@@ -2047,22 +2045,25 @@ export class Agent {
 			// the same id (issue #15749).
 			const entry: CursorToolResultEntry = {
 				toolResult: message,
-				additionalContext: (message as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT],
+				providerCall: call,
+				additionalContext: message[TOOL_RESULT_ADDITIONAL_CONTEXT],
 			};
 			const superseded = this.#cursorToolResultBuffer.findIndex(
 				({ toolResult }) => toolResult.toolCallId === message.toolCallId,
 			);
 			if (superseded >= 0) this.#cursorToolResultBuffer.splice(superseded, 1);
 			this.#cursorToolResultBuffer.push(entry);
-			const transform = this.#cursorOnToolResult;
-			if (transform) {
+			if (call ? this.#onProviderToolResult : this.#cursorOnToolResult) {
 				const pending = (async () => {
 					let updated = message;
 					try {
-						updated = (await transform(message)) ?? message;
+						const change = call
+							? await this.#onProviderToolResult?.(message, call)
+							: await this.#cursorOnToolResult?.(message);
+						if (change) updated = change;
 					} catch (error) {
 						const text = error instanceof Error ? error.message : String(error);
-						logger.warn("agent: cursor tool result transform failed", {
+						logger.warn("agent: provider tool result transform failed", {
 							error: this.#sanitizeToolText?.(text) ?? text,
 						});
 					}
@@ -2071,6 +2072,7 @@ export class Agent {
 						this.#transformToolResult,
 						this.#sanitizeToolText,
 					);
+					entry.additionalContext = entry.toolResult[TOOL_RESULT_ADDITIONAL_CONTEXT] ?? entry.additionalContext;
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2154,7 +2156,8 @@ export class Agent {
 					: undefined,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			loadCursorExecHandlers: this.#loadCursorExecHandlers,
-			cursorOnToolResult,
+			cursorOnToolResult: bufferToolResult,
+			onProviderToolResult: bufferToolResult,
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
@@ -2409,7 +2412,8 @@ export class Agent {
 							timestamp: Date.now(),
 						};
 
-			if (shouldEmitVisibleError) {
+			if (shouldEmitVisibleError || bufferedCursorResults.length) {
+				pairProviderCalls(errorMsg, this.#cursorToolResultBuffer);
 				if (!turnOpen) {
 					this.#emit({ type: "turn_start" });
 					turnOpen = true;

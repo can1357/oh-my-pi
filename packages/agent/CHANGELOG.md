@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agent streams can show provider-executed tools and keep their results on follow-up turns without executing them locally ([#22822](https://github.com/can1357/oh-my-pi/pull/22822) by [@b1scoito](https://github.com/b1scoito)).
+
 ### Fixed
 
 - Append-only context syncing now compares messages and prefix snapshots directly instead of relying on 32-bit digests, preventing hash collisions from reusing stale request content ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).

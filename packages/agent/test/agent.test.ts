@@ -815,6 +815,290 @@ describe("Agent", () => {
 		});
 	});
 
+	it("keeps provider ownership through assistant rewrites and dispatches only the local sibling", async () => {
+		const ran: string[] = [];
+		const preflight: string[] = [];
+		const remote = toolCall("remote", "echo", { value: "remote" });
+		const local = toolCall("local", "echo", { value: "local" });
+		let turn = 0;
+		const agent = scriptedAgent(
+			(stream, options) => {
+				if (++turn > 1) return finish(stream, createAssistantMessage([{ type: "text", text: "done" }]));
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Expected provider tool support");
+				tools.start(remote);
+				tools.update(remote.id, { content: [{ type: "text", text: "working" }] });
+				void tools.settle(resultFor(remote, "remote result"));
+				void tools.settle(resultFor(remote, "duplicate"));
+				tools.update(remote.id, { content: [{ type: "text", text: "late update" }] });
+				finish(stream, createAssistantMessage([remote, local]));
+			},
+			{
+				initialState: { model: baseModel, tools: [valueTool("echo", value => ran.push(value))] },
+				transformAssistantMessage: message => {
+					message.content = message.content.map(block =>
+						block.type === "toolCall"
+							? { type: block.type, id: block.id, name: block.name, arguments: block.arguments }
+							: block,
+					);
+				},
+				beforeToolCall: ({ toolCall }) => {
+					preflight.push(toolCall.id);
+					return undefined;
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		expect(preflight).toEqual(["local"]);
+		expect(ran).toEqual(["local"]);
+		expect(events.find(event => event.type === "turn_end")?.toolResults).toEqual(toolResults(agent));
+		expect(events.filter(event => event.type === "message_end" && event.message.role === "toolResult")).toHaveLength(
+			2,
+		);
+		const start = events.findIndex(event => event.type === "message_start" && event.message.role === "assistant");
+		expect(start).toBeGreaterThanOrEqual(0);
+		expect(events.findIndex(event => event.type === "tool_execution_start")).toBeGreaterThan(start);
+		expect(events.filter(event => "toolCallId" in event && event.toolCallId === remote.id)).toMatchObject([
+			{ type: "tool_execution_start", toolName: "echo", args: { value: "remote" } },
+			{ type: "tool_execution_update", toolName: "echo", partialResult: { content: [{ text: "working" }] } },
+			{ type: "tool_execution_end", toolName: "echo", result: { content: [{ text: "remote result" }] } },
+		]);
+		expect(toolResults(agent)).toMatchObject([
+			{ toolCallId: remote.id, content: [{ text: "remote result" }] },
+			{ toolCallId: local.id, content: [{ text: "echo:local" }] },
+		]);
+	});
+
+	it("pairs reused provider ids across responses without merging cards or changing adapter ids", async () => {
+		const hooks: string[][] = [];
+		const executed: string[] = [];
+		let turn = 0;
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Missing provider tools");
+				const value = ++turn === 1 ? "first" : "second";
+				const call = toolCall("same", "read", { path: value });
+				tools.start(call);
+				const local = toolCall("local", "echo", { value: "next" });
+				const partial = createAssistantMessage(turn === 1 ? [call, local] : [call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				stream.push({ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+				tools.update("same", { content: [{ type: "text", text: `progress ${value}` }] });
+				void tools.settle(resultFor(call, value));
+				stream.push({ type: "done", reason: "stop", message: partial });
+			},
+			{
+				initialState: { model: baseModel, tools: [valueTool("echo", value => executed.push(value))] },
+				onProviderToolResult: async (result, call) => {
+					hooks.push([result.toolCallId, call.id]);
+					return result;
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		expect(executed).toEqual(["next"]);
+		const ids = toolResults(agent)
+			.filter(result => result.toolName === "read")
+			.map(result => result.toolCallId);
+		expect(new Set(ids).size).toBe(2);
+		expect(hooks).toEqual(ids.map(id => [id, id]));
+		const live = events.filter(event => "toolName" in event && event.toolName === "read");
+		expect(live).toMatchObject(
+			ids.flatMap((toolCallId, index) => {
+				const value = index === 0 ? "first" : "second";
+				return [
+					{ type: "tool_execution_start", toolCallId, args: { path: value } },
+					{
+						type: "tool_execution_update",
+						toolCallId,
+						partialResult: { content: [{ text: `progress ${value}` }] },
+					},
+					{ type: "tool_execution_end", toolCallId, result: { content: [{ text: value }] } },
+				];
+			}),
+		);
+		for (const event of events) {
+			if (event.type !== "message_start" && event.type !== "message_update" && event.type !== "message_end")
+				continue;
+			if (event.message.role !== "assistant") continue;
+			const block = event.message.content[0];
+			if (block?.type !== "toolCall" || block.name !== "read") continue;
+			expect(block.id).toBe(ids[block.arguments.path === "first" ? 0 : 1]);
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+				expect(event.assistantMessageEvent.toolCall.id).toBe(block.id);
+			}
+		}
+	});
+
+	it("pairs an unfinished provider call with an unknown outcome and ignores late results", async () => {
+		const call = toolCall("lost", "remote", {});
+		let channel: SimpleStreamOptions["providerTools"];
+		const agent = scriptedAgent((stream, options) => {
+			channel = options?.providerTools;
+			channel?.start(call);
+			finish(stream, createAssistantMessage([call]));
+		});
+		await agent.prompt("trigger");
+		await channel?.settle(resultFor(call, "too late"));
+		expect(toolResults(agent)).toMatchObject([
+			{ toolCallId: call.id, isError: true, content: [{ text: expect.stringContaining("without reporting") }] },
+		]);
+		expect(agent.state.pendingToolCalls.size).toBe(0);
+	});
+
+	it.each(["abort", "throw", "missing"] as const)(
+		"drains the pending provider rewrite before %s ends the turn",
+		async ending => {
+			const call = toolCall("pending", "remote", {});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const agent = scriptedAgent(
+				(stream, options) => {
+					const partial = createAssistantMessage([call]);
+					options?.providerTools?.start(call);
+					stream.push({ type: "start", partial });
+					stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+					if (ending !== "missing") void options?.providerTools?.settle(resultFor(call, "original"));
+					if (ending === "throw") stream.fail(new Error("disconnected"));
+				},
+				{
+					onProviderToolResult: async result => {
+						entered.resolve();
+						await release.promise;
+						return resultFor(call, "rewritten", result.isError);
+					},
+				},
+			);
+			const events = record(agent);
+			agent.subscribe(event => {
+				if (event.type === "tool_execution_start") started.resolve();
+			});
+			const run = agent.prompt("trigger");
+			await started.promise;
+			if (ending !== "throw") agent.abort();
+			await entered.promise;
+			await Bun.sleep(0);
+			expect(events.some(event => event.type === "agent_end")).toBe(false);
+			release.resolve();
+			await run;
+			const ends = events.filter(event => event.type === "tool_execution_end");
+			expect(ends).toMatchObject([{ toolCallId: call.id, result: { content: [{ text: "rewritten" }] } }]);
+			const end = events.indexOf(ends[0]);
+			expect(
+				events.findIndex(event => event.type === "message_end" && event.message.role === "assistant"),
+			).toBeGreaterThan(end);
+			expect(events.findIndex(event => event.type === "agent_end")).toBeGreaterThan(end);
+			expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, content: [{ text: "rewritten" }] }]);
+		},
+	);
+
+	it.each(["partial", "empty", "throw"] as const)(
+		"pairs the missing outcome after a mid-call %s failure",
+		async ending => {
+			const call = toolCall("incomplete", "remote", { value: "partial" });
+			const agent = scriptedAgent((stream, options) => {
+				options?.providerTools?.start(call);
+				const partial = createAssistantMessage([call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				if (ending === "throw") return stream.fail(new Error("disconnected"));
+				const error = createAssistantMessage(ending === "empty" ? [] : [call], "error");
+				stream.push({ type: "error", reason: "error", error });
+			});
+			const { events } = await promptRecorded(agent);
+			const turn = events.find(event => event.type === "turn_end");
+			expect(turn?.message).toMatchObject({ content: [{ id: call.id, providerExecuted: true }] });
+			expect(turn?.toolResults).toMatchObject([{ toolCallId: call.id, isError: true }]);
+			expect(agent.state.messages.slice(-2)).toMatchObject([
+				{ role: "assistant", content: [{ id: call.id, providerExecuted: true }] },
+				{ role: "toolResult", toolCallId: call.id, isError: true },
+			]);
+		},
+	);
+
+	it("projects progressive provider arguments at reveal, update and settlement without aliasing", async () => {
+		const call = toolCall("progressive", "read", {});
+		const nested = { path: "private-value" };
+		const inputs: unknown[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Missing provider tools");
+				tools.start(call);
+				tools.update(call.id, { content: [] });
+				call.arguments = { nested };
+				const partial = createAssistantMessage([call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+				agent.subscribe(event => {
+					if (event.type !== "tool_execution_start") return;
+					nested.path = "safe";
+					tools.update(call.id, { content: [] });
+					nested.path = "private-value";
+					void tools.settle(resultFor(call, "ok"));
+					stream.push({ type: "done", reason: "stop", message: partial });
+				});
+			},
+			{
+				transformToolCallArguments: args =>
+					nested.path === "private-value" && args.nested ? { nested: { path: "masked" } } : args,
+				onProviderToolResult: async (result, block) => {
+					inputs.push(block.arguments);
+					return result;
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		const masked = { nested: { path: "masked" } };
+		const frames = events.flatMap(event =>
+			event.type === "tool_execution_start" || event.type === "tool_execution_update" ? [event.args] : [],
+		);
+		expect(frames).toEqual([masked, masked, { nested: { path: "safe" } }]);
+		expect(inputs).toEqual([masked]);
+		expect(events.find(event => event.type === "turn_end")?.toolResults).toEqual([
+			expect.objectContaining({ toolCallId: call.id }),
+		]);
+	});
+
+	it("sanitizes provider progress and final results before they reach listeners and follow-ups", async () => {
+		const call = toolCall("report", "read", { path: "private-value" });
+		const seen: string[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Expected provider tool support");
+				tools.start(call);
+				tools.update(call.id, { content: [{ type: "text", text: "private-value" }] });
+				void tools.settle(resultFor(call, "private-value", true));
+				finish(stream, createAssistantMessage([call]));
+			},
+			{
+				transformToolCallArguments: () => ({ path: "masked" }),
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: block.text.replaceAll("private-value", "masked") } : block,
+					),
+				}),
+				onProviderToolResult: async (result, block) => {
+					seen.push(JSON.stringify([block.arguments, result.content]));
+					return resultFor(block, "rewritten private-value", result.isError);
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		expect(seen).toEqual([JSON.stringify([{ path: "masked" }, [{ type: "text", text: "masked" }]])]);
+		const live = events.filter(event => event.type.startsWith("tool_execution_"));
+		expect(JSON.stringify(live)).not.toContain("private-value");
+		expect(live.at(-1)).toMatchObject({ isError: true, result: { content: [{ text: "rewritten masked" }] } });
+		expect(toolResults(agent)).toMatchObject([{ isError: true, content: [{ text: "rewritten masked" }] }]);
+	});
+
 	it.each<{
 		label: string;
 		call: ToolCall;
