@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-## [19.6.1] - 2026-12-14
-
 ### Fixed
 
 - Fixed abandoned Antigravity CLI tool turns keeping a background process, its tool listener and a session entry alive indefinitely; an idle host now shuts down and a later tool result replays the conversation ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat))
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
 - Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
 
 ## [19.6.0] - 2026-12-12
