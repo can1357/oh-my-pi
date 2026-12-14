@@ -121,6 +121,8 @@ export interface ShapeInput {
 		firstLine: number;
 		/** The agent asked for this range (`path:A-B`): a source range it chose. */
 		selected: boolean;
+		/** `path` was irreversibly redacted (replace-mode secret) and cannot be reopened; cuts fall back to a saved copy. */
+		unreopenable?: boolean;
 	};
 	/**
 	 * `bash` shaped from its whole spill: that spill's URL. It numbers the text's lines as cuts name them, so a

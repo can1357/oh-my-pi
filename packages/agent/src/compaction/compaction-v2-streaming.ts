@@ -9,6 +9,7 @@
 
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { redactSensitiveCredentials } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -233,7 +234,12 @@ export function buildCompactionV2Request(
 		retainedUserItems?: unknown[];
 	},
 ): CompactionV2Request {
-	const body: OpenAICodexCompactionBody = { ...turnBody };
+	const body: OpenAICodexCompactionBody = {
+		...turnBody,
+		...(typeof turnBody.instructions === "string"
+			? { instructions: redactSensitiveCredentials(turnBody.instructions) }
+			: {}),
+	};
 	if (compactionUsesResponsesLite(model)) {
 		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
 		body.reasoning = { ...reasoning, context: "all_turns" };
@@ -288,6 +294,7 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		maskError?: (message: string) => string;
 	},
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
@@ -332,6 +339,7 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				maskError: options?.maskError,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -341,7 +349,7 @@ export async function requestCompactionV2Streaming(
 				lastError = error;
 				const backoffMs = 2 ** attempt * 1000;
 				logger.warn(`V2 compaction attempt ${attempt + 1} failed, retrying in ${backoffMs}ms`, {
-					error: error.message,
+					error: redactSensitiveCredentials(options?.maskError ? options.maskError(error.message) : error.message),
 					model: model.id,
 				});
 				await retryWait(backoffMs, signal);
@@ -369,6 +377,7 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		maskError?: (message: string) => string;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -376,6 +385,9 @@ async function attemptCompactionV2Streaming(
 	// compaction must never persist a server-side response object.
 	const body: OpenAICodexCompactionBody = {
 		...request.body,
+		...(typeof request.body.instructions === "string"
+			? { instructions: redactSensitiveCredentials(request.body.instructions) }
+			: {}),
 		input: [...request.input, COMPACTION_TRIGGER_ITEM],
 		store: false,
 		stream: true,
@@ -413,11 +425,12 @@ async function attemptCompactionV2Streaming(
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
+		const rawErrorText = cause.captured.bodyText ?? "";
 		logger.warn("V2 remote compaction failed", {
 			endpoint,
 			status: response.status,
 			statusText: response.statusText,
-			errorText: cause.captured.bodyText ?? "",
+			errorText: redactSensitiveCredentials(options.maskError ? options.maskError(rawErrorText) : rawErrorText),
 		});
 		throw new AIError.ProviderHttpError(
 			`V2 remote compaction failed (${response.status} ${response.statusText})`,
