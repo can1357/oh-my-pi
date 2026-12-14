@@ -95,6 +95,13 @@ describe("style tokens", () => {
 		expect(dark.style("em", "a\nb")).toBe("\x1b[3ma\x1b[23m\n\x1b[3mb\x1b[23m");
 	});
 
+	it("keeps thinkingText em unchanged and adds SGR 2 for thinkingText em faint", () => {
+		expect(dark.style("thinkingText em", "x")).toBe("\x1b[38;2;162;168;180m\x1b[3mx\x1b[23m\x1b[39m");
+		expect(dark.style("thinkingText em faint", "x")).toBe(
+			"\x1b[38;2;162;168;180m\x1b[2m\x1b[3mx\x1b[23m\x1b[22m\x1b[39m",
+		);
+	});
+
 	it("puts the color outside the attributes and the background outermost", () => {
 		expect(dark.style("accent strong", "x")).toBe(`${dark.fgSgr("accent")}\x1b[1mx\x1b[22m\x1b[39m`);
 		expect(dark.style("strong accent em", "x")).toBe(

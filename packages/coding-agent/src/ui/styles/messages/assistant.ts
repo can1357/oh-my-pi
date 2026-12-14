@@ -40,6 +40,9 @@ import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { RichTextTermChip } from "../../../atoms";
+import { isSettingsInitialized, settings } from "../../../config/settings";
+import { cfgTuiThinkingFaint } from "../../../modes/settings";
+import { thinkingFaintApplies, thinkingStyleTokens } from "./thinking-faint";
 import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
@@ -134,7 +137,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
-		? "thinkingText em"
+		? thinkingStyleTokens(theme, isSettingsInitialized() && cfgTuiThinkingFaint.get(settings))
 		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
 	const schemes = thinking ? undefined : routedLinkSchemes();
 	const look = markdownLook();
@@ -188,7 +191,12 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 function pulseRow(cx: PaintContext, dots: { tokens: number; rate: number }): string {
 	const theme = cx.theme;
 	const frame = cx.reduceMotion ? 0 : Math.floor(cx.now() / PULSE_FRAME_MS) % PULSE_FRAMES.length;
-	let row = `${" ".repeat(terminalPaddingX())}${theme.fg("thinkingText", PULSE_FRAMES[frame]!)}${theme.fg("muted", " Thinking")}`;
+	const faint = thinkingFaintApplies(theme, isSettingsInitialized() && cfgTuiThinkingFaint.get(settings));
+	const glyph = faint
+		? theme.style("thinkingText faint", PULSE_FRAMES[frame]!)
+		: theme.fg("thinkingText", PULSE_FRAMES[frame]!);
+	const label = faint ? theme.style("muted faint", " Thinking") : theme.fg("muted", " Thinking");
+	let row = `${" ".repeat(terminalPaddingX())}${glyph}${label}`;
 	if (dots.rate >= 0.05) {
 		const rate = Math.min(SPEED_MAX, dots.rate);
 		if (dots.tokens > 0) row += theme.fg("dim", ` · ${formatNumber(dots.tokens)}`);

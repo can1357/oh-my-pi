@@ -569,6 +569,19 @@ export const cfgTuiColorfulMarkdown = register({
 	},
 });
 
+export const cfgTuiThinkingFaint = register({
+	id: "tui.thinkingFaint",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Faint Thinking Text",
+		description:
+			"Render thinking traces with the terminal's faint attribute (SGR 2) on dark themes, so they stay distinguishable from the answer text whatever the terminal's default foreground is",
+	},
+});
+
 export const cfgTuiRenderMermaid = register({
 	id: "tui.renderMermaid",
 	type: "boolean",
