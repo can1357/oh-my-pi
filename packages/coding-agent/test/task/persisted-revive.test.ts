@@ -444,23 +444,6 @@ describe("persisted subagent revival", () => {
 		expect(created.options?.sessionManager?.getCwd()).toBe(recorded);
 	});
 
-	it("revives a child of a tree /fork carried over to the live session where the root runs", async () => {
-		const recorded = makeTempDir();
-		const rootCwd = makeTempDir();
-		// The tree's transcripts stay under the session it came from; its records name the live session.
-		const origin = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "orig.jsonl"));
-		const sessionFile = await placeTranscript(
-			await createPersistedSession(recorded),
-			path.join(origin.slice(0, -6), "Child.jsonl"),
-		);
-		const ref = { ...createRef(sessionFile), history: { rootSessionId: "root-session" } };
-		const created = stubCreate();
-		await (
-			await reviverFor(rootCwd, ref)
-		)(ref);
-		expect(created.options?.sessionManager?.getCwd()).toBe(path.resolve(rootCwd));
-	});
-
 	it("reads the live root's transcript as the main session even when it carries a spawn contract", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
