@@ -1942,7 +1942,11 @@ export class EventController {
 			) {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
+				// The swap can append the card below the reply view mounted when the
+				// request went out, so keep that view below it (#22861).
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
+				this.#closeOpenWait();
+				this.#repositionPendingReply();
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
