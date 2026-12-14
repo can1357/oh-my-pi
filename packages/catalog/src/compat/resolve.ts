@@ -192,18 +192,17 @@ function applyWireAxes(compat: object, wire: Record<string, unknown>, api: Api):
 	}
 }
 /**
- * Preserves legacy per-key merge semantics for map-valued effort remaps: a
- * cascade-provided `reasoningEffortMap` is the detected base and sparse spec
- * overrides overlay it key by key (spec keys win, unseen keys survive).
+ * An advertised ladder replaces inherited effort omissions and aliases.
+ * Otherwise sparse overrides extend the cascade's effort map key by key.
  */
-function overlayEffortMapAxis(
-	compat: { reasoningEffortMap: Partial<Record<Effort, string>> },
+function overlayEffortPolicy(
+	compat: ResolvedOpenAISharedCompat,
 	axes: ResolvedAxes,
 	spec: Pick<ModelSpec, "advertisedReasoning" | "thinking"> & { compat?: OpenAICompat },
 ): void {
 	const specCompat = spec.compat;
 	if (spec.advertisedReasoning === "ladder") {
-		// The endpoint owns the entire vocabulary. Only explicit overrides may remap it further.
+		compat.omitReasoningEffort = specCompat?.omitReasoningEffort ?? false;
 		const advertised = spec.thinking?.effortMap;
 		const configured = specCompat?.reasoningEffortMap;
 		compat.reasoningEffortMap =
@@ -744,7 +743,7 @@ function resolveOpenAICompletionsPolicy(
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);
-	overlayEffortMapAxis(compat, axes, spec);
+	overlayEffortPolicy(compat, axes, spec);
 	if (spec.inputAuthoritative && spec.input.includes("image") && spec.compat?.stripImageInput === undefined) {
 		compat.stripImageInput = false;
 	}
@@ -894,7 +893,7 @@ function resolveOpenAIResponsesPolicy(
 	};
 	applyWireAxes(compat, axes.wire, api);
 	applyCompatOverrides(compat, spec.compat);
-	overlayEffortMapAxis(compat, axes, spec);
+	overlayEffortPolicy(compat, axes, spec);
 	if (spec.advertisedReasoning !== "ladder" && isXaiHost && "reasoningEffortMap" in axes.wire) {
 		// The rules carry the canonical first-party xAI effort map; re-assert it
 		// over stale spec/cache overrides and drop clamp keys the canonical map

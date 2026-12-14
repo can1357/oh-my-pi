@@ -9,6 +9,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { DEFAULT_MODEL_PER_PROVIDER, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { commandCodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
@@ -402,6 +403,20 @@ describe("Command Code provider support", () => {
 			role: "user",
 			content: [{ type: "image_url", image_url: { url: imageUrl } }],
 		});
+	});
+
+	test.each([false, true])("only explicit overrides suppress advertised Grok effort (offline: %s)", async offline => {
+		const id = "xai/grok-build-0.1";
+		const models = await resolveRoster([{ id, supported_reasoning_levels: ["low", "high"] }], offline);
+		const model = byId(models, id)!;
+		const { send, bodies } = captureBodies();
+		await send(model, { reasoning: Effort.Low });
+		await send(model, { reasoning: Effort.High });
+
+		const configured = toModelSpec(model);
+		configured.compat = { ...configured.compat, omitReasoningEffort: true };
+		await send(buildModel(configured), { reasoning: Effort.High });
+		expect(bodies.map(({ body }) => body.reasoning_effort)).toEqual(["low", "high", undefined]);
 	});
 
 	test("advertised aliases apply once and only to listed destinations on chat and Responses", async () => {
@@ -1045,9 +1060,10 @@ describe("Command Code provider support", () => {
 			"moonshotai/Kimi-K2.7-Code",
 			"moonshotai/Kimi-K2.5",
 			"Qwen/Qwen3.7-Max",
+			"xai/grok-build-0.1",
 			"claude-haiku-4-5-20251001",
 		]);
-		expect(models).toHaveLength(4);
+		expect(models).toHaveLength(5);
 		for (const model of models) {
 			expect(model.reasoning).toBe(false);
 			expect(model.thinking).toBeUndefined();
