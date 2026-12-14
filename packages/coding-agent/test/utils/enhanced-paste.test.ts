@@ -263,6 +263,38 @@ describe("EnhancedPasteController", () => {
 			expect(writes).toEqual([1, 2, 3, 4, 5].map(n => readFor(`omp-${n}`)));
 		});
 
+		it("gives up on a read that never answers even while passwordless paste events keep arriving", () => {
+			vi.useFakeTimers();
+			const { pasted, exchange } = harness({ readTimeoutMs: 40 });
+			listText(exchange, "pw1");
+			vi.advanceTimersByTime(30);
+			exchange("", [[textMime]]);
+			vi.advanceTimersByTime(30);
+			expect(pasted).toEqual(["status:Clipboard paste timed out"]);
+		});
+
+		it("still reads a later paste event with a password after the read ahead of it timed out", () => {
+			vi.useFakeTimers();
+			const { writes, exchange } = harness({ readTimeoutMs: 40 });
+			listText(exchange, "pw1");
+			exchange("", [[textMime]]);
+			listText(exchange, "pw3");
+			vi.advanceTimersByTime(41);
+			vi.advanceTimersByTime(41);
+			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw3")]);
+		});
+
+		it("still reads a later paste event with a password after an empty reply that ended the read ahead of it", () => {
+			const { controller, writes, pasted, exchange } = harness();
+			listText(exchange, "pw1");
+			exchange("", [[textMime]]);
+			listText(exchange, "pw3");
+			controller.handleInput(packet("type=read:status=OK"));
+			controller.handleInput(packet("type=read:status=DONE"));
+			expect(pasted).toEqual(["status:Clipboard paste was empty"]);
+			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw3")]);
+		});
+
 		it("reads a passwordless paste event ahead of a later one with a password, in arrival order", () => {
 			const { writes, exchange, reply } = harness();
 			listText(exchange, "pw1");
