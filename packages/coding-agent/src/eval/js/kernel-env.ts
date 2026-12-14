@@ -103,11 +103,14 @@ function publishStub(stubDir: string, stub: string, script: string): void {
 export function jsKernelEnv(base: Record<string, string>, options?: BunStubOptions): Record<string, string> {
 	// A nested omp can itself run under an interpreter preload. This worker
 	// installs its own per-cell tracker; it must not also report to the outer step.
-	if (base[TOUCH_SOCK_ENV] || base[TOUCH_ID_ENV]) {
+	// The output cap a nested omp inherited is the outer omp's, and this env is
+	// fixed at kernel start, so a cell's programs get no cap rather than a stale one.
+	if (base[TOUCH_SOCK_ENV] || base[TOUCH_ID_ENV] || base.OMP_OUTPUT_MAX_COLUMNS !== undefined) {
 		base = { ...base };
 		delete base[TOUCH_SOCK_ENV];
 		delete base[TOUCH_ID_ENV];
 		delete base[TOUCH_SYNC_ENV];
+		delete base.OMP_OUTPUT_MAX_COLUMNS;
 	}
 	const pathKey = resolvePathKey(base);
 	const current = base[pathKey];

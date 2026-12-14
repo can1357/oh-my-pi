@@ -683,7 +683,7 @@ omp cuts each line of command output it shows at `tools.outputMaxColumns` bytes.
 | ------------------------ | ------------------------------------------------------------------------------------------------------- |
 | `OMP_OUTPUT_MAX_COLUMNS` | `tools.outputMaxColumns` in whole bytes: a line up to this long is shown whole. `0` when the cap is off |
 
-It is set for `bash` tool calls (foreground, background, PTY, and `name`-launched services), eval `sh()`, user `!` commands, and `/loop` conditions. The value is read when each command starts, so a changed setting reaches the next command; a service keeps the value it started with. It is not set in an ACP client terminal, whose output omp does not cut per line, nor for programs a Python or JS eval cell starts itself (`subprocess`, `Bun.spawn`): a cell's environment is fixed when its kernel starts, so a JS cell's programs see whatever value omp itself was started with.
+It is set for `bash` tool calls (foreground, background, PTY, and `name`-launched services), eval `sh()`, user `!` commands, and `/loop` conditions. The value is read when each command starts, so a changed setting reaches the next command; a service keeps the value it started with. It is not set in an ACP client terminal, whose output omp does not cut per line, nor for programs a Python or JS eval cell starts itself (`subprocess`, `Bun.spawn`): a cell's environment is fixed when its kernel starts, so it carries no value.
 
 ---
 
