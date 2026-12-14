@@ -11,9 +11,11 @@ import {
 import {
 	defaultSupportedEffort,
 	GOOGLE_THINKING_BUDGETS,
+	isReasoningToggleOnly,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
+	requiresNativeReasoning,
 	requireSupportedEffort,
 	resolveWireModelId,
 	withoutUnverifiedThinking,
@@ -1442,7 +1444,9 @@ function resolveMappedReasoningEffort<TApi extends Api>(
 	if (!model.thinking) return undefined;
 	if (model.thinking.efforts.includes(reasoning)) return reasoning;
 	const mappedReasoning = resolveSupportedMappedReasoningEffort(model, reasoning);
-	if (mappedReasoning) return mappedReasoning;
+	// Advertised aliases name the final wire tier. Keep the lookup key until encoding
+	// so a target that has its own alias isn't translated a second time.
+	if (mappedReasoning) return model.advertisedReasoning === "ladder" ? reasoning : mappedReasoning;
 	if (getCompatReasoningEffortMap(model)?.[reasoning] !== undefined) return reasoning;
 	if (model.thinking.effortMap?.[reasoning] !== undefined) return reasoning;
 	return requireSupportedEffort(model, reasoning);
@@ -1462,9 +1466,8 @@ function resolveGoogleThinkingOff<TApi extends Api>(model: Model<TApi>): NonNull
 const castApi = <TApi extends Api>(api: OptionsForApi<TApi>): OptionsForApi<Api> => api as OptionsForApi<Api>;
 
 /**
- * Mandatory-reasoning endpoints (`thinking.requiresEffort`) reject disabled
- * or omitted thinking ("Reasoning is mandatory for this endpoint and cannot
- * be disabled") — clamp to the lowest supported effort instead.
+ * Mandatory-reasoning endpoints reject disabled thinking. Clamp to the lowest
+ * supported effort, or keep the binary switch on if there is no depth control.
  * `suppressWhenOff` models handle off provider-side via explicit wire
  * suppression. Collapsed pairs interplay: pair derivation strips member
  * flags (off routes to a bare SKU that CAN disable), while identity backfill
@@ -1476,12 +1479,15 @@ function normalizeMandatoryReasoningOptions<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): SimpleStreamOptions | undefined {
 	if (
-		!model.reasoning ||
-		!model.thinking?.requiresEffort ||
-		model.thinking.suppressWhenOff ||
+		!requiresNativeReasoning(model) ||
 		(options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff)
 	) {
 		return options;
+	}
+	if (!model.thinking) {
+		// Explicit on for toggle-only routes; uncontrolled routes leave the wire fields absent.
+		if (options?.disableReasoning === false && !options.forceReasoningOff) return options;
+		return { ...options, disableReasoning: false, forceReasoningOff: undefined };
 	}
 	const floor = defaultSupportedEffort(model);
 	if (floor === undefined) return options;
@@ -1594,17 +1600,16 @@ function mapOptionsForApi<TApi extends Api>(
 				: options?.thinkingProgressUpdates
 					? "updates"
 					: undefined;
-			// Explicitly disable thinking when reasoning is not specified, the caller
-			// disabled it, an external scratchpad replaces it, or the model doesn't
-			// support it. These SimpleStreamOptions flags never reach AnthropicOptions
-			// on their own, so fold them into thinkingEnabled here (mandatory-reasoning
-			// models already clamp them away in normalizeMandatoryReasoningOptions).
+			// A native reasoner without verified controls runs at the endpoint's default.
+			// Neither an absent depth nor a carried effort is an explicit request to disable it.
+			const nativeOnly = model.advertisedReasoning === "native" && !model.thinking;
+			const disabled = options?.disableReasoning || options?.forceReasoningOff;
 			const reasoning = options?.reasoning;
-			if (!reasoning || !model.reasoning || options?.disableReasoning || options?.forceReasoningOff) {
+			if (nativeOnly || !reasoning || !model.reasoning || disabled) {
 				return castApi<"anthropic-messages">({
 					...base,
 					requestModelId: resolveWireModelId(model, undefined),
-					thinkingEnabled: false,
+					thinkingEnabled: nativeOnly && !disabled ? undefined : false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 					thinkingDisplay,
 					serviceTier: options?.serviceTier,
@@ -1802,18 +1807,23 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "openai-completions":
+		case "openai-completions": {
+			// On a binary route, preserve the session's explicit `false` (auto/on) even though
+			// there is no effort to forward. A direct positive effort also requests the on state.
+			const toggleOnly = isReasoningToggleOnly(model);
 			return castApi<"openai-completions">({
 				...base,
 				reasoning: resolveOpenAiReasoningEffort(model, options),
-				// `OpenAICompletionsOptions` carries no forceReasoningOff; fold it.
-				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
+				disableReasoning: toggleOnly
+					? options?.forceReasoningOff || (options?.disableReasoning ?? options?.reasoning === undefined)
+					: options?.disableReasoning || options?.forceReasoningOff,
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				openrouterVariant: options?.openrouterVariant,
 				maxTokensExplicit: rawOptions?.maxTokens !== undefined,
 				promptCache: options?.promptCache,
 			});
+		}
 
 		case "openai-responses":
 			return castApi<"openai-responses">({

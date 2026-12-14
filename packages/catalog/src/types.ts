@@ -1258,6 +1258,8 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		/** Send the normalized prompt-cache key as top-level `prompt_cache_key` on chat completions. */
 		supportsPromptCacheKey: boolean;
 		dropThinkingWhenReasoningEffort: boolean;
+		/** Reasoning can be switched on or off independently of a selectable depth. */
+		reasoningToggleOnly?: boolean;
 		/** Complete alternate view for thinking-engaged requests; swap pointers, never spread. */
 		whenThinking?: ResolvedOpenAICompat;
 	};
@@ -1820,6 +1822,12 @@ export interface Model<TApi extends Api = Api> {
 	providerType?: string;
 	baseUrl: string;
 	reasoning: boolean;
+	/** An explicit declaration overrides catalog defaults; only a ladder confirms selectable effort levels. */
+	advertisedReasoning?: "none" | "native" | "ladder";
+	/** Discovery requires reasoning even when there are no selectable depths to carry `requiresEffort`. */
+	reasoningRequired?: boolean;
+	/** Explicit discovery input takes precedence over catalog corrections and bundled fallbacks. */
+	inputAuthoritative?: boolean;
 	/**
 	 * Local text counter resolved from the model identity or supplied
 	 * explicitly by a catalog/discovery source. Absent leaves local counting to

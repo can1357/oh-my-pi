@@ -311,7 +311,7 @@ function scheduledRates(
  * limits and pricing still win.
  */
 export function applyCatalogCorrections(
-	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "maxTokens" | "input">,
+	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "maxTokens" | "input" | "inputAuthoritative">,
 	catalog: Record<string, unknown>,
 ): void {
 	const upstream = model.cost;
@@ -355,7 +355,7 @@ export function applyCatalogCorrections(
 		model.contextWindow = Math.max(model.contextWindow ?? 0, contextWindowFloor);
 	}
 	const inputModalities = catalog.inputModalities;
-	if (isInputModalities(inputModalities)) {
+	if (!model.inputAuthoritative && isInputModalities(inputModalities)) {
 		model.input = inputModalities;
 	}
 }

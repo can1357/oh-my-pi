@@ -266,7 +266,7 @@ async function runSharpshooterExtraction(
 					apiKey: modelRegistry.resolver(model, session.sessionId),
 					sessionId: session.sessionId,
 					maxTokens: 2048,
-					reasoning: clampThinkingLevelForModel(model, Effort.Low),
+					reasoning: clampThinkingLevelForModel(model, Effort.Low, "request"),
 					toolChoice: "required",
 				},
 			);

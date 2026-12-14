@@ -250,7 +250,7 @@ async function consolidateLocked(
 						apiKey: options.modelRegistry.resolver(model, options.sessionId),
 						sessionId: options.sessionId,
 						maxTokens,
-						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
+						reasoning: clampThinkingLevelForModel(model, Effort.Medium, "request"),
 						toolChoice: "required",
 					},
 				);

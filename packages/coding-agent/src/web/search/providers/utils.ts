@@ -92,7 +92,7 @@ export function searchReasoningEffort(
 	model: Model<Api>,
 	thinkingLevel: ConfiguredThinkingLevel | undefined,
 ): string | undefined {
-	const effort = clampThinkingLevelForModel(model, toReasoningEffort(concreteThinkingLevel(thinkingLevel)));
+	const effort = clampThinkingLevelForModel(model, toReasoningEffort(concreteThinkingLevel(thinkingLevel)), "request");
 	if (effort === undefined) return undefined;
 	const compat = model.compat && "reasoningEffortMap" in model.compat ? model.compat : undefined;
 	return mapOpenAIReasoningEffort(model, compat, effort);

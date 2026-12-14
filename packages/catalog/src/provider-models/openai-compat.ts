@@ -70,7 +70,12 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import {
+	type AdvertisedReasoning,
+	extractAdvertisedReasoning,
+	stripBorrowedEffortCompat,
+	withAdvertisedEfforts,
+} from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -5521,6 +5526,21 @@ export function modelsDevCatalogFallback(
 	};
 }
 
+/** Skip only the discovered row whose identity or matching policy rules are ambiguous. */
+export function skipAmbiguousModel<T>(provider: string, id: string, classify: () => T): T | undefined {
+	try {
+		return classify();
+	} catch (error) {
+		if (!(error instanceof AmbiguousIdentityError || error instanceof AmbiguousOverlapError)) throw error;
+		logger.warn("Skipping discovered model with ambiguous catalog rules", {
+			provider,
+			model: id,
+			error: error.message,
+		});
+		return undefined;
+	}
+}
+
 const COMMAND_CODE_PROVIDER_BASE_PATH = "https://api.commandcode.ai/provider";
 
 /** Command Code: mixed-protocol discovery; `api-routes` pin each row's transport, `commandcode.kdl` its policy. */
@@ -5535,6 +5555,8 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 		}),
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
+			// Keep seeds even when omitted from the authoritative roster. Only advertised capabilities override them.
+			const seeds = new Map(seedModels("commandcode").map(seed => [seed.id, { ...seed, baseUrl: basePath }]));
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
 				provider: "commandcode",
@@ -5545,9 +5567,8 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 					const api =
 						routedApi("commandcode", defaults.id, ["anthropic-messages", "openai-responses"]) ??
 						"openai-completions";
-					// Rows carry no reasoning, modality, or reliable limit metadata; KDL opts verified
-					// models back in rather than inheriting another host's capabilities.
-					return {
+					const seed = seeds.get(defaults.id);
+					const spec: ModelSpec<Api> = seed ?? {
 						...defaults,
 						name: toModelName(entry.name, defaults.name),
 						api,
@@ -5556,14 +5577,52 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 						contextWindow: toPositiveNumber(entry.context_length, null),
 						maxTokens: null,
 					};
+					const advertised = extractAdvertisedReasoning(entry);
+					if (advertised) {
+						spec.advertisedReasoning = advertised.kind;
+						if (advertised.kind !== "none" && advertised.requiresEffort) spec.reasoningRequired = true;
+					}
+					if (advertised?.kind === "ladder") {
+						const openAI = spec.api === "openai-completions" || spec.api === "openai-responses";
+						if (advertised.acceptsNone && openAI) {
+							// The route's off switch outranks an inherited lock, but not its own mandatory declaration.
+							advertised.requiresEffort ??= false;
+						}
+						if (advertised.effortMap) {
+							for (const effort of STANDARD_EFFORTS) {
+								const target = advertised.effortMap[effort];
+								if (target && !advertised.efforts.includes(target)) delete advertised.effortMap[effort];
+							}
+						}
+					}
+					// Effort preparation can classify the id before the model manager's per-row build guard.
+					const model = advertised
+						? skipAmbiguousModel(spec.provider, spec.id, () =>
+								withAdvertisedEfforts(spec, advertised, spec.api === "anthropic-messages"),
+							)
+						: spec;
+					if (!model) return null;
+					const input = isRecord(entry.modalities) ? entry.modalities.input : undefined;
+					if (Array.isArray(input) || typeof entry.attachment === "boolean") {
+						model.inputAuthoritative = true;
+						model.input = Array.isArray(input)
+							? toInputCapabilities(input)
+							: entry.attachment
+								? ["text", "image"]
+								: ["text"];
+						if (model.api === "openai-responses" && Array.isArray(input) && input.includes("audio")) {
+							model.input.push("audio");
+						}
+					}
+					if (!seed) return model;
+					// Only the trusted seed API can authorize updating a bundled non-chat runner.
+					if (advertised || model.inputAuthoritative) model.kind ??= runnerApiKind(seed.api);
+					seeds.set(model.id, model);
+					return null;
 				},
 				fetch: config?.fetch,
 			});
-			if (!discovered) return null;
-			// The authoritative snapshot would prune the KDL seed rows, so re-append them.
-			const seeds = seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath }));
-			const seedIds = new Set(seeds.map(seed => seed.id));
-			return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
+			return discovered && [...discovered, ...seeds.values()];
 		},
 	};
 }

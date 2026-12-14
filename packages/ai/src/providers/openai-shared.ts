@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { resolveOpenAISamplingParameters, resolveReasoningDisableMode } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -1052,6 +1052,7 @@ export interface OpenAICompatPolicy {
 	reasoning: {
 		modelSupported: boolean;
 		supportsParams: boolean;
+		advertisedEffort: boolean;
 		requestedEffort?: string;
 		wireEffort?: string;
 		enabled: boolean;
@@ -1155,7 +1156,9 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		!anyToolChoiceSuppressesReasoning &&
 		baseCompat.disableReasoningWithTools &&
 		options.hasTools === true;
-	const requestedAndAllowed = requestedEffort !== undefined && !options.disableReasoning && modelSupported;
+	const toggleOn = baseCompat.reasoningToggleOnly === true && options.disableReasoning === false;
+	const requestedAndAllowed =
+		(requestedEffort !== undefined || toggleOn) && !options.disableReasoning && modelSupported;
 	const conflictDisableReason: OpenAIReasoningDisableReason | undefined = forcedToolChoiceSuppressesReasoning
 		? "forced-tool-choice"
 		: anyToolChoiceSuppressesReasoning
@@ -1185,6 +1188,7 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		enabled && requestedEffort !== undefined ? mapOpenAIReasoningEffort(model, compat, requestedEffort) : undefined;
 	const disabledWithoutRequest =
 		modelSupported &&
+		!toggleOn &&
 		requestedEffort === undefined &&
 		!options.disableReasoning &&
 		isImplicitDisableWhenNotRequested(disableMode);
@@ -1218,6 +1222,7 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		reasoning: {
 			modelSupported,
 			supportsParams: compat.supportsReasoningParams,
+			advertisedEffort: model.advertisedReasoning === "ladder",
 			requestedEffort,
 			wireEffort,
 			enabled,
@@ -1341,7 +1346,12 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 	const reasoning = policy.reasoning;
 	if ((!reasoning.modelSupported && !reasoning.disabled) || !reasoning.supportsParams) return;
 	if (reasoning.enabled) {
-		switch (reasoning.disableMode) {
+		// An advertised `none` changes only the off request, not the route's thinking-on fields.
+		const onMode =
+			reasoning.advertisedEffort && reasoning.disableMode === "none-effort"
+				? resolveReasoningDisableMode(reasoning.dialect)
+				: reasoning.disableMode;
+		switch (onMode) {
 			case "zai-thinking-disabled":
 				if (reasoning.wireEffort === "none") {
 					encodeChatCompletionsDisabledReasoning(params, reasoning.disableMode);
@@ -1373,8 +1383,15 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				// only the kwargs copy. The kwargs dialects (NIM `qwen-chat-template`,
 				// vLLM/SGLang `chat-template`) ride kwargs alone — NIM's request schema
 				// rejects unknown top-level fields (#2299).
-				if (policy.compat.qwenTemplateReasoningEffort && reasoning.wireEffort !== undefined) {
+				if (reasoning.wireEffort === undefined) break;
+				// A published ladder confirms the top-level field, not template kwargs.
+				if (
+					policy.compat.qwenTemplateReasoningEffort ||
+					(reasoning.advertisedEffort && !reasoning.omitReasoningEffort)
+				) {
 					params.reasoning_effort = reasoning.wireEffort;
+				}
+				if (policy.compat.qwenTemplateReasoningEffort) {
 					params.chat_template_kwargs = {
 						...params.chat_template_kwargs,
 						reasoning_effort: reasoning.wireEffort,

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Command Code models now use reasoning levels and input modalities advertised by the provider ([#22823](https://github.com/can1357/oh-my-pi/pull/22823) by [@lpborsos](https://github.com/lpborsos))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

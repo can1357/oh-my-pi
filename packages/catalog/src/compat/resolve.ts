@@ -192,15 +192,23 @@ function applyWireAxes(compat: object, wire: Record<string, unknown>, api: Api):
 	}
 }
 /**
- * Preserves legacy per-key merge semantics for map-valued effort remaps: a
- * cascade-provided `reasoningEffortMap` is the detected base and sparse spec
- * overrides overlay it key by key (spec keys win, unseen keys survive).
+ * An advertised ladder replaces inherited effort omissions and aliases.
+ * Otherwise sparse overrides extend the cascade's effort map key by key.
  */
-function overlayEffortMapAxis(
-	compat: { reasoningEffortMap: Partial<Record<Effort, string>> },
+function overlayEffortPolicy(
+	compat: ResolvedOpenAISharedCompat,
 	axes: ResolvedAxes,
-	specCompat: OpenAICompat | undefined,
+	spec: Pick<ModelSpec, "advertisedReasoning" | "thinking"> & { compat?: OpenAICompat },
 ): void {
+	const specCompat = spec.compat;
+	if (spec.advertisedReasoning === "ladder") {
+		compat.omitReasoningEffort = specCompat?.omitReasoningEffort ?? false;
+		const advertised = spec.thinking?.effortMap;
+		const configured = specCompat?.reasoningEffortMap;
+		compat.reasoningEffortMap =
+			advertised && configured ? { ...advertised, ...configured } : (configured ?? advertised ?? {});
+		return;
+	}
 	const axisMap = effortRecord(axes.wire.reasoningEffortMap);
 	if (axisMap && specCompat?.reasoningEffortMap) {
 		compat.reasoningEffortMap = { ...axisMap, ...specCompat.reasoningEffortMap };
@@ -735,8 +743,28 @@ function resolveOpenAICompletionsPolicy(
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);
-	overlayEffortMapAxis(compat, axes, spec.compat);
+	overlayEffortPolicy(compat, axes, spec);
+	if (spec.inputAuthoritative && spec.input.includes("image") && spec.compat?.stripImageInput === undefined) {
+		compat.stripImageInput = false;
+	}
 	fixupOpenAICompat(spec, compat, d, axes);
+	if (spec.advertisedReasoning === "native" && !spec.thinking && reasoningCapable) {
+		// A positive boolean confirms reasoning, not a dial. Keep a working binary switch even
+		// when the route cannot transmit the model family's effort levels.
+		const active = compat.whenThinking ?? compat;
+		const toggle =
+			active.reasoningDisableMode === "qwen-enable-thinking-false" ||
+			active.reasoningDisableMode === "qwen-template-false";
+		const sendsEffort =
+			active.supportsReasoningParams &&
+			active.supportsReasoningEffort &&
+			!active.omitReasoningEffort &&
+			(!toggle || active.qwenTemplateReasoningEffort);
+		if (!sendsEffort) {
+			compat.trustExplicitThinkingOnly ??= true;
+			if (toggle && active.supportsReasoningParams) compat.reasoningToggleOnly = true;
+		}
+	}
 	return compat;
 }
 
@@ -865,8 +893,8 @@ function resolveOpenAIResponsesPolicy(
 	};
 	applyWireAxes(compat, axes.wire, api);
 	applyCompatOverrides(compat, spec.compat);
-	overlayEffortMapAxis(compat, axes, spec.compat);
-	if (isXaiHost && "reasoningEffortMap" in axes.wire) {
+	overlayEffortPolicy(compat, axes, spec);
+	if (spec.advertisedReasoning !== "ladder" && isXaiHost && "reasoningEffortMap" in axes.wire) {
 		// The rules carry the canonical first-party xAI effort map; re-assert it
 		// over stale spec/cache overrides and drop clamp keys the canonical map
 		// no longer declares (xhigh-capable SKUs keep xhigh unmapped).
@@ -1206,7 +1234,7 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
  */
 function compatReasoning<TApi extends Api>(spec: ModelSpec<TApi>, axes: ResolvedAxes): boolean {
 	if (spec.reasoning === true) return true;
-	return axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
+	return spec.advertisedReasoning !== "none" && axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
 }
 
 /** Identity-derived `requiresEffort` default (mandatory-reasoning lineages). */
@@ -1271,6 +1299,8 @@ function resolveThinkingPolicy<TApi extends Api>(
 	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
 		return undefined;
 	}
+	// A reasoning flag alone cannot establish a controllable depth on any transport.
+	if (spec.advertisedReasoning === "native" && !hasModelScopedEffortLadder(spec)) return undefined;
 	if (rule.efforts?.length === 0) return undefined;
 	const config: ThinkingConfig = {
 		mode: rule.mode ?? defaultThinkingMode(spec, facts),
@@ -1411,7 +1441,11 @@ function fillExplicitThinking<TApi extends Api>(
 	rule: RuleThinking,
 ): ThinkingConfig {
 	const effortMap =
-		thinking.effortMap === undefined ? mergeEffortMap(spec, rule.effortMap, compat, thinking.efforts) : undefined;
+		spec.advertisedReasoning === "ladder"
+			? readCompatEffortMap(compat)
+			: thinking.effortMap === undefined
+				? mergeEffortMap(spec, rule.effortMap, compat, thinking.efforts)
+				: undefined;
 	const needsDisplay =
 		thinking.supportsDisplay === undefined && (rule.supportsDisplay ?? defaultSupportsDisplay(spec, facts));
 	const needsRequiresEffort =
@@ -1422,7 +1456,7 @@ function fillExplicitThinking<TApi extends Api>(
 	const needsPrefixBinding = thinking.prefixBinding === undefined && rule.prefixBinding === true;
 	const needsEffortBudgets = thinking.effortBudgets === undefined && rule.effortBudgets !== undefined;
 	if (
-		effortMap === undefined &&
+		(effortMap === undefined || effortMap === thinking.effortMap) &&
 		!needsDisplay &&
 		!needsRequiresEffort &&
 		!needsDefaultLevel &&

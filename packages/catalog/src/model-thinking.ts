@@ -58,12 +58,29 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
 	return { ...rest, reasoning: false } as T;
 }
 
+/** Whether native reasoning must stay on, even if the endpoint offers no selectable depths. */
+export function requiresNativeReasoning(model: ApiModel): boolean {
+	return (
+		model.reasoning === true &&
+		(model.thinking?.requiresEffort ?? model.reasoningRequired) === true &&
+		!model.thinking?.suppressWhenOff
+	);
+}
+
+/** A binary switch can honor a positive reasoning request without accepting a depth. */
+export function isReasoningToggleOnly(model: ApiModel): boolean {
+	const compat = model.compat;
+	return compat !== undefined && "reasoningToggleOnly" in compat && compat.reasoningToggleOnly === true;
+}
+
 /**
  * Clamps a requested thinking level against explicit model metadata.
  *
  * An unserved level first follows `thinking.effortMap` when the map sends it to
  * a served tier that reaches the wire unchanged (a gateway answering `medium`
- * as `high`); otherwise it climbs down to the nearest lower tier.
+ * as `high`); otherwise it climbs down to the nearest lower tier. For a
+ * request, keep an advertised alias key when clamping to its target
+ * would cause the encoder to map it again. Selectors only get listed tiers.
  *
  * Persistent is not a depth: when unavailable, use only a declared model
  * default. Non-reasoning models always resolve to `undefined`.
@@ -71,6 +88,7 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
 export function clampThinkingLevelForModel<TApi extends Api>(
 	model: ApiModel<TApi> | undefined,
 	requested: Effort | undefined,
+	purpose: "selection" | "request" = "selection",
 ): Effort | undefined {
 	if (!model) {
 		return requested;
@@ -79,25 +97,34 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return undefined;
 	}
 
-	const levels = getSupportedEfforts(model);
+	if (!model.thinking) {
+		// The chat encoder consumes the positive effort as an on signal, not a wire tier.
+		return purpose === "request" && requested !== Effort.Persistent && isReasoningToggleOnly(model)
+			? requested
+			: undefined;
+	}
+
+	const levels = model.thinking.efforts;
 	if (levels.includes(requested)) {
 		return requested;
 	}
 
 	if (requested === Effort.Persistent) {
-		const fallback = model.thinking?.defaultLevel;
+		const fallback = model.thinking.defaultLevel;
 		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
 	}
 
-	const effortMap = model.thinking?.effortMap;
+	const effortMap = model.thinking.effortMap;
 	const aliased = effortMap?.[requested] as Effort | undefined;
-	if (
-		aliased !== undefined &&
-		aliased !== Effort.Persistent &&
-		levels.includes(aliased) &&
-		(effortMap![aliased] ?? aliased) === aliased
-	) {
-		return aliased;
+	if (aliased !== undefined && aliased !== Effort.Persistent && levels.includes(aliased)) {
+		if ((effortMap?.[aliased] ?? aliased) === aliased) return aliased;
+		if (
+			purpose === "request" &&
+			model.advertisedReasoning === "ladder" &&
+			(model.api === "openai-completions" || model.api === "openai-responses" || model.api === "anthropic-messages")
+		) {
+			return requested;
+		}
 	}
 
 	const requestedIndex = STANDARD_EFFORTS.indexOf(requested);
@@ -177,8 +204,11 @@ export function mapEffortToAnthropicAdaptiveEffort<TApi extends Api>(
 	model: ApiModel<TApi>,
 	effort: Effort,
 ): "low" | "medium" | "high" | "xhigh" | "max" | "adaptive" {
-	const supported = requireSupportedEffort(model, effort);
-	const mapped = model.thinking?.effortMap?.[supported] ?? supported;
+	const mapped = model.thinking?.effortMap?.[effort] ?? effort;
+	// A published alias can accept an unlisted request. Validate its destination
+	// without looking it up again; ordinary wire mappings still require a listed key.
+	const advertisedAlias = model.advertisedReasoning === "ladder" && !model.thinking?.efforts.includes(effort);
+	requireSupportedEffort(model, advertisedAlias ? (mapped as Effort) : effort);
 	if (mapped === Effort.Minimal) return "low";
 	return mapped as "low" | "medium" | "high" | "xhigh" | "max" | "adaptive";
 }

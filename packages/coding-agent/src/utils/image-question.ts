@@ -165,7 +165,7 @@ export async function askImageQuestion(
 					: model.id.toLowerCase() === id.toLowerCase(),
 		}),
 	);
-	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
+	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking, "request"));
 
 	session.costGate?.admit();
 	const journal = journalCompletion(session.sessionManager, { purpose: "image-question" });

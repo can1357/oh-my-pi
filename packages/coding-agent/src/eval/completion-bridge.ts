@@ -168,17 +168,17 @@ function reasoningForCandidate(
 	if (shouldDisableReasoning(normalizedLevel)) return { reasoning: undefined, disableReasoning: true };
 	const explicit = toReasoningEffort(normalizedLevel);
 	if (explicit !== undefined) {
-		return { reasoning: clampThinkingLevelForModel(model, explicit), disableReasoning: false };
+		return { reasoning: clampThinkingLevelForModel(model, explicit, "request"), disableReasoning: false };
 	}
 	// Bare nested entries inherit the failed candidate's effective effort
 	// instead of recomputing the tier default for a different model.
 	if (parent) {
 		if (parent.disableReasoning) return { reasoning: undefined, disableReasoning: true };
-		return { reasoning: clampThinkingLevelForModel(model, parent.reasoning), disableReasoning: false };
+		return { reasoning: clampThinkingLevelForModel(model, parent.reasoning, "request"), disableReasoning: false };
 	}
 	const requested = reasoningForTier(tier, model);
 	return {
-		reasoning: clampThinkingLevelForModel(model, requested),
+		reasoning: clampThinkingLevelForModel(model, requested, "request"),
 		disableReasoning: false,
 	};
 }

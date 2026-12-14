@@ -9,6 +9,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -27,7 +28,9 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getModelDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { endpoint as responsesEndpoint } from "../../ai/test/fixtures/openai-responses-server";
+import { bodyFetch, chatSse } from "../../ai/test/helpers/tai12";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { toggleOnlyVisionModel } from "./helpers/model-fixtures";
 
 function fakeModel(provider: string, id: string, baseUrl = "https://example.test/v1"): Model<Api> {
 	return buildModel({
@@ -247,6 +250,19 @@ describe("bench OAuth account selection", () => {
 });
 
 describe("bench selector precedence", () => {
+	it("honors high and off selectors on a binary reasoning route without sending a depth", async () => {
+		const model = await toggleOnlyVisionModel();
+		const registry = registryOf([model], [model.provider]);
+		const { fetch, bodies } = bodyFetch(() => chatSse("Done"));
+		for (const level of ["high", "off"]) {
+			await runBench(`${model.provider}/${model.id}:${level}`, registry, {
+				stream: (target, context, options) => streamSimple(target, context, { ...options, fetch }),
+			});
+		}
+		expect(bodies.map(body => body.enable_thinking)).toEqual([true, false]);
+		for (const body of bodies) expect(body.reasoning_effort).toBeUndefined();
+	});
+
 	it("redirects an ambiguous shared ID to an authenticated provider", async () => {
 		const { summary, stderr } = await runBench(sharedId, credentialRegistry());
 		expect(summary.models[0].model).toBe(`openrouter/${sharedId}`);

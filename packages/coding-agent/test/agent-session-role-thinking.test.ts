@@ -3,9 +3,12 @@ import * as path from "node:path";
 import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { commandCodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -293,6 +296,35 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(thinkingEntries()).toHaveLength(receiptCount);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Minimal);
 		expect(session.thinkingLevel).toBe(Effort.Minimal);
+	});
+
+	it("cycles a toggle-only chat model between off and auto without sending an effort", async () => {
+		const id = "Qwen/Qwen3.8-Max";
+		const options = commandCodeModelManagerOptions({
+			fetch: async () => Response.json({ data: [{ id, reasoning: true }] }),
+		});
+		const cacheDbPath = path.join(tempDir.path(), "models.db");
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath }, "online");
+		const model = models.find(row => row.id === id)!;
+		const { agent } = createSession({ model });
+		expect(session.getAvailableEffortSelectors()).toEqual(["off", AUTO_THINKING]);
+		const bodies: Record<string, unknown>[] = [];
+		const context = { messages: [{ role: "user" as const, content: "Hello", timestamp: 0 }] };
+		for (const selector of ["off", AUTO_THINKING, "off"] as const) {
+			expect(session.cycleThinkingLevel()).toBe(selector);
+			await streamSimple(model, context, {
+				apiKey: "test-key",
+				reasoning: agent.state.thinkingLevel,
+				disableReasoning: agent.state.disableReasoning,
+				maxHttpAttempts: 1,
+				fetch: async (_, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					return new Response("stop", { status: 400 });
+				},
+			}).result();
+		}
+		expect(bodies.map(body => body.enable_thinking)).toEqual([false, true, false]);
+		for (const body of bodies) expect(body.reasoning_effort).toBeUndefined();
 	});
 
 	it("cycles through max as the final tier on a max-capable model", () => {

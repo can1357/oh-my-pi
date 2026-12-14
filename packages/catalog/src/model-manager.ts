@@ -688,7 +688,21 @@ async function mergeDynamicModels<TApi extends Api>(
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) return;
+		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
+			// A remerged snapshot lacks live kind provenance. Restore only the declared
+			// input for the same runner, never its cached routing, headers or pricing.
+			if (
+				explicitKindModels === undefined &&
+				dynamicModel.inputAuthoritative &&
+				dynamicModel.api === existingModel.api &&
+				dynamicModel.provider === existingModel.provider &&
+				dynamicModel.baseUrl === existingModel.baseUrl &&
+				modelKind(dynamicModel) === modelKind(existingModel)
+			) {
+				merged.set(dynamicModel.id, { ...existingModel, input: dynamicModel.input, inputAuthoritative: true });
+			}
+			return;
+		}
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
 	});
 	return Array.from(merged.values());
@@ -767,7 +781,7 @@ function mergeDynamicModel<TApi extends Api>(
 	// bundled reference's image support and the agent would go on sending
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const dynamicInputAuthoritative = endpointChanged || authority.input;
+	const dynamicInputAuthoritative = endpointChanged || authority.input || dynamicModel.inputAuthoritative;
 	const supportsImage = dynamicInputAuthoritative
 		? dynamicModel.input.includes("image")
 		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
@@ -784,11 +798,12 @@ function mergeDynamicModel<TApi extends Api>(
 	// not capability, so it neither overrides nor joins the other side.
 	const liveReasoning = dynamicModel.thinking?.unverified ? undefined : dynamicModel.reasoning;
 	const fallbackReasoning = existingModel.thinking?.unverified ? undefined : existingModel.reasoning;
-	const reasoning = authority.reasoning
-		? (liveReasoning ?? fallbackReasoning)
-		: liveReasoning === true || fallbackReasoning === true
-			? true
-			: (liveReasoning ?? fallbackReasoning);
+	const reasoning =
+		authority.reasoning || dynamicModel.advertisedReasoning !== undefined
+			? (liveReasoning ?? fallbackReasoning)
+			: liveReasoning === true || fallbackReasoning === true
+				? true
+				: (liveReasoning ?? fallbackReasoning);
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
@@ -822,7 +837,10 @@ function mergeDynamicModel<TApi extends Api>(
 		liveCompat !== undefined &&
 		"trustExplicitThinkingOnly" in liveCompat &&
 		liveCompat.trustExplicitThinkingOnly === true;
-	const thinking = trustsOwnThinking || "thinking" in dynamicModel ? dynamicModel.thinking : existingModel.thinking;
+	const thinking =
+		dynamicModel.advertisedReasoning !== undefined || trustsOwnThinking || "thinking" in dynamicModel
+			? dynamicModel.thinking
+			: existingModel.thinking;
 	return buildModel({
 		...existingModel,
 		...dynamicModel,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
+import { type Api, completeSimple, type Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
@@ -12,6 +12,8 @@ import {
 	type ResolvedImageQuestionModel,
 	resolveImageQuestionModel,
 } from "@oh-my-pi/pi-coding-agent/utils/image-question";
+import { bodyFetch, chatSse } from "../../../ai/test/helpers/tai12";
+import { toggleOnlyVisionModel } from "../helpers/model-fixtures";
 import { rejectionOf } from "../helpers/rejection";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
@@ -104,6 +106,23 @@ describe("askImageQuestion", () => {
 		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel;
 		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
 	}
+
+	it("turns binary reasoning on for a high vision selector and off for an explicit off selector", async () => {
+		const vision = await toggleOnlyVisionModel();
+		const settings = Settings.isolated({ "images.questionRouting": "active" });
+		const session = makeSession(vision, [vision], settings);
+		session.getApiKey = async () => "test-key";
+		const { fetch, bodies } = bodyFetch(() => chatSse("Red"));
+		for (const level of ["high", "off"]) {
+			session.getActiveModelString = () => `${vision.provider}/${vision.id}:${level}`;
+			const resolved = resolveImageQuestionModel(session);
+			await askImageQuestion(session, resolved, image, "What color?", undefined, (target, context, options) =>
+				completeSimple(target, context, { ...options, fetch }),
+			);
+		}
+		expect(bodies.map(body => body.enable_thinking)).toEqual([true, false]);
+		for (const body of bodies) expect(body.reasoning_effort).toBeUndefined();
+	});
 
 	it("sends no image question once the session is at its cost cap", async () => {
 		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});
