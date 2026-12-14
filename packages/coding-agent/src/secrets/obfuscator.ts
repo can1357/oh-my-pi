@@ -213,6 +213,14 @@ const NON_ASCII_RE = /[^\x00-\x7F]/;
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
 
+/**
+ * Shortest dropped prefix that can spell part of a known secret for
+ * `#prefixSpellsKnownSecretPart`. Below this, a prefix is too short to carry
+ * meaningful secret material; at or above it, only a known friendly label
+ * (see `#isKnownFriendlyPrefix`) exempts the prefix.
+ */
+const PREFIX_SPELLING_MIN_LEN = 4;
+
 /** Distinct shared-values contents remembered at once; see `#sharedEpoch`. */
 const MAX_SHARED_EPOCHS = 64;
 
@@ -344,6 +352,13 @@ export class SecretObfuscator {
 	/** Placeholder prefix → whether a configured regex matches it. Regex entries are fixed after construction. */
 	#prefixRegexMatches = new Map<string, boolean>();
 
+	/** Raw secret value → its collision-normalized form, for `#prefixSpellsKnownSecretPart` only. */
+	readonly #normalizedSecretCache = new Map<string, string>();
+	/** Secret value → friendly prefixes this instance minted for it (sanitized as they appear in tokens). */
+	readonly #mintedFriendlyPrefixes = new Map<string, Set<string>>();
+	/** Friendly prefixes of configured obfuscate-mode regex entries; each is a known label for any value that entry mints. */
+	readonly #regexFriendlyPrefixes = new Set<string>();
+
 	/** Literal-derived data (sorted mappings and detectors), valid for the recorded mapping versions. */
 	#sortedReplaceEntries: [string, string][] | undefined;
 	#sortedPlainEntries: [string, string][] | undefined;
@@ -445,6 +460,10 @@ export class SecretObfuscator {
 				const scanProbes = derived === undefined ? declared : gateableProbes(regex, [derived]);
 				const spansWhitespace = regexMayMatchWhitespace(regex);
 				const probe = declared && probeDetector(regex, declared);
+				if (mode === "obfuscate" && entry.friendlyName) {
+					const label = sanitizeSecretFriendlyName(entry.friendlyName);
+					if (label !== undefined) this.#regexFriendlyPrefixes.add(label);
+				}
 				regexEntries.push({
 					regex,
 					mode,
@@ -1244,8 +1263,49 @@ export class SecretObfuscator {
 		const bare = placeholderWithoutFriendlyName(placeholder);
 		if (bare === undefined) return undefined;
 		const prefix = placeholder.slice(2, placeholder.indexOf("_"));
-		if (this.#prefixIsSecretShaped(prefix) || this.#prefixSpellsKnownSecretPart(prefix)) return undefined;
-		return this.#deobfuscateMap.get(bare);
+		const bareMapping = this.#deobfuscateMap.get(bare);
+		if (this.#prefixIsSecretShaped(prefix) || this.#prefixSpellsKnownSecretPart(prefix, bareMapping?.secret))
+			return undefined;
+		return bareMapping;
+	}
+
+	#rememberMintedFriendlyPrefix(secret: string, label: string): void {
+		let labels = this.#mintedFriendlyPrefixes.get(secret);
+		if (labels === undefined) this.#mintedFriendlyPrefixes.set(secret, (labels = new Set()));
+		labels.add(label);
+	}
+
+	#normalizedSecret(value: string): string {
+		let normalized = this.#normalizedSecretCache.get(value);
+		if (normalized === undefined) this.#normalizedSecretCache.set(value, (normalized = sanitizeForCollisionCheck(value)));
+		return normalized;
+	}
+
+	/**
+	 * Whether `prefix` is a friendly label this instance knows for `secret`: a
+	 * label it minted for that value, a configured/named entry's label for that
+	 * value, or an obfuscate-mode regex entry's label (which may mint this value).
+	 * The bare alias's `secret` identifies its owner; the lookup confines the
+	 * exemption to that owner, so a label of a different secret never exempts a
+	 * prefix spelling this secret.
+	 */
+	#isKnownFriendlyPrefix(prefix: string, secret: string): boolean {
+		if (this.#regexFriendlyPrefixes.has(prefix)) {
+			for (const entry of this.#regexEntries) {
+				if (!entry.friendlyName || sanitizeSecretFriendlyName(entry.friendlyName) !== prefix) continue;
+				entry.regex.lastIndex = 0;
+				const matches = entry.regex.test(secret);
+				entry.regex.lastIndex = 0;
+				if (matches) return true;
+			}
+		}
+		if (this.#mintedFriendlyPrefixes.get(secret)?.has(prefix)) return true;
+		for (const named of this.#namedSecrets.values()) {
+			if (named.value !== secret) continue;
+			const label = named.info.ephemeral ? `SECRET${named.info.n ?? 1}` : sanitizeSecretFriendlyName(named.info.id);
+			if (label === prefix) return true;
+		}
+		return false;
 	}
 
 	// The bare-alias fallback cannot require the dropped prefix to be one this
@@ -1256,11 +1316,15 @@ export class SecretObfuscator {
 	// containing a whole known secret, so a forged prefix spelling only the
 	// opening of a longer secret (e.g. `GITHUBPATABC123` for a 43-char
 	// `github_pat_abc123…` secret) slipped through at every length above the
-	// exact-fit fixture. A prefix of at least `MIN_OBFUSCATE_SECRET_LEN`
+	// exact-fit fixture. A prefix of at least `PREFIX_SPELLING_MIN_LEN`
 	// occurring inside any known secret's normalized form is secret-shaped
-	// for this fallback regardless of the secret's total length.
-	#prefixSpellsKnownSecretPart(prefix: string): boolean {
-		if (prefix.length < MIN_OBFUSCATE_SECRET_LEN) return false;
+	// for this fallback regardless of the secret's total length — unless it is
+	// a known friendly label for the bare alias's owner (a legitimate label
+	// that happens to be a substring of its own secret still restores; see
+	// `#isKnownFriendlyPrefix`). Normalized forms are memoized per raw value.
+	#prefixSpellsKnownSecretPart(prefix: string, ownerSecret: string | undefined): boolean {
+		if (prefix.length < PREFIX_SPELLING_MIN_LEN) return false;
+		if (ownerSecret !== undefined && this.#isKnownFriendlyPrefix(prefix, ownerSecret)) return false;
 		for (const values of [
 			this.#configuredSecretValues,
 			this.#mintedSecretValues,
@@ -1268,7 +1332,7 @@ export class SecretObfuscator {
 			this.#sharedRegexSecretValues,
 		]) {
 			for (const value of values) {
-				if (value.length >= prefix.length && sanitizeForCollisionCheck(value).includes(prefix)) return true;
+				if (value.length >= prefix.length && this.#normalizedSecret(value).includes(prefix)) return true;
 			}
 		}
 		return false;
@@ -1571,6 +1635,7 @@ export class SecretObfuscator {
 		const preferredPlaceholder = buildPlaceholder(hint, preferredBase, sanitizedFriendlyName);
 		if (!this.#placeholderConflicts(preferredPlaceholder, secret)) {
 			this.#registerDeobfuscationAlias(preferredPlaceholder, secret, recursive, named);
+			if (sanitizedFriendlyName !== undefined) this.#rememberMintedFriendlyPrefix(secret, sanitizedFriendlyName);
 			return preferredPlaceholder;
 		}
 
@@ -1579,6 +1644,7 @@ export class SecretObfuscator {
 			const placeholder = buildPlaceholder(hint, fallbackBase, sanitizedFriendlyName);
 			if (!this.#placeholderConflicts(placeholder, secret)) {
 				this.#registerDeobfuscationAlias(placeholder, secret, recursive, named);
+				if (sanitizedFriendlyName !== undefined) this.#rememberMintedFriendlyPrefix(secret, sanitizedFriendlyName);
 				return placeholder;
 			}
 		}
