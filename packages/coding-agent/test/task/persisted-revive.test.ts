@@ -470,11 +470,14 @@ describe("persisted subagent revival", () => {
 			await reviver(ref);
 			return created.options?.sessionManager?.getCwd();
 		};
-		// A copy under way has written the parent's header but not yet its contract, which marks it isolated.
-		await placeTranscript(await createMainSession(recorded), parentFile);
-		expect(await revive()).toBe(path.resolve(rootCwd));
-		await placeTranscript(await createPersistedSession(recorded, { isolated: true }), parentFile);
+		// A copy under way has written the parent spawn's header but not yet its contract: it could be isolated.
+		await fs.promises.writeFile(
+			parentFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: recorded, parentSession: rootFile, forkTrigger: "task" })}\n`,
+		);
 		expect(await revive()).toBe(recorded);
+		await placeTranscript(await createPersistedSession(recorded), parentFile);
+		expect(await revive()).toBe(path.resolve(rootCwd));
 	});
 
 	it("revives a child that follows the root although the directory it recorded is gone", async () => {

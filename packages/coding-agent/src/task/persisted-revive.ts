@@ -213,12 +213,16 @@ export function createPersistedSubagentReviverFactory(
 			if (file === ctx.session.sessionFile) return Promise.resolve("main");
 			let kind = ancestorKinds.get(file);
 			if (!kind) {
-				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read =>
-					!read ? undefined : !read.init ? "main" : read.init.isolated ? "isolated" : "spawn",
-				);
+				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read => {
+					if (!read) return undefined;
+					if (read.init) return read.init.isolated ? "isolated" : "spawn";
+					// A spawn's header names it (`task`) before its contract is written (a copy under way): not
+					// known yet, so nothing below it follows the root until the contract can be read.
+					return read.forkTrigger === "task" ? undefined : "main";
+				});
 				ancestorKinds.set(file, kind);
-				// Only a spawn contract that was read stays: a file that cannot be read, or shows none yet (not
-				// written, a copy still under way, a read error), is read again next time.
+				// Only a spawn contract that was read stays: a file that cannot be read, or shows none (yet), is
+				// read again next time.
 				void kind.then(read => {
 					if (read !== "spawn" && read !== "isolated") ancestorKinds.delete(file);
 				});

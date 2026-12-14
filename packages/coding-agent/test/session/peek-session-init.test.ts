@@ -79,7 +79,7 @@ describe("SessionManager.peekSessionInit", () => {
 
 	it("returns init: null for a session file with no session_init (a main/legacy session)", async () => {
 		const { cwd, file } = persistedSession([]);
-		expect(await SessionManager.peekSessionInit(file)).toEqual({ cwd, init: null });
+		expect(await SessionManager.peekSessionInit(file)).toEqual({ cwd, init: null, forkTrigger: undefined });
 	});
 
 	it("reads a legacy joined-string system prompt as one block", async () => {

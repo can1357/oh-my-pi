@@ -5870,7 +5870,8 @@ export class SessionManager {
 	 * prompt / tools / output schema) WITHOUT taking the single-writer lock that
 	 * {@link open} acquires — the caller re-opens for the actual revive. Returns
 	 * null when the file can't be read; `init` is null for files written before
-	 * `session_init` was recorded (no faithful contract to rebuild from).
+	 * `session_init` was recorded (no faithful contract to rebuild from), and for
+	 * a spawn's file whose contract is not written yet (`forkTrigger` says `task`).
 	 */
 	static async peekSessionInit(
 		filePath: string,
@@ -5878,6 +5879,7 @@ export class SessionManager {
 	): Promise<{
 		cwd: string;
 		init: PersistedSessionInit | null;
+		forkTrigger: SessionForkTrigger | undefined;
 	} | null> {
 		let header: SessionHeader | undefined;
 		const initEntries: FileEntry[] = [];
@@ -5899,6 +5901,7 @@ export class SessionManager {
 		return {
 			cwd: header.cwd ?? getProjectDir(),
 			init: extractSessionInit(initEntries),
+			forkTrigger: header.forkTrigger,
 		};
 	}
 	/**
