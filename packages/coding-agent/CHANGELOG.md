@@ -14,6 +14,7 @@
 - Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
+- Fixed Cursor models failing to ask questions: their native `AskQuestion` now opens the `ask` form instead of being rejected with "Interactive questions are not implemented by this client", one question at a time, and closes it when the turn is aborted or the stream ends. Sessions without `ask` (subagents, headless) still reject it ([#18696](https://github.com/can1357/oh-my-pi/pull/18696) by [@morali](https://github.com/morali))
 
 ## [19.6.1] - 2026-12-14
 

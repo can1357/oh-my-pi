@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `freeformText` to the generated Cursor `AskQuestionSuccess_Answer`, carrying typed answers to a native `AskQuestion` ([#18696](https://github.com/can1357/oh-my-pi/pull/18696) by [@morali](https://github.com/morali))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
