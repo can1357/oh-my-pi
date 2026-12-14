@@ -1574,6 +1574,28 @@ describe("disabledModels filtering", () => {
 		expect(result.error).toContain("disabledModels");
 	});
 
+	test("a denied exact bare id refuses instead of fuzzy-matching a sibling", () => {
+		const exact = mk("prov", "foo", { api: "openai-completions" });
+		const sibling = mk("prov", "foo-plus", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["prov/foo"] });
+		const result = resolveCliModel({
+			cliModel: "foo",
+			modelRegistry: registryOf([exact, sibling]),
+			settings,
+		});
+		expect(result.model).toBeUndefined();
+		expect(result.disabledModel).toBe("prov/foo");
+	});
+
+	test("a denied bare id still resolves an allowed provider exposing the same exact id", () => {
+		const denied = mk("provA", "foo", { api: "openai-completions" });
+		const allowed = mk("provB", "foo", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["provA/foo"] });
+		const result = resolveCliModel({ cliModel: "foo", modelRegistry: registryOf([denied, allowed]), settings });
+		expect(result.model?.provider).toBe("provB");
+		expect(result.disabledModel).toBeUndefined();
+	});
+
 	test("an explicit CLI selector re-enabled by a later negation still resolves", () => {
 		const settings = Settings.isolated({ disabledModels: ["anthropic/*", `!${SONNET}`] });
 		const result = cli(SONNET, { settings });

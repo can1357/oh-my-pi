@@ -2738,6 +2738,16 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 				{ disabledModel: selector },
 			);
 		}
+		// A denied exact id dropped from the filtered pool must refuse, not fade into a
+		// fuzzy sibling; an allowed provider exposing the same exact id still wins.
+		const exactTarget = resolveCliModelInScope(scoped, scope, settings).model;
+		if (exactTarget && exactTarget.id !== enabled.model.id && isDenied(exactTarget)) {
+			const selector = formatModelString(exactTarget);
+			return refusal(
+				`Model "${selector}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${cliModel.trim()}".`,
+				{ disabledModel: selector },
+			);
+		}
 		return enabled;
 	}
 

@@ -55,7 +55,10 @@ describe("advisor classifier-refusal fallback", () => {
 		modelRegistry.clearSuppressedSelectors();
 	});
 
-	async function startSession(primaryFailure: "refusal" | "overloaded", scenario: { fallbackRefuses?: boolean } = {}) {
+	async function startSession(
+		primaryFailure: "refusal" | "overloaded",
+		scenario: { fallbackRefuses?: boolean; disabledModels?: string[] } = {},
+	) {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -98,6 +101,7 @@ describe("advisor classifier-refusal fallback", () => {
 					`${secondFallback.provider}/${secondFallback.id}`,
 				],
 			},
+			...(scenario.disabledModels ? { disabledModels: scenario.disabledModels } : {}),
 		});
 		settings.setModelRole("advisor", `${advisorPrimary.provider}/${advisorPrimary.id}`);
 		session = new AgentSession({
@@ -164,6 +168,16 @@ describe("advisor classifier-refusal fallback", () => {
 		const expected = failure === "refusal" ? fallback.id : advisorPrimary.id;
 		expect(advisorRequests.slice(start)).toEqual([expected]);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(expected);
+	});
+
+	it("skips a denied advisor retry fallback", async () => {
+		const { s, advisorRequests } = await startSession("overloaded", {
+			disabledModels: [`${advisorFallback.provider}/${advisorFallback.id}`],
+		});
+
+		expect(advisorRequests).toContain(advisorPrimary.id);
+		expect(advisorRequests).not.toContain(advisorFallback.id);
+		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
 	});
 
 	it("retries the refusing primary after the session compacts", async () => {

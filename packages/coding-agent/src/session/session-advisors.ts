@@ -88,6 +88,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
 	formatModelStringWithRouting,
+	modelIsDisabled,
 	resolveAdvisorRoleSelection,
 	resolveModelOverride,
 } from "../config/model-resolver";
@@ -2258,7 +2259,12 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (
+			!primaryModel ||
+			modelIsDisabled(primaryModel, this.#host.settings) ||
+			!this.#canReplayAdvisorHistory(advisor, primaryModel)
+		)
+			return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
@@ -2416,7 +2422,12 @@ export class SessionAdvisors {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				if (
+					!candidate ||
+					modelIsDisabled(candidate, this.#host.settings) ||
+					modelsAreEqual(candidate, currentModel)
+				)
+					continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
