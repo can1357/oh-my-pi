@@ -7,10 +7,11 @@ import type {
 	ProviderPayload,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
-import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { clearStreamingPartialJson, getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { dropReasoningDetailsEnvelopes, parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
-import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
+import { collectJsonRegexSecretValues, mapJsonKeysAndStrings, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
 
 /**
@@ -82,7 +83,7 @@ function mapNativeSchemaMap(value: unknown, transform: (text: string) => string)
 }
 
 /** Walk schema-valued positions, rewriting only descriptive annotations and examples. */
-function mapNativeSchema(value: unknown, transform: (text: string) => string): unknown {
+export function mapNativeSchema(value: unknown, transform: (text: string) => string): unknown {
 	if (!isRecord(value)) return value;
 	let mapped: Record<string, unknown> | undefined;
 	for (const key in value) {
@@ -136,6 +137,44 @@ function mapNativeSchema(value: unknown, transform: (text: string) => string): u
 		}
 	}
 	return mapped ?? value;
+}
+
+/**
+ * Return true when a JSON Schema is cyclic or when any non-annotation schema
+ * key or string value (such as property names, `required`, `$ref`, `enum`,
+ * `const`, `default`, or `pattern`) changes under secret obfuscation — meaning
+ * annotation-only scrubbing (`mapNativeSchema`) cannot safely send the schema
+ * without leaking a secret or altering its validation contract.
+ */
+export function schemaHasSecretConstraint(value: unknown, obfuscator: SecretObfuscator): boolean {
+	if (!isRecord(value) || !obfuscator.obfuscates()) return false;
+	const visiting = new WeakSet<object>();
+	const visited = new WeakSet<object>();
+	const hasCycle = (node: unknown): boolean => {
+		if (node === null || typeof node !== "object") return false;
+		if (visiting.has(node)) return true;
+		if (visited.has(node)) return false;
+		visiting.add(node);
+		if (Array.isArray(node)) {
+			for (const item of node) {
+				if (hasCycle(item)) return true;
+			}
+		} else {
+			for (const key in node) {
+				if (Object.hasOwn(node, key) && hasCycle((node as Record<string, unknown>)[key])) return true;
+			}
+		}
+		visiting.delete(node);
+		visited.add(node);
+		return false;
+	};
+	if (hasCycle(value)) return true;
+	return obfuscator.batch(() => {
+		const redact = (text: string): string => obfuscator.obfuscate(text);
+		const proseScrubbed = mapNativeSchema(value, redact);
+		const fullyScrubbed = mapJsonKeysAndStrings(proseScrubbed as JsonValue, redact);
+		return fullyScrubbed !== proseScrubbed;
+	});
 }
 
 /** Dynamic history definitions only; static request tools are intentionally outside this visitor. */
@@ -299,12 +338,39 @@ function mapNativeReplayItem(value: unknown, transform: (text: string) => string
 			return mapNativeField(mapNativeField(value, "code", text), "outputs", content);
 		case "logs":
 			return mapNativeField(value, "logs", text);
-		case "computer_call":
-			return mapNativeField(
+		case "computer_call": {
+			let mapped = mapNativeField(
 				mapNativeField(value, "action", action => mapNativeReplayItem(action, transform)),
 				"actions",
 				content,
 			);
+			mapped = mapNativeField(mapped, "pending_safety_checks", checks =>
+				mapNativeArray(checks, check => (isRecord(check) ? mapNativeField(check, "message", text) : check)),
+			);
+			return mapped;
+		}
+		case "computer_call_output": {
+			let mapped = mapNativeField(value, "output", output => {
+				if (!isRecord(output)) return output;
+				let next = mapNativeField(output, "file_id", text);
+				if (typeof next.image_url === "string" && !next.image_url.startsWith("data:")) {
+					next = mapNativeField(next, "image_url", text);
+				}
+				return next;
+			});
+			mapped = mapNativeField(mapped, "acknowledged_safety_checks", checks =>
+				mapNativeArray(checks, check =>
+					isRecord(check) ? mapNativeField(mapNativeField(check, "code", text), "message", text) : check,
+				),
+			);
+			return mapped;
+		}
+		case "input_image":
+			return typeof value.image_url === "string" && !value.image_url.startsWith("data:")
+				? mapNativeField(value, "image_url", text)
+				: value;
+		case "input_file":
+			return mapNativeField(mapNativeField(value, "file_url", text), "filename", text);
 		case "type":
 			return mapNativeField(value, "text", text);
 		case "shell_call":
@@ -531,22 +597,32 @@ export function redactToolResult(
 	});
 }
 
-function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {
+function redactImageReferences(
+	block: Extract<UserContentBlock, { type: "image" }>,
+	transform: (text: string) => string,
+): Extract<UserContentBlock, { type: "image" }> {
+	const { providerFile } = block;
+	const urlChanged = typeof block.url === "string" && transform(block.url) !== block.url;
+	let providerFileChanged = false;
+	if (providerFile) {
+		const idChanged = typeof providerFile.id === "string" && transform(providerFile.id) !== providerFile.id;
+		const uriChanged = typeof providerFile.uri === "string" && transform(providerFile.uri) !== providerFile.uri;
+		providerFileChanged = idChanged || uriChanged;
+	}
+	if (!urlChanged && !providerFileChanged) return block;
+	return {
+		...block,
+		url: urlChanged ? undefined : block.url,
+		providerFile: providerFileChanged ? undefined : providerFile,
+	};
+}
+
+export function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
-	if (block.type === "image") {
-		const { providerFile } = block;
-		const url = typeof block.url === "string" ? transform(block.url) : block.url;
-		let mappedFile = providerFile;
-		if (providerFile) {
-			const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
-			const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
-			if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
-		}
-		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
-	}
+	if (block.type === "image") return redactImageReferences(block, transform);
 	if (block.type === "video" && block.preview) {
 		const preview = mapToolResultBlock(block.preview, transform);
 		return preview === block.preview
@@ -589,7 +665,7 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 	return mapped ?? value;
 }
 
-function mapToolResultMetadata(
+export function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
@@ -606,12 +682,11 @@ function mapToolResultMetadata(
 	let mappedChecks: typeof acknowledgedSafetyChecks | undefined;
 	for (let index = 0; index < acknowledgedSafetyChecks.length; index++) {
 		const check = acknowledgedSafetyChecks[index];
-		const id = transform(check.id);
 		const code = typeof check.code === "string" ? transform(check.code) : check.code;
 		const message = typeof check.message === "string" ? transform(check.message) : check.message;
-		if (id === check.id && code === check.code && message === check.message) continue;
+		if (code === check.code && message === check.message) continue;
 		mappedChecks ??= acknowledgedSafetyChecks.slice();
-		mappedChecks[index] = { ...check, id, code, message };
+		mappedChecks[index] = { ...check, code, message };
 	}
 	return mappedScreenshot === screenshot && !mappedChecks
 		? metadata
@@ -623,21 +698,23 @@ function mapToolResultMetadata(
 }
 
 /**
- * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
- * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
+ * Obfuscate `text` blocks and clear `image` URL/providerFile references that
+ * match a secret so providers fall back to inline bytes; image bytes and
+ * unaffected blocks pass through. Returns `content` itself when nothing
+ * changed. Shared by outbound provider redaction and the advisor's context view.
  */
 export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
 	obfuscator: SecretObfuscator,
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
 ): C | UserContentBlock[] {
+	const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 	let changed = false;
 	const result = content.map((block): UserContentBlock => {
-		if (block.type !== "text") return block;
-		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
+		const mapped = mapToolResultBlock(block, redact);
+		if (mapped === block) return block;
 		changed = true;
-		return { ...block, text };
+		return mapped;
 	});
 	return changed ? result : content;
 }
@@ -727,10 +804,239 @@ function obfuscateAnthropicCompactionFiles(
 	return { ...payload, filesText, retainedFiles };
 }
 
-function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
+/** Read only documented textual fields; signatures, identifiers and opaque bytes are not redactable text. */
+function maskTextFields<T>(value: T, keys: readonly string[], mask: (text: string) => string): T {
+	if (!isRecord(value)) return value;
+	let result: Record<string, unknown> | undefined;
+	for (const key of keys) {
+		const text = value[key];
+		if (typeof text !== "string") continue;
+		const projected = mask(text);
+		if (projected === text) continue;
+		(result ??= { ...value })[key] = projected;
+	}
+	return (result as T | undefined) ?? value;
+}
+
+function mapChanged<T>(items: T[], project: (item: T) => T): T[] {
+	let result: T[] | undefined;
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index];
+		const next = project(item);
+		if (next !== item) (result ??= items.slice())[index] = next;
+	}
+	return result ?? items;
+}
+
+function cursorRecordHasSecret(record: string, hasSecret: (value: unknown) => boolean): boolean {
+	const parsed = tryParseJson(record);
+	if (parsed === null) return hasSecret(record);
+	if (!isRecord(parsed)) return typeof parsed === "string" && hasSecret(parsed);
+	const { content } = parsed;
+	if (typeof content === "string") return hasSecret(content);
+	return (
+		Array.isArray(content) &&
+		content.some(part => {
+			if (!isRecord(part)) return typeof part === "string" && hasSecret(part);
+			switch (part.type) {
+				case "text":
+				case "reasoning":
+					return hasSecret(part.text);
+				case "tool-call":
+					return hasSecret(part.args);
+				case "tool-result":
+					return hasSecret(part.result);
+				default:
+					return false;
+			}
+		})
+	);
+}
+
+function geminiPartHasSecret(part: Record<string, unknown>, hasSecret: (value: unknown) => boolean): boolean {
+	return (
+		hasSecret(part.text) ||
+		(isRecord(part.functionCall) && hasSecret(part.functionCall.args)) ||
+		(isRecord(part.functionResponse) && hasSecret(part.functionResponse.response)) ||
+		(isRecord(part.executableCode) && hasSecret(part.executableCode.code)) ||
+		(isRecord(part.codeExecutionResult) && hasSecret(part.codeExecutionResult.output)) ||
+		(isRecord(part.fileData) && hasSecret(part.fileData.fileUri))
+	);
+}
+
+/**
+ * Scrub provider-specific assistant metadata, server tool blocks, images, replay
+ * payloads, and error envelopes using `redact`. Shared between live stream masking
+ * (`maskAssistantMessage`) and historical replay (`obfuscateMessageBatch`).
+ */
+export function maskAssistantMessageExtras(
+	message: AssistantMessage,
+	redact: (text: string) => string,
+	options?: {
+		rawContent?: AssistantMessage["content"];
+		clearStreamingPartial?: boolean;
+		shouldDropRawBlock?: (
+			source: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+			current: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+		) => boolean;
+	},
+): AssistantMessage {
+	const redactData = <T>(value: T): T => mapJsonStrings(value as JsonValue, redact) as T;
+	const rawContent = options?.rawContent;
+	const clearStreamingPartial = options?.clearStreamingPartial === true;
+	let result = message;
+	for (let index = 0; index < message.content.length; index++) {
+		const block = message.content[index];
+		let projected = block;
+		switch (block.type) {
+			case "thinking": {
+				const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
+				if (
+					envelope?.reasoningDetails?.some(detail =>
+						detail.type === "reasoning.text"
+							? maskTextFields(detail, ["text"], redact) !== detail
+							: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], redact) !== detail,
+					)
+				) {
+					projected = { ...block, thinkingSignature: envelope.field };
+				}
+				break;
+			}
+			case "toolCall": {
+				let { providerMetadata } = block;
+				if (providerMetadata?.type === "computer") {
+					const actions = mapChanged(providerMetadata.actions, action =>
+						action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
+					);
+					const pendingSafetyChecks = mapChanged(providerMetadata.pendingSafetyChecks, check =>
+						maskTextFields(check, ["message"], redact),
+					);
+					if (
+						actions !== providerMetadata.actions ||
+						pendingSafetyChecks !== providerMetadata.pendingSafetyChecks
+					) {
+						providerMetadata = { ...providerMetadata, actions, pendingSafetyChecks };
+					}
+				}
+				const source = rawContent?.[index];
+				// Owned-tool syntax can carry a JSON-escaped copy that a literal
+				// scan cannot match. A rewritten call cannot reuse that syntax.
+				const argsRewritten = source?.type === "toolCall" && source.arguments !== block.arguments;
+				const trimmedRaw = block.rawBlock?.trim();
+				const parsedRawBlock =
+					trimmedRaw !== undefined && (trimmedRaw.startsWith("{") || trimmedRaw.startsWith("["))
+						? tryParseJson(trimmedRaw)
+						: null;
+				const rawBlockHasSecretJson =
+					parsedRawBlock !== null && mapJsonStrings(parsedRawBlock as JsonValue, redact) !== parsedRawBlock;
+				const shouldDropRaw =
+					rawBlockHasSecretJson ||
+					(argsRewritten && (options?.shouldDropRawBlock ? options.shouldDropRawBlock(source, block) : true));
+				const rawBlock = shouldDropRaw ? undefined : block.rawBlock;
+				const hasPartialJson = clearStreamingPartial && getStreamingPartialJson(block) !== undefined;
+				if (hasPartialJson || providerMetadata !== block.providerMetadata || rawBlock !== block.rawBlock) {
+					projected = { ...block, providerMetadata, rawBlock };
+					if (clearStreamingPartial) clearStreamingPartialJson(projected);
+				}
+				break;
+			}
+			case "anthropicServerTool": {
+				const native = block.block;
+				if (native.type === "server_tool_use") {
+					const input = redactData(native.input);
+					if (input !== native.input) projected = { ...block, block: { ...native, input } };
+				} else {
+					const content = Array.isArray(native.content)
+						? mapChanged(native.content, item => maskTextFields(item, ["text", "title", "url"], redact))
+						: typeof native.content === "string"
+							? redact(native.content)
+							: maskTextFields(native.content, ["message"], redact);
+					if (content !== native.content) projected = { ...block, block: { ...native, content } };
+				}
+				break;
+			}
+			case "image":
+				projected = redactImageReferences(block, redact);
+				break;
+		}
+		if (projected !== block) {
+			if (result === message) result = { ...message, content: message.content.slice() };
+			result.content[index] = projected;
+		}
+	}
+	let { providerPayload, fallbackCreditHandle, stopDetails } = result;
+	// These payloads retain a byte-exact second copy of the output. If it
+	// contains secrets, omit the native state and replay the projected blocks.
+	const hasSecret = (value: unknown) => redactData(value) !== value;
+	switch (providerPayload?.type) {
+		case "cursorHistory":
+			if (providerPayload.records.some(record => cursorRecordHasSecret(record, hasSecret))) {
+				providerPayload = undefined;
+			}
+			break;
+		case "geminiNativeContent":
+			if (providerPayload.content.parts.some(part => geminiPartHasSecret(part, hasSecret))) {
+				providerPayload = undefined;
+			}
+			break;
+		case "anthropicCompaction":
+			if (hasSecret(providerPayload.content)) providerPayload = undefined;
+			break;
+	}
+	if (fallbackCreditHandle?.refusedContent !== undefined) {
+		const preTransformedRefusedContent = transformAssistantReplayText(fallbackCreditHandle.refusedContent, redact);
+		const refusedWrapper = maskAssistantMessageExtras(
+			{
+				...result,
+				providerPayload: undefined,
+				fallbackCreditHandle: undefined,
+				content: preTransformedRefusedContent,
+			},
+			redact,
+			{ rawContent: fallbackCreditHandle.refusedContent, clearStreamingPartial },
+		);
+		const refusedContent = refusedWrapper.content;
+		if (refusedContent !== fallbackCreditHandle.refusedContent) {
+			fallbackCreditHandle = { ...fallbackCreditHandle, refusedContent };
+		}
+	}
+	if (stopDetails) {
+		const explanation = redactData(stopDetails.explanation);
+		if (explanation !== stopDetails.explanation) stopDetails = { ...stopDetails, explanation };
+	}
+	const errorMessage = redactData(result.errorMessage);
+	const errorClassificationMessage = redactData(result.errorClassificationMessage);
+	const toolCallAbortMessages = redactData(result.toolCallAbortMessages);
+	const inputTransformations =
+		result.inputTransformations &&
+		mapChanged(result.inputTransformations, change => maskTextFields(change, ["path", "reason"], redact));
+	if (
+		providerPayload === result.providerPayload &&
+		fallbackCreditHandle === result.fallbackCreditHandle &&
+		stopDetails === result.stopDetails &&
+		errorMessage === result.errorMessage &&
+		errorClassificationMessage === result.errorClassificationMessage &&
+		toolCallAbortMessages === result.toolCallAbortMessages &&
+		inputTransformations === result.inputTransformations
+	) {
+		return result;
+	}
+	return {
+		...result,
+		providerPayload,
+		fallbackCreditHandle,
+		stopDetails,
+		errorMessage,
+		errorClassificationMessage,
+		toolCallAbortMessages,
+		inputTransformations,
+	};
+}
+
+export function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
 	const values = new SecretValueSet();
-	const addText = (text: string | undefined): void => {
-		if (text === undefined) return;
+	const addText = (text: string | null | undefined): void => {
+		if (typeof text !== "string") return;
 		for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text)) {
 			values.add(value);
 		}
@@ -746,21 +1052,86 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 			collectNativeReplayRegexSecretValues(obfuscator, message, values);
 		}
 		if (message.role === "assistant") {
-			for (const block of message.content) {
-				if (block.type === "text") addText(block.text);
-				else if (block.type === "thinking") addText(block.thinking);
-				else if (block.type === "toolCall") {
-					for (const value of collectJsonRegexSecretValues(obfuscator, block.arguments as JsonValue)) {
-						values.add(value);
-					}
-					addText(block.intent);
-					addText(block.rawBlock);
+			const addJson = (value: unknown): void => {
+				if (value === undefined) return;
+				for (const secret of collectJsonRegexSecretValues(obfuscator, value as JsonValue)) {
+					values.add(secret);
 				}
+			};
+			const collectBlocks = (blocks: AssistantMessage["content"]): void => {
+				for (const block of blocks) {
+					if (block.type === "text") {
+						addText(block.text);
+					} else if (block.type === "thinking") {
+						addText(block.thinking);
+						const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
+						for (const detail of envelope?.reasoningDetails ?? []) {
+							if (detail.type === "reasoning.text" && typeof detail.text === "string") addText(detail.text);
+							else if (detail.type === "reasoning.summary" && typeof detail.summary === "string")
+								addText(detail.summary);
+						}
+					} else if (block.type === "toolCall") {
+						addJson(block.arguments);
+						addText(block.intent);
+						addText(block.rawBlock);
+						if (block.providerMetadata?.type === "computer") {
+							for (const action of block.providerMetadata.actions) {
+								if (action.type === "type") addText(action.text);
+							}
+							for (const check of block.providerMetadata.pendingSafetyChecks) {
+								addText(check.message);
+							}
+						}
+					} else if (block.type === "anthropicServerTool") {
+						const native = block.block;
+						if (native.type === "server_tool_use") {
+							addJson(native.input);
+						} else if (Array.isArray(native.content)) {
+							for (const item of native.content) {
+								if (!isRecord(item)) continue;
+								if (typeof item.text === "string") addText(item.text);
+								if (typeof item.title === "string") addText(item.title);
+								if (typeof item.url === "string") addText(item.url);
+							}
+						} else if (typeof native.content === "string") {
+							addText(native.content);
+						} else if (isRecord(native.content) && typeof native.content.message === "string") {
+							addText(native.content.message);
+						}
+					} else if (block.type === "image") {
+						addText(block.url);
+						addText(block.providerFile?.id);
+						addText(block.providerFile?.uri);
+					}
+				}
+			};
+			collectBlocks(message.content);
+			if (message.fallbackCreditHandle?.refusedContent) {
+				collectBlocks(message.fallbackCreditHandle.refusedContent);
+			}
+			addText(message.stopDetails?.explanation);
+			addText(message.errorMessage);
+			addText(message.errorClassificationMessage);
+			addJson(message.toolCallAbortMessages);
+			for (const change of message.inputTransformations ?? []) {
+				addText(change.path);
+				addText(change.reason);
 			}
 			continue;
 		}
 		if (message.role !== "user" && message.role !== "toolResult" && message.role !== "developer") {
 			continue;
+		}
+		if (message.role === "toolResult" && message.providerMetadata?.type === "computer") {
+			const { screenshot, acknowledgedSafetyChecks } = message.providerMetadata;
+			addText(screenshot.file_id);
+			if (typeof screenshot.image_url === "string" && !screenshot.image_url.startsWith("data:")) {
+				addText(screenshot.image_url);
+			}
+			for (const check of acknowledgedSafetyChecks) {
+				addText(check.code);
+				addText(check.message);
+			}
 		}
 		const target = message as UserFacingMessage;
 		if (typeof target.content === "string") {
@@ -768,7 +1139,13 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 			continue;
 		}
 		for (const block of target.content) {
-			if (block.type === "text") addText(block.text);
+			if (block.type === "text") {
+				addText(block.text);
+			} else if (block.type === "image") {
+				addText(block.url);
+				addText(block.providerFile?.id);
+				addText(block.providerFile?.uri);
+			}
 		}
 	}
 	return values;
@@ -782,13 +1159,21 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * Assistant replay is also scanned for plaintext (including in legacy history).
  * Inline image bytes are never walked.
  */
-export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
+export function obfuscateMessages(
+	obfuscator: SecretObfuscator,
+	messages: Message[],
+	sharedRegexSecretValues?: SecretValueSet,
+): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
-	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages), "history");
+	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages, sharedRegexSecretValues), "history");
 }
 
-function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
-	const sharedRegexSecretValues = collectMessageRegexSecretValues(obfuscator, messages);
+function obfuscateMessageBatch(
+	obfuscator: SecretObfuscator,
+	messages: Message[],
+	providedRegexSecretValues?: SecretValueSet,
+): Message[] {
+	const sharedRegexSecretValues = providedRegexSecretValues ?? collectMessageRegexSecretValues(obfuscator, messages);
 	let changed = false;
 	const result = messages.map((message): Message => {
 		let current = message;
@@ -813,15 +1198,41 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 		}
 		if (current.role !== "user" && current.role !== "toolResult" && current.role !== "developer") {
 			if (current.role !== "assistant") return current;
-			const content = transformAssistantReplayText(current.content, text =>
+			const redactAssistantText = (text: string): string =>
 				obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
 					obfuscator.obfuscate(text, sharedRegexSecretValues),
 					sharedRegexSecretValues,
-				),
+				);
+			const origContent = current.content;
+			const content = transformAssistantReplayText(origContent, redactAssistantText);
+			const updatedContent = content === origContent ? current : { ...current, content };
+			const masked = maskAssistantMessageExtras(updatedContent, redactAssistantText, {
+				rawContent: origContent,
+				shouldDropRawBlock: (source, current) => {
+					const strippedOnly = mapJsonStrings(source.arguments as JsonValue, text =>
+						obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(text, sharedRegexSecretValues),
+					);
+					if (!Bun.deepEquals(strippedOnly, current.arguments, true)) return true;
+					if (typeof source.rawBlock === "string") {
+						const trimmed = source.rawBlock.trim();
+						if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.includes("\\")) {
+							return true;
+						}
+					}
+					return false;
+				},
+			});
+			if (masked !== current) changed = true;
+			return masked;
+		}
+		if (current.role === "toolResult" && current.providerMetadata) {
+			const providerMetadata = mapToolResultMetadata(current.providerMetadata, text =>
+				obfuscator.obfuscate(text, sharedRegexSecretValues),
 			);
-			if (content === current.content) return current;
-			changed = true;
-			return { ...current, content };
+			if (providerMetadata !== current.providerMetadata) {
+				current = { ...current, providerMetadata };
+				changed = true;
+			}
 		}
 		const target = current as UserFacingMessage;
 		if (typeof target.content === "string") {
@@ -842,8 +1253,12 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
  * Redact outbound provider context. Only conversation messages are rewritten;
  * the static system prompt and tool schemas pass through unchanged.
  */
-export function obfuscateProviderContext(obfuscator: SecretObfuscator | undefined, context: Context): Context {
+export function obfuscateProviderContext(
+	obfuscator: SecretObfuscator | undefined,
+	context: Context,
+	sharedRegexSecretValues?: SecretValueSet,
+): Context {
 	if (!obfuscator?.obfuscates()) return context;
-	const messages = obfuscateMessages(obfuscator, context.messages);
+	const messages = obfuscateMessages(obfuscator, context.messages, sharedRegexSecretValues);
 	return messages === context.messages ? context : { ...context, messages };
 }
