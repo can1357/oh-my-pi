@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -573,6 +573,7 @@ describe("isolated agent release", () => {
 
 	it("hands a patch-mode run its patch when the release it joins could not commit a branch", async () => {
 		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const warn = vi.spyOn(logger, "warn");
 		const t = await setupKeptAlive("SucceededPatchCommitFailed", {
 			mergeMode: "patch",
 			commitError: new Error("commit exploded"),
@@ -586,8 +587,12 @@ describe("isolated agent release", () => {
 		expect(result.error).toBeUndefined();
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
 		expect(result.branchName).toBeUndefined();
-		// The id's branch name may be another session's branch: a failed commit's ref is left alone.
+		// The id's branch name may be another session's branch: a failed commit's ref is left alone, and logged once.
 		expect(branchCleanup).not.toHaveBeenCalled();
+		await AgentLifecycleManager.global().release("SucceededPatchCommitFailed");
+		expect(
+			warn.mock.calls.filter(([message]) => String(message).includes("could not commit its task branch")),
+		).toHaveLength(1);
 	});
 
 	it("names a joined release's branch-commit failure in a successful branch-mode run's result", async () => {

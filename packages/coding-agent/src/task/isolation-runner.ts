@@ -660,8 +660,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	const reportBranchError = (): void => {
 		if (releaseBranchError === undefined || branchErrorReported) return;
 		branchErrorReported = true;
-		logger.warn("Isolated release could not commit its task branch", {
+		logger.warn("Isolated release could not commit its task branch; the branch may hold part of it", {
 			agentId: opts.agentId,
+			branchName: `omp/task/${opts.agentId}`,
 			error: releaseBranchError,
 		});
 	};
@@ -767,7 +768,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			artifacts = patchOnly;
 			await cleanupTaskBranches(opts.context.repoRoot, [branchName]);
 		}
-		branchErrorReported = true;
+		// A result that keeps the branch names a failure to commit it; one that drops it leaves it to the log, since
+		// a commit that fetched the agent's commits before failing leaves them on the id's branch.
+		if (keepsBranch) branchErrorReported = true;
+		else reportBranchError();
 		const errors = [base.error, captureError, keepsBranch ? releaseBranchError : undefined].filter(
 			(error): error is string => error !== undefined,
 		);
@@ -996,7 +1000,11 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					// A capture can fail after the workspace is retained or after the patch is on disk;
 					// releaseCore reports that, trackLateCleanup a plain cleanup's failure.
 					lateCleanup = captures
-						? deferredCleanup.then(() => releaseCore().then(reportBranchError, () => {}))
+						? deferredCleanup.then(async () => {
+								const release = releaseCore();
+								await releaseCaptured().then(reportBranchError, () => {});
+								await release.catch(() => {});
+							})
 						: deferredCleanup.then(cleanupHandle);
 					trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
 					// The caller removes the run's artifacts once the cleanup it was handed settles;
