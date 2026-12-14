@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -523,6 +523,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let cleanupPromise: Promise<void> | undefined;
 	/** The capture-and-cleanup body, started once by whichever caller comes first. */
 	let releaseCorePromise: Promise<void> | undefined;
+	/** The capture part of {@link releaseCorePromise}, which a result waits for; the workspace removal follows it. */
+	let releaseCapturePromise: Promise<void> | undefined;
 	/** The lifecycle hook's release: the core, after the run-end phase when the run has already returned or thrown. */
 	let hookReleasePromise: Promise<void> | undefined;
 	/** `runSubprocess` has returned or thrown; the run-end capture phase is under way or done. */
@@ -553,66 +555,78 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	};
 	/**
 	 * The capture and workspace removal, one writer: the run-end phase calls it directly, the lifecycle
-	 * hook through {@link releaseIsolation}, which first lets the run-end phase finish.
+	 * hook through {@link releaseIsolation}, which first lets the run-end phase finish. The removal runs once
+	 * the capture is done, whatever the capture did; a failed capture still rejects the release.
 	 */
 	const releaseCore = (): Promise<void> => {
 		if (releaseCorePromise) return releaseCorePromise;
-		releaseCorePromise = (async () => {
-			if (!workspace || !changes || retainWorkspace) {
-				await cleanupHandle();
-				return;
-			}
-			try {
-				let capture: IsolationPatchCapture;
-				try {
-					capture = await writeIsolationPatch(changes, opts.artifactsDir, opts.agentId);
-				} catch (captureErr) {
-					retainWorkspace = true;
-					const retained = await workspace.retain();
-					throw new Error(
-						renderIsolationError({
-							kind: "patch-capture-failed",
-							message: captureErr instanceof Error ? captureErr.message : String(captureErr),
-							retainedDir: retained.dir,
-							sidecarMissing: !retained.sidecarOk,
-						}),
-					);
-				}
-				const patchResult = capture.artifacts;
-				releaseArtifacts = { ...patchResult };
-				AgentRegistry.global().setHistory(opts.agentId, {
-					patchPath: patchResult.patchPath,
-					nestedPatchPaths: patchResult.nestedPatchPaths,
-				});
-				// Nothing changed since the run-end capture the caller already
-				// merged or applied: a branch now would only duplicate that work.
-				if (capture.fingerprint === handedOff) return;
-				// A failed commit leaves the patch on disk; a failed run's result carries its path, and a
-				// successful run's hook logs the failure and cleans up as before.
-				const commitResult = await commitToBranch(
-					workspace.dir,
-					await changes.baseline(),
-					opts.agentId,
-					opts.description,
-					undefined,
-					capture.delta,
-				);
-				releaseArtifacts = {
-					...patchResult,
-					branchName: commitResult?.branchName,
-					branchBaseSha: commitResult?.baseSha,
-				};
-				AgentRegistry.global().setHistory(opts.agentId, {
-					patchPath: patchResult.patchPath,
-					branchName: commitResult?.branchName,
-					nestedPatchPaths: patchResult.nestedPatchPaths,
-				});
-			} finally {
-				await cleanupHandle();
-			}
-		})();
+		const captured = captureForRelease();
+		releaseCapturePromise = captured;
+		releaseCorePromise = captured.then(cleanupHandle, async err => {
+			await cleanupHandle();
+			throw err;
+		});
+		// Callers that wait only for the capture leave the removal to run on: its failure is logged here.
+		captured.catch(() => {});
+		trackLateCleanup(releaseCorePromise, { agentId: opts.agentId, resource: "isolation" });
 		coverExit();
 		return releaseCorePromise;
+	};
+	/**
+	 * Starts the release if none has, and waits for its capture only: a result needs the patch and branch,
+	 * not the workspace removal, which a stalled backend could hold for good.
+	 */
+	const releaseCaptured = (): Promise<void> => {
+		void releaseCore();
+		return releaseCapturePromise ?? Promise.resolve();
+	};
+	/** The release's capture: the patch, then the task branch; a failed patch write retains the workspace. */
+	const captureForRelease = async (): Promise<void> => {
+		if (!workspace || !changes || retainWorkspace) return;
+		let capture: IsolationPatchCapture;
+		try {
+			capture = await writeIsolationPatch(changes, opts.artifactsDir, opts.agentId);
+		} catch (captureErr) {
+			retainWorkspace = true;
+			const retained = await workspace.retain();
+			throw new Error(
+				renderIsolationError({
+					kind: "patch-capture-failed",
+					message: captureErr instanceof Error ? captureErr.message : String(captureErr),
+					retainedDir: retained.dir,
+					sidecarMissing: !retained.sidecarOk,
+				}),
+			);
+		}
+		const patchResult = capture.artifacts;
+		releaseArtifacts = { ...patchResult };
+		AgentRegistry.global().setHistory(opts.agentId, {
+			patchPath: patchResult.patchPath,
+			nestedPatchPaths: patchResult.nestedPatchPaths,
+		});
+		// Nothing changed since the run-end capture the caller already
+		// merged or applied: a branch now would only duplicate that work.
+		if (capture.fingerprint === handedOff) return;
+		// A failed commit leaves the patch on disk; a failed run's result carries its path, and a
+		// successful run's hook logs the failure and cleans up as before.
+		const commitResult = await commitToBranch(
+			workspace.dir,
+			await changes.baseline(),
+			opts.agentId,
+			opts.description,
+			undefined,
+			capture.delta,
+		);
+		releaseArtifacts = {
+			...patchResult,
+			branchName: commitResult?.branchName,
+			branchBaseSha: commitResult?.baseSha,
+		};
+		AgentRegistry.global().setHistory(opts.agentId, {
+			patchPath: patchResult.patchPath,
+			branchName: commitResult?.branchName,
+			nestedPatchPaths: patchResult.nestedPatchPaths,
+		});
 	};
 	let exitCovered = false;
 	/**
@@ -685,19 +699,24 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		});
 		return rememberAgentArtifacts({ ...result, error: result.error ? `${result.error}\n\n${error}` : error });
 	};
-	/** Awaits the started release and merges what it captured; a failed release names its error. */
+	/**
+	 * Awaits the started release's capture and merges what it captured; a failed capture names its error. A
+	 * successful run keeps an empty capture too, which tells the apply step there was nothing to apply; a failed
+	 * run reports a patch only when there were changes.
+	 */
 	const joinStartedRelease = async (base: SingleResult): Promise<SingleResult> => {
 		let captureError: string | undefined;
 		try {
-			await releaseCore();
+			await releaseCaptured();
 		} catch (err) {
 			captureError = err instanceof Error ? err.message : String(err);
 		}
 		const hasChanges =
 			releaseArtifacts.hasRootChanges === true || (releaseArtifacts.nestedPatchPaths?.length ?? 0) > 0;
+		const succeeded = base.exitCode === 0 && !base.error && !base.aborted;
 		return rememberAgentArtifacts({
 			...base,
-			...(hasChanges ? releaseArtifacts : {}),
+			...(hasChanges || succeeded ? releaseArtifacts : {}),
 			...(captureError === undefined
 				? {}
 				: { error: base.error ? `${base.error}\n\n${captureError}` : captureError }),
@@ -926,17 +945,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					// The caller removes the run's artifacts once the cleanup it was handed settles;
 					// a capture writes into them, so it is part of that. A plain cleanup writes nothing,
 					// so it holds the removal no longer than the executor's own deferred cleanup does.
-					if (finish === releaseCore) opts.baseOptions.onCleanupDeferred?.(lateCleanup.catch(() => {}));
+					if (finish === releaseCore)
+						opts.baseOptions.onCleanupDeferred?.(deferredCleanup.then(releaseCaptured).catch(() => {}));
 				} else if (finish === releaseCore) {
 					// The capture writes into the caller's artifacts, which it removes as soon as this
-					// returns, so it is awaited. A failed capture retains the workspace and rejects the
-					// memoised release; the run's result stands.
-					await finish().catch(err => {
-						logger.warn("Isolated run capture failed", {
-							agentId: opts.agentId,
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					// returns, so the capture is awaited; the workspace removal after it runs on, and the id
+					// stays reserved for it below. A failed capture retains the workspace and is logged by
+					// releaseCore; the run's result stands.
+					await releaseCaptured().catch(() => {});
 				} else {
 					await finish();
 				}
@@ -950,10 +966,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			else releaseIrcWakes?.();
 		} finally {
 			runEnded.resolve();
-			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
-			// hands on after it, have settled.
+			// The id is this launch's until its run's deferred cleanup, the workspace cleanup this `finally`
+			// hands on after it, and a release's workspace removal still under way have settled.
 			if (reservation !== undefined) {
-				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
+				const pending = [lateCleanup ?? deferredCleanup, releaseCorePromise].filter(p => p !== undefined);
+				releaseLaunchAfter(
+					AgentRegistry.global(),
+					opts.agentId,
+					reservation,
+					pending.length > 0 ? Promise.allSettled(pending) : undefined,
+				);
 			}
 		}
 	}

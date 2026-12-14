@@ -513,6 +513,46 @@ describe("isolated agent release", () => {
 		expect(t.commitSpy).not.toHaveBeenCalled();
 	});
 
+	it("returns a failed run's capture while the release's workspace removal is still stalled", async () => {
+		const removal = Promise.withResolvers<void>();
+		let releasing: Promise<boolean> | undefined;
+		const t = await setupKeptAlive("FailedRemovalStalled", {
+			cleanup: () => removal.promise,
+			body: async (options, result) => {
+				const session = lifecycleSession();
+				vi.spyOn(session, "dispose").mockResolvedValue();
+				await finishKeptAlive(options, session);
+				releasing = AgentLifecycleManager.global().release(options.id);
+				// The release's capture starts while the run is still running.
+				await t.commitStarted;
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		const result = await t.run();
+		expect(result.branchName).toBe("omp/task/FailedRemovalStalled");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+		expect(events).not.toContain("cleanup");
+		removal.resolve();
+		await releasing;
+		expect(events).toContain("cleanup");
+	});
+
+	it("keeps the empty capture of a successful run whose release started before its run-end capture", async () => {
+		const t = await setupKeptAlive("SucceededEmptyAfterKill", {
+			releasePatch: "",
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id);
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toBeUndefined();
+		expect(result.patchPath).toBe(path.join(t.artifactsDir, "SucceededEmptyAfterKill.patch"));
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe("");
+	});
+
 	it("returns the release's branch for a successful run whose release started before its run-end capture", async () => {
 		const t = await setupKeptAlive("SucceededAfterKill", {
 			body: async (options, result) => {
