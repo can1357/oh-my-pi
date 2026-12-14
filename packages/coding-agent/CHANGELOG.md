@@ -5,6 +5,9 @@
 ### Added
 
 - Added native merge-conflict support: `merge://` lists and resolves every unresolved path of an in-progress merge, `merge://preview/<rev>` previews a merge before running it, and `@union` resolves import and registry conflicts ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 
 ## [19.6.1] - 2026-12-14
 
