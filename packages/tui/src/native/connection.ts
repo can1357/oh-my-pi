@@ -9,7 +9,8 @@
  * ({@link TspConnection.assume}) instead of waiting for the reply; the real
  * reply, when it comes, replaces what was assumed ({@link TspConnection.onHello}).
  *
- * Blob delivery: on the connection's first frame, blobs are asked about with a
+ * Blob delivery: on the connection's first frame referencing blobs (a resumed
+ * transcript's, built after the surface opened), they are asked about with a
  * `blobs` query (when the terminal lists the `blobs` feature) so ones it kept
  * from an earlier session are not resent; unanswered for
  * {@link BLOB_REPLY_MS}, they are uploaded anyway. Later blobs are uploaded
@@ -25,6 +26,7 @@ import {
 	type TspVerb,
 } from "@oh-my-pi/pi-wire";
 import type { InputEvent, TerminalDriver } from "../driver/contract";
+import { CONPTY_CHUNK_BYTES } from "../driver/output/sink";
 import { type Accessor, batch, type Signal, signal } from "../reactive";
 import {
 	decodeTspEvent,
@@ -32,6 +34,7 @@ import {
 	encodeHelloQuery,
 	encodeTsp,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 	type TspHelloOptions,
 	type TspHelloReply,
@@ -106,8 +109,15 @@ type EventListener = (event: TspEvent) => void;
  */
 export type HelloConfirmation = "assumed" | "confirmed" | "unsupported";
 
+/**
+ * The largest APC body sent, whatever the terminal allows: with its header and terminator a chunk
+ * fits the smallest write the output sink makes, which then never ends inside one, where another
+ * writer's bytes would make the terminal reject the whole message.
+ */
+const MAX_APC_BODY = CONPTY_CHUNK_BYTES - 1024;
+
 function apcLimitOf(hello: TspHelloReply): number {
-	return hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT;
+	return Math.min(hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT, MAX_APC_BODY);
 }
 
 function creditsOf(hello: TspHelloReply): number {
@@ -276,7 +286,7 @@ export class TspConnection {
 	}
 
 	sendJson(verb: TspVerb, value: unknown): void {
-		this.send(verb, JSON.stringify(value));
+		this.send(verb, stringifyTspJson(value));
 	}
 
 	/**
@@ -289,9 +299,9 @@ export class TspConnection {
 			if (this.#held.has(id) || this.#asking.has(id) || !getBlob(id)) continue;
 			if (!fresh.includes(id)) fresh.push(id);
 		}
+		if (fresh.length === 0) return;
 		const first = this.#firstPass;
 		this.#firstPass = false;
-		if (fresh.length === 0) return;
 		if (!first || !this.hasFeature("blobs")) {
 			for (const id of fresh) this.#upload(id);
 			return;

@@ -60,7 +60,7 @@ export function beamState(sessionId: string, db: Database = openDatabase(":memor
 }
 
 export function withDb<T>(fn: (path: string, cons: VeracityConsolidator) => T): T {
-	using root = TempDir.createSync("@mnemopi-veracity-");
+	using root = TempDir.createSync("mnemopi-veracity-");
 	const path = root.join("facts.db");
 	const cons = new VeracityConsolidator(path);
 	using _connection = cons.conn;
@@ -101,7 +101,7 @@ export function isolatedDataDir(overrides: Record<string, string | undefined> = 
 	let root: TempDir;
 	let settings: Disposable;
 	beforeEach(() => {
-		root = TempDir.createSync("@mnemopi-cli-");
+		root = TempDir.createSync("mnemopi-cli-");
 		settings = environment({ MNEMOPI_NO_EMBEDDINGS: "1", MNEMOPI_DATA_DIR: root.path(), ...overrides });
 	});
 	afterEach(() => {

@@ -69,6 +69,8 @@ async function createFixture(overrides?: Record<string, unknown>) {
 			getSessionDir: () => sessionDir,
 			getSessionId: () => "current-thread",
 			getCwd: () => agentDir,
+			getBranch: () => [],
+			appendCustomEntry: () => "",
 		},
 		settings,
 		model,
@@ -124,7 +126,7 @@ async function settle(promise: Promise<void>, label: string, timeoutMs = 3000): 
 }
 
 beforeAll(async () => {
-	sharedRoot = await TempDir.create(`@memories-runtime-${Snowflake.next()}`);
+	sharedRoot = await TempDir.create(`memories-runtime-${Snowflake.next()}`);
 });
 
 afterAll(async () => {

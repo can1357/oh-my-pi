@@ -1,6 +1,7 @@
 /** Anthropic on-demand compaction: prefix-only requests, signed replay and failure fallback. */
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type CompactionPreparation,
 	compact,
@@ -534,6 +535,24 @@ describe("compact() Anthropic native lane", () => {
 		expect(first?.historyRewriteAt).toBeLessThan(second?.timestamp ?? 0);
 	});
 
+	test("re-issues the live turn's reasoning: its effort (none included) and forced-off reasoning", async () => {
+		const request = async (options: SummaryOptions) => {
+			const { calls, run } = signedLane(makeModel());
+			await run(makePreparation(), options);
+			expect(calls).toHaveLength(1);
+			return calls[0]!.options;
+		};
+		// Without a live effort, Inherit falls back to the compaction default.
+		expect((await request({ thinkingLevel: ThinkingLevel.Inherit })).reasoning).toBeDefined();
+		expect(
+			(await request({ thinkingLevel: ThinkingLevel.Inherit, liveEffort: { effort: undefined } })).reasoning,
+		).toBeUndefined();
+		expect(await request({ liveEffort: { effort: Effort.Low }, forceReasoningOff: true })).toMatchObject({
+			reasoning: Effort.Low,
+			forceReasoningOff: true,
+		});
+	});
+
 	test("compacts below the old threshold without changing the live request controls", async () => {
 		const { calls, run } = signedLane(makeModel(), { content: "small summary" });
 		const result = await run(makePreparation({ tokensBefore: 1_000 }));
@@ -596,6 +615,8 @@ describe("compact() Anthropic native lane", () => {
 		expect(cause).toBeInstanceOf(AIError.ProviderHttpError);
 		expect((cause as AIError.ProviderHttpError).status).toBe(401);
 		expect(AIError.is(AIError.classify(cause), AIError.Flag.AuthFailed)).toBe(true);
+		// The Anthropic Messages provider loop owns transport retries; callers must not replay on top of it.
+		expect((failure as NativeCompactionError).transportRetried).toBe(true);
 	});
 
 	test("honors the caller's oneshot retry opt-out: one full-context attempt, then the native failure", async () => {

@@ -59,7 +59,6 @@ const RECENT_DIRS_KEY = "omp.recentDirs";
 const CONVERSATIONS_KEY = "omp.panel.conversations";
 const TOAST_MS = 3000;
 const ERROR_TOAST_MS = 6000;
-const COMPACTION_NOTICE = /^(?:compacting context|context compacted|compaction (?:aborted|failed))/i;
 
 /** The tabs a conversation works in and the tab group that holds them. */
 interface Conversation {
@@ -581,6 +580,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	}, [worker, session, conversation, working, waiting, verb, readOnly, title]);
 
 	// ---- sending ----
+	const openingChat = useRef<Promise<PanelSession> | null>(null);
+	const openChatForInput = useCallback(
+		(title: string, tabIds: number[]): Promise<PanelSession> =>
+			(openingChat.current ??= startRpc(settings.value.defaultCwd, title, tabIds).finally(() => {
+				openingChat.current = null;
+			})),
+		[startRpc, settings.value.defaultCwd],
+	);
+
 	const send = useCallback(
 		async (outgoing: Outgoing): Promise<void> => {
 			setLastPrompt(outgoing.display);
@@ -607,9 +615,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 						tab === null ? [] : [tabViewport(tab).then(viewport => tabContextBlock(tab, viewport))],
 					),
 				);
-				const target =
-					sessionRef.current ??
-					(await startRpc(settings.value.defaultCwd, titleFrom(outgoing.display), promptTabIds));
+				const target = sessionRef.current ?? (await openChatForInput(titleFrom(outgoing.display), promptTabIds));
 				target.prompt(composePrompt(blocks, outgoing.text), outgoing.images, { followUp: outgoing.followUp });
 
 				if (outgoing.shortcutIds.length > 0)
@@ -634,7 +640,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				setStrip({ tone: "error", message: `Couldn’t send: ${errorMessage(error)}` });
 			}
 		},
-		[worker, startRpc, settings.value.defaultCwd, shortcuts.set, updateConversation, notify],
+		[worker, openChatForInput, shortcuts.set, updateConversation, notify],
 	);
 
 	const resume = useCallback((): void => {
@@ -735,6 +741,23 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		[editShortcut],
 	);
 
+	const changeSpeed = useCallback(
+		async (text: string, tabs: readonly TabContext[]): Promise<void> => {
+			try {
+				const target = sessionRef.current ?? (await openChatForInput("New chat", tabs.map(tab => tab.tabId)));
+				if (target.kind !== "rpc") {
+					notify("warning", "Change speed in the terminal hosting this session.");
+					return;
+				}
+				// Tab context would turn the RPC builtin into a message for the model.
+				target.prompt(text, []);
+			} catch (error) {
+				setStrip({ tone: "error", message: `Couldn’t change speed: ${errorMessage(error)}` });
+			}
+		},
+		[openChatForInput, notify],
+	);
+
 	const onCommand = useCallback(
 		(command: ComposerCommand): void => {
 			switch (command.kind) {
@@ -743,6 +766,9 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					break;
 				case "compact":
 					compact();
+					break;
+				case "speed":
+					void changeSpeed(command.text, command.tabs);
 					break;
 				case "export-markdown":
 					copyMarkdown();
@@ -767,7 +793,19 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				}
 			}
 		},
-		[newChat, compact, copyMarkdown, exportGif, editShortcut, openShortcut, activeTab, conversation, worker, notify],
+		[
+			newChat,
+			compact,
+			changeSpeed,
+			copyMarkdown,
+			exportGif,
+			editShortcut,
+			openShortcut,
+			activeTab,
+			conversation,
+			worker,
+			notify,
+		],
 	);
 
 	const generateShortcut = useCallback(
@@ -892,7 +930,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 
 	const allToasts = useMemo(
 		() =>
-			[...view.notices.filter(notice => !COMPACTION_NOTICE.test(notice.message)), ...toasts]
+			[...view.notices.filter(notice => notice.compaction === undefined || notice.level !== "info"), ...toasts]
 				.filter(notice => !dismissedToasts.has(notice.id))
 				.sort((a, b) => a.at - b.at),
 		[view.notices, toasts, dismissedToasts],

@@ -54,31 +54,27 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 	});
 
 	it.each([
+		"claude-opus-5-5",
 		"claude-opus-4-8",
 		"claude-haiku-4-5",
-		"claude-fable-5",
+		"claude-fable-5-2",
 		"claude-mythos-5",
 		// Bedrock cross-region inference profiles exercise dotted-prefix identity classification.
 		"us.anthropic.claude-haiku-4-5-20251001-v1:0",
 		"global.anthropic.claude-opus-4-8",
-	])("renders demoted foreign reasoning as bare prose for Claude target %s", id => {
+	])("drops narrative foreign reasoning from assistant turns for Claude target %s", id => {
 		const turn = geminiTurn([{ type: "thinking", thinking: REASONING, thinkingSignature: "google-sig" }, REPLY]);
 		expect(renderDemotedThinking(id, REASONING)).toBe(REASONING);
-		expect(transformedContent(turn, claude(id))).toMatchObject([{ type: "text", text: REASONING }, REPLY]);
+		expect(transformedContent(turn, claude(id))).toEqual([REPLY]);
 	});
 
-	it.each([
-		["a demoted block that becomes final after empty thinking blocks drop", [`${REASONING}\n`, " \n\t"], REASONING],
-		["whitespace already trailing bare demoted thinking", ["The plan is complete.\n \t"], "The plan is complete."],
-	])("trims %s", (_, thoughts, expected) => {
-		const turn = geminiTurn(
-			thoughts.map((thinking, i) => ({
-				type: "thinking",
-				thinking,
-				thinkingSignature: i === 0 ? "google-sig" : "",
-			})),
-		);
-		expect(transformedContent(turn, claude())).toMatchObject([{ type: "text", text: expected }]);
+	it("drops a thinking-only foreign turn targeting Claude instead of leaving an empty assistant message", () => {
+		const turn = geminiTurn([
+			{ type: "thinking", thinking: `${REASONING}\n`, thinkingSignature: "google-sig" },
+			{ type: "thinking", thinking: " \n\t", thinkingSignature: "" },
+		]);
+		const out = transformMessages([{ role: "user", content: "weather in Paris?", timestamp: 0 }, turn], claude());
+		expect(out.some(m => m.role === "assistant")).toBe(false);
 	});
 
 	it("keeps the native thinking block for a same-provider/same-model continuation", () => {

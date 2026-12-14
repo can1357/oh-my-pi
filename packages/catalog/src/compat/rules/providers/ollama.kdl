@@ -6,6 +6,10 @@
 // low/medium/high) wins equal-rank ties instead of erroring.
 
 provider "ollama" priority=-1 {
+	endpoint-type "engine" {
+		// Not `/api/version`: KoboldCpp fakes it. `/v1/models` `owned_by` is a model namespace.
+		detect get="/" text-prefix="Ollama is running"
+	}
 	default-model "gpt-oss:20b"
 	env "OLLAMA_API_KEY"
 	allow-unauthenticated #true

@@ -13,6 +13,9 @@ const READY_TIMEOUT_MS = 30_000;
 /** The rpc command line that stops a session's running turn (`modes/rpc/rpc-mode.ts`). */
 export const RPC_ABORT_LINE = JSON.stringify({ type: "abort" });
 
+/** How often the worker pings the native host, so its watchdog can tell a live session from a dead service worker. */
+const HEARTBEAT_INTERVAL_MS = 60_000;
+
 /** Request id of the worker's own `get_state`, which learns {@link RpcSessionInfo.sessionId}; no panel sees it. */
 const IDENTIFY_ID = "omp-worker:identify";
 
@@ -20,6 +23,8 @@ interface Live {
 	port: chrome.runtime.Port;
 	/** Partial oversized lines by chunk id. */
 	chunks: Map<number, string[]>;
+	/** Periodic `ping` to the native host; cleared when the session ends. */
+	heartbeat?: NodeJS.Timeout;
 }
 
 /** Every rpc session this browser run started, with a native port for each one still running. */
@@ -104,11 +109,13 @@ export class RpcSessions {
 		let relay: { receive(line: string): void; close(): void } | undefined;
 		const timer = setTimeout(() => {
 			ready.reject(new Error(`omp native host did not start omp within ${READY_TIMEOUT_MS / 1000}s`));
+			clearInterval(live.heartbeat);
 			port.disconnect();
 			this.#live.delete(info.sessionKey);
 		}, READY_TIMEOUT_MS);
 
 		const exit = (code: number | null, stderr: string): void => {
+			clearInterval(live.heartbeat);
 			if (!this.#live.has(info.sessionKey)) return;
 			this.#live.delete(info.sessionKey);
 			clearTimeout(timer);
@@ -170,6 +177,16 @@ export class RpcSessions {
 		port.postMessage(open);
 
 		await ready.promise;
+		const ping = () => {
+			try {
+				port.postMessage({ t: "ping" } satisfies ToNativeHost);
+			} catch {
+				// The port is closing; the disconnect listener ends the session.
+			}
+		};
+		// The first ping arms the host's watchdog, which leaves workers that never ping alone.
+		ping();
+		live.heartbeat = setInterval(ping, HEARTBEAT_INTERVAL_MS);
 		// Stop buttons and overlay clicks route a tab to its one session.
 		for (const other of sessions) {
 			if (!other.exited) other.tabIds = other.tabIds.filter(tabId => !info.tabIds.includes(tabId));
@@ -211,6 +228,7 @@ export class RpcSessions {
 		const sessions = await this.list();
 		const live = this.#live.get(sessionKey);
 		if (live) {
+			clearInterval(live.heartbeat);
 			this.#live.delete(sessionKey);
 			live.port.disconnect();
 			this.#ended(sessionKey, null, "closed");

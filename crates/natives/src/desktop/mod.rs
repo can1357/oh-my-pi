@@ -171,6 +171,12 @@ enum Response {
 	Input(Option<DesktopFocusReturn>),
 	/// A typing call's result; see [`control::take_text_unconfirmed`].
 	Typed(DesktopTypeResult),
+	/// A drag call posted as input: what it noted about its outcome (see
+	/// [`control::take_drag_note`]) and its takeover focus report.
+	Dragged {
+		note:         Option<String>,
+		focus_return: Option<DesktopFocusReturn>,
+	},
 	Nodes(Vec<AxNode>),
 	Node(Option<AxNode>),
 	Attributes(Vec<(String, String)>),
@@ -1317,6 +1323,7 @@ impl Worker {
 			.frame_target()
 			.and_then(|target| self.frames.remove(target.key()));
 		control::take_focus_return();
+		control::take_drag_note();
 		// An element action goes only to an element that still reads with the
 		// role and label its ref was read with ([`ax::require_read_as`]).
 		#[cfg(any(target_os = "macos", test))]
@@ -1819,9 +1826,15 @@ impl Worker {
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
 				backend.pointer(target, event, &frame, mode, token)?;
-				Ok(Response::Input(control::take_focus_return()))
+				Ok(Response::Dragged {
+					note:         control::take_drag_note(),
+					focus_return: control::take_focus_return(),
+				})
 			},
 			Request::Scroll { target, x, y, dx, dy, takeover, .. } => {
+				if !dx.is_finite() || !dy.is_finite() {
+					return Err(DesktopError::input_failed("scroll deltas must be finite"));
+				}
 				let (x, y, frame) = self.map_point(target, *x, *y)?;
 				self.backend()?.pointer(
 					target,
@@ -2750,11 +2763,13 @@ impl DesktopSession {
 		let token = c.cancellation.token();
 		Ok(task::blocking("desktop.drag", (), move |_| {
 			match c.call(token, |reply| Request::Drag { target, path, options: o, reply })? {
-				Response::TextSelection(v) => {
-					Ok(DesktopDragResult { selection: Some(v), focus_return: None })
-				},
-				Response::Input(report) => {
-					Ok(DesktopDragResult { selection: None, focus_return: report })
+				Response::TextSelection(v) => Ok(DesktopDragResult {
+					selection:    Some(v),
+					focus_return: None,
+					note:         None,
+				}),
+				Response::Dragged { note, focus_return } => {
+					Ok(DesktopDragResult { selection: None, focus_return, note })
 				},
 				_ => Err(DesktopError::internal("unexpected desktop worker response")),
 			}
@@ -3451,7 +3466,11 @@ mod capture_tests {
 				self.clicks.lock().push(format!("perform {action}"));
 				return Ok(());
 			};
-			ax::require_read_as(|| self.read_as(h).map(ax::AxReadAs::from_props))?;
+			ax::require_read_as(|| {
+				self
+					.read_as(h)
+					.map(|props| ax::AxReadAs::from_props(props, None))
+			})?;
 			let mut tree = tree.lock();
 			let id = tree.element(h)?;
 			if action != "press" {
@@ -3508,7 +3527,11 @@ mod capture_tests {
 			let Some(tree) = &self.tree else {
 				unreachable!("text input not exercised")
 			};
-			ax::require_read_as(|| self.read_as(h).map(ax::AxReadAs::from_props))?;
+			ax::require_read_as(|| {
+				self
+					.read_as(h)
+					.map(|props| ax::AxReadAs::from_props(props, None))
+			})?;
 			{
 				let mut tree = tree.lock();
 				let id = tree.element(h)?;
@@ -3517,7 +3540,11 @@ mod capture_tests {
 					after_write(&mut tree, id);
 				}
 			}
-			ax::confirm_read_as("the text", || self.read_as(h).map(ax::AxReadAs::from_props))
+			ax::confirm_read_as("the text", Some(value), |holds| {
+				self
+					.read_as(h)
+					.map(|props| ax::AxReadAs::from_props(props, holds))
+			})
 		}
 
 		fn focus(&mut self, h: &AxHandle) -> CoreResult<()> {
@@ -3820,7 +3847,11 @@ mod capture_tests {
 				.queries_at_input
 				.lock()
 				.push(*self.window_queries.lock());
-			ax::require_read_as(|| self.read_as(h).map(ax::AxReadAs::from_props))?;
+			ax::require_read_as(|| {
+				self
+					.read_as(h)
+					.map(|props| ax::AxReadAs::from_props(props, None))
+			})?;
 			if let Some(tree) = &self.tree {
 				tree.lock().element(h)?;
 			}
@@ -3840,7 +3871,11 @@ mod capture_tests {
 				.queries_at_input
 				.lock()
 				.push(*self.window_queries.lock());
-			ax::require_read_as(|| self.read_as(element).map(ax::AxReadAs::from_props))?;
+			ax::require_read_as(|| {
+				self
+					.read_as(element)
+					.map(|props| ax::AxReadAs::from_props(props, None))
+			})?;
 			let (target, event) = backend::locate_element_click(self, element, click)?;
 			click.send(self, &target, event, &FrameGeometry::identity_global(), token)
 		}
@@ -4857,10 +4892,43 @@ mod capture_tests {
 			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
 			tree.lock().after_write = Some(|tree, id| {
 				tree.titles.insert(id, "Street");
+				tree.values.insert(id, "Cupertino");
 			});
 			let error = set(&mut worker, "e3").expect_err("a relabelled write");
 			assert_eq!(error.code, ErrorCode::AxUnconfirmed, "{}", error.message);
 			assert_eq!(tree.lock().written, [(3, "Cupertino".to_owned())]);
+		}
+		{
+			// A field naming itself by its content reads the text written as
+			// both label and value: it is the same control while its role holds,
+			// and its ref, not re-keyed, refuses the next action.
+			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
+			tree.lock().after_write = Some(|tree, id| {
+				tree.titles.insert(id, "Cupertino");
+				tree.values.insert(id, "Cupertino");
+			});
+			set(&mut worker, "e3").unwrap();
+			assert_eq!(press(&mut worker, "e3").unwrap_err().code, ErrorCode::StaleRef);
+			assert!(tree.lock().pressed.is_empty());
+		}
+		{
+			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
+			tree.lock().after_write = Some(|tree, id| {
+				tree.titles.insert(id, "Cupertino");
+				tree.values.insert(id, "Cupertino");
+				tree.roles.insert(id, "textfield");
+			});
+			let error = set(&mut worker, "e3").expect_err("a write whose element changed role");
+			assert_eq!(error.code, ErrorCode::AxUnconfirmed, "{}", error.message);
+		}
+		{
+			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
+			tree.lock().after_write = Some(|tree, id| {
+				tree.titles.insert(id, "Cupertino");
+				tree.values.insert(id, "Street");
+			});
+			let error = set(&mut worker, "e3").expect_err("a label without the value");
+			assert_eq!(error.code, ErrorCode::AxUnconfirmed, "{}", error.message);
 		}
 		// The app rebuilds the element once the text lands: the read after the
 		// write cannot tell, so the write's own read-back stands.
@@ -5779,6 +5847,24 @@ mod capture_tests {
 		assert_eq!(*captures.lock(), 1, "invalid zoom must not reach the capture backend");
 	}
 
+	#[test]
+	fn scroll_rejects_non_finite_deltas_before_resolving_the_target() {
+		let mut worker = worker_with(FakeWaylandBackend::new());
+		let token = CancellationSource::default().token();
+		for (dx, dy) in [(f64::INFINITY, 0.0), (0.0, f64::NAN)] {
+			let request = Request::Scroll {
+				target: Target::Window(WAYLAND_ID.to_string()),
+				x: 1.0,
+				y: 1.0,
+				dx,
+				dy,
+				takeover: Takeover::new(None, None),
+				reply: flume::unbounded().0,
+			};
+			assert_eq!(worker.process(&request, &token).err().unwrap().code, ErrorCode::InputFailed);
+		}
+	}
+
 	/// With no input route, every pointer and keyboard call, element clicks
 	/// included, is refused at once: before it waits for control another session
 	/// holds or resolves a frame or a window, so none of them asks for a
@@ -6158,7 +6244,10 @@ mod capture_tests {
 		let backend = FakeWaylandBackend::new();
 		let clicks = Arc::clone(&backend.clicks);
 		let mut worker = worker_with(backend);
-		assert!(matches!(drag(&mut worker), Response::Input(None)));
+		assert!(matches!(drag(&mut worker), Response::Dragged {
+			note:         None,
+			focus_return: None,
+		}));
 		assert_eq!(*clicks.lock(), [WAYLAND_ID]);
 	}
 

@@ -30,7 +30,7 @@ import {
 	searchPathTier,
 } from "./path-utils";
 import { isRawSelector } from "./read-selector";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -125,6 +125,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
 		);
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pat?: unknown; path?: string } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
+	};
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
 	get description(): string {

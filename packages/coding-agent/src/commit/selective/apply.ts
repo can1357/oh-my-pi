@@ -35,6 +35,8 @@ export interface CommitRequest {
 	amend?: boolean;
 	/** Skip the `pre-commit` and `commit-msg` hooks, like `git commit --no-verify`. */
 	noVerify?: boolean;
+	/** Commit even when nothing is selected, like `git commit --allow-empty`: the new commit has HEAD's tree. */
+	allowEmpty?: boolean;
 }
 
 /** Result of {@link commitSelection}. */
@@ -99,9 +101,9 @@ async function patchFor(repo: VcsGitRepo, change: SelectedChange, signal?: Abort
 }
 
 /**
- * Commit the draft's selection on top of the current HEAD.
+ * Commit the draft's selection on top of the current HEAD; with `allowEmpty`, an empty selection commits HEAD's tree.
  * @throws when a merge, cherry-pick, revert, rebase, or git am is in progress, or the index has
- * unresolved conflicts; when nothing is selected;
+ * unresolved conflicts; when nothing is selected and `allowEmpty` is not set;
  * on `amend` when the branch has no commit yet or HEAD moved since the draft; when HEAD moved onto
  * changes that conflict with the selection; when a hook fails; when the shared index cannot be prepared;
  * or when the checkout is colocated with Jujutsu.
@@ -115,7 +117,7 @@ export async function commitSelection(
 	},
 ): Promise<CommitOutcome> {
 	const changes = draft.selection();
-	if (changes.length === 0) {
+	if (changes.length === 0 && !request.allowEmpty) {
 		if (draft.paths.length > 0) throw new Error("Nothing selected; use take() first.");
 		throw new Error(
 			draft.skipped.length > 0
@@ -141,7 +143,7 @@ export async function commitSelection(
 		const patch = await patchFor(repo, change, context.signal);
 		if (patch) patches.push({ path: change.path, patch });
 	}
-	if (patches.length === 0) throw new Error("The selection matches HEAD; nothing to commit.");
+	if (patches.length === 0 && !request.allowEmpty) throw new Error("The selection matches HEAD; nothing to commit.");
 	if (request.amend && draft.head === null) throw new Error("Nothing to amend: the branch has no commits yet.");
 	const joined = vcs.joinPatches(patches.map(entry => entry.patch));
 	const indexPath = path.join(
@@ -161,11 +163,16 @@ export async function commitSelection(
 					`HEAD moved from ${shortSha(draft.head)} to ${shortSha(head)} since the draft; build a new draft to amend ${shortSha(head)}.`,
 				);
 			}
+			if (patches.length === 0 && head === null) {
+				throw new Error(
+					"allowEmpty needs an existing HEAD; make the branch's first commit with plain `git commit`.",
+				);
+			}
 			// Hooks see this index; preserve HEAD's sparse exclusions from the shared index.
 			if (head === null) await fs.rm(indexPath, { force: true });
 			else await repo.readTreeKeepingSparse(head, indexPath, context.signal);
 			try {
-				await repo.applyPatch(joined, { cached: true, indexPath }, context.signal);
+				if (patches.length > 0) await repo.applyPatch(joined, { cached: true, indexPath }, context.signal);
 			} catch (error) {
 				if (head === draft.head) throw error;
 				const blocked: string[] = [];
@@ -177,18 +184,19 @@ export async function commitSelection(
 				);
 			}
 			try {
-				committed = await repo.commitReconciled(
-					message,
-					{
-						indexPath,
-						expectedHead: head ?? undefined,
-						amend: request.amend ?? false,
-						noVerify: request.noVerify ?? false,
-						hookSession: context.hookSession,
-					},
-					joined,
-					context.signal,
-				);
+				const commitOptions = {
+					indexPath,
+					expectedHead: head ?? undefined,
+					amend: request.amend ?? false,
+					noVerify: request.noVerify ?? false,
+					allowEmpty: request.allowEmpty ?? false,
+					hookSession: context.hookSession,
+				};
+				// An empty selection has no patch to reconcile; the private index already holds HEAD's tree.
+				committed =
+					patches.length > 0
+						? await repo.commitReconciled(message, commitOptions, joined, context.signal)
+						: { sha: await repo.commitCreate(message, commitOptions, context.signal), indexNotes: [] };
 				base = head;
 			} catch (error) {
 				if (!(vcs.isVcsError(error) && error.code === "HeadMoved") || attempt >= HEAD_RACE_ATTEMPTS) throw error;

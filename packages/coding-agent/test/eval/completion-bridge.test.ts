@@ -97,7 +97,7 @@ interface SessionOptions {
 }
 
 function makeSession(opts: SessionOptions = {}): ToolSession {
-	const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+	const settings = Settings.isolated({ "task.isolation.enabled": false });
 	const roles = opts.roles ?? { smol: "p/smol", slow: "p/slow" };
 	for (const role in roles) {
 		const value = roles[role as keyof typeof roles];
@@ -187,7 +187,7 @@ import { executePython } from ${JSON.stringify(executorPath)};
 import { Settings } from ${JSON.stringify(settingsPath)};
 
 const SMOL = ${JSON.stringify(SMOL)};
-const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+const settings = Settings.isolated({ "task.isolation.enabled": false });
 settings.setModelRole("smol", "p/smol");
 settings.setModelRole("slow", "p/slow");
 const session = {
@@ -277,6 +277,12 @@ describe("runEvalCompletion", () => {
 		slow("explicit :off", [makeReasoningModel("x")], "p/x:off", undefined, { disabled: true }),
 		slow(":auto", [makeReasoningModel("x")], "p/x:auto", Effort.High),
 		slow("bare selector", [makeReasoningModel("x")], "p/x", Effort.High),
+		slow(
+			"slow fallback uses the highest ordinary depth, never Persistent",
+			[makeReasoningModel("x", [Effort.Low, Effort.Persistent])],
+			"p/x",
+			Effort.Low,
+		),
 		slow("literal :max model id", [makeReasoningModel("slow:max")], "p/slow:max", Effort.High),
 		...["p/slow:max", "P/Slow:max", "P/slow:max"].map(selector =>
 			slow(`case-insensitive literal ${selector}`, [makeReasoningModel("Slow:max")], selector, Effort.High),
@@ -662,7 +668,7 @@ describe("runEvalCompletion", () => {
 	});
 
 	it("dumps captured provider frames to a .log when a completion fails", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-completion-dump-");
+		using tempDir = TempDir.createSync("omp-eval-completion-dump-");
 		const session = makeSession();
 		// ToolSession narrows `sessionManager`; the dump only needs `getArtifactsDir`.
 		const scoped = session as { sessionManager?: { getArtifactsDir: () => string | null } };
@@ -817,6 +823,121 @@ describe("runEvalCompletion", () => {
 	});
 });
 
+describe("runEvalCompletion model roles", () => {
+	const FAST_1 = makeModel("p", "fast1");
+	const FAST_2 = makeModel("p", "fast2");
+	const FALLBACK = makeModel("p", "fallback");
+
+	/** A session whose `fastrole` model role is `role`, with optional retry chains for it. */
+	function roleSession(available: Model<Api>[], role: string, chains?: Record<string, string[]>): ToolSession {
+		const session = makeSession({ available, chains });
+		session.settings.setModelRole("fastrole", role);
+		return session;
+	}
+
+	it("resolves the configured first available model and calls completeSimple with that model", async () => {
+		const spy = mockCompletions(0);
+		const session = roleSession([FAST_1, FAST_2], "p/fast1");
+
+		const result = await complete(session, { model: "@fastrole" });
+
+		expect(result.details.model).toBe("p/fast1");
+		expect(calledIds(spy)).toEqual(["fast1"]);
+	});
+
+	it("tries the role's chain entry after the role model's completeSimple rejects", async () => {
+		const spy = mockCompletions(1, assistant({ text: "fallback answer" }));
+		const session = roleSession([FAST_1, FALLBACK], "p/fast1", { fastrole: ["p/fallback"] });
+
+		expect(await complete(session, { model: "@fastrole" })).toEqual({
+			text: "fallback answer",
+			details: { model: "p/fallback", tier: undefined, structured: false },
+		});
+		expect(calledIds(spy)).toEqual(["fast1", "fallback"]);
+	});
+
+	it("rejects an unknown role instead of matching it against model ids that contain `@`", async () => {
+		const spy = mockCompletions(0);
+		// Vertex-style ids carry `@`: an unknown `@def` must not substring-match `claude-opus-4-8@default`.
+		const session = roleSession([FAST_1, makeModel("google-vertex", "claude-opus-4-8@default")], "p/fast1");
+
+		await expect(complete(session, { model: "@def" })).rejects.toThrow('model role "def"');
+		await expect(complete(session, { model: "@def:low" })).rejects.toThrow('model role "def"');
+		// A known role later in a list must not carry the unknown first entry into model-id matching.
+		await expect(complete(session, { model: "@def,@fastrole" })).rejects.toThrow("one model role, not a list");
+		expect(spy).not.toHaveBeenCalled();
+	});
+});
+
+describe("runEvalCompletion role suffixes, built-in roles and tier names", () => {
+	it("applies a :level suffix on the request to a configured role", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ available: [makeReasoningModel("fast1")] });
+		session.settings.setModelRole("fastrole", "p/fast1");
+
+		const result = await complete(session, { model: "@fastrole:low" });
+
+		expect(result.details.model).toBe("p/fast1");
+		expect(calledIds(spy)).toEqual(["fast1"]);
+		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.Low);
+	});
+
+	it.each(["low", "max"])("journals a @fastrole:%s request under the role name, not the suffix", async level => {
+		mockCompletions(0);
+		const sessionManager = SessionManager.inMemory();
+		const base = makeSession({ available: [makeReasoningModel("fast1")] });
+		base.settings.setModelRole("fastrole", "p/fast1");
+		const session = { ...base, sessionManager } as ToolSession;
+
+		await complete(session, { model: `@fastrole:${level}` });
+
+		const journaled = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(journaled).toHaveLength(1);
+		expect(journaled[0]).toMatchObject({ role: "fastrole" });
+	});
+
+	it("matches a model-keyed fallback chain at the effort the role configures", async () => {
+		const spy = mockCompletions(1, assistant({ text: "fallback answer" }));
+		const base = makeSession({
+			available: [makeReasoningModel("fast1"), makeModel("p", "fallback")],
+			chains: { "p/fast1:low": ["p/fallback"] },
+		});
+		base.settings.setModelRole("fastrole", "p/fast1:low");
+		const session = base;
+
+		expect(await complete(session, { model: "@fastrole" })).toMatchObject({ details: { model: "p/fallback" } });
+		expect(calledIds(spy)).toEqual(["fast1", "fallback"]);
+	});
+
+	it("resolves a built-in role with no modelRoles entry, such as @smol", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ roles: {}, available: [makeModel("p", "claude-haiku-5-5")] });
+
+		await complete(session, { model: "@smol" });
+
+		expect(calledIds(spy)).toEqual(["claude-haiku-5-5"]);
+	});
+
+	it("maps @default to the default tier, so the active model is preferred over the role", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ roles: { default: "p/default" }, activeModel: "p/slow" });
+
+		await complete(session, { model: "@default" });
+
+		expect(calledIds(spy)).toEqual(["slow"]);
+	});
+
+	it("maps @slow to the slow tier, so it enables thinking on a reasoning model", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ available: [SMOL, REASONING_SLOW] });
+
+		await complete(session, { model: "@slow" });
+
+		expect(calledIds(spy)).toEqual(["slow"]);
+		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.High);
+	});
+});
+
 describe("completion() through eval runtimes", () => {
 	const tempDirs: TempDir[] = [];
 	afterEach(() => {
@@ -828,7 +949,7 @@ describe("completion() through eval runtimes", () => {
 	});
 
 	function jsOptions() {
-		const tempDir = TempDir.createSync("@omp-eval-completion-js-");
+		const tempDir = TempDir.createSync("omp-eval-completion-js-");
 		tempDirs.push(tempDir);
 		return {
 			cwd: tempDir.path(),
@@ -904,7 +1025,7 @@ describe("completion() through eval runtimes", () => {
 	});
 
 	it("exposes plain and structured completion() in the Python runtime", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-completion-py-");
+		using tempDir = TempDir.createSync("omp-eval-completion-py-");
 		const result = await runPythonCompletionsInSubprocess(tempDir);
 		expect(result.exitCode).toBe(0);
 		expect(JSON.parse(result.output.trim())).toEqual({

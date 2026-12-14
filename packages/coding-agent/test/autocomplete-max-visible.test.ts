@@ -6,7 +6,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 
 it("reads the autocomplete limit from config.yml", async () => {
-	using dir = TempDir.createSync("@omp-autocomplete-settings-");
+	using dir = TempDir.createSync("omp-autocomplete-settings-");
 	const state = beginSettingsTest();
 	try {
 		await Bun.write(dir.join("agent", "config.yml"), "autocompleteMaxVisible: 15\n");

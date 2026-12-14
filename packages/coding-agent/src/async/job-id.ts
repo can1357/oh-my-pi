@@ -347,6 +347,7 @@ function unwrapCommand(tokens: readonly ShellToken[], depth: number): ShellToken
 
 		if (
 			name === "nohup" ||
+			name === "setsid" ||
 			name === "time" ||
 			name === "command" ||
 			name === "exec" ||
@@ -488,6 +489,5 @@ export function sanitizeJobSlug(slug: string | undefined): string | undefined {
 /** Derive the default base slug for an auto-named managed job. */
 export function deriveJobSlug(type: AsyncJobType, label: string, command?: string): string {
 	if (type === "bash") return deriveBashJobSlug(command ?? label);
-	if (type === "eval") return deriveTextSlug(label) || "eval";
-	return deriveTextSlug(label) || "task";
+	return deriveTextSlug(label) || type;
 }

@@ -12,7 +12,7 @@ import type { SessionEntry, SessionHeader } from "@oh-my-pi/omp-stats/types";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-trace-");
+installStatsTestIsolation("pi-stats-trace-");
 
 const T = 1_700_000_000_000;
 const PROJECT = "--tmp--proj--";

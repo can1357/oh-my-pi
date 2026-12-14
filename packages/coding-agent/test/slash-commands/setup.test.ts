@@ -7,7 +7,7 @@ describe("/setup slash command", () => {
 		expect(await h.run(input)).toBe(true);
 		expect(h.showProviderSetup).toHaveBeenCalledTimes(1);
 		expect(h.showWarning).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it.each([
@@ -18,6 +18,6 @@ describe("/setup slash command", () => {
 		expect(await h.run(input)).toBe(true);
 		expect(h.showProviderSetup).not.toHaveBeenCalled();
 		expect(h.showWarning).toHaveBeenCalledWith(usage);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });

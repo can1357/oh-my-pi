@@ -8,13 +8,14 @@ import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/ext
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInputContext, type Gate, gate } from "./helpers/tcodingagen16";
+import { createInputContext, draftParts, type Gate, gate } from "./helpers/tcodingagen16";
 
 const ENTER = "enter";
 const FOLLOW_UP = "ctrl+enter";
@@ -78,8 +79,8 @@ async function createHarness(factory: ExtensionFactory) {
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
 	let enterCompletion: Promise<void> | undefined;
-	editor.onSubmit = text => {
-		enterCompletion = Promise.resolve(onSubmit?.(text));
+	editor.onSubmit = (text, richText) => {
+		enterCompletion = Promise.resolve(onSubmit?.(text, richText));
 		return enterCompletion;
 	};
 	const followUp = vi.spyOn(controller, "handleFollowUp");
@@ -98,7 +99,7 @@ async function createHarness(factory: ExtensionFactory) {
 	function draftWithImage(text = "original [Image #1]", image = originalImage, link = "local://original.png") {
 		editor.pendingImages.splice(0, editor.pendingImages.length, image);
 		editor.pendingImageLinks.splice(0, editor.pendingImageLinks.length, link);
-		editor.setText(text);
+		editor.setRichText(draftParts(editor, text));
 	}
 	/** Submit with `key`, run `edit` once `g` holds, then release it. */
 	async function submitDuring(key: string, g: Gate, edit: () => void) {
@@ -155,12 +156,15 @@ describe("interactive native input ingress", () => {
 			images,
 		});
 		expect(seen).toEqual([
-			event("original [Image #1]", [originalImage]),
+			event('original <IMG id="1" path="local://original.png"/>', [originalImage]),
 			event("changed [Image #1]", [originalImage]),
 			event("changed [Image #1]", [transformedImage]),
 		]);
 		expect(h.prompt.mock.calls).toEqual([
-			["changed [Image #1] final", { streamingBehavior: "followUp", images: [transformedImage] }],
+			[
+				"changed [Image #1] final",
+				expect.objectContaining({ streamingBehavior: "followUp", images: [transformedImage] }),
+			],
 		]);
 		expect(h.editor.pendingImages).toEqual([transformedImage]);
 		const link = h.editor.pendingImageLinks[0]!;
@@ -185,8 +189,8 @@ describe("interactive native input ingress", () => {
 			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg");
 		});
 		await repeated;
-		expect(seen).toEqual(["original [Image #1]"]);
-		expect(h.editor.expandedText()).toBe("new draft [Image #1]");
+		expect(seen).toEqual(['original <IMG id="1" path="local://original.png"/>']);
+		expect(h.editor.expandedText()).toBe('new draft <IMG id="1" path="local://new.jpeg"/>');
 		expect(h.draft()).toEqual({ images: [transformedImage], links: ["local://new.jpeg"] });
 	});
 
@@ -228,8 +232,16 @@ describe("interactive native input ingress", () => {
 				h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"),
 			);
 
-			expect(h.session.followUp.mock.calls).toEqual([["inspect [Image #1]", [originalImage]]]);
-			expect(h.editor.expandedText()).toBe("/queue inspect [Image #2]\n\nnewer [Image #1]");
+			expect(h.session.followUp.mock.calls).toEqual([
+				[
+					'inspect <IMG id="1" path="local://original.png"/>',
+					[originalImage],
+					{ richText: ["inspect ", { type: "image", n: 1, link: "local://original.png" }] },
+				],
+			]);
+			expect(h.editor.expandedText()).toBe(
+				'/queue inspect <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://newer.jpg"/>',
+			);
 			expect(h.draft()).toEqual({
 				images: [newerImage, originalImage],
 				links: ["local://newer.jpg", "local://original.png"],
@@ -250,10 +262,14 @@ describe("interactive native input ingress", () => {
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"));
 
 		expect(h.session.followUp.mock.calls).toEqual([
-			["first [Image #1]", [originalImage]],
-			["second", undefined],
+			[
+				'first <IMG id="1" path="local://original.png"/>',
+				[originalImage],
+				{ richText: ["first ", { type: "image", n: 1, link: "local://original.png" }] },
+			],
+			["second", undefined, { richText: ["second"] }],
 		]);
-		expect(h.editor.expandedText()).toBe("=> second\n\nnewer [Image #1]");
+		expect(h.editor.expandedText()).toBe('=> second\n\nnewer <IMG id="1" path="local://newer.jpg"/>');
 		expect(h.editor.pendingImages).toEqual([newerImage]);
 		expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
 	});
@@ -263,8 +279,8 @@ describe("interactive native input ingress", () => {
 		const h = await createHarness(holdInput(g));
 		h.editor.setText("/queue inspect the result");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
-		expect(h.session.followUp.mock.calls).toEqual([["inspect the result", undefined]]);
-		expect(h.editor.expandedText()).toBe("newer [Image #1]");
+		expect(h.session.followUp.mock.calls).toEqual([["inspect the result", undefined, { richText: undefined }]]);
+		expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://original.png"/>');
 		expect(h.draft()).toEqual(ORIGINAL);
 	});
 
@@ -284,8 +300,8 @@ describe("interactive native input ingress", () => {
 		await h.submitDuring(FOLLOW_UP, g, () =>
 			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg"),
 		);
-		expect(h.editor.expandedText()).toContain("original [Image #2]");
-		expect(h.editor.expandedText()).toContain("new draft [Image #1]");
+		expect(h.editor.expandedText()).toContain('original <IMG id="2" path="local://original.png"/>');
+		expect(h.editor.expandedText()).toContain('new draft <IMG id="1" path="local://new.jpeg"/>');
 		expect(h.draft()).toEqual({
 			images: [transformedImage, originalImage],
 			links: ["local://new.jpeg", "local://original.png"],
@@ -293,7 +309,7 @@ describe("interactive native input ingress", () => {
 	});
 
 	it("Ctrl+Enter skill dispatch preserves drafts typed during both interception and queue rejection", async () => {
-		using temp = TempDir.createSync("@omp-native-input-skill-");
+		using temp = TempDir.createSync("omp-native-input-skill-");
 		const hook = gate();
 		const dispatch = gate();
 		const h = await createHarness(holdInput(hook));
@@ -316,12 +332,14 @@ describe("interactive native input ingress", () => {
 			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg");
 			void dispatch.entered.then(() => {
 				duringDispatch = h.editor.expandedText();
-				h.editor.setText(`${duringDispatch} still typing`);
+				h.editor.insertText(" still typing");
 				dispatch.release();
 			});
 		});
-		expect(duringDispatch).toBe("new draft [Image #1]");
-		expect(h.editor.expandedText()).toBe("/skill:review original [Image #2]\n\nnew draft [Image #1] still typing");
+		expect(duringDispatch).toBe('new draft <IMG id="1" path="local://new.jpeg"/>');
+		expect(h.editor.expandedText()).toBe(
+			'/skill:review original <IMG id="2" path="local://original.png"/>\n\nnew draft <IMG id="1" path="local://new.jpeg"/> still typing',
+		);
 		expect(h.draft()).toEqual({
 			images: [transformedImage, originalImage],
 			links: ["local://new.jpeg", "local://original.png"],
@@ -341,7 +359,7 @@ describe("interactive native input ingress", () => {
 		h.draftWithImage("/new original [Image #1]");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
 
-		expect(h.editor.expandedText()).toBe("/new\n\nnewer [Image #1]");
+		expect(h.editor.expandedText()).toBe('/new\n\nnewer <IMG id="1" path="local://original.png"/>');
 		expect(h.editor.pendingImages).toEqual([originalImage, transformedImage]);
 		const link = h.editor.pendingImageLinks[1]!;
 		expect(h.blobs.get(link)?.toString()).toBe("replacement");
@@ -359,11 +377,14 @@ describe("interactive native input ingress", () => {
 		h.draftWithImage("/plan fix [Image #1]");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"));
 
-		expect(handlePlanModeCommand).toHaveBeenCalledWith("fix [Image #1]", {
+		expect(handlePlanModeCommand).toHaveBeenCalledWith('fix <IMG id="1" path="local://original.png"/>', {
 			images: [originalImage],
 			imageLinks: ["local://original.png"],
+			richText: ["fix ", { type: "image", n: 1, link: "local://original.png" }],
 		});
-		expect(h.editor.expandedText()).toBe("/plan fix [Image #2]\n\nnewer [Image #1]");
+		expect(h.editor.expandedText()).toBe(
+			'/plan fix <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://newer.jpg"/>',
+		);
 		expect(h.draft()).toEqual({
 			images: [newerImage, originalImage],
 			links: ["local://newer.jpg", "local://original.png"],
@@ -389,15 +410,18 @@ describe("interactive native input ingress", () => {
 			await h.submitDuring(ENTER, g, () => {
 				h.editor.pendingImages.push(newerImage);
 				h.editor.pendingImageLinks.push("local://newer.jpg");
-				h.editor.setText("newer [Image #1]");
+				h.editor.setRichText(draftParts(h.editor, "newer [Image #1]"));
 			});
 
-			expect(handle).toHaveBeenCalledWith("fix this block [Image #1]", [originalImage]);
+			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', [
+				originalImage,
+			]);
 			expect(h.draft()).toEqual({ images: [newerImage], links: ["local://newer.jpg"] });
 			await h.pressSubmit(ENTER);
-			expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", {
+			expect(h.prompt).toHaveBeenCalledWith('newer <IMG id="1" path="local://newer.jpg"/>', {
 				streamingBehavior: "steer",
 				images: [newerImage],
+				richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
 			});
 		},
 	);
@@ -412,7 +436,7 @@ describe("interactive native input ingress", () => {
 			h.ctx[handler] = vi.fn(async () => false);
 			h.draftWithImage(`/${command} fix this block [Image #1]`);
 			await h.pressSubmit(ENTER);
-			expect(h.editor.expandedText()).toBe(`/${command} fix this block [Image #1]`);
+			expect(h.editor.expandedText()).toBe(`/${command} fix this block <IMG id="1" path="local://original.png"/>`);
 			expect(h.draft()).toEqual(ORIGINAL);
 
 			h.editor.clearDraft();
@@ -442,26 +466,30 @@ describe("interactive native input ingress", () => {
 			if (ctx) expect(h.ctx.showStatus).toHaveBeenCalledWith(`/${command} is host-only during a collab session`);
 			else
 				expect(h.ctx.showWarning).toHaveBeenCalledWith(`/${command} takes text only; remove the images to run it`);
-			expect(h.editor.expandedText()).toBe(`/${command} look at this [Image #1]`);
+			expect(h.editor.expandedText()).toBe(`/${command} look at this <IMG id="1" path="local://original.png"/>`);
 			expect(h.draft()).toEqual(ORIGINAL);
 		},
 	);
 
-	it("Enter /tan renumbers an image pasted while its input hook runs", async () => {
+	it("Enter /tan detaches its image before its input hook runs", async () => {
 		const g = gate();
 		const h = await createHarness(holdInput(g));
 		h.ctx.handleTanCommand = vi.fn(async () => true);
 		h.draftWithImage("/tan fix this block [Image #1]");
-		// The submitted image is still pending while the hook runs, so this paste is #2.
+		// The old image is already detached, so the new image is #1.
 		await h.submitDuring(ENTER, g, () => {
 			h.editor.pendingImages.push(newerImage);
 			h.editor.pendingImageLinks.push("local://newer.jpg");
-			h.editor.setText("newer [Image #2]");
+			h.editor.setRichText(draftParts(h.editor, "newer [Image #1]"));
 		});
-		expect(h.editor.expandedText()).toBe("newer [Image #1]");
+		expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://newer.jpg"/>');
 		expect(h.editor.pendingImages).toEqual([newerImage]);
 		await h.pressSubmit(ENTER);
-		expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", { streamingBehavior: "steer", images: [newerImage] });
+		expect(h.prompt).toHaveBeenCalledWith('newer <IMG id="1" path="local://newer.jpg"/>', {
+			streamingBehavior: "steer",
+			images: [newerImage],
+			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+		});
 	});
 
 	it.each(["/clear", "/export"])(
@@ -482,8 +510,8 @@ describe("interactive native input ingress", () => {
 					run.release();
 				});
 			});
-			expect(duringCommand).toBe("newer [Image #1]");
-			expect(h.editor.expandedText()).toBe("newer [Image #1] still typing");
+			expect(duringCommand).toBe('newer <IMG id="1" path="local://original.png"/>');
+			expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://original.png"/> still typing');
 			expect(h.draft()).toEqual(ORIGINAL);
 			expect(h.prompt).not.toHaveBeenCalled();
 		},
@@ -531,7 +559,14 @@ describe("interactive native input ingress", () => {
 				await h.pressSubmit(key);
 			}
 			expect(focusedPrompt.mock.calls).toEqual([
-				["focused chat", { streamingBehavior: key === ENTER ? "steer" : "followUp", images: undefined }],
+				[
+					"focused chat",
+					{
+						streamingBehavior: key === ENTER ? "steer" : "followUp",
+						images: undefined,
+						richText: ["focused chat"],
+					},
+				],
 			]);
 			expect(input).not.toHaveBeenCalled();
 			expect(h.prompt).not.toHaveBeenCalled();
@@ -552,7 +587,10 @@ describe("interactive native input ingress", () => {
 
 		clearImages = true;
 		await h.pressSubmit(FOLLOW_UP);
-		expect(h.prompt.mock.calls[1]).toEqual(["text only", { streamingBehavior: "followUp", images: [] }]);
+		expect(h.prompt.mock.calls[1]).toEqual([
+			"text only",
+			expect.objectContaining({ streamingBehavior: "followUp", images: [] }),
+		]);
 		expect(h.editor.expandedText()).toBe("text only");
 		expect(h.draft()).toEqual({ images: [], links: [] });
 	});
@@ -568,7 +606,9 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.pressSubmit(ENTER);
 		expect(seen).toEqual([{ type: "input", source: "interactive", text: "original", images: undefined }]);
-		expect(h.prompt.mock.calls).toEqual([["transformed", { streamingBehavior: "steer", images: undefined }]]);
+		expect(h.prompt.mock.calls).toEqual([
+			["transformed", expect.objectContaining({ streamingBehavior: "steer", images: undefined })],
+		]);
 
 		const callback = vi.fn();
 		h.ctx.onInputCallback = callback;
@@ -580,6 +620,21 @@ describe("interactive native input ingress", () => {
 		expect(callback.mock.calls[0][0]).toMatchObject({ resume: true, started: true });
 		expect(seen).toHaveLength(1);
 		expect(h.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("continue shortcuts left out of input.continueShortcuts are sent as normal prompts", async () => {
+		const seen: InputEvent[] = [];
+		const h = await createHarness(pi => pi.on("input", event => void seen.push(event)));
+		cfgContinueShortcuts.override(h.ctx.settings, ["."]);
+		const callback = vi.fn();
+		h.ctx.onInputCallback = callback;
+		for (const text of ["c", "."]) {
+			h.editor.setText(text);
+			await h.pressSubmit(ENTER);
+		}
+		expect(seen.map(event => event.text)).toEqual(["c"]);
+		expect(h.prompt.mock.calls.map(([text]) => text)).toEqual(["c"]);
+		expect(callback.mock.calls.map(([input]) => [input.text, input.resume])).toEqual([[".", true]]);
 	});
 
 	it("Ctrl+Enter transforms before compacting a skill-shaped input without expanding it", async () => {
@@ -602,7 +657,12 @@ describe("interactive native input ingress", () => {
 		await h.pressSubmit(FOLLOW_UP);
 
 		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "/skill:review changed [Image #1]", mode: "followUp", images: [transformedImage] },
+			{
+				text: "/skill:review changed ",
+				richText: ["/skill:review changed ", { type: "image", n: 1 }],
+				mode: "followUp",
+				images: [transformedImage],
+			},
 		]);
 		expect(seen).toHaveLength(1);
 		expect(h.prompt).not.toHaveBeenCalled();

@@ -2,27 +2,106 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Removed `AgentTool.concurrency` and `resolveToolConcurrency`: the tool calls of one assistant message now all start at once, and a tool whose result depends on an earlier call's effect waits for it itself through `ctx.toolCall.earlierSettled`
-- Replaced `ToolCallContext.earlierEffectsSettled` with `earlierSettled(matches)`, which settles once every earlier call of the batch that `matches` accepts has finished and never rejects; it returns `undefined` when none matches, so a tool with nothing to wait for stays synchronous
-- Removed finalized-call speculation; tool stream sessions (`speculation.stream`) are the only speculative execution:
-  - `ToolSpeculationPolicy.finalized` is gone and `ToolSpeculationPolicy.stream` is required
-  - `SpeculativeOperationCoordinator` lost `admitFinalized`, `admit`, `claim`, `finalizeAdmissions`, `settleAdmissions`, `directExecutionArgsFor`, `discardChildren`, `ineligible`, `register`, `discardAll` (use `close`), `isRunning`, `onIdle`, `size`, and `maxInFlight`; its constructor takes only the config, and `close`/`discardForMessage` no longer take an outcome
-  - `SpeculativeExecutionHost` now has only a required `authorizeLaunch`; `authorize`, `captureEvidence`, `validate`, `commit`, `discard`, and `close` are gone, as are `SpeculativeToolExecutionConfig.maxInFlight` and `onTelemetry`
-  - Removed `normalizeSpeculationEffect`, `createExecutionFingerprint`, `SpeculativeRawOutcome`, `CoerceToolResult`, `SPECULATIVE_STREAM_SESSION`, `ToolCallContext.hasActiveSpeculation`, `ToolSpeculationStreamSession.contextIndependent`, `SpeculativeAuthorization.deferBeforeToolCall`, and the types `SpeculativeResourceAccess`, `ToolSpeculationEffect`, `ToolSpeculationAssessment`, `ToolSpeculationExecutionContext`, `ToolSpeculationCommitContext`, `ToolSpeculationDiscardContext`, `SpeculativePhysicalOutcome`, `SpeculativeOperationContext`, `SpeculativeCommitContext`, `SpeculativeDiscardContext`, `SpeculativeCommitDecision`, `SpeculativeChildDefinition`, `SpeculativeChildHandle`, and `SpeculativeToolTelemetry`
-  - Renamed `SpeculativeOperationSink` to `SpeculativeLaunchAuthorizer` (now just a required `authorizeLaunch`) and `ToolSpeculationAssessmentContext` to `ToolSpeculationFinalizeContext`
-
-### Added
-
-- Added `AgentTool.effect` (`"read"`, `"write"`, or `"exec"`): what a tool's calls do, as later calls of their batch see it
-- Added `EarlierToolCall` (`id`, `name`, `effect`), the earlier calls `earlierSettled` offers to `matches`
-- Added `resolveToolEffect(tool, args)`: a call's effect is its tool's `effect`, else its approval tier asked with the call's arguments, else `"exec"`; a throwing approval counts as `"write"`
+## [19.6.1] - 2026-12-14
 
 ### Fixed
 
-- A queued peer IRC now raises `ToolCallContext.steeringSignal` for running tools with `interruptMode: "wait"` too; that mode only governs steering
-- Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+
+### Fixed
+
+- Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- `onTurnEnd` hooks now receive a `continuesTurn` flag that indicates whether the next request resumes the current turn or starts a new one ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
+- Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
+
+### Fixed
+
+- Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
+- Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
+
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed V2 remote compaction for GPT-6.2 Sol and Azure OpenAI so it reuses the prompt cache from normal conversation turns ([#22097](https://github.com/can1357/oh-my-pi/pull/22097) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+
+## [19.4.7] - 2026-12-06
+
+### Added
+
+- Added support for a W3C `TRACEPARENT` environment variable: root telemetry spans now join the launching process's trace instead of starting a separate one ([#18494](https://github.com/can1357/oh-my-pi/pull/18494) by [@AlexShum22](https://github.com/AlexShum22))
+
+### Fixed
+
+- Fixed OpenAI remote compaction missing the prompt cache: it now sends the same history and system prompt as a normal turn, including the date/working-directory note, no forced `tool_choice`, and replayed history cleaned the same way ([#14923](https://github.com/can1357/oh-my-pi/issues/14923), [#22025](https://github.com/can1357/oh-my-pi/pull/22025) by [@H4vC](https://github.com/H4vC))
+
+## [19.4.4] - 2026-12-04
+
+### Added
+
+- `AgentLoopConfig.getPruneToolDescriptions` resolves description pruning for each provider call ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
+
+### Fixed
+
+- Setting `Agent.pruneToolDescriptions` during a run applies to the next provider call, so a mid-run model switch sends that model's tool descriptions ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- Tool calls in the same assistant message now start concurrently. `AgentTool.concurrency` and `resolveToolConcurrency` have been removed. Tools that depend on earlier calls should replace `ctx.toolCall.earlierEffectsSettled` with `ctx.toolCall.earlierSettled(matches)`. It waits for all matching earlier calls to finish, never rejects, and returns `undefined` if none match.
+- Speculative execution now runs only through tool stream sessions. `ToolSpeculationPolicy.finalized` has been removed, and `ToolSpeculationPolicy.stream` is required. `SpeculativeOperationCoordinator` now takes only the config; `close` and `discardForMessage` no longer accept an outcome, and `close` replaces `discardAll`. Its `admitFinalized`, `admit`, `claim`, `finalizeAdmissions`, `settleAdmissions`, `directExecutionArgsFor`, `discardChildren`, `ineligible`, `register`, `isRunning`, `onIdle`, `size`, and `maxInFlight` members have been removed.
+- `SpeculativeExecutionHost` and `SpeculativeLaunchAuthorizer` (formerly `SpeculativeOperationSink`) now require only `authorizeLaunch`. The host no longer exposes `authorize`, `captureEvidence`, `validate`, `commit`, `discard`, or `close`, and `SpeculativeToolExecutionConfig` no longer accepts `maxInFlight` or `onTelemetry`. `ToolSpeculationAssessmentContext` has been renamed to `ToolSpeculationFinalizeContext`.
+- Removed speculation exports `normalizeSpeculationEffect`, `createExecutionFingerprint`, `SPECULATIVE_STREAM_SESSION`, `SpeculativeRawOutcome`, `CoerceToolResult`, `SpeculativeResourceAccess`, `ToolSpeculationEffect`, `ToolSpeculationAssessment`, `ToolSpeculationExecutionContext`, `ToolSpeculationCommitContext`, `ToolSpeculationDiscardContext`, `SpeculativePhysicalOutcome`, `SpeculativeOperationContext`, `SpeculativeCommitContext`, `SpeculativeDiscardContext`, `SpeculativeCommitDecision`, `SpeculativeChildDefinition`, `SpeculativeChildHandle`, and `SpeculativeToolTelemetry`. Also removed `ToolCallContext.hasActiveSpeculation`, `ToolSpeculationStreamSession.contextIndependent`, and `SpeculativeAuthorization.deferBeforeToolCall`.
+
+### Added
+
+- Tools can declare a `read`, `write`, or `exec` effect through `AgentTool.effect`. Use `resolveToolEffect(tool, args)` to resolve the effect from that declaration or the approval tier for the supplied arguments. If neither provides an effect, it defaults to `exec`; if the approval check throws, it uses `write`. The `earlierSettled` predicate receives `EarlierToolCall` records with `id`, `name`, and `effect`, so tools can wait only for calls they depend on.
+
+### Fixed
+
+- Queued peer IRC messages now raise `ToolCallContext.steeringSignal` for running tools even with `interruptMode: "wait"`. The mode still controls when steering takes effect.
+- Context estimates now include replayed GitHub Copilot reasoning summaries but exclude encrypted reasoning state ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
 
 ## [19.4.1] - 2026-12-01
 

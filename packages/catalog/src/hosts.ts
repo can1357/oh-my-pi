@@ -59,8 +59,8 @@ export const KNOWN_HOSTS = {
 	fireworks: { urlMarkers: ["fireworks.ai"] },
 	groq: { providers: ["groq"], urlMarkers: ["api.groq.com"] },
 	minimax: {
-		providers: ["minimax", "minimax-code", "minimax-code-cn"],
-		urlMarkers: ["api.minimax.io", "api.minimaxi.com"],
+		providers: ["minimax", "minimax-cn", "minimax-code", "minimax-code-cn"],
+		urlMarkers: ["api.minimax.io", "api.minimaxi.com", "api.minimax.cn"],
 	},
 	qwenPortal: { providers: ["qwen-portal"], urlMarkers: ["portal.qwen.ai"] },
 	/** NVIDIA NIM (`integrate.api.nvidia.com`). Qwen NIM endpoints take `chat_template_kwargs.enable_thinking`, never top-level `enable_thinking`. */

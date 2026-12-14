@@ -323,6 +323,8 @@ export type EditorTerm = {
 	readonly caret?: "block" | "underline" | "none";
 	/** The caret after a row's last character: a bar glyph (default), an inverse blank, or nothing. */
 	readonly caretEnd?: "bar" | "block" | "none";
+	/** A node that forwards edits to this field; its focus also shows the terminal cursor here. */
+	readonly caretFocus?: UiNode;
 	/** The placeholder the terminal shows instead of `placeholder`; null shows none. */
 	readonly placeholder?: TspText | null;
 	/** The selection drawn instead of `anchor`…`cursor`, as `[from, to)` (Vim's inclusive visual modes). */
@@ -536,7 +538,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const term = props.term;
 	const text = props.text ?? "";
 	const caret = caretOf(props);
-	const focused = cx.focused(node);
+	const focused = cx.focused(node) || (term?.caretFocus !== undefined && cx.focused(term.caretFocus));
 	const editable = props.readonly !== true;
 
 	const promptText = props.prompt === undefined ? "" : styledSpans(theme, props.prompt);
@@ -669,7 +671,8 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);
-		if (hasCaret && focused) {
+		// The mic glyph stands in for the caret: the hardware cursor stays hidden while it shows.
+		if (hasCaret && focused && term?.caretGlyph === undefined) {
 			let col = promptWidth + columnOf(text, row, caret);
 			for (const { style, grow } of labels) if (style.to <= caret) col += grow;
 			cursor = { row: r - top, col };
