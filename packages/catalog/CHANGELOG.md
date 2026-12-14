@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Keln as a built-in provider with API-key login and live discovery of chat models, prices, limits, and effort levels (default `zai-org/glm-5.3`) ([#18550](https://github.com/can1357/oh-my-pi/pull/18550) by [@kris-holy](https://github.com/kris-holy))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
