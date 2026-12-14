@@ -1491,7 +1491,7 @@ export class AcpAgent implements Agent {
 	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
 		const promptTurn = record.promptTurn;
 		const skillResult = await this.#tryRunSkillCommand(record, text, images);
-		if (skillResult || !promptTurn || promptTurn.cancelRequested || !this.#canDeliver(record, promptTurn)) {
+		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
 			return;
 		}
 
@@ -1688,7 +1688,9 @@ export class AcpAgent implements Agent {
 			return promptTurn.cleanup;
 		}
 		// The abort may have finished while an accepted client update is still draining.
-		// A second cancel or close must not start another abort in that window.
+		// A second cancel or close must not start another abort in that window; it resolves
+		// before the turn settles, so a close may dispose the session while those updates
+		// finish, bounded by the `#finishCancelledAfterHandlers` deadline.
 		if (promptTurn.cancelRequested) return Promise.resolve();
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
@@ -3148,12 +3150,11 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
-		const availableCommands = await this.#buildAvailableCommands(record.session);
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
-				availableCommands,
+				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
 	}
