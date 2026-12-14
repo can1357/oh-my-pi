@@ -137,6 +137,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
+	retainPruneControls,
 	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
@@ -1061,7 +1062,9 @@ export class SessionMaintenance {
 			throw error;
 		}
 		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		this.#host.replaceMessagesFromSessionContext(
+			retainPruneControls(this.#host.agent.state.messages, sessionContext.messages),
+		);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();

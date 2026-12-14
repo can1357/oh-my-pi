@@ -4,8 +4,10 @@ import {
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { DeveloperMessage, ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { kTransientControl } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -34,6 +36,47 @@ describe("antigravity-cli planTurn", () => {
 		const next = user("commit and push the changes");
 
 		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+	});
+
+	it("resumes past omitted mode controls and a pruned result, sending only the new controls and request", () => {
+		const prior: DeveloperMessage = {
+			role: "developer",
+			content: "delegate",
+			timestamp: 0,
+			[kTransientControl]: "vibe",
+		};
+		const messages = turn();
+		const ledger = { entries: ledgerEntries([prior, ...messages]) };
+		messages[2] = toolResultMessage("agy_1", "elided", { prunedAt: 1 });
+		const next = [{ ...prior, content: "delegate again" }, user("check bar")];
+
+		expect(planTurn([...messages, ...next], ledger)).toEqual({ kind: "resume", input: next });
+		expect(planTurn([prior, ...messages, ...next], ledger)).toEqual({ kind: "resume", input: next });
+	});
+
+	it("rejects edits to durable input even when it duplicates an omitted control", () => {
+		const developer: DeveloperMessage = {
+			role: "developer",
+			content: "continue",
+			timestamp: 0,
+			attribution: "agent",
+		};
+		const control: DeveloperMessage = { ...developer, [kTransientControl]: "continuation" };
+		const request = user("continue");
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const transcript = [request, developer, control, answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(transcript),
+			checkpoint: { steps: 2, generations: 1, executions: 1 },
+		};
+		const ledger = { entries: ledgerEntries(transcript) };
+		const suffix = [answer, user("next")];
+		expect(planTurn([request, developer, ...suffix], undefined).kind).toBe("restore");
+		for (const prefix of [[request], [request, { ...developer, content: "stop" }], [user("changed"), developer]]) {
+			expect(planTurn([...prefix, ...suffix], ledger).kind).toBe("fresh");
+		}
 	});
 
 	it("reseeds when a tool result changes without being pruned or a pruned result belongs to another call", () => {

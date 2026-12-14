@@ -5,6 +5,7 @@ import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AntigravityCliPayload,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -12,9 +13,11 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { kTransientControl } from "../../utils/block-symbols";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import modeExitTemplate from "./mode-exit.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
@@ -35,7 +38,7 @@ export interface LedgerEntry {
 	/** Tool results may be pruned locally while agy keeps the original. */
 	toolResult?: { id: string; name: string; isError: boolean };
 }
-/** The leading transcript represented by the live conversation, one entry per message. */
+/** The leading transcript represented by the live conversation, one entry per durable message. */
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
@@ -55,14 +58,53 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
+function transientControl(message: Message | undefined): DeveloperMessage[typeof kTransientControl] {
+	return message?.role === "developer" ? message[kTransientControl] : undefined;
+}
+
+/** Mode exit removes every copy of that mode's directive from the live history. */
+export function activeModes(messages: readonly Message[]): AntigravityCliPayload["modes"] {
+	let modes: AntigravityCliPayload["modes"];
+	for (const message of messages) {
+		const control = transientControl(message);
+		if (control === "plan" || control === "vibe") (modes ??= {})[control] = true;
+	}
+	return modes;
+}
+
+/** Native history still contains the old rules even when omp has exited the mode. */
+function revokeExitedModes(prefixEnd: Message | undefined, messages: readonly Message[], input: Message[]): void {
+	if (prefixEnd?.role !== "assistant") return;
+	const payload = prefixEnd.providerPayload;
+	if (payload?.type !== "antigravityCli" || !payload.modes) return;
+	const current = activeModes(messages);
+	const plan = payload.modes.plan && !current?.plan;
+	const vibe = payload.modes.vibe && !current?.vibe;
+	if (plan || vibe) {
+		input.push({
+			role: "developer",
+			content: prompt.render(modeExitTemplate, { plan, vibe }),
+			timestamp: prefixEnd.timestamp,
+		});
+	}
+}
+
+/** Match only the durable prefix. Stop at its last message so new controls stay in the input. */
+function prefixLength(messages: readonly Message[], entries: readonly LedgerEntry[]): number {
+	let index = 0;
+	for (const entry of entries) {
+		while (transientControl(messages[index])) index++;
+		const message = messages[index++];
+		if (!message || !holds(entry, message)) return -1;
+	}
+	return index;
+}
+
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
-		const tail = messages.slice(ledger.entries.length);
+	const end = ledger ? prefixLength(messages, ledger.entries) : -1;
+	if (ledger && end >= 0 && end < messages.length) {
+		const tail = messages.slice(end);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -72,6 +114,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 				: undefined;
 		const input = toolResult ? tail.slice(1) : tail;
 		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
+			revokeExitedModes(messages[end - 1], messages, input);
 			return { kind: "resume", toolResult, input };
 		}
 	}
@@ -81,21 +124,24 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		const replay = messages.slice(index + 1);
+		revokeExitedModes(message, messages, replay);
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
 			checkpoint: payload.checkpoint,
-			replay: messages.slice(index + 1),
+			replay,
 		};
 	}
 	return { kind: "fresh", replay: [...messages] };
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
+/** Fingerprint ordered content reproducible from the saved transcript. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
 	for (const message of messages) {
+		if (transientControl(message)) continue;
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
 	}
@@ -104,22 +150,27 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 /** Record `messages` as the transcript the live conversation now holds. */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		parts:
-			message.role !== "toolResult" || message.content.some(part => part.type === "image")
-				? ledgerParts(message)
-				: undefined,
-		turnDigest:
-			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
-				? message.providerPayload.digest
-				: undefined,
-		toolResult:
-			message.role === "toolResult"
-				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
-				: undefined,
-	}));
+	const entries: LedgerEntry[] = [];
+	for (const message of messages) {
+		if (transientControl(message)) continue;
+		entries.push({
+			digest: transcriptDigest([message]),
+			role: message.role,
+			parts:
+				message.role !== "toolResult" || message.content.some(part => part.type === "image")
+					? ledgerParts(message)
+					: undefined,
+			turnDigest:
+				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+					? message.providerPayload.digest
+					: undefined,
+			toolResult:
+				message.role === "toolResult"
+					? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+					: undefined,
+		});
+	}
+	return entries;
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */

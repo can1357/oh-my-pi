@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, it, type Mock, vi } from "bun:te
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
+import { planTurn, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -204,6 +205,32 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
+	});
+
+	it("restores an Antigravity checkpoint made after a Vibe request and an unexpected-stop retry", async () => {
+		const { session, mock } = createHarness([thinkingStop("working"), textStop("finished")]);
+		session.setVibeModeState({ enabled: true });
+		await session.prompt("check the parser");
+		await session.waitForIdle();
+
+		const retry = mock.calls[1]!.context.messages;
+		const restored = convertToLlm(session.sessionManager.buildSessionContext().messages);
+		const answer = restored.at(-1);
+		if (answer?.role !== "assistant") throw new Error("Expected the retry's answer");
+		expect(retry.filter(message => message.role === "developer")).toHaveLength(2);
+		expect(restored.some(message => message.role === "developer")).toBe(false);
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "native",
+			digest: transcriptDigest([...retry, answer]),
+			checkpoint: { steps: 4, generations: 2, executions: 2 },
+		};
+		const next: ai.UserMessage = { role: "user", content: "run the tests", timestamp: 1 };
+		expect(planTurn([...restored, next], undefined)).toMatchObject({
+			kind: "restore",
+			conversationId: "native",
+			replay: [next],
+		});
 	});
 
 	it("caps unexpected stop retries at three attempts", async () => {

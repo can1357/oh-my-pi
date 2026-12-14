@@ -9,6 +9,7 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -113,6 +114,23 @@ describe("AgentSession per-turn prune persistence", () => {
 		await sessionManager.flush();
 		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+	});
+
+	it("keeps Vibe active across a prune without restoring its directive after exit or reload", async () => {
+		const { session, sessionManager } = setup();
+		session.setVibeModeState({ enabled: true });
+		await session.prompt("Delegate the next step.");
+		await session.waitForIdle();
+
+		const isVibe = (m: AgentMessage) => m.role === "custom" && m.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE;
+		const live = session.agent.state.messages;
+		expect(resultText(live)).toBe(USELESS_NOTICE);
+		const directive = live.findIndex(isVibe);
+		expect(directive).toBeGreaterThan(live.findIndex(m => m.role === "toolResult"));
+		expect(directive + 1).toBe(live.findLastIndex(m => m.role === "user"));
+		expect(sessionManager.buildSessionContext().messages.some(isVibe)).toBe(false);
+		session.setVibeModeState(undefined);
+		expect(session.agent.state.messages.some(isVibe)).toBe(false);
 	});
 
 	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
