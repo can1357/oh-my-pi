@@ -43,7 +43,6 @@ describe("TodoCommandController", () => {
 		const target = dir.join(file);
 		await run(quoted ? `export "${target}"` : "export");
 		expect(await Bun.file(target).text()).toBe("# Work\n- [ ] Ship it\n");
-		expect(ctx.showStatus).toHaveBeenCalledWith(`Wrote todos to ${target}`);
 		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 

@@ -15,7 +15,6 @@ import {
 	buildGitLabDuoWorkflowWebSocketUrl,
 	describeGitLabDuoWorkflowSocketEvent,
 	extractGitLabWorkflowToken,
-	GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES,
 	type GitLabDuoWorkflowActiveSession,
 	type GitLabDuoWorkflowOptions,
 	type GitLabDuoWorkflowProviderSessionState,
@@ -403,16 +402,6 @@ describe("GitLab Duo Workflow provider protocol", () => {
 		).toBe("wss://duo-workflow-svc.runway.gitlab.net/");
 	});
 
-	it("sends exact supported client capabilities", () => {
-		expect(GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES).toEqual([
-			"incremental_streaming",
-			"read_file_chunked",
-			"shell_command",
-			"command_timeout",
-			"tool_call_approval",
-		]);
-	});
-
 	it("advertises OMP tools under their bare names with the official GitLab MCP schema", () => {
 		const mcpTools = buildGitLabDuoWorkflowMcpTools([...nativeTools, editTool]);
 		// The server matches tool calls under the exact wire name, so it must equal OMP's bare name.
@@ -436,7 +425,6 @@ describe("GitLab Duo Workflow provider protocol", () => {
 			workflowDefinition: "ambient",
 			goal: "Help me update the code.",
 			additional_context: [],
-			clientCapabilities: GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES,
 		});
 		expect(JSON.parse(payload.workflowMetadata)).toMatchObject({
 			client_type: "node-websocket",
@@ -1005,7 +993,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		});
 	});
 
-	it("uses project path for REST bodies and numeric project id for WebSocket", async () => {
+	it("sends exact client capabilities and routes REST by project path and WebSocket by numeric id", async () => {
 		const rest = duoFetch();
 		const sockets = socketFactory();
 		const result = streamDuo(rest.fetch, sockets.factory, {
@@ -1026,6 +1014,13 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(socket.headers).toMatchObject({ "x-gitlab-project-id": "123", "x-gitlab-namespace-id": "1" });
 		socket.open();
 		const startRequest = JSON.parse(socket.sent[0] ?? "{}").startRequest;
+		expect(startRequest.clientCapabilities).toEqual([
+			"incremental_streaming",
+			"read_file_chunked",
+			"shell_command",
+			"command_timeout",
+			"tool_call_approval",
+		]);
 		expect(startRequest.additional_context).toEqual([]);
 		expect(JSON.parse(startRequest.workflowMetadata)).toMatchObject({
 			environment: "ide",

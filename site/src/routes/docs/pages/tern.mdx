@@ -115,11 +115,13 @@ omp also reports whether it is working, waiting on you, done, or failed, so Tern
 
 ## Use the plain interface in Tern
 
-Set `PI_TUI_NATIVE=0` to make omp draw its text interface in a Tern pane:
+Set `TERN_TSP=0` to make omp draw its text interface in a Tern pane:
 
 ```sh
-PI_TUI_NATIVE=0 omp
+TERN_TSP=0 omp
 ```
+
+`TERN_TSP=0` is Tern's own switch, so the same prefix runs `claude`, `codex`, `copilot` or `agy` with their own interface instead of Tern's chat. `PI_TUI_NATIVE=0` turns the native interface off for omp alone.
 
 Inside a terminal multiplexer such as zellij or screen, omp uses the text interface on its own, because the multiplexer does not pass the native interface through.
 
@@ -127,7 +129,7 @@ Inside a terminal multiplexer such as zellij or screen, omp uses the text interf
 
 | Symptom | Fix |
 | --- | --- |
-| omp looks the same as in any terminal | You are inside a multiplexer, or `PI_TUI_NATIVE=0` is set. Run omp directly in a Tern pane. |
+| omp looks the same as in any terminal | You are inside a multiplexer, or `TERN_TSP=0` or `PI_TUI_NATIVE=0` is set. Run omp directly in a Tern pane. |
 | No microphone in the composer | Turn on `stt.enabled`. |
 | Browser tabs do not appear over the pane | Check `browser.tern`. If `browser.relay` is on, omp uses your Chrome instead. |
 | **Tern could not open the fork** | The message names the reason. Use `/fork` again, or resume the session in a new pane yourself. |

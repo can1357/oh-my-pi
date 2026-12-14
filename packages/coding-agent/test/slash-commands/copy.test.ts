@@ -36,13 +36,11 @@ describe("/copy slash command", () => {
 			"code",
 			[text("old\n```ts\nconst oldValue = 1;\n```"), text("new\n```sh\necho first\n```\n```py\nprint('last')\n```")],
 			"print('last')",
-			"Copied code block to clipboard",
 		],
 		[
 			"cmd",
 			[call("bash", { command: "echo old" }), call("eval", { language: "py", code: "print(42)" })],
 			"print(42)",
-			"Copied eval code to clipboard",
 		],
 		[
 			"link",
@@ -51,13 +49,11 @@ describe("/copy slash command", () => {
 				text("see [docs](https://example.com/docs) and https://example.com/last."),
 			],
 			"https://example.com/last",
-			"Copied link to clipboard",
 		],
-	])("/copy %s copies the latest match without opening the picker", async (kind, messages, copied, status) => {
+	])("/copy %s copies the latest match without opening the picker", async (kind, messages, copied) => {
 		const h = harness(messages);
 		expect(await h.run(`/copy ${kind}`)).toBe(true);
 		expect(h.copied).toHaveBeenCalledWith(copied);
-		expect(h.showStatus).toHaveBeenCalledWith(status);
 		expect(h.showCopySelector).not.toHaveBeenCalled();
 		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});

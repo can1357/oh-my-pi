@@ -7,9 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Database } from "bun:sqlite";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { encodeHostError, MCP_RESTART_METHOD, MCP_STATUS_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import { reconnectMcpManagerServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
 import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -353,6 +356,105 @@ describe("MCPManager on a scripted host", () => {
 		expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
 		expect(host.tunnels).toHaveLength(3);
 		expect(authorization(host.tunnel)).toBe("Bearer token-2");
+	});
+
+	it("recovers from a 401 on a login another process stored, once a reconnect adopted it", async () => {
+		const dbPath = path.join(workDir, "agent.db");
+		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		const loginProcess = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		try {
+			await session.credentials.reload();
+			manager.setAuthStorage(session);
+			const first = await connect();
+			expect(authorization(first)).toBeUndefined();
+
+			// `/mcp reauth` in another terminal binds the login to the server URL.
+			await loginProcess.credentials.reload();
+			const login: oauthFlow.MCPStoredOAuthCredential = {
+				type: "oauth",
+				access: "access-1",
+				refresh: "refresh-1",
+				expires: Date.now() + 3_600_000,
+				tokenUrl: "https://auth.example.test/token",
+			};
+			await loginProcess.credentials.set(oauthFlow.mcpOAuthCredentialId(URL), login);
+			expect(await manager.reconnectServer(SERVER)).not.toBeNull();
+			const second = host.tunnel;
+			expect(authorization(second)).toBe("Bearer access-1");
+
+			// The server revokes the token before its recorded expiry.
+			refuseOn("tools/call", new Set([second]));
+			vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockResolvedValue({
+				access: "access-2",
+				refresh: "refresh-2",
+				expires: Date.now() + 3_600_000,
+			});
+			const recovered = await ping();
+
+			expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
+			expect(authorization(host.tunnel)).toBe("Bearer access-2");
+		} finally {
+			session.close();
+			loginProcess.close();
+		}
+	});
+
+	describe("a stored login that can no longer authorize", () => {
+		type Unusable = "expired without refresh" | "refresh refused";
+
+		async function withUnusableLogin(run: () => Promise<void>, kind: Unusable = "expired without refresh") {
+			const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+			try {
+				await auth.credentials.reload();
+				// Expired with an authoritative lifetime: either nothing renews it, or the refresh is refused,
+				// which clears the stored row.
+				const login: oauthFlow.MCPStoredOAuthCredential = {
+					type: "oauth",
+					access: "dead",
+					refresh: kind === "refresh refused" ? "refresh-0" : "",
+					expires: Date.now() - 60_000,
+					expiresInferred: false,
+					tokenUrl: "https://auth.example.test/token",
+				};
+				if (kind === "refresh refused") {
+					vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockRejectedValue(
+						new Error('MCP OAuth refresh failed: 400 {"error":"invalid_grant"}'),
+					);
+				}
+				await auth.credentials.set(oauthFlow.mcpOAuthCredentialId(URL), login);
+				manager.setAuthStorage(auth);
+				await run();
+			} finally {
+				auth.close();
+			}
+		}
+
+		it("connects without credentials and says why", async () => {
+			await withUnusableLogin(async () => {
+				const tunnel = await connect();
+
+				expect(authorization(tunnel)).toBeUndefined();
+				const connected = events.find(event => event.type === "connected");
+				expect(connected).toMatchObject({ serverName: SERVER, warning: expect.stringContaining("log in again") });
+			});
+		});
+
+		it.each<Unusable>(["expired without refresh", "refresh refused"])(
+			"reports a login %s as needing renewal when the server refuses the credential-less connect",
+			async kind => {
+				await withUnusableLogin(async () => {
+					host.resolveFailures.push(unauthorized());
+					const failed = nextStatus("failed");
+
+					await manager.connectServers({ [SERVER]: { type: "http", url: URL } }, {});
+
+					expect(await failed).toMatchObject({
+						serverName: SERVER,
+						error: expect.stringContaining("log in again"),
+					});
+				}, kind);
+			},
+		);
 	});
 
 	it("refreshes once when the reload after a refresh is refused as well", async () => {

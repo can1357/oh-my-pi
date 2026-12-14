@@ -201,6 +201,28 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
 	});
 
+	it("reports manual snapcompaction once, in the token divider", async () => {
+		const { mode, session } = harness;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Earlier work", timestamp: 1 });
+		manager.appendMessage(message);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "Continue", timestamp: 11 });
+		vi.spyOn(session, "compact").mockImplementation(async () => {
+			const summary = "Earlier work summarized";
+			const tokensBefore = 692_000;
+			manager.appendCompaction(summary, undefined, firstKeptEntryId, tokensBefore, {
+				method: "snapcompact",
+				tokensAfter: 98_000,
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return { summary, firstKeptEntryId, tokensBefore, details: { method: "snapcompact" } };
+		});
+		await using ui = await nativeShell(mode.shell);
+		expect(await mode.handleCompactCommand()).toBe("ok");
+		const rows = ui.surface().main.filter(node => JSON.stringify(ui.tree(node.id)).includes("Snapcompacted"));
+		expect(rows.map(node => node.p.role)).toEqual(["omp.compaction"]);
+	});
+
 	it("shows a cancellable leading compaction chip on cold resume and model switch, and dismisses it on Backspace at offset 0", async () => {
 		const { mode, session } = harness;
 		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
