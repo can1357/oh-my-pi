@@ -630,6 +630,26 @@ describe("MarketplaceManager", () => {
 		expect(await lockKeys()).toEqual(["hello-plugin"]);
 	});
 
+	it("doctor handles a marketplace plugin without package.json by its catalog name", async () => {
+		fs.rmSync(path.join(mkt, "plugins/hello-plugin/package.json"));
+		await installHelloIn("user");
+		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+			setField(config.plugins as Json, "ghost", { version: "1.0.0", enabledFeatures: null, enabled: true });
+		});
+		const link = path.join(root, "node_modules", "hello-plugin");
+		const target = realLink("hello-plugin");
+		const doctor = pluginManagerAt(root);
+		expect(await doctor.doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "orphan:ghost", status: "warning", fixed: true }),
+		);
+		fs.unlinkSync(link);
+		expect(await doctor.doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", fixed: true }),
+		);
+		expect(fs.realpathSync(link)).toBe(target);
+		expect(await lockKeys()).toEqual(["hello-plugin"]);
+	});
+
 	it("doctor keeps marketplace settings when the cache target is gone", async () => {
 		await installHelloIn("user");
 		const before = await lock();

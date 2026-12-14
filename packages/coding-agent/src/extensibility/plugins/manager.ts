@@ -337,6 +337,9 @@ export class PluginManager {
 		const registry = await readInstalledPluginsRegistry(getInstalledPluginsRegistryPath());
 		const byName = new Map<string, MarketplaceTarget[]>();
 		const unresolved = new Set<string>();
+		// Installs without a manifest name link under the catalog name, but a cache that lost its
+		// name may also belong to a differently named lock entry.
+		const catalogNamed = new Set<string>();
 		await Promise.all(
 			Object.entries(registry.plugins).flatMap(([pluginId, entries]) =>
 				entries.map(async entry => {
@@ -350,11 +353,11 @@ export class PluginManager {
 						const pkg: RuntimePackageJson = await Bun.file(packageJsonPath).json();
 						if (typeof pkg.name === "string" && pkg.name.length > 0) {
 							packageName = pkg.name;
-						} else unresolved.add(pluginId);
+						} else catalogNamed.add(pluginId);
 					} catch (err) {
-						// The catalog name is enough to recognize an existing link, not to recreate it.
-						unresolved.add(pluginId);
-						if (!isEnoent(err)) {
+						if (isEnoent(err)) catalogNamed.add(pluginId);
+						else {
+							unresolved.add(pluginId);
 							logger.debug("Failed to inspect marketplace plugin package path", {
 								path: entry.installPath,
 								error: String(err),
@@ -375,7 +378,7 @@ export class PluginManager {
 				}),
 			),
 		);
-		return { byName, unresolved };
+		return { byName, unresolved, catalogNamed };
 	}
 
 	async #isMarketplaceRuntimeLink(
@@ -1203,9 +1206,19 @@ export class PluginManager {
 							// Installs record the registry version in the lock, so only a matching version can be one.
 							const lockVersion = config.plugins[name].version;
 							const owners = new Set<string>();
-							for (const candidates of marketplace.byName.values()) {
+							for (const [runtimeName, candidates] of marketplace.byName) {
 								for (const candidate of candidates) {
-									if (candidate.version === lockVersion && marketplace.unresolved.has(candidate.pluginId)) {
+									if (candidate.version !== lockVersion || owners.has(candidate.pluginId)) continue;
+									if (
+										marketplace.unresolved.has(candidate.pluginId) ||
+										(marketplace.catalogNamed.has(candidate.pluginId) &&
+											!(await this.#isMarketplaceRuntimeLink(
+												runtimeName,
+												deps,
+												marketplace.byName,
+												path.join(nodeModulesPath, runtimeName),
+											)))
+									) {
 										owners.add(candidate.pluginId);
 									}
 								}
