@@ -27,6 +27,8 @@ import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
+import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { identityThreadService } from "../../src/thread/services/identity";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
@@ -87,8 +89,12 @@ export interface AgentsProbe {
 	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
 	 */
 	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Release `id` through the worker's lifecycle proxy; resolves once its release hook has run. */
+	release(id: string): Promise<boolean>;
 	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
 	held(): Promise<number>;
+	/** Release hooks of unheld adoptions that ran. */
+	hookRuns(): Promise<string[]>;
 	/** How many held release hooks and revives saw the `wait` main passed them abort. */
 	abortsSeen(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
@@ -103,6 +109,10 @@ export interface AgentsProbe {
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
+	/** Attach a bus receiver for `id` here whose deliveries wait for {@link releaseTeardown}. */
+	receiveHeld(id: string): Promise<void>;
+	/** Register a job without `outputs` on `manager` (main's) whose body ignores abort until {@link releaseTeardown}. */
+	startJob(manager: unknown): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -129,6 +139,7 @@ let gateOpen = false;
 const teardownGate = Promise.withResolvers<void>();
 let heldTeardowns = 0;
 let abortsSeen = 0;
+const hookRuns: string[] = [];
 
 async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 	if (wait?.aborted) abortsSeen++;
@@ -195,6 +206,13 @@ const probe: AgentsProbe = {
 		});
 	},
 	received: async id => receivedBodies.get(id) ?? [],
+	receiveHeld: async id => {
+		IrcBus.global().attachReceiver(id, () => heldUntilReleased());
+	},
+	startJob: async manager => {
+		if (!(manager instanceof RemoteAsyncJobManager)) throw new Error("expected a remote job manager");
+		manager.register("extension", "held", () => heldUntilReleased().then(() => "done"), { ownerId: "Held" });
+	},
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
@@ -301,12 +319,14 @@ const probe: AgentsProbe = {
 					if (options?.holdRevive) await heldUntilReleased(wait);
 					return makeSession(id, false);
 				},
-				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
+				onRelease: options?.holdRelease ? heldUntilReleased : async () => void hookRuns.push(id),
 			},
 			ref,
 		);
 	},
+	release: id => AgentLifecycleManager.global().release(id),
 	held: async () => heldTeardowns,
+	hookRuns: async () => [...hookRuns],
 	abortsSeen: async () => abortsSeen,
 	holdDispose: async id => {
 		const manager = local(id).sessionManager;
@@ -337,7 +357,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (

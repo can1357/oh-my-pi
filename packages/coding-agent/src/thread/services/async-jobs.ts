@@ -41,7 +41,7 @@ import {
 	type WireRunContext,
 } from "./async-jobs-protocol";
 import { RemoteAsyncJobManager } from "./async-jobs-remote";
-import { ignoreSettle, PeerCleanups } from "./support";
+import { holdingWorker, ignoreSettle, PeerCleanups } from "./support";
 
 registerRpcError("AsyncJobError", message => new AsyncJobError(message));
 
@@ -269,12 +269,15 @@ function serveManager(
 			const opts = mainRegisterOptions(options, feed);
 			const release = options?.outputs && peer.retain?.();
 			const stop = release && subscriptions.track(threadId, release);
-			if (stop) {
+			// Without outputs the hold is the run's own, ended at retire too (see below).
+			const retired = options?.outputs ? undefined : new AbortController();
+			if (stop || retired) {
 				opts.onRetire = async () => {
 					try {
 						await options?.onRetire?.();
 					} finally {
-						stop();
+						stop?.();
+						retired?.abort();
 					}
 				};
 			}
@@ -290,7 +293,11 @@ function serveManager(
 							markRunning: ctx.markRunning,
 							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
 						};
-						return run(wire);
+						// A job with `outputs` is held until it retires (above). Without them nothing else keeps the worker
+						// alive while main awaits the body, which may outlast its session's `closed` and ignore a cancel,
+						// so hold until the body settles (not at cancel: the abort-ignoring body is still running) or
+						// main retires the row (dispose evicts it; any waiter left settles when the link closes).
+						return retired ? holdingWorker(peer, () => run(wire), retired.signal) : run(wire);
 					},
 					opts,
 				);

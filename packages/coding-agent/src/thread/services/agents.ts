@@ -3,10 +3,11 @@
  * subagent worker links.
  *
  * Main side, per worker:
- * - exports the main `AgentRegistry`, `AgentLifecycleManager`, and `IrcBus`
- *   by reference; the worker installs proxies as its globals (see
- *   `./agents-remote`). Forwarding subscriptions, awaits holds, and IRC waits
- *   a worker opens are tracked and dropped when it dies.
+ * - exports the main `AgentRegistry` and `IrcBus` by reference, and serves
+ *   `AgentLifecycleManager` calls on the global manager as it is at each call;
+ *   the worker installs proxies as its globals (see `./agents-remote`).
+ *   Forwarding subscriptions, awaits holds, and IRC waits a worker opens are
+ *   tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
  *   and retains the worker while any is open or a command main awaits on one
@@ -55,7 +56,7 @@ import {
 } from "./agents-protocol";
 import { RemoteAgentLifecycle, RemoteAgentRegistry, RemoteIrcBus } from "./agents-remote";
 import { ownWorkerToolScope } from "./integrations";
-import { trackWorkerSubscription } from "./support";
+import { holdingWorker, trackWorkerSubscription } from "./support";
 
 /** Boot globals of {@link agentsThreadService}: main's singletons and this worker's session bridge. */
 export interface AgentsThreadGlobals {
@@ -63,24 +64,6 @@ export interface AgentsThreadGlobals {
 	readonly lifecycle: AgentLifecycleManager;
 	readonly bus: IrcBus;
 	readonly bridge: MainSessionBridge;
-}
-
-/**
- * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
- * `wait` aborts: the caller stopped waiting, and the answer may never come.
- */
-async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
-	const release = peer.retain?.();
-	if (release && wait) {
-		if (wait.aborted) release();
-		else wait.addEventListener("abort", release, { once: true });
-	}
-	try {
-		return await call();
-	} finally {
-		if (release) wait?.removeEventListener("abort", release);
-		release?.();
-	}
 }
 
 function registerSessionErrors(): void {
@@ -327,20 +310,35 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 	};
 }
 
+/**
+ * The global manager now. An SDK or ACP host disposes and replaces the global per session while the worker pool
+ * outlives it, so the manager a worker booted under may be gone; main-thread callers already resolve it per call.
+ */
+function currentLifecycle(): AgentLifecycleManager {
+	const lifecycle = AgentLifecycleManager.global();
+	if (!(lifecycle instanceof AgentLifecycleManager)) {
+		throw new Error("Agent lifecycle must be a main-thread instance to serve a worker");
+	}
+	return lifecycle;
+}
+
 function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManager, AgentLifecycleProtocol> {
 	return {
-		adopt: (lifecycle, id, opts, expected) => lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected),
-		has: (lifecycle, id, expected) => lifecycle.has(id, expected),
-		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
-		manages: (lifecycle, registry) => lifecycle.manages(registry),
-		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
-		park: (lifecycle, id) => lifecycle.park(id),
-		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
-		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
+		adopt: (_booted, id, opts, expected) => {
+			const lifecycle = currentLifecycle();
+			return lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected);
+		},
+		has: (_booted, id, expected) => currentLifecycle().has(id, expected),
+		reclaimDeadCorpse: (_booted, id, expected) => currentLifecycle().reclaimDeadCorpse(id, expected),
+		manages: (_booted, registry) => currentLifecycle().manages(registry),
+		isParking: (_booted, id, expected) => currentLifecycle().isParking(id, expected),
+		park: (_booted, id) => currentLifecycle().park(id),
+		ensureLive: (_booted, id) => currentLifecycle().ensureLive(id),
+		release: (_booted, id, expected, options) => currentLifecycle().release(id, expected, options),
 	};
 }
 
-function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
+function serveBus(peer: WorkerPeer, bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg) => bus.send(msg),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
@@ -371,7 +369,10 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 			};
 			// `exit` aborts this before it drops tracked subscriptions, so the receiver is still ours here.
 			bridge.exited.signal.addEventListener("abort", onExit, { once: true });
-			const detach = bridge.track(bus.attachReceiver(agentId, receive));
+			// A delivery main awaits can outlast the worker's session (the receiver is detached after `closed`).
+			const detach = bridge.track(
+				bus.attachReceiver(agentId, async message => holdingWorker(peer, async () => receive(message))),
+			);
 			return rpcSync(() => {
 				bridge.exited.signal.removeEventListener("abort", onExit);
 				detach();
@@ -404,7 +405,7 @@ function installMain(peer: WorkerPeer): void {
 		(value): value is AgentLifecycleManager => value instanceof AgentLifecycleManager,
 		serveLifecycle(bridge),
 	);
-	link.exportClass(IRC_BUS_KIND, (value): value is IrcBus => value instanceof IrcBus, serveBus(bridge));
+	link.exportClass(IRC_BUS_KIND, (value): value is IrcBus => value instanceof IrcBus, serveBus(peer, bridge));
 	link.importClass<SessionHostClient, SessionHostProtocol>(
 		AGENT_SESSION_HOST_KIND,
 		remote => new SessionHostClient(remote),
