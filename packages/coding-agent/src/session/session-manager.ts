@@ -2426,6 +2426,18 @@ export class SessionManager {
 				if (stat.ino === relocating.sourceIdentity.ino && stat.dev === relocating.sourceIdentity.dev) {
 					return relocating.source;
 				}
+				// Identity mismatch means either an own rewrite replaced the
+				// source inode (identity now stale, source still ours) or the
+				// rename landed and the source was recreated foreign. Only a
+				// destination carrying the recorded inode proves the rename
+				// landed; anything else keeps the source.
+				if (this.#storage.existsSync(relocating.dest)) {
+					const destStat = fs.statSync(relocating.dest, { bigint: true });
+					if (destStat.ino === relocating.sourceIdentity.ino && destStat.dev === relocating.sourceIdentity.dev) {
+						return relocating.dest;
+					}
+				}
+				return relocating.source;
 			} catch {
 				// Vanished between checks: the destination decides below.
 			}

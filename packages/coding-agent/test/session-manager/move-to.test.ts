@@ -478,6 +478,43 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("keeps appends on the source after an own rewrite replaces its inode during relocation", async () => {
+		const { session, oldFile } = await customSession();
+		const destinationDir = path.join(testAgentDir, "destination");
+		const rename = fs.promises.rename.bind(fs.promises);
+		const renameReached = Promise.withResolvers<void>();
+		const resumeRename = Promise.withResolvers<void>();
+		let paused = false;
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+			if (!paused && from.toString() === oldFile) {
+				paused = true;
+				renameReached.resolve();
+				await resumeRename.promise;
+			}
+			return rename(from, to);
+		});
+
+		const moving = session.moveTo(cwdB, destinationDir);
+		moving.catch(() => undefined);
+		try {
+			await renameReached.promise;
+			// The first append rewrites the source in place (new inode); the
+			// second must still land on the source the rename is about to move.
+			session.appendMessage({ role: "user", content: "first during move", timestamp: 2 });
+			session.appendMessage({ role: "user", content: "second during move", timestamp: 3 });
+			resumeRename.resolve();
+			await moving;
+		} finally {
+			resumeRename.resolve();
+			renameSpy.mockRestore();
+		}
+
+		const entries = await loadEntriesFromFile(session.getSessionFile()!);
+		expect(hasUserMessage(entries, "first during move")).toBe(true);
+		expect(hasUserMessage(entries, "second during move")).toBe(true);
+		await session.close();
+	});
+
 	it.each([
 		{ failure: "publication finds an occupied destination", error: undefined },
 		{ failure: "its artifacts cannot be relocated", error: "artifact move denied" },
