@@ -470,10 +470,11 @@ describe("persisted subagent revival", () => {
 			await reviver(ref);
 			return created.options?.sessionManager?.getCwd();
 		};
-		// A copy under way has written the parent spawn's header but not yet its contract: it could be isolated.
+		// A copy under way has written the parent spawn's header (one from before headers named their trigger) but
+		// not yet its contract: it could be isolated.
 		await fs.promises.writeFile(
 			parentFile,
-			`${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: recorded, parentSession: rootFile, forkTrigger: "task" })}\n`,
+			`${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: recorded })}\n`,
 		);
 		expect(await revive()).toBe(recorded);
 		await placeTranscript(await createPersistedSession(recorded), parentFile);

@@ -213,12 +213,12 @@ export function createPersistedSubagentReviverFactory(
 			if (file === ctx.session.sessionFile) return Promise.resolve("main");
 			let kind = ancestorKinds.get(file);
 			if (!kind) {
-				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read => {
+				kind = SessionManager.peekSessionInit(file, sessionStorage).then(async read => {
 					if (!read) return undefined;
 					if (read.init) return read.init.isolated ? "isolated" : "spawn";
-					// A spawn's header names it (`task`) before its contract is written (a copy under way): not
-					// known yet, so nothing below it follows the root until the contract can be read.
-					return read.forkTrigger === "task" ? undefined : "main";
+					// No contract: the main session only when it sits in no other transcript's artifacts folder.
+					// One that does is a spawn whose contract is not written yet (a copy under way): not known.
+					return (await fs.exists(`${path.dirname(file)}.jsonl`)) ? undefined : "main";
 				});
 				ancestorKinds.set(file, kind);
 				// Only a spawn contract that was read stays: a file that cannot be read, or shows none (yet), is
@@ -284,7 +284,10 @@ export function createPersistedSubagentReviverFactory(
 	};
 }
 
-/** An ancestor transcript: the main session (the live root's, or one with no spawn contract), or a spawn. */
+/**
+ * An ancestor transcript: the main session (the live root's, or one with no spawn contract outside any other
+ * transcript's artifacts folder), or a spawn.
+ */
 type AncestorKind = "main" | "spawn" | "isolated";
 
 /**
