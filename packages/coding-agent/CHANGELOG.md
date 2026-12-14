@@ -7,6 +7,13 @@
 ### Changed
 
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
+### Added
+
+- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
+- The `/reload` completion shows whether context changes are held for the warm prompt cache.
 
 ### Fixed
 
@@ -318,8 +325,6 @@
 - Consecutive waits interrupted by background job output now appear in one card with all reported lines and the total wait time.
 - Long sessions fork faster through `/fork`, `--fork`, and Tern. Resuming long sessions in the terminal is also faster, especially on Windows.
 - The pull and merge request picker in `/review` and `/annotate code-review` now searches all open requests as you type, lets you load more results, and opens request numbers or pasted links directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
-- Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
-- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
