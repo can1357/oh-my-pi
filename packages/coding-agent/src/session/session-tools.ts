@@ -1560,20 +1560,20 @@ export class SessionTools {
 							requestSignal =>
 								this.#host.waitForUser(() =>
 									bridge.requestPermission!(
-									{
-										toolCallId,
-										toolName: target.name,
-										title: permissionIntent.title,
-										...(target.name === "bash" ? { kind: "execute" } : {}),
-										status: "pending",
-										rawInput: args,
-										...(commandContent ? { content: commandContent } : {}),
-										locations: extractPermissionLocations(
-											args,
-											this.#host.sessionManager.getCwd(),
-											permissionIntent.paths,
-										),
-									},
+										{
+											toolCallId,
+											toolName: target.name,
+											title: permissionIntent.title,
+											...(target.name === "bash" ? { kind: "execute" } : {}),
+											status: "pending",
+											rawInput: args,
+											...(commandContent ? { content: commandContent } : {}),
+											locations: extractPermissionLocations(
+												args,
+												this.#host.sessionManager.getCwd(),
+												permissionIntent.paths,
+											),
+										},
 										PERMISSION_OPTIONS,
 										requestSignal,
 									),
