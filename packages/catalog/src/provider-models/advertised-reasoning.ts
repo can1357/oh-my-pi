@@ -1,5 +1,5 @@
 import { resolveModelPolicy } from "../compat/resolve";
-import type { Effort } from "../effort";
+import { Effort } from "../effort";
 import type { Api, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
 
 /** What a discovery endpoint says about one row's own reasoning surface. */
@@ -60,10 +60,13 @@ export function withAdvertisedEfforts(
 	// would let `fillExplicitThinking` backfill the very level the ladder excludes.
 	const inheritedDefault = resolveModelPolicy(spec).thinking?.defaultLevel;
 	const preferredDefault = advertised.defaultLevel ?? inheritedDefault;
+	// `persistent` is an opt-in mode, never the inferred default depth.
 	const defaultLevel =
-		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
+		preferredDefault !== undefined &&
+		preferredDefault !== Effort.Persistent &&
+		advertised.efforts.includes(preferredDefault)
 			? preferredDefault
-			: advertised.efforts[0];
+			: (advertised.efforts.find(effort => effort !== Effort.Persistent) ?? advertised.efforts[0]);
 	// The alias map and the thinking-off lock are wire facts of this row too.
 	const thinking: ThinkingConfig = {
 		mode: "effort",
@@ -74,11 +77,16 @@ export function withAdvertisedEfforts(
 	};
 	if (isAnthropic) {
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
-		return { ...spec, reasoning: true, thinking: { ...thinking, mode } };
+		const efforts = advertised.efforts.filter(effort => effort !== Effort.Persistent);
+		if (efforts.length === 0) return { ...spec, reasoning: true };
+		return { ...spec, reasoning: true, thinking: { ...thinking, mode, efforts } };
 	}
 	return {
 		...spec,
 		reasoning: true,
+		// An endpoint that lists `persistent` in its own ladder has a wire
+		// contract for it (mirrors Codex discovery's `supportsPersistentThinking`).
+		...(advertised.efforts.includes(Effort.Persistent) ? { supportsPersistentThinking: true } : {}),
 		thinking,
 		compat: {
 			...stripBorrowedEffortCompat(spec),

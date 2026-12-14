@@ -1123,7 +1123,9 @@ function streamSimpleRequest<TApi extends Api>(
 
 	if (requestOptions.reasoning === Effort.Persistent) {
 		requireSupportedEffort(model, requestOptions.reasoning);
-		if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
+		if (model.api !== "openai-codex-responses" && !model.thinking?.efforts.includes(Effort.Persistent)) {
+			standardEffort(requestOptions.reasoning);
+		}
 	}
 	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 }
@@ -1451,7 +1453,12 @@ function resolveOpenAiReasoningEffort<TApi extends Api>(
 	model: Model<TApi>,
 	options?: SimpleStreamOptions,
 ): StandardEffort | undefined {
-	return standardEffort(resolveMappedReasoningEffort(model, options));
+	const mapped = resolveMappedReasoningEffort(model, options);
+	// An explicitly advertised `persistent` tier (in the ladder) is forwarded
+	// verbatim on OpenAI wires; effort-map-only hits keep the rejection below.
+	return mapped === Effort.Persistent && model.thinking?.efforts.includes(Effort.Persistent)
+		? (mapped as StandardEffort)
+		: standardEffort(mapped);
 }
 
 function resolveMappedReasoningEffort<TApi extends Api>(

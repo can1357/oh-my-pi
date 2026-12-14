@@ -2083,6 +2083,9 @@ function applyResponsesStableEffort(
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
 	if (effort === undefined || effort === null || effort === "none") return;
+	// An advertised `persistent` tier is an opt-in mode, not a stable depth:
+	// send it request-level verbatim instead of pinning it via configuration_update.
+	if ((effort as string) === "persistent") return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
 	const state = resolveOpenAIEffortControlState(

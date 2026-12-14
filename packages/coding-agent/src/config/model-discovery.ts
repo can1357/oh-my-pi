@@ -1092,8 +1092,9 @@ function extractOpenAIModelsListOutputTask(item: {
  * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
  * chat routes. `none` is the wire off-switch rather than an effort tier,
  * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents). Persistent is a Codex
- * mode, not a compatible chat effort. Drop all four from these ladders.
+ * omp effort equivalent (it fans out to subagents). Drop all three from these
+ * ladders. `persistent` stays only when a row explicitly advertises it: it is
+ * an opt-in mode, never an inferred depth, so a silent row never gains it.
  */
 const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
 	Effort.Low,
@@ -1101,6 +1102,7 @@ const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
 	Effort.High,
 	Effort.XHigh,
 	Effort.Max,
+	Effort.Persistent,
 ];
 
 function advertisedReasoningEffort(value: unknown): Effort | undefined {
@@ -1196,7 +1198,11 @@ function extractAdvertisedReasoning(item: {
 		// thinking-off request send `reasoning_effort: "none"` instead of being
 		// clamped to the lowest tier.
 		acceptsNone: advisoryEffortEntries(raw).includes("none"),
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
+		...(defaultLevel !== undefined &&
+		defaultLevel !== Effort.Persistent &&
+		efforts.includes(defaultLevel)
+			? { defaultLevel }
+			: {}),
 		...(effortMap !== undefined ? { effortMap } : {}),
 		// An explicit `false` is kept so it outranks an identity default that locks reasoning on.
 		...(typeof requiresEffort === "boolean" ? { requiresEffort } : {}),
@@ -1222,7 +1228,8 @@ function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effor
 	for (const [rawRequested, rawServed] of Object.entries(value)) {
 		const requested = rawRequested.toLowerCase() as StandardEffort;
 		const served = advertisedReasoningEffort(rawServed);
-		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
+		if (served !== undefined && served !== Effort.Persistent && STANDARD_EFFORTS.includes(requested))
+			(effortMap ??= {})[requested] = served;
 	}
 	return effortMap;
 }
