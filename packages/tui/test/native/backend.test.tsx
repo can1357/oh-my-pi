@@ -1387,6 +1387,38 @@ describe("native pacing and transport", () => {
 		expect(planProps()).toMatchObject({ edit: true, text: replacement });
 	});
 
+	it("keeps editing disabled when an oversized editable document settles in the same batch", async () => {
+		let block!: UiNode;
+		const source = signal("initial");
+		const h = await mount(
+			() => ({
+				main: (
+					<card key="block" ref={n => (block = n)}>
+						<doc key="plan" edit text={source} />
+					</card>
+				),
+			}),
+			{ credits: 1, autoAck: false },
+		);
+		const planProps = () => (h.doc().tree("main/block/plan").p ?? {}) as { edit?: boolean; text?: string };
+		h.tern.ackAll();
+		h.settle();
+		expect(planProps()).toMatchObject({ edit: true, text: "initial" });
+
+		const replacement = "C".repeat(1_100_000);
+		h.run(() => {
+			source.set(replacement);
+			settle(block);
+		});
+		expect(planProps().text?.length ?? 0).toBeLessThan(replacement.length);
+		while ((planProps().text?.length ?? 0) < replacement.length) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: replacement });
+	});
+
 	it("chunks frames over the negotiated APC limit", async () => {
 		const long = "é漢🙂 ".repeat(40);
 		const h = await mount(() => ({ main: <text>{long}</text> }), { apc: 32 });
