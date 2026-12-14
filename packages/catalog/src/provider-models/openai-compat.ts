@@ -44,6 +44,7 @@ import {
 	type OpenAICompat,
 	type Provider,
 	type ThinkingConfig,
+	type LongContextTokenCost,
 	type TokenCost,
 	runnerApiKind,
 } from "../types";
@@ -1336,6 +1337,83 @@ export function coralbricksModelManagerOptions(
 		// The live `pricing` block is the tariff; an explicit `0` must not revert to the bundle.
 		dynamicCostAuthoritative: true,
 		mapModel: mapCoralbricksModel,
+	});
+}
+
+/** A Fluence rate card: USD-per-million price strings. */
+function fluenceTokenCost(value: unknown): TokenCost {
+	const pricing = isRecord(value) ? value : {};
+	return {
+		input: toNumber(pricing.input) ?? 0,
+		output: toNumber(pricing.output) ?? 0,
+		cacheRead: toNumber(pricing.cache_read) ?? 0,
+		cacheWrite: toNumber(pricing.cache_write) ?? 0,
+	};
+}
+
+/**
+ * Fluence bills the whole request at a tier's rates once input passes `above_input_tokens`.
+ * `ModelCost` holds one tier, so this takes the first that changes a rate.
+ */
+function fluenceLongContextCost(tiers: unknown, base: TokenCost): LongContextTokenCost | undefined {
+	if (!Array.isArray(tiers)) return undefined;
+	for (const tier of tiers) {
+		if (!isRecord(tier) || !isRecord(tier.pricing)) continue;
+		const inputThreshold = toPositiveNumber(tier.above_input_tokens, null);
+		if (inputThreshold === null) continue;
+		const cost = fluenceTokenCost(tier.pricing);
+		if (
+			cost.input !== base.input ||
+			cost.output !== base.output ||
+			cost.cacheRead !== base.cacheRead ||
+			cost.cacheWrite !== base.cacheWrite
+		) {
+			return { inputThreshold, ...cost };
+		}
+	}
+	return undefined;
+}
+
+/** Fluence `/models` rows: prices and tiers, plus per-protocol limits. */
+function mapFluenceModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> {
+	const limits = isRecord(entry.protocol_limits) ? entry.protocol_limits["chat/completions"] : undefined;
+	const chatLimits = isRecord(limits) ? limits : entry;
+	const cost = fluenceTokenCost(entry.pricing);
+	const longContext = fluenceLongContextCost(entry.pricing_tiers, cost);
+	return {
+		...defaults,
+		name: toModelName(entry.name, defaults.name),
+		contextWindow: toPositiveNumber(chatLimits.context_length, defaults.contextWindow),
+		maxTokens: toPositiveNumber(chatLimits.max_output_tokens, defaults.maxTokens),
+		cost: longContext ? { ...cost, longContext } : cost,
+		...(typeof entry.tools === "boolean" && { supportsTools: entry.tools }),
+	};
+}
+
+/** Fluence: the live `/models` roster is the whole catalog, filtered to Chat Completions rows. */
+export function fluenceModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fluence")!;
+	const apiKey = config?.apiKey;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "fluence",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		// The roster follows the key's access list, guardrail and price caps.
+		cacheProviderId: resolveModelCacheProviderId("fluence", { apiKey, baseUrl }),
+		// Price quotes expire within minutes: the cache is only the fallback when a refetch fails.
+		alwaysRefetchDynamicModels: true,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		filterModel: entry => Array.isArray(entry.protocols) && entry.protocols.includes("chat/completions"),
+		mapModel: mapFluenceModel,
 	});
 }
 

@@ -434,6 +434,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"clamp-context-override": { key: "clampContextOverride", set: "catalog", shape: "scalar" },
 	"context-promotion-target": { key: "contextPromotionTarget", set: "catalog", shape: "scalar" },
 	"context-window-floor": { key: "contextWindowFloor", set: "catalog", shape: "scalar" },
+	/** Share of the host's reported window that a client should fill. */
+	"context-window-share": { key: "contextWindowShare", set: "catalog", shape: "scalar" },
 	"context-window-authoritative": {
 		key: "contextWindowAuthoritative",
 		set: "catalog",

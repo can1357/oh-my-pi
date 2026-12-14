@@ -1932,6 +1932,8 @@ export interface Model<TApi extends Api = Api> {
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
 	speechFormats?: SpeechFormat[];
 	contextWindow: number | null;
+	/** The host's reported window, kept when `context-window-share` reduced `contextWindow`. */
+	advertisedContextWindow?: number;
 	/** Preserve the host's supplied window instead of applying inferred expansion or reference-price caps. */
 	contextWindowAuthoritative?: boolean;
 	/** The long-context price tier does not cap the runtime context window when extended context is off. */

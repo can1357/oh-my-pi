@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Fluence provider: `/login fluence` or `FLUENCE_API_KEY`, with models, limits and prices (long-context tiers included) discovered live, and a context window of 70% of each route's limit as Fluence recommends ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

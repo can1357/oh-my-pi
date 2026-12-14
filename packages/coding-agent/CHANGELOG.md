@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Fluence as a built-in model provider, listed with `FLUENCE_API_KEY` in `omp --help` ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))

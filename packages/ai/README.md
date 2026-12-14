@@ -61,6 +61,7 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 - **NanoGPT** (requires `NANO_GPT_API_KEY`)
 - **Novita** (requires `NOVITA_API_KEY`)
 - **DeepInfra** (requires `DEEPINFRA_API_KEY`)
+- **Fluence** (requires `FLUENCE_API_KEY`)
 - **Hugging Face Inference**
 - **xAI**
 - **Venice** (requires `VENICE_API_KEY`)
@@ -947,6 +948,7 @@ In Node.js environments, you can set environment variables to avoid passing API 
 | NanoGPT               | `NANO_GPT_API_KEY`                                                                                                  |
 | Novita                | `NOVITA_API_KEY`                                                                                                    |
 | DeepInfra             | `DEEPINFRA_API_KEY`                                                                                                 |
+| Fluence               | `FLUENCE_API_KEY`                                                                                                   |
 | Venice                | `VENICE_API_KEY`                                                                                                    |
 | Moonshot              | `MOONSHOT_API_KEY`                                                                                                  |
 | xAI                   | `XAI_API_KEY`                                                                                                       |
