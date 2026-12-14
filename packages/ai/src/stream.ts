@@ -1442,7 +1442,9 @@ function resolveMappedReasoningEffort<TApi extends Api>(
 	if (!model.thinking) return undefined;
 	if (model.thinking.efforts.includes(reasoning)) return reasoning;
 	const mappedReasoning = resolveSupportedMappedReasoningEffort(model, reasoning);
-	if (mappedReasoning) return mappedReasoning;
+	// Advertised aliases name the final wire tier. Keep the lookup key until encoding
+	// so a target that has its own alias isn't translated a second time.
+	if (mappedReasoning) return model.advertisedReasoning === "ladder" ? reasoning : mappedReasoning;
 	if (getCompatReasoningEffortMap(model)?.[reasoning] !== undefined) return reasoning;
 	if (model.thinking.effortMap?.[reasoning] !== undefined) return reasoning;
 	return requireSupportedEffort(model, reasoning);

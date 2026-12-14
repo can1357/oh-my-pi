@@ -688,7 +688,21 @@ async function mergeDynamicModels<TApi extends Api>(
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) return;
+		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
+			// A remerged snapshot lacks live kind provenance. Restore only the declared
+			// input for the same runner, never its cached routing, headers or pricing.
+			if (
+				explicitKindModels === undefined &&
+				dynamicModel.inputAuthoritative &&
+				dynamicModel.api === existingModel.api &&
+				dynamicModel.provider === existingModel.provider &&
+				dynamicModel.baseUrl === existingModel.baseUrl &&
+				modelKind(dynamicModel) === modelKind(existingModel)
+			) {
+				merged.set(dynamicModel.id, { ...existingModel, input: dynamicModel.input, inputAuthoritative: true });
+			}
+			return;
+		}
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
 	});
 	return Array.from(merged.values());

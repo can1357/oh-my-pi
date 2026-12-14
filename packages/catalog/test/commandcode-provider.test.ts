@@ -321,23 +321,35 @@ describe("Command Code provider support", () => {
 	});
 
 	test.each([false, true])("mandatory reasoning survives without selectable depths (offline: %s)", async offline => {
-		const toggle = "Qwen/Qwen3.8-Max";
-		const ids = [toggle, "claude-haiku-4-5-20251001"];
-		const rows = ids.map(id => ({ id, reasoning: { mandatory: true } }));
+		const uncontrolled = "claude-haiku-4-5-20251001";
+		const rows = [
+			{ id: "Qwen/Qwen3.8-Max", reasoning: { mandatory: true } },
+			{ id: "Qwen/Qwen3.7-Flash", metadata: { reasoning: true, reasoning_required: true } },
+			{ id: uncontrolled, reasoning: { mandatory: true } },
+		];
 		const models = await resolveRoster(rows, offline);
 		const { send, last } = captureBodies();
-		for (const id of ids) {
+		for (const { id } of rows) {
 			const model = byId(models, id)!;
 			expect(model.reasoning, id).toBe(true);
 			expect(getSupportedEfforts(model), id).toEqual([]);
 			for (const options of [{}, { disableReasoning: true }]) {
 				await send(model, options);
-				expect(last().enable_thinking, id).toBe(id === toggle ? true : undefined);
+				expect(last().enable_thinking, id).toBe(id === uncontrolled ? undefined : true);
 				expect(last().reasoning_effort, id).toBeUndefined();
 				expect(last().thinking, id).toBeUndefined();
 				expect(last(), id).not.toHaveProperty("output_config.effort");
 			}
 		}
+	});
+
+	test("a flat mandatory flag prevents disabling a binary reasoning switch", async () => {
+		const id = "Qwen/Qwen3.8-Max";
+		const models = await resolveRoster([{ id, reasoning: true, reasoning_required: true }]);
+		const { send, last } = captureBodies();
+		await send(byId(models, id)!, { disableReasoning: true });
+		expect(last().enable_thinking).toBe(true);
+		expect(last().reasoning_effort).toBeUndefined();
 	});
 
 	test.each([false, true])("Messages leaves unverified thinking to the endpoint (offline: %s)", async offline => {
@@ -389,17 +401,27 @@ describe("Command Code provider support", () => {
 		});
 	});
 
-	test("only advertised aliases targeting a listed tier remap the selected effort", async () => {
-		const id = "moonshotai/Kimi-K3";
-		const models = await resolveRoster([
-			{ id, supported_reasoning_levels: ["low", "medium"], reasoning_effort_map: { medium: "low", low: "max" } },
-		]);
-		const model = byId(models, id)!;
-		expect(model.thinking?.effortMap).toEqual({ medium: "low" });
-		const { send, last } = captureBodies();
-		for (const reasoning of [Effort.Medium, Effort.Low]) {
-			await send(model, { reasoning });
-			expect(last().reasoning).toMatchObject({ effort: "low" });
+	test("advertised aliases apply once and only to listed destinations on chat and Responses", async () => {
+		const ids = ["vendor/chat", "moonshotai/Kimi-K3"];
+		const models = await resolveRoster(
+			ids.map(id => ({
+				id,
+				supported_reasoning_levels: ["low", "medium"],
+				reasoning_effort_map: { high: "medium", medium: "low", low: "max" },
+			})),
+		);
+		for (const id of ids) {
+			const model = byId(models, id)!;
+			const { send, last } = captureBodies();
+			for (const [reasoning, effort] of [
+				[Effort.High, "medium"],
+				[Effort.Medium, "low"],
+				[Effort.Low, "low"],
+			] as const) {
+				await send(model, { reasoning });
+				if (model.api === "openai-responses") expect(last().reasoning).toMatchObject({ effort });
+				else expect(last().reasoning_effort).toBe(effort);
+			}
 		}
 	});
 
@@ -467,6 +489,31 @@ describe("Command Code provider support", () => {
 			expect(model.thinking).toBeUndefined();
 			expect(last().reasoning).toBeUndefined();
 		}
+	});
+
+	test("a changed catalog keeps cached judge input but uses current runner metadata", async () => {
+		const id = "typesafe/jev";
+		const seed = byId(getBundledModels("commandcode"), id)!;
+		await withTempDir(async dir => {
+			const options = {
+				...commandCodeModelManagerOptions({
+					fetch: async () => Response.json({ data: [{ id, attachment: true }] }),
+				}),
+				cacheDbPath: `${dir}/models.db`,
+			};
+			await resolveProviderModels(options, "online");
+			const updated = { ...seed, cost: { ...seed.cost, input: 0.05 } };
+			const offline = await resolveProviderModels({ ...options, staticModels: [updated] }, "offline");
+			expect(byId(offline.models, id)).toMatchObject({
+				kind: "judge",
+				api: "typesafe",
+				input: ["text", "image"],
+				cost: { input: 0.05 },
+			});
+			const moved = { ...updated, baseUrl: "https://other.example/provider" };
+			const rerouted = await resolveProviderModels({ ...options, staticModels: [moved] }, "offline");
+			expect(byId(rerouted.models, id)).toMatchObject({ baseUrl: moved.baseUrl, input: ["text"] });
+		});
 	});
 
 	test("seeds exactly one typesafe/jev judge row beside the served roster", async () => {
@@ -569,6 +616,23 @@ describe("Command Code provider support", () => {
 		await send(model, { disableReasoning: true });
 		expect(last().enable_thinking).toBe(false);
 		expect(last().reasoning_effort).toBeUndefined();
+	});
+
+	test("advertised none changes Qwen's off request without losing its thinking-on fields", async () => {
+		const id = "Qwen/Qwen4-Max";
+		const models = await resolveRoster([{ id, supported_reasoning_levels: ["none", "low", "high"] }]);
+		const model = byId(models, id)!;
+		const { send, last } = captureBodies();
+		await send(model, { reasoning: Effort.High });
+		expect(last()).toMatchObject({
+			enable_thinking: true,
+			reasoning_effort: "high",
+			chat_template_kwargs: { reasoning_effort: "high" },
+		});
+		await send(model, { disableReasoning: true });
+		expect(last().reasoning_effort).toBe("none");
+		expect(last().enable_thinking).toBeUndefined();
+		expect(last()).not.toHaveProperty("chat_template_kwargs.reasoning_effort");
 	});
 
 	test("sends each advertised Command Code Qwen effort and preserves off", async () => {

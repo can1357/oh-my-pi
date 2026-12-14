@@ -91,10 +91,8 @@ export function extractAdvertisedReasoning(item: Record<string, unknown>): Adver
 		(reasoningObject?.mandatory === true ? true : undefined);
 	const efforts = extractReasoningLevels(raw);
 	if (efforts === undefined) {
-		if (reasoning === true) return { kind: "native" };
-		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
-			? { kind: "native", requiresEffort }
-			: undefined;
+		if (reasoning !== true && reasoningObject?.mandatory !== true) return undefined;
+		return typeof requiresEffort === "boolean" ? { kind: "native", requiresEffort } : { kind: "native" };
 	}
 	const rawDefault = reasoningObject
 		? reasoningObject.default_effort

@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { resolveOpenAISamplingParameters, resolveReasoningDisableMode } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -1346,7 +1346,12 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 	const reasoning = policy.reasoning;
 	if ((!reasoning.modelSupported && !reasoning.disabled) || !reasoning.supportsParams) return;
 	if (reasoning.enabled) {
-		switch (reasoning.disableMode) {
+		// An advertised `none` changes only the off request, not the route's thinking-on fields.
+		const onMode =
+			reasoning.advertisedEffort && reasoning.disableMode === "none-effort"
+				? resolveReasoningDisableMode(reasoning.dialect)
+				: reasoning.disableMode;
+		switch (onMode) {
 			case "zai-thinking-disabled":
 				if (reasoning.wireEffort === "none") {
 					encodeChatCompletionsDisabledReasoning(params, reasoning.disableMode);
