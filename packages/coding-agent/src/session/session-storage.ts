@@ -605,8 +605,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			}
 		} catch (err) {
-			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
-			if (err instanceof SessionFileMissingError) throw err;
+			// Not storage failures: the caller republishes the whole journal or
+			// retries through a fresh descriptor, so this writer stays usable
+			// and the failure is not latched through onError either.
+			if (err instanceof SessionFileMissingError || err instanceof SessionFileReplacedError) throw err;
 			throw this.#recordError(err);
 		}
 	}

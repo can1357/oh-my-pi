@@ -2828,8 +2828,6 @@ export class SessionManager {
 				for (const entry of entries) text += this.#lineFor(entry);
 				writer.appendSync(text);
 				this.#recordDurableAppend(text);
-				// The stale writer's onError already latched this exact failure.
-				if (this.#diskFailure === err) this.#diskFailure = undefined;
 				this.#fileIsCurrent = true;
 				this.#rewriteRequired = false;
 				return;
