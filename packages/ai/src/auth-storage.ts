@@ -66,6 +66,7 @@ export {
 	isSqliteBusyError,
 	isSqliteCorruptionError,
 	matchesReplacementCredential,
+	registrationIdentityHash,
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "./auth/sqlite-credential-store";

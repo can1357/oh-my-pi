@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { OAuthSignOutResult } from "../src/auth/types";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
@@ -271,7 +272,7 @@ it("keeps a same-registration reconnect made while the old ChatGPT grant is bein
 	expect(await auth.keys.peek(provider)).toBe(`${client}-access`);
 });
 
-it("waits for a peer refresh to save the current grant before revoking it", async () => {
+it("lets reconnect wait for a logout that is blocked on a peer refresh", async () => {
 	const { auth, dbPath, store } = fixture;
 	const openAI = mockOpenAI();
 	const client = "oaiapp_logout_refresh";
@@ -298,18 +299,40 @@ it("waits for a peer refresh to save the current grant before revoking it", asyn
 	});
 	const refresh = auth.oauth.accessById(provider, id, { forceRefresh: true });
 	let logout: Promise<OAuthSignOutResult> | undefined;
+	let reconnect: Promise<URL> | undefined;
+	const resumeReconnect = Promise.withResolvers<void>();
 	try {
 		await Promise.race([exchangeStarted.promise, refresh]);
 		logout = peer.oauth.signOut(provider, id);
 		await Promise.race([contended.promise, logout]);
 		expect(openAI.revocationForms).toEqual([]);
+		// Drive the real lock acquisition through ten seconds' worth of retry
+		// intervals without sleeping. Keep refresh and logout on their real leases.
+		const lockStillContended = Promise.withResolvers<void>();
+		const wait = scheduler.wait.bind(scheduler);
+		let lockDelays = 0;
+		vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+			if (delay !== 100) return wait(delay, options);
+			if (++lockDelays === 100) {
+				lockStillContended.resolve();
+				await resumeReconnect.promise;
+			}
+		});
+		reconnect = signIn(auth, openAI, client);
+		await Promise.race([lockStillContended.promise, reconnect]);
 		finishExchange.resolve();
 		expect(await logout).toEqual({ removed: true });
+		resumeReconnect.resolve();
 		expect(openAI.revocationForms.map(form => form.get("token"))).toEqual([`${client}-rotated`]);
-		expect(store.listAuthCredentials(provider)).toEqual([]);
+		await reconnect;
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toMatchObject([
+			{ access: `${client}-access`, refresh: `${client}-refresh` },
+		]);
+		expect(await auth.keys.peek(provider)).toBe(`${client}-access`);
 	} finally {
 		finishExchange.resolve();
-		await Promise.allSettled([refresh, logout]);
+		resumeReconnect.resolve();
+		await Promise.allSettled([refresh, logout, reconnect]);
 		peer.close();
 	}
 });

@@ -4,7 +4,11 @@ import * as registry from "@oh-my-pi/pi-ai/registry";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { logoutCredential, toLogoutAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
+import {
+	listLogoutAccounts,
+	logoutCredential,
+	toLogoutAccounts,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -171,7 +175,7 @@ describe("logout account selector", () => {
 		}
 	});
 
-	it("does not report a sibling ChatGPT registration after signing out the selected account", async () => {
+	it("preselects the serving ChatGPT registration when both share an email, then reports no remaining auth", async () => {
 		const originalAgentDir = getAgentDir();
 		const agentDir = TempDir.createSync();
 		setAgentDir(agentDir.path());
@@ -184,18 +188,16 @@ describe("logout account selector", () => {
 				access: "first-access",
 				refresh: "first-refresh",
 				expires: Date.now() + 60_000,
-				email: "first@example.com",
+				email: "same@example.com",
 				clientId: "oaiapp_first",
 				issuer: "https://auth.openai.com",
-				subject: "first",
+				subject: "same-subject",
 			};
 			const second = {
 				...first,
 				access: "second-access",
 				refresh: "second-refresh",
-				email: "second@example.com",
 				clientId: "oaiapp_second",
-				subject: "second",
 			};
 			await saveChatGPTRegistration(first);
 			await saveChatGPTRegistration(second);
@@ -208,14 +210,34 @@ describe("logout account selector", () => {
 			)!;
 			expect(authStorage.sessions.pin(provider, sessionId, selected.id)).toBe(true);
 			authStorage.keys.setRuntime(provider, "spoofed-key");
-			expect(authStorage.keys.describe(provider, sessionId)).toContain("second@example.com");
+			expect(authStorage.keys.describe(provider, sessionId)).toContain("same@example.com");
+			const accounts = await listLogoutAccounts(authStorage, provider, sessionId);
+			expect(accounts.filter(account => account.active).map(account => account.credentialId)).toEqual([selected.id]);
+			const choices: number[] = [];
+			const term = mountOverlay(
+				() =>
+					LogoutAccountSelector({
+						provider: "ChatGPT",
+						accounts,
+						onSelect: account => choices.push(account.credentialId),
+						onOpenConnection: () => {},
+						onCancel: () => {},
+					}),
+				{ columns: 100 },
+			);
+			try {
+				term.press("enter");
+			} finally {
+				term.dispose();
+			}
+			expect(choices).toEqual([selected.id]);
 			const session = {
 				modelRegistry: { authStorage, refreshProvider: async () => {} },
 				sessionId,
 				refreshScopedModels: async () => {},
 			};
 
-			expect(await logoutCredential(session, provider, selected.id, "sign-out-local")).toEqual({
+			expect(await logoutCredential(session, provider, choices[0]!, "sign-out-local")).toEqual({
 				removed: true,
 				remainingSource: undefined,
 			});

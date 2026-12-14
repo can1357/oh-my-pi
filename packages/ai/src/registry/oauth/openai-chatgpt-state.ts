@@ -8,6 +8,8 @@ import type { OAuthCredentials } from "./types";
 
 const STATE_FILENAME = "openai-chatgpt-state.json";
 const HOST_ID = /^urn:uuid:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+// Allow for logout's 10 s refresh-lease wait plus the locked state write.
+const ACCOUNT_MUTATION_LOCK_OPTIONS = { retries: 201, retryDelayMs: 100 };
 
 export interface ChatGPTRegistration {
 	clientId: string;
@@ -109,7 +111,7 @@ async function updateState(update?: (state: ChatGPTState) => void): Promise<Chat
 export async function withChatGPTAccountMutation<T>(mutate: () => Promise<T>): Promise<T> {
 	const dir = getAgentDir();
 	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-	return withFileLock(path.join(dir, "openai-chatgpt-account"), mutate);
+	return withFileLock(path.join(dir, "openai-chatgpt-account"), mutate, ACCOUNT_MUTATION_LOCK_OPTIONS);
 }
 
 /** Gets this installation's stable OpenAI host identifier and registered dynamic clients. */
