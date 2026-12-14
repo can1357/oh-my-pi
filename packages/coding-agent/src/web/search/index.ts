@@ -43,6 +43,7 @@ import {
 	getSearchProviderLabel,
 	SearchProviderError,
 	type SearchFailureDetail,
+	type SearchProviderId,
 	type SearchResponse,
 	type SearchResultDetails,
 } from "./types";
@@ -173,27 +174,44 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 /** Longest failure reason a fallback note quotes, the cap source snippets get; provider errors can carry whole response bodies. */
 const MAX_FALLBACK_REASON_CHARS = 240;
 
+/** A provider answered successfully, but found nothing the tool can return. */
+class SearchMiss extends SearchProviderError {
+	constructor(provider: SearchProviderId, scope?: string) {
+		super(provider, scope ? `no results inside \`${scope}\`` : "no results", 204);
+	}
+}
+
+function failureReason({ provider, error }: SearchProviderFailure): string {
+	const reason = formatSearchProviderFailure(error, provider).replace(/\s+/g, " ").trim().replace(/\.$/, "");
+	return truncate(reason, MAX_FALLBACK_REASON_CHARS);
+}
+
 /** Failed candidates as tool details record them and the fallback note quotes them: reason flattened and capped. */
 function failureDetails(failures: readonly SearchProviderFailure[]): SearchFailureDetail[] {
 	return failures.map(({ provider, error }): SearchFailureDetail => {
-		const reason = formatSearchProviderFailure(error, provider).replace(/\s+/g, " ").trim().replace(/\.$/, "");
 		return {
 			provider: provider.id,
 			label: provider.label,
-			reason: truncate(reason, MAX_FALLBACK_REASON_CHARS),
+			reason: failureReason({ provider, error }),
 			...(error instanceof SearchProviderError && error.status !== undefined ? { status: error.status } : {}),
 		};
 	});
 }
 
 /**
- * Note naming the candidates that failed before `served` answered. Without it a
+ * Note naming the candidates tried before `served` answered. Without it a
  * fallback engine's results read as the preferred provider's, e.g. web pages
  * standing in for an X search.
  */
-function fallbackNotes(failed: readonly SearchFailureDetail[], served: { label: string }): string[] {
+function fallbackNotes(failed: readonly SearchProviderFailure[], served: { label: string }): string[] {
 	if (failed.length === 0) return [];
-	return [`answered by ${served.label} after ${failed.map(f => `${f.label} failed (${f.reason})`).join(" and ")}`];
+	const attempts = failed.map(failure => {
+		const reason = failureReason(failure);
+		return failure.error instanceof SearchMiss
+			? `${failure.provider.label} returned ${reason}`
+			: `${failure.provider.label} failed (${reason})`;
+	});
+	return [`answered by ${served.label} after ${attempts.join(" and ")}`];
 }
 
 /** How long an engine that answered HTTP 429 is skipped by the automatic chain. */
@@ -393,11 +411,7 @@ async function executeSearch(
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
 	const scope = parsedQuery.hasConstraints ? scopeConstraints(parsedQuery) : undefined;
-	/**
-	 * Engines that answered, but with nothing inside the query's scope directives. Also in
-	 * `failures`, so an engine that answers later names them in its fallback note.
-	 */
-	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
+	const emptyProviders: SearchProvider[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
@@ -494,6 +508,7 @@ async function executeSearch(
 			// flagged when sources it may draw on were removed.
 			let finalResponse = response;
 			const constraintNotes: string[] = [];
+			let missedScope = false;
 			if (parsedQuery.hasConstraints && (response.sources.length > 0 || response.citations?.length)) {
 				const filtered = applyQueryConstraints(response.sources, parsedQuery);
 				const citations = scope ? response.citations?.filter(scope.matches) : response.citations;
@@ -508,23 +523,17 @@ async function executeSearch(
 					constraintNotes.push(`no results matched \`${label}\`; the constraint was relaxed`);
 				}
 				if (scope) {
-					if (filtered.sources.length === 0 && !citations?.length) {
-						const miss = {
-							provider,
-							error: new SearchProviderError(provider.id, `no results inside \`${scope.label}\``, 204),
-						};
-						failures.push(miss);
-						scopeMisses.push(miss);
-						continue;
-					}
-					const offScope =
-						response.sources.filter(source => !scope.matches(source)).length +
-						(response.citations?.length ?? 0) -
-						(citations?.length ?? 0);
-					if (response.answer?.trim() && offScope > 0) {
-						constraintNotes.push(
-							`removed ${formatCount("source", offScope)} outside \`${scope.label}\`; the answer text is unfiltered and may draw on them`,
-						);
+					missedScope = filtered.sources.length === 0 && !citations?.length;
+					if (!missedScope && response.answer?.trim()) {
+						const offScope =
+							response.sources.filter(source => !scope.matches(source)).length +
+							(response.citations?.length ?? 0) -
+							(citations?.length ?? 0);
+						if (offScope > 0) {
+							constraintNotes.push(
+								`removed ${formatCount("source", offScope)} outside \`${scope.label}\`; the answer text is unfiltered and may draw on them`,
+							);
+						}
 					}
 				}
 			}
@@ -534,12 +543,14 @@ async function executeSearch(
 				);
 			}
 
-			if (!hasRenderableSearchContent(finalResponse)) {
-				throw new SearchProviderError(provider.id, `${provider.label} returned no renderable search content.`, 204);
+			if (missedScope || !hasRenderableSearchContent(finalResponse)) {
+				failures.push({ provider, error: new SearchMiss(provider.id, scope?.label) });
+				emptyProviders.push(provider);
+				continue;
 			}
 
 			const failed = failureDetails(failures);
-			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+			const text = formatForLLM(finalResponse, [...fallbackNotes(failures, provider), ...constraintNotes]);
 
 			return {
 				content: [{ type: "text" as const, text }],
@@ -560,15 +571,15 @@ async function executeSearch(
 		}
 	}
 
-	if (scope && scopeMisses.length > 0) {
-		// Engines answered, just not inside the requested scope: an empty result, not an error.
-		const searched = scopeMisses.map(miss => miss.provider.label).join(", ");
-		const failed = failureDetails(failures.filter(failure => !scopeMisses.some(miss => miss === failure)));
+	if (emptyProviders.length > 0) {
+		const searched = emptyProviders.map(provider => provider.label).join(", ");
+		const errors = failures.filter(failure => !(failure.error instanceof SearchMiss));
+		const failed = failureDetails(errors);
 		const text = [
-			...fallbackNotes(failed, { label: searched }).map(note => `Note: ${note}`),
-			`No results from ${searched} matched \`${scope.label}\`.`,
+			...fallbackNotes(errors, { label: searched }).map(note => `Note: ${note}`),
+			scope ? `No results from ${searched} matched \`${scope.label}\`.` : `No results from ${searched}.`,
 		].join("\n");
-		const response: SearchResponse = { provider: scopeMisses[0]!.provider.id, sources: [] };
+		const response: SearchResponse = { provider: emptyProviders[0]!.id, sources: [] };
 		return {
 			content: [{ type: "text" as const, text }],
 			details: failed.length > 0 ? { response, failures: failed } : { response },

@@ -8,11 +8,11 @@ import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth }
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { QuerySyntax, StructuredQuery } from "../query";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
+import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, scopeConstraints } from "../query";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { classifyProviderHttpError, readLimitedText, withHardTimeout } from "./utils";
+import { classifyProviderHttpError, readLimitedText, siteHosts, withHardTimeout } from "./utils";
 
 const BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_NUM_RESULTS = 10;
@@ -113,13 +113,11 @@ function buildSnippet(result: object): string | undefined {
 	return combined ? (combined.length <= 8_000 ? combined : `${combined.slice(0, 7_999)}…`) : undefined;
 }
 
-async function callBraveSearch(
-	apiKey: string,
-	params: BraveSearchParams,
-): Promise<{ response: BraveSearchResponse; requestId?: string }> {
-	const numResults = Math.floor(clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS));
-	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+function braveSearchUrl(params: BraveSearchParams, parsed: StructuredQuery, count: number): URL {
 	const query = parsed.hasDirectives ? formatQuery(parsed, BRAVE_QUERY_SYNTAX) : params.query;
+	if (!query) {
+		throw new SearchProviderError("brave", "Brave search needs search terms or an included site.", 400);
+	}
 	if (query.length > MAX_QUERY_CHARACTERS) {
 		throw new SearchProviderError(
 			"brave",
@@ -129,7 +127,7 @@ async function callBraveSearch(
 	}
 	const url = new URL(BRAVE_SEARCH_URL);
 	url.searchParams.set("q", query);
-	url.searchParams.set("count", String(numResults));
+	url.searchParams.set("count", String(count));
 	url.searchParams.set("extra_snippets", "true");
 	url.searchParams.set("text_decorations", "false");
 	url.searchParams.set("safesearch", params.safesearch ?? "moderate");
@@ -137,7 +135,14 @@ async function callBraveSearch(
 	if (params.search_lang) url.searchParams.set("search_lang", params.search_lang);
 	const freshness = braveFreshness(parsed, params.recency);
 	if (freshness) url.searchParams.set("freshness", freshness);
+	return url;
+}
 
+async function callBraveSearch(
+	apiKey: string,
+	params: BraveSearchParams,
+	url: URL,
+): Promise<{ response: BraveSearchResponse; requestId?: string }> {
 	const fetchImpl = params.fetch ?? fetch;
 	const response = await fetchImpl(url, {
 		headers: {
@@ -168,10 +173,25 @@ async function callBraveSearch(
 /** Execute Brave web search. */
 export async function searchBrave(params: BraveSearchParams): Promise<SearchResponse> {
 	const numResults = Math.floor(clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS));
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+	const hasSitePaths =
+		parsed.sites.some(site => site.includes("/")) || parsed.excludedSites.some(site => site.includes("/"));
+	// Brave accepts only domains in site:. A path exclusion must not exclude the whole host.
+	const wireQuery = hasSitePaths
+		? {
+				...parsed,
+				sites: siteHosts(parsed.sites),
+				excludedSites: parsed.excludedSites.filter(site => !site.includes("/")),
+				raw: "",
+			}
+		: parsed;
+	// Fetch enough candidates that a small output limit doesn't cut off the in-path matches.
+	const url = braveSearchUrl(params, wireQuery, hasSitePaths ? MAX_NUM_RESULTS : numResults);
+	const scope = hasSitePaths ? scopeConstraints(parsed) : undefined;
 	const keyOrResolver: ApiKey = params.authStorage.keys.resolver("brave", {
 		sessionId: params.sessionId,
 	});
-	const { response, requestId } = await withAuth(keyOrResolver, key => callBraveSearch(key, params), {
+	const { response, requestId } = await withAuth(keyOrResolver, key => callBraveSearch(key, params, url), {
 		signal: params.signal,
 		missingKeyMessage: 'Brave credentials not found. Set BRAVE_API_KEY or configure an API key for provider "brave".',
 	});
@@ -182,18 +202,21 @@ export async function searchBrave(params: BraveSearchParams): Promise<SearchResp
 		const url = normalizeUrl("url" in result ? result.url : undefined);
 		if (!url) continue;
 		const publishedDate = normalizeText("age" in result ? result.age : undefined, 100);
-		sources.push({
+		const source: SearchSource = {
 			title: normalizeText("title" in result ? result.title : undefined, 300) ?? url,
 			url,
 			snippet: buildSnippet(result),
 			publishedDate,
 			ageSeconds: dateToAgeSeconds(publishedDate),
-		});
+		};
+		if (scope && !scope.matches(source)) continue;
+		sources.push(source);
+		if (sources.length === numResults) break;
 	}
 
 	return {
 		provider: "brave",
-		sources: sources.slice(0, numResults),
+		sources,
 		requestId,
 		authMode: "api_key",
 	};

@@ -210,6 +210,7 @@ describe("executeSearch abort propagation", () => {
 		expect(fallbackSearch).toHaveBeenCalledTimes(1);
 		expect(result.content[0]?.text).toContain("Fallback result");
 		expect(result.details.response.provider).toBe("brave");
+		expect(result.content[0]?.text).toContain("searxng returned no results");
 	});
 
 	it("stops loading the role chain after the preferred candidate succeeds", async () => {

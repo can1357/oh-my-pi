@@ -13,6 +13,7 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import { runSearchQuery, type SearchQueryParams } from "@oh-my-pi/pi-coding-agent/web/search";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { BraveProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/brave";
 import {
 	type SearchProviderId,
 	SearchProviderError,
@@ -84,6 +85,37 @@ describe("web search directive pipeline", () => {
 		expect(result.content[0]?.text).not.toContain("Note:");
 	});
 
+	it("keeps a Brave result inside a site path past the limit without excluding the whole host", async () => {
+		const brave = new BraveProvider();
+		const context = await roleChain(brave);
+		context.authStorage.keys.setRuntime("brave", "test-brave-key");
+		const url = "https://huggingface.co/zai-org/GLM-5";
+		const webResults = [{ url: "https://huggingface.co/other/GLM-5" }, { url: `${url}/discussions` }, { url }];
+		const search = brave.search.bind(brave);
+		vi.spyOn(brave, "search").mockImplementation(params =>
+			search({
+				...params,
+				fetch: async input => {
+					const { searchParams } = new URL(String(input));
+					const results = searchParams.get("q") === "GLM-5 site:huggingface.co" ? webResults : [];
+					return Response.json({ web: { results: results.slice(0, Number(searchParams.get("count"))) } });
+				},
+			}),
+		);
+		const result = await runSearchQuery(
+			{ query: "GLM-5 site:huggingface.co/zai-org/GLM-5 -site:huggingface.co/zai-org/GLM-5/discussions", limit: 1 },
+			context,
+		);
+		expect(result.details.response.sources.map(source => source.url)).toEqual([url]);
+	});
+
+	it("reports an empty search without treating it as a provider error", async () => {
+		const result = await runSearchQuery({ query: "guide" }, await roleChain(answering("brave", [])));
+		expect(result.details.error).toBeUndefined();
+		expect(result.details.response.sources).toEqual([]);
+		expect(result.content[0]?.text).toBe("No results from brave.");
+	});
+
 	it("returns an empty result, not off-site sources, when nothing matches a site: directive", async () => {
 		const result = await runSearchQuery({ query: "guide site:nowhere.example" }, await roleChain(answering("brave")));
 		expect(result.details.error).toBeUndefined();
@@ -103,7 +135,7 @@ describe("web search directive pipeline", () => {
 			{ provider: "parallel", label: "parallel", reason: "no results inside `site:openai.com/index`", status: 204 },
 		]);
 		expect(result.content[0]?.text).toStartWith(
-			"Note: answered by exa after parallel failed (no results inside `site:openai.com/index`)",
+			"Note: answered by exa after parallel returned no results inside `site:openai.com/index`",
 		);
 	});
 

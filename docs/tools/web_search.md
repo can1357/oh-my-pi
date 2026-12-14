@@ -71,7 +71,7 @@ The tool returns a single text content block plus structured `details`.
 - `details`: `SearchResultDetails` from `packages/coding-agent/src/web/search/types.ts`
    - `response: SearchResponse`
    - `error?: string`
-   - `failures?: SearchFailureDetail[]`: the candidates that failed, in chain order, on a fallback answer and on the all-failed result; absent when nothing failed. Each entry is `{ provider, label, reason, status? }`: `provider` is the search provider id (the catalog model id when the provider never loaded), `reason` the flattened, 240-character-capped text the fallback note quotes, and `status` the `SearchProviderError` status when it carries one (`204` marks an answer rejected for having no sources or renderable content)
+   - `failures?: SearchFailureDetail[]`: the candidates that did not answer, in chain order; absent when the first candidate answered or the only outcomes were no matches. Each entry is `{ provider, label, reason, status? }`: `provider` is the search provider id (the catalog model id when the provider never loaded), `reason` the flattened, 240-character-capped text the fallback note quotes, and `status` the `SearchProviderError` status when it carries one (`204` marks a no-results outcome or a rejected sourceless answer).
 
 `text` is produced by `formatForLLM()` in `packages/coding-agent/src/web/search/index.ts`. Notes about relaxed query constraints are emitted first:
 
@@ -113,7 +113,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - the parsed structured query, including recognized directives and date/domain/title/URL/filetype constraints,
    - the candidate's thinking level (a `:<level>` selector suffix such as `openai-codex/gpt-6-luna:xhigh`). Codex and OpenAI API send it as `reasoning.effort`, clamped to the model's supported levels as chat does, and omit the field when the level is unset, `auto`, or `off`. Gemini clamps it the same way to pick an effort-routed wire model id. xAI always sends effort `low`. Other adapters ignore it.
 6. After a provider responds, `applyQueryConstraints()` leniently post-filters its sources for constraints not guaranteed upstream. It applies each filterable dimension in turn; any dimension that would eliminate every remaining result is relaxed and a leading `Note: no results matched ...` is emitted. Answer/citation text is not rewritten.
-7. Grounded chat responses must contain sources or citations; answer-only completions are rejected with status `204`. Any response with no renderable content is also rejected. The first acceptable response is formatted into one text block.
+7. Grounded chat responses must contain sources or citations; answer-only completions are rejected with status `204`. A successful provider response with no renderable content or no in-scope matches triggers fallback as a no-results outcome, not a provider error.
 8. If a provider throws, `executeSearch()` records the error and tries the next provider. There is no provider-level parallel fan-out; fallback is sequential.
 9. After all candidates fail, `formatSearchProviderFailure()` normalizes each error:
    - Anthropic `404` becomes `Anthropic web search returned 404 (model or endpoint not found).`
@@ -242,6 +242,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - **Brave** — `packages/coding-agent/src/web/search/providers/brave.ts`
       - Availability: `BRAVE_API_KEY` or a configured/stored `brave` credential.
       - Querying: GET `https://api.search.brave.com/res/v1/web/search` with `count`, `extra_snippets=true`, and recency `freshness=pd|pw|pm|py`. Absolute date bounds override recency; safe search defaults to `moderate`. The public tool path does not map `lang:` to Brave's optional language/country fields.
+      - Path-scoped `site:` queries send the hostname to Brave and filter the returned URLs before applying the result cap. Path-scoped exclusions are applied locally without excluding the whole hostname.
       - `limit` / `num_search_results`: `params.numSearchResults ?? params.limit`, clamped to `1..20`, default `10`.
       - Output: `sources`, `requestId`.
    - **DeepSeek** — `packages/coding-agent/src/web/search/providers/deepseek.ts`
