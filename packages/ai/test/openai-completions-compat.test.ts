@@ -1142,6 +1142,17 @@ describe("kimi model detection via detectCompat", () => {
 			".",
 		],
 		[
+			"Novita, with a leading space in the base URL",
+			fromGpt4oMini({
+				provider: "novita",
+				baseUrl: " https://api.novita.ai/openai/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
 			"SiliconFlow, an endpoint-hosts host with no bundled rows",
 			fromGpt4oMini({
 				provider: "siliconflow",
