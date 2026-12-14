@@ -1403,12 +1403,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 						: {}),
 				};
 				break;
-			case "openrouter-enabled-false":
-				// The nested object is OpenRouter's Responses-style chat extension.
-				// A disable mode can be learned on an arbitrary host while the
-				// enabled dialect stays plain OpenAI (#22021), so let the dialect —
-				// not the off switch — pick the shape an effort request rides on.
-				if (reasoning.dialect === "openrouter") {
+			default:
+				// Hosts can learn OpenRouter's off switch without using its enabled dialect (#22021).
+				if (reasoning.disableMode === "openrouter-enabled-false" && reasoning.dialect === "openrouter") {
 					if (reasoning.wireEffort !== undefined) {
 						(params as typeof params & { reasoning?: { effort?: string } }).reasoning = {
 							effort: reasoning.wireEffort,
@@ -1416,12 +1413,6 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 					}
 					break;
 				}
-				// Non-OpenRouter dialects ride the plain OpenAI shape.
-				if (!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined) {
-					params.reasoning_effort = reasoning.wireEffort as Effort;
-				}
-				break;
-			default:
 				if (!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}

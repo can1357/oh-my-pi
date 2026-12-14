@@ -21,7 +21,7 @@
 
 ### Fixed
 
-- OpenAI-compatible Chat Completions keeps effort requests on `reasoning_effort` instead of the Responses-style nested `reasoning` object, including when reasoning is mandatory ([#22021](https://github.com/can1357/oh-my-pi/issues/22021))
+- OpenAI-compatible Chat Completions keeps effort requests on `reasoning_effort` instead of the Responses-style nested `reasoning` object, including when reasoning is mandatory ([#22021](https://github.com/can1357/oh-my-pi/issues/22021)) ([#22130](https://github.com/can1357/oh-my-pi/pull/22130) by [koeria](https://github.com/koeria)).
 - Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
