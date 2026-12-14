@@ -378,6 +378,7 @@ import {
 	type Tool,
 	type ToolSession,
 } from "./tools/registry";
+import { SessionBashCdTrust } from "./tools/bash-cd-trust";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
 import {
 	isMountableAsToolCommand,
@@ -2927,6 +2928,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		const bashCdTrust = new SessionBashCdTrust();
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -2962,6 +2964,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
+			bashCdTrust,
 			enableLsp,
 			lspReadOnly,
 			enableIrc: restrictToolNames ? false : options.enableIrc,
@@ -6179,6 +6182,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session.registerSessionChangeCallback(() => {
 			toolSession.state?.editStore?.close();
 			toolSession.state = new ToolConversationState();
+			bashCdTrust.reset();
 		});
 		// Dispose closes the tool session's edit store, or a parked subagent's
 		// keeps its native snapshots until a collection its small JS wrapper never
