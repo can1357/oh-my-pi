@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini 4 Argon, Carbon, Hydrogen and Neon now classify under their own families, so `omp stats` and other model views label them by name instead of collapsing all four into an unclassified `4`
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
