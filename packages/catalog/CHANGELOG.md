@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the model picker hiding newly added `thinking.efforts` in `models.yml` after a custom model had already been used ([#22803](https://github.com/can1357/oh-my-pi/issues/22803)).
+- Fixed the model picker hiding newly added `thinking.efforts` in `models.yml` after a custom model had already been used ([#22803](https://github.com/can1357/oh-my-pi/issues/22803), [#22856](https://github.com/can1357/oh-my-pi/pull/22856) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.6.1] - 2026-12-14
 
