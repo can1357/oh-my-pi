@@ -1936,7 +1936,11 @@ export class SessionManager {
 	}
 
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
-		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
+		const cause =
+			operationError instanceof SessionPersistenceIndeterminateError
+				? operationError.operationError
+				: operationError;
+		const error = new SessionPersistenceIndeterminateError(cause, recoveryErrors);
 		this.#diskFailure = error;
 		forgetExternalizedBlobs(this.#blobs);
 		if (!this.#diskFailureLogged) {

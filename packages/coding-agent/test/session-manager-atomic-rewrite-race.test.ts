@@ -823,6 +823,31 @@ describe("SessionManager atomic entry batches", () => {
 		}
 		await expect(manager.close()).rejects.toMatchObject({ message: first.message });
 	});
+
+	it("keeps latched persistence errors bounded after repeated failed repairs", async () => {
+		const { storage, manager } = await batchManager("root");
+		storage.behaviors.push(
+			{ commit: true, error: new Error("batch write failed") },
+			{ commit: false, error: new Error("authoritative repair failed") },
+		);
+
+		const initialFailure = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("unsaved"))
+			.catch(error => error);
+		expect(initialFailure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		const initialMessage = (initialFailure as Error).message;
+
+		for (let attempt = 0; attempt < 3; attempt++) {
+			storage.behaviors.push({ commit: false, error: new Error("authoritative repair failed again") });
+			const retryFailure = await manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry("retry"))
+				.catch(error => error);
+			expect(retryFailure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+			expect((retryFailure as Error).message).toBe(initialMessage);
+		}
+
+		await manager.close().catch(() => undefined);
+	});
 });
 
 /** Second writeFull commits then throws; readback of that failure waits until the third (newer) write lands. */
