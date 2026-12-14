@@ -2829,6 +2829,13 @@ export class SessionManager {
 				return;
 			}
 			if (err instanceof SessionFileReplacedError && !this.#sessionFileRelocating) {
+				if (!this.#sessionFile || !this.#storage.existsSync(this.#sessionFile)) {
+					// The journal and its directory are gone: a session delete took
+					// them while this descriptor was open. Leave the deletion in
+					// place instead of recreating a headerless journal there.
+					this.#noteDiskFailure(err);
+					return;
+				}
 				// Same session, new inode: a peer opened in this realm rewrote the
 				// journal under this descriptor. Drop the stale descriptor and
 				// append to the live file instead of latching a disk failure; a

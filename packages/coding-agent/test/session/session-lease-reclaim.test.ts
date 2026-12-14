@@ -10,6 +10,7 @@ import {
 import {
 	FileSessionStorage,
 	probeSessionLeases,
+	SessionFileReplacedError,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -143,6 +144,25 @@ class GatedAtomicStorage extends FileSessionStorage {
 			await this.gate;
 		}
 		return super.writeLinesAtomic(...args);
+	}
+}
+
+class ReplacedOnceStorage extends FileSessionStorage {
+	armed = false;
+
+	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
+		const writer = super.openWriter(...args);
+		const appendSync = writer.appendSync?.bind(writer);
+		if (appendSync) {
+			writer.appendSync = (line: string) => {
+				if (this.armed) {
+					this.armed = false;
+					throw new SessionFileReplacedError(args[0]);
+				}
+				appendSync(line);
+			};
+		}
+		return writer;
 	}
 }
 
@@ -641,6 +661,43 @@ describe("session leases after a daemon restart", () => {
 			// peer-owned original file still holds the pre-rewrite entry.
 			expect(texts.some(t => t.includes("revised"))).toBe(true);
 			expect(await Bun.file(file).text()).toContain("before");
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("keeps a deleted journal directory deleted after a lease loss", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-deleted-journal-");
+		const sessionDir = path.join(dir.path(), "nested");
+		await fs.mkdir(sessionDir, { recursive: true });
+		const storage = new ReplacedOnceStorage();
+		const manager = SessionManager.create(dir.path(), sessionDir, storage);
+		try {
+			await openJournal(manager);
+			// A session delete takes its artifacts directory, subagent journals
+			// included, while this manager still holds the journal open. The
+			// writer then reports its descriptor as replaced across the lease
+			// loss, and recovery must not resurrect the deleted directory.
+			await fs.rm(sessionDir, { recursive: true, force: true });
+			storage.armed = true;
+
+			manager.appendMessage({ role: "user", content: "after-the-delete", timestamp: 2 });
+			let flushError: Error | undefined;
+			try {
+				manager.flushSync();
+			} catch (err) {
+				flushError = err instanceof Error ? err : new Error(String(err));
+			}
+			// Deletion semantics survive the lease loss: no headerless journal is
+			// recreated, and the failure surfaces instead of silent durability.
+			expect(
+				await fs.stat(sessionDir).then(
+					() => true,
+					() => false,
+				),
+			).toBe(false);
+			expect(flushError).toBeInstanceOf(Error);
 		} finally {
 			await manager.close().catch(() => undefined);
 		}
