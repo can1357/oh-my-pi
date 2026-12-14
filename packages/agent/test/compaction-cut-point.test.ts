@@ -42,6 +42,33 @@ const branchSummaryEntry = (summary: string): BranchSummaryEntry => ({
 });
 
 describe("findCutPoint backward scan boundaries", () => {
+	test("keeps an async result with the request that started the split turn", () => {
+		const history = [
+			message(createUserMessage("Design an export format. Do not deploy.")),
+			...Array.from({ length: 69 }, (_, i) => assistantEntry(`progress ${i}`)),
+		];
+		const request = message(createUserMessage("Include migration steps in the report."));
+		const progress = assistantEntry("Checking the existing exports.");
+		const receipt: CustomMessageEntry = {
+			...customMessageEntry("Background job finished: 5 attachments"),
+			customType: "async-result",
+			attribution: "agent",
+		};
+		const tail = Array.from({ length: 13 }, (_, i) => assistantEntry(`next step ${i}`));
+		const preparation = prepareCompaction([...history, request, progress, receipt, ...tail], {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: tokenizer.countMessages(tail.map(entry => entry.message)),
+		});
+
+		expect(preparation?.recentEntryIds).toEqual(tail.map(entry => entry.id));
+		expect(preparation?.messagesToSummarize).toEqual(history.map(entry => entry.message));
+		expect(preparation?.turnPrefixMessages).toEqual([
+			request.message,
+			progress.message,
+			expect.objectContaining({ role: "custom", content: receipt.content, attribution: "agent" }),
+		]);
+	});
+
 	test.each([
 		["custom_message", () => customMessageEntry("x".repeat(100_000))],
 		["branch_summary", () => branchSummaryEntry("s".repeat(100_000))],

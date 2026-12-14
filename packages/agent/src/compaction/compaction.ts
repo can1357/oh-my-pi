@@ -513,13 +513,15 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 
 /**
  * True for entries that begin a conversational turn (a user request, a
- * bash-execution card, a branch summary, or a custom user-role message).
+ * bash-execution card, a branch summary, or a custom message other than
+ * a background job result).
  * Compaction cut alignment, turn discovery, and the collapsed display
  * transcript's orphan-head trim all share this boundary definition.
  */
 export function isTurnStartEntry(entry: SessionEntry): boolean {
-	if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.excludeFromContext)) {
-		return true;
+	if (entry.type === "branch_summary") return true;
+	if (entry.type === "custom_message") {
+		return !entry.excludeFromContext && !(entry.customType === "async-result" && entry.attribution === "agent");
 	}
 	if (entry.type === "message") {
 		const role = entry.message.role as string;
@@ -1041,6 +1043,9 @@ export async function generateSummary(
 			}
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
+		}
+		if (!carriedSummary.trim() && (currentMessages.length > 0 || previousSummary)) {
+			throw new Error("Summarization failed: empty summary");
 		}
 		start = end;
 	} while (start < llmMessages.length);
@@ -2682,5 +2687,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }
