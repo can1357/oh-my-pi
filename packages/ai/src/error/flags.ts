@@ -1407,7 +1407,8 @@ const IMAGE_REJECTION_VETO_FLAGS =
 	Flag.Grammar |
 	Flag.AccountPolicy |
 	Flag.ContentBlocked |
-	Flag.RetriesExhausted;
+	Flag.RetriesExhausted |
+	Flag.PayloadRejected;
 
 function hasRejectedImageEvidence(text: string): boolean {
 	if (PROVIDER_IMAGE_CONTENT_PATH_PATTERN.test(text)) return true;

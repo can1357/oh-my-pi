@@ -70,6 +70,7 @@ describe("AIError.isImageRejection", () => {
 			"signed-content rejection",
 			"400 messages.0.content.0.thinking: latest assistant message cannot be modified; invalid image data",
 		],
+		["payload rejection 413", "request_too_large: image is too large (413)"],
 	])("does not treat %s as a rejected image", (_label, text) => {
 		expect(AIError.isImageRejection(providerError(text))).toBe(false);
 	});
@@ -82,6 +83,7 @@ describe("AIError.isImageRejection", () => {
 		["account policy", AIError.Flag.AccountPolicy],
 		["content blocked", AIError.Flag.ContentBlocked],
 		["spent transport retries", AIError.Flag.RetriesExhausted],
+		["payload rejection", AIError.Flag.PayloadRejected],
 	] as const)("defers to a provider's %s classification even with image-validation wording", (_label, flag) => {
 		const message = providerError("400 Could not process image", { errorId: AIError.create(flag) });
 		expect(AIError.isImageRejection(message)).toBe(false);
