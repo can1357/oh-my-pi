@@ -43,6 +43,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -286,6 +287,7 @@ import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
+import { seedCredentialPins } from "./session/credential-pin";
 import { SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -777,7 +779,7 @@ export interface CreateAgentSessionOptions {
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
 	 * operator did not approve.
 	 */
-	assertDispatchModel?: (model: Model) => void;
+	assertDispatchModel?: (model: Model, sessionId?: string) => void;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -2438,12 +2440,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
 	const taskPromptCacheKey = options.taskPromptCacheKey ?? sessionManager.getHeader()?.taskPromptCacheKey;
 	if (taskPromptCacheKey !== undefined) await sessionManager.setTaskPromptCacheKey(taskPromptCacheKey);
+	// A resumed conversation's mandatory registration outranks even an explicit
+	// parent pin. Install it before inheriting affinities or restoring the model.
+	seedCredentialPins(modelRegistry.authStorage, sessionManager, providerSessionId, { registrationOnly: true });
 	if (options.credentialSourceSessionId) {
-		// A revived or resumed child already pins, in its own transcript, the accounts that
-		// hold its conversation cache. Inheriting the parent's automatic sticky for those
-		// providers would make seedCredentialPins defer to it (a live sticky for another
-		// account wins) and cold-miss the child's whole prefix. An explicit parent pin is
-		// the user's choice and still reaches the child.
+		// For ordinary providers, keep a child's recorded warm affinity unless the
+		// parent explicitly chose a different account. Mandatory bindings above
+		// cannot be replaced by inheritance.
 		const ownPins = sessionManager.getCredentialPins();
 		modelRegistry.authStorage.sessions.inherit(
 			options.credentialSourceSessionId,
@@ -2494,7 +2497,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// unreachable OAuth/broker endpoint stalls startup for the full ~10s refresh
 	// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
 	// key is resolved lazily per request via ModelRegistry.resolver.
-	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
+	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate, providerSessionId);
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
@@ -2602,7 +2605,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
-				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
+				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr, providerSessionId);
 				if (restored) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
@@ -3642,7 +3645,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i], providerSessionId);
 					if (restored) {
 						const restoredModel = restored.model;
 						model = restoredModel;
@@ -5622,7 +5625,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
-				options.assertDispatchModel?.(streamModel);
+				options.assertDispatchModel?.(streamModel, streamOptions?.sessionId ?? providerSessionId);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
@@ -6721,7 +6724,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		const prewarmModel = session.model;
-		if (prewarmModel?.api === "openai-codex-responses") {
+		if (prewarmModel?.api === "openai-codex-responses" && resolveResponsesBearerBaseUrl(prewarmModel) === undefined) {
 			// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 			const codexModel = prewarmModel as Model<"openai-codex-responses">;
 			if (isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })) {

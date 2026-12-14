@@ -1,3 +1,4 @@
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	applyCodexResidencyHeader,
@@ -168,6 +169,9 @@ export async function generateHostedImage(
 ): Promise<ImageGenerationResult> {
 	const carrier = options.carrier;
 	if (!carrier) throw new AIError.ValidationError("Hosted image generation requires an explicit carrier model");
+	if (resolveResponsesBearerBaseUrl(carrier) !== undefined) {
+		throw new AIError.ValidationError(`Hosted image generation cannot use ${carrier.provider} credentials`);
+	}
 	if (carrier.api !== "openai-responses" && carrier.api !== "openai-codex-responses") {
 		throw new AIError.ValidationError(`Hosted image carrier API ${carrier.api} is unsupported`);
 	}

@@ -20,6 +20,7 @@ import {
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
@@ -138,7 +139,7 @@ function replacesCredential(provider: string, existing: AuthCredential, incoming
 	if (existing.type !== "oauth") return false;
 	return (
 		matchesReplacementCredential(provider, existing, resolveCredentialIdentityKey(provider, existing), incoming) ||
-		isSameOAuthAccount(existing, incoming)
+		(authPolicyFor(provider)?.oauthIdentity !== "oidc-registration" && isSameOAuthAccount(existing, incoming))
 	);
 }
 

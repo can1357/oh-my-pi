@@ -2,7 +2,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBrowserRelayDir, isEnoent } from "@oh-my-pi/pi-utils";
-import { replaceFileAtomically } from "../../../utils/atomic-file";
+import { replaceFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { embeddedRelayExtensionZstPath } from "./embedded-extension";
 import {
 	type RelayExtensionStamp,

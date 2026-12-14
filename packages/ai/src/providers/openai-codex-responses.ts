@@ -1,5 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -28,6 +29,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
 import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
+import { assertProviderEnabled } from "../registry/oauth";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	Api,
@@ -3381,6 +3383,10 @@ export async function prewarmOpenAICodexResponses(
 		captureResponseHeaders?: boolean;
 	},
 ): Promise<void> {
+	assertProviderEnabled(model.provider);
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ConfigurationError(`${model.provider} credentials require direct OpenAI Responses transport`);
+	}
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);

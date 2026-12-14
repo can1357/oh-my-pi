@@ -579,6 +579,12 @@ export function resolveCascadeCatalog(target: ResolveTarget): Record<string, unk
 	return cloneAxisRecord(canonicalAxes(target).catalog);
 }
 
+/** Catalog assignments from bundled rules only, excluding runtime provider overlays. */
+export function resolveBundledCascadeCatalog(target: ResolveTarget): Record<string, unknown> {
+	bundledRuleIndex ??= buildRuleIndex(rules.cascade.rules);
+	return cloneAxisRecord(resolveRanked(target, rankPlannedRules(bundledRuleIndex, prepareTarget(target))).catalog);
+}
+
 /** One caller-owned catalog assignment, without cloning unrelated policy. */
 export function resolveCascadeCatalogAxis(target: ResolveTarget, axis: string): unknown {
 	return cloneAxisValue(canonicalAxes(target).catalog[axis]);

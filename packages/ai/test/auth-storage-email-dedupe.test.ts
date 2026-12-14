@@ -156,6 +156,32 @@ describe("email-first credential identity", () => {
 	});
 });
 
+it("hard-deletes omitted ChatGPT registrations, including disabled rows and an empty replacement", async () => {
+	const db = new Database(":memory:");
+	const store = new SqliteAuthCredentialStore(db);
+	try {
+		const registration = (clientId: string) => ({
+			...oauthCredential(clientId, { email: EMAIL }),
+			issuer: "https://auth.openai.com",
+			subject: "subject",
+			clientId,
+		});
+		const first = registration("first");
+		const second = registration("second");
+		const third = registration("third");
+		const rows = await store.replaceAuthCredentials("openai-chatgpt", [first, second, third]);
+		db.query("UPDATE auth_credentials SET disabled_cause = 'legacy' WHERE id = ?").run(rows[2].id);
+		await store.replaceAuthCredentials("openai-chatgpt", [second]);
+		expect(
+			db.query<{ id: number }, [string]>("SELECT id FROM auth_credentials WHERE provider = ?").all("openai-chatgpt"),
+		).toEqual([{ id: rows[1].id }]);
+		await store.replaceAuthCredentials("openai-chatgpt", []);
+		expect(db.query("SELECT id FROM auth_credentials WHERE provider = ?").all("openai-chatgpt")).toEqual([]);
+	} finally {
+		store.close();
+	}
+});
+
 it("saveOAuth preserves accounts missing from a stale AuthStorage cache", async () => {
 	await using dir = await TempDir.create();
 	const dbPath = dir.join("agent.db");

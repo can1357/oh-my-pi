@@ -140,7 +140,7 @@ export interface ModelControlsHost {
 	modelRegistry: ModelRegistry;
 	sessionManager: SessionManager;
 	providerSessionState: Map<string, ProviderSessionState>;
-	assertDispatchModel?: (model: Model) => void;
+	assertDispatchModel?: (model: Model, sessionId?: string) => void;
 	model(): Model | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
@@ -265,12 +265,21 @@ export class ModelControls {
 		this.#serviceTierByFamily = tiers;
 	}
 	resolveRoleModel(role: string): Model | undefined {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
-			.model;
+		return resolveRoleModelFull(
+			this.#host.settings,
+			role,
+			this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId()),
+			this.#model,
+		).model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
+		return resolveRoleModelFull(
+			this.#host.settings,
+			role,
+			this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId()),
+			this.#model,
+		);
 	}
 
 	async setModel(
@@ -283,7 +292,7 @@ export class ModelControls {
 		},
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
+		if (!this.#host.modelRegistry.hasConfiguredAuth(model, this.#host.sessionId())) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
@@ -328,7 +337,7 @@ export class ModelControls {
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
+		if (!this.#host.modelRegistry.hasConfiguredAuth(model, this.#host.sessionId())) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
@@ -374,7 +383,7 @@ export class ModelControls {
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
 		const disabled = disabledProviderIds(settings);
-		const models = modelRegistry.getAvailable().filter(model => {
+		const models = modelRegistry.getAvailable(undefined, this.#host.sessionId()).filter(model => {
 			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
 			const ceiling = this.thinkingLevelCeilingFor(model);
 			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
@@ -385,7 +394,7 @@ export class ModelControls {
 			const selection = resolveModelOverride([pattern], lookup, settings);
 			if (!selection.model) continue;
 			try {
-				assertDispatchModel?.(selection.model);
+				assertDispatchModel?.(selection.model, this.#host.sessionId());
 			} catch (error) {
 				refused ??= error;
 				continue;
@@ -426,7 +435,7 @@ export class ModelControls {
 	 * still guard on `models.length`).
 	 */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId());
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(
 			this.#host.settings,
@@ -519,7 +528,7 @@ export class ModelControls {
 
 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId());
 		if (availableModels.length <= 1) return undefined;
 
 		const currentModel = this.#model;
@@ -553,7 +562,7 @@ export class ModelControls {
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
-		const all = this.#host.modelRegistry.getAvailable();
+		const all = this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId());
 		const patterns = cfgEnabledModels.get(this.#host.settings);
 		if (!patterns || patterns.length === 0) return all;
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
@@ -582,7 +591,7 @@ export class ModelControls {
 		const pick =
 			role.model ??
 			pickDefaultAvailableModel(
-				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate, this.#host.sessionId())),
 				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
 			);
 		if (!pick) return undefined;

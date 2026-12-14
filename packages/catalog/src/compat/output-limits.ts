@@ -1,5 +1,5 @@
 import type { Model } from "../types";
-import { resolveCatalogPolicy } from "./catalog-policy";
+import { resolveCatalogPolicy, resolveCredentialProviderPolicy } from "./catalog-policy";
 
 /**
  * Whether the host truncates generation at the context window rather than
@@ -12,6 +12,8 @@ export function stopsOutputAtContextWindow(model: Model): boolean {
 /** Whether discovery and transport policy allow preserving a caller's output cap. */
 export function supportsOutputTokenLimit(model: Model): boolean {
 	const policy = resolveCatalogPolicy(model);
+	const deployment = resolveCredentialProviderPolicy(model);
+	if (deployment.responsesBearerBaseUrl !== undefined && deployment.omitMaxOutputTokens === true) return false;
 	return (
 		model.omitMaxOutputTokens !== true &&
 		policy.omitMaxOutputTokens !== true &&

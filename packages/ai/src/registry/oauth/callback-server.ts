@@ -10,6 +10,7 @@
  * - generateAuthUrl(): Build provider-specific authorization URL
  * - exchangeToken(): Exchange authorization code for tokens
  */
+import { randomBytes } from "node:crypto";
 import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
 import { timingSafeEqual } from "../../auth-gateway/http";
@@ -102,7 +103,7 @@ function ipv6LoopbackAvailable(): boolean {
 	return false;
 }
 
-export interface OAuthCallbackFlowOptions {
+export interface OAuthCallbackFlowOptions<T extends CallbackResult = CallbackResult> {
 	preferredPort: number;
 	callbackPath?: string;
 	callbackHostname?: string;
@@ -136,6 +137,12 @@ export interface OAuthCallbackFlowOptions {
 	nativeScheme?: boolean;
 	/** How long to wait for the browser callback, in ms; defaults to 5 minutes. */
 	timeoutMs?: number;
+	/** Provider-specific parsing for both browser and pasted callbacks. Null ignores a request. */
+	parseCallback?: (input: string, redirectUri: string, state: string, source: "browser" | "manual") => T | null;
+	/** Use an unguessable local launch endpoint. */
+	privateLaunch?: boolean;
+	callbackHeaders?: Record<string, string>;
+	timeoutError?: () => Error;
 }
 
 function parseNativeCallback(input: string, redirectUri: string, expectedState: string): CallbackResult {
@@ -176,7 +183,7 @@ function parseNativeCallback(input: string, redirectUri: string, expectedState: 
 /**
  * Abstract base class for OAuth flows with local callback servers.
  */
-export abstract class OAuthCallbackFlow {
+export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResult, R = OAuthCredentials> {
 	ctrl: OAuthController;
 	preferredPort: number;
 	callbackPath: string;
@@ -187,8 +194,13 @@ export abstract class OAuthCallbackFlow {
 	fallbackPort?: number;
 	#manualInputOnly: boolean;
 	#nativeScheme: boolean;
-	#callbackResolve?: (result: CallbackResult) => void;
+	#callbackResolve?: (result: T) => void;
 	#callbackReject?: (error: Error) => void;
+	#parseCallback?: OAuthCallbackFlowOptions<T>["parseCallback"];
+	#launchPath = LAUNCH_PATH;
+	#callbackHeaders?: Record<string, string>;
+	#timeoutError?: () => Error;
+	#activeRedirectUri?: string;
 	/**
 	 * Authorization URL the `/launch` route currently redirects to. Set by
 	 * {@link login} after {@link generateAuthUrl} and before {@link OAuthController.onAuth}
@@ -200,7 +212,7 @@ export abstract class OAuthCallbackFlow {
 
 	constructor(
 		ctrl: OAuthController,
-		preferredPortOrOptions: number | OAuthCallbackFlowOptions,
+		preferredPortOrOptions: number | OAuthCallbackFlowOptions<T>,
 		callbackPath: string = CALLBACK_PATH,
 	) {
 		this.ctrl = ctrl;
@@ -224,15 +236,24 @@ export abstract class OAuthCallbackFlow {
 		this.fallbackPort = preferredPortOrOptions.fallbackPort;
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
+		this.#parseCallback = preferredPortOrOptions.parseCallback;
+		if (preferredPortOrOptions.privateLaunch) {
+			this.#launchPath = `${LAUNCH_PATH}/${randomBytes(32).toString("base64url")}`;
+		}
+		this.#callbackHeaders = preferredPortOrOptions.callbackHeaders;
+		this.#timeoutError = preferredPortOrOptions.timeoutError;
 	}
 
 	/**
 	 * Generate provider-specific authorization URL.
 	 * @param state - CSRF state token
 	 * @param redirectUri - The actual redirect URI to use (may differ from expected if port fallback occurred)
-	 * @returns Authorization URL and optional instructions
+	 * @returns Portable authorization URL, optional private launch target, and instructions
 	 */
-	abstract generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }>;
+	abstract generateAuthUrl(
+		state: string,
+		redirectUri: string,
+	): Promise<{ url: string; privateLaunchUrl?: string; instructions?: string }>;
 
 	/**
 	 * Exchange authorization code for OAuth tokens.
@@ -241,7 +262,7 @@ export abstract class OAuthCallbackFlow {
 	 * @param redirectUri - The actual redirect URI used (must match authorization request)
 	 * @returns OAuth credentials
 	 */
-	abstract exchangeToken(code: string, state: string, redirectUri: string): Promise<OAuthCredentials>;
+	abstract exchangeToken(code: string, state: string, redirectUri: string, callback: T): Promise<R>;
 
 	/**
 	 * Generate CSRF state token. Override if provider needs custom state generation.
@@ -261,7 +282,7 @@ export abstract class OAuthCallbackFlow {
 	/**
 	 * Execute the OAuth login flow.
 	 */
-	async login(): Promise<OAuthCredentials> {
+	async login(): Promise<R> {
 		const state = this.generateState();
 		this.#throwIfCancelled();
 
@@ -271,6 +292,7 @@ export abstract class OAuthCallbackFlow {
 		const { server, redirectUri, launchUrl } = this.#manualInputOnly
 			? { server: undefined, redirectUri: this.#buildRedirectUri(), launchUrl: undefined }
 			: await this.#startCallbackServer(state);
+		this.#activeRedirectUri = redirectUri;
 		const receiverAbort = new AbortController();
 		let receiver: NativeSchemeCallbackReceiver | undefined;
 		let nativeCallback: Promise<CallbackResult> | undefined;
@@ -307,14 +329,17 @@ export abstract class OAuthCallbackFlow {
 			}
 
 			// Generate auth URL with the ACTUAL redirect URI (may differ from expected if port was busy)
-			const { url: authUrl, instructions } = await this.generateAuthUrl(state, redirectUri);
+			const { url: authUrl, privateLaunchUrl, instructions } = await this.generateAuthUrl(state, redirectUri);
 			this.#throwIfCancelled();
+			if (privateLaunchUrl && (!launchUrl || this.#launchPath === LAUNCH_PATH)) {
+				throw new AIError.ConfigurationError("A private OAuth launch URL is required for this authorization.");
+			}
 
 			// Publish the auth URL to the `/launch` route BEFORE handing it to
 			// callers. `onAuth` immediately renders a UI that advertises the
 			// launch URL as a copy target, so `/launch` must already resolve if
 			// the user clicks/pastes it during the same render pass.
-			this.#pendingAuthUrl = authUrl;
+			this.#pendingAuthUrl = privateLaunchUrl ?? authUrl;
 
 			// Notify controller that auth is ready
 			this.ctrl.onAuth?.({ url: authUrl, launchUrl, instructions });
@@ -326,9 +351,9 @@ export abstract class OAuthCallbackFlow {
 			);
 			this.#throwIfCancelled();
 
-			let callback: CallbackResult;
+			let callback: T;
 			try {
-				callback = await this.#waitForCallback(state, nativeCallback);
+				callback = await this.#waitForCallback(state, nativeCallback as Promise<T> | undefined);
 			} catch (error) {
 				// UI escape handlers commonly abort the controller and reject the
 				// active manual prompt in the same turn. Cancellation remains the
@@ -343,9 +368,10 @@ export abstract class OAuthCallbackFlow {
 			this.ctrl.onProgress?.("Finishing sign-in…");
 			this.#throwIfCancelled();
 
-			return await this.exchangeToken(callback.code, state, redirectUri);
+			return await this.exchangeToken(callback.code, state, redirectUri, callback);
 		} finally {
 			this.#pendingAuthUrl = undefined;
+			this.#activeRedirectUri = undefined;
 			receiverAbort.abort("OAuth login finished");
 			await nativeCallback?.catch(() => undefined);
 			if (receiver) {
@@ -509,7 +535,7 @@ export abstract class OAuthCallbackFlow {
 	 * viewport-truncation-safe copy target for the full authorization URL.
 	 */
 	#launchUrlIfSafe(port: number): string | undefined {
-		if (this.callbackPath === LAUNCH_PATH) return undefined;
+		if (this.callbackPath === this.#launchPath) return undefined;
 		if (this.redirectUri) {
 			try {
 				const parsed = new URL(this.redirectUri);
@@ -517,14 +543,14 @@ export abstract class OAuthCallbackFlow {
 				if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "[::1]") {
 					return undefined;
 				}
-				if (parsed.pathname === LAUNCH_PATH) return undefined;
+				if (parsed.pathname === this.#launchPath) return undefined;
 			} catch {
 				// A redirectUri even WHATWG URL cannot parse certainly does not
 				// return to this server — never advertise a launch URL for it.
 				return undefined;
 			}
 		}
-		return `http://${this.callbackHostname}:${port}${LAUNCH_PATH}`;
+		return `http://${this.callbackHostname}:${port}${this.#launchPath}`;
 	}
 
 	/**
@@ -622,15 +648,43 @@ export abstract class OAuthCallbackFlow {
 	#handleCallback(req: Request, expectedState: string): Response {
 		const url = new URL(req.url);
 
+		const redirectUri = this.#activeRedirectUri;
+		if (this.#parseCallback && (!redirectUri || req.method !== "GET" || url.origin !== new URL(redirectUri).origin)) {
+			return new Response(null, { status: 404, headers: this.#callbackHeaders });
+		}
 		if (url.pathname !== this.callbackPath) {
-			if (url.pathname === LAUNCH_PATH) {
+			if (url.pathname === this.#launchPath) {
 				const pending = this.#pendingAuthUrl;
 				if (!pending) {
-					return new Response("OAuth launch URL is no longer active", { status: 503 });
+					return new Response("OAuth launch URL is no longer active", {
+						status: 503,
+						headers: this.#callbackHeaders,
+					});
 				}
-				return Response.redirect(pending, 302);
+				return this.#callbackHeaders
+					? new Response(null, { status: 302, headers: { ...this.#callbackHeaders, Location: pending } })
+					: Response.redirect(pending, 302);
 			}
-			return new Response("Not Found", { status: 404 });
+			return new Response("Not Found", { status: 404, headers: this.#callbackHeaders });
+		}
+
+		if (this.#parseCallback && redirectUri) {
+			try {
+				const result = this.#parseCallback(req.url, redirectUri, expectedState, "browser");
+				if (!result) return new Response("Invalid sign-in state.", { status: 400, headers: this.#callbackHeaders });
+				const resolve = this.#callbackResolve;
+				queueMicrotask(() => resolve?.(result));
+				return new Response("Authorization received. Return to Oh My Pi to finish sign-in.", {
+					headers: this.#callbackHeaders,
+				});
+			} catch (error) {
+				const reject = this.#callbackReject;
+				queueMicrotask(() => reject?.(error as Error));
+				return new Response("Authorization failed. Return to Oh My Pi.", {
+					status: 400,
+					headers: this.#callbackHeaders,
+				});
+			}
 		}
 
 		const code = url.searchParams.get("code");
@@ -660,7 +714,7 @@ export abstract class OAuthCallbackFlow {
 		if (resultState.ok) {
 			const resolve = this.#callbackResolve;
 			queueMicrotask(() => {
-				resolve?.({ code: resultState.code, state: resultState.state });
+				resolve?.({ code: resultState.code, state: resultState.state } as T);
 			});
 		} else if (error && genuine) {
 			// The redirect carries our state nonce, so it came from the genuine
@@ -687,7 +741,7 @@ export abstract class OAuthCallbackFlow {
 	/**
 	 * Wait for OAuth callback or manual input (whichever comes first).
 	 */
-	#waitForCallback(expectedState: string, nativeCallback?: Promise<CallbackResult>): Promise<CallbackResult> {
+	#waitForCallback(expectedState: string, nativeCallback?: Promise<T>): Promise<T> {
 		const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
 		const settledSignal = new AbortController();
 		const signals = this.ctrl.signal
@@ -696,7 +750,7 @@ export abstract class OAuthCallbackFlow {
 		const signal = AbortSignal.any(signals);
 		if (signal.aborted) return Promise.reject(this.#loginCancelledError());
 
-		const callback = Promise.withResolvers<CallbackResult>();
+		const callback = Promise.withResolvers<T>();
 		this.#callbackResolve = callback.resolve;
 		this.#callbackReject = callback.reject;
 
@@ -705,7 +759,11 @@ export abstract class OAuthCallbackFlow {
 			() => {
 				this.#callbackResolve = undefined;
 				this.#callbackReject = undefined;
-				callback.reject(new AIError.LoginCancelledError(`OAuth callback cancelled: ${signal.reason}`));
+				callback.reject(
+					timeoutSignal.aborted && this.#timeoutError
+						? this.#timeoutError()
+						: new AIError.LoginCancelledError(`OAuth callback cancelled: ${signal.reason}`),
+				);
 			},
 			{ once: true },
 		);
@@ -715,11 +773,13 @@ export abstract class OAuthCallbackFlow {
 		if (nativeCallback) candidates.push(nativeCallback);
 		if (this.ctrl.onManualCodeInput) {
 			const requestManualInput = this.ctrl.onManualCodeInput;
-			const manualPromise = (async (): Promise<CallbackResult> => {
+			const manualPromise = (async (): Promise<T> => {
 				while (true) {
 					const result = await Promise.race([
 						callbackPromise,
-						requestManualInput(signal).then((input): CallbackResult | null => {
+						requestManualInput(signal).then((input): T | null => {
+							if (this.#parseCallback)
+								return this.#parseCallback(input, this.#activeRedirectUri!, expectedState, "manual");
 							const parsed = parseCallbackInput(input);
 							// A pasted redirect with our state and an `error` (consent denied on a
 							// remote host) ends the login like the HTTP callback; others are ignored.
@@ -731,7 +791,7 @@ export abstract class OAuthCallbackFlow {
 							}
 							if (!parsed.code) return null;
 							if (expectedState && parsed.state && !stateMatches(parsed.state, expectedState)) return null;
-							return { code: parsed.code, state: parsed.state ?? "" };
+							return { code: parsed.code, state: parsed.state ?? "" } as T;
 						}),
 					]);
 					if (result) return result;

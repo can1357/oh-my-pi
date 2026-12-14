@@ -63,6 +63,20 @@ describe("AuthBrokerRefresher", () => {
 		if (refreshes) expect(store.getOAuth("anthropic")).toMatchObject({ access: "fresh", refresh: "fresh-refresh" });
 	});
 
+	test("skips device-bound OAuth credentials while refreshing shareable credentials", async () => {
+		for (const provider of ["openai-chatgpt", "google-ai-ultra"]) {
+			await store.saveOAuth(provider, { ...FRESH, expires: NOW + 60_000 });
+		}
+		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(FRESH);
+		const { tick } = await setup(60_000);
+		await tick();
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+		expect(store.getOAuth("anthropic")).toMatchObject({ access: "fresh", refresh: "fresh-refresh" });
+		for (const provider of ["openai-chatgpt", "google-ai-ultra"]) {
+			expect(store.getOAuth(provider)).toMatchObject({ ...FRESH, expires: NOW + 60_000 });
+		}
+	});
+
 	test.each([
 		{ error: "invalid_grant", disables: true },
 		{ error: "fetch failed: ECONNREFUSED", disables: false },

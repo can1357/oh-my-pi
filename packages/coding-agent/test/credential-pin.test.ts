@@ -1,9 +1,23 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolveCredentialIdentityKey } from "@oh-my-pi/pi-ai";
+import {
+	AuthBrokerClient,
+	HybridAuthCredentialStore,
+	RemoteAuthCredentialStore,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	clearChatGPTRegistration,
+	saveChatGPTRegistration,
+	selectChatGPTRegistration,
+} from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { createAgentSession } from "../src/sdk";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import { credentialPinHash, recordCredentialPin, seedCredentialPins } from "../src/session/credential-pin";
 import { SessionManager } from "../src/session/session-manager";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
 const savedEnv: Partial<Record<(typeof ANTHROPIC_ENV)[number], string | undefined>> = {};
@@ -165,4 +179,182 @@ describe("credential pins", () => {
 		const identity = storage.oauth.identity("anthropic", sessionId);
 		expect(manager.getCredentialPins().get("anthropic")?.hash).toBe(credentialPinHash("anthropic", identity!));
 	});
+	test.each([true, false])(
+		"restores a ChatGPT registration through a fresh hybrid cache (available=%s)",
+		async available => {
+			const provider = "openai-chatgpt";
+			const model = `${provider}/gpt-6.2-sol`;
+			const previousAgentDir = getAgentDir();
+			setAgentDir(tempDir.path());
+			const a = {
+				type: "oauth" as const,
+				access: "access-a",
+				refresh: "refresh-a",
+				expires: Date.now() + 3_600_000,
+				issuer: "https://auth.openai.com",
+				subject: "same-subject",
+				clientId: "client-a",
+				email: "same@example.com",
+			};
+			const b = { ...a, access: "access-b", refresh: "refresh-b", clientId: "client-b" };
+			const brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+			const broker = startAuthBroker({
+				storage: brokerStorage,
+				bind: "127.0.0.1:0",
+				bearerTokens: ["test"],
+				disableRefresher: true,
+			});
+			const openClient = async (database: string) => {
+				const client = new AuthBrokerClient({ url: broker.url, token: "test" });
+				const snapshot = await client.fetchSnapshot();
+				if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
+				const local = await SqliteAuthCredentialStore.open(tempDir.join(database));
+				const auth = new AuthStorage(
+					new HybridAuthCredentialStore({
+						broker: new RemoteAuthCredentialStore({
+							client,
+							initialSnapshot: snapshot.snapshot,
+							streamSnapshots: false,
+						}),
+						local,
+					}),
+				);
+				await auth.credentials.reload();
+				return { auth, local };
+			};
+			let first: { auth: AuthStorage; local: SqliteAuthCredentialStore } | undefined;
+			let reopened: { auth: AuthStorage; local: SqliteAuthCredentialStore } | undefined;
+			try {
+				await saveChatGPTRegistration(a);
+				await saveChatGPTRegistration(b);
+				await selectChatGPTRegistration(a);
+				first = await openClient("agent.db");
+				await first.local.saveOAuth(provider, a);
+				await first.local.saveOAuth(provider, b);
+				await first.auth.credentials.reload();
+				const manager = SessionManager.create(tempDir.path(), tempDir.path());
+				const sessionId = manager.getSessionId();
+				expect((await first.auth.oauth.access(provider, sessionId))?.accessToken).toBe("access-a");
+				manager.appendModelChange(model);
+				manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+				manager.appendMessage(assistantMessage(provider, Date.now()));
+				recordCredentialPin(first.auth, manager, sessionId, provider);
+				await manager.flush();
+				const file = manager.getSessionFile()!;
+				const text = await Bun.file(file).text();
+				expect(text).not.toContain("same@example.com");
+				expect(text).not.toContain("client-a");
+				expect(text).not.toContain("access-a");
+				first.auth.close();
+				first = undefined;
+				await selectChatGPTRegistration(b);
+				// Use a clean local cache to prove the transcript restores the pin on SDK startup.
+				const client = await openClient("resumed.db");
+				reopened = client;
+				if (available) await reopened.local.saveOAuth(provider, a);
+				await reopened.local.saveOAuth(provider, b);
+				await reopened.auth.credentials.reload();
+				const resumed = await SessionManager.open(file);
+				expect(reopened.auth.oauth.accounts(provider, sessionId).find(account => account.active)?.pinned).toBe(
+					false,
+				);
+				expect((await reopened.auth.oauth.access(provider, "new-conversation"))?.accessToken).toBe("access-b");
+				const legacy = SessionManager.inMemory();
+				legacy.appendCredentialPin(provider, credentialPinHash(provider, { email: a.email })!);
+				seedCredentialPins(reopened.auth, legacy, legacy.getSessionId());
+				expect(await reopened.auth.oauth.access(provider, legacy.getSessionId())).toBeUndefined();
+				const restrictedId = "restricted-resume";
+				const lease = reopened.auth.sessions.restrict(provider, restrictedId, [
+					resolveCredentialIdentityKey(provider, b)!,
+				]);
+				seedCredentialPins(reopened.auth, resumed, restrictedId);
+				expect(await reopened.auth.oauth.access(provider, restrictedId)).toBeUndefined();
+				reopened.auth.sessions.unrestrict(provider, restrictedId, lease);
+				expect((await reopened.auth.oauth.access(provider, restrictedId))?.accessToken).toBe(
+					available ? "access-a" : undefined,
+				);
+				await clearChatGPTRegistration(b);
+				expect(reopened.auth.keys.source(provider)).toBeUndefined();
+				const start = () =>
+					createAgentSession({
+						...bareSessionOptions(),
+						authStorage: client.auth,
+						agentDir: tempDir.path(),
+						cwd: tempDir.path(),
+						sessionManager: resumed,
+					});
+				if (available) {
+					const { session } = await start();
+					try {
+						expect(session.model?.provider).toBe(provider);
+						expect(session.model?.id).toBe("gpt-6.2-sol");
+						await selectChatGPTRegistration(b);
+						const parentCredential = (await client.auth.oauth.access(provider, sessionId))?.credentialId;
+						if (parentCredential === undefined) throw new Error("Expected a pinned parent credential");
+						expect(client.auth.sessions.pin(provider, sessionId, parentCredential)).toBe(true);
+						const childTranscript = SessionManager.inMemory(tempDir.path());
+						recordCredentialPin(client.auth, childTranscript, "new-conversation", provider);
+						for (const [manager, bearer] of [
+							[SessionManager.inMemory(tempDir.path()), "access-a"],
+							[childTranscript, "access-b"],
+						] as const) {
+							const { session: child } = await createAgentSession({
+								...bareSessionOptions(),
+								authStorage: client.auth,
+								agentDir: tempDir.path(),
+								cwd: tempDir.path(),
+								model: session.model,
+								sessionManager: manager,
+								credentialSourceSessionId: sessionId,
+							});
+							try {
+								expect((await client.auth.oauth.access(provider, child.agent.sessionId))?.accessToken).toBe(
+									bearer,
+								);
+							} finally {
+								await child.dispose();
+							}
+						}
+						const fresh = session.freshSession();
+						expect(fresh?.sessionId).not.toBe(sessionId);
+						expect((await client.auth.oauth.access(provider, session.sessionId))?.accessToken).toBe("access-a");
+						expect(await session.resetSessionContext()).toBeDefined();
+						expect((await client.auth.oauth.access(provider, session.sessionId))?.accessToken).toBe("access-a");
+					} finally {
+						await session.dispose();
+					}
+				} else {
+					await expect(start()).rejects.toThrow(`Could not restore model ${model}`);
+				}
+				expect((await reopened.auth.oauth.access(provider, sessionId))?.accessToken).toBe(
+					available ? "access-a" : undefined,
+				);
+				await selectChatGPTRegistration(b);
+				const conflictSession = "new-conversation"; // This ID already belongs to B.
+				await expect(
+					createAgentSession({
+						...bareSessionOptions(),
+						authStorage: client.auth,
+						agentDir: tempDir.path(),
+						cwd: tempDir.path(),
+						providerSessionId: conflictSession,
+						sessionManager: await SessionManager.open(file),
+					}),
+				).rejects.toThrow("saved registration conflicts");
+				expect((await client.auth.oauth.access(provider, conflictSession))?.accessToken).toBe("access-b");
+				if (!available) expect(await reopened.auth.oauth.access(provider, sessionId)).toBeUndefined();
+				if (!available) {
+					await reopened.local.saveOAuth(provider, a);
+					await reopened.auth.credentials.reload();
+					expect((await reopened.auth.oauth.access(provider, sessionId))?.accessToken).toBe("access-a");
+				}
+			} finally {
+				first?.auth.close();
+				reopened?.auth.close();
+				await broker.close();
+				brokerStorage.close();
+				setAgentDir(previousAgentDir);
+			}
+		},
+	);
 });

@@ -99,6 +99,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
@@ -3982,7 +3983,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (cfgDisabledProviders.get(this.settings).includes(target.provider)) {
 			return `provider "${target.provider}" is disabled`;
 		}
-		if (!this.#modelRegistry.hasConfiguredAuth(target)) return `no API key for ${target.provider}/${target.id}`;
+		if (!this.#modelRegistry.hasConfiguredAuth(target, this.sessionId))
+			return `no API key for ${target.provider}/${target.id}`;
 		return { target, thinkingLevel: resolved.thinkingLevel };
 	}
 
@@ -8494,13 +8496,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#providerSessionState.clear();
 	}
 
+	#nextProviderSessionId(): string {
+		const sid = Bun.randomUUIDv7();
+		const auth = this.#modelRegistry.authStorage;
+		seedCredentialPins(auth, this.sessionManager, sid, { registrationOnly: true });
+		// Keep a mandatory binding even if no assistant turn recorded its hash yet.
+		auth.sessions.inherit(
+			this.sessionId,
+			sid,
+			provider => authPolicyFor(provider)?.oauthIdentity === "oidc-registration",
+		);
+		return sid;
+	}
+
 	freshSession(): FreshSessionResult | undefined {
 		if (this.isStreaming) return undefined;
 		const previousSessionId = this.sessionId;
+		const nextSessionId = this.#nextProviderSessionId();
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
 		this.#maintenance.cancelSpeculation();
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
+		this.#freshProviderSessionId = nextSessionId;
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.agent.appendOnlyContext?.invalidateForModelChange();
@@ -8540,6 +8556,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// after the boundary and re-enter the supposedly empty context. The
 		// sibling boundary op (branchFromBtw) guards on the same predicates.
 		if (this.isStreaming || this.isBashRunning || this.isEvalRunning) return undefined;
+		const nextSessionId = this.#nextProviderSessionId();
 		const droppedCount = this.agent.state.messages.length;
 
 		// Tear down the same per-turn runtime state that newSession() resets across
@@ -8590,7 +8607,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history server-side starts a brand-new exchange rather than resuming the
 		// context we just dropped (mirrors freshSession()).
 		this.#closeAllProviderSessions("reset context");
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
+		this.#freshProviderSessionId = nextSessionId;
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.agent.appendOnlyContext?.invalidateForModelChange();
@@ -16933,9 +16950,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
 		if (queued) return queued;
 		const explicitModel = options?.model;
-		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
-			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
-		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
@@ -17073,6 +17087,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.clearTaskSiblingCandidate();
 			}
 			this.#syncAgentSessionId(undefined, false);
+			if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel, this.agent.sessionId)) {
+				throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
+			}
 			this.#memory.rekeyForCurrentSessionId();
 
 			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
@@ -17170,7 +17187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Saved selectors may carry a thinking suffix; compare resolved models.
 				const savedModel =
 					targetModelStrings.length > 0
-						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
+						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0], this.agent.sessionId)?.model
 						: undefined;
 				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
 					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
@@ -17395,7 +17412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
 		const resolve = (): Model | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+				const restored = resolveSessionModelSelector(this.#modelRegistry, selector, this.agent.sessionId);
 				if (restored) return restored.model;
 			}
 			return undefined;

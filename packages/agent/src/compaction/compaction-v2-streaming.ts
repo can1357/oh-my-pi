@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -126,6 +127,7 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 export function shouldUseCompactionV2Streaming(
 	model: Model,
 ): model is Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses"> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) return false;
 	const v2StreamingEnabled = model.remoteCompaction?.v2StreamingEnabled;
 	if (v2StreamingEnabled === false) return false;
 	// Amazon Bedrock's OpenAI routes accept `compaction_trigger` without an opt-in.
@@ -290,6 +292,9 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new Error("Provider-native compaction is not permitted for restricted bearer credentials");
+	}
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {

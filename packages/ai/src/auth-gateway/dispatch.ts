@@ -7,6 +7,7 @@
  * Everything credential-shaped lives here so each route drives the same
  * broker-backed rotation policy and the same usage ledger.
  */
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -240,14 +241,10 @@ function modelKeyOptions(model: Model<Api>, signal: AbortSignal, serviceTier?: S
  * - step (c) `lastChance` → {@link refreshGatewayApiKeyAfterAuthError} rotates
  *   to a sibling through `limits.rotate`.
  *
- * `lastKey` tracks the most recent bearer so the switch step invalidates the
- * credential that actually failed; a retry context's `previousKey` wins, since
- * concurrent operations sharing one resolver (split judgment chunks) each know
- * the bearer they sent. Every step resolves under the scoped client's
- * credential session when `opts.client` binds the provider, so refresh,
- * blocking and sibling rotation stay inside its accounts. `onResolvedKey`
- * observes every rotation; routes that retain provider session state use it
- * to re-key the account lease, one-shot routes pass `undefined`.
+ * Registration-bound retries decline without the failed bearer. For other
+ * providers, `lastKey` remains a fallback for callers that cannot report it.
+ * Every step resolves under the scoped client's credential session when
+ * `opts.client` binds the provider. `onResolvedKey` observes each resolved key.
  */
 export function buildGatewayApiKeyResolver(
 	opts: AuthGatewayCredentialOptions,
@@ -260,6 +257,7 @@ export function buildGatewayApiKeyResolver(
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
 ): ApiKeyResolver {
 	const { storage } = opts;
+	const registrationBound = authPolicyFor(model.provider)?.registrationHook !== undefined;
 	let lastKey = initialKey.apiKey;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
@@ -270,14 +268,13 @@ export function buildGatewayApiKeyResolver(
 			return error === undefined ? initialKey : undefined;
 		}
 		const sig = signal ?? requestSignal;
-		// Only the bearer the failed request actually sent names the rejected
-		// token; a caller that cannot report it keeps the previous behaviour.
-		const rejectedAccessToken = provenance.accessFor(previousKey);
 		if (error === undefined) {
 			lastKey = initialKey.apiKey;
 			return initialKey;
 		}
+		if (registrationBound && previousKey === undefined) return undefined;
 		if (!lastChance) {
+			const rejectedAccessToken = provenance.accessFor(previousKey) ?? (registrationBound ? previousKey : undefined);
 			const refreshed = await storage.keys.getWithCredential(
 				model.provider,
 				gatewayCredentialSessionId(opts, model.provider, sessionId),

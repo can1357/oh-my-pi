@@ -263,6 +263,9 @@ export class RateLimits implements LimitsApi {
 				? (this.#deps.blocks.blockedUntil(provider, routing.providerKey, targetIndex, routing.blockScope) ??
 					blockedUntil)
 				: blockedUntil;
+		if (authPolicyFor(provider)?.noRotation) {
+			return { switched: false, blockedUntilMs: mergedBlockedUntil, priorBlockedUntilMs, priorBlockedUntilTimed };
+		}
 
 		const remainingCredentials = this.#deps.pool
 			.credentials(provider)
@@ -615,8 +618,10 @@ export class RateLimits implements LimitsApi {
 				credentialId: options?.credentialId,
 				signal: options?.signal,
 			});
+			if (authPolicyFor(provider)?.noRotation) return { ...mark, switched: false, declineRetry: true };
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
 		}
+		if (authPolicyFor(provider)?.noRotation) return { switched: false, declineRetry: true };
 
 		const sessionCredential = await this.#resolveCredentialTarget(provider, sessionId, {
 			credentialId: options?.credentialId,

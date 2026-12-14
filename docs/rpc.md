@@ -286,12 +286,13 @@ The bundled TypeScript `RpcClient.getMessages()` and Python `RpcClient.get_messa
 - `{ id?, type: "get_logout_accounts", providerId: string }` → `data: { accounts: LogoutAccount[] }`
 - `{ id?, type: "logout", providerId: string, credentialId: number }` → `data: { remainingSource?: string }`
 
-Login forwards ordinary OAuth input prompts only after the provider emits an
-authorization URL. Prompts marked `secret: true` are always rejected with a
-failed `login` response directing the user to the terminal UI; no ordinary
-`input` request is emitted because RPC does not negotiate whether a host masks
-`secret` inputs. (Extension and tool `input` dialogs may still attach an
-unnegotiated `secret?: boolean` hint on `extension_ui_request`; see below.)
+Login forwards non-secret OAuth input prompts after the provider emits an
+authorization URL. Before authorization, only provider risk acknowledgements
+and explicitly marked safe registration selections are forwarded. When the
+provider supports pasted callbacks, the host may submit the browser's callback
+through the input request. Prompts marked `secret: true` are rejected with a
+failed `login` response directing the user to the terminal UI; RPC cannot
+negotiate whether a host masks secret inputs.
 
 Logout works per stored credential, as `/logout` does in the TUI, because one
 provider can hold several accounts. `get_logout_accounts` lists them (`credentialId`,
@@ -1365,7 +1366,7 @@ Extensions in RPC mode use request/response UI frames. `--no-ui` disables the ex
 - Other callers using the tool UI context retain its supported dialog methods (`select`, `confirm`, `input`, `editor`, and cancellation) and presentation methods (`notify`, `setStatus`, string-array `setWidget`, `set_editor_text`, and opt-in `setTitle`). `--no-ui` is not a transport-level filter on these methods.
 - Tool approval prompts use the extension runner, not the tool UI context. Under `--no-ui`, tools requiring approval fail closed with a no-interactive-UI error rather than sending an approval dialog, just as with `--mode rpc --no-ui`.
 - MCP authentication challenges do not gain an RPC UI handler in either mode; the interactive-mode MCP auth handler is not installed.
-- A host-issued `login` is independent of both UI settings: it can emit `open_url`, progress `notify`, and non-secret `input` requests after the authorization URL. Provider login prompts marked `secret: true` and prompts before an authorization URL remain unsupported.
+- A host-issued `login` is independent of both UI settings: it can emit `open_url` and progress `notify`. Non-secret `input` requests are supported after authorization, and before it only for risk acknowledgements and explicitly marked safe registration selections. Provider login prompts marked `secret: true` remain unsupported.
 
 Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-ui --no-ui` to answer tool dialogs while keeping extensions headless. Plain `--mode rpc-ui` enables both extension and tool UI.
 

@@ -161,7 +161,7 @@ export interface ModelBrowserRegistry {
 	/** Identity of the full catalog snapshot; without one, compare its rows. Availability can change independently. */
 	readonly catalogRevision?: object;
 	getError(): unknown;
-	getAvailable(kind?: ModelKind | "all"): Model[];
+	getAvailable(kind?: ModelKind | "all", sessionId?: string): Model[];
 	getAll(kind?: ModelKind | "all"): Model[];
 }
 
@@ -334,9 +334,13 @@ function* roleAssignmentsWork(
  * Role-resolution pool for a `--models` scope: the scoped models plus every
  * available non-chat runner (the scope only filters chat models).
  */
-export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrowserRegistry): Model[] {
+export function scopedRolePool(
+	scoped: ReadonlyArray<Model>,
+	registry: ModelBrowserRegistry,
+	sessionId?: string,
+): Model[] {
 	const pool = [...scoped];
-	for (const model of registry.getAvailable("all")) {
+	for (const model of registry.getAvailable("all", sessionId)) {
 		if (modelKind(model) === "chat" || scoped.some(entry => modelsAreEqual(entry, model))) continue;
 		pool.push(model);
 	}
@@ -573,10 +577,14 @@ interface SessionModelScopeInputs {
 	error: string | undefined;
 }
 
-function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyArray<Model>): SessionModelScopeInputs {
+function readScopeInputs(
+	registry: ModelBrowserRegistry,
+	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
+): SessionModelScopeInputs {
 	if (scopedModels.length > 0) {
 		try {
-			const pool = scopedRolePool(scopedModels, registry);
+			const pool = scopedRolePool(scopedModels, registry, sessionId);
 			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
 		} catch (cause) {
 			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
@@ -589,7 +597,7 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 	const allModels = registry.getAll("all");
 	let roleModels: ReadonlyArray<Model>;
 	try {
-		roleModels = registry.getAvailable("all");
+		roleModels = registry.getAvailable("all", sessionId);
 	} catch (cause) {
 		error = errorMessage(cause);
 		roleModels = [];
@@ -676,8 +684,9 @@ export function buildSessionModelScope(
 	settings: ModelBrowserSource,
 	registry: ModelBrowserRegistry,
 	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
 ): SessionModelScope {
-	return drainWork(sessionModelScopeWork(settings, registry, scopedModels));
+	return drainWork(sessionModelScopeWork(settings, registry, scopedModels, sessionId));
 }
 
 /**
@@ -690,10 +699,11 @@ export function* sessionModelScopeWork(
 	settings: ModelBrowserSource,
 	registry: ModelBrowserRegistry,
 	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
 ): Generator<void, SessionModelScope, undefined> {
 	const key: SessionModelScopeKey = {
 		// Reading the models can materialize the snapshot: read its revision afterwards.
-		...readScopeInputs(registry, scopedModels),
+		...readScopeInputs(registry, scopedModels, sessionId),
 		catalogRevision: registry.catalogRevision,
 		preferences: settings.preferences ?? settings,
 		revision: settings.revision,

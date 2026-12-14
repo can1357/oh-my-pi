@@ -1,3 +1,4 @@
+import { registrationIdentityHash } from "@oh-my-pi/pi-ai";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
@@ -51,11 +52,15 @@ function oauthDetail(provider: string, row: StoredAuthCredential, label: string)
 }
 
 function oauthMatchesActiveIdentity(
+	provider: string,
 	row: StoredAuthCredential,
 	activeIdentity: OAuthAccountIdentity | undefined,
 ): boolean {
 	if (!activeIdentity || row.credential.type !== "oauth") return false;
 	const credential = row.credential;
+	if (activeIdentity.registrationHash !== undefined) {
+		return registrationIdentityHash(provider, credential) === activeIdentity.registrationHash;
+	}
 	// The org GATES the base identity rather than replacing it: mismatched org
 	// presence or different orgs never match — an org-scoped active session
 	// must not preselect the bare-email legacy row, and a bare-email active
@@ -113,7 +118,7 @@ export function toLogoutAccounts(
 				: oauthDetail(provider, row, label);
 			const active =
 				credential.type === "oauth"
-					? oauthMatchesActiveIdentity(row, options.activeIdentity)
+					? oauthMatchesActiveIdentity(provider, row, options.activeIdentity)
 					: options.activeApiKey === true;
 			return {
 				credentialId: row.id,

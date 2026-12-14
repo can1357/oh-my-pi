@@ -8,11 +8,16 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	defaultConvertToLlm,
 	NativeCompactionError,
+	generateSummary,
 	prepareCompaction,
 	type SessionEntry,
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import {
+	requestAnthropicNativeCompaction,
+	shouldUseAnthropicNativeCompaction,
+} from "@oh-my-pi/pi-agent-core/compaction/anthropic";
 import {
 	buildCompactionV2Request,
 	buildOpenAiNativeHistory,
@@ -1109,6 +1114,70 @@ describe("remote compaction input forwarding", () => {
 		expect(result.fits).toBe(true);
 		expect(result.rewrittenOutputs).toBe(0);
 		expect(result.input[0].output).toBe(output);
+	});
+});
+
+describe("restricted bearer native compaction", () => {
+	test("rejects configured native endpoints before any network request", async () => {
+		const remoteCompaction = {
+			enabled: true,
+			v2StreamingEnabled: true,
+			endpoint: "https://compaction.example/v1/responses/compact",
+		};
+		const model = makeOpenAiModel({ provider: "openai-chatgpt", remoteCompaction });
+		const anthropic = makeModel("anthropic-messages", {
+			provider: "openai-chatgpt",
+			remoteCompaction,
+		});
+		const { fetch, requests } = recordFetch();
+
+		expect(shouldUseOpenAiRemoteCompaction(model)).toBe(false);
+		expect(shouldUseCompactionV2Streaming(model)).toBe(false);
+		expect(shouldUseAnthropicNativeCompaction(anthropic)).toBe(false);
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", INPUT, "instructions", undefined, { fetch }),
+		).rejects.toThrow("restricted bearer credentials");
+		await expect(
+			requestCompactionV2Streaming(model, "test-key", v2Request(model), undefined, { fetch }),
+		).rejects.toThrow("restricted bearer credentials");
+		await expect(
+			requestAnthropicNativeCompaction(
+				anthropic,
+				"test-key",
+				{ context: { messages: [] }, instructions: "instructions", maxTokens: 100 },
+				undefined,
+				{ fetch, telemetry: undefined },
+			),
+		).rejects.toThrow("restricted bearer credentials");
+		await expect(
+			requestRemoteCompaction(
+				"https://compaction.example/v1/chat/completions",
+				{ systemPrompt: "instructions", prompt: "summary", maxTokens: 100 },
+				undefined,
+				{ model, apiKey: "test-key", fetch },
+			),
+		).rejects.toBeInstanceOf(AIError.ConfigurationError);
+		expect(requests).toHaveLength(0);
+	});
+
+	test("rejects remote summary before invoking the subscription key resolver", async () => {
+		const model = makeOpenAiModel({ provider: "openai-chatgpt" });
+		const { fetch, requests } = recordFetch();
+		const resolveKey = vi.fn(async () => "test-key");
+		await expect(
+			generateSummary(
+				[{ role: "user", content: "Context to summarize", timestamp: 1 }],
+				model,
+				2048,
+				resolveKey,
+				undefined,
+				undefined,
+				undefined,
+				{ fetch, remoteEndpoint: "https://compaction.example/v1/chat/completions" },
+			),
+		).rejects.toThrow("restricted bearer credentials");
+		expect(resolveKey).not.toHaveBeenCalled();
+		expect(requests).toHaveLength(0);
 	});
 });
 

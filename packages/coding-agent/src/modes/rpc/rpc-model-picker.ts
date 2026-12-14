@@ -93,6 +93,7 @@ export class RpcModelPicker {
 			this.#source,
 			session.modelRegistry,
 			session.scopedModels.map(entry => entry.model),
+			session.sessionId,
 		);
 		if (scope.error !== undefined && scope.items.length === 0) throw new Error(scope.error);
 		const ranked = query.trim() ? this.#rank(scope, query) : scope.items;

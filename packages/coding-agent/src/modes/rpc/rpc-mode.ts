@@ -14,8 +14,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { OAuthError } from "@oh-my-pi/pi-ai/error";
+import { PASTE_CODE_LOGIN_PROVIDERS, type ImageContent, type Model } from "@oh-my-pi/pi-ai";
+import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -3217,15 +3217,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "login", `Unknown OAuth provider: ${command.providerId}`);
 				}
 				const uiCtx = new RpcExtensionUIContext(pendingExtensionRequests, output);
-				// Track whether onAuth has fired. Providers that require interactive
-				// input before a browser URL cannot be satisfied headlessly; after
-				// onAuth, prompt input is the pasted OAuth code/redirect URL path.
-				// The login-warning acceptance is the exception: a plain yes/no the host can show.
-				let authEmitted = false;
+				let authStarted = false;
 				try {
 					await session.modelRegistry.authStorage.oauth.login(command.providerId, {
 						onAuth: info => {
-							authEmitted = true;
+							authStarted = true;
 							output({
 								type: "extension_ui_request",
 								id: Snowflake.next() as string,
@@ -3246,18 +3242,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									{ kind: "configuration", provider: command.providerId },
 								);
 							}
-							if (!authEmitted && !prompt.riskAcknowledgement) {
-								// onPrompt called before any auth URL — provider requires
-								// interactive input that cannot be satisfied headlessly.
-								return Promise.reject(
-									new Error(
-										`Provider '${command.providerId}' requires interactive prompts ` +
-											"which are not supported in RPC mode. Use the terminal UI to log in.",
-									),
+							if (!authStarted && !prompt.riskAcknowledgement && !prompt.registrationSelection) {
+								throw new OAuthError(
+									`Provider '${command.providerId}' requires input before authorization, ` +
+										"which is not supported in RPC mode. Use the terminal UI to log in.",
+									{ kind: "configuration", provider: command.providerId },
 								);
 							}
 							return (await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 })) ?? "";
 						},
+						onManualCodeInput: PASTE_CODE_LOGIN_PROVIDERS.has(command.providerId)
+							? async signal => {
+									const input = await uiCtx.input(
+										"Paste the authorization code or full callback URL:",
+										undefined,
+										{
+											timeout: 600_000,
+											signal,
+										},
+									);
+									if (input === undefined) throw new LoginCancelledError();
+									return input;
+								}
+							: undefined,
 					});
 					await session.refreshAfterLogin(command.providerId);
 					return success(id, "login", { providerId: command.providerId });

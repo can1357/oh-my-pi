@@ -34,6 +34,8 @@ describe("AuthStorage session account restrictions", () => {
 		fixture.auth.sessions.restrict(PROVIDER, "child", ["account:acc-c"]);
 
 		expect(fixture.auth.oauth.identity(PROVIDER, "child")?.accountId).toBe("acc-c");
+		expect(fixture.auth.keys.describe(PROVIDER, "child")).toContain("c@example.com");
+		expect(fixture.auth.keys.describe(PROVIDER, "parent")).toContain("b@example.com");
 		expect(await fixture.auth.keys.get(PROVIDER, "child")).toBe("access-c");
 		expect(fixture.auth.sessions.pin(PROVIDER, "child", accountA.credentialId)).toBe(false);
 		expect(await fixture.auth.keys.get(PROVIDER, "child")).toBe("access-c");
@@ -52,6 +54,9 @@ describe("AuthStorage session account restrictions", () => {
 		fixture.auth.sessions.restrict(PROVIDER, "empty", []);
 
 		expect(await fixture.auth.keys.get(PROVIDER, "allowed")).toBe("access-a");
+		expect(fixture.auth.keys.describe(PROVIDER, "allowed")).toContain("a@example.com");
+		expect(fixture.auth.keys.describe(PROVIDER, "missing")).toBeUndefined();
+		expect(fixture.auth.keys.describe(PROVIDER, "unrestricted")).toBe("runtime override (--api-key)");
 		// Metadata, usage attribution, and OAuth-access callers (web search) follow
 		// the account the request uses, not the runtime key.
 		expect(fixture.auth.oauth.identity(PROVIDER, "allowed")?.accountId).toBe("acc-a");
@@ -70,6 +75,7 @@ describe("AuthStorage session account restrictions", () => {
 		// A config key marks the provider's endpoint (often a proxy) as taking that
 		// key: the pooled session fails rather than sending it an OAuth token.
 		fixture.auth.keys.setConfig(PROVIDER, "config-key");
+		expect(fixture.auth.keys.describe(PROVIDER, "allowed")).toBeUndefined();
 		await expect(fixture.auth.keys.get(PROVIDER, "allowed")).rejects.toThrow(
 			"pooled OAuth tokens are never sent past it",
 		);

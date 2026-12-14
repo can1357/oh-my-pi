@@ -107,7 +107,8 @@ type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["
 function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
 	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
 	if (error || !model) return error ?? `Model "${selector}" not found`;
-	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
+	if (!runtime.session.modelRegistry.hasConfiguredAuth(model, runtime.session.sessionId))
+		return `No API key for ${model.provider}/${model.id}`;
 	return { model, thinkingLevel };
 }
 

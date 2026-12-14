@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { FrontmatterError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import packageJson from "../../package.json" with { type: "json" };
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
-import { replaceFileAtomically } from "../utils/atomic-file";
+import { replaceFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { parseAgent } from "./agents";
 import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";

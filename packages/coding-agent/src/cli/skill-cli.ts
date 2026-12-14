@@ -3,7 +3,7 @@
  * registry, and dispatch install/update/uninstall/search/info to the installer.
  */
 import * as path from "node:path";
-import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
+import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/jwt";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { formatBytes, isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";

@@ -66,6 +66,7 @@ export {
 	isSqliteBusyError,
 	isSqliteCorruptionError,
 	matchesReplacementCredential,
+	registrationIdentityHash,
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "./auth/sqlite-credential-store";
@@ -346,7 +347,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			override: options.refreshOAuthCredential,
 			overrideMints: options.refreshOAuthCredentialMints,
 		});
-		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions);
+		const affinity = new SessionAffinity(base, pool, overrides, this.#restrictions, options.agentDir);
 		const usage = new UsageService({
 			store,
 			pool,
@@ -390,7 +391,16 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			},
 			sourceLabel,
 		});
-		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, affinity, refresher });
+		const oauth = new OAuthAccounts({
+			pool,
+			blocks,
+			overrides,
+			policies,
+			selector,
+			affinity,
+			refresher,
+			agentDir: options.agentDir,
+		});
 
 		return {
 			pool,

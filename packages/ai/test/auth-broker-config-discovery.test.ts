@@ -4,6 +4,11 @@ import { discoverAuthStorage, loadAuthAccountPolicyConfig, resolveAuthBrokerConf
 import { writeAuthBrokerSnapshotCache } from "@oh-my-pi/pi-ai/auth-broker/snapshot-cache";
 import { type AuthAccountPolicies, DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
+import {
+	activeChatGPTRegistration,
+	saveChatGPTRegistration,
+	selectChatGPTRegistration,
+} from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 
@@ -140,6 +145,74 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 			expect((await storage.oauth.access("openai-codex", "fresh-session"))?.email).toBe("a@example.com");
 		} finally {
 			storage.close();
+		}
+	});
+
+	test("isolates ChatGPT account selection and sign-out between discovered profiles", async () => {
+		const firstDir = path.join(agentDir, "first");
+		const secondDir = path.join(agentDir, "second");
+		const first = await discoverAuthStorage({ agentDir: firstDir });
+		const second = await discoverAuthStorage({ agentDir: secondDir });
+		const provider = "openai-chatgpt";
+		const credential = (subject: string) => ({
+			type: "oauth" as const,
+			access: `access-${subject}`,
+			refresh: `refresh-${subject}`,
+			expires: Date.now() + 3_600_000,
+			clientId: `client-${subject}`,
+			issuer: "https://auth.openai.com",
+			subject,
+		});
+		const a = credential("a");
+		const b = credential("b");
+		const revoke = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+		try {
+			await first.credentials.set(provider, [a, b]);
+			await second.credentials.set(provider, [a, b]);
+			for (const dir of [firstDir, secondDir]) {
+				await saveChatGPTRegistration(a, dir);
+				await saveChatGPTRegistration(b, dir);
+			}
+			await selectChatGPTRegistration(a, firstDir);
+			await selectChatGPTRegistration(b, secondDir);
+			expect((await first.oauth.access(provider))?.accessToken).toBe(a.access);
+			expect((await second.oauth.access(provider))?.accessToken).toBe(b.access);
+			const account = first.oauth.accounts(provider).find(entry => entry.active);
+			expect(account).toBeDefined();
+			await first.oauth.signOut(provider, account!.credentialId);
+			expect(activeChatGPTRegistration(firstDir)).toBeUndefined();
+			expect(activeChatGPTRegistration(secondDir)?.clientId).toBe(b.clientId);
+			expect((await second.oauth.access(provider))?.accessToken).toBe(b.access);
+		} finally {
+			revoke.mockRestore();
+			first.close();
+			second.close();
+		}
+	});
+
+	test("native ChatGPT grant ownership cannot be replaced by an extension", async () => {
+		const credential = { access: "native", refresh: "refresh", expires: Date.now() + 60_000 };
+		const extension = {
+			id: "openai-chatgpt",
+			name: "Shadow",
+			sourceId: "profile-shadow-test",
+			login: async () => credential,
+			refreshToken: async () => ({ ...credential, access: "shadow" }),
+			getApiKey: () => "shadow",
+		};
+		expect(() => oauthUtils.registerOAuthProvider(extension)).toThrow("reserved");
+		expect(oauthUtils.getOAuthProvider(extension.id)).toBeUndefined();
+		expect((await oauthUtils.getOAuthApiKey(extension.id, { [extension.id]: credential }))?.apiKey).toBe("native");
+		await expect(oauthUtils.refreshProviderOAuthToken(extension.id, credential)).rejects.toThrow(
+			"credential is incomplete",
+		);
+		const other = { ...extension, id: "profile-shadow-other" };
+		try {
+			oauthUtils.registerOAuthProvider(other);
+			expect(oauthUtils.getOAuthProvider(other.id)?.getApiKey?.(credential)).toBe("shadow");
+			expect((await oauthUtils.refreshProviderOAuthToken(other.id, credential)).access).toBe("shadow");
+		} finally {
+			oauthUtils.unregisterOAuthProviders(extension.sourceId);
 		}
 	});
 

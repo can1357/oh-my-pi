@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
 export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
@@ -59,6 +60,7 @@ export function createApiKeyResolver(
 	options: ApiKeyResolverOptions = {},
 ): ApiKeyResolver {
 	const { sessionId, baseUrl, modelId } = options;
+	const registrationBound = authPolicyFor(provider)?.registrationHook !== undefined;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
@@ -72,10 +74,10 @@ export function createApiKeyResolver(
 		return resolved;
 	};
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
-		const rejectedAccessToken = provenance.accessFor(previousKey);
 		if (error === undefined) {
 			return resolveKey({ serviceTier });
 		}
+		if (registrationBound && previousKey === undefined) return undefined;
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a
 			// sibling credential. We do NOT honor the failed account's retry-after
@@ -92,6 +94,7 @@ export function createApiKeyResolver(
 			});
 			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
 		}
+		const rejectedAccessToken = provenance.accessFor(previousKey) ?? (registrationBound ? previousKey : undefined);
 		return resolveKey({
 			forceRefresh: true,
 			signal,

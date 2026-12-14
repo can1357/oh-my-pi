@@ -233,10 +233,7 @@ export type AuthStorageProtocol = {
 		OAuthSignOutResult
 	>;
 
-	"sessions.pin": RpcMethod<
-		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }],
-		boolean
-	>;
+	"sessions.pin": RpcMethod<Parameters<AuthStorage["sessions"]["pin"]>, boolean>;
 	"sessions.inherit": RpcMethod<
 		[sourceSessionId: string, targetSessionId: string, include: InheritTable | undefined],
 		number

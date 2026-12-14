@@ -22,6 +22,7 @@
  * (`rules/auth/typesafe.kdl`), `TYPESAFE_BASE_URL` overrides the API root,
  * `TYPESAFE_DEFAULT_MODEL` the model.
  */
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type JudgmentImageInput,
 	judgmentImagePatches,
@@ -38,6 +39,7 @@ import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
+import { assertProviderEnabled } from "../registry/oauth";
 import type { ImageContent, Model, Usage } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
@@ -686,6 +688,10 @@ function applyCopilotIdentity(
  * @throws ConfigurationError when the model's API is not a judgment API.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
+	assertProviderEnabled(model.provider);
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ValidationError(`Native judgment cannot use ${model.provider} credentials`);
+	}
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}

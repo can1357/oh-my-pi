@@ -1,5 +1,5 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
-import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
+import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/jwt";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";

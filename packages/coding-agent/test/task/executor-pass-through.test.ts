@@ -11,6 +11,11 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import {
+	clearChatGPTRegistration,
+	saveChatGPTRegistration,
+	selectChatGPTRegistration,
+} from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -41,7 +46,14 @@ import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/t
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
 import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	__resetDirsFromEnvForTests,
+	getAgentDir,
+	removeSyncWithRetries,
+	removeWithRetries,
+	setAgentDir,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -75,6 +87,121 @@ function preloaded(extensionPath: string, toolPath: string) {
 	];
 	return { preloadedExtensionPaths, preloadedPreparedExtensions, preloadedCustomToolPaths };
 }
+
+it("preflights against the parent's pinned ChatGPT account and respects a child pool", async () => {
+	const dir = TempDir.createSync("pi-preflight-pin-");
+	const previousDir = getAgentDir();
+	setAgentDir(dir.path());
+	const auth = createInMemoryAuthStorage();
+	try {
+		const provider = "openai-chatgpt";
+		const target = bundledModel(provider, "gpt-6.2-sol");
+		const a = {
+			type: "oauth" as const,
+			access: "access-a",
+			refresh: "refresh-a",
+			expires: Date.now() + 3_600_000,
+			issuer: "https://auth.openai.com",
+			subject: "account-a",
+			clientId: "client-a",
+		};
+		const b = { ...a, access: "access-b", refresh: "refresh-b", subject: "account-b", clientId: "client-b" };
+		await auth.credentials.set(provider, [a, b]);
+		auth.keys.setRuntime("anthropic", "test-key");
+		await saveChatGPTRegistration(a);
+		await saveChatGPTRegistration(b);
+		await selectChatGPTRegistration(a);
+		const parent = "preflight-parent";
+		const account = auth.oauth.accounts(provider, parent).find(entry => entry.active)!;
+		expect(auth.sessions.pin(provider, parent, account.credentialId)).toBe(true);
+		await selectChatGPTRegistration(b);
+		await clearChatGPTRegistration(b);
+		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		const options = {
+			modelRegistry: registry,
+			credentialSourceSessionId: parent,
+			parentActiveModelPattern: selectorOf(sonnet()),
+			agent: { ...taskAgent, model: [selectorOf(target), selectorOf(sonnet())] },
+		};
+		const first = await spawnWith(options);
+		expect(first.forwarded?.model?.id).toBe(target.id);
+		vi.restoreAllMocks();
+		const restricted = await spawnWith({ ...options, oauthAccountPools: { [provider]: [] } });
+		expect(restricted.forwarded?.model?.provider).toBe("anthropic");
+		vi.restoreAllMocks();
+		const exact = await spawnWith({
+			...options,
+			modelOverride: [selectorOf(target)],
+			perCallModelGrants: {
+				settings: Settings.isolated(),
+				agentName: taskAgent.name,
+				agentSource: "bundled",
+				agentModel: selectorOf(target),
+			},
+		});
+		expect(exact.forwarded?.model?.id).toBe(target.id);
+		expect((await auth.oauth.access(provider, parent))?.accessToken).toBe("access-a");
+	} finally {
+		auth.close();
+		setAgentDir(previousDir);
+		dir.removeSync();
+	}
+});
+
+it("does not replace the parent's ordinary OAuth pin when preflighting a child-only model", async () => {
+	using dir = TempDir.createSync("pi-preflight-parent-affinity-");
+	const auth = createInMemoryAuthStorage();
+	try {
+		const provider = "anthropic";
+		const a = {
+			type: "oauth" as const,
+			access: "first",
+			refresh: "first-refresh",
+			expires: Date.now() + 3_600_000,
+			accountId: "a",
+		};
+		await auth.credentials.set(provider, [a, { ...a, access: "second", refresh: "second-refresh", accountId: "b" }]);
+		const parent = "parent";
+		const first = auth.oauth.accounts(provider, parent).find(account => account.accountId === "a")!;
+		expect(auth.sessions.pin(provider, parent, first.credentialId)).toBe(true);
+		const childOnly = { ...sonnet(), accountAccess: { b: {} } };
+		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		vi.spyOn(registry, "getAvailable").mockReturnValue([childOnly]);
+		expect(
+			(
+				await spawnWith({
+					modelRegistry: registry,
+					credentialSourceSessionId: parent,
+					parentActiveModelPattern: selectorOf(sonnet()),
+					agent: { ...taskAgent, model: [selectorOf(childOnly)] },
+				})
+			).forwarded?.model?.id,
+		).toBe(childOnly.id);
+		expect(auth.oauth.accounts(provider, parent).find(account => account.active)?.credentialId).toBe(
+			first.credentialId,
+		);
+	} finally {
+		auth.close();
+	}
+});
+
+it("tries the next configured child model when the first provider pool is empty", async () => {
+	using dir = TempDir.createSync("pi-preflight-empty-pool-");
+	const auth = createInMemoryAuthStorage();
+	try {
+		const alternate = bundledModel("openai", "gpt-5-mini");
+		auth.keys.setRuntime("anthropic", "anthropic-key");
+		auth.keys.setRuntime("openai", "openai-key");
+		const { forwarded } = await spawnWith({
+			modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+			agent: { ...taskAgent, model: [selectorOf(sonnet()), selectorOf(alternate)] },
+			oauthAccountPools: { anthropic: [] },
+		});
+		expect(forwarded?.model?.id).toBe(alternate.id);
+	} finally {
+		auth.close();
+	}
+});
 
 describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 	it("forwards rules, extension policy, preloaded sources, and the credential resolver by identity", async () => {

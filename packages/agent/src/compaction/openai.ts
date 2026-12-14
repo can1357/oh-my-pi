@@ -15,7 +15,7 @@
  *   with `{ summary, shortSummary? }`.
  */
 
-import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { attach, ConfigurationError, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -60,6 +60,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -410,6 +411,7 @@ export interface RemoteCompactionResponse {
 // ============================================================================
 
 export function shouldUseOpenAiRemoteCompaction(model: Model): boolean {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) return false;
 	if (model.remoteCompaction?.enabled === false) return false;
 	const compactionApi = model.remoteCompaction?.api ?? model.api;
 	// ChatGPT's Codex backend exposes V2 compaction on /codex/responses, but
@@ -1110,6 +1112,9 @@ export async function requestOpenAiRemoteCompaction(
 		rewriteOutputs?: boolean;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new Error("Provider-native compaction is not permitted for restricted bearer credentials");
+	}
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
@@ -1312,6 +1317,9 @@ export async function requestRemoteCompaction(
 		onPayload?: SimpleStreamOptions["onPayload"];
 	},
 ): Promise<RemoteCompactionResponse> {
+	if (opts?.model && resolveResponsesBearerBaseUrl(opts.model) !== undefined) {
+		throw new ConfigurationError("Remote compaction is not permitted for restricted bearer credentials");
+	}
 	let endpointPath = endpoint;
 	try {
 		endpointPath = new URL(endpoint).pathname;

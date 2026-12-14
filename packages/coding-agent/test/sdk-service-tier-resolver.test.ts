@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAgentServiceTierOverride } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -226,6 +227,23 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 			}
 		},
 	);
+
+	it("does not resolve a subscription credential to prewarm a Codex WebSocket", async () => {
+		const subscription = getBundledModel("openai-chatgpt", "gpt-6.2-sol");
+		if (!subscription) throw new Error("Expected the bundled subscription model");
+		const getApiKey = vi.fn(() => undefined);
+		const { session } = await createAgentSession(
+			sessionOptions(Settings.isolated({ "providers.openaiWebsockets": "on" }), {
+				model: { ...subscription, api: "openai-codex-responses" },
+				getApiKey,
+			}),
+		);
+		try {
+			expect(getApiKey).not.toHaveBeenCalled();
+		} finally {
+			await session.dispose();
+		}
+	});
 
 	it("evaluates the resolver against the model resolved from a deferred pattern and replaces the configured tiers", async () => {
 		const resolvedModels: Array<Model | undefined> = [];

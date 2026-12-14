@@ -52,6 +52,8 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { assertProviderEnabled } from "@oh-my-pi/pi-ai/registry/oauth";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
@@ -879,6 +881,10 @@ export class ChainJudge implements Judge {
 		const model = candidate.model;
 		if (model.api === "local-inference") {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
+		}
+		assertProviderEnabled(model.provider);
+		if (isJudgmentApi(model.api) && resolveResponsesBearerBaseUrl(model) !== undefined) {
+			throw new AIError.ValidationError(`Native judgment cannot use ${model.provider} credentials`);
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
 		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);

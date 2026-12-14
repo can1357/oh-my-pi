@@ -4,7 +4,12 @@ import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, Usage
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import {
+	assertOAuthProviderRegistrationAllowed,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+	unregisterOAuthProviders,
+} from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
@@ -29,6 +34,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -2637,6 +2643,7 @@ export class ModelRegistry {
 	 * configured (unresolved) bearer; undefined for a provider called directly.
 	 */
 	#piNativeGateway(providerId: string): { baseUrl: string; apiKey?: string } | undefined {
+		if (resolveResponsesBearerBaseUrl(providerId) !== undefined) return undefined;
 		const runtime = this.#runtimeProviderOverrides.get(providerId);
 		const config = this.#providerOverrides.get(providerId);
 		if ((runtime?.transport ?? config?.transport) !== "pi-native") return undefined;
@@ -3198,8 +3205,9 @@ export class ModelRegistry {
 				keylessProviders.add(providerName);
 			}
 
+			const restrictedDiscovery = resolveResponsesBearerBaseUrl(providerName) !== undefined;
 			const probeBaseUrl =
-				providerConfig.models?.length || providerConfig.discovery
+				!restrictedDiscovery && (providerConfig.models?.length || providerConfig.discovery)
 					? endpointTypeProbeBaseUrl(providerName, providerConfig)
 					: undefined;
 			if (probeBaseUrl) {
@@ -3210,7 +3218,11 @@ export class ModelRegistry {
 				});
 			}
 
-			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
+			if (
+				!restrictedDiscovery &&
+				providerConfig.discovery &&
+				(providerApi || providerConfig.discovery.type === "proxy")
+			) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
@@ -4104,6 +4116,7 @@ export class ModelRegistry {
 		cacheProviderId: string | undefined,
 		authoritative: boolean,
 	): Promise<string | undefined> {
+		if (resolveResponsesBearerBaseUrl(providerId) !== undefined) return undefined;
 		const peekedKey = await this.#peekApiKeyForProvider(providerId);
 		if (isAuthenticated(peekedKey)) {
 			return peekedKey;
@@ -4260,6 +4273,7 @@ export class ModelRegistry {
 		// URL would also send the gateway key to the provider itself.
 		const discoverable = (providerId: string): boolean =>
 			!disabledProviders.has(providerId) &&
+			resolveResponsesBearerBaseUrl(providerId) === undefined &&
 			(this.#runtimeProviderOverrides.get(providerId)?.transport ??
 				this.#providerOverrides.get(providerId)?.transport) !== "pi-native" &&
 			!configuredDiscoveryProviders.has(providerId) &&
@@ -4315,6 +4329,7 @@ export class ModelRegistry {
 		// routes, including models it discovered that this install does not bundle.
 		for (const providerId of new Set([...this.#providerOverrides.keys(), ...this.#runtimeProviderOverrides.keys()])) {
 			const gateway = this.#piNativeGateway(providerId);
+			if (resolveResponsesBearerBaseUrl(providerId) !== undefined) continue;
 			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
 			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
 				continue;
@@ -4355,6 +4370,7 @@ export class ModelRegistry {
 		for (const { options: managerOpts } of this.#runtimeModelManagers.values()) {
 			if (
 				!configuredDiscoveryProviders.has(managerOpts.providerId) &&
+				resolveResponsesBearerBaseUrl(managerOpts.providerId) === undefined &&
 				(!providerFilter || providerFilter.has(managerOpts.providerId))
 			) {
 				options.push(managerOpts);
@@ -5099,7 +5115,7 @@ export class ModelRegistry {
 	 * per provider instead of once per model, which matters when filtering the
 	 * full bundled catalog (thousands of models, ~50 providers).
 	 */
-	#createProviderAvailabilityCheck(): (provider: string) => boolean {
+	#createProviderAvailabilityCheck(sessionId?: string): (provider: string) => boolean {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const byProvider = new Map<string, boolean>();
 		return provider => {
@@ -5113,9 +5129,11 @@ export class ModelRegistry {
 				// by `#keylessProviders`.
 				available =
 					!disabledProviders.has(provider) &&
-					(this.#keylessProviders.has(provider) ||
-						this.authStorage.keys.source(provider) !== undefined ||
-						this.authStorage.keys.keyless(provider));
+					(resolveResponsesBearerBaseUrl(provider) !== undefined
+						? this.authStorage.keys.source(provider, { sessionId }) !== undefined
+						: this.#keylessProviders.has(provider) ||
+							this.authStorage.keys.source(provider) !== undefined ||
+							this.authStorage.keys.keyless(provider));
 				byProvider.set(provider, available);
 			}
 			return available;
@@ -5372,9 +5390,13 @@ export class ModelRegistry {
 	 * full model picker is needed. The default excludes role-specific runners;
 	 * pass `"all"` when the caller is intentionally selecting across kinds.
 	 */
-	getAvailableForProviders(providers: ReadonlySet<string>, kind: ModelKind | "all" = "chat"): Model<Api>[] {
+	getAvailableForProviders(
+		providers: ReadonlySet<string>,
+		kind: ModelKind | "all" = "chat",
+		sessionId?: string,
+	): Model<Api>[] {
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
-		const isProviderAvailable = this.#createProviderAvailabilityCheck();
+		const isProviderAvailable = this.#createProviderAvailabilityCheck(sessionId);
 		const full = this.#fullSnapshotForRead();
 		if (full) {
 			// Both provider checks once per provider, not per model.
@@ -5412,9 +5434,9 @@ export class ModelRegistry {
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
 	 */
-	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
+	getAvailable(kind: ModelKind | "all" = "chat", sessionId?: string): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind, sessionId);
 	}
 
 	/**
@@ -5438,7 +5460,10 @@ export class ModelRegistry {
 	 * Default-model availability still uses {@link AuthStorage.keys.source}, which
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
-	hasConfiguredAuth(model: Model<Api>): boolean {
+	hasConfiguredAuth(model: Model<Api>, sessionId?: string): boolean {
+		if (resolveResponsesBearerBaseUrl(model.provider) !== undefined) {
+			return this.authStorage.keys.source(model.provider, { sessionId }) !== undefined;
+		}
 		const keyConfig = this.#customProviderApiKeys.get(model.provider);
 		return (
 			keyConfig !== undefined ||
@@ -5639,7 +5664,7 @@ export class ModelRegistry {
 	async getApiKey(
 		model: Model<Api>,
 		sessionId?: string,
-		options?: { signal?: AbortSignal },
+		options?: Pick<AuthApiKeyOptions, "signal" | "recordAffinity">,
 	): Promise<string | undefined> {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
@@ -5652,6 +5677,7 @@ export class ModelRegistry {
 			modelId: model.id,
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
 			signal: options?.signal,
+			recordAffinity: options?.recordAffinity,
 		});
 	}
 
@@ -5894,6 +5920,7 @@ export class ModelRegistry {
 	 */
 	registerProvider(providerName: string, config: ProviderConfigInput, sourceId?: string): void {
 		if (this.#ignoreMirrorLocalChange("registerProvider")) return;
+		if (config.oauth) assertOAuthProviderRegistrationAllowed(providerName);
 		this.#runtimeChange({ kind: "register", name: providerName, config, sourceId }, () =>
 			this.#registerProvider(providerName, config, sourceId),
 		);
@@ -5913,6 +5940,7 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
+		if (config.oauth) assertOAuthProviderRegistrationAllowed(providerName);
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}

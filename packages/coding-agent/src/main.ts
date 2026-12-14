@@ -1230,6 +1230,7 @@ export function toSessionScopedModels(
 /** Minimal session surface the post-discovery scope rebuild mutates. */
 export interface ScopedModelSink {
 	readonly isDisposed: boolean;
+	readonly sessionId?: string;
 	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void;
 }
@@ -1275,7 +1276,11 @@ export async function rebuildScopedModels(
 ): Promise<ScopedModel[] | undefined> {
 	const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 	if (!patterns || patterns.length === 0 || session.isDisposed) return undefined;
-	const rebuilt = await resolveScope(patterns, modelRegistry, activeSettings);
+	const rebuilt = await resolveScope(
+		patterns,
+		{ getAvailable: kind => modelRegistry.getAvailable(kind, session.sessionId) },
+		activeSettings,
+	);
 	if (session.isDisposed) return undefined;
 	const mapped = toSessionScopedModels(rebuilt, activeSettings);
 	return mapped.length > 0 && updateScopedModels(session, mapped) ? rebuilt : undefined;
@@ -1306,7 +1311,14 @@ export function watchScopedModelSettings(
 		if (providersChanged) await modelRegistry.reapplyModelPolicies();
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
-		const rebuilt = patterns.length === 0 ? [] : await resolveScope(patterns, modelRegistry, activeSettings);
+		const rebuilt =
+			patterns.length === 0
+				? []
+				: await resolveScope(
+						patterns,
+						{ getAvailable: kind => modelRegistry.getAvailable(kind, session.sessionId) },
+						activeSettings,
+					);
 		updateScopedModels(session, toSessionScopedModels(rebuilt, activeSettings));
 	});
 	session.addDisposer(stop);

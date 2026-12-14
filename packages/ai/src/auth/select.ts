@@ -1,11 +1,12 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
+import { registrationHookFor } from "../registry/hooks/registration";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
-import type { SessionAffinity, SessionCredential } from "./affinity";
+import { RegistrationBindingStorageError, type SessionAffinity, type SessionCredential } from "./affinity";
 import { raceSignal } from "./abort";
 import {
 	credentialBlockScopesForRequest,
@@ -32,6 +33,7 @@ import {
 } from "./rank";
 import { mergeRefreshedCredential, type OAuthRefresher, oauthRefreshSkewMs } from "./refresh";
 import type { AuthCredentialStore } from "./store";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import {
 	type ApiKeyCredential,
 	type AuthApiKeyOptions,
@@ -98,6 +100,8 @@ export type TryOAuthOptions = {
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
+	/** Exact-row operations already establish their own registration boundary. */
+	exactCredentialId?: number;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -725,6 +729,24 @@ export class CredentialSelector {
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthResolutionResult | undefined> {
 		await this.#deps.pool.adoptExternalChanges();
+		let exactCredentialId: number | undefined;
+		let rejectedIdentity: string | undefined;
+		// A rejected registration bearer belongs to the row that served the request,
+		// not necessarily the registration selected while the request was in flight.
+		if (registrationHookFor(provider) && options?.rejectedAccessToken) {
+			const rejectedId = this.#deps.pool.idForBearer(provider, options.rejectedAccessToken);
+			const failed = this.#deps.pool.entries(provider).find(entry => entry.id === rejectedId);
+			const identity = failed && resolveCredentialIdentityKey(provider, failed.credential);
+			if (
+				!failed ||
+				!identity ||
+				(sessionId !== undefined && !this.#deps.affinity.allows(provider, sessionId, failed.credential))
+			) {
+				throw new AIError.MissingApiKeyError(provider, "The account used for this request is no longer available.");
+			}
+			rejectedIdentity = identity;
+			exactCredentialId = failed.id;
+		}
 		const stored = this.#deps.pool
 			.credentials(provider)
 			.map((credential, index) => ({ credential, index }))
@@ -735,7 +757,12 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(entry =>
+			exactCredentialId !== undefined
+				? this.#deps.pool.entries(provider)[entry.index]?.id === exactCredentialId &&
+					(sessionId === undefined || this.#deps.affinity.allows(provider, sessionId, entry.credential))
+				: this.#deps.affinity.allows(provider, sessionId, entry.credential),
+		);
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
@@ -963,7 +990,9 @@ export class CredentialSelector {
 		// session preference exists yet) even if its cached token still looks
 		// valid — a peer/broker may have rotated it out from under us.
 		const forceRefreshIndex = options?.forceRefresh
-			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
+			? exactCredentialId !== undefined
+				? candidates[0]?.selection.index
+				: (sessionPreferredIndex ?? candidates[0]?.selection.index)
 			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
@@ -979,6 +1008,13 @@ export class CredentialSelector {
 				const beforeSync = candidate.selection.credential;
 				preflightRows ??= this.#reloadProviderRows(provider);
 				if (!this.#rebindOAuthSelection(preflightRows, candidate.selection, initialCredentialId)) {
+					preflightFailures.add(candidate);
+					return;
+				}
+				if (
+					rejectedIdentity !== undefined &&
+					resolveCredentialIdentityKey(provider, candidate.selection.credential) !== rejectedIdentity
+				) {
 					preflightFailures.add(candidate);
 					return;
 				}
@@ -1174,8 +1210,15 @@ export class CredentialSelector {
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
+					exactCredentialId,
 				});
 				if (!resolved) continue;
+				if (
+					rejectedIdentity !== undefined &&
+					(resolved.credentialId !== exactCredentialId ||
+						resolveCredentialIdentityKey(provider, resolved.credential) !== rejectedIdentity)
+				)
+					continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
 				// verdict that inner pass already attached.
 				const servedByCandidate =
@@ -1337,6 +1380,13 @@ export class CredentialSelector {
 			if (rejectsUsage(usage)) return undefined;
 		}
 
+		const registration = registrationHookFor(provider);
+		if (
+			registration &&
+			(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+			!this.#deps.affinity.allows(provider, sessionId, selection.credential)
+		)
+			return undefined;
 		try {
 			// Refresh first through the broker-aware single-flighted machinery
 			// so transient failures surface as network errors (5-min temp block)
@@ -1376,8 +1426,21 @@ export class CredentialSelector {
 				}
 				if (rejectsUsage(usage)) return undefined;
 			}
-			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
-			if (options?.recordAffinity !== false) {
+			if (registration && credentialId !== undefined) {
+				if (!this.#syncOAuthSelectionFromStore(provider, selection, credentialId)) return undefined;
+				if (
+					resolveCredentialIdentityKey(provider, selection.credential) !==
+					resolveCredentialIdentityKey(provider, updated)
+				)
+					return undefined;
+			}
+			if (
+				registration &&
+				(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+				!this.#deps.affinity.allows(provider, sessionId, updated)
+			)
+				return undefined;
+			if (options?.recordAffinity !== false || (registration && sessionId !== undefined)) {
 				this.#deps.affinity.recordSelection(
 					provider,
 					sessionId,
@@ -1386,8 +1449,16 @@ export class CredentialSelector {
 					usageOptions.sessionBasis,
 				);
 			}
+			if (registration && sessionId !== undefined && !this.#deps.affinity.allows(provider, sessionId, updated)) {
+				return undefined;
+			}
+			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
+			if (registration && updated.access !== result.apiKey) {
+				this.#deps.pool.noteBearer(provider, updated.access, credentialId);
+			}
 			return { apiKey: result.apiKey, credential: updated, credentialId };
 		} catch (error) {
+			if (error instanceof RegistrationBindingStorageError) throw error;
 			const errorMsg = String(error);
 			// Only remove credentials for definitive auth failures
 			// Keep credentials for transient errors (network, 5xx) and block temporarily
@@ -1409,12 +1480,14 @@ export class CredentialSelector {
 					errorMsg,
 				);
 				if (outcome === "peer-rotated") {
-					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
+					if (allowFallback && !registration && usageOptions.exactCredentialId === undefined)
+						return this.resolveOAuth(provider, sessionId, options);
 					return undefined;
 				}
 				if (outcome === "cas-lost") return undefined;
 				if (this.#deps.pool.credentials(provider).some(credential => credential.type === "oauth")) {
-					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
+					if (allowFallback && !registration && usageOptions.exactCredentialId === undefined)
+						return this.resolveOAuth(provider, sessionId, options);
 				}
 			} else if (!isAbandonedRefresh(error)) {
 				usageOptions.onTransientRefreshFailure?.(error);

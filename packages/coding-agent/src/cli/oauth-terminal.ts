@@ -154,13 +154,8 @@ export async function runTerminalOAuthLogin(
 	options: { openBrowser?: boolean } = {},
 ): Promise<OAuthLoginIdentity | undefined> {
 	const ask = (msg: string, signal?: AbortSignal) => promptLine(rl, `${msg} `, signal);
-	// Only paste-code providers (fixed non-loopback redirect, e.g. GitLab Duo
-	// Agent's vscode:// URI) get the manual paste fallback. An explicit
-	// `onManualCodeInput` is honored for ANY provider (the storage escape hatch),
-	// so for loopback providers we do not pass it: an eager readline prompt adds
-	// noise to a flow that normally completes through HTTP. `AuthStorage.oauth.login`
-	// independently refuses to synthesize the default prompt
-	// for non-paste-code providers, so this is defense-in-depth on the same gate.
+	// Paste-code providers opt into a manual fallback, including loopback flows
+	// that support completing authorization from a remote browser.
 	const usesManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
 	return storage.oauth.login(provider, {
 		onAuth({ url, launchUrl, instructions }) {

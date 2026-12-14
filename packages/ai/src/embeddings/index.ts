@@ -1,3 +1,4 @@
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { embedOpenAI, type EmbeddingOptions } from "./openai-embeddings";
@@ -12,6 +13,9 @@ export function embed(
 	request: EmbeddingRequest,
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ValidationError(`Embeddings cannot use ${model.provider} credentials`);
+	}
 	if (model.api === "openai-embeddings") return embedOpenAI(model, request, options);
 	throw new AIError.ConfigurationError(`Unsupported embeddings API: ${model.api}`);
 }

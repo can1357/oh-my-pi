@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
-import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
+import { replaceFileAcrossDevices, replaceFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { devtoolsFrameId } from "./frames";
 import { browserConnection } from "./launch";
 import type { AutomaticDownloadsSetting, RelayDownloadItem } from "./relay/protocol";

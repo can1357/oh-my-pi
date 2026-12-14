@@ -329,6 +329,7 @@ export function assertPerCallModelApproved(
 	model: Model<Api>,
 	grants: PerCallModelGrants,
 	registry: ApprovalRegistry,
+	sessionId?: string,
 ): void {
 	const target = formatModelStringWithRouting(model);
 	let cache = decisionCache.get(grants);
@@ -341,9 +342,10 @@ export function assertPerCallModelApproved(
 		};
 		decisionCache.set(grants, cache);
 	}
-	let granted = cache.decisions.get(target);
+	const decisionKey = sessionId === undefined ? target : `${sessionId}\0${target}`;
+	let granted = cache.decisions.get(decisionKey);
 	if (granted === undefined) {
-		const chat = registry.getAvailable("chat");
+		const chat = registry.getAvailable("chat", sessionId);
 		// Unavailability is never cached: a login can make the model available without a settings change.
 		if (
 			!chat.some(candidate => candidate.provider === model.provider && candidate.id === model.id) &&
@@ -352,7 +354,7 @@ export function assertPerCallModelApproved(
 			throw new PerCallModelUnavailableError(`Per-call model ${target} is not an available chat model.`);
 		}
 		granted = computeGranted(target, grants, chat, cache.catalog);
-		cache.decisions.set(target, granted);
+		cache.decisions.set(decisionKey, granted);
 	}
 	if (granted) return;
 	const allowGuidance = perCallAllowlists(grants.settings).some(allow => allow.length > 0)

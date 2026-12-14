@@ -50,6 +50,28 @@ it.each([[false], [true]])(
 	},
 );
 
+it("imports same-email ChatGPT registrations without merging distinct client IDs", async () => {
+	using dir = TempDir.createSync("omp-auth-registration-import-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("auth.db"));
+	try {
+		const first = { ...login, issuer: "https://auth.openai.com", subject: "subject", clientId: "client-a" };
+		const second = { ...first, access: "second-access", clientId: "client-b" };
+		await store.upsertAuthCredential("openai-chatgpt", first);
+		await importAuthCredentials(
+			store,
+			parseAuthExport(
+				JSON.stringify({
+					version: 1,
+					credentials: [{ provider: "openai-chatgpt", credential: second }],
+				}),
+			),
+		);
+		expect(store.listAuthCredentials("openai-chatgpt").map(row => row.credential)).toEqual([first, second]);
+	} finally {
+		store.close();
+	}
+});
+
 it("rejects a credential with a broker-owned refresh token", () => {
 	const doc = JSON.stringify({
 		version: 1,
