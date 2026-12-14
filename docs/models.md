@@ -595,7 +595,9 @@ neither `models` nor `discovery`, behaves like the built-in provider of that pro
 that address. It lists from that protocol's own model list API (Anthropic's
 `GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
 `GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
-each one by the table above, and fills the rest from the catalog for an id it knows:
+each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
+fresh for one hour, and a running session asks the endpoint again one hour after each online
+refresh and updates the active model in place, as for a built-in provider at another endpoint:
 
 ```yaml
 providers:

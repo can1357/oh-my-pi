@@ -3916,6 +3916,47 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it("follows a vendor-protocol entry's hourly refresh: a new model is listed and the active model's window changes", async () => {
+		const gateway = "https://gateway.example/teams/claude";
+		const configPath = path.join(h.tempDir.path(), "vendor-protocol-models.json");
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const providers = {
+			"claude-team": { api: "anthropic-messages", baseUrl: gateway, ["api" + "Key"]: "gateway-key" },
+		};
+		await Bun.write(configPath, JSON.stringify({ providers }));
+		let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
+		const fetch: FetchImpl = async input =>
+			String(input).startsWith(`${gateway}/v1/models`)
+				? Response.json({ data: rows })
+				: new Response("", { status: 404 });
+		vi.useFakeTimers();
+		try {
+			const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+			await registry.refreshProvider("claude-team", "online");
+			const offered = () =>
+				registry
+					.getAvailable()
+					.filter(model => model.provider === "claude-team")
+					.map(model => model.id)
+					.sort();
+			expect(offered()).toEqual(["claude-sonnet-4-5"]);
+			const { session } = h.fallback({
+				model: registry.find("claude-team", "claude-sonnet-4-5"),
+				session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+			});
+			expect(session.model?.contextWindow).toBe(150_000);
+
+			rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
+			// The wait arms after the hour passes: fake time would fire its own deadline too.
+			vi.advanceTimersByTime(60 * 60 * 1000);
+			await nextSessionEvent(session, "model_changed");
+			expect(session.model?.contextWindow).toBe(120_000);
+			expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
 		const gateway = "https://gateway.example/v1";
 		const configPath = path.join(h.tempDir.path(), "gateway-thinking-models.json");

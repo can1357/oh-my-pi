@@ -889,6 +889,24 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("capped", "gpt-5")?.maxTokens).toBe(1_000);
 		});
 
+		test("a vendor-protocol entry's cached list is asked again after one hour, not two", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({ [`${ROOT}/claude/v1/models`]: { data: [{ id: "claude-sonnet-4-5" }] } });
+			const startedAt = Date.now();
+			try {
+				setSystemTime(new Date(startedAt));
+				await newRegistry(fetch).refreshProvider("claude-team", "online");
+				setSystemTime(new Date(startedAt + 61 * 60 * 1000));
+				// A restart past the hour asks the endpoint again rather than trusting the cache.
+				await newRegistry(fetch).refreshProvider("claude-team", "online-if-uncached");
+				expect(fetch.to(`${ROOT}/claude/v1/models`).length).toBe(2);
+			} finally {
+				setSystemTime();
+			}
+		});
+
 		test("entries that declare models or discovery do not change", async () => {
 			writeRawModelsJson({
 				declared: {
