@@ -39,11 +39,11 @@ omp --extension /path/to/oh-my-pi/tools/vibe-acp/extension.ts \
 
 The extension registers a single model:
 
-| field | value |
-| --- | --- |
-| provider | `mistral-vibe-acp` |
-| model | `deepseek-v4-1-flash-1017` |
-| api | `mistral-vibe-acp` (native ACP transport) |
+| field    | value                                       |
+| -------- | ------------------------------------------- |
+| provider | `mistral-vibe-acp`                          |
+| model    | `deepseek-v4-1-flash-1017`                  |
+| api      | `mistral-vibe-acp` (native ACP transport)   |
 | thinking | effort ladder `low`, `high`, `xhigh`, `max` |
 
 `apiKey` is the literal string `OMP_VIBE_NATIVE_CLIENT`: a routing marker that
@@ -58,14 +58,14 @@ host's own `--config` overlay, not in this repository:
 ```yaml
 # fallback-overlay.yml — example ids, adapt to the models you have
 retry:
-  fallbackChains:
-    amr/deepseek-v4.1-flash:
-      - mistral-vibe-acp/deepseek-v4-1-flash-1017:max
-      - commandcode/deepseek/deepseek-v4.1-flash:max
-      - opencode-go/deepseek-v4.1-flash:max
-    mistral-vibe-acp/*:
-      - commandcode/deepseek/deepseek-v4.1-flash:max
-      - opencode-go/deepseek-v4.1-flash:max
+   fallbackChains:
+      amr/deepseek-v4.1-flash:
+         - mistral-vibe-acp/deepseek-v4-1-flash-1017:max
+         - commandcode/deepseek/deepseek-v4.1-flash:max
+         - opencode-go/deepseek-v4.1-flash:max
+      mistral-vibe-acp/*:
+         - commandcode/deepseek/deepseek-v4.1-flash:max
+         - opencode-go/deepseek-v4.1-flash:max
 ```
 
 Once an `amr` request fails, OMP retries the same turn on the official Vibe
