@@ -188,8 +188,11 @@ function releaseRetakenLease(client: DaemonClient, lease: string | undefined): v
  * The open adopts whatever live unit now holds the name and is granted a new lease.
  * A different unit is not this session's to keep: forget only the entry this retake
  * was for (a service started under the same name while the retake was pending stays)
- * and give the lease back. A unit that is no longer this session's to lease — another
- * owner, or it no longer lives on leases — gives the lease back too.
+ * and give the lease back. A same-unit reply is applied only while that entry is
+ * still tracked. A completion can remove it before the reply callback runs; writing
+ * the older running snapshot back would block wait, so the lease is given back
+ * instead. A unit that is no longer this session's to lease — another owner, or it
+ * no longer lives on leases — gives the lease back too.
  */
 function retakeOwnedServiceLease(
 	client: DaemonClient,
@@ -215,8 +218,12 @@ function retakeOwnedServiceLease(
 			awaitReady: false,
 		})
 		.then(result => {
+			if (!retake.stillTracked()) {
+				releaseRetakenLease(client, result.lease);
+				return;
+			}
 			if (result.unit.id !== retake.id) {
-				if (retake.stillTracked()) retake.forget();
+				retake.forget();
 				releaseRetakenLease(client, result.lease);
 				return;
 			}
