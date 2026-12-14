@@ -373,24 +373,48 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
+	/** Moves a transcript to `file`, where a spawn under its parent's artifacts directory would have it. */
+	async function placeTranscript(created: string, file: string): Promise<string> {
+		await fs.promises.mkdir(path.dirname(file), { recursive: true });
+		await fs.promises.rename(created, file);
+		return file;
+	}
+
+	/** A main session's transcript: a header and a message, no spawn contract. */
+	async function createMainSession(cwd: string): Promise<string> {
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		manager.appendMessage({ ...createAssistantMessage("main"), model: "claude-sonnet-4-5" });
+		await manager.close();
+		return sessionFile;
+	}
+
 	it.each([
 		["the root spawned", "root", true],
 		["a subagent of the root spawned", "plain", true],
 		["an isolated subagent spawned", "isolated", false],
-		["a parent the registry does not know spawned", "unknown", false],
+		["a parent whose transcript is gone spawned", "unknown", false],
 	] as const)("revives a child %s where the root runs now, or where it recorded", async (_name, parent, follows) => {
 		const recorded = makeTempDir();
 		// A resume pinned to --cwd runs the root outside the directory its subagents recorded.
 		const rootCwd = makeTempDir();
-		const sessionFile = await createPersistedSession(recorded);
-		let parentId = "Main";
-		if (parent === "unknown") parentId = "Gone";
+		const tree = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		let parentDir = rootFile.slice(0, -6);
+		if (parent === "unknown") parentDir = path.join(tree, "gone");
 		if (parent === "plain" || parent === "isolated") {
-			parentId = "Parent";
-			const parentFile = await createPersistedSession(recorded, parent === "isolated" ? { isolated: true } : {});
-			registerAgent(parentId, { sessionFile: parentFile, status: "parked" });
+			const parentFile = await placeTranscript(
+				await createPersistedSession(recorded, parent === "isolated" ? { isolated: true } : {}),
+				path.join(parentDir, "Parent.jsonl"),
+			);
+			parentDir = parentFile.slice(0, -6);
 		}
-		const ref = { ...createRef(sessionFile), parentId };
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(parentDir, "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
 		const created = stubCreate();
 		await (
 			await reviverFor(rootCwd, ref)
@@ -400,6 +424,24 @@ describe("persisted subagent revival", () => {
 		expect(manager?.getCwd()).toBe(follows ? path.resolve(rootCwd) : recorded);
 		expect(manager?.getRecordedCwd()).toBe(recorded);
 		expect(manager?.getSessionFile()).toBe(sessionFile);
+	});
+
+	it("revives a child that follows the root although the directory it recorded is gone", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const tree = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(rootFile.slice(0, -6), "Child.jsonl"),
+		);
+		await fs.promises.rm(recorded, { recursive: true, force: true });
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		const reviver = await createFactory(rootCwd)(ref);
+		expect(typeof reviver).toBe("function");
+		if (typeof reviver === "function") await reviver(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(path.resolve(rootCwd));
 	});
 
 	it("loads only extensions allowed by the live owner's root policy", async () => {

@@ -23,13 +23,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import {
-	type AgentRef,
-	AgentRegistry,
-	type AgentRegistryApi,
-	agentTranscriptStorage,
-	MAIN_AGENT_ID,
-} from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -195,6 +189,8 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
+	/** Transcript peeks of ancestors, which never change once written: one parse per file for every revive. */
+	const ancestorPeeks = new Map<string, Promise<TranscriptPeek>>();
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
@@ -213,8 +209,14 @@ export function createPersistedSubagentReviverFactory(
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
+		const followsRootCwd = await ranWhereRootRan(sessionFile, file => {
+			let peeked = ancestorPeeks.get(file);
+			if (!peeked) ancestorPeeks.set(file, (peeked = SessionManager.peekSessionInit(file, sessionStorage)));
+			return peeked;
+		});
+		// The directory it will run in must exist: the root's for one that follows it.
 		try {
-			await fs.stat(peek.cwd);
+			await fs.stat(followsRootCwd ? ctx.session.sessionManager.getCwd() : peek.cwd);
 		} catch {
 			return undefined;
 		}
@@ -229,7 +231,6 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
-		const followsRootCwd = await ranWhereRootRan(ref.parentId, registry, sessionStorage);
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
@@ -268,27 +269,29 @@ export function createPersistedSubagentReviverFactory(
 	};
 }
 
+/** A transcript's recorded cwd and spawn contract, or null when it cannot be read. */
+type TranscriptPeek = { cwd: string; init: PersistedSessionInit | null } | null;
+
 /**
- * Whether a subagent under `parentId` ran where the root session ran: a non-isolated spawn records its parent's
- * cwd, so up a chain of non-isolated parents that is the root's. An isolated ancestor ran in its own worktree, and a
- * chain the registry or a transcript cannot answer is not assumed to reach the root.
+ * Whether the subagent whose transcript is `sessionFile` ran where the root session ran. A spawn's transcript lives in
+ * its parent's artifacts directory (`<parent>/<child>.jsonl`), and a non-isolated spawn records its parent's cwd, so up
+ * a chain of non-isolated parents to the main session (a transcript with no `session_init`) that is the root's. An
+ * isolated ancestor ran in its own worktree, and a parent transcript that cannot be read is not assumed to be the root.
  */
 async function ranWhereRootRan(
-	parentId: string | undefined,
-	registry: AgentRegistryApi,
-	storage: SessionStorage | undefined,
+	sessionFile: string,
+	peekAncestor: (file: string) => Promise<TranscriptPeek>,
 ): Promise<boolean> {
-	const seen = new Set<string>();
-	while (parentId !== MAIN_AGENT_ID) {
-		if (!parentId || seen.has(parentId)) return false;
-		seen.add(parentId);
-		const parent = registry.get(parentId);
-		if (!parent?.sessionFile) return false;
-		const init = (await SessionManager.peekSessionInit(parent.sessionFile, storage))?.init;
-		if (!init || init.isolated) return false;
-		parentId = parent.parentId;
+	let file = sessionFile;
+	for (;;) {
+		const parentFile = `${path.dirname(file)}.jsonl`;
+		if (parentFile === file) return false;
+		const parent = await peekAncestor(parentFile);
+		if (!parent) return false;
+		if (!parent.init) return true;
+		if (parent.init.isolated) return false;
+		file = parentFile;
 	}
-	return true;
 }
 
 /**
