@@ -2449,7 +2449,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const urlSel = parsedUrlTarget.sel;
 			const urlRaw = isRawSelector(urlSel);
 			if (urlSel.kind === "lines" || urlSel.kind === "tail") {
-				// `…/A8:A1:59` or `?pid=diva2:2075459` names a resource, not line 59 of what precedes the colon.
+				// A bare :N may name a resource (`…/A8:A1:59`, `?pid=diva2:2075459`). Retrying an
+				// explicit range or :raw as part of the URL can silently fetch a different page.
+				const mayBeLiteral = urlSel.kind === "lines" && !urlRaw && /:\d+$/.test(readPath);
 				const literal = () => executeReadUrl(this.session, { path: readPath, raw: false }, signal);
 				let entry: ReadUrlEntry;
 				try {
@@ -2457,7 +2459,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						ensureArtifact: true,
 					});
 				} catch (error) {
-					if (error instanceof ToolAbortError || signal?.aborted) throw error;
+					if (!mayBeLiteral || error instanceof ToolAbortError || signal?.aborted) throw error;
 					return await literal().catch(() => {
 						throw error;
 					});
@@ -2470,7 +2472,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						programmatic,
 						immutable: true,
 					});
-				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
+				if (mayBeLiteral && urlSel.ranges[0].startLine > countTextLines(entry.content)) {
 					return await literal().catch(selected);
 				}
 				return selected();

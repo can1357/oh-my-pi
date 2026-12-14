@@ -190,6 +190,27 @@ describe("raw URL response bytes", () => {
 	});
 });
 
+describe("read URL selectors past the end of the body", () => {
+	it.each(["125-220", "125-125", "125-", "125+2", "raw:125", "125:raw"])(
+		"reports the bounds instead of fetching :%s as part of the URL",
+		async selector => {
+			const { read, request } = stubbed(numbered("line", 3), "text/plain");
+			const url = "https://example.com/pull/42";
+			const { text, details } = await read(`${url}:${selector}`);
+			expect(text).toContain("Line 125 is beyond end of URL output (3 lines total)");
+			expect(details?.finalUrl).toBe(url);
+			expect(request).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("still resolves a bare numeric suffix that belongs to a resource identifier", async () => {
+		const url = `${serve("record", "text/plain")}/lookup?pid=diva2:2075459`;
+		const { text, details } = await reader(makeSession())(url);
+		expect(details?.finalUrl).toBe(url);
+		expect(text).toContain("record");
+	});
+});
+
 describe("read URL with multi-range selector (regression: was stuck on URL → 404)", () => {
 	it("routes :A-B,C-D to the multi-range builder against the cached body", async () => {
 		const { read, request } = stubbed(numbered("content", 40), "text/plain");
