@@ -1,0 +1,13 @@
+User-agent: *
+Allow: /
+Crawl-delay: 0
+
+# Comparison pages (also listed in sitemap.xml)
+#   /vs
+#   /vs/claude-code
+#   /vs/cursor
+#   /vs/cline
+#   /vs/codex
+#   /vs/kilo-code
+
+Sitemap: https://omp.sh/sitemap.xml

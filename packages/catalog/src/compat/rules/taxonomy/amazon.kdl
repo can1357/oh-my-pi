@@ -1,8 +1,10 @@
 class "amazon" {
+	bounded "ergo"
 	bounded "nova"
 	bounded "titan"
 	namespace "amazon" bounded=#true
 
+	family "ergo" glob="*ergo*"
 	family "nova" glob="*nova*"
 	family "titan" glob="*titan*"
 }

@@ -169,7 +169,7 @@ export class InMemoryRelay {
  */
 export function installTestCollabHome(): void {
 	if (os.homedir() === RealHomedir) {
-		relayHomeDir ??= TempDir.createSync("@omp-relay-home-");
+		relayHomeDir ??= TempDir.createSync("omp-relay-home-");
 		relayHomedirSpy ??= spyOn(os, "homedir").mockReturnValue(relayHomeDir.path());
 		refreshDirsFromEnv();
 	}

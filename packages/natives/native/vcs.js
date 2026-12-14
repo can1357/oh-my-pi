@@ -35,8 +35,8 @@ export function isEmptyCherryPick(error) {
 }
 
 /** Discover the git repository containing `dir`; `null` outside any checkout. */
-export function git(dir) {
-	return api().vcsGitDiscover(dir);
+export function git(dir, options) {
+	return api().vcsGitDiscover(dir, options);
 }
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export function repo(dir) {
@@ -64,8 +64,8 @@ export function require(dir, ...features) {
 }
 
 /** Like {@link git}, but throws a `NotARepository` VcsError. */
-export function requireGit(dir) {
-	const repo = git(dir);
+export function requireGit(dir, options) {
+	const repo = git(dir, options);
 	if (!repo) {
 		throw vcsError("NotARepository", `not a repository: ${dir}`);
 	}

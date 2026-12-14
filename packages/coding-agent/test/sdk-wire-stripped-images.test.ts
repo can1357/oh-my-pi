@@ -25,7 +25,7 @@ describe("session image replacement on a wire that strips images", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("replaces history images with text before the provider transforms run", async () => {
-		await using kit = new LeanSessionKit("@pi-wire-stripped-images-", { keys: ["fireworks"] });
+		await using kit = new LeanSessionKit("pi-wire-stripped-images-", { keys: ["fireworks"] });
 		const bodies = captureFetchBodies();
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
 		sessionManager.appendMessage({
@@ -57,7 +57,7 @@ describe("session image replacement on a wire that strips images", () => {
 	it("describes current-turn and history prompt images for a text-only model", async () => {
 		const textOnly = testModel({ id: "coding-max" });
 		const vision = testModel({ id: "vision", input: ["text", "image"] });
-		await using kit = new LeanSessionKit("@pi-wire-described-images-", { keys: ["test"] });
+		await using kit = new LeanSessionKit("pi-wire-described-images-", { keys: ["test"] });
 		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([textOnly, vision]);
 		const bodies: string[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(

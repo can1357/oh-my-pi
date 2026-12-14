@@ -230,7 +230,7 @@ describe("buildSessionOptions --models scope selection", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@main-rebuild-scoped-models-");
+		tempDir = await TempDir.create("main-rebuild-scoped-models-");
 		authStorage = createInMemoryAuthStorage();
 	});
 

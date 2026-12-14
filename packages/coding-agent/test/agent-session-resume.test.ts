@@ -66,6 +66,44 @@ describe("AgentSession.resume", () => {
 		expect(transcript(session)).toEqual(["user: do the thing", ...CONTINUED]);
 	});
 
+	it("hands a continue to the turn observer under an IRC wake hold once no executor monitor drives the run", async () => {
+		const { session, mock } = createSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const observed: string[][] = [];
+		session.setIrcWakeTurnObserver(records => {
+			observed.push(records.map(textOf));
+			return () => {};
+		});
+		// A kept-alive run holds wakes until its result is published, after its monitor has detached.
+		const release = session.holdIrcWakes();
+		mock.push({ content: ["answer"] });
+
+		await session.resume();
+		await session.waitForIdle();
+		release();
+
+		expect(observed).toEqual([["do the thing"]]);
+	});
+
+	it("leaves a continue to the executor monitor driving the run, not the turn observer", async () => {
+		const { session, mock } = createSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const observed: string[][] = [];
+		session.setIrcWakeTurnObserver(records => {
+			observed.push(records.map(textOf));
+			return () => {};
+		});
+		const disown = session.ownContinuations();
+		mock.push({ content: ["answer"] });
+
+		await session.resume();
+		await session.waitForIdle();
+		disown();
+
+		expect(observed).toEqual([]);
+		expect(transcript(session)).toEqual(["user: do the thing", "assistant: answer"]);
+	});
+
 	it("returns an uncredentialed prompt for retry and refuses context-free resume", async () => {
 		const getApiKey = spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
 		const { session, mock } = createSession();

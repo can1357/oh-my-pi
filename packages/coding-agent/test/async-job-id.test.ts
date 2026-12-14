@@ -84,6 +84,19 @@ describe("AsyncJobManager slug allocation", () => {
 		await manager.dispose();
 	});
 
+	test("numbers one-word auto slugs from 1 so they never read as a plain word, leaving explicit ids as given", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const auto = [
+			manager.register("bash", "sleep 5", async () => "ok"),
+			manager.register("bash", "sleep 5", async () => "ok"),
+			manager.register("eval", "Test", async () => "ok", { slug: "test" }),
+		];
+		expect(auto).toEqual(["sleep-1", "sleep-2", "test-1"]);
+		expect(manager.register("bash", "make", async () => "ok", { id: "build" })).toBe("build");
+		await manager.waitForAll();
+		await manager.dispose();
+	});
+
 	test("uses options.slug for eval auto-naming and respects explicit restored ids against future auto slugs", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 0, onJobComplete: async () => {} });
 

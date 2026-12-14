@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Changed
 
 - JSON Schema exports group literals without descriptions into a single `enum` in both mixed and all-literal unions. Literals with descriptions retain their own `const` branches ([#21311](https://github.com/can1357/oh-my-pi/pull/21311) by [@Xytronix](https://github.com/Xytronix)).

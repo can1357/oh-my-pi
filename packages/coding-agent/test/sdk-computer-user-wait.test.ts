@@ -22,7 +22,7 @@ const call = (name: string, args: Record<string, unknown>): MockResponse => ({
 
 describe("SDK session dialogs and the computer display hold", () => {
 	initTheme();
-	const kit = new LeanSessionKit("@pi-computer-user-wait-", { keys: ["openai"] });
+	const kit = new LeanSessionKit("pi-computer-user-wait-", { keys: ["openai"] });
 	let unregister: (() => void) | undefined;
 	afterEach(async () => {
 		unregister?.();
@@ -65,7 +65,7 @@ describe("SDK session dialogs and the computer display hold", () => {
 			notify: () => {},
 		} as unknown as ExtensionUIContext;
 		const created = await kit.create({
-			settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false, ...settings }),
+			settings: Settings.isolated({ ...settings }),
 			hasUI: true,
 			toolNames: ["ask", "bash"],
 		});

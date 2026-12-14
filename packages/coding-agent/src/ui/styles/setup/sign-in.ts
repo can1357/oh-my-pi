@@ -1,6 +1,7 @@
 /** Setup sign-in scene (`omp.setup.sign-in`): the provider sheet with intro and outcome, or the login dialog. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import { propsOf, roleOf } from "../panels/common";
 
 /** One status line under the sheet. */
 export interface SignInLine {
@@ -19,18 +20,19 @@ export type SignInTerm = {
 
 const LIST_LEAD = "Pick a provider to sign in — you can connect more than one.";
 
-/** Login dialog rows kept above a cut: top border, spacer, first link row. */
-const DIALOG_HEAD_ROWS = 3;
+/** Header rows of a standalone picker kept above a cut. */
+const PICKER_HEAD_ROWS = 3;
 
 defineRolePainter("col", "omp.setup.sign-in", (node, cx): Block => {
-	const term = (node.props() as { term?: SignInTerm }).term;
+	const { term } = propsOf<{ term?: SignInTerm }>(node);
 	const child = node.children()[0];
 	if (!term || !child) return { rows: [] };
 	const max = term.maxLines;
+	if (roleOf(child) === "omp.login") return cx.paint(child, cx.width, max);
 	const content = cx.paint(child, cx.width).rows;
-	if (child.kind !== "col" || (child.props() as { role?: string }).role === "omp.login") {
+	if (child.kind !== "col") {
 		if (max === undefined || content.length <= max) return { rows: content };
-		const head = max >= DIALOG_HEAD_ROWS * 2 ? DIALOG_HEAD_ROWS : 0;
+		const head = max >= PICKER_HEAD_ROWS * 2 ? PICKER_HEAD_ROWS : 0;
 		return { rows: [...content.slice(0, head), ...content.slice(content.length - (max - head))] };
 	}
 	const intro = term.intro ? [...wrap(cx.theme.fg("muted", LIST_LEAD), cx.width), ""] : [];

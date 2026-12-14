@@ -5,7 +5,7 @@
  * look; the terminal painter records the geometry paging and the wheel use.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../../config/keybindings/space-hold";
 import type { BtwInjectState } from "../../../modes/view-model/overlays/btw-inject";
 import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
@@ -25,6 +25,7 @@ import type { LineValue } from "./common";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey } from "../../keys/hints";
+import { btwQuestionText } from "./btw-question";
 
 /** `btw.inject` hooks, given while injecting is on for this view. */
 export interface BtwHistoryInject {
@@ -37,6 +38,7 @@ export interface BtwHistoryInject {
 
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
+	readonly showImages?: Accessor<boolean>;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
@@ -100,7 +102,7 @@ export const BTW_STATUS: Readonly<Record<BtwHistoryTurn["status"], { label: stri
 
 /** The topic's heading: its title (`/sitrep`), else the opening question. */
 export function topicLabel(record: BtwHistoryRecord): string {
-	return record.title ?? record.question;
+	return record.title ?? btwQuestionText(record);
 }
 
 /** The turns as shown: a titled topic's opening question reads as its title. */
@@ -165,8 +167,6 @@ export class BtwHistoryModel implements DictationTarget {
 	nativeScroll: ScrollRequest | undefined;
 	#copied: { id: string; text: string } | undefined;
 	readonly #spaceHold: SpaceHoldGesture | undefined;
-	/** Image-path pastes in flight: what they hand back as text (an unreadable path) is typed, not re-attached. */
-	#pathPastes = 0;
 
 	// Terminal geometry: written by the painter as it draws, read by paging and the wheel.
 	listScroll = 0;
@@ -338,22 +338,16 @@ export class BtwHistoryModel implements DictationTarget {
 			void this.options.onPasteImage();
 			return;
 		}
-		const paths =
-			this.options.onPasteImagePath && this.#pathPastes === 0 ? extractImagePastePathsFromText(text) : undefined;
+		const paths = this.options.onPasteImagePath ? extractImagePastePathsFromText(text) : undefined;
 		if (paths) {
 			void this.#pastePaths(paths);
 			return;
 		}
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	async #pastePaths(paths: readonly string[]): Promise<void> {
-		this.#pathPastes++;
-		try {
-			for (const path of paths) await this.options.onPasteImagePath!(path);
-		} finally {
-			this.#pathPastes--;
-		}
+		for (const path of paths) await this.options.onPasteImagePath!(path);
 	}
 
 	/** Replace the draft's `from`..`to` with `text` on one line, the caret after it; the line's length. */
@@ -363,8 +357,8 @@ export class BtwHistoryModel implements DictationTarget {
 		return line.length;
 	}
 
-	/** Type `text` (one line) at the follow-up's caret. */
-	#insert(text: string): void {
+	/** Type `text` (one line) at the follow-up's caret, never read as a pasted path. */
+	insertText(text: string): void {
 		const draft = this.composer?.draft;
 		if (draft) this.#splice(draft, draft.cursor, draft.cursor, text);
 	}
@@ -389,7 +383,7 @@ export class BtwHistoryModel implements DictationTarget {
 	/** Replace the volatile text with the final `text`. */
 	commitVolatileText(text: string): void {
 		this.clearVolatileText();
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	/** A spoken submit command sends the follow-up. */
@@ -417,7 +411,7 @@ export class BtwHistoryModel implements DictationTarget {
 		const step = hold.process(key.id, typed?.length ?? 0);
 		if (step === "swallow") return true;
 		if (step !== "type" || typed === undefined) return false;
-		this.#insert(typed);
+		this.insertText(typed);
 		hold.recordTyped(typed.length);
 		return true;
 	}

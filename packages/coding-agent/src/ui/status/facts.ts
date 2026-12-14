@@ -45,12 +45,21 @@ export function statusModel(model: Model): StatusModel {
 	};
 }
 
+/** Prompt-cache token counters for a session's own assistant turns in the active window. */
+export interface StatusCacheUsage {
+	readonly input: number;
+	readonly cacheRead: number;
+	readonly cacheWrite: number;
+}
+
 /** Cumulative session usage. */
 export interface StatusUsage {
 	readonly input: number;
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	/** Own assistant prompt-cache counters since the latest compaction or reset boundary (used by `cache_hit`). */
+	readonly agentCache?: StatusCacheUsage;
 	readonly orchestrationInput?: number;
 	readonly orchestrationOutput?: number;
 	readonly premiumRequests: number;
@@ -153,7 +162,7 @@ export interface StatusFacts {
 	readonly hostname?: string;
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
-	readonly plan?: { readonly enabled: boolean; readonly paused: boolean };
+	readonly plan?: boolean;
 	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;
@@ -165,6 +174,7 @@ export interface StatusFacts {
 		readonly showBudget?: boolean;
 	};
 	readonly vibe?: boolean;
+	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

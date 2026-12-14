@@ -58,6 +58,29 @@ export const cfgLiveApiKey = register({
 	},
 });
 
+export const cfgLiveSleepPrevention = register({
+	id: "live.sleepPrevention",
+	type: "enum",
+	values: ["off", "idle", "display"] as const,
+	default: "off",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Sleep Prevention",
+		description:
+			"Keep the machine awake for the whole connected live call, including while listening and between turns; manual locking still works",
+		options: [
+			{ value: "off", label: "Off", description: "Hold nothing beyond power.sleepPrevention during agent turns" },
+			{ value: "idle", label: "Prevent Idle Sleep", description: "Keep the system awake (macOS `caffeinate -i`)" },
+			{
+				value: "display",
+				label: "Prevent Display Sleep",
+				description: "Also keep the display from idle-sleeping (macOS `caffeinate -i -d`)",
+			},
+		],
+	},
+});
+
 /** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
 export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
 	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;

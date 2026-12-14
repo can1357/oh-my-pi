@@ -29,10 +29,11 @@ import { touchHookEnv } from "../touch-hook/env";
 import { touchHookDir } from "../touch-hook/stage";
 import {
 	enumeratePythonRuntimes,
-	filterEnv,
+	envPassthroughKey,
 	type PythonRuntime,
 	resolveExplicitPythonRuntime,
 	resolvePythonRuntime,
+	settingsPythonEnv,
 } from "./runtime";
 import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
 import type { PythonToolRequest } from "./executor";
@@ -75,6 +76,7 @@ const PYTHON_RESERVED_PRELUDE_EXPORTS: Record<string, true> = {
 	budget: true,
 	completion: true,
 	env: true,
+	functions: true,
 	judge: true,
 	judge_batch: true,
 	log: true,
@@ -108,10 +110,11 @@ export interface PythonPreludeSource {
 // installing Python mid-session remains discoverable without restarting.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
-function availabilityKey(cwd: string, interpreter?: string): string {
+function availabilityKey(cwd: string, interpreter: string | undefined, settings: Settings): string {
 	return [
 		path.resolve(cwd),
 		interpreter ?? "",
+		envPassthroughKey(settings),
 		$env.PATH,
 		$env.PROTO_HOME,
 		$env.VIRTUAL_ENV,
@@ -125,26 +128,34 @@ function availabilityKey(cwd: string, interpreter?: string): string {
 /** Read the last definitive probe without spawning or awaiting interpreter discovery. */
 export function getCachedPythonKernelAvailability(
 	cwd: string,
-	interpreter?: string,
+	interpreter: string | undefined,
+	settings: Settings,
 ): PythonKernelAvailability | undefined {
-	return availabilityCache.get(availabilityKey(cwd, interpreter));
+	return availabilityCache.get(availabilityKey(cwd, interpreter, settings));
+}
+
+export interface PythonKernelAvailabilityOptions extends BackendProbeOptions {
+	forceProbe?: boolean;
+	/** The calling session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
+	settings?: Settings;
 }
 
 export async function checkPythonKernelAvailability(
 	cwd: string,
 	interpreter?: string,
-	options?: { forceProbe?: boolean } & BackendProbeOptions,
+	options?: PythonKernelAvailabilityOptions,
 ): Promise<PythonKernelAvailability> {
 	if (!options?.forceProbe && (isBunTestRuntime() || $flag("PI_PYTHON_SKIP_CHECK"))) {
 		return { ok: true };
 	}
+	const settings = options?.settings ?? (await Settings.init());
 	const resolvedCwd = path.resolve(cwd);
-	const key = availabilityKey(resolvedCwd, interpreter);
+	const key = availabilityKey(resolvedCwd, interpreter, settings);
 	const cached = availabilityCache.get(key);
 	if (!options?.forceProbe && cached?.ok) return cached;
 	// Probe controls belong to one caller. Do not share an in-flight promise:
 	// aborting one eval must not cancel a concurrent session's availability check.
-	const result = await probePythonKernelAvailability(resolvedCwd, interpreter, options);
+	const result = await probePythonKernelAvailability(resolvedCwd, interpreter, settings, options);
 	if (!result.transient && !options?.signal?.aborted) availabilityCache.set(key, result);
 	return result;
 }
@@ -163,13 +174,12 @@ function describePythonProbeExit(exitCode: number): string | undefined {
 
 async function probePythonKernelAvailability(
 	cwd: string,
-	interpreter?: string,
+	interpreter: string | undefined,
+	settings: Settings,
 	probeOpts?: BackendProbeOptions,
 ): Promise<PythonKernelAvailability> {
 	try {
-		const settings = await Settings.init();
-		const { env } = settings.getShellConfig();
-		const baseEnv = filterEnv(env);
+		const baseEnv = settingsPythonEnv(settings);
 		const runtimes = interpreter
 			? [resolveExplicitPythonRuntime(interpreter, cwd, baseEnv)]
 			: enumeratePythonRuntimes(cwd, baseEnv);
@@ -233,6 +243,8 @@ function parseMemoryReply(reply: unknown): PythonKernelMemory | undefined {
 export interface PythonKernelStartOptions extends KernelStartOptions {
 	/** Agent session the kernel process is listed under on the daemon board. */
 	sessionId?: string;
+	/** The owning session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
+	settings?: Settings;
 }
 
 export class PythonKernel extends BaseKernel {
@@ -379,11 +391,13 @@ export class PythonKernel extends BaseKernel {
 	}
 
 	static async start(options: PythonKernelStartOptions): Promise<PythonKernel> {
+		const settings = options.settings ?? (await Settings.init());
 		const availability = await logger.time(
 			"PythonKernel.start:availabilityCheck",
 			checkPythonKernelAvailability,
 			options.cwd,
 			options.interpreter,
+			{ settings },
 		);
 		if (!availability.ok) {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
@@ -391,10 +405,10 @@ export class PythonKernel extends BaseKernel {
 
 		let runtime = availability.runtime;
 		if (!runtime) {
-			const { env: shellEnv } = (await Settings.init()).getShellConfig();
+			const baseEnv = settingsPythonEnv(settings);
 			runtime = options.interpreter
-				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, filterEnv(shellEnv))
-				: resolvePythonRuntime(options.cwd, filterEnv(shellEnv));
+				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv)
+				: resolvePythonRuntime(options.cwd, baseEnv);
 		}
 		const spawnEnv: Record<string, string> = {};
 		for (const [key, value] of Object.entries(runtime.env)) {

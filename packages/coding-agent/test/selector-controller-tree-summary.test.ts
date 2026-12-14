@@ -31,7 +31,12 @@ afterEach(() => {
 
 type NavigateTree = (
 	entryId: string,
-	options: { summarize: boolean; customInstructions: string | undefined; allowAskReopen: boolean },
+	options: {
+		summarize: boolean;
+		customInstructions: string | undefined;
+		allowAskReopen: boolean;
+		requireIdle: boolean;
+	},
 ) => Promise<{ cancelled: boolean }>;
 type ShowHookSelector = (title: string, options: string[]) => Promise<string | undefined>;
 
@@ -66,6 +71,8 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		sessionManager: {
 			getTree: () => [root],
 			getLeafId: () => null,
+			getEntry: (id: string) => (id === root.entry.id ? root.entry : undefined),
+			getBranch: () => [],
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
 		},
@@ -74,7 +81,15 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			view = createRoot(() => factory() as UiNode);
 			return { node: view, closed: false, close: vi.fn() };
 		}),
-		composer: { text: () => "", setText: vi.fn(), addKeyHandler: vi.fn(() => () => {}) },
+		composer: {
+			text: () => "",
+			richText: () => [],
+			pendingImages: [],
+			pendingImageLinks: [],
+			setDraft: vi.fn(),
+			addKeyHandler: vi.fn(() => () => {}),
+		},
+		statusLine: { refresh: vi.fn() },
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		showHookSelector,
@@ -87,6 +102,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		reloadTodos: vi.fn(async () => {}),
 		session: {
 			navigateTree,
+			isBusyForSnapshot: false,
 			abortBranchSummary: vi.fn(),
 		},
 	} as unknown as InteractiveModeContext;
@@ -126,11 +142,12 @@ describe("SelectorController tree branch summaries", () => {
 		harness.press(key);
 		await harness.navigation;
 		if (prompts) {
-			expect(harness.showHookSelector).toHaveBeenCalledWith("Summarize branch?", [
-				"No summary",
-				"Summarize",
-				"Summarize with custom prompt",
-			]);
+			expect(harness.showHookSelector).toHaveBeenCalledWith(
+				"Summarize branch?",
+				["No summary", "Summarize", "Summarize with custom prompt"],
+				undefined,
+				{ kind: "user" },
+			);
 		} else {
 			expect(harness.showHookSelector).not.toHaveBeenCalled();
 		}
@@ -138,6 +155,7 @@ describe("SelectorController tree branch summaries", () => {
 			summarize,
 			customInstructions: undefined,
 			allowAskReopen: true,
+			requireIdle: true,
 		});
 	});
 });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { PowerAssertion } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
@@ -14,12 +15,12 @@ import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
-function createContext() {
+function createContext(settings: Record<string, unknown> = {}) {
 	const shell = new Shell();
 	const dialogs: OverlayHandle[] = [];
 	const ctx = {
 		shell,
-		settings: Settings.isolated({ "live.voice": "vale" }),
+		settings: Settings.isolated({ "live.voice": "vale", ...settings }),
 		keybindings: { keysFor: vi.fn(() => ["ctrl+l"]) },
 		session: {},
 		extractAssistantText: vi.fn(() => ""),
@@ -171,6 +172,32 @@ describe("LiveCommandController", () => {
 		} finally {
 			await controller.stop();
 		}
+	});
+
+	it("holds a live.sleepPrevention assertion while the call is connected and releases it on disconnect", async () => {
+		const { ctx } = createContext({ "live.sleepPrevention": "display" });
+		const release = vi.fn();
+		const start = vi.spyOn(PowerAssertion, "start").mockImplementation(() => ({ stop: release }) as never);
+		const { controller, created } = stubbed(ctx);
+
+		await controller.handleCommand();
+		expect(start).toHaveBeenCalledTimes(1);
+		expect(start.mock.calls[0]?.[0]).toMatchObject({ idle: true, display: true, system: false });
+		expect(release).not.toHaveBeenCalled();
+
+		created[0]!.callbacks.onTerminal(new Error("sideband closed"));
+		expect(release).toHaveBeenCalledTimes(1);
+		await controller.stop();
+		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("takes no sleep hold for a live call by default", async () => {
+		const { ctx } = createContext();
+		const start = vi.spyOn(PowerAssertion, "start");
+		const { controller } = stubbed(ctx);
+		await controller.handleCommand();
+		await controller.stop();
+		expect(start).not.toHaveBeenCalled();
 	});
 
 	it("rejects an extension start without an SDP offer before creating a session", async () => {

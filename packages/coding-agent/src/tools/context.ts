@@ -1,8 +1,22 @@
-import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
+import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
+
+export interface ToolSecretBoundary {
+	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
+	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
+	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
+	/** Pass `update` to `deliver` as {@link transformResult} would; downstream redaction inside `deliver` may reuse this pass. */
+	deliverUpdate(
+		update: AgentToolResult<unknown>,
+		toolName: string,
+		deliver: (update: AgentToolResult<unknown>) => void,
+	): void;
+	sanitizeText(text: string): string;
+}
 
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext extends CustomToolContext {
@@ -10,8 +24,17 @@ declare module "@oh-my-pi/pi-agent-core" {
 		hasUI?: boolean;
 		toolNames?: string[];
 		toolCall?: ToolCallContext;
+		/** The tool call belongs to this session's primary agent loop. */
+		primarySessionToolCall?: boolean;
+		/** Cursor bridge identity of the selected call, including its emitted spelling. */
+		cursorToolCall?: { id: string; name: string; resolvedName: string };
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
+		/**
+		 * Called when a tool's approval dialog opens: the calling run's deadline pauses, since the user's
+		 * time is not the run's, until the returned release runs as the approval settles.
+		 */
+		awaitingApproval?(): () => void;
 		/**
 		 * Called when a tool waits on a user's verdict that the calling run must return in its own
 		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until
@@ -32,11 +55,15 @@ declare module "@oh-my-pi/pi-agent-core" {
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
+		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
+		approvalBroker?: ApprovalBroker;
+		toolSecrets?: ToolSecretBoundary;
 	}
 }
 
 /** What every tool context of a session starts from: the custom-tool context and the session-wide hooks. */
-export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape">;
+export type ToolBaseContext = CustomToolContext &
+	Pick<AgentToolContext, "spotlightShape" | "approvalBroker" | "toolSecrets">;
 
 export class ToolContextStore {
 	#uiContext: ExtensionUIContext | undefined;
@@ -49,13 +76,15 @@ export class ToolContextStore {
 		private readonly trackUserWait?: UserWaitTracker,
 	) {}
 
-	getContext(toolCall?: ToolCallContext): AgentToolContext {
+	/** `primarySessionToolCall` marks calls of the session's own agent loop, not its advisors or side loops. */
+	getContext(toolCall?: ToolCallContext, primarySessionToolCall?: boolean): AgentToolContext {
 		return {
 			...this.getBaseContext(),
 			ui: this.#uiContext,
 			hasUI: this.#hasUI,
 			toolNames: this.#toolNames,
 			toolCall,
+			primarySessionToolCall,
 			// Direct (non-loop) executors such as the Cursor bridge install their own sink.
 			addAdditionalContext: toolCall?.addAdditionalContext,
 		};
