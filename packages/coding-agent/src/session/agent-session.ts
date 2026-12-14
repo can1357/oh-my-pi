@@ -1593,6 +1593,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** Completed todo calls awaiting journal append, and whether a newer edit superseded each one. */
+	#pendingTodoResults = new Map<string, boolean>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
@@ -2834,6 +2836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			agentKind: () => this.#agentKind,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
@@ -2933,6 +2936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		this.#extensionRunner?.setTodoActions?.(this);
 		this.#cacheWarmer = config.cacheWarmer;
 		if (config.cacheWarmer) {
 			const warmer = config.cacheWarmer;
@@ -5496,6 +5500,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		// A digest entry carries no persistence key, so the memo stays valid across it.
 		if (message.role === "assistant") this.#tools.recordReplyPrompt(message);
+		if (message.role === "toolResult" && message.toolName === "todo") {
+			if (this.#pendingTodoResults.get(message.toolCallId) && isRecord(message.details)) {
+				message = { ...message, details: { ...message.details, superseded: true } };
+			}
+			this.#pendingTodoResults.delete(message.toolCallId);
+		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -5982,6 +5992,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (event.type === "tool_execution_start") {
 			this.#recordToolExecutionStart(event);
+		}
+		// Lifecycle listeners can commit synchronously, before the loop even emits message_end.
+		if (event.type === "tool_execution_end" && event.toolName === "todo" && !event.isError) {
+			this.#pendingTodoResults.set(event.toolCallId, false);
 		}
 
 		// Both buffer resets run before the awaited fan-out: event handlers run
@@ -10014,6 +10028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
 		this.#runningJobCalls.clear();
+		this.#pendingTodoResults.clear();
 	}
 
 	/**
@@ -10292,7 +10307,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!cfgTodoEnabled.get(this.settings)) return undefined;
 		const canCallTodoTool = this.getActiveToolNames().includes("todo");
 		if (!canCallTodoTool) return undefined;
-		const phases = this.getTodoPhases().filter(phase => phase.tasks.length > 0);
+		const phases = this.#todo.visiblePhases.filter(phase => phase.tasks.length > 0);
 		if (phases.length === 0) return undefined;
 
 		let total = 0;
@@ -11926,6 +11941,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void this.abort();
 			},
 			hasPendingMessages: () => this.queuedMessageCount > 0,
+			getTodoPhases: () => this.getTodoPhases(),
+			commitTodoPhases: phases => this.commitTodoPhases(phases),
 			shutdown: () => {
 				// Await the idempotent dispose() before exiting so the browser
 				// reaper and other bounded teardown complete — a fire-and-forget
@@ -13857,7 +13874,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
-		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		// Hooks can edit a copy of the native tool's unmasked cache. Only the
+		// projected snapshot may cross into history or the editor's plan.
+		const visible = this.#todo.visiblePhases;
+		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: visible });
+		for (const id of this.#pendingTodoResults.keys()) this.#pendingTodoResults.set(id, true);
+		this.#clientBridge?.onTodoCommit?.(visible);
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

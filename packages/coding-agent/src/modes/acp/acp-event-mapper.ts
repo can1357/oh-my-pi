@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
 	SessionNotification,
@@ -405,54 +406,25 @@ function mapTodoResultToPlanUpdate(
 	if (event.toolName !== "todo" || event.isError) {
 		return undefined;
 	}
-	const phases = extractTodoPhases(event.result);
-	if (!Array.isArray(phases)) {
-		return undefined;
-	}
-	return {
-		sessionUpdate: "plan",
-		entries: extractTodoEntries(phases).map(todo => ({
-			content: todo.content,
-			priority: "medium" as const,
-			status: mapTodoStatus(todo.status),
-		})),
-	};
+	const details: unknown = event.result?.details;
+	if (!isRecord(details) || details.superseded === true || !Array.isArray(details.phases)) return undefined;
+	return mapTodoPhasesToPlanUpdate(details.phases);
 }
 
-function extractTodoPhases(result: unknown): unknown {
-	if (typeof result !== "object" || result === null || !("details" in result)) {
-		return undefined;
-	}
-	const details = (result as { details?: unknown }).details;
-	if (typeof details !== "object" || details === null || !("phases" in details)) {
-		return undefined;
-	}
-	return (details as { phases?: unknown }).phases;
-}
-
-function extractTodoEntries(phases: unknown[]): Array<{ content: string; status: TodoStatus }> {
-	const entries: Array<{ content: string; status: TodoStatus }> = [];
+export function mapTodoPhasesToPlanUpdate(phases: readonly unknown[]): SessionUpdate {
+	const update: SessionUpdate = { sessionUpdate: "plan", entries: [] };
 	for (const phase of phases) {
-		if (typeof phase !== "object" || phase === null || !("tasks" in phase)) {
-			continue;
-		}
-		const tasks = (phase as { tasks?: unknown }).tasks;
-		if (!Array.isArray(tasks)) {
-			continue;
-		}
-		for (const task of tasks) {
-			if (typeof task !== "object" || task === null || !("content" in task)) {
-				continue;
-			}
-			const content = (task as { content?: unknown }).content;
-			if (typeof content !== "string" || content.length === 0) {
-				continue;
-			}
-			const status = (task as { status?: TodoStatus }).status;
-			entries.push({ content, status: isTodoStatus(status) ? status : "pending" });
+		if (!isRecord(phase) || !Array.isArray(phase.tasks)) continue;
+		for (const task of phase.tasks) {
+			if (!isRecord(task) || typeof task.content !== "string" || !task.content) continue;
+			update.entries.push({
+				content: task.content,
+				priority: "medium",
+				status: isTodoStatus(task.status) ? mapTodoStatus(task.status) : "pending",
+			});
 		}
 	}
-	return entries;
+	return update;
 }
 
 function isTodoStatus(status: unknown): status is TodoStatus {

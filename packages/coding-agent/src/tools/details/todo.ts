@@ -40,6 +40,8 @@ export interface TodoToolDetails {
 	phases: TodoPhase[];
 	storage: "session" | "memory";
 	completedTasks?: TodoCompletionTransition[];
+	/** A newer edit committed during execution or result handling; this snapshot is only for the tool card. */
+	superseded?: boolean;
 	/** The todo backend kept a valid change from committing: the payload was fine, so the call gets no retry reminder. */
 	uncommitted?: "refused" | "stale";
 }

@@ -622,6 +622,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		// Execute the actual tool
+		const todoRevision = toolName === "todo" ? this.runner.todoCommitRevision : undefined;
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
 
@@ -650,8 +651,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		}
 
-		// Emit tool_result event - extensions can modify the result and error status
-		if (this.runner.hasHandlers("tool_result")) {
+		// A re-registered todo can supersede its own delegated result even without a result hook.
+		if (
+			this.runner.hasHandlers("tool_result") ||
+			(todoRevision !== undefined && todoRevision !== this.runner.todoCommitRevision)
+		) {
 			const resultResult = await this.runner.emitToolResult(
 				{
 					type: "tool_result",
@@ -667,6 +671,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					isError: !!executionError || result.isError === true,
 				},
 				this.#agent,
+				todoRevision,
+				secrets,
 			);
 
 			// Handler context reports into this call's sink like tool-authored

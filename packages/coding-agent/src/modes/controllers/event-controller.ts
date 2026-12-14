@@ -62,7 +62,7 @@ import {
 	STEP_SUMMARY_PURPOSE,
 } from "../../step-summary/step-summarizer";
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
-import type { TodoPhase } from "../../tools/details/todo";
+import type { TodoToolDetails } from "../../tools/details/todo";
 import { proposeDispatchDetails } from "../../tools/resolve";
 import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
@@ -2632,8 +2632,8 @@ export class EventController {
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
 		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
-			const details = event.message.details as { op?: string; phases?: TodoPhase[] } | undefined;
-			if (details?.op !== "view" && details?.phases) {
+			const details = event.message.details as TodoToolDetails | undefined;
+			if (details?.op !== "view" && !details?.superseded && details?.phases) {
 				const owner = this.ctx.viewSession;
 				const sessionId = owner.sessionManager.getSessionId();
 				const sessionFile = owner.sessionManager.getSessionFile();
@@ -3129,8 +3129,8 @@ export class EventController {
 		}
 		if (syntheticFailureCard) this.#syntheticFailureCards.set(event.toolCallId, syntheticFailureCard);
 		if (event.toolName === "todo" && !event.isError) {
-			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
-			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
+			const details = event.result.details as TodoToolDetails | undefined;
+			if (details?.op !== "view" && !details?.superseded && details?.phases) this.ctx.setTodos(details.phases);
 		}
 		if (event.toolName === "eval" && hasNestedTodo(event.result.details)) {
 			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());

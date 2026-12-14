@@ -675,6 +675,8 @@ export class ExtensionRunner {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#todoActions?: Pick<ExtensionContextActions, "getTodoPhases" | "commitTodoPhases">;
+	#todoCommitRevision = 0;
 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -866,6 +868,16 @@ export class ExtensionRunner {
 		resolve: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined,
 	): void {
 		this.#nativeToolResolver = resolve;
+	}
+
+	/** SDK sessions can dispatch commands before a mode binds the rest of the context actions. */
+	setTodoActions(actions: Pick<ExtensionContextActions, "getTodoPhases" | "commitTodoPhases">): void {
+		this.#todoActions = actions;
+	}
+
+	/** Sample before dispatch: a replacement tool can commit after delegating to the native todo. */
+	get todoCommitRevision(): number {
+		return this.#todoCommitRevision;
 	}
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
@@ -1085,6 +1097,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#getSkillsFn = contextActions.getSkills;
 		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.setTodoActions(contextActions);
 		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
@@ -2193,6 +2206,12 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			getTodoPhases: () => this.#todoActions?.getTodoPhases() ?? [],
+			commitTodoPhases: phases => {
+				if (!this.#todoActions) throw new Error("Cannot commit todos without a session");
+				this.#todoActions.commitTodoPhases(phases);
+				this.#todoCommitRevision++;
+			},
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2730,6 +2749,8 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		agent?: ExtensionAgentIdentity,
+		todoRevision = this.#todoCommitRevision,
+		secrets?: AgentToolContext["toolSecrets"],
 	): Promise<ToolResultEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
 		const currentEvent: ToolResultEvent = { ...event };
@@ -2765,6 +2786,21 @@ export class ExtensionRunner {
 				if (isNonBlankContext(handlerResult.additionalContext)) {
 					contexts.push(handlerResult.additionalContext);
 				}
+			}
+		}
+
+		// An executor or result hook can journal a newer edit before this result lands.
+		// Even a view can otherwise publish a stale ACP plan. A commit *before*
+		// invokeTool is different: the native mutation can still be current.
+		if (event.toolName === "todo" && todoRevision !== this.#todoCommitRevision && isRecord(currentEvent.details)) {
+			// Hooks already see masked details. Project the cache for comparison, never unmask the result.
+			const phases = this.#todoActions?.getTodoPhases();
+			const visiblePhases = secrets
+				? secrets.transformResult({ content: [], details: phases }, "todo").details
+				: phases;
+			if (!Bun.deepEquals(currentEvent.details.phases, visiblePhases)) {
+				currentEvent.details = { ...currentEvent.details, superseded: true };
+				modified = true;
 			}
 		}
 

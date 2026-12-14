@@ -9,6 +9,7 @@
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 - In Tern, clicking a pasted text's label (`📄 #3`) in a sent message opens the whole text in Tern's editor
 - Opt in with `wait.watchdog: true` to stop the main agent sitting in a long `wait` while you hear nothing: after 3 minutes of only waiting, the wait ends and tells the agent to act when a job has printed nothing for 5 minutes, a subagent has made no request for 5 minutes, you have heard nothing for 10 minutes, or finished results are being held back
+- Extensions can read and replace the session's phased todo list with `ctx.getTodoPhases()` and `ctx.commitTodoPhases(phases)`, which persist, refresh the HUD, and reach the selected todo backend ([#22621](https://github.com/can1357/oh-my-pi/pull/22621) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
