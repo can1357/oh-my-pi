@@ -35,9 +35,18 @@ export interface LedgerEntry {
 	/** Tool results may be pruned locally while agy keeps the original. */
 	toolResult?: { id: string; name: string; isError: boolean };
 }
+/** A developer row the live conversation holds, placed after `afterIndex` non-developer rows. */
+export interface LedgerDeveloper {
+	afterIndex: number;
+	digest: string;
+	/** Content parts, so a shaken developer note still matches the row agy holds (as {@link holds} allows for held entries). */
+	parts: LedgerPart[];
+}
 /** The leading transcript represented by the live conversation, one entry per non-developer message. */
 export interface Ledger {
 	entries: LedgerEntry[];
+	/** Developer rows held mid-prefix; absent on ledgers built before they were recorded. */
+	developers?: LedgerDeveloper[];
 	pendingToolCallId?: string;
 }
 
@@ -63,7 +72,18 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		// after the Nth non-developer row so trailing developer+user input is
 		// sent exactly once.
 		const held = messages.filter(message => message.role !== "developer");
-		if (held.length > ledger.entries.length && ledger.entries.every((entry, index) => holds(entry, held[index]!))) {
+		// A mid-prefix developer row agy never received (inserted, moved, or changed)
+		// cannot be resumed past: the tail starts after the held prefix, so resume
+		// would silently skip it. Every current mid-prefix row must match a recorded
+		// row (multiset by afterIndex+digest). Recorded rows absent from the rebuilt
+		// transcript are the #22793 dropped-row case agy already holds — those resume.
+		// Ledgers without the field (built before developer rows were recorded) read as empty.
+		const prefixMatches = midPrefixDevelopersMatch(messages, ledger);
+		if (
+			prefixMatches &&
+			held.length > ledger.entries.length &&
+			ledger.entries.every((entry, index) => holds(entry, held[index]!))
+		) {
 			let tailStart = ledger.entries.length === 0 ? 0 : messages.length;
 			let nonDeveloper = 0;
 			for (let index = 0; index < messages.length; index++) {
@@ -137,24 +157,67 @@ function legacyTranscriptDigest(messages: readonly Message[]): string {
 	return hash.digest("hex");
 }
 
+/**
+ * Raw single-message digest, developer rows included (the pre-#22793 per-message digest).
+ * Session maintenance keys replayed-message lookups by this so a developer note agy holds
+ * matches for every role; {@link transcriptDigest} alone digests a developer row to the empty hash.
+ */
+export function messageDigest(message: Message): string {
+	const hash = new Bun.SHA256();
+	hash.update(stableStringifyJson(messageContent(message)));
+	hash.update("\n");
+	return hash.digest("hex");
+}
+
+/** Developer rows in `messages`, each placed after the count of preceding non-developer rows. */
+export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[] {
+	const developers: LedgerDeveloper[] = [];
+	let afterIndex = 0;
+	for (const message of messages) {
+		if (message.role === "developer")
+			developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message) });
+		else afterIndex++;
+	}
+	return developers;
+}
+
+/** Every current mid-prefix developer row must be recorded in the ledger (see {@link planTurn}). */
+function midPrefixDevelopersMatch(messages: readonly Message[], ledger: Ledger): boolean {
+	const unmatched = (ledger.developers ?? []).filter(row => row.afterIndex < ledger.entries.length);
+	for (const row of ledgerDevelopers(messages).filter(row => row.afterIndex < ledger.entries.length)) {
+		const index = unmatched.findIndex(
+			candidate =>
+				candidate.afterIndex === row.afterIndex &&
+				(candidate.digest === row.digest ||
+					(candidate.parts !== undefined &&
+						matchesParts(row.parts, candidate.parts, { allowTextElision: true }) === 0)),
+		);
+		if (index === -1) return false;
+		unmatched.splice(index, 1);
+	}
+	return true;
+}
+
 /** Record `messages` as the transcript the live conversation now holds. Developer rows hold no entry (see {@link transcriptDigest}). */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.filter(message => message.role !== "developer").map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		parts:
-			message.role !== "toolResult" || message.content.some(part => part.type === "image")
-				? ledgerParts(message)
-				: undefined,
-		turnDigest:
-			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
-				? message.providerPayload.digest
-				: undefined,
-		toolResult:
-			message.role === "toolResult"
-				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
-				: undefined,
-	}));
+	return messages
+		.filter(message => message.role !== "developer")
+		.map(message => ({
+			digest: transcriptDigest([message]),
+			role: message.role,
+			parts:
+				message.role !== "toolResult" || message.content.some(part => part.type === "image")
+					? ledgerParts(message)
+					: undefined,
+			turnDigest:
+				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+					? message.providerPayload.digest
+					: undefined,
+			toolResult:
+				message.role === "toolResult"
+					? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+					: undefined,
+		}));
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
