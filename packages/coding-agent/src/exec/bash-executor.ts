@@ -863,10 +863,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// land on PATH; the caller's explicit `env` still wins, except for the output
 	// cap set below. Thread the caller's signal + timeout so an aborted /
 	// short-timeout call can't hang on a cold `.envrc` load before the abort
-	// listener is installed. The helper applies
-	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
-	// has no `.envrc` on the host. The rc snapshot is independent, so both load
-	// concurrently.
+	// listener is installed. The helper applies the configured shell `prefix`
+	// after any `unset -v` it prepends. A URL cwd has no `.envrc` on the host.
+	// The rc snapshot is independent, so both load concurrently.
 	const [snapshotPath, preflight] = await Promise.all([
 		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {

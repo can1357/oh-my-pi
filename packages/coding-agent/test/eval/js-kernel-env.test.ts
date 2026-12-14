@@ -36,12 +36,6 @@ describe("JS eval kernel env", () => {
 		expect(fs.existsSync(stubDir)).toBe(false);
 	});
 
-	it("drops an output cap inherited from a parent omp, so a cell's programs never read a stale one", () => {
-		const base = { PATH: "/x", OMP_OUTPUT_MAX_COLUMNS: "768" };
-		expect(jsKernelEnv(base, { compiled: false, which: () => null })).toEqual({ PATH: "/x" });
-		expect(base.OMP_OUTPUT_MAX_COLUMNS).toBe("768");
-	});
-
 	it.skipIf(!isWindows)("moves a Windows `Path` key to `PATH` so a Worker's Bun.$ searches the stub", () => {
 		using dir = TempDir.createSync("omp-bun-stub-");
 		const env = jsKernelEnv({ Path: "C:\\x" }, { compiled: true, stubDir: dir.join("stub"), which: () => null });

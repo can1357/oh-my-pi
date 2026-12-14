@@ -18,6 +18,7 @@ import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 import {
 	APP_NAME,
 	getActiveProfile,
@@ -72,6 +73,11 @@ import { captureProgramResumeToken, getProgramResumeToken } from "./utils/progra
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
 // subprocess, worker, or tool can inherit it.
 captureProgramResumeToken();
+
+// A parent omp's OMP_OUTPUT_MAX_COLUMNS is the parent's line cut, not this omp's. Drop it before
+// anything spawns, so no child (git hooks, MCP and LSP servers, eval kernels) reads a stale cap;
+// `executeBash` gives each command this omp's own value.
+unsetEnv(["OMP_OUTPUT_MAX_COLUMNS"]);
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
