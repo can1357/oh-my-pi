@@ -6,7 +6,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { SgrState, sgrParams } from "../ansi";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { visibleWidth } from "../width";
-import type { MathToken, Token, Tokens } from "./lexer";
+import { INLINE_TAGS, type InlineTagToken, type LocationToken, type MathToken, type Token, type Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
 import type { MarkdownStyles } from "./styles";
 
@@ -36,6 +36,8 @@ export interface InlineEnvironment {
 	readonly marks?: readonly TspSpan[];
 	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
 	readonly latex?: LatexOptions;
+	/** Inside a link's label: file:line chips draw as the text they were written as. */
+	readonly inLink?: boolean;
 }
 
 const ENTITY: Readonly<Record<string, string>> = {
@@ -167,11 +169,12 @@ function restoreStyle(ctx: InlineContext, sgr: SgrState): string {
 function renderLink(env: InlineEnvironment, ctx: InlineContext, token: Tokens.Link, sgr: SgrState): string {
 	const { styles } = env;
 	const href = token.href;
+	const labelEnv: InlineEnvironment = env.inLink ? env : { ...env, inLink: true };
 	if (env.extensionLink?.(href)) {
-		const label = styles.extensionLink(styles.underline(renderInline(env, token.tokens, ctx, sgr)));
+		const label = styles.extensionLink(styles.underline(renderInline(labelEnv, token.tokens, ctx, sgr)));
 		return extensionLinkMarker(href, label) + restoreStyle(ctx, sgr);
 	}
-	const label = styles.link(styles.underline(renderInline(env, token.tokens, ctx, sgr)));
+	const label = styles.link(styles.underline(renderInline(labelEnv, token.tokens, ctx, sgr)));
 	const target = env.linkTarget?.(href) ?? href;
 	const bare = token.text === href || href === `mailto:${token.text}`;
 	let out = env.hyperlinks ? osc8(target, label) : label;
@@ -340,6 +343,26 @@ export function renderInline(
 			case "math":
 				out += activeCtx().text(latexToUnicode((token as unknown as MathToken).text, env.latex));
 				break;
+			case "location": {
+				const location = token as unknown as LocationToken;
+				if (env.inLink) {
+					out += location.code
+						? styles.code(location.text) + restoreStyle(ctx, sgr)
+						: activeCtx().text(location.text);
+					break;
+				}
+				const glyph = styles.theme.symbols.symbol("icon.file");
+				const target = env.hyperlinks ? env.linkTarget?.(location.text) : undefined;
+				// A no-break space: the glyph wraps with the start of its label.
+				const chip = styles.code(glyph ? `${glyph}\u00a0${location.text}` : location.text);
+				out += (target === undefined ? chip : osc8(target, styles.underline(chip))) + restoreStyle(ctx, sgr);
+				break;
+			}
+			case "tag": {
+				const tag = INLINE_TAGS[(token as unknown as InlineTagToken).name]!;
+				out += styles.pill(tag.tone, ` ${tag.label} `) + restoreStyle(ctx, sgr);
+				break;
+			}
 			case "checkbox":
 				break;
 			case "ansi": {
