@@ -4,7 +4,7 @@
 
 ### Added
 
-- Command-backed providers can report tools they execute using `options.providerTools`.
+- Command-backed providers can report tools they execute using `options.providerTools` ([#22822](https://github.com/can1357/oh-my-pi/pull/22822) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Fixed
 

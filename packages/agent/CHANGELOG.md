@@ -4,7 +4,7 @@
 
 ### Added
 
-- Agent streams can show provider-executed tools and keep their results on follow-up turns without executing them locally.
+- Agent streams can show provider-executed tools and keep their results on follow-up turns without executing them locally ([#22822](https://github.com/can1357/oh-my-pi/pull/22822) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Fixed
 
