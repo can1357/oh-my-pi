@@ -662,7 +662,7 @@ async function resolveMnemopiProviderOptions(
 										sessionId,
 										maxTokens: opts?.maxTokens,
 										temperature: opts?.temperature,
-										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level), "request"),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
 									},

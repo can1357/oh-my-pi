@@ -671,7 +671,7 @@ function formatAdditionalContext(context: string[] | undefined): string {
 function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined): Effort | undefined {
 	if (level === ThinkingLevel.Off) return undefined;
 	const requested = level === undefined || level === ThinkingLevel.Inherit ? Effort.High : level;
-	return clampThinkingLevelForModel(model, requested);
+	return clampThinkingLevelForModel(model, requested, "request");
 }
 
 /** Effort for a native compaction request, which re-issues the live turn: the live turns' own where known. */

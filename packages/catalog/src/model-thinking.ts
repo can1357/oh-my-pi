@@ -63,7 +63,9 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
  *
  * An unserved level first follows `thinking.effortMap` when the map sends it to
  * a served tier that reaches the wire unchanged (a gateway answering `medium`
- * as `high`); otherwise it climbs down to the nearest lower tier.
+ * as `high`); otherwise it climbs down to the nearest lower tier. For a
+ * request, keep an advertised OpenAI alias key when clamping to its target
+ * would cause the encoder to map it again. Selectors only get listed tiers.
  *
  * Persistent is not a depth: when unavailable, use only a declared model
  * default. Non-reasoning models always resolve to `undefined`.
@@ -71,6 +73,7 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
 export function clampThinkingLevelForModel<TApi extends Api>(
 	model: ApiModel<TApi> | undefined,
 	requested: Effort | undefined,
+	purpose: "selection" | "request" = "selection",
 ): Effort | undefined {
 	if (!model) {
 		return requested;
@@ -91,13 +94,15 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 
 	const effortMap = model.thinking?.effortMap;
 	const aliased = effortMap?.[requested] as Effort | undefined;
-	if (
-		aliased !== undefined &&
-		aliased !== Effort.Persistent &&
-		levels.includes(aliased) &&
-		(effortMap![aliased] ?? aliased) === aliased
-	) {
-		return aliased;
+	if (aliased !== undefined && aliased !== Effort.Persistent && levels.includes(aliased)) {
+		if ((effortMap?.[aliased] ?? aliased) === aliased) return aliased;
+		if (
+			purpose === "request" &&
+			model.advertisedReasoning === "ladder" &&
+			(model.api === "openai-completions" || model.api === "openai-responses")
+		) {
+			return requested;
+		}
 	}
 
 	const requestedIndex = STANDARD_EFFORTS.indexOf(requested);
