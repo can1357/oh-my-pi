@@ -29,6 +29,7 @@ import {
 	createInteractiveModeContext,
 	createMcpManagerStub,
 	type McpManagerOverrides,
+	renderTranscript,
 } from "./helpers/interactive-mode-context";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 import type { InputInterceptor } from "../src/ui/shell";
@@ -452,5 +453,144 @@ describe("/mcp auth commands", () => {
 			restoreEnvValue("MCP_OAUTH_CLIENT_ID", original.id);
 			restoreEnvValue("MCP_OAUTH_CLIENT_SECRET", original.secret);
 		}
+	});
+
+	describe("dynamic client registration cache", () => {
+		const REGISTER_URL = "https://auth.example.com/register";
+
+		/**
+		 * DCR authorization server: each registration mints a new client; `redirect`
+		 * is the loopback URI the next login binds, so a test can drift the identity.
+		 */
+		function dcrServer(metadataUrl = AUTH_SERVER_METADATA) {
+			const server = {
+				redirect: "http://127.0.0.1:3000/callback",
+				registrations: [] as Record<string, unknown>[],
+				authorizeClientIds: [] as (string | null)[],
+				tokenRequests: [] as URLSearchParams[],
+			};
+			routeFetch({
+				[metadataUrl]: { ...ENDPOINTS, registration_endpoint: REGISTER_URL },
+				[REGISTER_URL]: init => {
+					server.registrations.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+					const n = server.registrations.length;
+					return Response.json(
+						{ client_id: `dcr-client-${n}`, client_secret: `dcr-secret-${n}` },
+						{ status: 201 },
+					);
+				},
+				[TOKEN_URL]: tokenEndpoint(server.tokenRequests),
+			});
+			vi.spyOn(oauthFlow.MCPOAuthFlow.prototype, "login").mockImplementation(async function (
+				this: oauthFlow.MCPOAuthFlow,
+			) {
+				const url = new URL((await this.generateAuthUrl("state", server.redirect)).url);
+				server.authorizeClientIds.push(url.searchParams.get("client_id"));
+				return await this.exchangeToken("authorization-code", "state", server.redirect);
+			});
+			return server;
+		}
+
+		test("reuses the stored registration while the client identity is unchanged", async () => {
+			const server = dcrServer();
+
+			await reauth();
+			await reauth();
+
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-1"]);
+			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([
+				"dcr-secret-1",
+				"dcr-secret-1",
+			]);
+			const stored = credentialFor(authStorage, EXPANDED_SERVER_URL);
+			expect(stored).toMatchObject({ clientId: "dcr-client-1", clientSecret: "dcr-secret-1" });
+			expect(stored?.registration?.endpoint).toBe(REGISTER_URL);
+		});
+
+		test("registers a fresh client when the registered identity drifts", async () => {
+			const server = dcrServer();
+
+			await reauth();
+			server.redirect = "http://127.0.0.1:4555/callback";
+			await reauth();
+			await reauth();
+
+			expect(server.registrations.map(body => body.redirect_uris)).toEqual([
+				["http://127.0.0.1:3000/callback"],
+				["http://127.0.0.1:4555/callback"],
+			]);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2", "dcr-client-2"]);
+			// The stale registration's secret never reaches the new client's exchange.
+			expect(server.tokenRequests[1]?.get("client_secret")).toBe("dcr-secret-2");
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({
+				clientId: "dcr-client-2",
+				clientSecret: "dcr-secret-2",
+			});
+		});
+
+		test("registers a fresh client when the stored client name no longer matches", async () => {
+			const server = dcrServer();
+			await reauth();
+			const stored = credentialFor(authStorage, EXPANDED_SERVER_URL)!;
+			const identity = JSON.parse(stored.registration?.identity ?? "{}") as Record<string, unknown>;
+			expect(identity.client_name).toBeString();
+			await authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				...stored,
+				registration: {
+					endpoint: REGISTER_URL,
+					identity: JSON.stringify({ ...identity, client_name: "previous-client-name" }),
+				},
+			} as oauthFlow.MCPStoredOAuthCredential);
+
+			await reauth();
+
+			expect(server.registrations).toHaveLength(2);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2"]);
+		});
+
+		test("does not pin a registered client echoed into the config file", async () => {
+			// An auth block makes reauth persist, echoing the client id into the file.
+			await writeEnvServer({
+				auth: { type: "oauth", credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL) },
+			});
+			const server = dcrServer();
+
+			await reauth();
+			expect((await savedServer()).auth?.clientId).toBe("dcr-client-1");
+			server.redirect = "http://127.0.0.1:4555/callback";
+			await reauth();
+
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2"]);
+			const saved = await savedServer();
+			expect(saved.auth?.clientId).toBe("dcr-client-2");
+			expect(JSON.stringify(saved)).not.toContain("dcr-secret");
+		});
+
+		test("re-registers a legacy stored client without a recorded identity when DCR is offered", async () => {
+			// Reauth itself must see the registration endpoint: the anonymous handshake
+			// succeeds and discovery reads the MCP host's metadata.
+			acceptConnect();
+			await authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				...freshTokens("old-access"),
+				tokenUrl: TOKEN_URL,
+				clientId: "legacy-client",
+				clientSecret: "legacy-secret",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+			const server = dcrServer(MCP_SERVER_METADATA);
+			const { controller, ctx, showError } = createController();
+
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("dcr-secret-1");
+			const shown = renderTranscript(ctx).join("\n");
+			expect(shown).toContain("no recorded client identity");
+			expect(shown).not.toContain("legacy-secret");
+		});
 	});
 });

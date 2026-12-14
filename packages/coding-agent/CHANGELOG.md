@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/mcp reauth` registers a fresh OAuth client when a stored dynamically registered client no longer matches what OMP would register (redirect URI, scope, client name, or registration endpoint), and reuses it while it still matches; stored clients from before this change are re-registered when the server offers registration
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

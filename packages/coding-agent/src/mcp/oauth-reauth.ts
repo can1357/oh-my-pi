@@ -33,6 +33,7 @@ import {
 	removeManagedMcpOAuthCredential,
 } from "./oauth-credentials";
 import {
+	type MCPOAuthCachedClient,
 	MCPOAuthClientIdRequiredError,
 	MCPOAuthFlow,
 	type MCPStoredOAuthCredential,
@@ -493,6 +494,8 @@ export interface McpOAuthFlowRunOptions extends McpOAuthFlowPresentation {
 	tokenUrl: string;
 	clientId: string;
 	clientSecret: string;
+	/** Stored dynamically registered client, reused only while its identity matches. */
+	cachedClient?: MCPOAuthCachedClient;
 	scopes: string;
 	serverUrl?: string;
 	registrationUrl?: string;
@@ -582,6 +585,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 				issuerUrl: opts.issuerUrl,
 				clientId: resolvedClientId,
 				clientSecret: resolvedClientSecret,
+				cachedClient: opts.cachedClient,
 				scopes: opts.scopes || undefined,
 				prompt: opts.prompt,
 				redirectUri: opts.redirectUri,
@@ -634,6 +638,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			authorizationUrl: flow.authorizationUrl,
 			scope: flow.grantedScope,
 			expiresInferred: flow.expiresInferred,
+			registration: flow.registration,
 		};
 
 		await opts.authStorage.credentials.set(credentialId, oauthCredential);
@@ -804,11 +809,28 @@ export async function reauthorizeMcpServer(
 	// DCR secrets are embedded in the stored credential and never echoed back
 	// into config files.
 	const runtimeAuth = currentAuth ? expandEnvVarsDeep(currentAuth) : undefined;
-	const configuredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
-	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
 	const existingCredential = lookupMcpOAuthCredentialForServer(authStorage, currentAuth, serverUrl)?.credential;
-	const persistedClientId = runtimeAuth?.clientId?.trim() || undefined;
 	const storedClientId = existingCredential?.clientId?.trim() || undefined;
+	// A dynamically registered client is a cache, not a pin: the flow reuses
+	// it only while the client metadata it would register still matches.
+	// Config echoes of that client id (written back below) are the same cache.
+	const cachedClient: MCPOAuthCachedClient | undefined =
+		storedClientId && existingCredential?.registration
+			? {
+					clientId: storedClientId,
+					clientSecret: existingCredential.clientSecret,
+					registration: existingCredential.registration,
+				}
+			: undefined;
+	const notCachedClient = (clientId: string | undefined): string | undefined =>
+		clientId && clientId === cachedClient?.clientId ? undefined : clientId;
+	const configuredClientId = notCachedClient(runtimeBaseConfig.oauth?.clientId?.trim() || undefined);
+	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
+	const persistedClientId = notCachedClient(runtimeAuth?.clientId?.trim() || undefined);
+	// A legacy row (client id, no recorded registration) cannot prove its
+	// client still matches; when the server offers registration, register anew.
+	const legacyStoredClientId = storedClientId && !cachedClient && oauth.registrationUrl ? storedClientId : undefined;
+	const reusableStoredClientId = cachedClient || legacyStoredClientId ? undefined : storedClientId;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
 	// authorization server explicitly offers it, while retaining configured
@@ -816,10 +838,10 @@ export async function reauthorizeMcpServer(
 	const flowClientId =
 		configuredClientId ??
 		persistedClientId ??
-		storedClientId ??
-		(oauth.registrationUrl ? undefined : discoveredClientId) ??
+		reusableStoredClientId ??
+		(oauth.registrationUrl || cachedClient ? undefined : discoveredClientId) ??
 		"";
-	const storedClientSecret = storedClientId === flowClientId ? existingCredential?.clientSecret : undefined;
+	const storedClientSecret = reusableStoredClientId === flowClientId ? existingCredential?.clientSecret : undefined;
 	const flowClientSecret =
 		(configuredClientId === flowClientId ? configuredClientSecret : undefined) ??
 		(persistedClientId === flowClientId ? runtimeAuth?.clientSecret : undefined) ??
@@ -833,6 +855,9 @@ export async function reauthorizeMcpServer(
 	const hasConfiguredOnlySecret = configuredClientId === undefined && configuredClientSecret !== undefined;
 
 	if (!opts.silent) opts.onReauthorizing?.();
+	if (legacyStoredClientId && !flowClientId) {
+		opts.onProgress?.("Stored OAuth client has no recorded client identity; registering a fresh client.");
+	}
 
 	const currentAuthResource = currentAuth?.resource ? expandEnvVarsDeep(currentAuth.resource) : undefined;
 	const oauthResource =
@@ -858,6 +883,7 @@ export async function reauthorizeMcpServer(
 		tokenUrl: oauth.tokenUrl,
 		clientId: flowClientId,
 		clientSecret: flowClientSecret,
+		cachedClient: flowClientId ? undefined : cachedClient,
 		scopes,
 		callbackPort: found.config.oauth?.callbackPort,
 		callbackPath: found.config.oauth?.callbackPath,
