@@ -26,6 +26,7 @@ import {
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
+import { computeOwnerWake } from "../../session/owner-wake";
 import { registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
@@ -247,6 +248,7 @@ function serveManager(
 			const job = manager.getJob(id);
 			if (job?.generation === generation) job.resultTail = tail;
 		},
+		ownerWake: (manager, registry, agentId) => computeOwnerWake(manager, registry, agentId),
 		onJobSettled: (manager, listener) =>
 			subscriptions.track(
 				threadId,
