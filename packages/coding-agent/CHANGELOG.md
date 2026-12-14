@@ -15,6 +15,7 @@
 - Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Subagents now edit one shared tree and leave building to the main agent, which builds and validates once per wave instead of every subagent building in its own checkout; the main agent acts on each finished result instead of waiting for the rest
 - A file a bash command or eval cell moves (`mv`, a rename) now shows as one `Move a → b` row instead of a delete of the old path and a write of the new one
+- Back-to-back `wait` calls that a background job's `notify` output woke now show as one wait card holding every reported line and the total time waited, instead of a wait and a "Background job output" notice per line
 
 ### Fixed
 
