@@ -62,10 +62,10 @@ function providerErrorFromSettledMessage(message: AssistantMessage): unknown {
  * immediately.
  */
 async function peekSettledProviderError(source: AsyncIterable<AssistantMessageEvent>): Promise<unknown> {
-	if (!hasFinalResult(source)) return undefined;
 	let resultPromise: Promise<AssistantMessage>;
 	try {
-		resultPromise = source.result();
+		if (!hasFinalResult(source)) return undefined;
+		resultPromise = Promise.resolve(source.result());
 	} catch (reason) {
 		return reason;
 	}

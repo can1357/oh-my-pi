@@ -149,6 +149,18 @@ function safeModelScopedLimit(error: unknown): boolean {
  * spent retry budget ({@link Flag.RetriesExhausted}), or `x-should-retry: false` on a transient
  * status. Usage limits stay with credential rotation, which sends a different request.
  */
+/**
+ * Whether a classified failure carries a provider retry veto: either its own
+ * spent retry budget or `x-should-retry: false` on a transient non-usage-limit
+ * status. Shared by normal and caller-aborted finalization paths.
+ */
+function deniesRetryForId(id: number, error: unknown, opts: FinalizeOptions): boolean {
+	return (
+		is(id, Flag.RetriesExhausted) ||
+		(is(id, Flag.Transient) && !is(id, Flag.UsageLimit) && headersDenyRetry(error, opts))
+	);
+}
+
 function providerDeniesRetry(
 	error: unknown,
 	opts: FinalizeOptions,
@@ -161,8 +173,7 @@ function providerDeniesRetry(
 	} catch {
 		return false;
 	}
-	if (is(providerId, Flag.RetriesExhausted)) return true;
-	return is(providerId, Flag.Transient) && !is(providerId, Flag.UsageLimit) && headersDenyRetry(error, opts);
+	return deniesRetryForId(providerId, error, opts);
 }
 
 /**
@@ -258,7 +269,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	// recovery walks the fallback chain instead (#22735). Usage limits stay with
 	// credential rotation, which sends a different request. A throwing headers
 	// accessor must not reject finalization: the stream still has to settle.
-	if (is(finalId, Flag.Transient) && !is(finalId, Flag.UsageLimit) && headersDenyRetry(error, opts)) {
+	if (!is(finalId, Flag.RetriesExhausted) && deniesRetryForId(finalId, error, opts)) {
 		finalId = addFlag(finalId, Flag.RetriesExhausted);
 	}
 	// A caller cancel can win the race against a failure the provider already ruled out
