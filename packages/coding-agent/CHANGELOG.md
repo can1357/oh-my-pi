@@ -295,6 +295,44 @@
 ### Removed
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
+- The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
+- The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
+- Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
+- Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
+- The mention picker (`^`, `@`) spans the full width like slash completion, with its scrollbar on the right edge and facts such as context and price aligned against it
+- `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.
+- Computer-use drawings scale to thousands of marks: `{op:"addMany", marks}` adds a batch in one call, canvases hold 16,384 marks, `strokeWidth: 0` draws fill-only shapes, and canvas errors name the limit or the valid ops.
+- On macOS, computer-use element clicks no longer hit whatever covers a control's center, and accessibility reads cope better with busy apps, huge tables and freshly opened Chromium/Electron windows.
+- On macOS, a background `el.click()` on a control scrolled out of view scrolls it into view once (when it offers scroll-into-view), checks it again and clicks it instead of refusing; accessibility reads stop at the call's remaining time instead of overrunning it.
+- Computer-use reads right after input to a window wait briefly for its UI to settle instead of showing the UI from before the input.
+- A computer-use window handle whose window closed now says the window is no longer listed and how to pick it again, instead of "no window matches"; an app filter that finds no window says whether the app is running without a window or not running at all.
+- When computer-use input fails in the background and then in the takeover fallback, the error gives both causes and says whether the takeover sent nothing, part of the input, or possibly all of it.
+- Computer-use refusals because you were using the app (`UserIntervened`), and background refusals the tool cannot fall back from, say what to do next instead of only that nothing was sent.
+- A computer-use `wait(predicate)` that times out names its optional `label`, poll count and elapsed time, and says the condition stayed false rather than implying the input failed.
+- Code inside `computer.run` that uses `computer` instead of `desktop` works instead of failing with `computer is not defined`.
+- Browser popup notices no longer suggest `computer.window(id)` in sessions where the computer helpers are unavailable.
+- `win.presentCanvas()` returns `{canvas, presented, durationMs}` instead of nothing, in JavaScript and Python.
+- An empty computer-use `find()` from a search cut short by a huge window now says the search was partial instead of implying the element is absent.
+- Computer-use key chords accept named punctuation such as `cmd+minus`, `equal`, `comma`, `period`, `slash` and `bracketleft` (main keyboard, never the keypad), and an unknown key name suggests close matches.
+- ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
+- The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
+- MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath`. `cd` doesn't change an MCP server's own directory, so pass absolute paths to reach local files from the shell's directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
+- Tool commands run in `bash` after `cd` no longer refuse fields whose names merely look like paths but whose type can't hold one, such as a numeric `max_per_file` ([#22656](https://github.com/can1357/oh-my-pi/issues/22656)).
+- `omp plugin doctor --fix` restores missing user-level marketplace links from the cache without deleting plugin settings ([#22873](https://github.com/can1357/oh-my-pi/pull/22873) by [@materemias](https://github.com/materemias)).
+- `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
+- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
+- `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
+- An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
+- Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
+- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
+- Hovering a background job under the working row shows its whole command
+- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
+### Changed
+
+- `omp` starts faster: the browser's accessibility audit now loads its `axe-core` engine on demand, so a launch no longer pays for it ([#16775](https://github.com/can1357/oh-my-pi/pull/16775) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.6.1] - 2026-12-14
 
@@ -318,8 +356,6 @@
 - Consecutive waits interrupted by background job output now appear in one card with all reported lines and the total wait time.
 - Long sessions fork faster through `/fork`, `--fork`, and Tern. Resuming long sessions in the terminal is also faster, especially on Windows.
 - The pull and merge request picker in `/review` and `/annotate code-review` now searches all open requests as you type, lets you load more results, and opens request numbers or pasted links directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
-- Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
-- `omp` starts faster: the browser's accessibility audit now loads its `axe-core` engine on demand, so a launch no longer pays for it ([#16775](https://github.com/can1357/oh-my-pi/pull/16775) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
