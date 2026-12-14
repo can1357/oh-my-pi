@@ -7,7 +7,11 @@ import {
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	getSupportedStandardEfforts,
+	mapEffortToAnthropicAdaptiveEffort,
+	minimumSupportedEffort,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -49,7 +53,6 @@ import type {
 	Context,
 	DeveloperMessage,
 	FetchImpl,
-	ImageContent,
 	Message,
 	Model,
 	ProviderInputTransformation,
@@ -69,12 +72,14 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import {
 	getHeaderCaseInsensitive,
 	isRecord,
 	normalizeSystemPrompts,
 	normalizeToolCallId,
+	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -169,7 +174,7 @@ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
 	injectedClientBaseUrl,
@@ -563,14 +568,14 @@ type AnthropicToolResultContent = string | AnthropicTextOrImageBlock[];
  * the attaching turn (`rejectUnsupportedMedia`); older turns keep their stub.
  */
 function convertContentBlocks(
-	content: (TextContent | ImageContent)[],
+	content: ReadonlyArray<UserContentBlock>,
 	options: { supportsImages: boolean; rejectUnsupportedMedia?: boolean },
 ): AnthropicToolResultContent {
 	const { supportsImages, rejectUnsupportedMedia = false } = options;
 	const blocks: AnthropicTextOrImageBlock[] = [];
 	let sawText = false;
 	let sawImage = false;
-	for (const block of content) {
+	for (const block of flattenFallbackMediaBlocks(content)) {
 		if (block.type === "text") {
 			const text = block.text.toWellFormed();
 			if (text.trim().length === 0) continue;
@@ -676,8 +681,8 @@ export type AnthropicClientOptionsArgs = {
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
 	/** Cached value the headers were built from (`null`: cache empty); `undefined` rereads it at dispatch. */
@@ -1784,7 +1789,7 @@ const streamAnthropicOnce = (
 						options?.sessionId ??
 						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
 						options?.promptCacheKey,
-					parentSessionId: options?.parentSessionId,
+					affinitySessionId: resolveCacheAffinitySessionId(options),
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 					rejectedBetas,
@@ -3159,7 +3164,7 @@ export interface GitHubCopilotAnthropicHeaderArgs {
 	/** Per-request Copilot headers (`buildCopilotDynamicHeaders`). */
 	dynamicHeaders?: Record<string, string>;
 	sessionId?: string;
-	parentSessionId?: string;
+	affinitySessionId?: string;
 	dropPromptCacheBetas?: boolean;
 }
 
@@ -3186,7 +3191,7 @@ export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicH
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId: args.sessionId,
-		parentSessionId: args.parentSessionId,
+		affinitySessionId: args.affinitySessionId,
 		compat: model.compat,
 	});
 	return headers;
@@ -3211,7 +3216,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		dropPromptCacheBetas = false,
 		rejectedBetas,
 		copilotCacheKey,
@@ -3265,7 +3270,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			headers,
 			dynamicHeaders,
 			sessionId,
-			parentSessionId,
+			affinitySessionId,
 			dropPromptCacheBetas,
 		});
 		return result(
@@ -3332,7 +3337,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		compat,
 	});
 
@@ -3840,11 +3845,12 @@ export function resolveAnthropicCompactionEffort(
 	const records = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
-	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
+	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
 	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
 	return (
-		model.thinking?.efforts?.findLast(effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce) ??
-		requested
+		getSupportedStandardEfforts(model).findLast(
+			effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce,
+		) ?? requested
 	);
 }
 
@@ -4177,9 +4183,8 @@ function buildParams(
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
 		: undefined;
 	// `minimizeEffort` lowers only an effort a per-message control can carry.
-	const lowestEffort = model.thinking?.efforts[0];
+	const lowestEffort = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	const minimizedEffort =
-		options?.minimizeEffort &&
 		outputConfigEffort !== undefined &&
 		lowestEffort !== undefined &&
 		model.compat.supportsPerMessageEffort === true &&

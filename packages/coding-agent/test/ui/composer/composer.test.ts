@@ -617,7 +617,7 @@ describe("btw mode chip", () => {
 	});
 });
 
-describe("pending model-switch compaction atom", () => {
+describe("pending compaction atom", () => {
 	const BACKSPACE = "\x7f";
 	const HOME = "\x01";
 
@@ -627,30 +627,42 @@ describe("pending model-switch compaction atom", () => {
 		return { line, chip, field };
 	};
 
-	test("draws the leading vibrate + `<80k` atom in terminal and native views without polluting draft text", () => {
-		const { composer } = make({ text: "hello" });
-		composer.setState({ pendingCompaction: { method: "spotlight", reason: "model-switch", targetTokens: 80_000 } });
-
-		// Draft text and submission payload stay untouched.
+	test.each([
+		{
+			method: "spotlight",
+			reason: "model-switch",
+			label: "🔦 Spotlight <80k",
+			title: "Spotlight to <80k tokens on send (model switch)",
+		},
+		{
+			method: "shake",
+			reason: "idle-timeout",
+			label: "🫨 Shake ❄️ <80k",
+			title: "Shake to <80k tokens on send (cold resume)",
+		},
+		{
+			method: "remote",
+			reason: undefined,
+			label: "☁️ Server compaction <80k",
+			title: "Server compaction to <80k tokens on send",
+		},
+	] as const)("shows queued $method without changing draft text", ({ method, reason, label, title }) => {
+		const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
+		const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
+		composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
 		expect(composer.text()).toBe("hello");
-		// Terminal draws the /shake vibrate glyph + budget, without exposing spotlight/shake in the label.
-		expect(rows(composer).some(line => line.includes("<80k hello") && !line.includes("spotlight"))).toBe(true);
+		expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
 
-		// Native mode shows the unified vibrate icon + `<80k` in accent tone, with method + reason in the tooltip.
 		setNativeRenderingForTest(true);
 		try {
 			const { chip, field } = modeLine(composer);
 			expect(chip?.props()).toMatchObject({
 				role: "omp.composer.mode",
 				tone: "accent",
-				title: "Spotlight compaction to <80k tokens on send (model switch) · ⌫ at start or click to cancel",
+				title: `${title} · ⌫ at start or click to cancel`,
 				actions: { click: "compaction.cancel" },
 			});
-			expect(chip?.children()[0]?.kind).toBe("icon");
-			expect(chip?.children()[0]?.props()).toMatchObject({ name: "vibrate" });
-			expect(chip?.children()[1]?.props()).toMatchObject({
-				spans: [{ s: "accent strong", t: "<80k" }],
-			});
+			expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent strong", t: label }] });
 			expect(field?.props()).not.toHaveProperty("prompt");
 		} finally {
 			setNativeRenderingForTest(false);

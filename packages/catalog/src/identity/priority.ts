@@ -15,6 +15,7 @@ const DEFAULT_MODEL_PROVIDER_ORDER = [
 	"xai-oauth",
 	"xai",
 	"mistral",
+	"coralbricks-subscription",
 	"deepseek",
 	"groq",
 

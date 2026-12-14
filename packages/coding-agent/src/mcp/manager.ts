@@ -41,9 +41,12 @@ import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
+import { MCPOAuthLoginRequiredError } from "./errors";
 import {
+	isMcpOAuthLoginRefreshRejected,
 	lookupMcpOAuthCredential,
 	type MCPOAuthCredentialLookup,
+	mcpOAuthRefreshBlocker,
 	refreshStoredManagedMcpOAuthCredential,
 } from "./oauth-credentials";
 import type { MCPStoredOAuthCredential } from "./oauth-flow";
@@ -467,6 +470,8 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	readonly #owner = Bun.randomUUIDv7();
 	#connections = new Map<string, HostedMCPConnection>();
+	/** Why each server last connected without credentials: its stored login could not authorize a request. */
+	#unusableLogins = new Map<string, MCPOAuthLoginRequiredError>();
 	/** Newest upstream status the host reported per server, from the first attach on. */
 	#runtimes = new Map<string, McpUpstreamStatus>();
 	/**
@@ -597,7 +602,15 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
+	/** A `connected` event for a server whose stored login was skipped carries why, for the user to log in again. */
+	#withLoginWarning(event: McpConnectionStatusEvent): McpConnectionStatusEvent {
+		if (event.type !== "connected" || event.warning) return event;
+		const unusable = this.#unusableLogins.get(event.serverName);
+		return unusable ? { ...event, warning: unusable.message } : event;
+	}
+
 	#emitConnectionStatus(event: McpConnectionStatusEvent): void {
+		event = this.#withLoginWarning(event);
 		if (event.type === "failed") this.#lastConnectErrors.set(event.serverName, event.error);
 		else if (event.type === "connected") this.#lastConnectErrors.delete(event.serverName);
 		if (event.type === "failed" && this.#startupServers.has(event.serverName)) {
@@ -1075,6 +1088,7 @@ export class MCPManager implements MCPManagerApi {
 		startup?: boolean,
 	): Promise<MCPLoadResult> {
 		const notify = (event: McpConnectionStatusEvent) => {
+			event = this.#withLoginWarning(event);
 			onStatus?.(event);
 			this.#emitConnectionStatus(event);
 		};
@@ -1142,7 +1156,7 @@ export class MCPManager implements MCPManagerApi {
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
 			const connectionPromise = (async () => {
-				const resolvedConfig = await this.#resolveAuthConfig(config, { signal: connectSignal });
+				const resolvedConfig = await this.#resolveConnectConfig(name, config, connectSignal);
 				return this.#connect(name, config, resolvedConfig, scope);
 			})().then(
 				async connection => {
@@ -2011,6 +2025,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#serverScopes.get(name)?.controller.abort();
 		this.#serverScopes.delete(name);
 		this.#runtimes.delete(name);
+		this.#unusableLogins.delete(name);
 		this.#callProvokedToolRefreshes.delete(name);
 		this.#scopedTools.delete(name);
 
@@ -2228,9 +2243,10 @@ export class MCPManager implements MCPManagerApi {
 		this.#ready.delete(name);
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		const link = connection.transport;
-		// The config may have gained or lost refreshable credentials since the link was wired (`/mcp reauth`).
-		link.onAuthError = this.#authRefreshHook(config);
-		const resolvedConfig = await this.#resolveAuthConfig(config, { signal });
+		const resolvedConfig = await this.#resolveConnectConfig(name, config, signal);
+		// The config may have gained or lost refreshable credentials since the link was wired (`/mcp reauth`, or a
+		// login another process stored, which only the poll in the resolution above makes visible).
+		link.onAuthError = this.#authRefreshHook(name, config);
 		const spec = buildServerSpec(resolvedConfig, this.cwd);
 		const elsewhere =
 			!link.connected ||
@@ -2288,6 +2304,25 @@ export class MCPManager implements MCPManagerApi {
 		return scope;
 	}
 
+	/**
+	 * Resolve `config` for a connect. A stored login that can no longer authorize a request does not stop the
+	 * connect: the server is tried without credentials, since it may serve anonymous requests, and the login's
+	 * failure is kept for the `connected` warning. A server that refuses the credential-less connect reaches the
+	 * auth-error hook, whose forced refresh reports the login as needing renewal.
+	 */
+	async #resolveConnectConfig(name: string, config: MCPServerConfig, signal: AbortSignal): Promise<MCPServerConfig> {
+		try {
+			const resolved = await this.#resolveAuthConfig(config, { signal });
+			this.#unusableLogins.delete(name);
+			return resolved;
+		} catch (error) {
+			if (!(error instanceof MCPOAuthLoginRequiredError)) throw error;
+			logger.warn("MCP OAuth login unusable; connecting without credentials", { path: `mcp:${name}`, error });
+			this.#unusableLogins.set(name, error);
+			return this.#resolveAuthConfig(config, { signal, oauth: false });
+		}
+	}
+
 	/** Connect `name` through the host as this manager: its instance, its roots, its notification handling. */
 	#connect(
 		name: string,
@@ -2311,7 +2346,7 @@ export class MCPManager implements MCPManagerApi {
 			},
 			onReattach: change => this.#linkReattached(name, change),
 			// From the first attach on: the era probe is where a stale token is refused first.
-			onAuthError: this.#authRefreshHook(config),
+			onAuthError: this.#authRefreshHook(name, config),
 		});
 	}
 
@@ -2378,7 +2413,7 @@ export class MCPManager implements MCPManagerApi {
 	): Promise<MCPServerConnection> {
 		// Opened before resolving credentials: a disconnect during that wait must abort this connect too.
 		const scope = this.#beginConnect(name);
-		const resolvedConfig = await this.#resolveAuthConfig(config, { signal: scope.signal });
+		const resolvedConfig = await this.#resolveConnectConfig(name, config, scope.signal);
 		const connection = await this.#connect(name, config, resolvedConfig, scope);
 
 		connection.config = config;
@@ -2724,12 +2759,20 @@ export class MCPManager implements MCPManagerApi {
 	 * again, and the link retries on the server those headers name. Undefined
 	 * for servers with neither, which keep the plain auth error.
 	 */
-	#authRefreshHook(config: MCPServerConfig): (() => Promise<Record<string, string> | null>) | undefined {
+	#authRefreshHook(name: string, config: MCPServerConfig): (() => Promise<Record<string, string> | null>) | undefined {
 		if (config.type !== "http" && config.type !== "sse") return undefined;
-		if (commandValues(config).length === 0 && !lookupMcpOAuthCredential(this.#authStorage, config)) return undefined;
+		// A skipped login keeps the hook even once its row is cleared, so a refusal reports the login as needing renewal.
+		if (
+			commandValues(config).length === 0 &&
+			!lookupMcpOAuthCredential(this.#authStorage, config) &&
+			!this.#unusableLogins.has(name)
+		) {
+			return undefined;
+		}
 		return async () => {
 			invalidateCommandValues(config);
 			const refreshed = await this.#resolveAuthConfig(config, { forceRefresh: true });
+			this.#unusableLogins.delete(name);
 			return refreshed.type === "http" || refreshed.type === "sse" ? (refreshed.headers ?? null) : null;
 		};
 	}
@@ -2738,6 +2781,7 @@ export class MCPManager implements MCPManagerApi {
 	 * Resolve OAuth credentials and shell commands in config.
 	 * `oauth: false` skips credential injection (reauth's unauthenticated probe);
 	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook).
+	 * @throws {MCPOAuthLoginRequiredError} when the server's stored login can no longer authorize a request.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
@@ -2747,54 +2791,76 @@ export class MCPManager implements MCPManagerApi {
 		let resolved: MCPServerConfig = { ...config };
 
 		const auth = config.auth;
+		const mayHoldOAuthLogin = config.type === "http" || config.type === "sse" || auth?.type === "oauth";
+		if (opts?.oauth !== false && mayHoldOAuthLogin && this.#authStorage) {
+			// The pool holds what this process last read; a login another process stored since shows only after a poll.
+			await this.#authStorage.credentials
+				.poll()
+				.catch(error => logger.debug("MCP credential poll failed", { error }));
+		}
 		const lookup: MCPOAuthCredentialLookup | undefined =
 			opts?.oauth !== false ? lookupMcpOAuthCredential(this.#authStorage, config) : undefined;
 		const authStorage = this.#authStorage;
+		let credential: MCPStoredOAuthCredential | undefined;
 		if (lookup && authStorage) {
 			const { credentialId } = lookup;
-			try {
-				let credential: MCPStoredOAuthCredential | undefined = lookup.credential;
-				// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
-				const refreshResult = await untilAborted(signal, () =>
-					refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
-						serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
-						auth,
-						forceRefresh: opts?.forceRefresh,
-						keepCredentialOnRefreshFailure: true,
-						onRefreshFailure: refreshError => {
-							logger.warn("MCP OAuth refresh failed, using existing token", {
-								credentialId,
-								error: refreshError,
-							});
-						},
-					}),
-				);
-				if (refreshResult.removed) {
-					logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
-				}
-				credential = refreshResult.credential;
-
-				if (credential) {
-					if (resolved.type === "http" || resolved.type === "sse") {
-						// Client-generated authorization wins over any configured header
-						// with the same case-insensitive name (Agent Plugins §7.2.1).
-						const headers = { ...resolved.headers };
-						setGeneratedHeader(headers, "Authorization", `Bearer ${credential.access}`);
-						resolved = { ...resolved, headers };
-					} else {
-						resolved = {
-							...resolved,
-							env: {
-								...resolved.env,
-								OAUTH_ACCESS_TOKEN: credential.access,
-							},
-						};
-					}
-				}
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				logger.warn("Failed to resolve OAuth credential", { credentialId, error });
+			// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
+			const refreshResult = await untilAborted(signal, () =>
+				refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
+					serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
+					auth,
+					forceRefresh: opts?.forceRefresh,
+					keepCredentialOnRefreshFailure: true,
+					onRefreshFailure: refreshError => {
+						logger.warn("MCP OAuth refresh failed, using existing token", {
+							credentialId,
+							error: refreshError,
+						});
+					},
+				}),
+			);
+			if (refreshResult.removed) {
+				logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
+				throw new MCPOAuthLoginRequiredError({ reason: "refresh_rejected" });
 			}
+			credential = refreshResult.credential;
+		}
+		if (credential) {
+			// Only a lifetime the token endpoint named is authoritative; a guessed or unrecorded one keeps the token sent.
+			const blocker =
+				credential.expires <= Date.now() && credential.expiresInferred === false
+					? mcpOAuthRefreshBlocker(credential, auth)
+					: undefined;
+			if (blocker) {
+				throw new MCPOAuthLoginRequiredError({
+					reason: "expired_without_refresh",
+					expires: credential.expires,
+					missing: blocker,
+				});
+			}
+			if (resolved.type === "http" || resolved.type === "sse") {
+				// Client-generated authorization wins over any configured header
+				// with the same case-insensitive name (Agent Plugins §7.2.1).
+				const headers = { ...resolved.headers };
+				setGeneratedHeader(headers, "Authorization", `Bearer ${credential.access}`);
+				resolved = { ...resolved, headers };
+			} else {
+				resolved = {
+					...resolved,
+					env: {
+						...resolved.env,
+						OAUTH_ACCESS_TOKEN: credential.access,
+					},
+				};
+			}
+		} else if (
+			opts?.oauth !== false &&
+			authStorage &&
+			(await untilAborted(signal, () => isMcpOAuthLoginRefreshRejected(authStorage, config, signal)))
+		) {
+			// No usable login, but the last one was refused on refresh (by this process on an earlier attempt, or by
+			// another process while this one waited on it): a new login is due, not an anonymous connect.
+			throw new MCPOAuthLoginRequiredError({ reason: "refresh_rejected" });
 		}
 
 		if (resolved.type !== "http" && resolved.type !== "sse") {

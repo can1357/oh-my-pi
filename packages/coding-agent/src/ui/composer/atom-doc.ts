@@ -5,6 +5,7 @@ import {
 	type RichTextAtom,
 	type RichTextPart,
 } from "@oh-my-pi/pi-wire";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { type AtomSymbols, formatAtomChip, shiftImageAtoms, stripAtomRefs } from "../../atoms";
 import type { DraftImage } from "./attachments";
 
@@ -20,6 +21,7 @@ export function joinClipboard(left: ComposerClipboard, right: ComposerClipboard,
 	};
 }
 type VisionAtom = Extract<RichTextAtom, { type: "image" | "video" }>;
+type AudioAtom = Extract<RichTextAtom, { type: "audio" }>;
 
 export interface PositionedAtom {
 	readonly id: number;
@@ -28,10 +30,11 @@ export interface PositionedAtom {
 	readonly data: RichTextAtom;
 	readonly label: string;
 	readonly image?: DraftImage;
+	readonly audio?: AudioContent;
 }
 
 export type PositionedAttachment = PositionedAtom & {
-	readonly data: VisionAtom | Extract<RichTextAtom, { type: "paste" }>;
+	readonly data: VisionAtom | AudioAtom | Extract<RichTextAtom, { type: "paste" }>;
 };
 
 interface MarkdownRange {
@@ -57,6 +60,7 @@ export class AtomDocument {
 		rich: RichText,
 		symbols?: AtomSymbols,
 		images?: readonly (DraftImage | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
 	): AtomDocument {
 		if (typeof rich === "string") return new AtomDocument(rich);
 		let text = "";
@@ -67,6 +71,7 @@ export class AtomDocument {
 			else if (isRichTextAtom(part)) {
 				const label = formatAtomChip(part, symbols).label;
 				const image = part.type === "image" || part.type === "video" ? images?.[part.n - 1] : undefined;
+				const audio = part.type === "audio" ? audios?.[part.n - 1] : undefined;
 				atoms.push({
 					id: ++nextAtomId,
 					from: text.length,
@@ -74,6 +79,7 @@ export class AtomDocument {
 					data: part,
 					label,
 					...(image ? { image } : {}),
+					...(audio ? { audio } : {}),
 				});
 				text += label;
 			} else if (part.data) {
@@ -123,8 +129,9 @@ export class AtomDocument {
 		rich: RichText,
 		symbols?: AtomSymbols,
 		images?: readonly (DraftImage | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
 	): { document: AtomDocument; cursor: number } {
-		return this.insertDocument(from, to, AtomDocument.fromRichText(rich, symbols, images));
+		return this.insertDocument(from, to, AtomDocument.fromRichText(rich, symbols, images, audios));
 	}
 
 	insertDocument(from: number, to: number, insert: AtomDocument): { document: AtomDocument; cursor: number } {
@@ -268,4 +275,8 @@ export class AtomDocument {
 
 export function isVisionAtom(atom: RichTextAtom): atom is VisionAtom {
 	return atom.type === "image" || atom.type === "video";
+}
+
+export function isAudioAtom(atom: RichTextAtom): atom is AudioAtom {
+	return atom.type === "audio";
 }

@@ -47,6 +47,7 @@ export * from "./tool-interceptor";
 export * from "./tool-state";
 export * from "./tts";
 export * from "./vibe";
+export * from "./video-read";
 export * from "./wait";
 export type { VibeToolDetails } from "./details/vibe";
 export * from "./write";

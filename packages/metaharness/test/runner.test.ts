@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -205,5 +205,34 @@ describe("resume", () => {
 		]);
 		// No explicit filters → no -f flags: harbor's own default applies.
 		expect(buildResumeArgs(parseArgs(["--resume", "j"]), "/jobs/j")).toEqual(["job", "resume", "-p", "/jobs/j"]);
+	});
+});
+
+describe("harbor telemetry", () => {
+	let savedTelemetry: string | undefined;
+
+	beforeEach(() => {
+		savedTelemetry = process.env.HARBOR_TELEMETRY;
+	});
+
+	afterEach(() => {
+		if (savedTelemetry === undefined) delete process.env.HARBOR_TELEMETRY;
+		else process.env.HARBOR_TELEMETRY = savedTelemetry;
+	});
+
+	it("defaults telemetry off for a managed agent when unset", () => {
+		delete process.env.HARBOR_TELEMETRY;
+		expect(buildHarborEnv(parse(), "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("0");
+	});
+
+	it("defaults blank telemetry off before the unmanaged-agent early return", () => {
+		process.env.HARBOR_TELEMETRY = " \t ";
+		const cfg = parse("--agent", "nop");
+		expect(buildHarborEnv(cfg, "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("0");
+	});
+
+	it("keeps a non-blank caller telemetry value", () => {
+		process.env.HARBOR_TELEMETRY = "1";
+		expect(buildHarborEnv(parse(), "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("1");
 	});
 });

@@ -45,6 +45,17 @@ function getLastAssistantMessage(messages: ReadonlyArray<MaybeAssistantMessage>)
 	return null;
 }
 
+/**
+ * Output tokens per second over `durationMs`: the one throughput formula for the status line, RPC
+ * stats and usage rows. Null without output or below {@link MIN_DURATION_MS} (a cached or instant
+ * response, whose rate means nothing).
+ */
+export function outputRate(outputTokens: number, durationMs: number | undefined): number | null {
+	if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+	if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < MIN_DURATION_MS) return null;
+	return (outputTokens * 1000) / durationMs;
+}
+
 export function calculateTokensPerSecond(
 	messages: ReadonlyArray<MaybeAssistantMessage>,
 	isStreaming: boolean,
@@ -52,23 +63,13 @@ export function calculateTokensPerSecond(
 ): number | null {
 	const assistant = getLastAssistantMessage(messages);
 	if (!assistant) return null;
-
-	const outputTokens = assistant.usage.output;
-	if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
-
-	const resolvedDurationMs =
+	const durationMs =
 		typeof assistant.duration === "number" && Number.isFinite(assistant.duration) && assistant.duration > 0
 			? assistant.duration
 			: isStreaming
 				? nowMs - assistant.timestamp
-				: null;
-
-	if (resolvedDurationMs === null || resolvedDurationMs < MIN_DURATION_MS) return null;
-
-	const tokensPerSecond = (outputTokens * 1000) / resolvedDurationMs;
-	if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return null;
-
-	return tokensPerSecond;
+				: undefined;
+	return outputRate(assistant.usage.output, durationMs);
 }
 
 /**

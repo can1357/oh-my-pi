@@ -3,7 +3,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
@@ -582,7 +582,13 @@ export function isReplayTurnBoundary(msg: Message): boolean {
 	if (msg.role === "assistant" || msg.role === "toolResult") return false;
 	if (hasAnthropicMessageControls(msg)) return true;
 	if (typeof msg.content === "string") return msg.content.trim().length > 0;
-	return msg.content.some(block => (block.type === "text" && block.text.trim().length > 0) || block.type === "image");
+	return msg.content.some(
+		block =>
+			(block.type === "text" && block.text.trim().length > 0) ||
+			block.type === "image" ||
+			block.type === "audio" ||
+			block.type === "video",
+	);
 }
 
 function getLatestSurvivingAssistantIndex(
@@ -654,21 +660,33 @@ export function dropsForeignReasoningPayload(
 	return !isSameModelTurn(turn, model);
 }
 
-/**
- * Targets that have proven they read unsigned foreign thinking when replayed
- * natively. This is a semantic-carry allowlist only: OpenAI-compatible
- * `reasoning_content` schema requirements and llama.cpp cache-prefix replay are
- * handled by their encoders and MUST NOT make foreign thinking look meaningful.
- */
-function targetReadsForeignThinking(model: Model, compat: Model["compat"]): boolean {
-	if (compat === undefined) return false;
-	if (model.api === "anthropic-messages") {
-		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking === true;
+/** Filler the chat encoder may use on tool turns with no readable reasoning. Exact-replay hosts reject it. */
+export function toolReasoningPlaceholder(compat: ResolvedOpenAISharedCompat): string | undefined {
+	if (!compat.requiresReasoningContentForToolCalls || !compat.allowsSyntheticReasoningContentForToolCalls) {
+		return undefined;
 	}
-	if (model.api !== "openai-completions") return false;
-	if (!("thinkingFormat" in compat)) return false;
-	if (compat.requiresThinkingAsText) return false;
-	return model.reasoning && compat.thinkingFormat === "zai";
+	switch (compat.thinkingFormat) {
+		case "openai":
+		case "openrouter":
+		case "zai":
+			return ".";
+		default:
+			return undefined;
+	}
+}
+
+/** Which turns can replay another model's readable thinking without its wire signature. */
+function foreignThinkingReplay(model: Model, compat: Model["compat"]): "all" | "tools" | "none" {
+	if (compat === undefined) return "none";
+	if (model.api === "anthropic-messages") {
+		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking ? "all" : "none";
+	}
+	if (model.api !== "openai-completions" || !model.reasoning || !("thinkingFormat" in compat)) return "none";
+	if (compat.requiresThinkingAsText) return "none";
+	if (compat.thinkingFormat === "zai") return "all";
+	// Repeated synthetic dots can teach the model to emit just a dot. Fill only
+	// those required slots; other turns still need the visible-text fallback.
+	return toolReasoningPlaceholder(compat) && !compat.filterReasoningHistory ? "tools" : "none";
 }
 
 /**
@@ -709,7 +727,7 @@ export function completionsSendsOwnThinking(
  *   chat fallback shares the tool-call flag.
  * - Devin sends every turn's thinking in the prompt's `thinking` field.
  * Anthropic-format targets that accept unsigned thinking already read it via
- * `targetReadsForeignThinking`; Bedrock and Google reject or ignore unsigned
+ * `foreignThinkingReplay`; Bedrock and Google reject or ignore unsigned
  * reasoning, and Codex hosts no portable family.
  */
 function targetReplaysPlaintextReasoning(model: Model, compat: Model["compat"]): boolean {
@@ -1111,6 +1129,7 @@ export function transformMessages<TApi extends Api>(
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
 	const stripsForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const foreignReplay = foreignThinkingReplay(model, targetCompat);
 	// Inline <think> spans need the same omission policy as structured reasoning.
 	const splitsInbandThinking = stripsForeignReasoning || preferredDialect(model.id) === "anthropic";
 	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
@@ -1253,10 +1272,12 @@ export function transformMessages<TApi extends Api>(
 			// Latest abandoned turns are exempt because Anthropic requires thinking blocks
 			// from its most recent response to remain byte-for-byte unmodified.
 			const invalidStopReason = assistantMsg.stopReason === "aborted" || assistantMsg.stopReason === "error";
-			const abandonedToolUse =
-				!invalidStopReason &&
-				assistantMsg.stopReason !== "toolUse" &&
-				assistantMsg.content.some(b => b.type === "toolCall");
+			const mayHaveAbandonedCalls = !invalidStopReason && assistantMsg.stopReason !== "toolUse";
+			const fillToolReasoning = foreignReplay === "tools" && !stripsForeignReasoning && !isSameModel;
+			const hasToolCalls =
+				(mayHaveAbandonedCalls || fillToolReasoning) && assistantMsg.content.some(b => b.type === "toolCall");
+			const abandonedToolUse = mayHaveAbandonedCalls && hasToolCalls;
+			const replayForeignThinking = foreignReplay === "all" || (fillToolReasoning && hasToolCalls);
 			const lastBlockIndex = assistantMsg.content.length - 1;
 
 			const anthropicVisibleThinkingSurvivesReplay = (
@@ -1393,14 +1414,7 @@ export function transformMessages<TApi extends Api>(
 					) {
 						return sanitized.narration ? { type: "text" as const, text: sanitized.thinking } : [];
 					}
-					// Cross-model + cross-API: preserve native thinking only for
-					// targets proven to read unsigned foreign reasoning (Z.AI-format
-					// OpenAI-compatible targets, plus Anthropic-compatible
-					// `replayUnsignedThinking`). Tool-call schema requirements and
-					// llama.cpp cache-prefix replay are orthogonal encoder concerns;
-					// keeping inert foreign CoT native for those flags loses the
-					// canonical visible-text fallback without adding model context.
-					if (targetReadsForeignThinking(model, targetCompat)) {
+					if (replayForeignThinking) {
 						return sanitized.thinkingSignature ? { ...sanitized, thinkingSignature: undefined } : sanitized;
 					}
 					// Same model from another host: keep the full trace natively, minus

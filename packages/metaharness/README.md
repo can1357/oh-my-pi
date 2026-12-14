@@ -26,6 +26,14 @@ bun run serve --port 4700
    host-side.
 3. **Harbor owns trials.** The runner/serve layer polls each trial's
    `result.json` for progress, spend, and outcomes.
+4. Harbor sends usage telemetry to PostHog by default
+   ([usage stats](https://harborframework.com/docs/usage-stats)); the runner sets
+   `HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value.
+   Set it yourself when you run Harbor by hand:
+
+   ```bash
+   HARBOR_TELEMETRY=0 harbor run ...
+   ```
 
 ## Server
 

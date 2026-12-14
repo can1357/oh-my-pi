@@ -169,7 +169,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 
 ### Selecting other nodes
 
-- New leaf becomes the selected node, extended through the recorded tool results of the assistant tool-call batch it sits in, so the branch never ends on tool calls that were already answered
+- New leaf becomes the selected node, extended through the batch's recorded tool results on the active branch (up to the active leaf), or through the newest recorded results when off the active branch, without crossing reset, compaction, or branch-summary boundaries
 - Editor is not prefilled
 
 ### Selecting current leaf
