@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.6.1] - 2026-12-14
+
 ### Fixed
 
 - Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.

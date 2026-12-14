@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.6.1] - 2026-12-14
+
 ### Fixed
 
 - Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).

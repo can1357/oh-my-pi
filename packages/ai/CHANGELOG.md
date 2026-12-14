@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.6.1] - 2026-12-14
+
 ### Fixed
 
 - Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).

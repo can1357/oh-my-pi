@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.6.1] - 2026-12-14
+
 ### Added
 
 - Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
