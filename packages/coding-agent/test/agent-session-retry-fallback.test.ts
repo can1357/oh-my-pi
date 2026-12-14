@@ -3882,7 +3882,7 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && formatModelStringWithRouting(session.model)).toBe("openrouter/z-ai/glm-tiered@cerebras");
 	});
 
-	it("updates the active model when the running catalog's hourly refresh re-describes it", async () => {
+	it("updates the active model when the running catalog's periodic refresh re-describes it", async () => {
 		const gateway = "https://gateway.example/v1";
 		const configPath = path.join(h.tempDir.path(), "gateway-models.json");
 		// Built from parts so the repository's secret scan does not read the fixture as a credential.
@@ -3906,8 +3906,8 @@ describe("AgentSession retry fallback", () => {
 			// Every refresh, not only the first one the session waits for at startup.
 			for (const next of [120_000, 100_000]) {
 				contextLength = next;
-				// The wait arms after the hour passes: fake time would fire its own deadline too.
-				vi.advanceTimersByTime(60 * 60 * 1000);
+				// The wait arms after the period passes: fake time would fire its own deadline too.
+				vi.advanceTimersByTime(30 * 60 * 1000);
 				await nextSessionEvent(session, "model_changed");
 				expect(session.model?.contextWindow).toBe(next);
 			}
@@ -3916,7 +3916,7 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
-	it("follows a vendor-protocol entry's hourly refresh: a new model is listed and the active model's window changes", async () => {
+	it("follows a vendor-protocol entry's periodic refresh: a new model is listed and the active model's window changes", async () => {
 		const gateway = "https://gateway.example/teams/claude";
 		const configPath = path.join(h.tempDir.path(), "vendor-protocol-models.json");
 		// Built from parts so the repository's secret scan does not read the fixture as a credential.
@@ -3947,8 +3947,8 @@ describe("AgentSession retry fallback", () => {
 			expect(session.model?.contextWindow).toBe(150_000);
 
 			rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
-			// The wait arms after the hour passes: fake time would fire its own deadline too.
-			vi.advanceTimersByTime(60 * 60 * 1000);
+			// The wait arms after the period passes: fake time would fire its own deadline too.
+			vi.advanceTimersByTime(30 * 60 * 1000);
 			await nextSessionEvent(session, "model_changed");
 			expect(session.model?.contextWindow).toBe(120_000);
 			expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
@@ -3979,7 +3979,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.model?.thinking?.defaultLevel).toBe(Effort.Low);
 
 			reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
-			vi.advanceTimersByTime(60 * 60 * 1000);
+			vi.advanceTimersByTime(30 * 60 * 1000);
 			await nextSessionEvent(session, "model_changed");
 			expect(session.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
 		} finally {

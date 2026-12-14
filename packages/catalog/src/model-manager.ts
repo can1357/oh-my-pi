@@ -81,6 +81,13 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 */
 	retainedRowsAuthoritative?: boolean;
 	/**
+	 * When true, an authoritative list (`dynamicModelsAuthoritative`) prunes
+	 * static rows of every kind it does not name, not only chat rows: the
+	 * endpoint's list is the authority for every kind it serves. Set for an
+	 * endpoint whose list is the provider's whole roster.
+	 */
+	dynamicKindsAuthoritative?: boolean;
+	/**
 	 * When true, a static row's display name wins over the cached or live row
 	 * for the same id, so a model keeps one name before and after discovery.
 	 * Set from the provider's `keep-bundled-names` catalog entry.
@@ -478,9 +485,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
-			? retainModelIds(mergedModels, dynamicModels)
+			? retainModelIds(mergedModels, dynamicModels, options.dynamicKindsAuthoritative)
 			: retainedRoster
-				? retainModelIds(mergedModels, usableCachedModels)
+				? retainModelIds(mergedModels, usableCachedModels, options.dynamicKindsAuthoritative)
 				: mergedModels,
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
@@ -558,7 +565,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				mergeAuthority,
 			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
-				retainsLatestRoster ? retainModelIds(mergedFallbackModels, latestUsableCacheModels) : mergedFallbackModels,
+				retainsLatestRoster
+					? retainModelIds(mergedFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
+					: mergedFallbackModels,
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
@@ -750,10 +759,11 @@ async function mergeCachedModels<TApi extends Api>(
 function retainModelIds<TApi extends Api>(
 	models: readonly Model<TApi>[],
 	retainedModels: readonly Model<TApi>[],
+	allKinds = false,
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+	return models.filter(model => (!allKinds && modelKind(model) !== "chat") || retainedIds.has(model.id));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;

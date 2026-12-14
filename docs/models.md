@@ -550,14 +550,19 @@ the discovered rows, so explicit user configuration remains effective.
 ### A built-in provider at another endpoint
 
 A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
-mirror) takes that endpoint's model list as its chat roster, and the endpoint's description of
-each listed model over the catalog's:
+mirror) takes that endpoint's model list as its roster, and the endpoint's description of each
+listed model over the catalog's:
 
-- When the endpoint's model list answers, its chat ids are what the provider offers. A catalog
-  model the endpoint did not list is not offered: `omp models` does not list it, and no role,
-  picker or fallback selects it. An id the catalog does not know is offered. Models declared
-  under the provider's `models` are always offered. Rows of other kinds (embeddings, images,
-  speech) stay.
+- When the endpoint's model list answers, its ids are what the provider offers, of every kind
+  (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
+  serves. A catalog model the endpoint did not list is not offered: `omp models` does not list it,
+  and no role, picker or fallback selects it. An id the catalog does not know is offered; when its
+  row names one output (`embeddings`, `image`, `speech` or `transcription`, in `output`,
+  `output_modalities` or `architecture.output_modalities`) and the provider runs that kind, it is
+  offered as that kind. Models declared under the provider's `models` are always offered. omp
+  offers only models it can run: a listed Gemini id the catalog lacks is offered when its native
+  row lists `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent`
+  embedding) needs a catalog row or a runner before it is offered.
 - An unlisted catalog model still resolves by its exact selector, so a person can still name it
   and a saved session still resumes on it; the endpoint answers the request.
 - For a listed model, each field below that the endpoint gives wins over the catalog; a field it
@@ -578,8 +583,8 @@ each listed model over the catalog's:
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
   the last list it gave.
-- A running session asks the endpoint again one hour after each online refresh, and updates the
-  active model in place when its description changed. The cached list is fresh for one hour.
+- A running session asks the endpoint again 30 minutes after each online refresh, and updates the
+  active model in place when its description changed. The cached list is fresh for 30 minutes.
 - Changing the provider's `baseUrl` or key at runtime drops the old endpoint's list at once; the
   catalog is offered until the new endpoint answers.
 
@@ -596,7 +601,7 @@ that address. It lists from that protocol's own model list API (Anthropic's
 `GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
 `GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
 each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
-fresh for one hour, and a running session asks the endpoint again one hour after each online
+fresh for 30 minutes, and a running session asks the endpoint again 30 minutes after each online
 refresh and updates the active model in place, as for a built-in provider at another endpoint:
 
 ```yaml

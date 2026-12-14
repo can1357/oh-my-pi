@@ -16,7 +16,7 @@ import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModelSlice, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
 	resolveModelCacheProviderId,
@@ -379,17 +379,113 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("anthropic", "claude-opus-4-5")).toBeDefined();
 		});
 
-		test("offers an id the catalog lacks, and keeps the rows of other kinds", async () => {
-			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
-			const registry = newRegistry(listing({ [GATEWAY]: ["gpt-not-in-any-catalog-4172"] }));
-			await registry.refreshProvider("openai", "online");
-			expect(offered(registry, "openai")).toEqual(["gpt-not-in-any-catalog-4172"]);
-			// A chat model list does not speak for embedding, image or speech rows.
-			const otherKinds = registry
-				.getAvailable("all")
-				.filter(model => model.provider === "openai" && modelKind(model) !== "chat")
-				.map(model => model.id);
-			expect(otherKinds).toContain("text-embedding-3-small");
+		describe("offers only the models its endpoint lists, of every kind", () => {
+			/** The ids of `kind` the provider offers. */
+			const offeredOfKind = (registry: ModelRegistry, providerId: string, kind: ModelKind) =>
+				registry
+					.getAvailable(kind)
+					.filter(model => model.provider === providerId)
+					.map(model => model.id)
+					.sort();
+			/** The bundled rows of `kind`; the endpoint lists the first of them when there are two or more. */
+			const catalogRows = (providerId: string, kind: ModelKind) => {
+				const ids = getBundledModelSlice(providerId as Parameters<typeof getBundledModelSlice>[0])
+					.filter(model => modelKind(model) === kind)
+					.map(model => model.id);
+				return { ids, listed: ids.length > 1 ? ids.slice(0, 1) : [] };
+			};
+
+			for (const kind of ["embedding", "image", "stt", "judge"] as const) {
+				test(`OpenAI ${kind} rows`, async () => {
+					const { ids, listed } = catalogRows("openai", kind);
+					// At least one catalog row of this kind goes unlisted.
+					expect(ids.length).toBeGreaterThan(listed.length);
+					writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+					const registry = newRegistry(listing({ [GATEWAY]: ["gpt-not-in-any-catalog-4172", ...listed] }));
+					await registry.refreshProvider("openai", "online");
+					expect(offeredOfKind(registry, "openai", kind)).toEqual(listed);
+					// A listed model the catalog lacks is offered too.
+					expect(offeredOfKind(registry, "openai", "chat")).toEqual(["gpt-not-in-any-catalog-4172"]);
+				});
+			}
+
+			test("Google image rows, from its native list", async () => {
+				const {
+					ids,
+					listed: [listed],
+				} = catalogRows("google", "image");
+				expect(ids.length).toBeGreaterThan(1);
+				const methods = ["generateContent"];
+				writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}/models*`]: {
+							models: [
+								{ name: "models/gemini-2.5-pro", supportedGenerationMethods: methods },
+								{ name: `models/${listed}`, supportedGenerationMethods: methods },
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("google", "online");
+				expect(offeredOfKind(registry, "google", "image")).toEqual([listed]);
+				expect(offeredOfKind(registry, "google", "chat")).toEqual(["gemini-2.5-pro"]);
+			});
+
+			test("a listed id the catalog lacks takes the kind its row advertises", async () => {
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}*`]: {
+							data: [
+								{ id: "gpt-5" },
+								{ id: "text-embedding-gateway-4172", architecture: { output_modalities: ["embeddings"] } },
+								// An id that reads as a chat model but advertises an image output.
+								{ id: "gpt-gateway-image-4172", architecture: { output_modalities: ["image"] } },
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("openai", "online");
+				expect(offeredOfKind(registry, "openai", "embedding")).toEqual(["text-embedding-gateway-4172"]);
+				expect(offeredOfKind(registry, "openai", "image")).toEqual(["gpt-gateway-image-4172"]);
+				expect(offeredOfKind(registry, "openai", "chat")).toEqual(["gpt-5"]);
+			});
+
+			test("a listed Google catalog model that does not generate content stays offered", async () => {
+				const [judge] = catalogRows("google", "judge").ids;
+				writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}/models*`]: {
+							models: [
+								{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+								{ name: `models/${judge}`, supportedGenerationMethods: ["decide"] },
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("google", "online");
+				expect(offeredOfKind(registry, "google", "judge")).toEqual([judge]);
+				expect(offeredOfKind(registry, "google", "chat")).toEqual(["gemini-2.5-pro"]);
+			});
+
+			test("a roster cached before every kind followed the endpoint is not read", async () => {
+				// A list stored under the earlier rules kept unlisted catalog rows of other kinds.
+				const legacyNamespace = `${resolveModelCacheProviderId("openai", { baseUrl: GATEWAY })}:endpoint-v1:${Bun.hash(`gateway-key\u0000${GATEWAY}`).toString(36)}`;
+				const legacy = ["gpt-5", "text-embedding-3-small"].map(id => ({
+					...getBundledModel("openai", id as never)!,
+					baseUrl: GATEWAY,
+				}));
+				cacheModels(legacyNamespace, legacy as Model[]);
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				// Until the endpoint answers, the catalog is offered, as on a first start.
+				const registry = newRegistry(offline);
+				expect(offeredOfKind(registry, "openai", "chat")).toContain("gpt-4.1");
+			});
 		});
 
 		test("does not offer an authored seed its endpoint did not list", async () => {
@@ -765,8 +861,8 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 		});
 
-		test("a running registry follows its endpoint's list and descriptions one hour after a refresh", async () => {
-			const HOUR = 60 * 60 * 1000;
+		test("a running registry follows its endpoint's list and descriptions thirty minutes after a refresh", async () => {
+			const PERIOD = 30 * 60 * 1000;
 			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
 			let rows: Json[] = [{ id: "claude-sonnet-4-5" }];
 			const fetch = routes({
@@ -780,7 +876,7 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 
 				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }, { id: "claude-opus-4-5" }];
-				vi.advanceTimersByTime(HOUR - 1);
+				vi.advanceTimersByTime(PERIOD - 1);
 				await registry.awaitBackgroundRefresh();
 				expect(fetch.to(GATEWAY).length).toBe(1);
 
@@ -791,6 +887,24 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(150_000);
 			} finally {
 				vi.useRealTimers();
+			}
+		});
+
+		test("a restart past thirty minutes asks the endpoint again rather than trusting its cached list", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const fetch = listing({ [GATEWAY]: ["claude-sonnet-4-5"] });
+			const startedAt = Date.now();
+			try {
+				setSystemTime(new Date(startedAt));
+				await newRegistry(fetch).refreshProvider("anthropic", "online");
+				setSystemTime(new Date(startedAt + 29 * 60 * 1000));
+				await newRegistry(fetch).refreshProvider("anthropic", "online-if-uncached");
+				expect(fetch.to(GATEWAY).length).toBe(1);
+				setSystemTime(new Date(startedAt + 31 * 60 * 1000));
+				await newRegistry(fetch).refreshProvider("anthropic", "online-if-uncached");
+				expect(fetch.to(GATEWAY).length).toBe(2);
+			} finally {
+				setSystemTime();
 			}
 		});
 	});
@@ -889,7 +1003,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("capped", "gpt-5")?.maxTokens).toBe(1_000);
 		});
 
-		test("a vendor-protocol entry's cached list is asked again after one hour, not two", async () => {
+		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {
 			writeRawModelsJson({
 				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
 			});
@@ -898,13 +1012,35 @@ describe("ModelRegistry runtime discovery", () => {
 			try {
 				setSystemTime(new Date(startedAt));
 				await newRegistry(fetch).refreshProvider("claude-team", "online");
-				setSystemTime(new Date(startedAt + 61 * 60 * 1000));
-				// A restart past the hour asks the endpoint again rather than trusting the cache.
+				setSystemTime(new Date(startedAt + 29 * 60 * 1000));
+				await newRegistry(fetch).refreshProvider("claude-team", "online-if-uncached");
+				expect(fetch.to(`${ROOT}/claude/v1/models`).length).toBe(1);
+				setSystemTime(new Date(startedAt + 31 * 60 * 1000));
+				// A restart past the period asks the endpoint again rather than trusting the cache.
 				await newRegistry(fetch).refreshProvider("claude-team", "online-if-uncached");
 				expect(fetch.to(`${ROOT}/claude/v1/models`).length).toBe(2);
 			} finally {
 				setSystemTime();
 			}
+		});
+
+		test("a vendor-protocol entry offers only what its endpoint lists, of every kind", async () => {
+			writeRawModelsJson({
+				"team-openai": { api: "openai-responses", baseUrl: `${ROOT}/openai/v1`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/openai/v1/models`]: { data: [{ id: "gpt-5" }, { id: "gpt-gateway-only-4172" }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("team-openai", "online");
+			// No catalog row of any kind the endpoint did not list, and a listed id the catalog lacks.
+			expect(
+				registry
+					.getAvailable("all")
+					.filter(model => model.provider === "team-openai")
+					.map(model => model.id)
+					.sort(),
+			).toEqual(["gpt-5", "gpt-gateway-only-4172"]);
 		});
 
 		test("entries that declare models or discovery do not change", async () => {

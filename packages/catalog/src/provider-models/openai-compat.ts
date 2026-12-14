@@ -76,6 +76,7 @@ import {
 	withAdvertisedEfforts,
 	withEndpointDescription,
 } from "./advertised-reasoning";
+import { advertisedOutputKind } from "./advertised-task";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -724,10 +725,28 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	}
 	const mapRow = options.mapModel;
 	if (config?.redirected) {
-		// A redirected endpoint's own description of a row outranks what the mapper took from the catalog.
+		// A redirected endpoint's list is its roster of every kind: a row that names
+		// a task this provider runs (its KDL `kind-apis`) is kept past the chat id
+		// filter and takes that kind and runner API, and the endpoint's own
+		// description of a row outranks what the mapper took from the catalog.
+		const kindApis = providerEntries()[providerId]?.kindApis;
+		const advertisedTask = (entry: OpenAICompatibleModelRecord) => {
+			const kind = advertisedOutputKind(entry);
+			const taskApi = kind && kindApis?.[kind];
+			return taskApi ? { kind, api: taskApi } : undefined;
+		};
+		const filterRow = options.filterModel;
+		if (filterRow) {
+			options.filterModel = (entry, model) => filterRow(entry, model) || advertisedTask(entry) !== undefined;
+		}
 		options.mapModel = (entry, defaults, context) => {
 			const row = mapRow ? mapRow(entry, defaults, context) : defaults;
-			return row && withEndpointDescription(entry, row);
+			if (!row) return row;
+			const task = advertisedTask(entry);
+			if (!task) return withEndpointDescription(entry, row);
+			const { thinking: _thinking, ...untasked } = row;
+			const tasked = { ...untasked, ...task, reasoning: false, supportsTools: false } as ModelSpec<TApi>;
+			return withEndpointDescription(entry, tasked);
 		};
 	}
 	const fetchModels = () =>

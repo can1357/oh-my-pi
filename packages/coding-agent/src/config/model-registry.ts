@@ -359,6 +359,7 @@ function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 		options.dynamicReasoningAuthoritative,
 		options.dynamicCostAuthoritative,
 		options.retainedRowsAuthoritative,
+		options.dynamicKindsAuthoritative,
 		options.keepStaticNames,
 		options.dropCachedModelIdsOnStaticMismatch,
 		options.restorableHeaderFallback && Bun.hash(JSON.stringify(options.restorableHeaderFallback)).toString(36),
@@ -529,7 +530,7 @@ const STANDARD_MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
  * How long a redirected endpoint's model list stands: its cache lifetime, and
  * the period at which a running registry asks the endpoint again.
  */
-const ENDPOINT_ROSTER_CACHE_TTL_MS = 60 * 60 * 1000;
+const ENDPOINT_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 
 /**
  * Records `state` on `row` under `key`. Non-enumerable: object spreads that
@@ -2732,7 +2733,9 @@ export class ModelRegistry {
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
 	 * endpoint and its configured key, as a pi-native gateway's does, and never
-	 * answers for the vendor or for another endpoint.
+	 * answers for the vendor or for another endpoint. `v2`: a stored list holds
+	 * only what the endpoint listed, of every kind; a `v1` list kept unlisted
+	 * catalog rows of other kinds and is not read.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
 		const config = this.#providerOverrides.get(providerId);
@@ -2740,7 +2743,7 @@ export class ModelRegistry {
 			.trim()
 			.replace(/\/+$/, "");
 		const apiKey = this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ?? config?.apiKey ?? "";
-		return `${namespace}:endpoint-v1:${Bun.hash(`${apiKey}\u0000${baseUrl}`).toString(36)}`;
+		return `${namespace}:endpoint-v2:${Bun.hash(`${apiKey}\u0000${baseUrl}`).toString(36)}`;
 	}
 
 	/**
@@ -2761,10 +2764,11 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Chat ids offered by a provider that takes its roster from its endpoint: the
-	 * ids its endpoint listed in the discovery pass or fresh cache that made it
-	 * authoritative, plus every model that models config or an extension declares
-	 * for it. Undefined while no such answer stands, so the catalog is offered.
+	 * Ids offered by a provider that takes its roster from its endpoint, of every
+	 * kind: the ids its endpoint listed in the discovery pass or fresh cache that
+	 * made it authoritative, plus every model that models config or an extension
+	 * declares for it. Undefined while no such answer stands, so the catalog is
+	 * offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -2781,8 +2785,9 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Keeps the rows of `kind` that are offered, dropping chat rows an endpoint
-	 * roster does not hold; undefined when it would keep every row. Build it after
+	 * Keeps the rows of `kind` that are offered, dropping rows of any kind that
+	 * an endpoint roster does not hold: the endpoint's list is the authority for
+	 * every kind it serves. Undefined when it would keep every row. Build it after
 	 * the composition it filters, which loads the cached rosters it reads.
 	 */
 	#createAvailabilityFilter(kind: ModelKind | "all"): ((model: Model<Api>) => boolean) | undefined {
@@ -2799,7 +2804,7 @@ export class ModelRegistry {
 			const rowKind = modelKind(model);
 			if (kind !== "all" && rowKind !== kind) return false;
 			const roster = rosters.get(model.provider);
-			return roster === undefined || rowKind !== "chat" || roster.has(model.id);
+			return roster === undefined || roster.has(model.id);
 		};
 	}
 
@@ -4091,7 +4096,7 @@ export class ModelRegistry {
 		forceLocalProbe: boolean,
 	): Promise<ConfiguredModelDiscoveryResult> {
 		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
-		// A vendor-protocol entry's list stands for one hour, as a redirected built-in provider's does.
+		// A vendor-protocol entry's list stands as long as a redirected built-in provider's does.
 		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS;
 		const cached = readModelCache<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
@@ -4501,6 +4506,7 @@ export class ModelRegistry {
 			dynamicInputAuthoritative: true,
 			dynamicReasoningAuthoritative: true,
 			retainedRowsAuthoritative: true,
+			dynamicKindsAuthoritative: true,
 			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
 		};
 	}

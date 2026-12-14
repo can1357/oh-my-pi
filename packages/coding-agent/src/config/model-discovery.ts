@@ -36,6 +36,11 @@ import {
 	withEndpointDescription,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
+	type AdvertisedOutputKind,
+	advertisedOutputKind,
+	collectModalities,
+} from "@oh-my-pi/pi-catalog/provider-models/advertised-task";
+import {
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
@@ -1023,18 +1028,6 @@ export async function discoverLmStudioModelRuntimeMetadata(
 	}
 }
 
-/** Lowercased modality names collected from every shape an OpenAI-compatible row may use. */
-function collectModalities(values: readonly unknown[]): Set<string> {
-	const modalities = new Set<string>();
-	for (const value of values) {
-		if (!Array.isArray(value)) continue;
-		for (const entry of value) {
-			if (typeof entry === "string") modalities.add(entry.toLowerCase());
-		}
-	}
-	return modalities;
-}
-
 /**
  * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
  * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
@@ -1059,54 +1052,28 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	return modalities.has("image") ? ["text", "image"] : ["text"];
 }
 
+/** The runner API each advertised task runs on, at the OpenAI-compatible root the list came from. */
+const OPENAI_COMPATIBLE_TASK_APIS = {
+	embedding: "openai-embeddings",
+	image: "openai-images",
+	tts: "openai-speech",
+	stt: "openai-transcriptions",
+} as const satisfies Record<AdvertisedOutputKind, Api>;
+
 /**
- * Map an explicit non-chat output modality onto the runner kind and API that
- * serves it, on the same OpenAI-compatible root the provider already serves
- * its model list from. Only a sole output that names its task is routed:
- * `embeddings` (`/embeddings`), `image` (`/images/generations`), and
- * OpenRouter's `speech` (`/audio/speech`) and `transcription`
- * (`/audio/transcriptions`). Outputs come from the row's arrays or
- * OpenRouter's `architecture.modality` summary (`text->speech`).
- *
- * Anything else stays chat. Rows that also emit `text` are ordinary
- * (multimodal) chat models, and an `audio` or `video` output alone cannot
- * distinguish a TTS SKU from a music generator, or a chat response from a
- * video-job API: Poe lists TTS voices, music generators and `gpt-audio` alike
- * as `text->audio` and serves them all on `/chat/completions`. Text from audio
- * input reads the same for a transcriber and an audio-understanding chat model.
- * OpenRouter's `decisions` output is left alone too: it names a task but not
- * the wire (OpenRouter's own `/decisions` takes the System One body, OpenAI's
- * Decisions API another). A row that declares nothing keeps the provider's
- * chat API.
+ * Map an explicit non-chat output modality ({@link advertisedOutputKind}) onto
+ * the runner kind and API that serves it, on the same OpenAI-compatible root
+ * the provider already serves its model list from: `/embeddings`,
+ * `/images/generations`, `/audio/speech` and `/audio/transcriptions`. A row
+ * that names no such task keeps the provider's chat API.
  */
 function extractOpenAIModelsListOutputTask(item: {
 	output?: unknown;
 	output_modalities?: unknown;
 	architecture?: unknown;
 }): { kind: KindApiKind; api: Api } | undefined {
-	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
-	const summary = typeof architecture?.modality === "string" ? architecture.modality.split("->") : [];
-	const output = collectModalities([
-		item.output,
-		item.output_modalities,
-		architecture?.output_modalities,
-		summary.length === 2 ? summary[1].split("+") : undefined,
-	]);
-	if (output.size !== 1) return undefined;
-	const [modality] = output;
-	switch (modality) {
-		case "embedding":
-		case "embeddings":
-			return { kind: "embedding", api: "openai-embeddings" };
-		case "image":
-			return { kind: "image", api: "openai-images" };
-		case "speech":
-			return { kind: "tts", api: "openai-speech" };
-		case "transcription":
-			return { kind: "stt", api: "openai-transcriptions" };
-		default:
-			return undefined;
-	}
+	const kind = advertisedOutputKind(item);
+	return kind && { kind, api: OPENAI_COMPATIBLE_TASK_APIS[kind] };
 }
 /**
  * Discovery reads a `/v1/models` row's own reasoning ladder unless the provider
