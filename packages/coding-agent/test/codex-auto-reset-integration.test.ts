@@ -263,28 +263,48 @@ describe("Z.AI opportunity-claim consent", () => {
 		};
 	}
 
-	function zaiStatus(): ResetCreditAccountStatus {
+	/** The account's live listing, with one banked 5-hour offer when `bankedExpiresInMs` is given. */
+	function zaiStatus(bankedExpiresInMs?: number): ResetCreditAccountStatus {
+		const expiresAtMs = bankedExpiresInMs === undefined ? undefined : Date.now() + bankedExpiresInMs;
+		const credits: ResetCreditAccountStatus["credits"] =
+			expiresAtMs === undefined
+				? []
+				: [
+						{
+							id: `five_hour:${expiresAtMs}`,
+							status: "available",
+							usable: true,
+							remainingCount: 1,
+							expiresAt: new Date(expiresAtMs).toISOString(),
+							clears: ["zai:tokens:5h"],
+						},
+					];
 		return {
 			provider: "zai",
 			credentialId: 1,
 			accountId: ZAI_ACCOUNT_ID,
 			email: EMAIL,
 			active: true,
-			availableCount: 0,
-			credits: [],
+			availableCount: credits.length,
+			credits,
 		};
 	}
 
-	function buildZaiSession(options: { autoRedeem: "unset" | "yes"; acpForm?: boolean }) {
+	function buildZaiSession(options: { autoRedeem: "unset" | "yes"; acpForm?: boolean; bankedExpiresInMs?: number }) {
 		const model = getTestModel("zai");
 		authStorage.keys.setRuntime("zai", "test-key");
 		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ZAI_ACCOUNT_ID, email: EMAIL });
 		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [zaiReport()]);
-		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [zaiStatus()]);
+		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [zaiStatus(options.bankedExpiresInMs)]);
 		const claimed: ResetCreditTarget[] = [];
 		vi.spyOn(authStorage.resets, "claimOpportunity").mockImplementation(async request => {
 			claimed.push(request.target);
 			return { ok: true, granted: true, code: "granted" };
+		});
+		const redeemed: ResetCreditTarget[] = [];
+		vi.spyOn(authStorage.resets, "redeem").mockImplementation(async request => {
+			redeemed.push(request.target);
+			return { ok: true, code: "reset", provider: "zai", email: EMAIL, creditId: request.target.creditId };
 		});
 
 		const mock = createMockModel();
@@ -329,7 +349,7 @@ describe("Z.AI opportunity-claim consent", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, claimed, notices };
+		return { session, claimed, redeemed, notices };
 	}
 
 	it("never claims an opportunity headlessly while auto-claim is unset", async () => {
@@ -342,6 +362,38 @@ describe("Z.AI opportunity-claim consent", () => {
 		expect(claimed).toEqual([]);
 		expect(notices).toContainEqual(expect.stringContaining("auto-claim is unset and no prompt UI is available"));
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+	});
+
+	it.each([4 * MINUTE, 90 * MINUTE])(
+		"never spends a banked Z.AI reset expiring in %i ms without a prompt UI while auto-claim is unset",
+		async bankedExpiresInMs => {
+			const { session, claimed, redeemed, notices } = buildZaiSession({ autoRedeem: "unset", bankedExpiresInMs });
+			mockSchedulerWaitWithClock();
+
+			await session.prompt("trigger a zai usage limit");
+			await session.waitForIdle();
+
+			expect(redeemed).toEqual([]);
+			expect(claimed).toEqual([]);
+			expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+		},
+	);
+
+	it("spends a banked Z.AI reset without prompting when auto-claim is yes", async () => {
+		const { session, redeemed } = buildZaiSession({ autoRedeem: "yes", bankedExpiresInMs: 4 * MINUTE });
+		mockSchedulerWaitWithClock();
+
+		await session.prompt("trigger a zai usage limit");
+		await session.waitForIdle();
+
+		expect(redeemed).toEqual([
+			expect.objectContaining({
+				provider: "zai",
+				credentialId: 1,
+				creditId: expect.stringMatching(/^five_hour:\d+$/),
+			}),
+		]);
 	});
 
 	it("claims opportunities without prompting when auto-claim is yes", async () => {

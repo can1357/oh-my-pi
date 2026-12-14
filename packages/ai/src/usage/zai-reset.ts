@@ -383,8 +383,9 @@ export function zaiResetStatusToInventory(status: ZaiResetStatus, nowMs: number)
 }
 
 /**
- * The offer `/usage reset` spends on a Z.AI account. Z.AI spends exactly the
- * offer a target names, so name the available one that expires first.
+ * The offer `/usage reset` names for a Z.AI account: the available one that
+ * expires first. The spend request itself names only its reset type, so the
+ * server picks the offer within that type.
  */
 export function zaiResetUsageCredit<T extends UsageResetCreditDetail>(
 	credits: readonly T[],

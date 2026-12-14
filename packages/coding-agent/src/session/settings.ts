@@ -1804,13 +1804,13 @@ export const cfgZaiResetsAutoRedeem = register({
 		group: "Services",
 		label: "Z.AI Auto-Claim Coding-Plan Resets",
 		description:
-			"Claim Z.AI coding-plan reset opportunities automatically and spend granted resets before they expire: when the token window they clear is meaningfully used, when a turn is blocked by an exhausted window, or in the last 5 minutes before expiry. unset asks before the first claim and the first spend (with no prompt UI, it claims nothing and spends only a reset expiring within 5 minutes), yes claims and spends without prompting, and no disables both claiming and spending.",
+			"Claim Z.AI coding-plan reset opportunities automatically and spend granted resets before they expire: when the token window they clear is meaningfully used, when a turn is blocked by an exhausted window, or in the last 5 minutes before expiry. unset asks before the first claim and the first spend and, with no prompt UI, claims and spends nothing; yes claims and spends without prompting; no disables both claiming and spending.",
 		options: [
 			{
 				value: "unset",
 				label: "Unset",
 				description:
-					"Ask before claiming the first opportunity and spending the first Z.AI reset. With no prompt UI, claim nothing and spend only a reset expiring within 5 minutes.",
+					"Ask before claiming the first opportunity and spending the first Z.AI reset. With no prompt UI, claim and spend nothing.",
 			},
 			{
 				value: "yes",
