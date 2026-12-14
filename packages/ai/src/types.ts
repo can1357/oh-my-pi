@@ -745,6 +745,12 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
+	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
+	 * `configuration_update` effort baselines) are read from here, never written.
+	 */
+	parentProviderSessionState?: Map<string, ProviderSessionState>;
+	/**
 	 * Plan OpenAI `configuration_update` effort against a copy of this
 	 * session's controls: the request replays the conversation's recorded
 	 * updates, so it shares the turn's cached prefix, and its own effort never

@@ -2,9 +2,31 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
+- Fixed resuming a session in Tern uploading images Tern already holds.
+- Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
+### Added
+
+- Markdown replies now render rich blocks: `:::note`/`:::tip`/`:::warning` and other callouts (also written as GitHub `> [!WARNING] Title` alerts), `:::details` and `<details>` folds shown expanded, `:::tabs` shown as labelled panels in order, `:::columns` side by side when the terminal is wide enough, and `[INFERENCE]` drawn as a badge.
+- Markdown replies render `:::steps` as a numbered checklist with ✓/✗/○ status, `:::stats` as a row of before → after tiles with the percent change, `:::tree` with box connectors, and `:::cards` as boxes two per row on wide terminals.
+- File locations such as `src/foo.ts:42` in replies are drawn as file chips and link to the file when it exists.
+- ```` ```diff ```` blocks color added, removed and hunk lines and show the changed file's path in the code frame.
+
+### Changed
+
+- Markdown headings from level 3 to 6 no longer show `###` marks; each level gets its own style instead.
+
+## [19.6.0] - 2026-12-12
+
 ### Changed
 
 - Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
+### Fixed
+
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
 
 ## [19.5.1] - 2026-12-11
 

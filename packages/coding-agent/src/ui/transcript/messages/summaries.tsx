@@ -9,11 +9,12 @@
  * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch` / `omp.task.context`
  * (`src/ui/styles/messages/summary.ts`).
  */
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import { computed, type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { compactionLabel } from "../../../session/compaction/labels";
+import { compactionLabel, compactionSummaryLabel } from "../../../session/compaction/labels";
 import { cardExpansion } from "../expansion";
 import { Notice } from "./notices";
 
@@ -58,12 +59,13 @@ export interface CompactionSummary {
 	readonly tokensBefore: number;
 	readonly tokensAfter?: number;
 	readonly method?: string;
+	readonly idle?: IdleCompactionInfo;
 	readonly warning?: string;
 	readonly images?: readonly unknown[];
 }
 
 function compactionDetail(message: CompactionSummary, frames: number): string {
-	const name = compactionLabel(message.method, "done");
+	const name = compactionSummaryLabel(message);
 	const before = message.tokensBefore.toLocaleString();
 	const after = message.tokensAfter?.toLocaleString();
 	const tokenLine =
@@ -90,7 +92,7 @@ export function CompactionSummaryBlock(props: {
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const message = props.message;
-	const name = computed(() => compactionLabel(message.method, "done", currentTheme().symbols));
+	const name = computed(() => compactionSummaryLabel(message, currentTheme().symbols));
 	const amounts =
 		message.tokensAfter !== undefined && message.tokensBefore > 0
 			? { before: formatNumber(message.tokensBefore), after: formatNumber(message.tokensAfter) }

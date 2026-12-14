@@ -97,10 +97,11 @@ describe("terminal identity", () => {
 
 	it("uses the attached tmux client's identity when the pane says tmux", () => {
 		const env = { TMUX: "/tmp/t,1,0", TERM_PROGRAM: "tmux", COLORTERM: "truecolor" };
-		expect(detectTerminalId(env, ["WezTerm", "tmux-256color"])).toBe("wezterm");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
-		expect(detectTerminalId(env, [])).toBe("trueColor");
+		const id = (tmuxClientNames: readonly string[]) => detectTerminalId(env, { tmuxClientNames });
+		expect(id(["WezTerm", "tmux-256color"])).toBe("wezterm");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
+		expect(id([])).toBe("trueColor");
 	});
 
 	it("matches Paradev's two-cell xterm.js jamo width even though Paradev drops TERM_PROGRAM", () => {
