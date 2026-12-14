@@ -578,7 +578,7 @@ export const cfgTuiThinkingFaint = register({
 		group: "Display",
 		label: "Faint Thinking Text",
 		description:
-			"Opt-in: render thinking prose faint (SGR 2) on dark themes, so it stays distinguishable from the answer text whatever the terminal's default foreground is. ANSI terminal rendering only (hidden on the native Tern view) and needs a terminal that honours SGR 2 (faint). Blockquotes and fenced code inside a thinking trace keep their own styling.",
+			"Opt-in: render thinking prose faint (SGR 2) on dark themes, so it stays distinguishable from the answer text whatever the terminal's default foreground is. ANSI terminal rendering only (hidden on the native Tern view) and needs a terminal that honours SGR 2 (faint). Blockquotes and fenced code inside a thinking trace keep their own styling. Applies to the main interactive session; the Agent Hub transcript viewer and the transcript turn picker keep the default styling.",
 		condition: "ansiTerminal",
 	},
 });
