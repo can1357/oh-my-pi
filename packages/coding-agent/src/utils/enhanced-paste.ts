@@ -6,7 +6,7 @@ const OSC_TERMINATOR_ST = "\x1b\\";
 const OSC_TERMINATOR_BEL = "\x07";
 const PASTE_EVENT_NAME_BASE64 = Buffer.from("Paste event", "utf8").toString("base64");
 
-/** Silence that abandons a read. Every reply packet restarts it. */
+/** Silence that abandons a read. */
 export const PASTE_READ_TIMEOUT_MS = 10_000;
 export const MAX_QUEUED_PASTES = 4;
 
