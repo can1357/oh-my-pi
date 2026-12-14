@@ -41,6 +41,21 @@ describe("legacy shim compaction helpers", () => {
 			firstKeptEntryIndex: 0,
 			isSplitTurn: false,
 		});
+		entries.push({
+			type: "custom_message",
+			id: "receipt",
+			parentId: "beta",
+			timestamp: new Date(2000).toISOString(),
+			customType: "async-result",
+			attribution: "agent",
+			display: true,
+			content: "Job finished",
+		});
+		expect(findCutPoint(entries, 0, entries.length, 1)).toEqual({
+			firstKeptEntryIndex: 2,
+			isSplitTurn: true,
+			turnStartIndex: 1,
+		});
 	});
 });
 

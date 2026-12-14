@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Soft compaction keeps background job results with the request that started the turn ([#22869](https://github.com/can1357/oh-my-pi/pull/22869) by [@iFwu](https://github.com/iFwu)).
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
@@ -246,6 +247,7 @@
 ### Removed
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 
 ## [19.6.1] - 2026-12-14
 

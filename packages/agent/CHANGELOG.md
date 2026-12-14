@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#22869](https://github.com/can1357/oh-my-pi/pull/22869) by [@iFwu](https://github.com/iFwu)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -17,9 +21,6 @@
 
 - Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
 - Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
-### Fixed
-
-- Soft compaction keeps background results with the request that started the turn and rejects blank history or turn summaries ([#22869](https://github.com/can1357/oh-my-pi/pull/22869) by [@iFwu](https://github.com/iFwu)).
 
 ## [19.6.1] - 2026-12-14
 
