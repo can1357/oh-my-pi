@@ -303,6 +303,7 @@ import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
+import { retireYieldReservationOwners, settleYield } from "../tools/yield";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -5334,6 +5335,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 		}
+		// Bridged calls (Cursor) never reach `afterToolCall`, and an aborted call may skip it; the end event
+		// fires once per call and carries the final `isError`. Settling is idempotent per call, so running it
+		// here and in `afterToolCall` is harmless.
+		if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			settleYield(this.getToolByName("yield"), event.toolCallId, event.isError === true);
+		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
 			if (!alreadyTerminated) {
@@ -5830,6 +5837,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			// Call ids are unique within one run only. The loop emits agent_start before it requests or
+			// dispatches anything, so no call of this run holds a reservation yet.
+			retireYieldReservationOwners(this.getToolByName("yield"));
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
@@ -7036,6 +7046,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
+		// ctx.isError is final here (after `tool_result` hooks): a flipped yield was not delivered.
+		if (ctx.toolCall.name === "yield") {
+			settleYield(this.getToolByName("yield"), ctx.toolCall.id, ctx.isError);
+		}
 		if (
 			this.#isTerminalYieldToolResult({
 				toolName: ctx.toolCall.name,

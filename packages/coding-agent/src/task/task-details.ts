@@ -186,6 +186,8 @@ export interface YieldItem {
 	type?: string | string[];
 	/** True when an incremental workpool yield completed every item in its batch. */
 	complete?: boolean;
+	/** True when a forced-final workpool yield was accepted but the pool is not complete: the run stays open until every key is submitted. */
+	batchOpen?: boolean;
 	/**
 	 * Set by the in-tool yield validator when it exhausted its retry budget and
 	 * accepted schema-invalid data anyway. The executor preserves that override

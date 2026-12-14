@@ -43,6 +43,7 @@ describe("endsRunOnYield", () => {
 		["an incremental section", { type: ["notes"] }, false, false],
 		["an incremental section once the last reminder pinned the yield", { type: ["notes"] }, true, true],
 		["an incremental section that completes a workpool batch", { type: ["review#2"], complete: true }, false, true],
+		["a forced-final section with a later yield still to land", { type: ["notes"], batchOpen: true }, true, false],
 		["an aborted incremental section", { type: ["notes"], status: "aborted" }, false, true],
 	])("%s", (_label, details, forcedFinal, ends) => {
 		expect(endsRunOnYield({ status: "success", ...details }, forcedFinal)).toBe(ends);
