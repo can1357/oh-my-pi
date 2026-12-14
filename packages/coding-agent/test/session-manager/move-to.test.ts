@@ -439,6 +439,45 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("does not write to a recreated source during the rename acknowledgement window", async () => {
+		const { session, oldFile } = await customSession();
+		const originalSize = fs.statSync(oldFile).size;
+		const foreign = "foreign".padEnd(originalSize, "x");
+		const destinationDir = path.join(testAgentDir, "destination");
+		const rename = fs.promises.rename.bind(fs.promises);
+		const renameStarted = Promise.withResolvers<void>();
+		const resumeRename = Promise.withResolvers<void>();
+		let paused = false;
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+			const result = await rename(from, to);
+			if (!paused && from.toString() === oldFile) {
+				paused = true;
+				renameStarted.resolve();
+				await resumeRename.promise;
+			}
+			return result;
+		});
+
+		const moving = session.moveTo(cwdB, destinationDir);
+		moving.catch(() => undefined);
+		try {
+			await renameStarted.promise;
+			await Bun.write(oldFile, foreign);
+			session.appendMessage({ role: "user", content: "during rename acknowledgement", timestamp: 2 });
+			resumeRename.resolve();
+			await moving;
+		} finally {
+			resumeRename.resolve();
+			renameSpy.mockRestore();
+		}
+
+		expect(await Bun.file(oldFile).text()).toBe(foreign);
+		expect(
+			hasUserMessage(await loadEntriesFromFile(session.getSessionFile()!), "during rename acknowledgement"),
+		).toBe(true);
+		await session.close();
+	});
+
 	it.each([
 		{ failure: "publication finds an occupied destination", error: undefined },
 		{ failure: "its artifacts cannot be relocated", error: "artifact move denied" },

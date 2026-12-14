@@ -1571,7 +1571,13 @@ export class SessionManager {
 	 * once rename has landed (source gone). Never recreates a vacated source.
 	 * `null` outside an active relocation.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean; moved?: boolean } | null = null;
+	#sessionFileRelocating: {
+		source: string;
+		dest: string;
+		copying?: boolean;
+		moved?: boolean;
+		sourceIdentity?: { ino: bigint; dev: bigint };
+	} | null = null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -2411,7 +2417,19 @@ export class SessionManager {
 			}
 			return relocating.dest;
 		}
-		if (this.#storage.existsSync(relocating.source)) return relocating.source;
+		if (this.#storage.existsSync(relocating.source)) {
+			// The rename can have landed before its acknowledgement while moved
+			// is still false: a recreated foreign journal must not win by path.
+			if (!relocating.sourceIdentity) return relocating.source;
+			try {
+				const stat = fs.statSync(relocating.source, { bigint: true });
+				if (stat.ino === relocating.sourceIdentity.ino && stat.dev === relocating.sourceIdentity.dev) {
+					return relocating.source;
+				}
+			} catch {
+				// Vanished between checks: the destination decides below.
+			}
+		}
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		// Rename in flight with neither path visible (rare cross-device edge):
 		// fall back to destination so we do not recreate a vacated source.
@@ -3904,7 +3922,14 @@ export class SessionManager {
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
 			const dest = path.join(nextSessionDir, path.basename(source));
-			this.#sessionFileRelocating = { source, dest };
+			let sourceIdentity: { ino: bigint; dev: bigint } | undefined;
+			try {
+				const stat = fs.statSync(source, { bigint: true });
+				sourceIdentity = { ino: stat.ino, dev: stat.dev };
+			} catch {
+				// No journal yet (draft): existence decides, as before.
+			}
+			this.#sessionFileRelocating = { source, dest, sourceIdentity };
 		}
 
 		try {
