@@ -64,6 +64,14 @@ import {
 import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
+/** The move startup's explicit `--cwd` made of a resumed session: it runs in `to`, not in the `from` it opened in. */
+export interface ResumeCwdPin {
+	/** The resumed session, which its restored subagents' records name as their tree's main session. */
+	rootSessionId: string;
+	from: string;
+	to: string;
+}
+
 /**
  * Ambient context the reviver needs at revive time. The top-level session is
  * kept LIVE (cwd / artifact manager read on demand) so a later `/new` or cwd
@@ -73,10 +81,10 @@ import type { AgentDefinition } from "./types";
 export interface PersistedSubagentReviveContext {
 	session: AgentSession;
 	/**
-	 * The directory startup's explicit `--cwd` kept the resumed root session out of. A subagent recorded there ran
-	 * where the root ran, so it is revived where the root runs now.
+	 * A subagent of the pinned session recorded in its `from` ran where that session ran, so it is revived in
+	 * `to`. Subagents of any other session, and ones recorded elsewhere, keep their recorded directory.
 	 */
-	pinnedFromCwd?: string;
+	cwdPin?: ResumeCwdPin;
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
 	settings: Settings;
@@ -110,8 +118,8 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
-	/** {@link PersistedSubagentReviveContext.pinnedFromCwd}. */
-	readonly pinnedFromCwd: string | undefined;
+	/** {@link PersistedSubagentReviveContext.cwdPin}. */
+	readonly cwdPin: ResumeCwdPin | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -236,7 +244,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
-				pinnedFromCwd: ctx.pinnedFromCwd,
+				cwdPin: ctx.cwdPin,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -478,18 +486,20 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
-		// A child recorded in the directory startup's --cwd kept the root out of ran where the root ran, so it
-		// follows the root: tools take the cwd from the manager, which reopened in the recorded directory. The
-		// move is recorded once at startup, so a later /new or /fork, which rewrites the root's header, keeps it.
-		// A child recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
+		// A child of the session startup's --cwd moved, recorded where that session ran, makes the same move: tools
+		// take the cwd from the manager, which reopened in the recorded directory. The move is recorded once, for
+		// that session's tree, so a later /new, /fork or /move of the root neither undoes nor widens it. A child
+		// recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
+		const pin = spec.cwdPin;
 		const childRecordedCwd = reopened.getRecordedCwd();
 		if (
-			spec.pinnedFromCwd &&
+			pin &&
+			spec.rootSessionId === pin.rootSessionId &&
 			childRecordedCwd &&
-			path.resolve(childRecordedCwd) === path.resolve(spec.pinnedFromCwd) &&
-			path.resolve(reopened.getCwd()) !== path.resolve(cwd)
+			path.resolve(childRecordedCwd) === path.resolve(pin.from) &&
+			path.resolve(reopened.getCwd()) !== path.resolve(pin.to)
 		) {
-			reopened.setCwdWithoutRelocation(cwd);
+			reopened.setCwdWithoutRelocation(pin.to);
 		}
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
