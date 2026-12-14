@@ -1094,7 +1094,10 @@ fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
 		apply_session_env(&mut vars, env);
 	}
 	#[cfg(windows)]
-	crate::windows::configure_windows_path(&mut vars);
+	{
+		crate::windows::seed_home_from_userprofile(&mut vars);
+		crate::windows::configure_windows_path(&mut vars);
+	}
 	vars
 }
 
