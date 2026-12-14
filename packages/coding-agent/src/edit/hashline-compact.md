@@ -1,18 +1,14 @@
-Edit existing files; create with `write`. Copy `[PATH#TAG]` (4 hex) from latest `read`/`grep`/edit. Batch disjoint ops per file using original numbers.
+Create with write. Copy latest read/grep/edit header; batch disjoint original lines.
 
 ```text
 *** Begin Patch
-[file.txt#A1B2]
-PUT 3:
-+replacement
+[f.ts#AB12]
+PUT 2:
++  return x;
 *** End Patch
 ```
 
-- `PUT N:` replace line; `PUT N.=M:` inclusive range; `PUT N*:` block.
-- `PUT <N:`/`PUT >N:` insert before/after; `PUT >$:` append. `PUT >N*:` after block; inside, insert BEFORE closing brace.
-- `CUT N`/`CUT N.=M`/`CUT N*` delete and capture. Move: `CUT 3* @x` then `PUT <8 @x`. Paste with ` @name` instead of colon/body. Names persist; anonymous paste only at gaps in same call.
-- `REM` delete file; `MV DEST` rename last (quote spaces).
-
-After `:` one or more `+TEXT` rows, verbatim indent, any length. `+` blank, `+-`/`++` literal signs. No old/context rows, partial expressions or restyling.
-`*` needs multiline opener, not closer/inner statement. Start at first decorator/attribute/doc comment; standalone comments need ranges. Markdown headings include deeper sections; end inserted sections blank.
-Reuse returned tags/numbers. Read unseen, clipped or folded ranges first. On rejection verify shown rows before retrying.
+PUT N: replace, CUT N delete. `PUT N.=M:`/`CUT N.=M` inclusive; N* multiline opener incl. decorators/docs/attributes. Markdown includes subsections.
+PUT <N: before, >N: after, >N*: after block, >$: append. Inside: before closer.
+`+TEXT` lines verbatim (+ blank, ++/+- literal), no context. Move: CUT 3 then PUT <7; @name on both persists and allows span paste.
+`REM` deletes file; `MV DEST` last (quote spaces). Read unseen/clipped/folded rows; verify retries.

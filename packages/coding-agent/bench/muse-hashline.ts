@@ -7,7 +7,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { EditSession, EditStore, editDescription, type EditPolicy } from "@oh-my-pi/pi-natives";
 import { type } from "@oh-my-pi/omptype";
-import { editDescriptionCompact } from "../src/edit/index";
+import { resolveEditToolDescription } from "../src/edit/index";
 
 const WARMUP = 10;
 const SAMPLES = 41;
@@ -36,11 +36,7 @@ if (model.editPromptVariant !== "compact")
 if (model.applyPatchToolType === "freeform")
 	throw new Error("muse-code must not resolve freeform custom tools (Meta 400s type:custom)");
 
-// Mirrors resolveEditToolDescription in src/edit/index.ts.
-const editPrompt =
-	model.editPromptVariant === "compact"
-		? (editDescriptionCompact("hashline") ?? editDescription("hashline"))
-		: editDescription("hashline");
+const editPrompt = resolveEditToolDescription("hashline", model);
 
 const tools: Tool[] = [
 	{
@@ -114,7 +110,7 @@ async function applyHashlineEdit(): Promise<void> {
 	await Bun.write(target, fixture);
 	const store = new EditStore();
 	const tag = store.recordSnapshot(target, fixture, [600]);
-	const input = `*** Begin Patch\n[fixture.ts#${tag}]\nPUT 600.=600:\n+${replacement}\n*** End Patch\n`;
+	const input = `[fixture.ts#${tag}]\nPUT 600:\n+${replacement}`;
 	const session = new EditSession(store, policy);
 	try {
 		session.setArgsJson(JSON.stringify({ input }));

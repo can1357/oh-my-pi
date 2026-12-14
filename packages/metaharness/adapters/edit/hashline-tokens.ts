@@ -31,7 +31,7 @@ const base: ToolSession = {
 	settings: Settings.isolated({ "edit.mode": "hashline", "edit.enforceSeenLines": true }),
 };
 const readPrompt = new ReadTool({ ...base }).description;
-const full = resolveEditToolDescription("hashline", undefined);
+const full = resolveEditToolDescription("hashline", { applyPatchToolType: "function" });
 const compact = resolveEditToolDescription("hashline", { editPromptVariant: "compact" });
 const counts = encodings.map(encoding => ({
 	encoding,

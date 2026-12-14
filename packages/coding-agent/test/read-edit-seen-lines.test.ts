@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { EditTool, resolveEditToolDescription } from "@oh-my-pi/pi-coding-agent/edit";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
@@ -85,6 +85,21 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source);
 	await put(headerOf(output), 7, "        callout_xy=(0.240, 0.258))");
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
+});
+
+it.each(["function", "freeform"] as const)("applies the compact %s example with a real snapshot", async wire => {
+	const description = resolveEditToolDescription("hashline", {
+		editPromptVariant: "compact",
+		applyPatchToolType: wire,
+	});
+	const example = /```text\n([\s\S]*?)\n```/.exec(description)![1];
+	expect(example.startsWith("*** Begin Patch\n")).toBe(wire === "freeform");
+	expect(example.endsWith("\n*** End Patch")).toBe(wire === "freeform");
+	const file = await write("f.ts", "function id(x: number) {\n  return 0;\n}\n");
+	const header = headerOf(await read("f.ts:2"));
+	const result = await editTool.execute("example", { input: example.replace(/\[f\.ts#[A-F0-9]{4}\]/, header) });
+	expect(result.isError).not.toBe(true);
+	expect(await Bun.file(file).text()).toBe("function id(x: number) {\n  return x;\n}\n");
 });
 
 it.each([

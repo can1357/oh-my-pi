@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Hashline edits accept `PUT N:` and `CUT N` for single lines even with constrained decoding. Successful replies skip already-seen, unshifted context. Oversized retry excerpts now point to the needed range instead of repeating it. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+- Shorter read, grep and Hashline instructions reduce repeated input. Hashline accepts `PUT N:` and `CUT N` even with constrained decoding. JSON examples omit the patch wrapper. Replies skip already-seen, unshifted context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 
 ### Fixed
 
