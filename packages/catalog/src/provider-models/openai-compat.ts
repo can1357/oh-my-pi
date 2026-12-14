@@ -5712,6 +5712,53 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
+/** Tokenlane adds private endpoints to the public catalog for authenticated keys. */
+export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenlane")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenlane",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenlane", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		filterModel: entry =>
+			Array.isArray(entry.endpoints) &&
+			entry.endpoints.includes("/v1/chat/completions") &&
+			Array.isArray(entry.supported_parameters) &&
+			entry.supported_parameters.includes("tools"),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : {};
+			const efforts = knownEffortLadder(reasoning.supported_efforts);
+			const thinking: ThinkingConfig | undefined = efforts
+				? { mode: "effort", efforts, requiresEffort: reasoning.mandatory === true }
+				: undefined;
+			const level = efforts?.find(value => value === reasoning.default_effort);
+			if (thinking && level) thinking.defaultLevel = level;
+			const top = isRecord(entry.top_provider) ? entry.top_provider : {};
+			return {
+				...model,
+				name: toModelName(entry.name, model.name),
+				reasoning: !!thinking,
+				thinking,
+				...(thinking &&
+					!thinking.requiresEffort && { compat: { ...model.compat, reasoningDisableMode: "none-effort" } }),
+				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+				contextWindow: toPositiveNumber(entry.context_length, model.contextWindow),
+				maxTokens: toPositiveNumber(top.max_completion_tokens, model.maxTokens),
+				// The catalog quotes EUR per token. Never display these as USD.
+				...(!reference && { pricingStatus: "unknown" }),
+			};
+		},
+	});
+}
+
 /** Verda: authoritative per-project roster; the KDL seed is each live row's reference. */
 export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;

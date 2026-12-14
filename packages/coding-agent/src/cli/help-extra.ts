@@ -62,6 +62,7 @@ export function getExtraHelpText(): string {
   SCW_SECRET_KEY             - Scaleway Generative APIs models
   OTARI_API_KEY              - Otari AI gateway (workspace models)
   OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
+  TOKENLANE_API_KEY          - Tokenlane business workspace
   VERDA_INFERENCE_API_KEY    - Verda Inference models
 
   ${chalk.dim("# Cloud Providers")}
