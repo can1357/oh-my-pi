@@ -40,7 +40,7 @@ function withConfigLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
  */
 export async function readMCPConfigFile(filePath: string): Promise<MCPConfigFile> {
 	try {
-		const content = await fs.promises.readFile(filePath, "utf-8");
+		const content = await Bun.file(filePath).text();
 		const parsed = JSON.parse(content) as MCPConfigFile;
 		return parsed;
 	} catch (error) {

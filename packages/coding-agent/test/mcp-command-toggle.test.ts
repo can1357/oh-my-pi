@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
+import type { MCPManagerApi } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,6 +25,7 @@ function createController(
 		getServerConfig?: (name: string) => MCPServerConfig | undefined;
 		getSource?: (name: string) => SourceMeta | undefined;
 		getConnectedServers?: () => string[];
+		describeServer?: (name: string) => { origin: "config" | "mounted" } | undefined;
 		settings?: Settings;
 	},
 ) {
@@ -43,6 +45,11 @@ function createController(
 		...(options?.getServerConfig ? { getServerConfig: options.getServerConfig } : {}),
 		...(options?.getSource ? { getSource: options.getSource } : {}),
 		...(options?.getConnectedServers ? { getConnectedServers: options.getConnectedServers } : {}),
+		...(options?.describeServer
+			? {
+					describeServer: options.describeServer as MCPManagerApi["describeServer"],
+				}
+			: {}),
 	});
 	const ctx = createInteractiveModeContext({
 		session: { refreshMCPTools },
@@ -872,5 +879,45 @@ describe("/mcp enable and disable", () => {
 
 		expect((await readMcpConfig(userConfigPath(env.projectDir))).enabledServers).toBeUndefined();
 		expect(mcpManager.disconnectServer).toHaveBeenCalledWith("windbg");
+	});
+
+	test("refuses persistent enable/disable on ephemeral session-only mounts with no backing file", async () => {
+		const mountedConfig: MCPServerConfig = { type: "stdio", command: "ephemeral-mcp" };
+		const describeServer = (serverName: string) =>
+			serverName === "ephemeral" ? ({ origin: "mounted" } as const) : undefined;
+		const { controller, mcpManager, showError } = createController(new Map(), {
+			getServerConfig: serverName => (serverName === "ephemeral" ? mountedConfig : undefined),
+			getConnectedServers: () => ["ephemeral"],
+			describeServer,
+		});
+
+		await controller.handle("/mcp disable ephemeral");
+		expect(showError).toHaveBeenCalledWith(expect.stringContaining("o2ctl mcp unmount ephemeral"));
+		expect(mcpManager.disconnectServer).not.toHaveBeenCalled();
+		expect((await readMcpConfig(userConfigPath(env.projectDir))).disabledServers).toBeUndefined();
+
+		const acpDisabled = await runAcp(
+			"disable ephemeral",
+			createMcpManagerStub({
+				getServerConfig: serverName => (serverName === "ephemeral" ? mountedConfig : undefined),
+				describeServer: describeServer as MCPManagerApi["describeServer"],
+			}),
+		);
+		expect(acpDisabled.result).toEqual({ consumed: true, failed: true });
+		expect(acpDisabled.outputs.join("\n")).toContain("o2ctl mcp unmount ephemeral");
+		expect((await readMcpConfig(userConfigPath(env.projectDir))).disabledServers).toBeUndefined();
+	});
+
+	test("disables a standalone mcp.json server saved with a UTF-8 BOM consistently with discovery", async () => {
+		const standalone = path.join(env.projectDir, ".mcp.json");
+		await Bun.write(
+			standalone,
+			`\uFEFF${JSON.stringify({ mcpServers: { "omp201-bom": { command: "bom-mcp" } } }, null, 2)}\n`,
+		);
+		const acpDisabled = await runAcp("disable omp201-bom");
+		expect(acpDisabled.result).toEqual({ consumed: true });
+		expect(acpDisabled.outputs.join("\n")).toContain('Server "omp201-bom" disabled');
+		const after = await readMCPConfigFile(standalone);
+		expect(after.mcpServers?.["omp201-bom"]).toMatchObject({ command: "bom-mcp", enabled: false });
 	});
 });

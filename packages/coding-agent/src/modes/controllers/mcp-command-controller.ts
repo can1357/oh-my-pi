@@ -923,6 +923,12 @@ export class MCPCommandController {
 				);
 				return;
 			}
+			if (resolved.sessionMount) {
+				this.#ctx.showError(
+					`Server "${name}" is mounted for this session only; manage it with \`o2ctl mcp unmount ${name}\` instead.`,
+				);
+				return;
+			}
 			if (!resolved.known) {
 				this.#ctx.showError(`Server "${name}" not found.`);
 				return;

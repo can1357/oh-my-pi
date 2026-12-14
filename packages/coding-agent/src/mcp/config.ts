@@ -270,6 +270,7 @@ export interface McpServerToggleManager {
 	getServerConfig(name: string): MCPServerConfig | undefined;
 	getSource(name: string): SourceMeta | undefined;
 	getBuiltinDrops?(): ReadonlyMap<string, MCPDroppedServer>;
+	describeServer?(name: string): { origin: "config" | "mounted" } | undefined;
 }
 
 export interface ResolveMcpServerForToggleOptions {
@@ -283,6 +284,8 @@ export interface ResolveMcpServerForToggleOptions {
 export interface ResolvedMcpServerToggle {
 	/** True when an ACP client (`session/new` `mcpServers`) owns `name`. */
 	acpOwned: boolean;
+	/** True when `name` is an ephemeral in-memory `o2ctl mcp` mount with no backing config file. */
+	sessionMount: boolean;
 	/** True when discovery, the live manager, a built-in drop, or a user override list knows `name`. */
 	known: boolean;
 	/** True when a server definition exists in discovery or the live manager. */
@@ -331,6 +334,7 @@ export async function resolveMcpServerForToggle(
 	if (mcpManager?.getSource(name)?.provider === "acp") {
 		return {
 			acpOwned: true,
+			sessionMount: false,
 			known: true,
 			hasConfig: true,
 			denied: false,
@@ -359,6 +363,20 @@ export async function resolveMcpServerForToggle(
 	]);
 
 	const discoveredItem = capabilityResult.all.find(item => item.name === name);
+	if (discoveredItem === undefined && mcpManager?.describeServer?.(name)?.origin === "mounted") {
+		return {
+			acpOwned: false,
+			sessionMount: true,
+			known: true,
+			hasConfig: true,
+			denied: false,
+			forced: false,
+			builtinDropped: false,
+			platformDropped: false,
+			userPath,
+			projectPath,
+		};
+	}
 	const managerDrop = mcpManager?.getBuiltinDrops?.()?.get(name);
 	const managerDropMatchesOwner =
 		managerDrop !== undefined &&
@@ -392,6 +410,7 @@ export async function resolveMcpServerForToggle(
 
 	return {
 		acpOwned: false,
+		sessionMount: false,
 		known,
 		hasConfig,
 		enabledFlag,

@@ -274,6 +274,12 @@ async function handleEnableDisableCommand(
 				runtime,
 			);
 		}
+		if (resolved.sessionMount) {
+			return usage(
+				`Server "${name}" is mounted for this session only; manage it with \`o2ctl mcp unmount ${name}\` instead.`,
+				runtime,
+			);
+		}
 		// Disable of an unknown name still records a denylist entry so a
 		// discovered server that is not loaded yet can be suppressed by name.
 		// Enable of an unknown name is an error.
