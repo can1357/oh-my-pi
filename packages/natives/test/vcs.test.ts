@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { vcsDiscover, vcsGitClone, vcsGitDiscover, vcsGitRepoInfo } from "../native/index.js";
 import * as vcs from "../native/vcs.js";
 import { failureOf, spawnText, thrown, useTempDirs } from "./helpers/tnatives1";
@@ -222,9 +223,7 @@ describe("commitCreate message isolation", () => {
 
 	// A native call that never settles exposes no signal; a clock guard turns a hang into a test failure.
 	function within<T>(promise: Promise<T>, budgetMs: number, label: string): Promise<T> {
-		const { promise: timedOut, reject } = Promise.withResolvers<never>();
-		const timer = setTimeout(() => reject(new Error(`${label} did not finish within ${budgetMs} ms`)), budgetMs);
-		return Promise.race([promise, timedOut]).finally(() => clearTimeout(timer));
+		return withTimeout(promise, budgetMs, `${label} did not finish within ${budgetMs} ms`);
 	}
 
 	test("keeps its subject and body when another call replaces COMMIT_EDITMSG", async () => {
