@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- An isolated subagent kept alive after its run no longer loses a failed run's edits when it is released before its run finishes cleaning up: the run saves them to its `omp/task/<id>` branch first ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - In SDK and ACP hosts, subagents on worker threads keep registering with the current session's agent lifecycle after an earlier session was disposed, so they are listed, parked and torn down with that session, and an agent adopted while a session's lifecycle is shutting down is still cleaned up ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - A subagent's background job or IRC message on a worker thread is no longer cut off when the worker idles out after its session closed, and `omp -p` no longer exits with "the event loop drained while it was still pending" while such a job runs ([#22721](https://github.com/can1357/oh-my-pi/pull/22721) by [@Dangerboi](https://github.com/Dangerboi))
 - Forking or navigating into a tool-call batch now follows the active branch's recorded results without crossing context boundaries or picking later sibling answers (off the active branch it follows the newest answer) ([#22813](https://github.com/can1357/oh-my-pi/pull/22813) by [@JustasMasiulis](https://github.com/JustasMasiulis)).

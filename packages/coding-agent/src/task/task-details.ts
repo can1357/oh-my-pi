@@ -390,6 +390,8 @@ export interface SingleResult {
 	outputMeta?: { lineCount: number; charCount: number };
 	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */
 	handedOffJobs?: HandedOffJob[];
+	/** The launch was refused its id because another agent or launch holds it: it wrote nothing keyed by the id. */
+	refused?: true;
 }
 
 /** Tool details for TUI rendering */

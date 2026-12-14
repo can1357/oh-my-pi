@@ -3796,6 +3796,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		retryFailure: progress.retryFailure,
 		outputMeta,
 		handedOffJobs: done.handedOffJobs,
+		...(done.refused ? { refused: true as const } : {}),
 	};
 }
 

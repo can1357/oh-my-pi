@@ -30,6 +30,8 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
+import * as natives from "@oh-my-pi/pi-natives";
 import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
@@ -739,6 +741,38 @@ describe("structured subagent artifacts and results", () => {
 			"Isolated subagent execution could not be prepared: not a repository",
 		);
 		expect(artifactsDirsFromRegistry()).toEqual([]);
+	});
+
+	it("keeps a failed run's patch past the temporary artifact lease when its branch commit throws", async () => {
+		mockDiscovery();
+		const patch = "diff --git a/task.txt b/task.txt\n+work\n";
+		const slot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-slot-"));
+		leased.push(slot);
+		const mergedDir = path.join(slot, "merged");
+		await fs.mkdir(mergedDir);
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" });
+		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+			mergedDir,
+			backend: natives.IsoBackendKind.Rcopy,
+			fellBack: false,
+			fallbackReason: null,
+		});
+		vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue({
+			root: { repoRoot: "/tmp", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+			nested: [],
+		});
+		vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: patch, nestedPatches: [] });
+		vi.spyOn(worktreeModule, "commitToBranch").mockRejectedValue(new Error("commit exploded"));
+		captureDispatch({ exitCode: 1, error: "agent failed" });
+
+		const settled = await runStructuredSubagent(request(isolated()));
+
+		leased.push(settled.artifactsDir);
+
+		expect(settled.result.error).toContain("commit exploded");
+		const patchPath = settled.result.patchPath ?? "";
+		expect(await fs.readFile(patchPath, "utf8")).toBe(patch);
 	});
 
 	it("names the preserved branch when nested persistence fails after a branch commit", async () => {
