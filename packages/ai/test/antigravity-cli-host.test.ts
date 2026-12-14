@@ -142,6 +142,106 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 	}
 });
 
+it("does not kill the live process or conversation when replay exceeds the byte limit after a turn", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		await harness.step([user("first request")], host);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(harness.sessions).toHaveLength(1);
+		const conversationId = host.conversationId;
+		expect(conversationId).toBe(harness.sessions[0]);
+		// A different leading user text breaks the ledger prefix, so this step is a fresh
+		// replay (not a resume) and the oversized history trips replayPrompt before sending.
+		const history = assistantMessage([{ type: "text", text: "\u00e9".repeat(75_000) }], { stopReason: "stop" });
+		await expect(
+			harness.step([user("different earlier request"), history, user("latest request")], host),
+		).rejects.toThrow(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("does not kill the process or ledger when a hanging step is aborted", async () => {
+	const harness = new Harness();
+	const gate = Promise.withResolvers<void>();
+	let prompts = 0;
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string }) => {
+					prompts++;
+					// Prompt 1 completes a normal first turn (populating the ledger);
+					// prompt 2 is the hanging steer the abort interrupts.
+					if (prompts === 2) await gate.promise;
+					harness.emitText(options, params.sessionId, "ok");
+					return { stopReason: "end_turn" };
+				},
+				// The fake records a cancel as releasing the hanging prompt.
+				cancel: async () => gate.resolve(),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const firstMessages: Message[] = [user("first request")];
+		const first = await harness.step(firstMessages, host);
+		expect(first.output.stopReason).toBe("stop");
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(harness.sessions).toHaveLength(1);
+		const conversationId = host.conversationId;
+
+		const controller = new AbortController();
+		const writer = harness.writer();
+		const stepping = host.step(
+			harness.model,
+			{ messages: [...firstMessages, first.output, user("hanging request")] } as Context,
+			{ signal: controller.signal },
+			writer,
+		);
+		// Wait until the hanging prompt is actually in flight, then abort the step.
+		while (prompts < 2) await Promise.resolve();
+		controller.abort();
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+
+		// The aborted partial output is not in the transcript the caller retries with:
+		// the completed first turn plus a new user message should resume on the same transport.
+		const resumed = await harness.step([...firstMessages, first.output, user("after abort")], host);
+		expect(resumed.output.stopReason).toBe("stop");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+	} finally {
+		gate.resolve();
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
 it("prices a turn's reported usage at the model's list rates", () => {
 	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {
 		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
