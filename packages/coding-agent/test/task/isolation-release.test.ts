@@ -354,29 +354,76 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("returns the capture of a failed run whose adoption is released after the run left the capture to it", async () => {
+	/** Adopts the run's agent, then releases the adoption right after the run end first reads that it holds the agent. */
+	async function adoptReleasedAtFirstCheck(options: ExecutorOptions): Promise<() => Promise<boolean> | undefined> {
+		const session = lifecycleSession();
+		// A quick dispose lets the release reach its hook before the run's cleanup, as a kill on a thrown run can.
+		vi.spyOn(session, "dispose").mockResolvedValue();
+		await finishKeptAlive(options, session);
+		const lifecycle = AgentLifecycleManager.global();
+		const has = lifecycle.has.bind(lifecycle);
 		let releasing: Promise<boolean> | undefined;
-		const t = await setupKeptAlive("FailedReleasedAtReturn", {
+		vi.spyOn(lifecycle, "has").mockImplementation(id => {
+			const held = has(id);
+			if (held) releasing ??= lifecycle.release(id);
+			return held;
+		});
+		return () => releasing;
+	}
+
+	it.each([
+		["FailedReleasedAtReturn", false],
+		["ThrewReleasedAtReturn", true],
+	] as const)(
+		"returns the capture of a failed run whose adoption is released after the run left the capture to it (%s)",
+		async (id, throws) => {
+			let releasing: (() => Promise<boolean> | undefined) | undefined;
+			const t = await setupKeptAlive(id, {
+				body: async (options, result) => {
+					releasing = await adoptReleasedAtFirstCheck(options);
+					if (throws) throw new Error("boom");
+					return { ...result, exitCode: 1, error: "boom" };
+				},
+			});
+			const result = await t.run();
+			await releasing?.();
+			expect(result.error).toContain("boom");
+			expect(result.branchName).toBe(`omp/task/${id}`);
+			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+			expect(t.commitSpy).toHaveBeenCalledTimes(1);
+			expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("waits for the deferred cleanup before capturing a failed run whose adoption is released at its end", async () => {
+		const deferredGate = Promise.withResolvers<void>();
+		const bodyReturned = Promise.withResolvers<void>();
+		const deferred = deferredGate.promise.then(() => void events.push("deferred settled"));
+		let releasing: (() => Promise<boolean> | undefined) | undefined;
+		const t = await setupKeptAlive("ReleasedAtReturnDeferred", {
 			body: async (options, result) => {
-				await finishKeptAlive(options, lifecycleSession());
-				const lifecycle = AgentLifecycleManager.global();
-				const has = lifecycle.has.bind(lifecycle);
-				// The adoption is released right after the run end reads that it holds the agent.
-				vi.spyOn(lifecycle, "has").mockImplementation(id => {
-					const held = has(id);
-					if (held) releasing ??= lifecycle.release(id);
-					return held;
-				});
+				options.onCleanupDeferred?.(deferred);
+				releasing = await adoptReleasedAtFirstCheck(options);
+				bodyReturned.resolve();
 				return { ...result, exitCode: 1, error: "boom" };
 			},
 		});
-		const result = await t.run();
-		await releasing;
-		expect(result.error).toBe("boom");
-		expect(result.branchName).toBe("omp/task/FailedReleasedAtReturn");
+		let settled = false;
+		const running = t.run().finally(() => {
+			settled = true;
+		});
+		await bodyReturned.promise;
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(t.captureSpy).not.toHaveBeenCalled();
+		expect(settled).toBe(false);
+		deferredGate.resolve();
+		const result = await running;
+		await releasing?.();
+		expect(events).toEqual(["deferred settled", "commit", "cleanup"]);
+		expect(result.branchName).toBe("omp/task/ReleasedAtReturnDeferred");
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
-		expect(t.commitSpy).toHaveBeenCalledTimes(1);
-		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("returns a failed run's capture only after its deferred cleanup settled", async () => {

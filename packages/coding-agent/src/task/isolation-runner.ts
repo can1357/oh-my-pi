@@ -895,10 +895,11 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return await captureFailedRun(opts.buildFailureResult(err));
 	} finally {
 		try {
-			// The adoption a failed run was left to was released before the result reached the caller. Its hook
-			// waits for this phase, so the capture is this run's, and its artifacts go into the very object being
-			// returned: the caller keeps a temporary artifact directory only for a result that names them.
-			if (leftToAdoption && !releaseCorePromise && !AgentLifecycleManager.global().has(opts.agentId)) {
+			// The adoption a failed run was left to was released before the result reached the caller: the capture
+			// its hook starts, or has already started on a run that threw, is joined here, and its artifacts go into
+			// the very object being returned. The caller keeps a temporary artifact directory only for a result that
+			// names them.
+			if (leftToAdoption && (releaseCorePromise || !AgentLifecycleManager.global().has(opts.agentId))) {
 				Object.assign(leftToAdoption, await captureFailedRun(leftToAdoption));
 			}
 			// A live adoption leaves cleanup to the lifecycle hook. Without one the hook
