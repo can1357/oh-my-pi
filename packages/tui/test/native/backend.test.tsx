@@ -16,9 +16,11 @@ import {
 	type UiEvent,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
@@ -171,6 +173,20 @@ describe("native handshake", () => {
 		connection.close();
 	});
 
+	it("chunks messages to fit one output write even when the terminal allows longer APC strings", async () => {
+		const tern = new FakeTern({ apc: 1 << 20 });
+		const pending = TspConnection.connect(tern, { clock: new ManualClock() });
+		tern.pump();
+		const connection = (await pending)!;
+		const sent = tern.apc.length;
+		connection.sendJson("f", { sf: "s:x", s: 1, ops: [["text", "t", "replace", "é".repeat(64 * 1024)]] });
+		const chunks = tern.apc.slice(sent);
+		expect(chunks.length).toBeGreaterThan(1);
+		// `ESC _` and `ESC \` frame each chunk on the wire.
+		for (const chunk of chunks) expect(Buffer.byteLength(chunk) + 4).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
+		connection.close();
+	});
+
 	it("resolves null when the terminal stays silent or speaks another version", async () => {
 		const clock = new ManualClock();
 		const silent = new FakeTern({ reply: false });
@@ -310,6 +326,25 @@ describe("native reconciler", () => {
 		expect(ids()).toEqual(["main/0/c", "main/0/b", "main/0/x", "main/0/d"]);
 	});
 
+	it("gives a retired main node's wire id to its replacement, unless main shows another document", async () => {
+		const value = signal("a");
+		const h = await mount(() => ({ main: () => <text text={value()} /> }));
+		// The same document: Tern keeps its place on the id.
+		expect(h.run(() => value.set("b"))).toEqual([["text", "main/0", "replace", "b"]]);
+		// Another document: Tern sees the old node go, as everything it held.
+		expect(
+			h.run(() => {
+				value.set("c");
+				h.backend.renew();
+			}),
+		).toEqual([
+			["add", "main/0~1", "main", null, { id: "main/0~1", k: "text", p: { text: "c" } }],
+			["del", "main/0"],
+		]);
+		// Only the frame it was asked for.
+		expect(h.run(() => value.set("d"))).toEqual([["text", "main/0~1", "replace", "d"]]);
+	});
+
 	it("appends a growing text, splices a rewritten tail and replaces a text rewritten from its start", async () => {
 		const text = signal("Hello");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -431,6 +466,24 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/0")).toBe(true);
 	});
 
+	it("keeps a finished card eligible for eviction when its last update replaces a nested child", async () => {
+		const done = signal(false);
+		let card!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={node => (card = node)}>
+					<col>{() => (done() ? <text>Result</text> : <button text="Cancel" />)}</col>
+				</card>
+			),
+		}));
+		const ops = h.run(() => {
+			done.set(true);
+			settle(card);
+		});
+		expect(h.doc().shape("main/call/0")).toEqual([{ k: "text", p: { text: "Result" } }]);
+		expect(ops.at(-1)).toEqual(["settle", "main/call"]);
+	});
+
 	it("refreshes only the settled block that changed, then lets it settle again", async () => {
 		let root!: UiNode;
 		const folded = signal(true);
@@ -490,6 +543,83 @@ describe("native reconciler", () => {
 				.c?.map(node => node.id),
 		).toEqual(["main/call", "main/after"]);
 		expectResettled(ops, "main/call");
+	});
+
+	it("sends a settled block again on request even when it describes the same", async () => {
+		let inner!: UiNode;
+		const h = await mount(() => ({
+			main: [
+				<card key="call">
+					<text key="view" ref={node => (inner = node)} text="same" />
+				</card>,
+				<text key="after">Following message</text>,
+			],
+		}));
+		h.run(() => settle(h.surface.main()[0]!));
+		const ops = h.run(() => h.backend.redescribe(inner));
+		expect(ops.some(op => op[0] === "add" && op[1] === "main/call")).toBe(true);
+		expectResettled(ops, "main/call");
+		expect(h.doc().nodes.get("main/call/view")?.p.text).toBe("same");
+	});
+
+	it("leaves a block that streamed, then settled, alone when rebuilt with the same description", async () => {
+		const version = signal(0);
+		const output = signal("partial");
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output()} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		// Streams while live, then settles with its final text.
+		h.run(() => output.set("final"));
+		h.run(() => settle(h.surface.main()[0]!));
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("final");
+		// A rebuild (fork, transcript replay) describes it identically: Tern keeps what it holds.
+		const ops = h.run(() => {
+			version.update(n => n + 1);
+			settle(h.surface.main()[0]!);
+		});
+		expect(ops.filter(op => op[1] === "main/call" || op[1]?.startsWith("main/call/"))).toEqual([]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
+	it("leaves a settled block rebuilt in place alone unless its description changed", async () => {
+		const version = signal(0);
+		let output = "a";
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		const rebuild = (): TspOp[] =>
+			h.run(() => {
+				version.update(n => n + 1);
+				for (const node of h.surface.main()) settle(node);
+			});
+		rebuild();
+		// The transcript rebuilt with the same history: Tern keeps the blocks it holds.
+		expect(rebuild()).toEqual([]);
+		output = "b";
+		const ops = rebuild();
+		expect(ops.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("b");
+		expect(h.doc().settled.has("main/call")).toBe(true);
 	});
 
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
@@ -992,6 +1122,26 @@ describe("native pacing and transport", () => {
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
 	});
 
+	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
+		const text = signal("streamed");
+		const h = await mount(() => ({ main: <text>{text}</text> }));
+		const doc = h.doc();
+		// The lost frame carried an append: without a resync every later append lands on the wrong text.
+		h.tern.lose = 1;
+		h.run(() => text.set("streamed, then lost"));
+		h.run(() => text.set("streamed, then lost, then more"));
+		expect(h.doc()).toBe(doc);
+		expect(h.tern.received.filter(message => message.verb === "o")).toHaveLength(1);
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+
+		h.tern.lose = 1;
+		h.run(() => text.set("again"));
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "again" } }]);
+	});
+
 	it("reopens a lost surface and redraws it, ignoring late errors for frames from the old surface", async () => {
 		const text = signal("before");
 		const h = await mount(() => ({ main: <text>{text}</text> }));
@@ -1160,6 +1310,18 @@ describe("native blobs", () => {
 		expect(plain.tern.sent("b")).toHaveLength(1);
 	});
 
+	it("asks about the blobs of a transcript built after the surface opened", async () => {
+		const pic = image();
+		const resumed = signal(false);
+		const h = await mount(() => ({ main: () => (resumed() ? <image blob={pic.id} /> : null) }), {
+			heldBlobs: [pic.bytes],
+		});
+		h.run(() => resumed.set(true));
+		expect(h.tern.sent("q").slice(1)).toEqual([{ q: "blobs", ids: [pic.id] }]);
+		expect(h.tern.sent("b")).toEqual([]);
+		expect(h.doc().shape("main")).toEqual([{ k: "image", p: { blob: pic.id } }]);
+	});
+
 	it("uploads anyway when the blobs query goes unanswered", async () => {
 		const pic = image();
 		const h = await mount(() => ({ main: <image blob={pic.id} /> }), { answerBlobs: false });
@@ -1167,6 +1329,36 @@ describe("native blobs", () => {
 		expect(h.tern.sent("b")).toEqual([]);
 		h.clock.advance(1);
 		expect(h.tern.sent("b")).toHaveLength(1);
+	});
+});
+
+describe("native stylesheets", () => {
+	it("sends a registered sheet once ahead of the frame using it, again on change and on a reopened surface", async () => {
+		installNativeStylesheet("test-graph", ".g{color:red}");
+		const shown = signal(false);
+		const h = await mount(() => ({ main: () => (shown() ? <el tag="div" class="g" /> : null) }), {
+			features: ["blobs", "styles"],
+		});
+		const sheets = () =>
+			(h.tern.sent("s") as { sf: string; name: string; css: string }[]).filter(sheet => sheet.name === "test-graph");
+		expect(sheets()).toEqual([{ sf: "s:t", name: "test-graph", css: ".g{color:red}" }]);
+		h.run(() => shown.set(true));
+		expect(sheets()).toHaveLength(1);
+
+		installNativeStylesheet("test-graph", ".g{color:blue}");
+		h.run(() => shown.set(false));
+		expect(h.tern.received.map(m => m.verb).slice(-2)).toEqual(["s", "f"]);
+		expect(sheets().at(-1)).toEqual({ sf: "s:t", name: "test-graph", css: ".g{color:blue}" });
+
+		// A surface the terminal dropped opens fresh, without the sheets it had.
+		h.fire({ ev: "gone", ids: ["s:t"] });
+		expect(sheets()).toHaveLength(3);
+	});
+
+	it("sends no sheet to a terminal without the styles feature", async () => {
+		installNativeStylesheet("test-plain", ".p{}");
+		const h = await mount(() => ({ main: <text text="x" /> }), { features: ["blobs"] });
+		expect(h.tern.sent("s")).toEqual([]);
 	});
 });
 

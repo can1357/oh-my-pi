@@ -633,7 +633,7 @@ impl Shell {
 				own_traps: p.own_traps,
 				mode: p.mode,
 				zsh: p.zsh.clone(),
-				lineage: p.lineage,
+				lineage: *p.lineage,
 				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
 			});
 		}
@@ -868,7 +868,7 @@ impl Shell {
 			vp.own_traps = p.own_traps;
 			vp.mode = p.mode;
 			vp.zsh = p.zsh;
-			vp.lineage = p.lineage;
+			vp.lineage.set(p.lineage, crate::bash::RunId(0));
 			if let Some((id, node)) = p.command {
 				let unit = load_unit(
 					engine,

@@ -11,7 +11,7 @@ describe("/retry slash command", () => {
 		expect(await h.run("/retry")).toBe(true);
 		expect(retry).toHaveBeenCalledTimes(1);
 		expect(h.showStatus.mock.calls).toEqual(statuses ? [["Nothing to retry"]] : []);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });
 

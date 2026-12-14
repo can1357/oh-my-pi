@@ -98,7 +98,7 @@ describe("SubagentWorker", () => {
 	});
 
 	it("delivers records logged while the worker module evaluates to main's sinks, in order and tagged", async () => {
-		const dir = TempDir.createSync("@pi-early-log-");
+		const dir = TempDir.createSync("pi-early-log-");
 		logger.setTransports({ console: false, file: path.join(dir.path(), "logs") });
 		const events: logger.LogEvent[] = [];
 		const unregister = logger.registerLogSink(event => {

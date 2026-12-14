@@ -11,6 +11,7 @@ import * as fsp from "node:fs/promises";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionUIDialogOptions,
@@ -488,11 +489,16 @@ describe("guest ask room ownership", () => {
 
 describe("guest ask dialog mapping", () => {
 	it("offers Next before anything is checked and submits the empty answer", async () => {
+		const publish = spyOn(registry, "publishCollabHost");
 		const { controller, guest } = await openAsk();
 		const result = controller.showAskDialog([
 			{ id: "q1", question: "Pick several?", options: [{ label: "Option A" }, { label: "Option B" }], multi: true },
 		]);
-		expect((await answerSelect(guest, "Next →")).labels).toContain("Next →");
+		const select = await nextSelect(guest);
+		expect(publish.mock.calls[0]![0].snapshot().inputKind).toBe("ask");
+		expect(select.labels).toContain("Next →");
+		expect(select).not.toHaveProperty("ask");
+		guest.send({ t: "ui-response", reqId: select.reqId, value: "Next →" });
 		const settled = await result;
 		expect(settled).toMatchObject({ kind: "submit", results: [{ selectedOptions: [] }] });
 		if (settled?.kind === "submit") expect(settled.results[0]?.customInput).toBeUndefined();
@@ -600,6 +606,7 @@ describe("guest HTML form race", () => {
 		expect((await answer(guest, "select", "Next →")).checkedIndices).toEqual([1]);
 		// A value breaking the form's rules is asked again with the reason; sending it again keeps it.
 		const workers = await answer(guest, "editor", "0");
+		expect(workers).not.toHaveProperty("ask");
 		expect(workers.prefill).toBe("3");
 		const retry = await answer(guest, "editor", "0");
 		expect(retry.prefill).toBe("0");

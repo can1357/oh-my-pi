@@ -40,8 +40,8 @@ export interface SpotlightOriginal {
 	windows?: SpotlightWindow[];
 	/**
 	 * One character per original line, from its first (at most {@link SPOTLIGHT_VIEW_LINES}): the line's rank among
-	 * the lines Spotlight scored, `0` (coldest) to `9` (hottest), `-` for a line it never scored. Lines past the end
-	 * are unscored.
+	 * the scored lines in view, `0` (coldest) to `9` (hottest), `-` for a line it never scored. Trailing unscored
+	 * lines are omitted, and heat outside the view is not recorded.
 	 */
 	heat: string;
 	/** Runs of original lines the model was shown verbatim, `[first, last]` 1-based positions in the original. */
@@ -196,27 +196,34 @@ export function spotlightDetails(details: unknown): SpotlightDetails | undefined
 }
 
 /**
- * The {@link SpotlightOriginal.heat} of per-line scores: each scored line's rank among them in ten steps, ties sharing
- * their mean place. Spotlight's attention is heavy-tailed (a line or two take most of it), so a share of the hottest
- * line would put nearly every line at `0`.
+ * Each scored line's rank among the scored lines, 0 (coldest) through 1 (hottest), ties sharing their mean place; a
+ * lone scored line ranks 1, unscored lines are null. Spotlight's attention is heavy-tailed (a line or two take most of
+ * it), so a share of the hottest line would put nearly every line near 0.
  */
-export function encodeHeat(scores: readonly (number | null)[]): string {
-	const n = Math.min(scores.length, SPOTLIGHT_VIEW_LINES);
+export function heatRanks(scores: readonly (number | null)[]): (number | null)[] {
 	const order: { score: number; line: number }[] = [];
-	for (let i = 0; i < n; i++) {
-		const score = scores[i];
-		if (score !== null && score !== undefined) order.push({ score, line: i });
+	for (let line = 0; line < scores.length; line++) {
+		const score = scores[line];
+		if (score !== null && score !== undefined) order.push({ score, line });
 	}
 	order.sort((a, b) => a.score - b.score);
-	const digits = Array.from<string>({ length: n }).fill("-");
+	const ranks = Array.from<number | null>({ length: scores.length }).fill(null);
 	for (let i = 0; i < order.length;) {
 		let j = i;
 		while (j + 1 < order.length && order[j + 1].score === order[i].score) j++;
-		const digit = String(order.length > 1 ? Math.round(((i + j) / 2 / (order.length - 1)) * 9) : 9);
-		for (let k = i; k <= j; k++) digits[order[k].line] = digit;
+		const rank = order.length > 1 ? (i + j) / 2 / (order.length - 1) : 1;
+		for (let k = i; k <= j; k++) ranks[order[k].line] = rank;
 		i = j + 1;
 	}
-	return digits.join("").replace(/-+$/, "");
+	return ranks;
+}
+
+/** Heat digits for per-line scores; a bounded view ranks its visible prefix only. Trailing blanks are implicit. */
+export function encodeHeat(scores: readonly (number | null)[], maxLines = scores.length): string {
+	const ranks = heatRanks(scores.length > maxLines ? scores.slice(0, maxLines) : scores);
+	let heat = "";
+	for (const rank of ranks) heat += rank === null ? "-" : String(Math.round(rank * 9));
+	return heat.replace(/-+$/, "");
 }
 
 /** {@link SpotlightOriginal.kept} of a per-line kept mask. */

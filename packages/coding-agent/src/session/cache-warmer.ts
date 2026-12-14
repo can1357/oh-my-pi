@@ -11,9 +11,11 @@
  * still active, "idle" after it settles — and stops on context change, mode
  * change, or a refresh that misses the cache.
  *
- * A refresh ("rent") is a `max_tokens: 0` pre-warm where the catalog declares
- * the endpoint accepts one, else a one-token replay priced with the output the
- * session's earlier replays of the model were actually billed. While
+ * A refresh ("rent") is the one the catalog declares for the provider's
+ * endpoint (`prompt-cache-refresh`): a `max_tokens: 0` pre-warm, or a replay
+ * under a one-token output cap the wire enforces, read to its terminal usage
+ * and priced with the output the session's earlier replays of the model were
+ * actually billed. While
  * streaming, renting continues as long as the refresh spend since the last
  * real request plus the next refresh stays within the cheapest buy-out
  * (ski rental): the extra cost of re-writing the prefix once it expires, or,
@@ -23,9 +25,13 @@
  * so an entry whose lifetime outlasts it (Anthropic's 1h tier) is only warmed
  * while a run is active.
  *
- * A model is warmed only when its catalog entry (or a models.yml `promptCache`
- * override) declares a lifetime for the retention tier the request used, so
- * providers whose replay behavior is unvalidated are never touched.
+ * A model is warmed only when the catalog declares its refresh: an undeclared
+ * provider, an endpoint that refuses its pre-warm, and a request the refresh
+ * cannot carry leave the entry to expire. A tier without a declared lifetime
+ * (catalog or models.yml `promptCache`) is assumed to last five minutes. While
+ * Anthropic's cache keepalive renews the entry's request (`cache_touch`), the
+ * entry lives at least until the renewal lapses and the warmer holds its own
+ * refreshes off.
  */
 import {
 	type Api,
@@ -37,7 +43,8 @@ import {
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
-import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/prompt-cache-prewarm";
+import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
@@ -65,11 +72,10 @@ export function capCacheWarmingMode(mode: CacheWarmingMode, cap: CacheWarmingMod
 export type CacheWarmingStrategy = "auto" | "keepalive" | "compact";
 
 /**
- * How a refresh reaches the provider: "prewarm" sends the request with
- * `max_tokens: 0` (no output billed), "replay" re-sends it with a one-token
- * output cap and cuts generation off.
+ * How a refresh reaches the provider, as the catalog declares it: "prewarm" sends the request with
+ * `max_tokens: 0` (no output billed), "replay" re-sends it under a one-token output cap the wire enforces.
  */
-export type CacheWarmingRentMethod = "prewarm" | "replay";
+export type CacheWarmingRentMethod = PromptCacheRefresh;
 
 /** Identity of a refresh actually sent to the provider. */
 export interface CacheWarmingRefreshStart {
@@ -84,10 +90,7 @@ export interface CacheWarmingRefreshEnd extends CacheWarmingRefreshStart {
 	outcome: "hit" | "miss" | "error" | "aborted";
 	/** Present only when onWarmed recorded this refresh, including an aborted one the provider had already accepted. */
 	usage?: Usage;
-	/**
-	 * Why warming stopped; absent when warming continues (the refresh rescheduled, a rejected pre-warm fell back
-	 * to a replay, or a new request replaced the run).
-	 */
+	/** Why warming stopped; absent when warming continues (the refresh rescheduled, or a new request replaced the run). */
 	warmingStopReason?: string;
 }
 
@@ -108,10 +111,16 @@ const IDLE_CONTINUATION_PROBABILITY = 0.15;
 const CACHE_WARMING_DECIDE_TIMEOUT_MS = 2_000;
 /**
  * Billed output tokens a replay is priced at before the session observed one
- * for the model. A replay is cut off at its first generated block, yet
- * measured replays were all billed more than one token, some over 16k.
+ * for the model: deliberately pessimistic until a billed replay replaces it.
  */
 const REPLAY_OUTPUT_PRIOR_TOKENS = 512;
+/** Lifetime assumed for a tier the model declares none for: the five minutes most providers keep an entry. */
+const ASSUMED_PROMPT_CACHE_TTL_SECONDS = 300;
+/**
+ * While a keepalive holds the entry, the next decision waits until this long before the hold lapses: two
+ * renewal intervals, so a live keepalive has moved the hold on by then and a stopped one leaves time to refresh.
+ */
+const KEEPALIVE_REFRESH_LEAD_MS = 60_000;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
 /** Minimum remaining cache lifetime for a warming decision to act. */
@@ -182,18 +191,11 @@ export function resolvePromptCacheTier(
 }
 
 /**
- * Lifetime of the prompt cache entry a request writes, from the model's
- * `promptCache` tier for the retention the request used. Undefined when the
- * model has no lifetime for that tier or caching is off.
+ * Lifetime of `model`'s entries written under `tier`, counted from their last touch: the model's declared
+ * `promptCache` lifetime, else five minutes. Every expiry the session computes goes through it.
  */
-export function getPromptCacheTtlMs(
-	model: Model<Api>,
-	options: SimpleStreamOptions | undefined,
-	isOAuthToken = false,
-): number | undefined {
-	const tier = resolvePromptCacheTier(model, options, isOAuthToken);
-	const seconds = tier === undefined ? undefined : model.promptCache?.[tier];
-	return seconds === undefined ? undefined : seconds * 1000;
+export function promptCacheTtlMs(model: Model<Api>, tier: PromptCacheTier): number {
+	return (model.promptCache?.[tier] ?? ASSUMED_PROMPT_CACHE_TTL_SECONDS) * 1000;
 }
 
 /**
@@ -246,24 +248,17 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 }
 
 /**
- * True once the replay starts generating output. Providers with early cache
- * usage are cut off here; Converse must continue to terminal metadata under
- * its one-token wire cap.
+ * A replay of `request` capped at one output token. Adaptive Converse ignores thinkingBudgets on the wire, so
+ * each supported effort is zeroed: the generic mapper then cannot inflate maxTokens, including after
+ * mandatory-effort normalization selects its default.
  */
-function isGenerationEvent(event: AssistantMessageEvent): boolean {
-	switch (event.type) {
-		case "text_start":
-		case "thinking_start":
-		case "toolcall_start":
-		case "image_end":
-			return true;
-		case "text_delta":
-		case "thinking_delta":
-		case "toolcall_delta":
-			return event.delta.length > 0;
-		default:
-			return false;
+function replayOptions({ model, options }: CacheWarmRequest): SimpleStreamOptions {
+	if (model.api !== "bedrock-converse-stream" || model.thinking?.mode !== "anthropic-adaptive") {
+		return { ...options, maxTokens: 1 };
 	}
+	const thinkingBudgets = { ...options.thinkingBudgets };
+	for (const effort of model.thinking.efforts) thinkingBudgets[effort] = 0;
+	return { ...options, maxTokens: 1, thinkingBudgets };
 }
 
 function price(
@@ -393,6 +388,8 @@ export interface CacheBridgeCompactor {
 interface ActiveRun extends CacheWarmRequest {
 	change: () => PromptCacheChange | undefined;
 	tier: PromptCacheTier;
+	/** The refresh the catalog declares for the model's endpoint. */
+	refresh: CacheWarmingRentMethod;
 	delayMs: number;
 	startedAt: number;
 	controller: AbortController;
@@ -439,8 +436,10 @@ export interface ConfirmedPromptCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
 	touchedAt: number;
-	/** Undefined when the model declares no lifetime for the tier. */
-	ttlMs?: number;
+	/** Lifetime after the last touch ({@link promptCacheTtlMs}). */
+	ttlMs: number;
+	/** Anthropic's cache keepalive holds the entry at least until then while it renews the entry's request. */
+	keptAliveUntil?: number;
 	/** Prompt size (input + cacheRead + cacheWrite) of the response that confirmed the entry. */
 	promptTokens: number;
 	/** What the next request sends differently, so it cannot read the entry. */
@@ -474,6 +473,17 @@ interface TrackedCacheEntry {
 	change: () => PromptCacheChange | undefined;
 	refreshMissed?: boolean;
 	promptTokens?: number;
+	/** Provider session the request went out under: the keepalive registry's key. */
+	sessionId?: string;
+	/** Provider request id of the response that confirmed the entry: the keepalive record that may hold it. */
+	requestId?: string;
+}
+
+/** When Anthropic's cache keepalive stops holding `entry` unless it renews again; undefined while it holds nothing. */
+function keptAliveUntil(entry: TrackedCacheEntry): number | undefined {
+	return entry.sessionId !== undefined && entry.requestId !== undefined
+		? claudeCacheKeepaliveHeldUntil(entry.sessionId, entry.requestId)
+		: undefined;
 }
 
 /** Everything the warmer needs from its host; injected so the core stays session-agnostic. */
@@ -518,7 +528,7 @@ export class CacheWarmer {
 	#pendingEntry?: TrackedCacheEntry;
 	#inactive: CacheWarmingStatus;
 	readonly #deps: CacheWarmerDeps;
-	/** Models whose endpoint rejected a pre-warm this session; they are refreshed by replay. */
+	/** Models whose endpoint rejected a pre-warm this session: their entries are left to expire. */
 	readonly #prewarmRefused = new Set<string>();
 	/** Billed output of this session's replays, per model: the running mean prices the next replay. */
 	readonly #replayOutput = new Map<string, { replays: number; tokens: number }>();
@@ -605,12 +615,12 @@ export class CacheWarmer {
 	/**
 	 * Cache entry the latest confirmed request wrote, while the conversation
 	 * still matches it. Tracked even when warming is off or the request cannot
-	 * be replayed; undefined until a response reports cache usage, and when the
-	 * model declares no lifetime for the tier or caching is off.
+	 * be refreshed; undefined until a response reports cache usage, and when
+	 * caching is off.
 	 */
 	get cacheEntry(): PromptCacheEntry | undefined {
 		const entry = this.confirmedEntry;
-		if (!entry || entry.change !== undefined || entry.ttlMs === undefined) return undefined;
+		if (!entry || entry.change !== undefined) return undefined;
 		return { touchedAt: entry.touchedAt, tier: entry.tier, ttlMs: entry.ttlMs };
 	}
 
@@ -621,12 +631,13 @@ export class CacheWarmer {
 	}
 
 	#confirmed(entry: TrackedCacheEntry, change: PromptCacheChange | undefined): ConfirmedPromptCacheEntry {
-		const seconds = entry.model.promptCache?.[entry.tier];
+		const heldUntil = keptAliveUntil(entry);
 		return {
 			model: entry.model,
 			tier: entry.tier,
 			touchedAt: entry.touchedAt,
-			ttlMs: seconds === undefined ? undefined : seconds * 1000,
+			ttlMs: promptCacheTtlMs(entry.model, entry.tier),
+			...(heldUntil !== undefined ? { keptAliveUntil: heldUntil } : {}),
 			change,
 			refreshMissed: entry.refreshMissed === true,
 			promptTokens: entry.promptTokens ?? 0,
@@ -648,7 +659,10 @@ export class CacheWarmer {
 		const isOAuthToken =
 			request.model.api === "anthropic-messages" && typeof apiKey === "string" && isAnthropicOAuthToken(apiKey);
 		const tier = resolvePromptCacheTier(request.model, request.options, isOAuthToken);
-		const entry = tier === undefined ? undefined : { model: request.model, tier, touchedAt: Date.now(), change };
+		const entry: TrackedCacheEntry | undefined =
+			tier === undefined
+				? undefined
+				: { model: request.model, tier, touchedAt: Date.now(), change, sessionId: request.options.sessionId };
 		// The entry's lifetime, and so the next decision, counts from the send, past any wait for a provider slot.
 		const dispatched = () => {
 			if (!entry) return;
@@ -669,15 +683,21 @@ export class CacheWarmer {
 			this.#stop("request disabled prompt caching");
 			return dispatched;
 		}
+		const refresh = promptCacheRefresh(request.model);
+		if (refresh === undefined) {
+			this.#stop("provider has no prompt-cache refresh");
+			return dispatched;
+		}
 		const delayMs = this.#delayFor(request.model, entry.tier);
 		if (delayMs === undefined) {
-			this.#stop("cache lifetime unavailable");
+			this.#stop("cache lifetime too short to refresh");
 			return dispatched;
 		}
 		this.#run = {
 			...request,
 			change,
 			tier: entry.tier,
+			refresh,
 			entry,
 			delayMs,
 			startedAt: Date.now(),
@@ -698,7 +718,8 @@ export class CacheWarmer {
 	 * Confirm the in-flight request's cache entry and adopt the retention tier
 	 * its response actually wrote, so the schedule follows the provider's
 	 * decision rather than a guess about the credential. A failed response, or
-	 * one that neither read nor wrote the cache, never publishes its entry.
+	 * one that neither read nor wrote the cache, never publishes its entry; a
+	 * completed one that did neither stops warming it, as nothing was cached.
 	 */
 	onResponse(message: AssistantMessage): void {
 		const observed = observedPromptCacheTier(message.usage);
@@ -708,7 +729,15 @@ export class CacheWarmer {
 			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
+				pending.requestId = message.requestId;
 				this.#entry = pending;
+			} else if (
+				message.stopReason !== "error" &&
+				message.stopReason !== "aborted" &&
+				this.#run?.entry === pending
+			) {
+				this.#stop("response used no prompt cache");
+				return;
 			}
 		}
 		const run = this.#run;
@@ -717,7 +746,7 @@ export class CacheWarmer {
 		if (observed === undefined || observed === run.tier) return;
 		const delayMs = this.#delayFor(run.model, observed);
 		if (delayMs === undefined) {
-			this.#stop("cache lifetime unavailable");
+			this.#stop("cache lifetime too short to refresh");
 			return;
 		}
 		clearTimeout(run.timer);
@@ -754,21 +783,18 @@ export class CacheWarmer {
 	}
 
 	#delayFor(model: Model<Api>, tier: PromptCacheTier): number | undefined {
-		const seconds = model.promptCache?.[tier];
-		return seconds === undefined ? undefined : getCacheWarmingDelayMs(seconds * 1000);
+		return getCacheWarmingDelayMs(promptCacheTtlMs(model, tier));
 	}
 
-	/** When the run's entry expires, counted from its latest touch. */
-	#expiresAt(run: ActiveRun): number | undefined {
-		const seconds = run.model.promptCache?.[run.tier];
-		return seconds === undefined ? undefined : run.entry.touchedAt + seconds * 1000;
+	/** When the run's entry expires: its lifetime from the latest touch, or later while a keepalive holds it. */
+	#expiresAt(run: ActiveRun): number {
+		return Math.max(run.entry.touchedAt + promptCacheTtlMs(run.model, run.tier), keptAliveUntil(run.entry) ?? 0);
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
 	#compactDeadline(run: ActiveRun): number | undefined {
-		const expiresAt = this.#expiresAt(run);
-		if (expiresAt === undefined || expiresAt - BRIDGE_COMPACTION_LEAD_MS <= run.entry.touchedAt) return undefined;
-		return expiresAt - BRIDGE_COMPACTION_LEAD_MS;
+		const deadline = this.#expiresAt(run) - BRIDGE_COMPACTION_LEAD_MS;
+		return deadline > run.entry.touchedAt ? deadline : undefined;
 	}
 
 	#idleStopReason(run: ActiveRun): string | undefined {
@@ -803,14 +829,18 @@ export class CacheWarmer {
 	}
 
 	/**
-	 * Arms the next decision: at the refresh point, or, while streaming, at the compaction deadline when the
+	 * Schedules the next decision: at the refresh point, or, while streaming, at the compaction deadline when the
 	 * decision taken then would compact. A streaming request that cannot be refreshed and has no compaction
 	 * ahead stops here.
 	 */
 	#schedule(run: ActiveRun): void {
 		run.extensionOverride = false;
 		const now = Date.now();
-		run.nextWarmAt = now + run.delayMs;
+		// Anchor the refresh to when the entry was written, not to when the
+		// schedule is armed: expiry counts from the entry write (touchedAt), so
+		// rescheduling from `now` (e.g. after a tier change in onResponse) can
+		// push the refresh past the expiry safety margin.
+		run.nextWarmAt = run.entry.touchedAt + run.delayMs;
 		if (run.phase === "idle") {
 			const reason = this.#idleStopReason(run);
 			if (reason) {
@@ -821,12 +851,17 @@ export class CacheWarmer {
 			const deadline = this.#compactDeadline(run);
 			if (deadline !== undefined && this.#evaluate(run, deadline).decision.action === "compact") {
 				run.nextWarmAt = Math.max(now, deadline);
-			} else if (!run.replayable) {
-				this.#stop("request cannot be replayed safely");
+			} else if (this.#rentMethod(run) === undefined) {
+				this.#stop("request cannot be refreshed");
 				return;
 			}
 		}
-		run.timer = setTimeout(() => void this.#decideAt(run), Math.max(0, run.nextWarmAt - now));
+		this.#arm(run);
+	}
+
+	/** Arms the decision timer for `run.nextWarmAt`. */
+	#arm(run: ActiveRun): void {
+		run.timer = setTimeout(() => void this.#decideAt(run), Math.max(0, run.nextWarmAt - Date.now()));
 		run.timer.unref?.();
 	}
 
@@ -869,6 +904,15 @@ export class CacheWarmer {
 		run.timer = undefined;
 		run.refreshSentAt = undefined;
 		if (!this.#validateRun(run)) return;
+		// A keepalive renewing the entry keeps it at no cost: decide only once a stopped one would let it lapse.
+		const heldUntil = keptAliveUntil(run.entry);
+		if (heldUntil !== undefined && heldUntil - KEEPALIVE_REFRESH_LEAD_MS > Date.now()) {
+			run.nextWarmAt = heldUntil - KEEPALIVE_REFRESH_LEAD_MS;
+			const reason = run.phase === "idle" ? this.#idleStopReason(run) : undefined;
+			if (reason) this.#stop(reason);
+			else this.#arm(run);
+			return;
+		}
 		// Use the scheduled slot for bridge selection; validation checks wall-clock expiry.
 		const evaluation = this.#evaluate(run, run.nextWarmAt);
 		const { decision, stopReason } = evaluation;
@@ -885,8 +929,8 @@ export class CacheWarmer {
 			return;
 		}
 		// "warm" is only ever decided, or accepted from an extension, with a method.
-		if (decision.method) await this.#refresh(run, decision.method, extensionOverride);
-		else this.#stop("request cannot be replayed safely", { decision, extensionOverride });
+		if (decision.method) await this.#send(run, decision.method, extensionOverride);
+		else this.#stop("request cannot be refreshed", { decision, extensionOverride });
 	}
 
 	/**
@@ -913,21 +957,15 @@ export class CacheWarmer {
 		if (outcome === "failed-unaccepted" && this.#validateRun(run)) {
 			const method = this.#rentMethod(run);
 			if (method) {
-				await this.#refresh(run, method, extensionOverride);
+				await this.#send(run, method, extensionOverride);
 				return;
 			}
 		}
 		if (this.#run === run) this.#stop("bridge compaction failed", { decision, extensionOverride });
 	}
 
-	/** Sends one refresh; a pre-warm the endpoint refuses is replayed in the same slot. */
-	async #refresh(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<void> {
-		const refused = await this.#send(run, method, extensionOverride);
-		if (refused && this.#validateRun(run)) await this.#send(run, "replay", extensionOverride);
-	}
-
-	/** Sends a refresh and settles the run on its outcome; true when the endpoint refused a pre-warm. */
-	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<boolean> {
+	/** Sends a refresh and settles the run on its outcome. */
+	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<void> {
 		run.extensionOverride = extensionOverride;
 		run.refreshSentAt = undefined;
 		const refresh: CacheWarmingRefreshStart = {
@@ -942,7 +980,10 @@ export class CacheWarmer {
 		// Superseded by when the provider sends it, past any wait for an in-flight slot.
 		const queuedAt = Date.now();
 		try {
-			const message = method === "prewarm" ? await this.#prewarm(run) : await this.#replay(run);
+			const message = await this.#request(
+				run,
+				method === "prewarm" ? { ...run.options, prewarm: true } : replayOptions(run),
+			);
 			const sentAt = run.refreshSentAt ?? queuedAt;
 			// Record before the abort check: a refresh cancelled or replaced after the
 			// provider accepted it was still billed, and spend tracking must see it.
@@ -963,17 +1004,18 @@ export class CacheWarmer {
 			}
 			if (this.#run !== run) {
 				outcome = "aborted";
-				return false;
+				return;
 			}
 			// Anthropic answers a pre-warm it does not take with `invalid_request_error`, an HTTP 400.
 			if (method === "prewarm" && message?.stopReason === "error" && message.errorStatus === 400) {
-				// This endpoint does not take a pre-warm for the model: replay instead, now and for the session.
+				// The endpoint does not take a pre-warm for the model: its entries expire for the rest of the session.
 				this.#prewarmRefused.add(modelKey(run.model));
-				return true;
+				this.#stop("endpoint refused the pre-warm");
+				return;
 			}
 			if (!message || message.stopReason === "error") {
 				this.#stop("refresh failed");
-				return false;
+				return;
 			}
 			// A refresh that re-wrote the prefix (or read nothing) means the entry was
 			// already gone or the refresh no longer lands on its key; further
@@ -984,7 +1026,7 @@ export class CacheWarmer {
 				if (message.usage.cacheWrite > 0) this.#touch(run, sentAt, message.usage);
 				else run.entry.refreshMissed = true;
 				this.#stop("refresh missed the cache");
-				return false;
+				return;
 			}
 			outcome = "hit";
 			// A hit proves the run's entry exists even before its own response
@@ -999,17 +1041,18 @@ export class CacheWarmer {
 				...(run.warmingStopReason ? { warmingStopReason: run.warmingStopReason } : {}),
 			});
 		}
-		return false;
 	}
 
-	/** Sends the request with `max_tokens: 0`: the provider reads the prompt and returns usage without generating. */
-	async #prewarm(run: ActiveRun): Promise<AssistantMessage | undefined> {
+	/**
+	 * Sends the run's request as a refresh with `options` and reads it to its end: the reply, the provider's
+	 * error, or, for a refresh the run cancelled after the provider accepted it, the usage billed so far.
+	 */
+	async #request(run: ActiveRun, options: SimpleStreamOptions): Promise<AssistantMessage | undefined> {
 		const onPayload = run.options.onPayload;
 		let stream: CacheWarmStream;
 		try {
 			stream = await this.#deps.stream(run.model, run.context, {
-				...run.options,
-				prewarm: true,
+				...options,
 				signal: run.controller.signal,
 				onPayload: (payload, model, signal) => {
 					run.refreshSentAt = Date.now();
@@ -1019,54 +1062,6 @@ export class CacheWarmer {
 		} catch {
 			return undefined;
 		}
-		try {
-			for await (const event of stream) {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-			}
-		} catch {
-			// A broken stream still settles its result below.
-		}
-		try {
-			return await stream.result();
-		} catch {
-			return undefined;
-		}
-	}
-
-	/**
-	 * Requests one output token. Anthropic Messages cuts off at its first
-	 * generated block after reporting early cache usage. Converse suppresses
-	 * adaptive allowance and runs to terminal metadata under a true one-token
-	 * total-generation cap.
-	 */
-	async #replay(run: ActiveRun): Promise<AssistantMessage | undefined> {
-		const cutoff = new AbortController();
-		let stream: CacheWarmStream;
-		const onPayload = run.options.onPayload;
-		const replayOptions: SimpleStreamOptions = {
-			...run.options,
-			maxTokens: 1,
-			signal: AbortSignal.any([run.controller.signal, cutoff.signal]),
-			onPayload: (payload, model, signal) => {
-				run.refreshSentAt = Date.now();
-				return onPayload?.(payload, model, signal);
-			},
-		};
-		if (run.model.api === "bedrock-converse-stream" && run.model.thinking?.mode === "anthropic-adaptive") {
-			// Adaptive Converse ignores thinkingBudgets on the wire. Zero each
-			// supported effort so the generic mapper cannot inflate maxTokens,
-			// including after mandatory-effort normalization selects its default.
-			const thinkingBudgets = { ...run.options.thinkingBudgets };
-			for (const effort of run.model.thinking.efforts) thinkingBudgets[effort] = 0;
-			replayOptions.thinkingBudgets = thinkingBudgets;
-		}
-		try {
-			stream = await this.#deps.stream(run.model, run.context, replayOptions);
-		} catch {
-			return undefined;
-		}
-		const needsTerminalUsage = run.model.api === "bedrock-converse-stream";
 		let partial: AssistantMessage | undefined;
 		try {
 			for await (const event of stream) {
@@ -1076,10 +1071,6 @@ export class CacheWarmer {
 					break;
 				}
 				partial = event.partial;
-				if (isGenerationEvent(event) && !needsTerminalUsage) {
-					cutoff.abort();
-					break;
-				}
 			}
 		} catch {
 			// Stream failures past acceptance still carry the envelope's usage.
@@ -1087,7 +1078,7 @@ export class CacheWarmer {
 		try {
 			await stream.result();
 		} catch {
-			// The deliberate cutoff surfaces as an aborted result.
+			// A cancelled refresh surfaces as an aborted result.
 		}
 		if (!partial) return undefined;
 		const usage: Usage = { ...partial.usage };
@@ -1109,16 +1100,17 @@ export class CacheWarmer {
 		return observed ? observed.tokens / observed.replays : REPLAY_OUTPUT_PRIOR_TOKENS;
 	}
 
-	/** The safest refresh the request supports, or undefined when refreshing it could change its cache key. */
+	/**
+	 * The run's declared refresh when this request can carry it; undefined, leaving the entry to expire, when
+	 * refreshing could change its cache key or the endpoint refuses the pre-warm.
+	 */
 	#rentMethod(run: ActiveRun): CacheWarmingRentMethod | undefined {
 		if (!run.replayable) return undefined;
+		if (run.refresh !== "prewarm") return run.refresh;
 		// The endpoint refuses `max_tokens: 0` with a forced tool choice.
 		const toolChoice = run.options.toolChoice;
-		const prewarm =
-			isPromptCachePrewarmSupported(run.model) &&
-			(toolChoice === undefined || toolChoice === "auto" || toolChoice === "none") &&
-			!this.#prewarmRefused.has(modelKey(run.model));
-		return prewarm ? "prewarm" : "replay";
+		const forced = toolChoice !== undefined && toolChoice !== "auto" && toolChoice !== "none";
+		return forced || this.#prewarmRefused.has(modelKey(run.model)) ? undefined : "prewarm";
 	}
 
 	/**
@@ -1146,12 +1138,8 @@ export class CacheWarmer {
 		if (this.#run !== run) return false;
 		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
-		if (!reason) {
-			const expiresAt = this.#expiresAt(run);
-			if (expiresAt === undefined) reason = "cache lifetime unavailable";
-			else if (Date.now() > expiresAt - CACHE_WARMING_EXPIRY_MARGIN_MS)
-				reason = "cache expiry safety margin reached";
-		}
+		if (!reason && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
+			reason = "cache expiry safety margin reached";
 		if (!reason) return true;
 		this.#stop(reason);
 		return false;
@@ -1199,7 +1187,7 @@ export class CacheWarmer {
 		const stopReason = !economicsAvailable
 			? "cache economics unavailable"
 			: method === undefined
-				? "request cannot be replayed safely"
+				? "request cannot be refreshed"
 				: expectedSavings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
 					? "expected savings below threshold"
 					: "refresh spend reached the cost of losing the cache";

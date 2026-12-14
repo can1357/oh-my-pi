@@ -19,6 +19,7 @@ test.each<[string | undefined, HostFamily, boolean]>([
 	["https://api.deepseek.com/v1", "deepseekFamily", true],
 	["https://chat.deepseek.com/api", "deepseekFamily", true],
 	["https://chat.deepseek.com/api", "deepseekDirect", false],
+	["https://api.minimax.cn/anthropic", "minimax", true],
 ])("hostMatchesUrl(%s, %s) is %p", (url, host, expected) => {
 	expect(hostMatchesUrl(url, host)).toBe(expected);
 });
@@ -29,6 +30,7 @@ test.each<[string, string, HostFamily, boolean]>([
 	// Fireworks matches by URL marker only.
 	["fireworks", "https://example.com/v1", "fireworks", false],
 	["custom", "https://api.fireworks.ai/inference/v1", "fireworks", true],
+	["minimax-cn", "https://example.com/anthropic", "minimax", true],
 ])("modelMatchesHost(%s @ %s, %s) is %p", (provider, baseUrl, host, expected) => {
 	expect(modelMatchesHost({ provider, baseUrl }, host)).toBe(expected);
 });

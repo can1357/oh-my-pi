@@ -350,10 +350,11 @@ describe("AgentSession queued steer delivery", () => {
 					withLocalSubmission: async (_text, submit) => submit(),
 					hasActiveBtw: () => false,
 					hasActiveOmfg: () => false,
+					isGuidedGoalInterviewActive: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
-				await ctx.composer.onSubmit?.("change direction");
-				await ctx.composer.onSubmit?.("");
+				await ctx.composer.onSubmit?.("change direction", ["change direction"]);
+				await ctx.composer.onSubmit?.("", []);
 			},
 		],
 		[
@@ -380,7 +381,8 @@ describe("AgentSession queued steer delivery", () => {
 				await session.steer("change direction");
 				releaseTool();
 				await withTimeout(preparing.promise, 2_000, "steered call was not prepared");
-				expect(session.hasInterruptibleInput).toBe(true);
+				// On its way into the prepared request: an empty Enter leaves it, a plain abort still answers it.
+				expect(session.hasInterruptibleInput).toBe(false);
 				const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL });
 				releasePreparation.resolve();
 				await withTimeout(interrupt, 2_000, "interrupt did not finish");
@@ -403,6 +405,55 @@ describe("AgentSession queued steer delivery", () => {
 		});
 	}
 
+	it("a second empty Enter while the interrupt's continuation prepares its request does not interrupt it again", async () => {
+		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
+		const tool = pauseTool(session);
+		const ctx = createInteractiveModeContext({
+			session,
+			sessionManager: session.sessionManager,
+			withLocalSubmission: async (_text, submit) => submit(),
+			hasActiveBtw: () => false,
+			hasActiveOmfg: () => false,
+			isGuidedGoalInterviewActive: () => false,
+		});
+		new InputController(ctx).setupEditorSubmitHandler();
+		const preparing = Promise.withResolvers<void>();
+		const releasePreparation = Promise.withResolvers<void>();
+		let held = false;
+		const run = session.prompt("start");
+		await tool.started();
+		// A gate runs once the continuation has taken the steer off the queue, before its request opens.
+		session.agent.addBeforeModelCall(async () => {
+			if (held) return undefined;
+			held = true;
+			preparing.resolve();
+			await releasePreparation.promise;
+			return undefined;
+		});
+		try {
+			await ctx.composer.onSubmit?.("change direction", ["change direction"]);
+			const first = ctx.composer.onSubmit?.("", []);
+			await withTimeout(preparing.promise, 2_000, "the continuation was not prepared");
+			// The steer is already on its way into this request: interrupting would only restart it.
+			const second = ctx.composer.onSubmit?.("", []);
+			releasePreparation.resolve();
+			await withTimeout(Promise.all([first, second]), 2_000, "the Enters did not settle");
+			await withTimeout(session.waitForIdle(), 2_000, "queued input did not finish");
+			await run;
+		} finally {
+			releasePreparation.resolve();
+		}
+
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 1)).toContain("change direction");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		// The first Enter's interrupt marker only: a second interrupt would add another and restart the request.
+		const interrupted = session.agent.state.messages.filter(
+			message => message.role === "assistant" && message.stopReason === "aborted" && message.content.length === 0,
+		);
+		expect(interrupted).toHaveLength(1);
+	});
+
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {
 		const { session } = createSession(["host answer"]);
 		const { queuedShape, cleared, hasQueuedAfterClear } = await runWithYield(session, async () => {
@@ -417,7 +468,9 @@ describe("AgentSession queued steer delivery", () => {
 		});
 
 		expect(queuedShape).toEqual(["ultrathink-notice", "user"]);
-		expect(cleared.steering).toEqual([{ text: "ultrathink fix it", images: undefined }]);
+		expect(cleared.steering).toEqual([
+			{ text: "ultrathink fix it", richText: ["ultrathink fix it"], images: undefined },
+		]);
 		expect(hasQueuedAfterClear).toBe(false);
 	});
 
@@ -483,7 +536,7 @@ describe("AgentSession queued steer delivery", () => {
 			return session.getQueuedMessages();
 		});
 
-		expect(queued).toEqual({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
+		expect(queued).toMatchObject({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
 		expect(session.messages.filter(m => m.role === "custom" && m.customType === "skill-prompt")).toMatchObject([
 			{ content: expect.stringContaining("focus on risks\nand correctness") },
 		]);
@@ -642,7 +695,7 @@ describe("AgentSession queued steer delivery", () => {
 			});
 
 			expect(promoted).toBe(true);
-			expect(queued).toEqual({
+			expect(queued).toMatchObject({
 				steering: ["existing", "duplicate"],
 				followUp: ["unrelated", "duplicate"],
 				liveSteered: 0,
@@ -688,7 +741,11 @@ describe("AgentSession queued steer delivery", () => {
 				// raw-text record must follow so the caller can still remove it by the
 				// exact "/cmd args" it originally submitted.
 				expect(session.promoteQueuedMessage("/cmd args")).toBe(true);
-				expect(session.getQueuedMessages()).toEqual({ steering: ["Expanded args"], followUp: [], liveSteered: 0 });
+				expect(session.getQueuedMessages()).toMatchObject({
+					steering: ["Expanded args"],
+					followUp: [],
+					liveSteered: 0,
+				});
 				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
 				expect(session.getQueuedMessages().steering).toEqual([]);
 			} finally {
@@ -771,7 +828,7 @@ describe("AgentSession queued steer delivery", () => {
 		it("wakes an idle follow-up with one queue_update and rejects a stale promotion without replaying it", async () => {
 			const { session, mock } = createSession(["delivered"]);
 			await session.followUp("wake me");
-			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["wake me"], liveSteered: 0 });
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: ["wake me"], liveSteered: 0 });
 			const delivered = nextUserMessage(session, "wake me");
 			const updates: object[] = [];
 			const unsubscribe = session.subscribe(event => {

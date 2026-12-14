@@ -10,7 +10,7 @@ import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-fork-dedup-");
+installStatsTestIsolation("pi-stats-fork-dedup-");
 
 const TS = "2026-06-24T10:00:00.000Z";
 const LATER_TS = "2026-06-24T10:05:00.000Z";

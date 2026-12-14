@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import {
 	type FetchLiteLLMRichModelsOptions,
 	fetchLiteLLMRichModels,
@@ -11,6 +12,7 @@ import {
 import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { fixtureModel } from "./helpers/ucatalog1";
 
 const ORIGINAL_LITELLM_BASE_URL = Bun.env.LITELLM_BASE_URL;
 const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
@@ -247,7 +249,7 @@ describe("LiteLLM provider discovery", () => {
 	test("does not inherit a colliding bundled model's provider-specific wire transport (#9938)", async () => {
 		// A custom endpoint exposing `kimi-k3` must not inherit the bundled Fireworks
 		// `wireModelIdMode: "fireworks"` (the proxy rejects `accounts/fireworks/models/kimi-k3`).
-		// Only provider-independent reasoning hints may cross the provider boundary.
+		// Only the effort map may cross the provider boundary; effort support is a host contract.
 		const reference = {
 			id: "kimi-k3",
 			api: "openai-completions",
@@ -279,8 +281,20 @@ describe("LiteLLM provider discovery", () => {
 		expect(spec?.provider).toBe("e-infra");
 		expect(spec?.compat).not.toHaveProperty("wireModelIdMode");
 		expect(spec?.compat).not.toHaveProperty("toolSchemaFlavor");
-		expect(spec?.compat).toMatchObject({ supportsReasoningEffort: true, reasoningEffortMap: { max: "max" } });
+		expect(spec?.compat).not.toHaveProperty("supportsReasoningEffort");
+		expect(spec?.compat).toMatchObject({ reasoningEffortMap: { max: "max" } });
 		expect(buildModel(spec as ModelSpec<"openai-completions">).compat.wireModelIdMode).toBe("raw");
+	});
+
+	test("never borrows the base model's price for an unpriced TEE route", async () => {
+		const resolveReference = (id: string) => resolveModelReference(id, getBundledModelReferenceIndex());
+		// Only the base model's row is bundled: it names the weights, not the route's price.
+		expect(resolveReference("kimi-k3.1-pro:tee")?.cost.input).toBeGreaterThan(0);
+		const { models } = await rich(
+			{ [GROUP]: rows({ model_group: "kimi-k3.1-pro:tee", model_info: { max_input_tokens: 200_000 } }) },
+			{ referenceResolver: id => resolveReference(id) as ModelSpec<Api> | undefined },
+		);
+		expect(models?.[0]?.cost).toEqual(FREE);
 	});
 
 	test("preserves generic effort support when rich metadata and references omit it", async () => {
@@ -910,6 +924,16 @@ describe("LiteLLM provider discovery", () => {
 		expect(calls).toEqual([GROUP, V2, INFO]);
 		expect(models?.[0]).toMatchObject({ id: "legacy-gpt", contextWindow: 96_000 });
 	});
+});
+
+// Claude groups ride chat completions, where Anthropic caches nothing without explicit
+// `cache_control` breakpoints; other groups keep the plain wire (#19927).
+test.each([
+	["claude-sonnet-5-5", "anthropic"],
+	["qwen3-coder", undefined],
+] as const)("LiteLLM %s requests cache_control format %s", (id, format) => {
+	const model = buildModel(fixtureModel(id, "openai-completions", "litellm", { baseUrl: "http://localhost:4000/v1" }));
+	expect(model.compat.cacheControlFormat).toBe(format);
 });
 
 describe("LiteLLM declared model capabilities", () => {

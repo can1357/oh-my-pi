@@ -5,7 +5,6 @@
  */
 import { describe, expect, it } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { chipLabel } from "../src/ui/composer/attachments";
 import { createInputContext } from "./helpers/tcodingagen16";
 
 const LINES = Array.from({ length: 12 }, (_, i) => `line${i + 1}`).join("\n");
@@ -20,7 +19,7 @@ describe("InputController.handleFollowUp collapsed-paste expansion", () => {
 			const t = createInputContext({ ctx: { loopModeEnabled: false }, session: { isStreaming } });
 			// A paste over the collapse threshold lands as a text chip.
 			expect(t.editor.field.handlers.onPaste?.({ text: LINES })).toBe(true);
-			expect(t.editor.text()).toBe(`${chipLabel("paste", 1)} `);
+			expect(t.editor.richText()).toEqual([{ type: "paste", n: 1, content: LINES }, " "]);
 
 			await new InputController(t.ctx).handleFollowUp();
 
@@ -28,6 +27,7 @@ describe("InputController.handleFollowUp collapsed-paste expansion", () => {
 			const [text, options] = t.session.prompt.mock.calls[0]!;
 			expect(text).toBe(LINES);
 			expect(options?.streamingBehavior).toBe(behavior);
+			expect(options?.richText?.[0]).toEqual({ type: "paste", n: 1, content: LINES });
 			expect(t.editor.text()).toBe("");
 		},
 	);

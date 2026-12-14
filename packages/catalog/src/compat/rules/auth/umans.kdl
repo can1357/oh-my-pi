@@ -1,5 +1,6 @@
 auth "umans" {
-	name "Umans AI Coding Plan"
+	// Umans retired its flat Code plans on 2026-08-01; keys are now pay-per-token wallet keys.
+	name "Umans AI"
 	login "api-key" {
 		auth-url "https://app.umans.ai/billing"
 		instructions "Create or copy your Umans API key from Dashboard → API Keys."

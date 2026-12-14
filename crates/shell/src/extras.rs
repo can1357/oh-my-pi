@@ -180,7 +180,7 @@ pub(crate) fn defers_to_path(name: &BStr, argv: &[BString]) -> bool {
 		&name.to_str_lossy(),
 		argv
 			.iter()
-			.map(|arg| arg.to_str_lossy().into_owned())
+			.map(|arg| arg.to_os_str_lossy().into_owned())
 			.collect(),
 	)
 }
@@ -258,7 +258,7 @@ pub(crate) fn invocation(
 ) -> Invocation {
 	let argv = argv
 		.iter()
-		.map(|arg| arg.to_str_lossy().into_owned())
+		.map(|arg| arg.to_os_str_lossy().into_owned())
 		.collect();
 	// Files the extra creates get the shell's `umask`, not the process's.
 	let fs = config.filesystem().with_creation_mask(Some(umask));

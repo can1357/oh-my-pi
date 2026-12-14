@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatTimeoutNotice } from "../tools/details/bash";
+import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
@@ -40,6 +40,13 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import {
+	hasShellJobTransport,
+	shellJobController,
+	type ShellJobLaunch,
+	type PublishedShellJob,
+	type ShellJobAdmission,
+} from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
@@ -80,6 +87,8 @@ export interface BashExecutorOptions {
 	 * with a positive `timeout`.
 	 */
 	deadline?: ShellDeadline;
+	/** Publish units left by an embedded-shell command before returning its root status. */
+	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -125,8 +134,8 @@ export interface BashExecutorOptions {
 	streams?: PipeStreams;
 	/**
 	 * Receives the embedded shell's live trace of the command (omp-shell's
-	 * `RunTrace` snapshot) every {@link TRACE_POLL_MS} while it changed, and
-	 * once more after the run settles. The PTY path never calls it.
+	 * `RunTrace` snapshot) while it changed, at the cadence of {@link pollRunTrace},
+	 * and once more after the run settles. The PTY path never calls it.
 	 */
 	onTrace?: (trace: ShellTrace) => void;
 	/**
@@ -148,6 +157,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -176,6 +187,7 @@ export interface BashPtyOptions {
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
+	backgroundJobs?: readonly PublishedShellJob[];
 	exitCode: number | undefined;
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
@@ -191,6 +203,11 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/**
+	 * The shell stopped delivering output before the command's output ended (the output
+	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 */
+	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
 	/**
@@ -221,15 +238,24 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** Cadence of the `onTrace` poll while an embedded run is in flight. */
+/** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
+/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
+const TRACE_POLL_MAX_MS = 1_000;
+/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
+const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
 /**
- * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
- * forwards each changed snapshot, bound to the run so a card presents the
- * run itself; `stop()` takes the final one.
+ * Polls `trace` while the run is in flight and forwards each changed snapshot,
+ * bound to the run so a card presents the run itself; `stop()` takes the final one.
+ *
+ * Forwarding is linear in the trace (serialize, parse, validate, then every
+ * consumer redacts and publishes it), and the trace grows with the run. So the
+ * next poll waits {@link TRACE_POLL_IDLE_RATIO} times as long as the last one
+ * took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}: small
+ * traces keep the fast cadence, a large one costs a bounded share of the thread.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -239,7 +265,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let last = -1;
 	let latest: ShellTrace | undefined;
 	let warned = false;
-	const poll = () => {
+	const forward = (): void => {
 		const version = trace.version();
 		if (version === last) return;
 		last = version;
@@ -253,11 +279,21 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 		attachShellTrace(latest, trace);
 		onTrace(latest);
 	};
-	const timer = setInterval(poll, TRACE_POLL_MS);
+	let timer: NodeJS.Timeout;
+	const poll = (): void => {
+		const started = performance.now();
+		try {
+			forward();
+		} finally {
+			const delay = (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
+			timer = setTimeout(poll, Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, delay)));
+		}
+	};
+	timer = setTimeout(poll, TRACE_POLL_MS);
 	return {
 		stop: () => {
-			clearInterval(timer);
-			poll();
+			clearTimeout(timer);
+			forward();
 			return latest;
 		},
 	};
@@ -388,15 +424,21 @@ function trackAbortedShell(
 /** Wait for an agent session's cancelled commands to finish native TERM→KILL escalation before exit. */
 export async function drainAbortedShells(agentSessionKey: string | undefined): Promise<void> {
 	if (!agentSessionKey) return;
-	const pending = [...(abortedShells.get(agentSessionKey) ?? [])];
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const pending: Promise<void>[] = [];
 	for (const [key, cleanups] of abortedShells) {
-		if (key.startsWith(`${agentSessionKey}:async:`)) pending.push(...cleanups);
+		if (isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix)) pending.push(...cleanups);
 	}
 	await Promise.all(pending);
 }
 
 /** Keeps `shell` alive while it has live background jobs; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
+	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
+	// still needs the old retention path if one of those left an external behind.
+	const onlyObserved = () =>
+		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
+	if (onlyObserved()) return false;
 	let live: number;
 	try {
 		live = await shell.liveBackgroundJobCount();
@@ -409,7 +451,7 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 		void shell
 			.liveBackgroundJobCount()
 			.then(remaining => {
-				if (remaining > 0) return;
+				if (remaining > 0 && !onlyObserved()) return;
 				clearInterval(interval);
 				retainedShells.delete(shell);
 			})
@@ -857,6 +899,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -962,10 +1005,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 	// A fork's run settled: carry what it set into the session's shell, and keep
 	// the fork alive while background jobs it started run (dropping it kills them).
+	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
+	const controller = launch && shellJobController(launch.manager);
+	let admission: ShellJobAdmission | undefined;
+	let published: PublishedShellJob[] | undefined;
 	const settleFork = async (): Promise<{ fork?: ShellForkOutcome }> => {
 		if (!sessionBusy) return {};
 		const carried = busyShell?.adopt(executionShell) ?? false;
-		const jobs = await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
+		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
 		return { fork: { carried, jobs } };
 	};
 	const userSignal = options?.signal;
@@ -1070,11 +1117,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
+		if (controller && launch) {
+			admission = controller.admit(executionShell, launch);
+		}
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
 				env: runEnv,
+				observeJobs: admission !== undefined,
+				jobLimit: admission?.jobLimit,
 				timeoutMs: nativeTimeoutMs,
 				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
@@ -1103,6 +1155,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
+			if (controller && admission) {
+				const held = admission;
+				admission = undefined;
+				void runPromise
+					.then(
+						result => controller.discard(executionShell, result.jobs),
+						() => {},
+					)
+					.finally(() => held.release());
+			}
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
 			} else {
@@ -1133,6 +1195,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
+		if (controller && launch && admission && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
+			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		}
 		// Handle timeout
 		if (winner.result.timedOut) {
 			const annotation = formatTimeoutNotice(options?.timeout || undefined);
@@ -1191,23 +1257,28 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion
+		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
+		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
+		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
+			...(published && { backgroundJobs: published }),
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump()),
+			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
 		throw err;
 	} finally {
+		admission?.release();
 		settleTrace();
 		await sink.dispose();
 		touchRoute?.close();

@@ -169,6 +169,156 @@ afterEach(() => {
 
 withOfficialAnthropicEndpoint();
 
+describe("Anthropic refusal timeline", () => {
+	it("retains every observed SSE frame through refusal, with UTF-16 lengths but no payloads", async () => {
+		const hidden = "synthetic-private-value";
+		const repeated = 1024;
+		const frames = [
+			`: ${hidden}\n\n`,
+			`event: ping\ndata: ${hidden}\n\n`,
+			`event: vendor_preamble\ndata: ${hidden}\n\n`,
+			`event: not a safe ${hidden}\ndata: ignored\n\n`,
+			sseFrame(messageStart("msg_refused")),
+			...thinkingBlock(0, "\u{1D11E}", hidden).map(sseFrame),
+			...toolUseBlock(1, "toolu_fixture", "lookup", `{"value":"${hidden}"}`).map(sseFrame),
+			...wholeBlock(2, {
+				type: "web_search_tool_result",
+				tool_use_id: "toolu_fixture",
+				content: [{ type: "web_search_result", title: hidden, url: "https://example.test" }],
+			}).map(sseFrame),
+			sseFrame({ type: "content_block_start", index: 3, content_block: { type: "text", text: "" } }),
+			...Array<string>(repeated).fill(
+				sseFrame({ type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "x" } }),
+			),
+			sseFrame({ type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "" } }),
+			sseFrame({ type: "content_block_stop", index: 3 }),
+			sseFrame({
+				type: "message_delta",
+				delta: {
+					stop_reason: "refusal",
+					stop_details: {
+						type: "refusal",
+						category: "test_category",
+						explanation: hidden,
+						fallback_credit_token: hidden,
+					},
+				},
+				usage: { output_tokens: 31, output_tokens_details: { thinking_tokens: 0 } },
+			}),
+			sseFrame({ type: "message_stop" }),
+		];
+		const before = performance.timeOrigin + performance.now();
+		const { client } = fakeClient(() => rawSse(frames));
+		const { result, events } = await run({ client, dumpRefusals: true });
+		const terminal = events.at(-1);
+		expect(terminal?.type).toBe("error");
+		const timeline = result.refusalTimeline!;
+		expect(terminal?.type === "error" && terminal.error.refusalTimeline).toBe(timeline);
+		expect(timeline.source).toBe("sse");
+		expect(timeline.clock).toBe("client");
+		expect(timeline.startedAt).toBeGreaterThanOrEqual(before);
+		expect(timeline.startedAt + timeline.events.at(-1)!.elapsedMs).toBeLessThanOrEqual(
+			performance.timeOrigin + performance.now(),
+		);
+		expect(timeline.events).toHaveLength(frames.length);
+		expect(timeline.events.slice(0, 5).map(row => row.event)).toEqual([
+			"comment",
+			"ping",
+			"vendor_preamble",
+			"unknown",
+			"message_start",
+		]);
+		expect(timeline.events[4]).toMatchObject({ messageId: "msg_refused", inputTokens: 12, outputTokens: 0 });
+		expect(timeline.events[5]).toMatchObject({ index: 0, blockType: "thinking", chars: 0 });
+		expect(timeline.events[6]).toMatchObject({ index: 0, deltaType: "thinking_delta", chars: 2 });
+		expect(timeline.events[7]).toMatchObject({ index: 0, deltaType: "signature_delta", chars: hidden.length });
+		expect(timeline.events[9]).toMatchObject({
+			index: 1,
+			blockType: "tool_use",
+			toolId: "toolu_fixture",
+			toolName: "lookup",
+		});
+		expect(timeline.events[10]).toMatchObject({
+			deltaType: "input_json_delta",
+			chars: `{"value":"${hidden}"}`.length,
+		});
+		expect(timeline.events[12]).toMatchObject({ index: 2, blockType: "web_search_tool_result" });
+		const textDeltas = timeline.events.filter(row => row.deltaType === "text_delta");
+		expect(textDeltas.reduce((chars, row) => chars + row.chars!, 0)).toBe(repeated);
+		expect(textDeltas.at(-1)?.chars).toBe(0);
+		expect(timeline.events.at(-2)).toMatchObject({
+			event: "message_delta",
+			category: "test_category",
+			stopReason: "refusal",
+			outputTokens: 31,
+			reasoningTokens: 0,
+		});
+		expect(timeline.events.at(-1)?.event).toBe("message_stop");
+		let previous = 0;
+		for (const { elapsedMs } of timeline.events) {
+			expect(elapsedMs).toBeGreaterThanOrEqual(previous);
+			previous = elapsedMs;
+		}
+		expect(JSON.stringify(timeline)).not.toContain(hidden);
+	});
+
+	it("isolates an SDK refusal after a truncated SSE attempt and never invents a trailing stop", async () => {
+		const { client } = fakeClient(attempt =>
+			attempt === 1
+				? rawSse([": private fixture\n\n", sseFrame(messageStart("msg_discarded"))])
+				: [messageStart("msg_retry"), { type: "sdk_extension" }, messageEnd("refusal")[0]],
+		);
+		const observed: Array<[string | null, string | undefined]> = [];
+		const { result } = await run({
+			client,
+			dumpRefusals: true,
+			providerRetryWait: async () => {},
+			onSseEvent: event => {
+				observed.push([event.comment === undefined ? event.event : "comment", event.requestId]);
+			},
+		});
+		expect(result.requestId).toBe("req_mock");
+		expect(result.refusalTimeline?.source).toBe("sdk");
+		expect(result.refusalTimeline?.events.map(({ elapsedMs: _elapsedMs, ...row }) => row)).toEqual([
+			{ event: "message_start", messageId: "msg_retry", inputTokens: 12, outputTokens: 0 },
+			{ event: "sdk_extension" },
+			{ event: "message_delta", stopReason: "refusal", inputTokens: 12, outputTokens: 4 },
+		]);
+		expect(observed).toEqual([
+			["comment", "req_raw"],
+			["message_start", "req_raw"],
+			["message_start", "req_mock"],
+			["sdk_extension", "req_mock"],
+			["message_delta", "req_mock"],
+		]);
+	});
+
+	it("keeps concurrent captures independent and publishes nothing for success, abort, or opt-out", async () => {
+		const reply = (id: string, reason: string, options: AnthropicOptions) =>
+			run({ client: fakeClient(() => textEvents("fixture", reason, id)).client, ...options });
+		const controller = new AbortController();
+		const [first, second, off, success, cancelled] = await Promise.all([
+			reply("msg_first", "refusal", { dumpRefusals: true }),
+			reply("msg_second", "refusal", { dumpRefusals: true }),
+			reply("msg_off", "refusal", {}),
+			reply("msg_ok", "end_turn", { dumpRefusals: true }),
+			reply("msg_abort", "refusal", {
+				dumpRefusals: true,
+				signal: controller.signal,
+				onSseEvent: frame => {
+					if (frame.event === "message_delta") controller.abort();
+				},
+			}),
+		]);
+		expect([first, second].map(({ result }) => result.refusalTimeline?.events[0]?.messageId)).toEqual([
+			"msg_first",
+			"msg_second",
+		]);
+		expect([off, success, cancelled].map(({ result }) => result.stopReason)).toEqual(["error", "stop", "aborted"]);
+		for (const { result } of [off, success, cancelled]) expect(result.refusalTimeline).toBeUndefined();
+	});
+});
+
 describe("anthropic stream envelope handling", () => {
 	const helloBlock = textBlock(0, "hello");
 	const lateEnvelope = {
@@ -739,6 +889,28 @@ describe("anthropic stream envelope handling", () => {
 		},
 	);
 
+	it.each([
+		// An `error` frame with no data line: nothing in it to quote.
+		[
+			"an error frame without a payload",
+			() => rawSse(["event: error\n\n"]),
+			"Anthropic stream error frame without a payload",
+		],
+		// A rejection whose error has an empty message but keeps its status and type.
+		[
+			"a rejection with an empty message",
+			() => new AIError.ProviderHttpError("", 403, { code: "permission_error" }),
+			"anthropic request failed: HTTP 403, permission_error",
+		],
+	] as const)("names the cause of %s", async (_label, reply, expected) => {
+		stubCreate(() => reply());
+
+		const { result } = await run({ providerRetryWait: async () => {} });
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(expected);
+	});
+
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)
 		const bodies = stubCreate(attempt => (attempt === 1 ? [messageStart()] : textEvents("recovered")));
@@ -883,12 +1055,16 @@ describe("anthropic stream envelope handling", () => {
 
 	describe("demoted cross-model reasoning", () => {
 		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
-		// so both replay as text. Opus signed its own turn here: its unsigned block is the turn's own.
+		// so both are demoted. Opus signed its own turn here: its unsigned block is the turn's own.
+		const GEMINI_SPEC = "- `src/migrate.ts:12`: `schemaVersion = 3`";
+		const KIMI_SPEC = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
+		const CODEX_SPEC = "- `src/codex.ts:8`: `batchSize = 64`";
 		const assistant = (
 			api: AssistantMessage["api"],
 			provider: string,
 			id: string,
 			content: AssistantMessage["content"],
+			stopReason: AssistantMessage["stopReason"] = "stop",
 		): AssistantMessage => ({
 			role: "assistant",
 			content,
@@ -903,21 +1079,45 @@ describe("anthropic stream envelope handling", () => {
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: "stop",
+			stopReason,
+			timestamp: 0,
+		});
+		const resultOf = (toolCallId: string, text: string) => ({
+			role: "toolResult" as const,
+			toolCallId,
+			toolName: "read",
+			content: [{ type: "text" as const, text }],
+			isError: false,
 			timestamp: 0,
 		});
 		const reasoningContext: Context = {
 			messages: [
 				{ role: "user", content: "Plan the migration", timestamp: 0 },
-				assistant("google-generative-ai", "google", "gemini-3-pro-preview", [
-					{ type: "thinking", thinking: "gemini private plan" },
-					{ type: "text", text: "Gemini answer" },
-				]),
+				assistant(
+					"google-generative-ai",
+					"google",
+					"gemini-3-pro-preview",
+					[
+						{ type: "thinking", thinking: `WHOA!\n${GEMINI_SPEC}` },
+						{ type: "text", text: "Gemini answer" },
+						{ type: "toolCall", id: "toolu_gem", name: "read", arguments: {} },
+					],
+					"toolUse",
+				),
+				resultOf("toolu_gem", "migrate.ts contents"),
 				{ role: "user", content: "Refine it", timestamp: 0 },
-				assistant("anthropic-messages", "kimi-code", "k3", [
-					{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "kimi-signature" },
-					{ type: "text", text: "Kimi answer" },
-				]),
+				assistant(
+					"anthropic-messages",
+					"kimi-code",
+					"k3",
+					[
+						{ type: "thinking", thinking: KIMI_SPEC, thinkingSignature: "kimi-signature" },
+						{ type: "text", text: "Kimi answer" },
+						{ type: "toolCall", id: "toolu_kimi", name: "read", arguments: {} },
+					],
+					"toolUse",
+				),
+				resultOf("toolu_kimi", "index.ts contents"),
 				{ role: "user", content: "Check it", timestamp: 0 },
 				assistant("anthropic-messages", "anthropic", "claude-opus-4-5", [
 					{ type: "thinking", thinking: "opus signed plan", thinkingSignature: "sig_opus" },
@@ -941,59 +1141,55 @@ describe("anthropic stream envelope handling", () => {
 			return JSON.stringify(calls[0]?.params);
 		};
 
-		it("reports the other models' reasoning a refused request replayed as text", async () => {
+		it("leaves foreign reasoning out and keeps a turn's own", async () => {
 			const { client, calls } = refusingClient();
 			const result = await streamAnthropic(model, reasoningContext, { client }).result();
 
 			const sent = sentBody(calls);
-			for (const reasoning of ["gemini private plan", "kimi private plan", "opus unsigned note"]) {
-				expect(sent).toContain(reasoning);
-			}
-			expect(result.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(result.demotedReasoningBlocks).toBe(2);
-		});
-
-		it("leaves other models' reasoning out under omitDemotedReasoning and keeps a turn's own", async () => {
-			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client, omitDemotedReasoning: true }).result();
-
-			const sent = sentBody(calls);
-			expect(sent).not.toContain("gemini private plan");
-			expect(sent).not.toContain("kimi private plan");
-			for (const kept of ["Gemini answer", "Kimi answer", "opus signed plan", "opus unsigned note"]) {
+			expect(sent).not.toContain(GEMINI_SPEC);
+			expect(sent).not.toContain(KIMI_SPEC);
+			for (const kept of [
+				"Gemini answer",
+				"Kimi answer",
+				"migrate.ts contents",
+				"index.ts contents",
+				"opus signed plan",
+				"opus unsigned note",
+			]) {
 				expect(sent).toContain(kept);
 			}
 			expect(result.stopReason).toBe("error");
 			expect(result.demotedReasoningBlocks).toBeUndefined();
 		});
 
-		it("counts and omits reasoning a Codex model wrote as <think> text", async () => {
+		it("omits structured reasoning a Codex model wrote as <think> text", async () => {
 			// Official Codex streams are not healed, so a GPT turn that wrote its reasoning
 			// inline is stored as one text block.
 			const thinkTextContext: Context = {
 				messages: [
 					{ role: "user", content: "Plan the migration", timestamp: 0 },
-					assistant("openai-codex-responses", "openai-codex", "gpt-5.5", [
-						{ type: "text", text: "<think>\ncodex inline plan\n</think>\n\nCodex answer" },
-					]),
+					assistant(
+						"openai-codex-responses",
+						"openai-codex",
+						"gpt-5.5",
+						[
+							{ type: "text", text: `<think>\n${CODEX_SPEC}\n</think>\n\nCodex answer` },
+							{ type: "toolCall", id: "toolu_codex", name: "read", arguments: {} },
+						],
+						"toolUse",
+					),
+					resultOf("toolu_codex", "codex.ts contents"),
 					{ role: "user", content: "Ship it", timestamp: 0 },
 				],
 			};
 
-			const sent = refusingClient();
-			const refused = await streamAnthropic(model, thinkTextContext, { client: sent.client }).result();
-			expect(sentBody(sent.calls)).toContain("codex inline plan");
-			expect(refused.demotedReasoningBlocks).toBe(1);
-
 			const omitted = refusingClient();
-			await streamAnthropic(model, thinkTextContext, {
-				client: omitted.client,
-				omitDemotedReasoning: true,
-			}).result();
+			await streamAnthropic(model, thinkTextContext, { client: omitted.client }).result();
 			const body = sentBody(omitted.calls);
-			expect(body).not.toContain("codex inline plan");
+			expect(body).not.toContain(CODEX_SPEC);
 			expect(body).not.toContain("<think>");
 			expect(body).toContain("Codex answer");
+			expect(body).toContain("codex.ts contents");
 		});
 
 		const thinkTextTurn = (text: string): Context => ({
@@ -1027,27 +1223,6 @@ describe("anthropic stream envelope handling", () => {
 			}).result();
 			expect(sentBody(calls)).toContain(JSON.stringify(text).slice(1, -1));
 			expect(result.demotedReasoningBlocks).toBeUndefined();
-		});
-
-		it("keeps the refused request's demoted reasoning count through a fallback-credit redemption", async () => {
-			const refusing = refusingClient({
-				category: "cyber",
-				explanation: null,
-				fallback_credit_token: "fct_carried",
-			});
-			const refused = await streamAnthropic(model, reasoningContext, { client: refusing.client }).result();
-			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(2);
-
-			// The fallback model replays the frozen body, which carries the same reasoning.
-			const redeeming = refusingClient();
-			const redeemed = await streamAnthropic(fallbackModel, reasoningContext, {
-				client: redeeming.client,
-				fallbackCreditRedemption: refused.fallbackCreditHandle,
-			}).result();
-
-			expect(sentBody(redeeming.calls)).toContain("fct_carried");
-			expect(redeemed.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(redeemed.demotedReasoningBlocks).toBe(2);
 		});
 	});
 

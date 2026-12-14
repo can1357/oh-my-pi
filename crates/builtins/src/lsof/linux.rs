@@ -1,13 +1,17 @@
 //! Open files from Linux procfs: `/proc/<pid>/{cwd,root,exe,maps,fd,fdinfo}`
 //! per process, sockets resolved by inode through
-//! `/proc/net/{tcp,tcp6,udp,udp6,unix,netlink}`, locks from `/proc/locks`.
+//! `/proc/net/{tcp,tcp6,udp,udp6,unix,netlink}`, locks from `/proc/locks`,
+//! mount roots and mount IDs from `statx`, else `/proc/self/mountinfo`.
 
 use std::{
 	collections::{HashMap, HashSet},
 	fs, io,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
-	os::unix::fs::MetadataExt,
+	os::unix::{ffi::OsStrExt, fs::MetadataExt},
+	path::Path,
 };
+
+use rustix::fs::{AtFlags, Statx, StatxAttributes, StatxFlags};
 
 use super::{Device, Entry, Fd, Inet, Listing, Node, Proto};
 use crate::{host::strip_errno, proc_snapshot::ProcInfo};
@@ -38,6 +42,49 @@ pub(super) fn command_name(process: &ProcInfo) -> String {
 
 pub(super) const fn normalize_dev(dev: u64) -> u64 {
 	dev
+}
+
+/// Whether `path` is the root of a mount, as lsof(8) takes a "mounted-on
+/// directory name in mount(8) output": `statx`'s `STATX_ATTR_MOUNT_ROOT`
+/// (Linux 5.8), else a mount point of `/proc/self/mountinfo`; `None` when
+/// neither can be read.
+pub(super) fn mount_root(path: &Path) -> Option<bool> {
+	if let Some(stx) = mount_statx(path)
+		&& stx.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
+	{
+		return Some(stx.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
+	}
+	let table = fs::read("/proc/self/mountinfo").ok()?;
+	Some(is_mountinfo_point(&table, path))
+}
+
+/// The ID of the mount `path` is on, the number `/proc/<pid>/fdinfo/<fd>`
+/// gives a descriptor as `mnt_id:` (`STATX_MNT_ID`, Linux 5.8).
+pub(super) fn mount_id(path: &Path) -> Option<u64> {
+	let stx = mount_statx(path)?;
+	(stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id)
+}
+
+/// `statx` of `path` for its mount ID and `STATX_ATTR_MOUNT_ROOT`.
+fn mount_statx(path: &Path) -> Option<Statx> {
+	rustix::fs::statx(rustix::fs::CWD, path, AtFlags::NO_AUTOMOUNT, StatxFlags::MNT_ID).ok()
+}
+
+/// Whether the `mountinfo` table (`ID PARENT DEV ROOT POINT ...`) has `path`
+/// as a mount point. The kernel writes a space, tab, newline or backslash of
+/// a point as `\NNN` octal, so `path` is written the same way to compare.
+fn is_mountinfo_point(table: &[u8], path: &Path) -> bool {
+	let mut point = Vec::with_capacity(path.as_os_str().len());
+	for &byte in path.as_os_str().as_bytes() {
+		if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+			point.extend([b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)]);
+		} else {
+			point.push(byte);
+		}
+	}
+	table
+		.split(|&byte| byte == b'\n')
+		.any(|line| line.split(|&byte| byte == b' ').nth(4) == Some(point.as_slice()))
 }
 
 const fn major(dev: u64) -> u32 {
@@ -207,7 +254,7 @@ impl Scanner {
 		if sockets_only && socket.is_none() {
 			return None;
 		}
-		let (position, flags) = fd_info(pid, fd);
+		let (position, flags, mount) = fd_info(pid, fd);
 		let mut entry = if let Some(inode) = socket {
 			self.socket_entry(fd, inode, &path)
 		} else if let Some(inode) =
@@ -248,6 +295,7 @@ impl Scanner {
 		{
 			entry.lock = *lock;
 		}
+		entry.mount = mount;
 		Some(entry)
 	}
 
@@ -315,21 +363,25 @@ fn path_entry(fd: Fd, metadata: Option<fs::Metadata>, name: String) -> Entry {
 	entry
 }
 
-/// The `pos:` and octal `flags:` lines of `/proc/<pid>/fdinfo/<fd>`.
-fn fd_info(pid: i32, fd: i32) -> (u64, Option<u32>) {
+/// The `pos:`, octal `flags:` and `mnt_id:` lines of
+/// `/proc/<pid>/fdinfo/<fd>`.
+fn fd_info(pid: i32, fd: i32) -> (u64, Option<u32>, Option<u64>) {
 	let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else {
-		return (0, None);
+		return (0, None, None);
 	};
 	let mut position = 0;
 	let mut flags = None;
+	let mut mount = None;
 	for line in text.lines() {
 		if let Some(value) = line.strip_prefix("pos:") {
 			position = value.trim().parse().unwrap_or(0);
 		} else if let Some(value) = line.strip_prefix("flags:") {
 			flags = u32::from_str_radix(value.trim(), 8).ok();
+		} else if let Some(value) = line.strip_prefix("mnt_id:") {
+			mount = value.trim().parse().ok();
 		}
 	}
-	(position, flags)
+	(position, flags, mount)
 }
 
 /// `ADDR:PORT` in `/proc/net` hex: the address as native-endian 32-bit words.
@@ -492,9 +544,15 @@ fn read_locks() -> HashMap<(i32, u32, u32, u64), char> {
 
 #[cfg(test)]
 mod tests {
-	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+	use std::{
+		net::{IpAddr, Ipv4Addr, Ipv6Addr},
+		os::fd::AsRawFd,
+		path::Path,
+	};
 
-	use super::{major, makedev, minor, parse_address};
+	use super::{
+		fd_info, is_mountinfo_point, major, makedev, minor, mount_id, mount_root, parse_address,
+	};
 
 	#[test]
 	fn proc_net_addresses_are_native_endian_words() {
@@ -513,5 +571,38 @@ mod tests {
 		let raw = makedev(259, 70_000);
 		assert_eq!((major(raw), minor(raw)), (259, 70_000));
 		assert_eq!(makedev(8, 1), 0x801);
+	}
+
+	#[test]
+	fn mountinfo_points_compare_in_the_kernels_escapes() {
+		let table = b"22 28 0:21 / /proc rw,nosuid shared:12 - proc proc rw\n\
+			41 28 8:1 /data /mnt/a\\040b\\134c rw - ext4 /dev/sda1 rw\n";
+		assert!(is_mountinfo_point(table, Path::new("/proc")));
+		assert!(is_mountinfo_point(table, Path::new("/mnt/a b\\c")));
+		assert!(!is_mountinfo_point(table, Path::new("/mnt/a\\040b\\134c")));
+		assert!(!is_mountinfo_point(table, Path::new("/mnt")));
+		assert!(!is_mountinfo_point(table, Path::new("/data")));
+		assert!(!is_mountinfo_point(table, Path::new("/dev/sda1")));
+	}
+
+	#[test]
+	fn the_kernel_names_mount_roots() {
+		assert_eq!(mount_root(Path::new("/proc")), Some(true));
+		let dir = tempfile::tempdir().expect("tempdir");
+		let file = dir.path().join("file");
+		std::fs::File::create(&file).expect("create");
+		let file = std::fs::canonicalize(&file).expect("canonical");
+		assert_eq!(mount_root(&file), Some(false));
+		assert_eq!(mount_root(file.parent().expect("parent")), Some(false));
+	}
+
+	#[test]
+	fn statx_and_fdinfo_name_one_mount() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let path = dir.path().join("file");
+		let file = std::fs::File::create(&path).expect("create");
+		let (_, _, mount) = fd_info(std::process::id() as i32, file.as_raw_fd());
+		assert!(mount.is_some(), "fdinfo has no mnt_id");
+		assert_eq!(mount_id(&path), mount);
 	}
 }

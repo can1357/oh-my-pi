@@ -252,8 +252,15 @@ export function stepChooser(
 export function applyMaskedEdit(line: LineValue, edit: TextEdit): LineValue | undefined {
 	const chars = Array.from(line.text);
 	if (edit.len !== chars.length) return undefined;
-	chars.splice(edit.from, edit.to - edit.from, ...Array.from(edit.text));
-	return { text: chars.join(""), cursor: edit.cursor };
+	const inserted = Array.from(edit.text);
+	const cursor =
+		edit.cursor <= edit.from
+			? edit.cursor
+			: edit.cursor >= edit.from + edit.text.length
+				? edit.cursor - edit.text.length + inserted.length
+				: edit.from + Array.from(edit.text.slice(0, edit.cursor - edit.from)).length;
+	const text = chars.slice(0, edit.from).join("") + edit.text + chars.slice(edit.to).join("");
+	return { text, cursor };
 }
 
 /** A hint drawn as keycaps (one `kbd` per key combination) beside its muted label; no keys: the label alone. */

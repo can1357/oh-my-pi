@@ -143,6 +143,7 @@ impl PortalGeometry {
 pub struct WaylandBackend {
 	display:           DisplaySelector,
 	pipewire:          pipewire::Loaded,
+	shares:            capture::share::Shares,
 	ax:                Option<AtSpiAx>,
 	ax_error:          Option<DesktopError>,
 	input:             Option<libei::Libei>,
@@ -184,6 +185,12 @@ fn compositor_pid() -> Option<u32> {
 	(status == 0 && credentials.pid > 0).then_some(credentials.pid as u32)
 }
 
+/// The process name `/proc` reports for `pid`.
+fn process_name(pid: u32) -> Option<String> {
+	let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+	Some(comm.trim_end().to_owned())
+}
+
 impl WaylandBackend {
 	pub fn new(display: DisplaySelector) -> Self {
 		// Remove the world-readable RemoteDesktop restore token that pre-#7884
@@ -193,15 +200,19 @@ impl WaylandBackend {
 			Ok(ax) => (Some(ax.with_alert_windows()), None),
 			Err(err) => (None, Some(err)),
 		};
+		let compositor_pid = compositor_pid();
 		Self {
 			display,
 			pipewire: pipewire::library(),
+			shares: capture::share::Shares::for_compositor(
+				compositor_pid.and_then(process_name).as_deref(),
+			),
 			ax,
 			ax_error,
 			input: None,
 			input_unavailable: OnceCell::new(),
 			displays: Vec::new(),
-			compositor_pid: compositor_pid(),
+			compositor_pid,
 			unanswered: Vec::new(),
 		}
 	}
@@ -303,7 +314,9 @@ impl Backend for WaylandBackend {
 			} else {
 				"unavailable".to_string()
 			},
-			display_count: self.displays.len() as u32,
+			// The portal names the shared monitor only when a capture opens a
+			// stream, so before the first one the count is unknown, not zero.
+			display_count: (!self.displays.is_empty()).then_some(self.displays.len() as u32),
 			screen_locked: false,
 			display_asleep: false,
 		}
@@ -326,7 +339,7 @@ impl Backend for WaylandBackend {
 		control::check()?;
 		// ScreenCast exposes geometry only when opening a stream. Enumeration can
 		// use the last snapshot, but coordinate delivery needs fresh bounds.
-		let geometry = capture::geometry(self.pipewire);
+		let geometry = self.shares.geometry(self.pipewire);
 		control::check()?;
 		let geometry = geometry.map_err(|error| {
 			DesktopError::invalid_coordinate_frame(format!(
@@ -389,7 +402,14 @@ impl Backend for WaylandBackend {
 		_caps: &CaptureCaps,
 		selector: Option<&DisplaySelector>,
 	) -> CoreResult<(RgbaImage, FrameGeometry)> {
-		let (image, geometry) = capture::capture(self.pipewire)?;
+		// A kept share holds the output's position and size from when it opened;
+		// a window crop needs them as they are now, so validate the layout first.
+		if matches!(target, Target::Window(_))
+			&& matches!(self.shares, capture::share::Shares::Kept(_))
+		{
+			self.shares.geometry(self.pipewire)?;
+		}
+		let (image, geometry) = self.shares.capture(self.pipewire)?;
 		self.displays = vec![geometry.display()];
 		let explicit = target.display_selector();
 		let selected = selector
@@ -562,6 +582,7 @@ mod tests {
 		WaylandBackend {
 			display:           DisplaySelector::All,
 			pipewire:          Err("libpipewire-0.3.so.0 could not be loaded (not installed)"),
+			shares:            capture::share::Shares::PerCapture,
 			ax:                None,
 			ax_error:          None,
 			input:             None,
@@ -784,6 +805,16 @@ mod tests {
 		let displays = backend.displays().unwrap();
 		assert_eq!(displays.len(), 1);
 		assert_eq!((displays[0].width, displays[0].height), (1920, 1080));
+	}
+
+	#[test]
+	fn display_count_is_unknown_until_the_first_capture() {
+		let mut backend = backend_without_services();
+		assert_eq!(backend.capabilities().display_count, None);
+		backend
+			.displays
+			.push(PortalGeometry::new(None, None, 1920, 1080).display());
+		assert_eq!(backend.capabilities().display_count, Some(1));
 	}
 
 	#[test]

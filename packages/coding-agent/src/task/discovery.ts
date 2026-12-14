@@ -66,13 +66,19 @@ interface AgentDirectory {
 	 * when the definition is loaded, not in bash (#20165).
 	 */
 	pluginRoot?: string;
+	/**
+	 * Root of the OMP extension package supplying these agents. Their fields keep
+	 * the OMP dialect, except that a package whose manifest declares the Claude
+	 * format drops Claude Code's `skills`, as a Claude plugin root does.
+	 */
+	packageRoot?: string;
 }
 
 /**
  * Load agents from a directory.
  */
 async function loadAgentsFromDir(
-	{ dir, source, pluginRoot }: AgentDirectory,
+	{ dir, source, pluginRoot, packageRoot }: AgentDirectory,
 	cache: AgentFileCache,
 ): Promise<{ dir: string; agents: AgentDefinition[] }> {
 	const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -81,10 +87,13 @@ async function loadAgentsFromDir(
 		.sort((a, b) => a.name.localeCompare(b.name));
 	if (files.length === 0) return { dir, agents: [] };
 
-	// The manifest, not the registry, determines the model and tools dialect.
+	// The manifest, not the registry, determines the dialect. Agents of a Claude
+	// plugin root get the model, tools and skills handling below; those of an
+	// extension package keep OMP models and tools and drop only `skills`.
 	// Do not wait for another plugin's manifest (or probe roots with no agents).
+	const manifestRoot = pluginRoot ?? packageRoot;
 	const [claudeDialect, loaded] = await Promise.all([
-		pluginRoot === undefined ? false : pluginUsesClaudeModelDialect(pluginRoot),
+		manifestRoot === undefined ? false : pluginUsesClaudeModelDialect(manifestRoot),
 		Promise.all(
 			files.map(async file => {
 				const filePath = path.join(dir, file.name);
@@ -100,12 +109,14 @@ async function loadAgentsFromDir(
 	const agents: AgentDefinition[] = [];
 	for (const parsed of loaded) {
 		if (!parsed) continue;
+		// Claude Code's `skills` preloads the skills it names (OMP's `autoloadSkills`) and limits none.
+		const fields = claudeDialect && parsed.skills !== undefined ? { ...parsed, skills: undefined } : parsed;
 		if (pluginRoot === undefined) {
-			agents.push(parsed.source === source ? parsed : { ...parsed, source });
+			agents.push(fields.source === source ? fields : { ...fields, source });
 			continue;
 		}
 		// The cache is independent of plugin context; don't mutate the parsed entry.
-		const agent = { ...parsed, source, systemPrompt: substitutePluginRoot(parsed.systemPrompt, pluginRoot) };
+		const agent = { ...fields, source, systemPrompt: substitutePluginRoot(fields.systemPrompt, pluginRoot) };
 		if (claudeDialect) {
 			agent.model = undefined;
 			if (agent.tools) agent.tools = normalizeToolNames(agent.tools.map(normalizeClaudeCodeToolName));
@@ -151,7 +162,11 @@ export async function discoverAgents(
 		Promise.all(nativeDirs.map(load)),
 		sources & PluginAgentSources.OmpPackages
 			? listOmpExtensionRoots({ cwd: resolvedCwd, home, repoRoot: null, extensionRoots }).then(roots =>
-					Promise.all(roots.map(root => load({ dir: path.join(root.path, "agents"), source: root.level }))),
+					Promise.all(
+						roots.map(root =>
+							load({ dir: path.join(root.path, "agents"), source: root.level, packageRoot: root.path }),
+						),
+					),
 				)
 			: [],
 		sources & PluginAgentSources.ClaudeMarketplace

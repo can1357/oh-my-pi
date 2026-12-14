@@ -5,11 +5,7 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import {
-	AUTO_PREWALK_ESCALATE_TIMEOUT_MS,
-	AUTO_PREWALK_TIMEOUT_MS,
-	type PrewalkRoute,
-} from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -22,6 +18,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	cfgPrewalkAuto,
 	cfgPrewalkAutoTarget,
+	cfgPrewalkEscalateTimeoutMs,
 	cfgPrewalkFrom,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
@@ -46,7 +43,7 @@ describe("AgentSession auto-prewalk", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-prewalk-auto-");
+		tempDir = TempDir.createSync("pi-prewalk-auto-");
 	});
 
 	afterEach(async () => {
@@ -276,7 +273,7 @@ describe("AgentSession auto-prewalk", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
-			composer: { setText: vi.fn() },
+			composer: { setText: vi.fn(), clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		return {
@@ -375,8 +372,9 @@ describe("AgentSession auto-prewalk", () => {
 			// The write before the todo list leaves the gate shut; the one after it hands off.
 			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id, f.target.id]);
 			expect(f.session.model?.id).toBe(f.target.id);
-			// The plan nudge rides the task's own first request.
-			expect(f.nudges[0]).toContain("prewalk-plan");
+			// The plan nudge follows the first completed turn, never the task's own request.
+			expect(f.nudges[0]).toEqual([]);
+			expect(f.nudges[1]).toContain("prewalk-plan");
 			expect(f.nudges[3]).toContain("prewalk-checklist");
 			expect(f.notices.filter(message => message.startsWith("Prewalk: armed"))).toHaveLength(1);
 			expect(f.notices.some(message => message.startsWith("Auto-prewalk"))).toBe(false);
@@ -394,7 +392,7 @@ describe("AgentSession auto-prewalk", () => {
 			await f.session.prompt(TASK);
 
 			expect(f.customs[0]?.includes(EAGER_TODO_PRELUDE_MESSAGE_TYPE)).toBe(keeps);
-			expect(f.nudges[0]?.includes("prewalk-plan")).toBe(!keeps);
+			expect(f.nudges[1]?.includes("prewalk-plan")).toBe(!keeps);
 		});
 
 		it("on stays quiet when the active model already is the target", async () => {
@@ -541,7 +539,7 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.nudges.flat()).toEqual([]);
 		});
 
-		it("arms a queued follow-up and delivers its plan nudge with it", async () => {
+		it("arms a queued follow-up, whose plan nudge follows its own first turn", async () => {
 			stubJudge([DIRECT, PREWALK]);
 			const f = createFixture([done("first"), ...cycle()], { auto: "on" });
 			followUpOnce(f.session, TASK);
@@ -549,8 +547,8 @@ describe("AgentSession auto-prewalk", () => {
 			await f.session.prompt("explain the sync engine");
 			await f.session.waitForIdle();
 
-			expect(f.nudges[0]).toEqual([]);
-			expect(f.nudges[1]).toContain("prewalk-plan");
+			expect(f.nudges[1]).toEqual([]);
+			expect(f.nudges[2]).toContain("prewalk-plan");
 			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id, f.target.id]);
 		});
 	});
@@ -561,7 +559,8 @@ describe("AgentSession auto-prewalk", () => {
 			["keeps a manual re-arm, which switches on a later implementation action", true],
 		] as const)("a model pick while handoff metadata loads %s", async (_label, rearm) => {
 			stubJudge([PREWALK]);
-			const f = createFixture([...cycle(), done("still planning"), ...cycle()], { auto: "on" });
+			// A re-arm's plan nudge follows the interrupted task's last turn and runs to "planned".
+			const f = createFixture([...cycle(), done("still planning"), done("planned"), ...cycle()], { auto: "on" });
 			const { loading, release } = holdTargetMetadata(f.session, f.target);
 			const task = f.session.prompt(TASK);
 			await loading;
@@ -621,9 +620,10 @@ describe("AgentSession auto-prewalk", () => {
 		it("a model pick cancels a pending auto arm before its first write can switch models", async () => {
 			stubJudge([PREWALK]);
 			const manual = modelOrThrow("claude-opus-4-6");
-			const f = createFixture([{ content: ["plan only"] }, { content: ["still planning"] }, ...cycle()], {
-				auto: "on",
-			});
+			const f = createFixture(
+				[{ content: ["looked around"] }, { content: ["plan only"] }, { content: ["still planning"] }, ...cycle()],
+				{ auto: "on" },
+			);
 			await f.session.prompt(TASK);
 			expect(f.session.getPrewalkState()?.target.id).toBe(f.target.id);
 			await f.session.setModel(manual);
@@ -667,7 +667,7 @@ describe("AgentSession auto-prewalk", () => {
 				expect(f.requested.at(-1)).toBe(armed ? f.target.id : f.primary.id);
 				expect(asked(calls)).toHaveLength(mode === "off" ? 1 : 2);
 				if (mode !== "off") expect(asked(calls).at(-1)?.model).toBe(f.primary.id);
-				if (armed) expect(f.nudges[boundary]).toContain("prewalk-plan");
+				if (armed) expect(f.nudges[boundary + 1]).toContain("prewalk-plan");
 				else expect(f.session.getPrewalkState()).toBeUndefined();
 				if (mode === "suggest") expect(f.notices.at(-1)).toBe("Auto-prewalk: primary (prewalk 0.10)");
 			},
@@ -675,9 +675,10 @@ describe("AgentSession auto-prewalk", () => {
 
 		it("drops an auto arm its task never used and judges the next task afresh", async () => {
 			const calls = stubJudge([PREWALK, PRIMARY]);
-			const f = createFixture([{ content: ["plan only"] }, { content: ["still planning"] }, done("two")], {
-				auto: "on",
-			});
+			const f = createFixture(
+				[{ content: ["looked around"] }, { content: ["plan only"] }, { content: ["still planning"] }, done("two")],
+				{ auto: "on" },
+			);
 			await f.session.prompt(TASK);
 			expect(f.session.getPrewalkState()?.target.id).toBe(f.target.id);
 
@@ -737,7 +738,13 @@ describe("AgentSession auto-prewalk", () => {
 		it("an explicit /prewalk takes over a pending auto arm, so the next task keeps it", async () => {
 			const calls = stubJudge([PREWALK]);
 			const f = createFixture(
-				[{ content: ["plan only"] }, { content: ["still planning"] }, ...cycle(), done("three")],
+				[
+					{ content: ["looked around"] },
+					{ content: ["plan only"] },
+					{ content: ["still planning"] },
+					...cycle(),
+					done("three"),
+				],
 				{ auto: "on" },
 			);
 			await f.session.prompt(TASK);
@@ -797,7 +804,7 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.efforts[0]).toBe(Effort.Low);
 			// The planner switch publishes like any model change: the model first, then its effort.
 			expect(published.slice(0, 2)).toEqual(["model_changed", "thinking_level_changed"]);
-			expect(f.nudges[0]).toContain("prewalk-plan");
+			expect(f.nudges[1]).toContain("prewalk-plan");
 
 			await f.session.prompt("task two");
 			expect(f.requested.at(-1)).toBe(f.primary.id);
@@ -843,7 +850,7 @@ describe("AgentSession auto-prewalk", () => {
 		it.each([
 			["is the active model", "anthropic/claude-sonnet-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],
 			["cannot be resolved", "anthropic/claude-missing-9", true, 1, AUTO_PREWALK_TIMEOUT_MS],
-			["has no credential", plannerSelector, false, 1, AUTO_PREWALK_ESCALATE_TIMEOUT_MS],
+			["has no credential", plannerSelector, false, 1, cfgPrewalkEscalateTimeoutMs.default],
 		] as const)(
 			"plans on the active model, as under on, when prewalk.from %s",
 			async (_case, from, credential, warnings, budget) => {
@@ -859,7 +866,7 @@ describe("AgentSession auto-prewalk", () => {
 				// Only a planner `escalate` can move to holds setup on the short budget; otherwise the judge keeps `on`'s.
 				// The other budget times out, so each task arms only if its judge ran on `budget`.
 				expireTimeout(
-					budget === AUTO_PREWALK_TIMEOUT_MS ? AUTO_PREWALK_ESCALATE_TIMEOUT_MS : AUTO_PREWALK_TIMEOUT_MS,
+					budget === AUTO_PREWALK_TIMEOUT_MS ? cfgPrewalkEscalateTimeoutMs.default : AUTO_PREWALK_TIMEOUT_MS,
 				);
 
 				await f.session.prompt(TASK);
@@ -880,12 +887,26 @@ describe("AgentSession auto-prewalk", () => {
 		it("leaves the task where it is when the judge runs past the escalate budget", async () => {
 			stubJudge([PREWALK]);
 			const f = escalating([done("one")]);
-			expireTimeout(AUTO_PREWALK_ESCALATE_TIMEOUT_MS);
+			expireTimeout(cfgPrewalkEscalateTimeoutMs.default);
 
 			await f.session.prompt(TASK);
 
 			expect(f.requested).toEqual([f.primary.id]);
 			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it.each([
+			["plans on prewalk.from when only the default budget expires", cfgPrewalkEscalateTimeoutMs.default, true],
+			["stays on the starting model when the raised budget expires", 2_500, false],
+		] as const)("with prewalk.escalateTimeoutMs raised, %s", async (_case, expired, moves) => {
+			stubJudge([PREWALK]);
+			const f = escalating(moves ? cycle() : [done("one")]);
+			cfgPrewalkEscalateTimeoutMs.set(f.settings, 2_500);
+			expireTimeout(expired);
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual(moves ? [planner.id, planner.id, f.target.id] : [f.primary.id]);
 		});
 
 		it("stays on the planner after an Esc, and starts the next task where the aborted one started", async () => {
@@ -910,13 +931,18 @@ describe("AgentSession auto-prewalk", () => {
 		it("keeps an explicit pick made on the planner for the next task", async () => {
 			stubJudge([PREWALK, DIRECT]);
 			const manual = modelOrThrow("claude-opus-4-6");
-			const f = escalating([{ content: ["planning"] }, { content: ["still planning"] }, done("two")]);
+			const f = escalating([
+				{ content: ["looked around"] },
+				{ content: ["planning"] },
+				{ content: ["still planning"] },
+				done("two"),
+			]);
 
 			await f.session.prompt(TASK);
 			await f.session.setModel(manual);
 			await f.session.prompt("task two");
 
-			expect(f.requested).toEqual([planner.id, planner.id, manual.id]);
+			expect(f.requested).toEqual([planner.id, planner.id, planner.id, manual.id]);
 		});
 
 		it("keeps a thinking-level pick made while the judge runs, instead of moving the task to the planner", async () => {
@@ -980,7 +1006,7 @@ describe("AgentSession auto-prewalk", () => {
 			expect(asked(calls)).toHaveLength(2);
 			expect(plannerSwitches).toBe(1);
 			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
-			expect(f.nudges[1]).toContain("prewalk-plan");
+			expect(f.nudges[2]).toContain("prewalk-plan");
 		});
 	});
 });

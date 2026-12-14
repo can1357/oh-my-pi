@@ -13,15 +13,15 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, path_recovered_from_tag_message,
-		stale_unseen_lines_message, unseen_lines_message, unverified_wide_lines_message,
-		wide_unseen_lines_message,
+		HEADTAIL_DRIFT_WARNING, anchored_context_lines, format_context_rows,
+		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
 		tag_from_other_file_error, tag_path_missing_error,
 	},
-	parser::{ParseFailure, parse_patch},
+	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
 	types::{ApplyResult, BlockOpKind, BlockResolution, Edit, FileOp},
 };
@@ -34,6 +34,9 @@ use crate::{
 };
 
 const SEEN_LINE_REVEAL_CAP: usize = 40;
+/// Most rows an unseen-lines reply prints with their context; past it the reply
+/// shows the unseen lines alone.
+const SEEN_LINE_REVEAL_ROW_CAP: usize = 2 * SEEN_LINE_REVEAL_CAP;
 const SEEN_LINE_REVEAL_MAX_COLUMNS: usize = 512;
 
 #[allow(
@@ -44,7 +47,7 @@ fn parse_with_range_diagnostics(
 	section: &PatchSection,
 	files: &mut dyn FileSource,
 ) -> Result<Parsed, EditError> {
-	match parse_patch(&section.diff) {
+	match section.parse_body(false) {
 		Ok(parsed) => Ok(parsed),
 		Err(ParseFailure::InvalidAbsoluteRange(error)) => {
 			let enriched = files.read(&section.path).ok().and_then(|read| {
@@ -157,6 +160,18 @@ pub(crate) fn mismatch(
 		},
 		None => anchor_lines = authored_anchors,
 	}
+	// When the tag isn't from this exact path, list the other paths in this
+	// session that *did* issue the same tag — so the rejection can name the
+	// file the tag was actually for and the model doesn't follow a wrong-tree
+	// suggestion.
+	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
+	// A tag this path issued but no longer retains gets the stale-tag reply
+	// only when no other read file holds it. Otherwise the tag may have been
+	// pasted from that file, and the other-file reply names it. Both checks run
+	// before the reply records the current version: issuing its tag can evict
+	// the oldest tag the path remembers, which may be the one this edit names.
+	let hash_recognized =
+		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
 	// The reply hands back the current tag and prints the rows around each
 	// anchor in full, so those rows count as seen for a resend under it, minus
 	// the withheld authored numbers: a shift of one or two keeps them inside
@@ -171,10 +186,6 @@ pub(crate) fn mismatch(
 		.copied()
 		.collect()
 	});
-	// When the tag isn't from this exact path, list the other paths in this
-	// session that *did* issue the same tag — so the rejection can name the
-	// file the tag was actually for and the model doesn't follow a wrong-tree
-	// suggestion.
 	mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
@@ -184,8 +195,9 @@ pub(crate) fn mismatch(
 		moved_anchors,
 		changed_anchors,
 		removed_anchors,
-		hash_recognized: previous.is_some(),
-		tag_origin_paths: tag_origin_paths(store, canonical, expected),
+		hash_recognized,
+		anchors_relocated: previous.is_some(),
+		tag_origin_paths,
 	})
 }
 
@@ -546,6 +558,7 @@ fn assert_seen_lines(
 		.copied()
 		.filter(|line| !seen.contains(line))
 		.collect::<Vec<_>>();
+	drop(seen);
 	if unseen.is_empty() {
 		return Ok(());
 	}
@@ -562,15 +575,23 @@ fn assert_seen_lines(
 		}
 	}
 	let source = snapshot.text.split('\n').collect::<Vec<_>>();
-	let mut revealed = Vec::new();
-	for &line in &unseen {
-		let Some(value) = usize::try_from(line)
+	let line_text = |line: u32| {
+		usize::try_from(line)
 			.ok()
 			.and_then(|n| n.checked_sub(1))
 			.and_then(|n| source.get(n))
-		else {
+			.copied()
+	};
+	// Some display cut a line the reply cannot reveal whole: a plain re-read
+	// cuts it again, so the reply asks for `:raw`.
+	let mut cut = false;
+	let mut truncated = unseen.len() > SEEN_LINE_REVEAL_CAP;
+	for &line in &unseen {
+		let Some(value) = line_text(line) else {
+			truncated = true;
 			continue;
 		};
+		cut |= max_columns != 0 && value.len() > max_columns;
 		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
@@ -583,35 +604,40 @@ fn assert_seen_lines(
 			));
 		}
 	}
-	for &line in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
-		let Some(value) = usize::try_from(line)
-			.ok()
-			.and_then(|n| n.checked_sub(1))
-			.and_then(|n| source.get(n))
-		else {
-			continue;
-		};
-		revealed.push(RevealedLine { line, text: (*value).to_owned() });
-	}
-	let truncated = unseen.len() > revealed.len();
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
-			section, &unseen, &guarded, expected, canonical, store, text, current, false,
+			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
+	let marked = &unseen[..unseen.len().min(SEEN_LINE_REVEAL_CAP)];
+	let displayed = if truncated {
+		marked
+			.iter()
+			.copied()
+			.filter(|&line| line_text(line).is_some())
+			.collect()
+	} else {
+		// Context only surrounds physical rows, but a valid range can end on
+		// the empty row after a trailing newline. Always keep its unseen anchors.
+		let line_count = source.len() - usize::from(snapshot.text.ends_with('\n'));
+		let mut displayed = anchored_context_lines(&unseen, line_count);
+		displayed.retain(|&line| {
+			line_text(line).is_some_and(|value| value.chars().count() <= SEEN_LINE_REVEAL_MAX_COLUMNS)
+		});
+		displayed.extend(&unseen);
+		if displayed.len() > SEEN_LINE_REVEAL_ROW_CAP {
+			displayed.retain(|line| unseen.binary_search(line).is_ok());
+		}
+		displayed
+	};
+	let rows = format_context_rows(&displayed, marked, &source);
+	let truncated_after = truncated.then_some(displayed.len());
 	if !truncated {
-		store.record_seen_lines(
-			canonical,
-			expected,
-			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
-		);
+		store.record_seen_lines_for_content(canonical, &snapshot.text, displayed);
 	}
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &UnseenLinesReveal {
-			lines: revealed,
-			truncated,
-		}),
+		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, truncated_after, cut),
 	))
 }
 
@@ -1629,10 +1655,10 @@ mod lifecycle {
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
 		assert!(
-			!err.lines().any(|line| line.starts_with("  20:")),
+			!err.lines().any(|line| line.starts_with("*20:")),
 			"faithful line leaked into reveal: {err}"
 		);
-		assert!(err.contains("  18:let v0016 = 16;"), "stale line missing from reveal: {err}");
+		assert!(err.contains("*18:let v0016 = 16;"), "stale line missing from reveal: {err}");
 	}
 	/// A file whose old lines 16 and 18 carry identical content, for the
 	/// repeated-content ambiguity probes below.
@@ -1872,12 +1898,12 @@ mod lifecycle {
 			 = 250;\n"
 		);
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
-		assert!(err.contains("  25:var v0025 = 25;"), "two.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*25:var v0025 = 25;"), "two.ts not revealed: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 
 		let err = ctx
-			.edit(&format!("[two.ts#{two}]\nPUT 26.=26:\n+var v0026 = 260;\n"))
+			.edit(&format!("[two.ts#{two}]\nPUT 28.=28:\n+var v0028 = 280;\n"))
 			.await
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
@@ -1903,7 +1929,7 @@ mod lifecycle {
 			))
 			.await
 			.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(err.contains("[two.ts]: "), "two.ts rejection missing: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 	}
@@ -1921,7 +1947,7 @@ mod lifecycle {
 		let two = ctx.read("two.ts", &seen);
 		let patch = format!("[one.ts#{one}]\nCUT 20.=20\n[two.ts#{two}]\nPUT <1\n");
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(!err.contains(super::super::messages::EMPTY_PASTE), "bogus paste error: {err}");
 
 		ctx.edit(&patch).await.unwrap();

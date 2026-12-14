@@ -72,7 +72,7 @@ describe("changelog static import resources", () => {
 	])(
 		"reads the emitted changelog asset from %s",
 		async (_name, compile) => {
-			const dir = TempDir.createSync("@omp-changelog-bundle-");
+			const dir = TempDir.createSync("omp-changelog-bundle-");
 			dirs.push(dir);
 			const cwd = dir.join("cwd");
 			await fs.mkdir(cwd);

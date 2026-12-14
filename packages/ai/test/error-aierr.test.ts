@@ -117,6 +117,39 @@ describe("AIError.finalize", () => {
 			true,
 		);
 	});
+
+	it("keeps a blank 429 a rotatable usage limit after describing it", async () => {
+		const result = await AIError.finalize(new AIError.ProviderHttpError("", 429), { provider: "anthropic" });
+		expect(result.message).toBe("anthropic request failed: HTTP 429 (no body)");
+		expect(AIError.is(result.id, UsageLimit)).toBe(true);
+		expect(
+			AIError.isAuthRetryableError({ errorId: result.id, errorStatus: result.status, errorMessage: result.message }),
+		).toBe(true);
+	});
+
+	it("keeps a blank 402 a billing cap after describing it", async () => {
+		const result = await AIError.finalize(new AIError.ProviderHttpError(" ", 402), { provider: "anthropic" });
+		expect(result.message).toBe("anthropic request failed: HTTP 402 (no body)");
+		expect(AIError.isBillingCapUsageLimit(result.status, result.message)).toBe(true);
+	});
+
+	it("describes a blank 429 that carries a retry hint as a throttle, keeping the hint", async () => {
+		const error = new AIError.ProviderHttpError("", 429, { headers: new Headers({ "retry-after": "1" }) });
+		const result = await AIError.finalize(error, { provider: "anthropic" });
+		expect(result.message).toBe("anthropic request failed: HTTP 429 retry-after-ms=1000");
+		expect(AIError.is(result.id, UsageLimit)).toBe(false);
+		expect(AIError.is(result.id, Transient)).toBe(true);
+	});
+
+	it("keeps the captured response body of a null rejection", async () => {
+		const result = await AIError.finalize(null, {
+			provider: "anthropic",
+			rawRequestDump: { provider: "anthropic", api: "anthropic-messages", model: "claude-sonnet-4-5" },
+			capturedErrorResponse: { status: 403, bodyText: "Your organization has disabled this model" },
+		});
+		expect(result.message).toBe("Your organization has disabled this model");
+		expect(result.status).toBe(403);
+	});
 });
 
 it.each([

@@ -1,9 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The tray (`tray` slot, native only): on a host whose `hello` advertises
- * `tray`, a row of live cards over the composer — one per subagent and
- * background job, and a done card standing for finished agents without a
- * card of their own — in place of the HUD pills. Tern owns selection, paging
+ * `tray`, a row of live cards over the composer — one per subagent, and a
+ * done card standing for finished agents without a card of their own — in
+ * place of the HUD pills. Background jobs are not cards: the job lines
+ * (`./jobs`) show them under the working row. Tern owns selection, paging
  * and motion; omp owns the words, the cards' order and which card is looked
  * at closer (the peek).
  *
@@ -25,21 +26,15 @@
  * host that shows no tray) go to {@link TrayModel.onAction}. A text terminal
  * draws nothing.
  */
-import { For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { actionRef, For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
-import type { JobWidgetView } from "../../tools/details/job-widget";
-import { previewLine, shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { replaceTabs } from "../../utils/text-width";
 import "../styles/dock";
-import { JobWidget } from "../tools/jobs/widget";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
-import { glanceSpans, MiniSpark, primarySpark } from "./pills";
 import type { TapeView } from "./tape";
 
 /** Fields every card face has. */
 interface TrayFace {
-	/** `agent:<id>`, `job:<id>` or `done`: the card's identity, hashed into its node key. */
+	/** `agent:<id>` or `done`: the card's identity, hashed into its node key. */
 	readonly key: string;
 	readonly ref: string;
 	readonly name: string;
@@ -89,20 +84,6 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	readonly openable: boolean;
 }
 
-/** A background job's card. */
-export interface TrayJobItem extends TrayFace {
-	readonly item: "job";
-	readonly start: number;
-	readonly duration: number | undefined;
-	readonly view: JobWidgetView | undefined;
-	/** Its last output lines, newline-joined. */
-	readonly output: string;
-	/** Its command, when it says more than the name. */
-	readonly command: string;
-	/** Why it failed, one line, while `failed`; empty otherwise. */
-	readonly why: string;
-}
-
 /** One finished agent in the done card's closer look. */
 export interface TrayDoneEntry {
 	readonly id: string;
@@ -125,7 +106,13 @@ export interface TrayDoneItem extends TrayFace {
 	readonly entries: readonly TrayDoneEntry[];
 }
 
-export type TrayItem = TrayAgentItem | TrayJobItem | TrayDoneItem;
+export type TrayItem = TrayAgentItem | TrayDoneItem;
+
+/** A background job of the session as the fleet follows it: no card, but a state for its mentions and threads. */
+export interface TrayJob {
+	readonly ref: string;
+	readonly status: TspTrayStatus;
+}
 
 /** One operation in an agent's closer look. */
 export interface TrayEvent {
@@ -146,6 +133,8 @@ export interface TrayAgentDetail {
 /** What the tray shows; the controller feeds it. */
 export class TrayModel {
 	readonly items = signal<readonly TrayItem[]>([]);
+	/** The session's background jobs under way or waiting for their result to be read: not cards, the job lines show them. */
+	readonly jobs = signal<readonly TrayJob[]>([]);
 	/** Only finished work: the host keeps a quiet tray out of sight until asked. */
 	readonly quiet = signal(true);
 	/** What the main agent is doing (sent while the tray has cards). */
@@ -174,11 +163,6 @@ export class TrayModel {
 		return true;
 	}
 }
-
-/** Output lines a job card shows; its closer look with and without a widget. */
-const OUT_LINES = 2;
-const PEEK_OUT_LINES = 3;
-const PEEK_OUT_LINES_BARE = 4;
 
 /** Whether the item is still under way: queued or running. */
 export function isActive(status: TspTrayStatus): boolean {
@@ -220,29 +204,13 @@ export interface TrayAct {
 }
 
 /**
- * The actions a card offers in its state: a failure's Retry and Log, a finished agent's Result, a
- * job's Output and Re-run; the menu adds Steer…, Stop turn and Kill while an agent is under way, Cancel for a live job.
+ * The actions a card offers in its state: a failure's Retry and Log, a finished agent's Result; the
+ * menu adds Steer…, Stop turn and Kill while an agent is under way.
  */
 export function cardActs(item: TrayItem): readonly TrayAct[] {
 	const ref = item.ref;
 	const thread = (text: string): TrayAct => ({ key: "thread", text, act: `tray.thread=${ref}` });
 	if (item.item === "done") return [];
-	if (item.item === "job") {
-		switch (item.status) {
-			case "failed":
-				return [{ key: "retry", text: "Re-run", act: `tray.retry=${ref}`, tone: "primary" }, thread("Output")];
-			case "queued":
-			case "running":
-				return [
-					thread("Output"),
-					{ key: "stop", text: "Cancel", act: `tray.stop=${ref}`, tone: "error", menu: true },
-				];
-			case "done":
-				return [thread("Output")];
-			default:
-				return [];
-		}
-	}
 	const under: TrayAct[] = [
 		{ key: "steer", text: "Steer…", act: `agent.steer=${ref}`, menu: true },
 		{ key: "stop", text: "Stop turn", act: `tray.stop=${ref}`, menu: true },
@@ -331,13 +299,14 @@ function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
 		...(item.item === "agent" ? { acted: item.acted } : {}),
 		...(item.item === "agent" && item.waiting ? { waiting: true } : {}),
 		...(item.look ? {} : { look: false }),
+		...(item.item === "done" ? { count: item.count } : {}),
 		...(menu.length > 0 ? { actions: { menu } } : {}),
 		aria: item.aria,
 	} as const;
 }
 
 /** A card's fleet lines after its face: why it failed, then its buttons. */
-function FleetLines(props: { readonly item: TrayAgentItem | TrayJobItem; readonly acts: readonly TrayAct[] }): JSXNode {
+function FleetLines(props: { readonly item: TrayAgentItem; readonly acts: readonly TrayAct[] }): JSXNode {
 	const item = props.item;
 	return [
 		item.status === "failed" && item.why !== "" && (
@@ -429,63 +398,6 @@ function AgentCard(props: { readonly item: TrayAgentItem; readonly now: number }
 	);
 }
 
-/** A job widget's stage as one card line. */
-function stageLine(stage: string): string {
-	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(stage))), TRUNCATE_LENGTHS.CONTENT);
-}
-
-function JobGlance(props: { readonly view: JobWidgetView }): JSXNode {
-	const view = props.view;
-	const glance = glanceSpans(view);
-	const spark = primarySpark(view);
-	const stage = view.stage ? stageLine(view.stage) : "";
-	return (
-		<row key="glance" role="omp.tray.glance" gap="xs" align="center">
-			{glance && <text key="glance" role="omp.hud.glance" spans={glance} wrap="none" />}
-			{spark && <MiniSpark spark={spark} />}
-			{stage !== "" && <text key="stage" role="omp.tray.stage" text={stage} wrap="none" truncate="end" />}
-		</row>
-	);
-}
-
-function hasGlance(view: JobWidgetView): boolean {
-	return (
-		glanceSpans(view) !== undefined ||
-		primarySpark(view) !== undefined ||
-		Boolean(view.stage && stageLine(view.stage))
-	);
-}
-
-function JobOut(props: { readonly item: TrayJobItem; readonly lines: number }): JSXNode {
-	const parts = props.item.output ? props.item.output.split("\n") : [];
-	return (
-		<text
-			key="out"
-			role="omp.tray.out"
-			text={parts.slice(-props.lines).join("\n")}
-			wrap="none"
-			tone={props.item.status === "failed" ? "error" : undefined}
-		/>
-	);
-}
-
-function JobCard(props: { readonly item: TrayJobItem; readonly now: number }): JSXNode {
-	const item = props.item;
-	const acts = cardActs(item);
-	return (
-		<col key={trayKey(item.key)} {...cardProps(item, acts)}>
-			<row key="head" role="omp.tray.head" gap="xs" align="center">
-				<Dot status={item.status} />
-				<text key="name" role="omp.tray.name" text={item.name} wrap="none" truncate="end" grow={1} />
-				<text key="id" role="omp.tray.id" text={item.ref} wrap="none" />
-				<Clock start={item.start} duration={item.duration} now={props.now} />
-			</row>
-			{item.view && hasGlance(item.view) ? <JobGlance view={item.view} /> : <JobOut item={item} lines={OUT_LINES} />}
-			<FleetLines item={item} acts={acts} />
-		</col>
-	);
-}
-
 function DoneCard(props: { readonly item: TrayDoneItem }): JSXNode {
 	const item = props.item;
 	return (
@@ -523,22 +435,15 @@ function Button(props: {
 	);
 }
 
-/** The closer look's actions: Open, Stop turn/Cancel while live or Dismiss once settled, then close. */
+/** The closer look's actions: Open, Stop turn while live or Dismiss once settled, then close. */
 function peekButtons(item: TrayItem): JSXNode[] {
 	const close = <Button nodeKey="close" text="" act="tray.peek=" icon="x" label="Close" />;
 	if (item.item === "done") return [close];
 	const buttons: JSXNode[] = [];
-	if (item.item === "job" || item.openable)
+	if (item.openable)
 		buttons.push(<Button nodeKey="open" text="Open" act={`tray.open=${item.ref}`} keys={kbdKeys("enter")} />);
 	if (isActive(item.status)) {
-		buttons.push(
-			<Button
-				nodeKey="stop"
-				text={item.item === "agent" ? "Stop turn" : "Cancel"}
-				act={`tray.stop=${item.ref}`}
-				tone="error"
-			/>,
-		);
+		buttons.push(<Button nodeKey="stop" text="Stop turn" act={`tray.stop=${item.ref}`} tone="error" />);
 	} else {
 		buttons.push(<Button nodeKey="dismiss" text="Dismiss" act={`tray.dismiss=${item.ref}`} />);
 	}
@@ -547,11 +452,9 @@ function peekButtons(item: TrayItem): JSXNode[] {
 }
 
 function peekMeta(item: TrayItem): string {
-	if (item.item === "agent") {
-		const tools = item.tools === undefined ? "" : `${item.tools} ${item.tools === 1 ? "tool" : "tools"}`;
-		return [item.type, item.model, tools, item.stats].filter(Boolean).join(" · ");
-	}
-	return item.item === "job" ? item.command : "";
+	if (item.item !== "agent") return "";
+	const tools = item.tools === undefined ? "" : `${item.tools} ${item.tools === 1 ? "tool" : "tools"}`;
+	return [item.type, item.model, tools, item.stats].filter(Boolean).join(" · ");
 }
 
 function DoneEntry(props: { readonly entry: TrayDoneEntry }): JSXNode {
@@ -605,11 +508,6 @@ function Peek(props: {
 				</col>
 			),
 		];
-	} else if (item.item === "job") {
-		body = [
-			item.view && <JobWidget view={item.view} nodeKey="widget" />,
-			item.output && <JobOut item={item} lines={item.view ? PEEK_OUT_LINES : PEEK_OUT_LINES_BARE} />,
-		];
 	} else {
 		const earlier = item.count - item.entries.length;
 		body = (
@@ -642,10 +540,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 	const model = props.model;
 	const clock = props.now ?? Date.now;
 	const onAction = (act: string, value: string | undefined): void => {
-		// Tern sends `act` and `value`; a terminal synthesizing the event sends `act=value`.
-		const split = value === undefined ? act.indexOf("=") : -1;
-		const name = split < 0 ? act : act.slice(0, split);
-		const ref = split < 0 ? (value ?? "") : act.slice(split + 1);
+		const { name, ref } = actionRef(act, value);
 		// The app's feed handles a peek when bound (it fills the look's detail); else the model alone.
 		if (name === "tray.peek" && !model.onAction) model.peekAt(ref || undefined);
 		else model.onAction?.(name, ref);
@@ -658,13 +553,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 		<For each={model.items}>
 			{item => {
 				const now = untrack(clock);
-				return item.item === "agent" ? (
-					<AgentCard item={item} now={now} />
-				) : item.item === "job" ? (
-					<JobCard item={item} now={now} />
-				) : (
-					<DoneCard item={item} />
-				);
+				return item.item === "agent" ? <AgentCard item={item} now={now} /> : <DoneCard item={item} />;
 			}}
 		</For>
 	);

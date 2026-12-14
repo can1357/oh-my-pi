@@ -4,8 +4,8 @@ import type { AuthStorage } from "./auth-storage";
 
 /**
  * Build the per-request `metadata` payload for the Anthropic provider, shaped
- * like real Claude Code's `getAPIMetadata` output (`{ session_id, account_uuid,
- * device_id }`) so the backend buckets requests under one session and attributes
+ * like real Claude Code's `getAPIMetadata` output (`{ device_id, account_uuid,
+ * session_id }`, in that order) so the backend buckets requests under one session and attributes
  * them to the authenticated OAuth account when available. Resolved at request
  * time so token refreshes and login/logout transitions don't strand a stale
  * account UUID in memory. `account_uuid` and `device_id` are omitted for
@@ -30,20 +30,23 @@ export function buildSessionMetadata(
 	provider: string,
 	authStorage: AuthStorage | undefined,
 ): Record<string, unknown> {
-	const userId: Record<string, string> = { session_id: sessionId };
 	// Only look up account_uuid when the request is going to Anthropic. Injecting
 	// a Claude OAuth account_uuid into requests bound for other providers (including
 	// Anthropic-format-compatible proxies like cloudflare-ai-gateway or gitlab-duo)
 	// would leak the user's Anthropic identity to unrelated third-party APIs.
-	if (provider === "anthropic") {
-		const accountUuid = authStorage?.oauth.identity("anthropic", sessionId)?.accountId;
-		if (typeof accountUuid === "string" && accountUuid.length > 0) {
-			userId.account_uuid = accountUuid;
-			// Claude Code's `device_id` is a stable 64-hex account-scoped install
-			// identifier. Include both omp's persistent install id and the Claude
-			// account UUID so two accounts on the same install do not share a device.
-			userId.device_id = deriveClaudeDeviceId(getInstallId(), accountUuid);
-		}
+	const accountUuid =
+		provider === "anthropic" ? authStorage?.oauth.identity("anthropic", sessionId)?.accountId : undefined;
+	if (typeof accountUuid !== "string" || accountUuid.length === 0) {
+		return { user_id: JSON.stringify({ session_id: sessionId }) };
 	}
-	return { user_id: JSON.stringify(userId) };
+	// Claude Code's `device_id` is a stable 64-hex account-scoped install
+	// identifier. Include both omp's persistent install id and the Claude
+	// account UUID so two accounts on the same install do not share a device.
+	return {
+		user_id: JSON.stringify({
+			device_id: deriveClaudeDeviceId(getInstallId(), accountUuid),
+			account_uuid: accountUuid,
+			session_id: sessionId,
+		}),
+	};
 }

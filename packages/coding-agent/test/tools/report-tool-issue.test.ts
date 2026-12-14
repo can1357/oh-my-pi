@@ -517,6 +517,23 @@ describe("report_issue tool command", () => {
 		expect(row()).toBeNull();
 	});
 
+	it("shows the consent prompt the exact grievance it stores", async () => {
+		const handler = vi.fn(async (_grievance: reportIssue.AutoQaGrievance) => true);
+		reportIssue.setAutoQaConsentHandler(handler);
+		await report("read: selector dropped a line", {
+			settings: Settings.isolated({ "dev.autoqa": true, "dev.autoqaPush.endpoint": "" }),
+			getActiveModelString: () => "anthropic/test-model",
+		});
+		const stored = db
+			.query<{ model: string; version: string; tool: string; report: string; source: string }, []>(
+				"SELECT model, version, tool, report, source FROM grievances",
+			)
+			.get();
+		expect(handler).toHaveBeenCalledTimes(1);
+		expect(handler.mock.calls[0]?.[0]).toEqual({ ...stored! });
+		expect(stored).toMatchObject({ tool: "read", report: "selector dropped a line", model: "anthropic/test-model" });
+	});
+
 	it("tags MCP reports with the server", async () => {
 		const name = "mcp__linear__search";
 		await report(`${name}: returned stale issues`, {

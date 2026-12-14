@@ -164,6 +164,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		prefixBound?: boolean;
 		/** Built-in tools registered and active from the start. */
 		extraTools?: AgentTool[];
+		/** Rebuild reports a tool catalog of the active tools, projected after `rebuild` resolves, like inline descriptors. */
+		toolCatalog?: boolean;
 	}
 
 	function newSession(options: SessionOptions = {}) {
@@ -208,7 +210,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 					? { ...model, thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true } }
 					: model,
 				systemPrompt: ["initial"],
-				tools: [...builtIns, initialMcp, ...extraTools],
+				tools: [...builtIns, ...extraTools, initialMcp],
 				messages: options.initialMessages ?? [],
 			},
 			convertToLlm,
@@ -247,6 +249,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				rebuildCount++;
 				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
 				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (options.toolCatalog) {
+					const rendered = toolNames.flatMap(name => {
+						const tool = tools.get(name);
+						return tool ? [[name, tool] as const] : [];
+					});
+					const toolCatalog = {
+						text: "catalog",
+						tools: new Map(
+							rendered.map(([name, tool]) => [
+								name,
+								{ name, description: tool.description, parameters: tool.parameters, examples: tool.examples },
+							]),
+						),
+					};
+					return { systemPrompt: [base, ...append], toolCatalog };
+				}
 				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
 				return {
@@ -851,10 +869,25 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[2]).toEqual(systemPrompts[0]);
 	});
 
-	it.each([true, false])("withdraws a judge-gated find (prefixBound: %p)", async prefixBound => {
+	it.each([
+		{ prefixBound: true, inFlight: false },
+		{ prefixBound: true, inFlight: true },
+		{ prefixBound: false, inFlight: false },
+	])("withdraws a judge-gated find (%o)", async ({ prefixBound, inFlight }) => {
 		let findAllowed = true;
+		const reject = async () => {
+			findAllowed = false;
+			await session.reconcileBuiltinTools({ refreshPrompt: false });
+		};
 		const { session, systemPrompts, toolRegistry, isToolActive } = newSession({
-			responses: 2,
+			// In flight: the rejection lands after the first request captured its prompt, before its reply.
+			responses: [
+				async () => {
+					if (inFlight) await reject();
+					return { content: ["ok"] };
+				},
+				{ content: ["ok"] },
+			],
 			prefixBound,
 			extraTools: [basicTool("find", "Find"), basicTool("glob", "Glob")],
 			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
@@ -875,12 +908,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		} as ToolSession);
 		toolRegistry.set("glob", glob as AgentTool);
 		await session.setActiveToolsByName(session.getActiveToolNames());
-		await session.prompt("hi");
 		const boundDescription = glob.description;
 		expect(boundDescription).toContain(FIND_HINT);
+		await session.prompt("hi");
 
-		findAllowed = false;
-		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		if (!inFlight) await reject();
 		await session.prompt("again");
 
 		expect(session.getActiveToolNames()).not.toContain("find");
@@ -892,6 +924,29 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expect(systemPrompts[1]?.join("\n")).not.toContain("find");
 			expect(glob.description).not.toContain(FIND_HINT);
 		}
+	});
+
+	it("rebuilds the prompt after a first request a model-call gate refused before sending", async () => {
+		const { session, systemPrompts, toolRegistry } = newSession({
+			responses: 1,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => ({
+				added: [],
+				removed: toolRegistry.delete("find") ? ["find"] : [],
+				toolCommands: undefined,
+			}),
+		});
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		session.agent.setBeforeModelCall(() => ({ stop: true }));
+		await session.prompt("hi");
+		session.agent.setBeforeModelCall(undefined);
+
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		await session.prompt("again");
+
+		// Nothing was sent, so no signed thinking is bound to the prompt that listed `find`.
+		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
 	});
 
 	it.each([false, true])(
@@ -1130,5 +1185,92 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expect(rebuilds()).toBeGreaterThan(before);
 		}
 		expect(session.getMountedToolCommandNames()).toContain("rpc_reader");
+	});
+
+	it("skips prompt rebuild on a no-op reconcileBuiltinTools while still rebuilding when live tool metadata changes", async () => {
+		let mode = "hashline";
+		const editTool = basicTool("edit", "Edit");
+		Object.defineProperty(editTool, "description", { get: () => `edit:${mode}` });
+		const { session, rebuilds, systemPrompts } = newSession({
+			responses: 3,
+			prefixBound: true,
+			extraTools: [editTool],
+			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
+			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+		});
+
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		await session.prompt("turn 1");
+		const rebuildsAfterTurn1 = rebuilds();
+
+		// A no-op settings-gated reconcile (e.g. raising task.maxRecursionDepth from 1 to 2 at depth 0)
+		// leaves the tool roster and metadata unchanged, so it must not rebuild the cached prompt prefix.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1);
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+
+		// Changing live tool metadata (e.g. edit.mode or eval.py) with an empty add/remove delta
+		// still rebuilds on an explicit reconcile even when the transcript is prefix-bound.
+		mode = "patch";
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
+		await session.prompt("turn 3");
+		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
+
+	it("re-renders the catalog against the metadata a rebuild rendered, not what it read before rendering", async () => {
+		let timeout = 30;
+		const probe = basicTool("probe", "Probe");
+		Object.defineProperty(probe, "description", { get: () => `probe timeout=${timeout}` });
+		const { session, rebuilds } = newSession({
+			extraTools: [probe],
+			toolCatalog: true,
+			// A setting flips while the prompt renders, as a settings write landing mid-rebuild.
+			rebuild: names => {
+				timeout = 60;
+				return `tools:${names.join(",")}`;
+			},
+		});
+		await session.refreshBaseSystemPrompt();
+		expect(rebuilds()).toBe(1);
+
+		// Reverted before the queued catalog check runs: the committed catalog still shows 60.
+		timeout = 30;
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
+
+		// The re-render committed what it rendered; nothing changed since.
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
+	});
+
+	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
+		let findAllowed = true;
+		const { session, rebuilds, systemPrompts, toolRegistry } = newSession({
+			responses: 2,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => {
+				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
+				return { added: [], removed, toolCommands: undefined };
+			},
+		});
+
+		// No prior apply occurred; a startup no-op reconcile skips rebuilding and adopts the startup signature.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(0);
+
+		await session.prompt("turn 1");
+		expect(rebuilds()).toBe(0);
+
+		// After a prefix-bound reply, an implicit roster change must freeze the prompt rather than rebuilding.
+		findAllowed = false;
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(rebuilds()).toBe(0);
+		expect(session.getActiveToolNames()).not.toContain("find");
+
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
 	});
 });

@@ -66,6 +66,8 @@ export const SUBAGENT_COMMANDS: Readonly<Record<string, SubagentCommandSpec>> = 
 	changelog: { allow: anyArgs },
 	computer: { allow: onOff },
 	context: { allow: anyArgs },
+	// TUI-only: opens the debug menu (or runs `/debug <tool>`) against the viewed session.
+	debug: { tui: true, allow: anyArgs },
 	dirs: { allow: anyArgs },
 	dump: {
 		allow: args => {
@@ -82,6 +84,7 @@ export const SUBAGENT_COMMANDS: Readonly<Record<string, SubagentCommandSpec>> = 
 		},
 	},
 	rename: { allow: anyArgs },
+	sampling: { allow: anyArgs },
 	session: {
 		allow: args => {
 			const { verb, rest } = parseSubcommand(args);

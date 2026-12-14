@@ -232,6 +232,32 @@ export function isPerCallContextMessage(message: PerCallContextMessageCarrier | 
 }
 
 /**
+ * Marks the first message a side request adds after the conversation history it
+ * replays (a `/btw` reminder, a handoff prompt, an auto-learn nudge). Request
+ * shaping replays the conversation's turn-local controls up to this message.
+ * Symbol-keyed so the marker never persists or reaches the provider wire.
+ */
+export const kSideRequestStart = Symbol("agent.message.sideRequestStart");
+
+/** Carries the side-request boundary without exposing a string-keyed property. */
+export type SideRequestStartCarrier = object & { [kSideRequestStart]?: true };
+
+/** Marks `message` as the first one a side request adds after the replayed history. */
+export function markSideRequestStart(message: SideRequestStartCarrier): void {
+	message[kSideRequestStart] = true;
+}
+
+/** Copies the side-request boundary to a converted or projected message. */
+export function copySideRequestStart(target: SideRequestStartCarrier, source: SideRequestStartCarrier): void {
+	if (source[kSideRequestStart] === true) target[kSideRequestStart] = true;
+}
+
+/** True for the first message a side request adds after the replayed history. */
+export function isSideRequestStart(message: SideRequestStartCarrier | null | undefined): boolean {
+	return message?.[kSideRequestStart] === true;
+}
+
+/**
  * Original history position carried by a context message clone.
  *
  * Object-spread transforms retain this symbol, allowing the extension runner

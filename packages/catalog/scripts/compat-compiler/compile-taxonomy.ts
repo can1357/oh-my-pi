@@ -418,6 +418,7 @@ function parseDiscovery(node: KdlNodeView): CompiledDiscovery {
 		billingVariantSuffixes: [],
 		trailingMarkers: [],
 		referenceOnlyTrailingMarkers: [],
+		frontierTrailingMarkers: [],
 		proReasoningAliases: {},
 		proReasoningSweep: [],
 		canonicalFamilyTokens: [],
@@ -476,6 +477,17 @@ function parseDiscovery(node: KdlNodeView): CompiledDiscovery {
 				for (const marker of args.map(value => value.toLowerCase())) {
 					if (!marker || discovery.referenceOnlyTrailingMarkers.includes(marker)) malformed(child);
 					discovery.referenceOnlyTrailingMarkers.push(marker);
+				}
+				break;
+			case "frontier-fold-trailing-marker":
+				for (const marker of args.map(value => value.toLowerCase())) {
+					// A subset of the reference-only markers declared before it.
+					if (
+						!discovery.referenceOnlyTrailingMarkers.includes(marker) ||
+						discovery.frontierTrailingMarkers.includes(marker)
+					)
+						malformed(child);
+					discovery.frontierTrailingMarkers.push(marker);
 				}
 				break;
 			case "pro-reasoning-alias": {
@@ -593,6 +605,7 @@ export function compileTaxonomy(sources: readonly { file: string; text: string }
 			billingVariantSuffixes: [],
 			trailingMarkers: [],
 			referenceOnlyTrailingMarkers: [],
+			frontierTrailingMarkers: [],
 			proReasoningAliases: {},
 			proReasoningSweep: [],
 			canonicalFamilyTokens: [],

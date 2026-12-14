@@ -70,6 +70,11 @@ export interface OneshotRetryOptions {
 	 * Thrown errors need no wiring — headers are recovered from the error itself.
 	 */
 	getResponseHeaders?: () => HeadersLike;
+	/**
+	 * Sees each attempt's resolved message, failures a later attempt replaces
+	 * included, so callers can bill every request. Not called for a thrown attempt.
+	 */
+	onAttempt?: (message: AssistantMessage) => void;
 	/** Provider id of the model being retried; selects its catalog-declared reset timezone. */
 	provider?: string;
 	/** Exact upstream endpoint, allowing custom provider IDs to inherit its reset timezone. */
@@ -167,6 +172,7 @@ export async function retryTransientCompletion(
 		let thrown: unknown;
 		try {
 			message = await run(attempt);
+			options?.onAttempt?.(message);
 			if (message.stopReason !== "error") return message;
 		} catch (error) {
 			thrown = error;

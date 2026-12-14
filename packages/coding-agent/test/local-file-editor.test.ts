@@ -21,7 +21,7 @@ function reset(): void {
 
 beforeEach(() => {
 	reset();
-	tmp = TempDir.createSync("@omp-local-editor-");
+	tmp = TempDir.createSync("omp-local-editor-");
 });
 afterEach(() => {
 	reset();

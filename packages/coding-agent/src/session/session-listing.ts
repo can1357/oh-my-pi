@@ -3,9 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
-import { textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
+import {
+	buildConversationTree,
+	type ConversationNode,
+	type ConversationPath,
+	type ConversationStep,
+	conversationStep,
+	recordText,
+} from "./conversation-tree";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -13,7 +20,14 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
+import {
+	parseSessionForkTrigger,
+	parseSessionOrigin,
+	type SessionEntry,
+	type SessionForkTrigger,
+	type SessionOrigin,
+	resolveSessionLeafId,
+} from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -52,6 +66,14 @@ export interface SessionInfo {
 	origin?: SessionOrigin;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** What created this session from its parent (header `forkTrigger`). */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation (header `branchOf`). */
+	branchOf?: string;
+	/** One-line excerpt of the last prompt in the tail window, when a status scan read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the text the last prompt got back, when a status scan read it. */
+	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
 	created: Date;
@@ -129,7 +151,7 @@ function createSessionScanCache(): SessionScanCache {
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
 				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
-				chars += info.firstMessage.length;
+				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
 			// Approximate object, map, date and string overhead plus UTF-16 payloads.
@@ -208,10 +230,66 @@ export function sessionDisplayName(info: SessionInfo): string {
 interface SessionTail {
 	status: SessionStatus;
 	model?: string;
+	lastPrompt?: string;
+	lastReply?: string;
+}
+
+/** Characters of the last prompt and reply a listing keeps: enough to tell sibling branches apart. */
+const LAST_EXCHANGE_CHARS = 240;
+
+/**
+ * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first), its leaves keyed
+ * by session path: each session's current path (branches abandoned inside a session stay out) merged by
+ * {@link buildConversationTree}. A session that cannot be read is left out.
+ */
+export async function readFamilyTree(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ConversationNode | undefined> {
+	return buildConversationTree(await readSessionPaths(paths, storage));
 }
 
 /**
- * Derive {@link SessionStatus} and the newest assistant reply's `provider/model` from
+ * The current path of each session in `paths` (the leaf a resume continues from, by the session manager's rule),
+ * keyed by session path, in order; a session that cannot be read is left out.
+ */
+export async function readSessionPaths(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ConversationPath[]> {
+	const read = await Promise.all(
+		paths.map(async (path): Promise<ConversationPath | undefined> => {
+			const ordered: SessionEntry[] = [];
+			try {
+				await visitEntriesFromFile(
+					path,
+					entry => {
+						if (entry.type !== "session") ordered.push(entry);
+					},
+					storage,
+				);
+			} catch (err) {
+				logger.debug("Family session unreadable", { path, error: String(err) });
+				return undefined;
+			}
+			// The leaf a resume continues from, by the same rule as the session manager's load.
+			const entries = new Map(ordered.map(entry => [entry.id, entry]));
+			const steps: ConversationStep[] = [];
+			for (let id = resolveSessionLeafId(ordered); id !== null && steps.length <= entries.size;) {
+				const entry = entries.get(id);
+				if (!entry) break;
+				steps.push(conversationStep(entry));
+				id = entry.parentId;
+			}
+			return { key: path, steps: steps.reverse() };
+		}),
+	);
+	return read.filter(path => path !== undefined);
+}
+
+/**
+ * Derive {@link SessionStatus}, the newest assistant reply's `provider/model`, and the last
+ * prompt with the text of its reply (each a {@link LAST_EXCHANGE_CHARS} excerpt) from
  * a tail window of a session file. Entries are newline-terminated on write, so within
  * the window only the first line can be a partial fragment — it fails to parse and is
  * skipped. An assistant reply without an identity leaves the model unknown; nothing
@@ -220,7 +298,14 @@ interface SessionTail {
 function deriveSessionTail(suffix: string): SessionTail {
 	const tail: SessionTail = { status: "unknown" };
 	let statusFound = false;
+	let modelFound = false;
 	if (!suffix) return tail;
+	// Transcript text reaches the terminal row and the search haystack: strip controls
+	// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
+	const excerpt = (content: unknown): string | undefined => {
+		const text = singleLine(stripControl(recordText(content))).trim();
+		return text ? text.slice(0, LAST_EXCHANGE_CHARS) : undefined;
+	};
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
@@ -228,6 +313,14 @@ function deriveSessionTail(suffix: string): SessionTail {
 		// cheaply rejects blank lines and the leading partial fragment without
 		// attempting to parse a multi-KB tail of a truncated line.
 		if (line.charCodeAt(0) !== 123) continue;
+		// Past the newest reply only the last prompt (and a text reply, when the newest had none) is wanted:
+		// skip tool results and the like unparsed.
+		if (
+			modelFound &&
+			!line.includes('"role":"user"') &&
+			(tail.lastReply !== undefined || !line.includes('"role":"assistant"'))
+		)
+			continue;
 		let entry: { type?: string; message?: TailMessage };
 		try {
 			entry = JSON.parse(line);
@@ -240,15 +333,22 @@ function deriveSessionTail(suffix: string): SessionTail {
 			tail.status = statusFromTailMessage(message);
 			statusFound = true;
 		}
+		if (message.role === "user") {
+			tail.lastPrompt ??= excerpt(message.content);
+			if (tail.lastPrompt && modelFound) break;
+			continue;
+		}
 		if (message.role !== "assistant") continue;
+		// Only a reply to the last prompt: a pending prompt has none.
+		if (!tail.lastPrompt) tail.lastReply ??= excerpt(message.content);
+		if (modelFound) continue;
+		modelFound = true;
 		const { provider, model } = message;
 		if (typeof provider === "string" && provider && typeof model === "string" && model) {
-			// Transcript text reaches the terminal row and the search haystack: strip controls
-			// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
 			const label = singleLine(stripControl(`${provider}/${model}`)).trim();
 			if (label) tail.model = label;
 		}
-		break;
+		if (tail.lastPrompt) break;
 	}
 	return tail;
 }
@@ -435,6 +535,8 @@ interface SessionListHeader {
 	title?: string;
 	origin?: SessionOrigin;
 	parentSession?: string;
+	forkTrigger?: SessionForkTrigger;
+	branchOf?: string;
 	continuationOf?: string;
 	timestamp?: string;
 }
@@ -459,6 +561,8 @@ function sessionListHeaderFromRecord(
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
+		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
+		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
@@ -475,6 +579,8 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		origin: parseSessionOrigin(extractStringProperty(line, "origin")),
 		title: titleOverride === null ? undefined : (titleOverride ?? extractStringProperty(line, "title")),
 		parentSession: extractStringProperty(line, "parentSession"),
+		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
+		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
@@ -597,7 +703,7 @@ async function scanSessionFile(
 				if (entry.message.role === "assistant") assistantTurns++;
 
 				if (entry.message.role === "user" || entry.message.role === "assistant") {
-					const messageText = textContent(entry.message.content, " ");
+					const messageText = recordText(entry.message.content);
 
 					if (messageText) {
 						allMessages.push(messageText);
@@ -633,7 +739,7 @@ async function scanSessionFile(
 					needTurn = false;
 				} else if (message?.role === "user" && needPrompt) {
 					// Cap at what a prompt read from the prefix could hold.
-					const prompt = textContent(message.content, " ");
+					const prompt = recordText(message.content);
 					// A substring can retain the whole backing string in the scan cache.
 					const text =
 						prompt.length <= SESSION_LIST_PREFIX_BYTES
@@ -674,6 +780,8 @@ async function scanSessionFile(
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
+			forkTrigger: header.forkTrigger,
+			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
@@ -886,7 +994,8 @@ export function isForeignSession(session: SessionInfo): boolean {
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
- * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
+ * consumer (GC, ACP load/resume, `resolveResumableSession`) keeps the
+ * unfiltered scan; ACP `session/list` skips them too.
  */
 export function isEmptySession(session: SessionInfo): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;
@@ -1929,36 +2038,25 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
- * Whether a session file is named for exactly `sessionId` (a lowercase UUID): only in `sessionDir`, listed through
- * `storage`, when given, else under every project directory. Reads no file, so a launch that opens the session when
- * it exists and starts it otherwise decides cheaply.
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
-export async function hasSessionFile(
+export async function resolveExplicitSessionId(
 	sessionId: string,
-	sessionDir?: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
 	storage: SessionStorage = new FileSessionStorage(),
-): Promise<boolean> {
-	if (sessionDir !== undefined) return storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0;
-	return (await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
-}
-
-/**
- * Fail unless `sessionId` can name a new session: a lowercase UUID that no session file carries, in `sessionDir`
- * (listed through `storage`) or under any project directory, and whose ownership lease no live process holds.
- * Resume-by-id, the title index and the lease key on the id, so two sessions must never share one.
- * @throws SessionIdError naming the malformed or taken id.
- */
-export async function assertSessionIdAvailable(
-	sessionId: string,
-	sessionDir?: string,
-	storage: SessionStorage = new FileSessionStorage(),
-): Promise<void> {
+): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	const taken =
-		isSessionLeaseHeld(sessionId) === true ||
-		(sessionDir !== undefined && (await hasSessionFile(sessionId, sessionDir, storage))) ||
-		(await hasSessionFile(sessionId));
-	if (taken) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+		if (resume !== "never") return "resume";
+	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**

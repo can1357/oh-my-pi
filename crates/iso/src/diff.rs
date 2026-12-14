@@ -268,18 +268,18 @@ fn walk_diff_blocking(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 
 	for (rel, m_meta) in &merged_index {
 		match lower_index.get(rel) {
-			None => files.push(plain_change(merged, rel, ChangeKind::Added, None)?),
+			None => files.extend(plain_change(merged, rel, ChangeKind::Added, None)?),
 			Some(l_meta) => {
 				if metas_equal(l_meta, m_meta) {
 					continue;
 				}
-				files.push(plain_change(merged, rel, ChangeKind::Modified, Some(lower))?);
+				files.extend(plain_change(merged, rel, ChangeKind::Modified, Some(lower))?);
 			},
 		}
 	}
 	for rel in lower_index.keys() {
 		if !merged_index.contains_key(rel) {
-			files.push(plain_change(lower, rel, ChangeKind::Removed, None)?);
+			files.extend(plain_change(lower, rel, ChangeKind::Removed, None)?);
 		}
 	}
 
@@ -343,7 +343,8 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Metadata>) -> IsoRe
 	Ok(())
 }
 
-/// Build a [`FileChange`] for an entry observed by [`walk_diff_blocking`].
+/// Build a [`FileChange`]; `None` for a `Modified` entry whose type and bytes
+/// are unchanged (only its metadata moved).
 ///
 /// `op == Modified` requires `peer_root = Some(lower)` so we can read the
 /// counterpart; `Added`/`Removed` only need the side we already know about.
@@ -352,7 +353,7 @@ fn plain_change(
 	rel: &Path,
 	op: ChangeKind,
 	peer_root: Option<&Path>,
-) -> IsoResult<FileChange> {
+) -> IsoResult<Option<FileChange>> {
 	let full = side.join(rel);
 	let (primary_link, primary) = read_entry(&full)?;
 	let (old_link, new_link, old_bytes, new_bytes) = match op {
@@ -365,20 +366,25 @@ fn plain_change(
 			(pl, primary_link, peer_bytes, primary)
 		},
 	};
+	// A metadata-only change has no hunks or mode lines, and its bare
+	// `diff --git` header makes `git apply` misparse the next file's patch.
+	if op == ChangeKind::Modified && old_link == new_link && old_bytes == new_bytes {
+		return Ok(None);
+	}
 	let is_link = old_link || new_link;
 	if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
-		return Ok(FileChange { path: rel.to_path_buf(), op, diff: None });
+		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
 	}
 	let (Ok(old_text), Ok(new_text)) =
 		(std::str::from_utf8(&old_bytes), std::str::from_utf8(&new_bytes))
 	else {
-		return Ok(FileChange { path: rel.to_path_buf(), op, diff: None });
+		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
 	};
-	Ok(FileChange {
+	Ok(Some(FileChange {
 		path: rel.to_path_buf(),
 		op,
 		diff: Some(render_unified(rel, op, old_text, new_text, old_link, new_link)),
-	})
+	}))
 }
 
 /// Read one tree entry without following symlinks: regular files yield their
@@ -521,7 +527,7 @@ mod tests {
 		path::{Path, PathBuf},
 		process::{Command, Stdio},
 		sync::atomic::{AtomicU64, Ordering},
-		time::{SystemTime, UNIX_EPOCH},
+		time::{Duration, SystemTime, UNIX_EPOCH},
 	};
 
 	use super::*;
@@ -562,12 +568,15 @@ mod tests {
 		Link(&'static str),
 	}
 
-	fn write_tree(root: &Path, entries: &[(&str, Entry)]) {
+	fn write_tree(root: &Path, entries: &[(&str, Entry)], modified: SystemTime) {
 		fs::create_dir_all(root).expect("create test tree root");
 		for (name, entry) in entries {
 			match entry {
 				Entry::File(contents) => {
-					fs::write(root.join(name), contents).expect("write test file");
+					let path = root.join(name);
+					fs::write(&path, contents).expect("write test file");
+					fs::set_times(&path, fs::FileTimes::new().set_modified(modified))
+						.expect("set test file mtime");
 				},
 				Entry::Link(target) => {
 					std::os::unix::fs::symlink(target, root.join(name)).expect("create test symlink");
@@ -580,9 +589,8 @@ mod tests {
 	/// through the real `git apply` against a fresh copy of `lower`. Returns
 	/// the applied target tree and the emitted patch text.
 	///
-	/// Entry contents are chosen so regular files and link targets differ in
-	/// size, keeping second-granularity mtime equality from collapsing the
-	/// Modified cases into "unchanged".
+	/// Give regular files distinct mtimes across the trees so comparisons
+	/// exercise the content check even when the files are the same size.
 	fn apply_plain_diff(
 		lower: &[(&str, Entry)],
 		merged: &[(&str, Entry)],
@@ -590,10 +598,12 @@ mod tests {
 		let lower_dir = TempDirGuard::new();
 		let merged_dir = TempDirGuard::new();
 		let target_dir = TempDirGuard::new();
-		write_tree(lower_dir.path(), lower);
-		write_tree(merged_dir.path(), merged);
+		let lower_time = UNIX_EPOCH + Duration::from_secs(60);
+		let merged_time = UNIX_EPOCH + Duration::from_secs(120);
+		write_tree(lower_dir.path(), lower, lower_time);
+		write_tree(merged_dir.path(), merged, merged_time);
 		// `git apply` starts from the lower state.
-		write_tree(target_dir.path(), lower);
+		write_tree(target_dir.path(), lower, lower_time);
 
 		let diff = walk_diff_blocking(lower_dir.path(), merged_dir.path())
 			.expect("plain walk should produce a diff");
@@ -706,8 +716,20 @@ mod tests {
 			patch.contains("diff --git a/link b/link\nnew file mode 120000\n"),
 			"added symlink patch must carry the git header before the mode line:\n{patch}"
 		);
+		assert!(
+			!patch.contains("keep.txt"),
+			"mtime-only change must not appear in the patch:\n{patch}"
+		);
 		assert_entry_matches(target.path(), "link", &Entry::Link("data.bin"));
 		assert_entry_matches(target.path(), "keep.txt", &Entry::File("keep\n"));
+	}
+
+	#[test]
+	fn empty_file_changes_apply_without_hunks() {
+		let (target, _) =
+			apply_plain_diff(&[("removed", Entry::File(""))], &[("added", Entry::File(""))]);
+		assert_entry_matches(target.path(), "added", &Entry::File(""));
+		assert_absent(target.path(), "removed");
 	}
 
 	#[test]

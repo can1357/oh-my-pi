@@ -6,4 +6,5 @@ class "minimax" {
     family "m1" glob="*minimax-m1*"
     family "m2" glob="*minimax-m2*"
     family "m3" glob="*minimax-m3*"
+    family "m4" glob="*minimax-m4*"
 }

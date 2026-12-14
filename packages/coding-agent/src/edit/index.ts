@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -61,7 +61,7 @@ import {
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
-import { type EditMode } from "../tools/details/edit";
+import { type EditMode, getPatchInputMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -105,6 +105,7 @@ import {
 	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 
 export type {
@@ -218,6 +219,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
@@ -401,6 +403,8 @@ interface OpenEditSession {
 	resolveContext: ResolveContext;
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
+	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
+	finalArgsJson?: string;
 	/** Bumped whenever {@link argsJson} would return something new; keys {@link argsView}. */
 	argsVersion: number;
 	/** {@link argsJson} inspected and parsed once per {@link argsVersion} (`#callArgs`). */
@@ -479,28 +483,63 @@ function parsePartialArgs(argsJson: string): Record<string, unknown> | undefined
 // the native `*** Begin Patch` parser. `editInspect` already reports deletes and moves as
 // `EditFileOpIntent` (crates/natives/src/edit.rs); once a Rust change reports `create` there
 // too, read creates from `inspection.fileOps` and drop this TS copy.
-const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
+// `[^\n]*`, not `.*`: a path the parser trims may end in `\r`, U+2028 or U+2029.
+const PATCH_FILE_HEADER = /^(\s*)\*\*\* (Add|Update|Delete) File: ([^\n]*)$/;
 
-/** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
-function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
-	const headers: Array<{ kind: string; path: string }> = [];
-	for (const line of input.split("\n")) {
-		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));
-		if (match) headers.push({ kind: match[1], path: match[2] });
+interface PatchFileHeader {
+	kind: string;
+	path: string;
+	/** Index of the header row in `input.split("\n")`. */
+	row: number;
+}
+
+/**
+ * The entry headers of `rows`, read as the apply_patch parser does: it trims an entry header,
+ * but an update body ends only at a column-zero header, so an indented header-shaped row
+ * inside an update is a context line.
+ */
+function* entryHeaders(rows: readonly string[]): Generator<PatchFileHeader> {
+	let inUpdate = false;
+	for (let row = 0; row < rows.length; row++) {
+		const match = PATCH_FILE_HEADER.exec(rows[row]);
+		if (!match || (match[1] && inUpdate)) continue;
+		inUpdate = match[2] === "Update";
+		yield { kind: match[2], path: match[3].trimEnd(), row };
 	}
-	return headers;
+}
+
+/**
+ * The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). Under
+ * `mode` apply_patch the payload is parsed as one even when its start is not recognized.
+ */
+function patchFileHeaders(input: string, mode: EditMode): PatchFileHeader[] {
+	if (mode !== "apply_patch" && getPatchInputMode(input) !== "apply_patch") return [];
+	return Array.from(entryHeaders(input.split("\n")));
+}
+
+/**
+ * The row of the closing `*** End Patch`: like the parser, only the last row (before a heredoc's
+ * `EOF`) closes the envelope; an earlier one is an update context line.
+ */
+function envelopeEndRow(rows: readonly string[]): number {
+	let row = rows.length - 1;
+	while (row >= 0 && (rows[row].trim() === "" || rows[row].trim() === "EOF")) row--;
+	return row >= 0 && rows[row].trim() === "*** End Patch" ? row : -1;
 }
 
 /** `input` without the file sections whose header path `drop` selects. */
 function stripPatchSections(input: string, drop: (path: string) => boolean): string {
+	const rows = input.split("\n");
+	const headers = new Map<number, string>();
+	for (const header of entryHeaders(rows)) headers.set(header.row, header.path);
+	const end = envelopeEndRow(rows);
 	const kept: string[] = [];
 	let skipping = false;
-	for (const line of input.split("\n")) {
-		const bare = line.replace(/\r$/, "");
-		const header = PATCH_FILE_HEADER.exec(bare);
-		if (header) skipping = drop(header[2]);
-		else if (bare.startsWith("*** End Patch")) skipping = false;
-		if (!skipping) kept.push(line);
+	for (let row = 0; row < rows.length; row++) {
+		const path = headers.get(row);
+		if (path !== undefined) skipping = drop(path);
+		else if (row === end) skipping = false;
+		if (!skipping) kept.push(rows[row]);
 	}
 	return kept.join("\n");
 }
@@ -527,7 +566,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
-	readonly #streamedArgs = new Map<string, string>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -535,6 +573,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
+		// else, and an open native session roots the resolver that captures this tool and its session.
+		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
+		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+		});
 	}
 
 	get mode(): EditMode {
@@ -586,6 +633,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
+
 	/**
 	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:
 	 * section targets plus move/rename destinations. "write" while no target is known.
@@ -621,6 +671,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return keys.length > 0 ? keys : undefined;
 	};
 
+	/** Paths named in the edit payload, including move destinations, for approval displays. */
+	readonly approvalTargets = (args: unknown): readonly string[] => this.#writtenTargets(args);
+
 	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		return this.approvalCacheTargets(args);
@@ -655,37 +708,34 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
-		this.#streamedArgs.delete(init.toolCallId);
-		// A call that arrived through the custom-tool wire streams the payload
-		// verbatim; JSON function calls stream JSON text.
 		const rawInput = init.customWireName !== undefined;
 		let settled: Promise<void> = Promise.resolve();
-		const open = this.#openSession(rawInput, undefined, (error, batch) => {
-			if (error) {
-				logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
-				return;
-			}
-			// Batches arrive in generation order; settling keeps that order. A batch is
-			// always emitted: one whose settling fails goes out as the engine produced it
-			// (deferred entries still shown as placeholders), so the approval it gates
-			// never waits on a lost preview.
-			settled = settled
-				.then(async () => {
-					let settledBatch: SettledPreviewBatch = batch;
-					try {
-						settledBatch = await this.#settlePreview(batch, open);
-					} catch (settleError) {
-						logger.debug("Edit preview settling failed", { error: String(settleError) });
-						settledBatch = { ...batch, files: this.#markDeferred(batch.files, open) };
-					}
-					init.emit(settledBatch);
-				})
-				.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
-		});
-		const editSession = open.native;
+		const startPreview = (raw: boolean): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, (error, batch) => {
+				if (error) {
+					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
+					return;
+				}
+				// Settle batches in order. A failed deferral still emits placeholders so approval never waits on it.
+				settled = settled
+					.then(async () => {
+						if (call !== open) return;
+						let settledBatch: SettledPreviewBatch;
+						try {
+							settledBatch = await this.#settlePreview(batch, call);
+						} catch (settleError) {
+							logger.debug("Edit preview settling failed", { error: String(settleError) });
+							settledBatch = { ...batch, files: this.#markDeferred(batch.files, call) };
+						}
+						if (call === open) init.emit(settledBatch);
+					})
+					.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
+			});
+			return call;
+		};
+		let open = startPreview(rawInput);
 		let streamed = "";
 		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
-		open.argsVersion++;
 		this.#sessions.delete(init.toolCallId);
 		this.#sessions.set(init.toolCallId, open);
 		while (this.#sessions.size > 32) {
@@ -693,22 +743,34 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			if (oldestId === undefined) break;
 			this.#sessions.get(oldestId)?.native.close();
 			this.#sessions.delete(oldestId);
-			this.#streamedArgs.delete(oldestId);
 		}
 		return {
 			push: delta => {
 				streamed += delta;
 				open.argsVersion++;
-				editSession.push(delta);
+				open.native.push(delta);
 			},
 			end: args => {
-				editSession.finish();
-				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
+				if (this.#sessions.get(init.toolCallId) !== open) return;
+				const json = JSON.stringify(args);
+				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (!matches) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
+					if (rawInput) {
+						open.native.close();
+						open = startPreview(false);
+						this.#sessions.set(init.toolCallId, open);
+					}
+					open.native.setArgsJson(json);
+				}
+				open.finalArgsJson = json;
+				open.argsJson = () => json;
+				open.argsVersion++;
+				open.native.finish();
 			},
 			cancel: () => {
-				editSession.close();
+				open.native.close();
 				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
 			},
 		};
 	}
@@ -746,12 +808,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		let open = this.#sessions.get(toolCallId);
 		const argsJson = JSON.stringify(params);
-		if (open && this.#streamedArgs.get(toolCallId) !== argsJson) {
+		if (open && open.finalArgsJson !== argsJson) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
 			open = undefined;
 		}
-		this.#streamedArgs.delete(toolCallId);
 		if (open) {
 			// The streamed session was opened before any signal existed; URL targets
 			// resolved during apply honor this call's abort.
@@ -803,7 +864,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		} finally {
 			editSession.close();
 			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
 		}
 
 		if (outcome.isError) {
@@ -858,11 +918,25 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			notes.push(
-				repaired
-					? `Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`
-					: `Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
-			);
+			if (repaired?.status === "repaired") {
+				notes.push(
+					`Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`,
+				);
+			} else if (repaired?.status === "skipped") {
+				const detail =
+					repaired.reason === "removed"
+						? "was removed from disk"
+						: repaired.reason === "changed"
+							? "changed on disk"
+							: "could not be read from disk";
+				notes.push(
+					`Note: ${display} stopped parsing after this edit, but the file ${detail} while automatic syntax repair ran; the repair was skipped. Re-read the file before making further edits.`,
+				);
+			} else {
+				notes.push(
+					`Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
+				);
+			}
 		}
 		if (notes.length > 0) result.content.push({ type: "text", text: notes.join("\n\n") });
 		return result;
@@ -1040,7 +1114,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			if (op.kind === "move" && (names(op.path) || (op.to !== undefined && names(op.to)))) return "move";
 		}
 		if (typeof args?.input === "string") {
-			for (const header of patchFileHeaders(args.input)) {
+			for (const header of patchFileHeaders(args.input, this.mode)) {
 				if (header.kind === "Add" && names(header.path)) return "create";
 			}
 		}
@@ -1077,7 +1151,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (call.deferred.size === 0) return batch;
 		const atomic = batch.files.length === 1 && !batch.files[0]?.diff && this.#isDeferral(batch.files[0]?.error, call);
 		const input = this.#callArgs(call).args?.input;
-		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input).length === 0) {
+		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input, this.mode).length === 0) {
 			return { ...batch, files: this.#markDeferred(batch.files, call) };
 		}
 		// Every pass that fails again has deferred one more URL; one that defers nothing new ends.
@@ -1086,13 +1160,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const drop = (path: string) => [...deferred].some(url => namesUrl(path, url));
 			const placeholders = [
 				...new Set(
-					patchFileHeaders(input)
+					patchFileHeaders(input, this.mode)
 						.filter(header => drop(header.path))
 						.map(header => header.path),
 				),
 			].map(deferredPlaceholder);
 			const stripped = stripPatchSections(input, drop);
-			if (patchFileHeaders(stripped).length === 0) return { ...batch, files: placeholders };
+			if (patchFileHeaders(stripped, this.mode).length === 0) return { ...batch, files: placeholders };
 			const files = await this.#previewOnce(stripped, call);
 			// The pass failed or never reported: keep the engine's batch, deferrals as placeholders.
 			if (files === undefined) return { ...batch, files: this.#markDeferred(batch.files, call) };

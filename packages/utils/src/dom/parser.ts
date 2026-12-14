@@ -10,6 +10,48 @@ const ATTRIBUTE_NAME_PATTERN = /[^\s=/>]+/y;
 const UNQUOTED_VALUE_PATTERN = /[^\s>]+/y;
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+/** SVG element names the parser restores the case of, keyed lowercase (HTML spec, "adjust SVG tag names"). */
+const SVG_TAG_NAMES = new Map(
+	[
+		"altGlyph",
+		"altGlyphDef",
+		"altGlyphItem",
+		"animateColor",
+		"animateMotion",
+		"animateTransform",
+		"clipPath",
+		"feBlend",
+		"feColorMatrix",
+		"feComponentTransfer",
+		"feComposite",
+		"feConvolveMatrix",
+		"feDiffuseLighting",
+		"feDisplacementMap",
+		"feDistantLight",
+		"feDropShadow",
+		"feFlood",
+		"feFuncA",
+		"feFuncB",
+		"feFuncG",
+		"feFuncR",
+		"feGaussianBlur",
+		"feImage",
+		"feMerge",
+		"feMergeNode",
+		"feMorphology",
+		"feOffset",
+		"fePointLight",
+		"feSpecularLighting",
+		"feSpotLight",
+		"feTile",
+		"feTurbulence",
+		"foreignObject",
+		"glyphRef",
+		"linearGradient",
+		"radialGradient",
+		"textPath",
+	].map(name => [name.toLowerCase(), name]),
+);
 
 const VOID_ELEMENTS: Record<string, true> = {
 	area: true,
@@ -349,7 +391,10 @@ export function parseInto(html: string, document: Document, root: Document | Doc
 			parsed.name === "svg"
 				? SVG_NAMESPACE
 				: HTML_NAMESPACE;
-		const element = document.createElementNS(namespace, parsed.name);
+		const element = document.createElementNS(
+			namespace,
+			namespace === SVG_NAMESPACE ? (SVG_TAG_NAMES.get(parsed.name) ?? parsed.name) : parsed.name,
+		);
 		for (let attributeIndex = parsed.attributes.length - 1; attributeIndex >= 0; attributeIndex--) {
 			const [name, value] = parsed.attributes[attributeIndex];
 			element.setAttribute(name, value);

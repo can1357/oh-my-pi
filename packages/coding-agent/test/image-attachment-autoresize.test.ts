@@ -146,7 +146,7 @@ describe("image attachments honour images.noAutoResize", () => {
 	});
 
 	it("replays a WebP attachment at full size to a model that cannot decode WebP", async () => {
-		using tempDir = TempDir.createSync("@pi-image-autoresize-replay-");
+		using tempDir = TempDir.createSync("pi-image-autoresize-replay-");
 		const bodies: string[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(

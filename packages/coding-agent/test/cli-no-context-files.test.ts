@@ -33,7 +33,7 @@ describe("--no-context-files", () => {
 	const originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@cli-no-context-files-");
+		tempDir = await TempDir.create("cli-no-context-files-");
 		// User-level discovery reads the process-global agent dir and home: point both at the
 		// fixture so neither run picks up the developer's own config.
 		setAgentDir(tempDir.join("home/.omp/agent"));
@@ -65,7 +65,6 @@ describe("--no-context-files", () => {
 
 	async function createSession(flags: string[]) {
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"task.enableLsp": false,
 			"advisor.enabled": false,
@@ -106,6 +105,12 @@ describe("--no-context-files", () => {
 				task: "Report.",
 				solutionSpace: "one fix: probe only",
 			});
+			const manager = session.asyncJobManager;
+			const job = manager?.getAllJobs().find(row => row.type === "task");
+			if (!manager || !job) throw new Error("ContextProbe was not scheduled");
+			// Capturing the prompt deliberately fails the job; no parent turn should handle that failure.
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
 		} finally {
 			createSpy.mockRestore();
 		}

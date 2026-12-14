@@ -56,10 +56,13 @@ export function evalImageMetadata(value: unknown): Pick<ImageContent, "detail" |
  * Non-text output of an eval cell, from either backend:
  * - an image, sent to the model and shown to the user;
  * - a `view`: a pretty rendering of `text` the cell printed, for the user only
- *   (the model sees `text` in the output stream);
+ *   (the model sees `text` in the output stream). `site` names the print
+ *   statement that printed it; a `small` view (a short one-line structure) is
+ *   kept only beside a full-size view of the same site, so a loop's values
+ *   render alike;
  * - a helper `status` event for the UI.
  */
 export type EvalDisplayOutput =
 	| ImageContent
-	| { type: "view"; text: string; view: EvalView }
+	| { type: "view"; text: string; view: EvalView; site?: string; small?: boolean }
 	| { type: "status"; event: EvalStatusEvent };

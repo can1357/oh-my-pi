@@ -112,7 +112,7 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 	});
 
 	const getDir = (): TempDir => {
-		dir ??= TempDir.createSync("@pi-session-harness-");
+		dir ??= TempDir.createSync("pi-session-harness-");
 		return dir;
 	};
 	const getAuth = (): AuthStorage => {
@@ -158,7 +158,8 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 			const agent = new Agent({
 				getApiKey: () => "test-key",
 				initialState: { model, systemPrompt, tools, messages },
-				convertToLlm,
+				convertToLlm: (messages, model) =>
+					convertToLlm(messages, model, options.secrets?.obfuscator ?? options.obfuscator),
 				streamFn: streamFn ?? mock.stream,
 				...agentOptions,
 			});

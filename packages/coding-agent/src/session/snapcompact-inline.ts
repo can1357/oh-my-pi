@@ -15,7 +15,15 @@
  */
 
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	TextContent,
+	UserContentBlock,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	HL_FILE_HASH_LENGTH,
@@ -855,7 +863,7 @@ export class SnapcompactInlineTransformer {
 			const frames = cached.frames;
 			if (frames.length > 0) {
 				const original = messages[userIndex] as UserMessage;
-				const originalContent: (TextContent | ImageContent)[] =
+				const originalContent: UserContentBlock[] =
 					typeof original.content === "string" ? [{ type: "text", text: original.content }] : original.content;
 				messages[userIndex] = {
 					...original,
