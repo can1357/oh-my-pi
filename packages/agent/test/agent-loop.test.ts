@@ -608,6 +608,102 @@ describe("agentLoop with AgentMessage", () => {
 		expect(JSON.stringify(messages)).not.toContain("to=functions.");
 	});
 
+	// The marker trails a structurally valid parse: the shape recoverHarmonyToolCall truncates.
+	const leakyInput = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code\n";
+
+	function detectRecoverableLeak(toolCallId: string) {
+		// The loop leaves `tool_arg` scanning inert, so supply only the detector's verdict once.
+		const start = leakyInput.indexOf("analysis");
+		const detection: HarmonyDetection = {
+			surface: "tool_arg",
+			contentIndex: 0,
+			toolName: "edit",
+			toolCallId,
+			signals: [{ classes: ["M", "T"], start, end: start + 22, text: "to=functions.edit" }],
+		};
+		return vi.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage").mockReturnValueOnce(detection);
+	}
+
+	it.each(["settled", "unfinished", "recoverable"] as const)(
+		"stops on a Harmony leak without replaying provider side effects (%s)",
+		async scenario => {
+			const executed: string[] = [];
+			const actions: string[] = [];
+			const remote = call("echo", { value: "remote" }, "remote-id");
+			const leak = "Some prose. analysis to=functions.edit code";
+			const response = createAssistantMessage(
+				scenario === "recoverable"
+					? [call("edit", { input: leakyInput }, "discarded-id")]
+					: [call("echo", { value: "local" }, "discarded-id"), { type: "text", text: leak }],
+				"toolUse",
+			);
+			response.providerPayload = { type: "openaiResponsesHistory", items: [{ text: leak }] };
+			let requests = 0;
+			const agent = new Agent({
+				initialState: {
+					model: harmonyMitigationModel,
+					tools: [echoTool(executed), tool({ name: "edit", parameters: type({ input: "string" }) })],
+				},
+				onHarmonyLeak: event => {
+					actions.push(event.action);
+				},
+				streamFn: (_model, _context, options) => {
+					const stream = new AssistantMessageEventStream();
+					if (++requests > 1) {
+						stream.end(createAssistantMessage([{ type: "text", text: "unexpected retry" }]));
+						return stream;
+					}
+					const tools = options?.providerTools;
+					if (!tools) throw new Error("Missing provider tools");
+					tools.start(remote);
+					if (scenario === "unfinished") {
+						// No start or terminal event, and the provider omitted the call from the response.
+						stream.end(response);
+					} else {
+						void tools.settle({
+							role: "toolResult",
+							toolCallId: remote.id,
+							toolName: remote.name,
+							content: [{ type: "text", text: "committed" }],
+							isError: false,
+							timestamp: Date.now(),
+						});
+						for (const event of completed(response)) stream.push(event);
+					}
+					return stream;
+				},
+			});
+			const events: AgentEvent[] = [];
+			agent.subscribe(event => events.push(event));
+			const detectSpy = scenario === "recoverable" ? detectRecoverableLeak("discarded-id") : undefined;
+			try {
+				await agent.prompt("start");
+			} finally {
+				detectSpy?.mockRestore();
+			}
+
+			expect(requests).toBe(1);
+			expect(actions).toEqual(["escalated"]);
+			expect(executed).toEqual([]);
+			expect(agent.state.messages).toMatchObject([
+				{ role: "user" },
+				{
+					role: "assistant",
+					stopReason: "error",
+					errorFromAgentLoop: true,
+					content: [{ id: remote.id, providerExecuted: true, arguments: { value: "remote" } }],
+				},
+				{ role: "toolResult", toolCallId: remote.id, isError: scenario === "unfinished" },
+			]);
+			if (scenario !== "unfinished") expect(textOf(agent.state.messages[2])).toBe("committed");
+			expect(JSON.stringify(agent.state.messages)).not.toContain("to=functions.");
+			expect(eventsOf(events, "agent_end")[0].messages).toEqual(agent.state.messages);
+			expect(eventsOf(events, "turn_end")[0].toolResults).toEqual(toolResults(agent.state.messages));
+			expect(eventsOf(events, "tool_execution_start").map(event => event.toolCallId)).toEqual([remote.id]);
+			expect(agent.state.pendingToolCalls.size).toBe(0);
+		},
+	);
+
 	it("does not hard-abort a codex tool call whose argument legitimately carries the marker", async () => {
 		// tool_arg detection is gated on the trailing-garbage co-signal and the loop supplies
 		// no parse boundary, so the call commits and executes once instead of being retried.
@@ -1173,31 +1269,11 @@ describe("agentLoop with AgentMessage", () => {
 	it("pairs a Harmony-recovered call with its result under one minted id across message snapshots", async () => {
 		// The recovered message bypasses the streamed prepare, so its `message_end` snapshot (what
 		// persistence appends) must already carry the minted id, not the never-materialized `""`.
-		// The marker trails a structurally valid parse: the shape recoverHarmonyToolCall truncates.
-		const leakyInput = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code 大发官网\n";
 		const mock = createMockModel({
 			provider: "openai-codex",
 			responses: [{ content: [call("edit", { input: leakyInput }, "")] }, DONE],
 		});
-		// The loop leaves `tool_arg` scanning inert, so stub the detector's verdict once and let
-		// the real recovery build the message (id copied verbatim, including `""`).
-		const start = leakyInput.indexOf("analysis");
-		const detection: HarmonyDetection = {
-			surface: "tool_arg",
-			contentIndex: 0,
-			toolName: "edit",
-			toolCallId: "",
-			signals: [{ classes: ["M", "T"], start, end: start + 22, text: "to=functions.edit" }],
-		};
-		const detect = harmonyLeak.detectHarmonyLeakInAssistantMessage;
-		let first = true;
-		const detectSpy = vi
-			.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage")
-			.mockImplementation((message, toolArgParseEnd) => {
-				if (!first) return detect(message, toolArgParseEnd);
-				first = false;
-				return detection;
-			});
+		const detectSpy = detectRecoverableLeak("");
 
 		try {
 			const { events, messages } = await runLoop({

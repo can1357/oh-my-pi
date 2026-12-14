@@ -253,8 +253,8 @@ const STEERING_INTERRUPT_POLL_MS = 250;
 class HarmonyLeakInterruption extends Error {
 	constructor(
 		readonly detection: HarmonyDetection,
-		readonly removed: string,
-		readonly recovered?: HarmonyRecoveredToolCall,
+		readonly response: AssistantMessage,
+		readonly partial: AssistantMessage | null,
 	) {
 		super(`Detected GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`);
 		this.name = "HarmonyLeakInterruption";
@@ -1759,17 +1759,17 @@ async function runLoopBody(
 						emitTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
-					if (err.recovered) {
+					recovered = recoverHarmonyToolCall(err.response, err.detection);
+					if (recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
-							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt, recovered);
 							throw new Error(
 								`GPT-5 Harmony leak recurred after truncate-and-resume recovery (${signalListLabel(err.detection.signals)}).`,
 							);
 						}
 						harmonyTruncateResumeCount++;
-						recovered = err.recovered;
 						message = recovered.message;
-						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt);
+						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt, recovered);
 						// A recovered message completes the turn, so the abort-retry counter
 						// resets like the normal success path (the truncate-resume counter
 						// keeps accumulating for its cross-turn cap).
@@ -2176,6 +2176,7 @@ async function emitHarmonyAudit(
 	interruption: HarmonyLeakInterruption,
 	action: "truncate_resume" | "abort_retry" | "escalated",
 	retryN: number,
+	recovered?: HarmonyRecoveredToolCall,
 ): Promise<void> {
 	await config.onHarmonyLeak?.(
 		createHarmonyAuditEvent({
@@ -2183,7 +2184,7 @@ async function emitHarmonyAudit(
 			detection: interruption.detection,
 			model: config.getModel?.() ?? config.model,
 			retryN,
-			removed: interruption.removed,
+			removed: recovered?.removed ?? extractHarmonyRemoved(interruption.response, interruption.detection),
 		}),
 	);
 }
@@ -2529,6 +2530,7 @@ async function streamAssistantResponse(
 	const reporter = config.onProviderToolResult
 		? new ProviderToolReporter(
 				config,
+				id => claimProviderToolCallId(context, id),
 				event => stream.push(event),
 				async (result, call) => {
 					await collectResult(result, call);
@@ -2687,9 +2689,10 @@ async function streamAssistantResponse(
 						break;
 					}
 
-					const event = next.value;
+					const event = reporter?.projectEvent(next.value) ?? next.value;
 					if (event.type === "done" || event.type === "error") {
-						const result = await response.result();
+						const raw = await response.result();
+						const result = reporter?.projectMessage(raw) ?? raw;
 						const streamedContent = turnSnapshot?.content;
 						// The shared watchdog can finish with an empty error after the UI
 						// received output. Preserve the last snapshot so recovery sees it.
@@ -2705,23 +2708,7 @@ async function streamAssistantResponse(
 									retainCompletedToolCalls(result, completedToolCallIds),
 									context.tools ?? [],
 								);
-						if (harmonyMitigationEnabled) {
-							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
-							if (detection) {
-								const recovered = recoverHarmonyToolCall(finalMessage, detection);
-								const removed = recovered?.removed ?? extractHarmonyRemoved(finalMessage, detection);
-								if (addedPartial) {
-									emitDiscardedHarmonyPartial(
-										partialMessage,
-										stream,
-										`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-									);
-									context.messages.pop();
-									addedPartial = false;
-								}
-								throw new HarmonyLeakInterruption(detection, removed, recovered);
-							}
-						}
+						if (harmonyMitigationEnabled) checkHarmonyLeak(finalMessage, partialMessage);
 						finalMessage = snapshotAssistantMessage(finalMessage);
 						reporter?.markReportedCalls(finalMessage);
 						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
@@ -2970,27 +2957,12 @@ async function streamAssistantResponse(
 			}
 
 			try {
+				const raw = await response.result();
 				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
+					retainCompletedToolCalls(reporter?.projectMessage(raw) ?? raw, completedToolCallIds),
 					context.tools ?? [],
 				);
-				if (harmonyMitigationEnabled) {
-					const detection = detectHarmonyLeakInAssistantMessage(trailing);
-					if (detection) {
-						const recovered = recoverHarmonyToolCall(trailing, detection);
-						const removed = recovered?.removed ?? extractHarmonyRemoved(trailing, detection);
-						if (addedPartial) {
-							emitDiscardedHarmonyPartial(
-								partialMessage,
-								stream,
-								`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-							);
-							context.messages.pop();
-							addedPartial = false;
-						}
-						throw new HarmonyLeakInterruption(detection, removed, recovered);
-					}
-				}
+				if (harmonyMitigationEnabled) checkHarmonyLeak(trailing, partialMessage);
 				const dsmlLeakNudge = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
@@ -3041,6 +3013,40 @@ async function streamAssistantResponse(
 			}
 		});
 	} catch (err) {
+		if (err instanceof HarmonyLeakInterruption) {
+			if (err.partial) context.messages.pop();
+			if (reporter?.hasReports) {
+				// Even an unfinished call may have had side effects. Neither retry nor
+				// truncate-and-resume is safe. Rebuild from the reports alone: the
+				// discarded response (including native replay data) is contaminated.
+				const { api, provider, model, usage, timestamp } = err.response;
+				const stopped: AssistantMessage = {
+					role: "assistant",
+					api,
+					provider,
+					model,
+					usage,
+					timestamp,
+					content: [],
+					stopReason: "error",
+					errorFromAgentLoop: true,
+					errorMessage: `${err.message}. Stopped without retry because the provider started executing tools.`,
+				};
+				context.messages.push(stopped);
+				if (!err.partial) stream.push({ type: "message_start", message: snapshotAssistantMessage(stopped) });
+				await drainProviderTools();
+				appendProviderResults(stopped);
+				stream.push({ type: "message_end", message: snapshotAssistantMessage(stopped) });
+				await finishChat(stopped);
+				await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+				return stopped;
+			}
+			emitDiscardedHarmonyPartial(
+				err.partial,
+				stream,
+				`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(err.detection.signals)})`,
+			);
+		}
 		await drainProviderTools();
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
@@ -3125,6 +3131,11 @@ function recoverTransientErrorToolTurn(
 		errorId: undefined,
 		errorStatus: undefined,
 	};
+}
+
+function checkHarmonyLeak(response: AssistantMessage, partial: AssistantMessage | null): void {
+	const detection = detectHarmonyLeakInAssistantMessage(response);
+	if (detection) throw new HarmonyLeakInterruption(detection, response, partial);
 }
 
 function emitDiscardedHarmonyPartial(
@@ -3416,15 +3427,30 @@ type ToolCallIdsRepairedCarrier = AssistantMessage & { [kToolCallIdsRepaired]?: 
  * assistant turn of the run rather than resetting per message. Each run gets a
  * fresh loop context, so minted ids use the process-unique `mintToolCallId`.
  */
-const dispatchedToolCallIdsByContext = new WeakMap<AgentContext, Set<string>>();
+const dispatchedToolCallIdsByContext = new WeakMap<AgentContext, { ids: Set<string>; indexedHistory: boolean }>();
 
-function toolCallIdsDispatchedUnder(context: AgentContext): Set<string> {
+function toolCallIdsDispatchedUnder(context: AgentContext, includeHistory = false): Set<string> {
 	let dispatched = dispatchedToolCallIdsByContext.get(context);
 	if (!dispatched) {
-		dispatched = new Set();
+		dispatched = { ids: new Set(), indexedHistory: false };
 		dispatchedToolCallIdsByContext.set(context, dispatched);
 	}
-	return dispatched;
+	// Only reporting adapters need to reserve response-local ids against prior
+	// prompts. Read paired results once, not the live partial of this response.
+	if (includeHistory && !dispatched.indexedHistory) {
+		for (const message of context.messages) {
+			if (message.role === "toolResult") dispatched.ids.add(message.toolCallId);
+		}
+		dispatched.indexedHistory = true;
+	}
+	return dispatched.ids;
+}
+
+function claimProviderToolCallId(context: AgentContext, id: string): string {
+	const ids = toolCallIdsDispatchedUnder(context, true);
+	while (ids.has(id)) id = mintToolCallId();
+	ids.add(id);
+	return id;
 }
 
 function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatchedIds: Set<string>): void {

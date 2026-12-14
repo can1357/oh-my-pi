@@ -366,7 +366,9 @@ if (tools) {
 }
 ```
 
-Use a unique ID per call in a response. Updates are display-only. Settle once before the
+Use a unique ID per call in a response. Pass that same ID to `update` and `settle`;
+if another response reused it, OMP assigns a distinct ID to the card, hooks, and history.
+Updates are display-only. Settle once before the
 stream ends; the host emits the final event under the original tool name and stores the
 result after the assistant message. Missing outcomes are recorded as errors. Ownership
 survives a session reload: `/retry` keeps mixed batches intact rather than re-running

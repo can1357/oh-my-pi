@@ -53,6 +53,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -1650,6 +1651,29 @@ describe("AgentSession message pipeline", () => {
 		} finally {
 			release.resolve();
 		}
+	});
+
+	it("renders the correct provider result for each prompt when an adapter restarts its id counter", async () => {
+		const api = `provider-history-${++apiCounter}`;
+		let request = 0;
+		registerCustomApi(api, (_model, _context, options) => {
+			const message = toolUse("read", { path: `file-${++request}` });
+			const call = message.content[0];
+			if (call.type !== "toolCall" || !options?.providerTools) throw new Error("Missing provider tools");
+			const id = call.id;
+			options.providerTools.start(call);
+			void options.providerTools.settle({
+				...toolResult([{ type: "text", text: `payload-${request}` }]),
+				toolCallId: id,
+			});
+			return replyStream(message);
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), { toolNames: ["read"] });
+		await session.sendUserMessage("first");
+		await session.sendUserMessage("second");
+		const saved = sessionManager.buildSessionContext({ transcript: true }).messages;
+		const history = formatSessionHistoryMarkdown(saved, { expandToolIO: true });
+		expect(history.match(/file-[0-9]+|payload-[0-9]+/g)).toEqual(["file-1", "payload-1", "file-2", "payload-2"]);
 	});
 
 	it("reports provider-owned tools only to result hooks and persists the rewritten result before follow-up", async () => {

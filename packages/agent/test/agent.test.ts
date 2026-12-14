@@ -854,6 +854,70 @@ describe("Agent", () => {
 		]);
 	});
 
+	it("pairs reused provider ids across responses without merging cards or changing adapter ids", async () => {
+		const hooks: string[][] = [];
+		const executed: string[] = [];
+		let turn = 0;
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Missing provider tools");
+				const value = ++turn === 1 ? "first" : "second";
+				const call = toolCall("same", "read", { path: value });
+				tools.start(call);
+				const local = toolCall("local", "echo", { value: "next" });
+				const partial = createAssistantMessage(turn === 1 ? [call, local] : [call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				stream.push({ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+				tools.update("same", { content: [{ type: "text", text: `progress ${value}` }] });
+				void tools.settle(resultFor(call, value));
+				stream.push({ type: "done", reason: "stop", message: partial });
+			},
+			{
+				initialState: { model: baseModel, tools: [valueTool("echo", value => executed.push(value))] },
+				onProviderToolResult: async (result, call) => {
+					hooks.push([result.toolCallId, call.id]);
+					return result;
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		expect(executed).toEqual(["next"]);
+		const ids = toolResults(agent)
+			.filter(result => result.toolName === "read")
+			.map(result => result.toolCallId);
+		expect(new Set(ids).size).toBe(2);
+		expect(hooks).toEqual(ids.map(id => [id, id]));
+		const live = events.filter(event => "toolName" in event && event.toolName === "read");
+		expect(live).toMatchObject(
+			ids.flatMap((toolCallId, index) => {
+				const value = index === 0 ? "first" : "second";
+				return [
+					{ type: "tool_execution_start", toolCallId, args: { path: value } },
+					{
+						type: "tool_execution_update",
+						toolCallId,
+						partialResult: { content: [{ text: `progress ${value}` }] },
+					},
+					{ type: "tool_execution_end", toolCallId, result: { content: [{ text: value }] } },
+				];
+			}),
+		);
+		for (const event of events) {
+			if (event.type !== "message_start" && event.type !== "message_update" && event.type !== "message_end")
+				continue;
+			if (event.message.role !== "assistant") continue;
+			const block = event.message.content[0];
+			if (block?.type !== "toolCall" || block.name !== "read") continue;
+			expect(block.id).toBe(ids[block.arguments.path === "first" ? 0 : 1]);
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+				expect(event.assistantMessageEvent.toolCall.id).toBe(block.id);
+			}
+		}
+	});
+
 	it("pairs an unfinished provider call with an unknown outcome and ignores late results", async () => {
 		const call = toolCall("lost", "remote", {});
 		let channel: SimpleStreamOptions["providerTools"];
