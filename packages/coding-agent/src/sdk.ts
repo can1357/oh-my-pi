@@ -229,7 +229,9 @@ import {
 	obfuscateProviderContext,
 	obfuscateToolResult,
 	obfuscateToolArguments,
+	redactToolResult,
 	type SecretObfuscator,
+	type ToolDetailsRedaction,
 } from "./secrets";
 import {
 	AgentSession,
@@ -1124,7 +1126,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: Settings.init({ cwd, agentDir }) */
+	/**
+	 * Settings instance. Default: a {@link Settings.cloneForCwd} of `Settings.init({ cwd, agentDir })` per
+	 * session, so a session's model preset binding never reaches another session in the process.
+	 */
 	settings?: Settings;
 	/**
 	 * Legacy alias for `settings`. Older Pi extensions pass SettingsManager.create(...)
@@ -2105,7 +2110,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const settings = await (options.settings ??
 		options.settingsManager ??
-		logger.time("settings", Settings.init, { cwd, agentDir }));
+		logger.time("settings", async () => (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)));
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
@@ -4316,6 +4321,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return prepared;
 		}
 
+		/**
+		 * What the secret boundary learned about the details of the tool update
+		 * it is delivering right now. The agent loop redacts each update again
+		 * inside that delivery (`transformToolResult`), before anything else can
+		 * touch it, so that pass reuses this instead of re-walking the same
+		 * details. Consumed once; cleared when delivery returns.
+		 */
+		let deliveringDetails: ToolDetailsRedaction | undefined;
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
 			if (!obfuscator?.hasSecrets()) return undefined;
@@ -4329,6 +4342,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
+				deliverUpdate: (update, _toolName, deliver) => {
+					if (!redactOutput) return deliver(update);
+					const redacted = obfuscator.withOutputRedaction(() => redactToolResult(obfuscator, update));
+					deliveringDetails = redacted.details;
+					try {
+						deliver(redacted.result);
+					} finally {
+						deliveringDetails = undefined;
+					}
+				},
 				sanitizeText: text =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
 			};
@@ -5045,6 +5068,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),
 				autoGraph: tuiTranscript && cfgTuiAutoGraph.get(settings) !== "off",
+				renderBlocks: tuiTranscript,
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				activeRepoContext,
 			});
@@ -5556,7 +5580,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tool instanceof ExtensionToolWrapper ? args : prepareSecretArguments(secrets.obfuscator, args, toolName);
 		const transformToolResult = (result: AgentToolResult<unknown>) => {
 			const obfuscator = secrets.obfuscator;
-			return obfuscator?.obfuscates() ? obfuscateToolResult(obfuscator, result) : result;
+			if (!obfuscator?.obfuscates()) return result;
+			const known = deliveringDetails;
+			deliveringDetails = undefined;
+			return obfuscateToolResult(obfuscator, result, known);
 		};
 		const sanitizeToolText = (text: string) => secrets.obfuscator?.obfuscate(text) ?? text;
 		// Live-bound speculation config: the Agent captures this object once at
