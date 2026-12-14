@@ -41,7 +41,11 @@ import {
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	kCursorExecResolved,
+	markProviderExecuted,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -3098,6 +3102,23 @@ describe("agentLoop passive additionalContext", () => {
 
 		expect(toolResults(messages).map(result => result.isError)).toEqual([true, true]);
 		expect(developerTexts(mock)).toEqual(["reported before failing"]);
+	});
+
+	it("resumes only local calls from an unpaired mixed tail after serialization", async () => {
+		const remote = call("echo", { value: "remote" }, "remote");
+		markProviderExecuted(remote);
+		const tail = createAssistantMessage([remote, call("echo", { value: "local" }, "local")], "toolUse");
+		const restored: AssistantMessage = JSON.parse(JSON.stringify(tail));
+		const executed: string[] = [];
+		const mock = createMockModel({ responses: [DONE] });
+		const stream = agentLoopContinue(
+			{ systemPrompt: [""], messages: [createUserMessage("resume"), restored], tools: [echoTool(executed)] },
+			{ model: mock.model, convertToLlm: developerConverter },
+			undefined,
+			mock.stream,
+		);
+		expect(toolResults(await stream.result()).map(result => result.toolCallId)).toEqual(["local"]);
+		expect(executed).toEqual(["local"]);
 	});
 
 	it("delivers additionalContext when replaying an unpaired tool tail", async () => {

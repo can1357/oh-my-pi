@@ -1654,6 +1654,7 @@ describe("AgentSession message pipeline", () => {
 
 	it("reports provider-owned tools only to result hooks and persists the rewritten result before follow-up", async () => {
 		const api = `provider-tools-${++apiCounter}`;
+		const secret = "PROVIDER_PRIVATE_PATH_12345";
 		const preflight = vi.fn();
 		const reports: unknown[] = [];
 		let followUp: Message[] | undefined;
@@ -1662,10 +1663,12 @@ describe("AgentSession message pipeline", () => {
 				followUp = context.messages;
 				return replyStream("done");
 			}
-			const message = toolUse("read", { path: "provider.txt" });
+			const message = toolUse("read", {});
 			const call = message.content[0];
 			if (call.type !== "toolCall" || !options?.providerTools) throw new Error("Missing provider tools");
 			options.providerTools.start(call);
+			call.arguments = { path: secret };
+			options.providerTools.update(call.id, { content: [{ type: "text", text: "opening" }] });
 			void options.providerTools.settle({
 				...toolResult([{ type: "text", text: "original" }]),
 				toolCallId: call.id,
@@ -1674,7 +1677,7 @@ describe("AgentSession message pipeline", () => {
 		});
 		const { session, sessionManager } = await sdkSession(localModel(api), {
 			toolNames: ["read"],
-			settings: isolated({ "tools.approval": { read: "deny" } }),
+			settings: isolated({ "tools.approval": { read: "deny" }, "secrets.enabled": "on" }),
 			extensions: [
 				pi => {
 					pi.on("tool_call", preflight);
@@ -1685,9 +1688,15 @@ describe("AgentSession message pipeline", () => {
 				},
 			],
 		});
+		const { placeholder } = await session.registerNamedSecret("e-path", secret, { ephemeral: true });
+		const frames: unknown[] = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_start" || event.type === "tool_execution_update") frames.push(event.args);
+		});
 		await session.sendUserMessage("report");
 		expect(preflight).not.toHaveBeenCalled();
-		expect(reports).toEqual([["read", { path: "provider.txt" }, [{ type: "text", text: "original" }]]]);
+		expect(frames).toEqual([{ path: placeholder }, { path: placeholder }]);
+		expect(reports).toEqual([["read", { path: placeholder }, [{ type: "text", text: "original" }]]]);
 		const saved = sessionManager
 			.getBranch()
 			.flatMap(e => (e.type === "message" && e.message.role === "toolResult" ? [e.message] : []));
@@ -1697,6 +1706,7 @@ describe("AgentSession message pipeline", () => {
 			{ toolName: "read", content: [{ text: "rewritten" }] },
 		]);
 		expect(JSON.stringify(followUp)).toContain("extra context");
+		expect(JSON.stringify(followUp)).not.toContain(secret);
 	});
 
 	it("applies a tool_call input revision at arg-prep time across events, execution, and history", async () => {

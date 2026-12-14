@@ -1,4 +1,11 @@
-import type { ProviderTools, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ProviderToolProgress,
+	ProviderTools,
+	ToolCall,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
+import { cloneJsonTree } from "@oh-my-pi/pi-utils";
 import { markProviderExecuted } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { AgentEvent, AgentToolCallingOptions } from "./types";
 
@@ -7,6 +14,17 @@ interface Report {
 	settled: boolean;
 	/** Synchronous providers can finish a tool before the agent consumes its streamed block. */
 	early?: AgentEvent[];
+}
+
+/** A disconnect can drop the last block, even after the provider reported a result.
+ * Keep the detached call alongside its result in both the loop and the host's error path. */
+export function pairProviderCalls(message: AssistantMessage, reports: readonly { providerCall?: ToolCall }[]): void {
+	for (const { providerCall } of reports) {
+		if (!providerCall) continue;
+		const index = message.content.findIndex(block => block.type === "toolCall" && block.id === providerCall.id);
+		if (index < 0) message.content.push(providerCall);
+		else message.content[index] = { ...message.content[index], ...providerCall };
+	}
 }
 
 /** One response owns its calls. Never leave a runnable call behind on a failed or late report. */
@@ -32,22 +50,50 @@ export class ProviderToolReporter implements ProviderTools {
 		if (this.#closed) return;
 		this.#calls ??= new Map();
 		if (!call.id || this.#calls.has(call.id)) throw new Error("Provider tool calls require unique, nonempty ids");
+		this.#calls.set(call.id, { call, settled: false, early: [] });
+	}
+
+	/** A projector can rebuild blocks by id. Restore ownership before preflight, not just at commit. */
+	markReportedCalls(message: AssistantMessage): void {
+		if (!this.#calls) return;
+		for (const block of message.content) {
+			if (block.type === "toolCall" && this.#calls.has(block.id)) markProviderExecuted(block);
+		}
+	}
+
+	// Providers both replace arguments and fill nested fields in place. Never retain a
+	// reference to those objects in a live frame or pass the mutable block to a hook.
+	#snapshot(call: ToolCall): ToolCall {
 		const args = this.#transforms.transformToolCallArguments?.(call.arguments, call.name) ?? call.arguments;
 		const intent = call.intent && (this.#transforms.sanitizeToolText?.(call.intent) ?? call.intent);
-		call.arguments = args;
-		call.intent = intent;
-		this.#calls.set(call.id, {
-			call,
-			settled: false,
-			early: [{ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args, intent }],
-		});
+		const snapshot: ToolCall = {
+			type: "toolCall",
+			id: call.id,
+			name: call.name,
+			arguments: cloneJsonTree(args),
+			intent,
+		};
+		markProviderExecuted(snapshot);
+		return snapshot;
 	}
 
 	/** Publish the card before its activity, including when all frames arrive in one chunk. */
 	reveal(id: string): void {
 		const report = this.#calls?.get(id);
 		if (!report?.early) return;
-		for (const event of report.early) this.#emit(event);
+		const call = this.#snapshot(report.call);
+		this.#emit({
+			type: "tool_execution_start",
+			toolCallId: id,
+			toolName: call.name,
+			args: call.arguments,
+			intent: call.intent,
+		});
+		for (const event of report.early) {
+			// Buffered progress predates the completed preview. Do not roll its arguments back.
+			if (event.type === "tool_execution_update") event.args = call.arguments;
+			this.#emit(event);
+		}
 		report.early = undefined;
 	}
 
@@ -57,10 +103,10 @@ export class ProviderToolReporter implements ProviderTools {
 		else this.#emit(event);
 	}
 
-	update(toolCallId: string, partial: Parameters<ProviderTools["update"]>[1]): void {
+	update(toolCallId: string, partial: ProviderToolProgress): void {
 		const report = this.#calls?.get(toolCallId);
 		if (!report || report.settled) return;
-		const { call } = report;
+		const call = this.#snapshot(report.call);
 		this.publish({
 			type: "tool_execution_update",
 			toolCallId,
@@ -75,7 +121,7 @@ export class ProviderToolReporter implements ProviderTools {
 		if (!report || report.settled) return;
 		if (result.toolName !== report.call.name) throw new Error(`Mismatched provider tool name for ${report.call.id}`);
 		report.settled = true;
-		await this.#record(result, report.call);
+		await this.#record(result, this.#snapshot(report.call));
 	}
 
 	/** The result sink reserves each entry synchronously; the stream drain awaits the transforms. */

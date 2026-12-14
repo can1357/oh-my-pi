@@ -368,7 +368,9 @@ if (tools) {
 
 Use a unique ID per call in a response. Updates are display-only. Settle once before the
 stream ends; the host emits the final event under the original tool name and stores the
-result after the assistant message. Missing outcomes are recorded as errors. If the
+result after the assistant message. Missing outcomes are recorded as errors. Ownership
+survives a session reload: `/retry` keeps mixed batches intact rather than re-running
+provider work locally. `turn_end` includes both provider and local results. If the
 channel is absent (for example, a standalone inference request), do **not** emit a
 runnable block for work the child already performed.
 

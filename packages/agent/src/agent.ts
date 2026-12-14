@@ -46,6 +46,7 @@ import {
 } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
+import { pairProviderCalls } from "./provider-tools";
 import { filterProviderReplayMessages } from "./replay-policy";
 import { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { SentToolDefinitions } from "./sent-tool-definitions";
@@ -366,7 +367,8 @@ export interface AgentContinueOptions {
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
-	toolResult: ToolResultMessage;
+	toolResult: ToolResultWithAdditionalContext;
+	providerCall?: ToolCall;
 	/**
 	 * Set while an async `cursorOnToolResult` transformer is still running for
 	 * this entry, and cleared once it settles. The drain awaits it so a
@@ -2018,7 +2020,7 @@ export class Agent {
 
 		// Provider-owned calls are skipped by dispatch even when the host supplied no
 		// transformer. Always install the sink or replay will strip their unpaired blocks.
-		const bufferToolResult = async (message: ToolResultMessage, call?: ToolCall) => {
+		const bufferToolResult = async (message: ToolResultWithAdditionalContext, call?: ToolCall) => {
 			// Cursor executes tools server-side during streaming. We buffer each
 			// toolResult and emit them right after the assistant message closes
 			// (see `#emitCursorSplitAssistantMessage`), so replay receives
@@ -2043,7 +2045,8 @@ export class Agent {
 			// the same id (issue #15749).
 			const entry: CursorToolResultEntry = {
 				toolResult: message,
-				additionalContext: (message as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT],
+				providerCall: call,
+				additionalContext: message[TOOL_RESULT_ADDITIONAL_CONTEXT],
 			};
 			const superseded = this.#cursorToolResultBuffer.findIndex(
 				({ toolResult }) => toolResult.toolCallId === message.toolCallId,
@@ -2069,9 +2072,7 @@ export class Agent {
 						this.#transformToolResult,
 						this.#sanitizeToolText,
 					);
-					entry.additionalContext =
-						(entry.toolResult as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT] ??
-						entry.additionalContext;
+					entry.additionalContext = entry.toolResult[TOOL_RESULT_ADDITIONAL_CONTEXT] ?? entry.additionalContext;
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2411,7 +2412,8 @@ export class Agent {
 							timestamp: Date.now(),
 						};
 
-			if (shouldEmitVisibleError) {
+			if (shouldEmitVisibleError || bufferedCursorResults.length) {
+				pairProviderCalls(errorMsg, this.#cursorToolResultBuffer);
 				if (!turnOpen) {
 					this.#emit({ type: "turn_start" });
 					turnOpen = true;

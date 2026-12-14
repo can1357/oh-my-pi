@@ -836,6 +836,10 @@ describe("Agent", () => {
 		);
 		const { events } = await promptRecorded(agent);
 		expect(ran).toEqual(["local"]);
+		expect(events.find(event => event.type === "turn_end")?.toolResults).toEqual(toolResults(agent));
+		expect(events.filter(event => event.type === "message_end" && event.message.role === "toolResult")).toHaveLength(
+			2,
+		);
 		const start = events.findIndex(event => event.type === "message_start" && event.message.role === "assistant");
 		expect(start).toBeGreaterThanOrEqual(0);
 		expect(events.findIndex(event => event.type === "tool_execution_start")).toBeGreaterThan(start);
@@ -864,6 +868,122 @@ describe("Agent", () => {
 			{ toolCallId: call.id, isError: true, content: [{ text: expect.stringContaining("without reporting") }] },
 		]);
 		expect(agent.state.pendingToolCalls.size).toBe(0);
+	});
+
+	it.each(["abort", "throw", "missing"] as const)(
+		"drains the pending provider rewrite before %s ends the turn",
+		async ending => {
+			const call = toolCall("pending", "remote", {});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const agent = scriptedAgent(
+				(stream, options) => {
+					const partial = createAssistantMessage([call]);
+					options?.providerTools?.start(call);
+					stream.push({ type: "start", partial });
+					stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+					if (ending !== "missing") void options?.providerTools?.settle(resultFor(call, "original"));
+					if (ending === "throw") stream.fail(new Error("disconnected"));
+				},
+				{
+					onProviderToolResult: async result => {
+						entered.resolve();
+						await release.promise;
+						return resultFor(call, "rewritten", result.isError);
+					},
+				},
+			);
+			const events = record(agent);
+			agent.subscribe(event => {
+				if (event.type === "tool_execution_start") started.resolve();
+			});
+			const run = agent.prompt("trigger");
+			await started.promise;
+			if (ending !== "throw") agent.abort();
+			await entered.promise;
+			await Bun.sleep(0);
+			expect(events.some(event => event.type === "agent_end")).toBe(false);
+			release.resolve();
+			await run;
+			const ends = events.filter(event => event.type === "tool_execution_end");
+			expect(ends).toMatchObject([{ toolCallId: call.id, result: { content: [{ text: "rewritten" }] } }]);
+			const end = events.indexOf(ends[0]);
+			expect(
+				events.findIndex(event => event.type === "message_end" && event.message.role === "assistant"),
+			).toBeGreaterThan(end);
+			expect(events.findIndex(event => event.type === "agent_end")).toBeGreaterThan(end);
+			expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, content: [{ text: "rewritten" }] }]);
+		},
+	);
+
+	it.each(["partial", "empty", "throw"] as const)(
+		"pairs the missing outcome after a mid-call %s failure",
+		async ending => {
+			const call = toolCall("incomplete", "remote", { value: "partial" });
+			const agent = scriptedAgent((stream, options) => {
+				options?.providerTools?.start(call);
+				const partial = createAssistantMessage([call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				if (ending === "throw") return stream.fail(new Error("disconnected"));
+				const error = createAssistantMessage(ending === "empty" ? [] : [call], "error");
+				stream.push({ type: "error", reason: "error", error });
+			});
+			const { events } = await promptRecorded(agent);
+			const turn = events.find(event => event.type === "turn_end");
+			expect(turn?.message).toMatchObject({ content: [{ id: call.id, providerExecuted: true }] });
+			expect(turn?.toolResults).toMatchObject([{ toolCallId: call.id, isError: true }]);
+			expect(agent.state.messages.slice(-2)).toMatchObject([
+				{ role: "assistant", content: [{ id: call.id, providerExecuted: true }] },
+				{ role: "toolResult", toolCallId: call.id, isError: true },
+			]);
+		},
+	);
+
+	it("projects progressive provider arguments at reveal, update and settlement without aliasing", async () => {
+		const call = toolCall("progressive", "read", {});
+		const nested = { path: "private-value" };
+		const inputs: unknown[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Missing provider tools");
+				tools.start(call);
+				tools.update(call.id, { content: [] });
+				call.arguments = { nested };
+				const partial = createAssistantMessage([call]);
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial });
+				agent.subscribe(event => {
+					if (event.type !== "tool_execution_start") return;
+					nested.path = "safe";
+					tools.update(call.id, { content: [] });
+					nested.path = "private-value";
+					void tools.settle(resultFor(call, "ok"));
+					stream.push({ type: "done", reason: "stop", message: partial });
+				});
+			},
+			{
+				transformToolCallArguments: args =>
+					nested.path === "private-value" && args.nested ? { nested: { path: "masked" } } : args,
+				onProviderToolResult: async (result, block) => {
+					inputs.push(block.arguments);
+					return result;
+				},
+			},
+		);
+		const { events } = await promptRecorded(agent);
+		const masked = { nested: { path: "masked" } };
+		const frames = events.flatMap(event =>
+			event.type === "tool_execution_start" || event.type === "tool_execution_update" ? [event.args] : [],
+		);
+		expect(frames).toEqual([masked, masked, { nested: { path: "safe" } }]);
+		expect(inputs).toEqual([masked]);
+		expect(events.find(event => event.type === "turn_end")?.toolResults).toEqual([
+			expect.objectContaining({ toolCallId: call.id }),
+		]);
 	});
 
 	it("sanitizes provider progress and final results before they reach listeners and follow-ups", async () => {

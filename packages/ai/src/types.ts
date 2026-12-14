@@ -1369,6 +1369,8 @@ export interface ToolCall {
 	id: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	/** The provider owns execution. Retain this across session reloads so retry cannot run it locally. */
+	providerExecuted?: true;
 	[kStreamingPartialJson]?: string;
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	intent?: string; // Harness-level intent metadata extracted from traced tool arguments
@@ -1864,6 +1866,9 @@ export function* messageImageBlocks(messages: readonly Message[]): Generator<Ima
 	}
 }
 
+/** Display-only progress for a tool the provider runs. */
+export type ProviderToolProgress = Pick<ToolResultMessage, "content" | "details">;
+
 /**
  * Request-scoped reporting channel for a provider that owns execution and approval.
  * Keep the same marked block in the streamed and final assistant message. Calls
@@ -1873,7 +1878,7 @@ export interface ProviderTools {
 	/** Mark the block before streaming it and start its live card. IDs must be unique within the response. */
 	start(call: ToolCall): void;
 	/** Update the live card only. Partial output is not appended to the transcript. */
-	update(toolCallId: string, partial: Pick<ToolResultMessage, "content" | "details">): void;
+	update(toolCallId: string, partial: ProviderToolProgress): void;
 	/** End the card and pair the final result with the assistant block, once, before the stream ends. */
 	settle(result: ToolResultMessage): Promise<void>;
 }

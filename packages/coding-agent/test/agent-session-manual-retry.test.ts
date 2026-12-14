@@ -1,7 +1,8 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { markProviderExecuted } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -9,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -246,6 +248,46 @@ describe("AgentSession manual retry", () => {
 	])("reports hasAbortedToolCallTail=$expected for an aborted boundary after $tail", ({ messages, expected }) => {
 		const session = startSession(createMockModel(), { messages: [user("run the tool"), ...messages] });
 		expect(session.hasAbortedToolCallTail).toBe(expected);
+	});
+
+	it("keeps all-failed mixed provider batches paired on retry after a disk reload", async () => {
+		using dir = TempDir.createSync("pi-provider-retry-");
+		const sessionDir = dir.join("sessions");
+		const original = SessionManager.create(dir.path(), sessionDir);
+		const remote: ToolCall = { type: "toolCall", id: "owned", name: "probe", arguments: { value: "remote" } };
+		markProviderExecuted(remote);
+		const local: ToolCall = { type: "toolCall", id: "local", name: "probe", arguments: { value: "local" } };
+		original.appendMessage({ role: "user", content: "run both", timestamp: Date.now() });
+		original.appendMessage(assistant({ content: [remote, local], stopReason: "toolUse" }));
+		for (const call of [remote, local]) {
+			original.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: "failed" }],
+				isError: true,
+				timestamp: Date.now(),
+			});
+		}
+		original.appendMessage(abortedBoundary());
+		await original.flush();
+		const sessionManager = await SessionManager.open(original.getSessionFile()!, sessionDir, undefined, {
+			throwIfMissing: true,
+		});
+		const executed: string[] = [];
+		const mock = createMockModel({ responses: [{ content: ["continued"] }] });
+		const session = startSession(mock, {
+			sessionManager,
+			messages: sessionManager.buildSessionContext({ transcript: true }).messages,
+			tools: [recordingTool("probe", executed)],
+		});
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(executed).toEqual([]);
+		expect(mock.calls[0].context.messages.filter(message => message.role === "toolResult")).toMatchObject([
+			{ toolCallId: "owned", isError: true },
+			{ toolCallId: "local", isError: true },
+		]);
 	});
 
 	it("re-executes the aborted tool call instead of re-issuing it via the model", async () => {
