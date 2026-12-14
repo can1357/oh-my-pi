@@ -2276,6 +2276,7 @@ export class SessionManager {
 			}
 		}
 		this.#recordFullRewrite(body.bytes);
+		this.#refreshRelocationSourceIdentity(target);
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -2399,6 +2400,18 @@ export class SessionManager {
 		return this.#forceFileCreation || this.#fileIsCurrent || this.#historyContainsAssistantMessage();
 	}
 
+	/** Refresh the recorded source identity after an own rewrite replaced the source inode. */
+	#refreshRelocationSourceIdentity(targetPath: string): void {
+		const relocating = this.#sessionFileRelocating;
+		if (!relocating || targetPath !== relocating.source) return;
+		try {
+			const stat = fs.statSync(relocating.source, { bigint: true });
+			relocating.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		} catch {
+			// Source vanished mid-rewrite: keep the recorded identity.
+		}
+	}
+
 	/**
 	 * Live path for concurrent completed appends during {@link moveTo}.
 	 * Prefers destination once rename has landed (source gone); otherwise
@@ -2503,6 +2516,7 @@ export class SessionManager {
 					const options = { expectedSize: this.#expectedDiskSize };
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
+					this.#refreshRelocationSourceIdentity(targetPath);
 					break;
 				} catch (err) {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
@@ -2686,6 +2700,7 @@ export class SessionManager {
 					return false;
 				}
 				this.#recordFullRewrite(body.bytes);
+				this.#refreshRelocationSourceIdentity(sessionFile);
 				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
 				if (this.#unsavedWaitingEntry === waitingInBody) this.#unsavedWaitingEntry = undefined;
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {

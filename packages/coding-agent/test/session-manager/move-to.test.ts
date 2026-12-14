@@ -515,6 +515,58 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("does not write to a recreated source when an own rewrite preceded the rename", async () => {
+		const { session, oldFile } = await customSession();
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destination = path.join(destinationDir, path.basename(oldFile));
+		const rename = fs.promises.rename.bind(fs.promises);
+		const beforeRename = Promise.withResolvers<void>();
+		const resumeEntry = Promise.withResolvers<void>();
+		const afterRename = Promise.withResolvers<void>();
+		const resumeReturn = Promise.withResolvers<void>();
+		let phase = 0;
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+			if (phase === 0 && from.toString() === oldFile) {
+				phase = 1;
+				beforeRename.resolve();
+				await resumeEntry.promise;
+			}
+			const result = await rename(from, to);
+			if (phase === 1 && from.toString() === oldFile) {
+				phase = 2;
+				afterRename.resolve();
+				await resumeReturn.promise;
+			}
+			return result;
+		});
+
+		const moving = session.moveTo(cwdB, destinationDir);
+		moving.catch(() => undefined);
+		let foreign = "";
+		try {
+			await beforeRename.promise;
+			// Own rewrite during relocation replaces the source inode.
+			session.appendMessage({ role: "user", content: "first during move", timestamp: 2 });
+			resumeEntry.resolve();
+			await afterRename.promise;
+			foreign = "foreign".padEnd(fs.statSync(destination).size, "x");
+			await Bun.write(oldFile, foreign);
+			session.appendMessage({ role: "user", content: "second during move", timestamp: 3 });
+			resumeReturn.resolve();
+			await moving;
+		} finally {
+			resumeEntry.resolve();
+			resumeReturn.resolve();
+			renameSpy.mockRestore();
+		}
+
+		expect(await Bun.file(oldFile).text()).toBe(foreign);
+		const entries = await loadEntriesFromFile(session.getSessionFile()!);
+		expect(hasUserMessage(entries, "first during move")).toBe(true);
+		expect(hasUserMessage(entries, "second during move")).toBe(true);
+		await session.close();
+	});
+
 	it.each([
 		{ failure: "publication finds an occupied destination", error: undefined },
 		{ failure: "its artifacts cannot be relocated", error: "artifact move denied" },
