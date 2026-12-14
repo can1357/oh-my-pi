@@ -15,10 +15,14 @@ export type LeaseRequest =
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
+export type LeaseReply =
+	| { id: number; result: boolean | boolean[] | null | undefined }
+	| { id: number; error: string };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
-	| ({ type: "request" } & LeaseRequest)
+	| { type: "prewarm" }
+	| ({ type: "request"; id: number } & LeaseRequest)
+	| { type: "cancel"; id: number }
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
 
@@ -30,6 +34,10 @@ class LeaseBridge {
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
+	#nextId = 0;
+	// A request that timed out while the worker is still busy. Its late reply is
+	// drained by id before any new request is posted, so replies never shift.
+	#stuck: number | undefined;
 
 	constructor(
 		readonly endpoint: string,
@@ -54,6 +62,9 @@ class LeaseBridge {
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
 			[port2],
 		);
+		// Warm the daemon connection/listener in the worker before the first
+		// synchronous claim pays the whole preamble inside a storage write.
+		this.#worker.postMessage({ type: "prewarm" } satisfies LeaseWorkerInput);
 	}
 
 	async #apply(id: string, control: MoveControl): Promise<void> {
@@ -96,23 +107,92 @@ class LeaseBridge {
 		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}
 
-	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		this.assertConnected();
-		const seen = Atomics.load(this.#state, 0);
-		Atomics.store(this.#state, 2, 0);
-		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
-			const handoff = Atomics.load(this.#state, 2);
-			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
-				// The daemon could still have acquired a lease. Closing its connection reclaims it.
-				this.close();
-				throw new Error(`Session lease ${request.method} timed out`);
+	/** Next queued reply for `id`, discarding stale replies from timed-out requests. */
+	#takeReply(id: number): LeaseReply | undefined {
+		for (;;) {
+			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
+			if (!reply) return undefined;
+			if (reply.id === this.#stuck) this.#stuck = undefined;
+			if (reply.id === id) return reply;
+		}
+	}
+
+	/** True once the stuck request's late reply has been consumed and discarded. */
+	#drainStuck(): boolean {
+		const stuck = this.#stuck;
+		if (stuck === undefined) return true;
+		for (;;) {
+			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
+			if (!reply) return false;
+			if (reply.id === stuck) {
+				this.#stuck = undefined;
+				// Drop anything else already queued; later waits re-check the port anyway.
+				while (receiveMessageOnPort(this.#replies)) {}
+				return true;
 			}
 		}
-		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
-		if (!reply) throw new Error("Session lease daemon connection was lost");
-		if ("error" in reply) throw new Error(reply.error);
-		return reply.result;
+	}
+
+	#timeout(request: LeaseRequest): boolean | boolean[] | null | undefined {
+		if (request.method === "claim") return null;
+		if (request.method === "probe") throw new Error(`Session lease ${request.method} timed out`);
+		return undefined;
+	}
+
+	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
+		this.assertConnected();
+		if (!this.#drainStuck()) {
+			// The worker is still busy with a timed-out request (e.g. stuck in the
+			// cold preamble against a silent endpoint). Queueing more work behind
+			// it only re-pays that wait; fail fast through the existing offline /
+			// unknown / reconcile paths until its reply lands and is drained.
+			return this.#timeout(request);
+		}
+		const id = ++this.#nextId;
+		Atomics.store(this.#state, 2, 0);
+		this.#worker.postMessage({ type: "request", id, ...request } satisfies LeaseWorkerInput);
+		const softMs =
+			request.method === "claim" ? 3_000 : request.method === "probe" ? 1_000 : request.method === "release" ? 3_000 : 1_000;
+		const start = Date.now();
+		const hardDeadline = start + 30_000;
+		let deadline = start + softMs;
+		let heartbeat = 0;
+		let heartbeatSeenAt = 0;
+		for (;;) {
+			const reply = this.#takeReply(id);
+			if (reply) {
+				if ("error" in reply) throw new Error(reply.error);
+				return reply.result;
+			}
+			if (this.lost) throw new Error("Session lease daemon connection was lost");
+			const now = Date.now();
+			const live = Atomics.load(this.#state, 2);
+			if (live > 0 && live !== heartbeat) {
+				heartbeat = live;
+				heartbeatSeenAt = now;
+			}
+			if (now >= deadline) {
+				// Only a claim may ride a live worker preamble/handoff past its soft
+				// budget, and only while the heartbeat the worker stamped is fresh.
+				if (request.method === "claim" && heartbeat > 0 && now < hardDeadline) {
+					const freshUntil = heartbeatSeenAt + heartbeat;
+					if (now < freshUntil) {
+						deadline = Math.min(hardDeadline, freshUntil);
+						continue;
+					}
+				}
+				break;
+			}
+			Atomics.wait(this.#state, 0, Atomics.load(this.#state, 0), Math.min(500, deadline - now));
+		}
+		this.#stuck = id;
+		if (request.method === "claim") {
+			// Let the worker release a claim it grants after we gave up, instead of
+			// leaking it on the live connection. The bridge stays open: closing it
+			// would poison every held lease and repay the cold preamble forever.
+			this.#worker.postMessage({ type: "cancel", id } satisfies LeaseWorkerInput);
+		}
+		return this.#timeout(request);
 	}
 }
 

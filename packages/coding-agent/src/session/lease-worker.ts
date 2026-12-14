@@ -29,22 +29,29 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
-async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
-	if (lost) throw new Error("Session lease daemon connection was lost");
-	if (!daemon) {
-		if (performance.now() < nextProbeAt) return null;
-		daemon = await probeDaemon({
-			strict: true,
-			capability: SESSION_LEASES_CAPABILITY,
-			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
-		});
+const cancelled = new Set<number>();
+let ensuring: Promise<DaemonClient | undefined> | undefined;
+
+/** Connect to the daemon and attach the control listener once; shared by prewarm and the first claim. */
+async function ensureDaemon(): Promise<DaemonClient | undefined> {
+	if (daemon && listener) return daemon;
+	if (ensuring) return ensuring;
+	ensuring = (async () => {
 		if (!daemon) {
-			// A legacy daemon can stay up for hours; don't handshake on every append.
-			nextProbeAt = performance.now() + 1_000;
-			return null;
+			if (performance.now() < nextProbeAt) return undefined;
+			const client = await probeDaemon({
+				strict: true,
+				capability: SESSION_LEASES_CAPABILITY,
+				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			});
+			if (!client) {
+				// A legacy daemon can stay up for hours; don't handshake on every append.
+				nextProbeAt = performance.now() + 1_000;
+				return undefined;
+			}
+			daemon = client;
 		}
-	}
-	if (request.method === "claim" && !listener) {
+		if (listener) return daemon;
 		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
 		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
 		listener = await daemon.attach(unit.id, channel);
@@ -59,8 +66,48 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 				disconnect(error);
 			}
 		}, disconnect);
+		return daemon;
+	})();
+	try {
+		return await ensuring;
+	} finally {
+		ensuring = undefined;
+	}
+}
+
+async function call(
+	request: LeaseRequest,
+	id?: number,
+): Promise<boolean | boolean[] | null | undefined> {
+	if (lost) throw new Error("Session lease daemon connection was lost");
+	// Stamp a live-preamble heartbeat so a claim can outlive its soft budget;
+	// the main side only extends while this window is still fresh.
+	Atomics.store(state, 2, 5_000);
+	const client = await ensureDaemon();
+	if (!client) return null;
+	if (id !== undefined && cancelled.has(id)) {
+		cancelled.delete(id);
+		if (request.method === "claim") return null;
+	}
+	daemon = client;
+	if (request.method === "claim" && !listener) {
+		throw new Error("Session lease daemon listener was not established");
 	}
 	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	if (id !== undefined && cancelled.has(id)) {
+		cancelled.delete(id);
+		if (request.method === "claim" && result === true) {
+			// Granted after main gave up: reclaim it here instead of leaking it
+			// on the live connection, and report the offline null result.
+			try {
+				await daemon.call(SESSION_LEASES_KIND, "release", request.params);
+			} catch {
+				// Best effort; a failed release surfaces on the next reply path.
+			}
+			return null;
+		}
+		if (request.method === "claim") return null;
+	}
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
 	if (
@@ -73,16 +120,17 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
+async function request(message: { id: number } & LeaseRequest): Promise<void> {
 	let reply: LeaseReply;
 	try {
-		reply = { result: await call(message) };
+		reply = { id: message.id, result: await call(message, message.id) };
 	} catch (error) {
-		reply = { error: error instanceof Error ? error.message : String(error) };
+		reply = { id: message.id, error: error instanceof Error ? error.message : String(error) };
 		// A refused claim/probe grants nothing; a transport failure can leave
 		// an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
 	}
+	cancelled.delete(message.id);
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
@@ -97,6 +145,18 @@ function receive(data: unknown): void {
 			process.env[DAEMON_DIR_ENV] = message.dir;
 			if (message.tcp) process.env[DAEMON_TCP_ENV] = message.tcp;
 			else delete process.env[DAEMON_TCP_ENV];
+			return;
+		case "prewarm":
+			// Warm the connection/listener now so the first synchronous claim does
+			// not pay the whole preamble inside a storage write. An absent or
+			// refused daemon is not a loss: the claim path re-probes as before.
+			Atomics.store(state, 2, 5_000);
+			void ensureDaemon().catch(error => {
+				if (!(error instanceof DaemonRejectedError)) disconnect(error);
+			});
+			return;
+		case "cancel":
+			cancelled.add(message.id);
 			return;
 		case "request":
 			void request(message);
