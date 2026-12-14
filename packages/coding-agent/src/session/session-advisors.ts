@@ -22,7 +22,6 @@ import {
 	getAnthropicCompactionPayload,
 	isOpenAiRemoteCompactionApi,
 	NativeCompactionError,
-	prepareCompaction,
 	type SessionMessageEntry,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -113,6 +112,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
+import { prepareCompaction } from "./compaction/prepare";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,

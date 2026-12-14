@@ -520,16 +520,12 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 }
 
 /**
- * True for entries that begin a conversational turn (a user request, a shell or
- * Python execution card, a branch summary, or a custom message other than
- * a background job result).
- * Compaction cut alignment, turn discovery, and the collapsed display
- * transcript's orphan-head trim all share this boundary definition.
+ * Default turn boundary for compaction and the collapsed display transcript.
+ * Hosts can refine it for their own custom messages without changing valid cut points.
  */
 export function isTurnStartEntry(entry: SessionEntry): boolean {
-	if (entry.type === "branch_summary") return true;
-	if (entry.type === "custom_message") {
-		return !entry.excludeFromContext && !(entry.customType === "async-result" && entry.attribution === "agent");
+	if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.excludeFromContext)) {
+		return true;
 	}
 	if (entry.type === "message") {
 		if (isExcludedFromContext(entry.message)) return false;
@@ -544,9 +540,14 @@ export function isTurnStartEntry(entry: SessionEntry): boolean {
  * Returns -1 if no turn start found before the index.
  * Execution messages are treated like user messages for turn boundaries.
  */
-export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
+export function findTurnStartIndex(
+	entries: SessionEntry[],
+	entryIndex: number,
+	startIndex: number,
+	startsTurn = isTurnStartEntry,
+): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
-		if (isTurnStartEntry(entries[i])) {
+		if (startsTurn(entries[i])) {
 			return i;
 		}
 	}
@@ -585,6 +586,7 @@ export function findCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	startsTurn = isTurnStartEntry,
 ): CutPointResult {
 	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
 
@@ -619,8 +621,8 @@ export function findCutPoint(
 		cutPointIndex--;
 	}
 
-	const isTurnStart = isTurnStartEntry(entries[cutIndex]);
-	const turnStartIndex = isTurnStart ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
+	const isTurnStart = startsTurn(entries[cutIndex]);
+	const turnStartIndex = isTurnStart ? -1 : findTurnStartIndex(entries, cutIndex - 1, startIndex, startsTurn);
 
 	// Scan backwards from cutIndex to include any non-message entries (settings changes, etc.)
 	while (cutIndex > startIndex) {
@@ -1603,9 +1605,10 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	startsTurn = isTurnStartEntry,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, startsTurn),
 	);
 }
 
@@ -1614,6 +1617,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	startsTurn: typeof isTurnStartEntry,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1721,7 +1725,14 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const cutPoint = findCutPoint(
+		compactionEntries,
+		tokenizer,
+		0,
+		compactionEntries.length,
+		keepRecentTokens,
+		startsTurn,
+	);
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
