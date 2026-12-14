@@ -372,6 +372,7 @@ import {
 	cfgTuiAutoGraph,
 	cfgTuiMouse,
 	cfgTuiColorfulMarkdown,
+	cfgTuiThinkingFaint,
 	cfgTuiShowLinkUrl,
 	cfgTuiRenderMermaid,
 	cfgTuiCodeFrame,
@@ -470,6 +471,7 @@ import {
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { setMarkdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
+import { setThinkingFaint } from "../ui/styles/messages/thinking-faint";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { appInterruptKeys } from "../config/keybindings/matchers";
 import { setExtensionLinkClicksProvider } from "../extensibility/extensions/link-clicks";
@@ -580,6 +582,7 @@ const cfgLiveUiSettings = combine({
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
+	"tui.thinkingFaint": cfgTuiThinkingFaint,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
 	"tui.codeFrame": cfgTuiCodeFrame,
@@ -3819,6 +3822,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			linkUrls: cfgTuiShowLinkUrl.get(this.settings),
 			codeFrame: cfgTuiCodeFrame.get(this.settings),
 		});
+		setThinkingFaint(cfgTuiThinkingFaint.get(this.settings));
 	}
 
 	/** Live UI side effects for settings changed through any path; a bulk reload rebuilds the transcript at most once. */
@@ -3920,6 +3924,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (
 			any(
 				"tui.colorfulMarkdown",
+				"tui.thinkingFaint",
 				"tui.showLinkUrl",
 				"tui.renderMermaid",
 				"tui.codeFrame",
