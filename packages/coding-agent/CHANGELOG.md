@@ -32,6 +32,7 @@
 - An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
 - SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
+- Pasting code such as `Perspective(Option<Length>)` or `HashMap<String,Vec<u8>>` no longer opens the "Secret detected" dialog
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
 - Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
