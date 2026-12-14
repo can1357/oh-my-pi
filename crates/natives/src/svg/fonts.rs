@@ -17,6 +17,8 @@ use super::system_font_db;
 
 type Tables = HashMap<ID, OnceLock<Option<Box<[u8]>>>>;
 
+/// `id` must come from [`system_font_db`]. Last Resort faces report no
+/// coverage.
 pub(crate) fn system_cmap(id: ID) -> Option<cmap::Subtable<'static>> {
 	static TABLES: LazyLock<Tables> = LazyLock::new(|| {
 		system_font_db()
@@ -47,7 +49,7 @@ fn read_cmap(id: ID) -> Option<Box<[u8]>> {
 	db.with_face_data(id, |data, index| {
 		let face = RawFace::parse(data, index).ok()?;
 		let head = face.table(Tag::from_bytes(b"head"))?;
-		if last_resort(head.get(16..18)?.try_into().ok()?) {
+		if last_resort(*head.get(16..18)?.as_array()?) {
 			return None;
 		}
 		face.table(Tag::from_bytes(b"cmap")).map(Box::from)

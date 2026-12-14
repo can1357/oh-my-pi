@@ -10,6 +10,7 @@ use resvg::usvg::{
 	fontdb::{Database, ID},
 	roxmltree,
 };
+use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
 
 use super::fonts::{system_cmap, unicode_glyph_index};
 
@@ -96,7 +97,33 @@ fn breaks(text: &Text, content: &str, options: &Options<'_>) -> Vec<usize> {
 		previous = face;
 		offset += cluster.len();
 	}
+	if !cuts.is_empty() {
+		preserve_bidi_runs(content, &mut cuts);
+	}
 	cuts
+}
+
+/// usvg resolves bidi separately for each chunk with an LTR base. Keep
+/// reordered sequences intact, including spaces and nested numbers (which
+/// can have an even, nonzero level). Keep explicit controls with their text.
+fn preserve_bidi_runs(content: &str, cuts: &mut Vec<usize>) {
+	use BidiClass::{AL, AN, FSI, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+
+	let opens_scope = |class| matches!(class, LRE | RLE | LRO | RLO | LRI | RLI | FSI);
+	if !content
+		.chars()
+		.map(bidi_class)
+		.any(|class| matches!(class, R | AL | AN) || opens_scope(class))
+	{
+		return;
+	}
+	let base = Level::ltr();
+	let bidi = ParagraphBidiInfo::new(content, Some(base));
+	cuts.retain(|&at| {
+		(bidi.levels[at - 1] == base || bidi.levels[at] == base)
+			&& !opens_scope(bidi.original_classes[at - 1])
+			&& !matches!(bidi.original_classes[at], PDF | PDI)
+	});
 }
 
 /// Only repair directly addressable horizontal labels. A textPath, absolute
@@ -315,6 +342,46 @@ mod tests {
 				.iter()
 				.any(|p| p.red() > 0 && p.green() == 0)
 		);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn emoji_fallback_keeps_rtl_words_in_visual_order() {
+		// Avenir lacks both the emoji and the RTL letters. The emoji ligature
+		// stops the initial fallback, leaving the words but not the spaces
+		// missing.
+		for (label, first, second) in [
+			("🇺🇳 صباح الخير", 'ص', 'خ'),
+			("👩‍🎨 שלום עולם", 'ש', 'ע'),
+			("👩‍🎨 שלום 12 עולם", 'ש', 'ע'),
+			("👩‍🎨 \u{2067}שלום עולם\u{2069}", 'ש', 'ע'),
+		] {
+			let svg = format!(
+				r#"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="48"><text id="label" x="8" y="32" font-family="Avenir" font-size="24">{label}</text></svg>"#
+			);
+			let tree = parse(svg.as_bytes(), &mut options()).unwrap();
+			let Some(Node::Text(text)) = tree.node_by_id("label") else {
+				panic!("missing label: {label}")
+			};
+			assert!(missing(text).next().is_none(), "unresolved glyphs: {label}");
+			let x = |ch: char| {
+				text
+					.layouted()
+					.iter()
+					.flat_map(|span| &span.positioned_glyphs)
+					.find(|glyph| glyph.text.contains(ch))
+					.unwrap()
+					.transform()
+					.tx
+			};
+			assert!(x(first) > x(second), "reversed words: {label}");
+			if label.contains("12") {
+				assert!(
+					x(second) < x('1') && x('1') < x('2') && x('2') < x(first),
+					"misplaced number: {label}"
+				);
+			}
+		}
 	}
 
 	#[cfg(target_os = "macos")]
