@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kimi on Chat Completions no longer gets `.` placeholders, which it copied into its next reply, in a tool-call turn that has no text at a base URL omp does not know as a Kimi host: a gateway or proxy whose URL names no known host, or any address under `azure.com`, Azure AI Foundry and Azure OpenAI included. Known Kimi hosts keep them: Moonshot, OpenRouter, OpenCode, the other hosts `hosts.ts` names, and each host a provider lists in `endpoint-hosts`. Kimi under the `deepseek` provider id no longer requires a reasoning field on turns without tool calls ([#22834](https://github.com/can1357/oh-my-pi/pull/22834) by [@sjawhar](https://github.com/sjawhar))
+- Kimi on Chat Completions no longer gets `.` placeholders, which it copied into its next reply, in a tool-call turn that has no text at a base URL omp does not know as a Kimi host: a gateway or proxy whose URL names no known host, or any host under `azure.com`, Azure AI Foundry and Azure OpenAI included. Known Kimi hosts keep them: Moonshot, OpenRouter, OpenCode, the other hosts `hosts.ts` names, and each host a provider lists in `endpoint-hosts`. Kimi under the `deepseek` provider id no longer requires a reasoning field on turns without tool calls, and an Azure resource name that contains `dashscope` no longer selects the Qwen thinking format for a model that is not Qwen ([#22834](https://github.com/can1357/oh-my-pi/pull/22834) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.3] - 2026-12-19
 

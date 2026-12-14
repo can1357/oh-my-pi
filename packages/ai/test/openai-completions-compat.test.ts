@@ -840,6 +840,19 @@ describe("kimi model detection via detectCompat", () => {
 			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
 		},
 		{
+			name: "Kimi at an Azure resource named dashscope-team after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://dashscope-team.services.ai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
 			name: "Kimi at Fireworks after a switch from Claude",
 			model: fromGpt4oMini({
 				provider: "fireworks",
@@ -1020,6 +1033,39 @@ describe("kimi model detection via detectCompat", () => {
 			fromGpt4oMini({
 				provider: "foundry",
 				baseUrl: "https://copilot-api.services.ai.azure.com/models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource named copilot-api, with a trailing root dot",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.openai.azure.com./openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api, with a trailing root dot",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.services.ai.azure.com./models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named dashscope-team",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://dashscope-team.services.ai.azure.com/openai/v1",
 				id: "kimi-k3.1-pro",
 				reasoning: true,
 			}),

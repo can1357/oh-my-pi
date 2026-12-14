@@ -337,6 +337,21 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
 	return endpoint;
 }
 
+/** Hostname of `baseUrl` without a trailing root dot; `undefined` when it does not parse. */
+function hostnameOf(baseUrl: string | undefined): string | undefined {
+	if (!baseUrl) return undefined;
+	try {
+		return new URL(baseUrl).hostname.replace(/\.$/, "");
+	} catch {
+		return undefined;
+	}
+}
+
+/** Azure's own domain. A resource name under it can carry another host class's URL marker (`copilot-api.`, `dashscope`). */
+function isAzureHostname(hostname: string | undefined): boolean {
+	return hostname === "azure.com" || hostname?.endsWith(".azure.com") === true;
+}
+
 /**
  * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
  * on a tool-call turn that has neither — were added for Kimi on OpenRouter and
@@ -354,18 +369,14 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
  * bake differently on its first and second run.
  */
 function kimiTakesToolTurnPlaceholders(baseUrl: string, endpoint: OpenAIEndpoint, axes: ResolvedAxes): boolean {
-	let url: URL | undefined;
-	try {
-		url = new URL(baseUrl);
-	} catch {}
-	// An Azure resource name can carry another host class's marker (`copilot-api.`), so the domain decides first.
-	if (url && (url.hostname === "azure.com" || url.hostname.endsWith(".azure.com"))) return false;
+	const hostname = hostnameOf(baseUrl);
+	if (isAzureHostname(hostname)) return false;
 	for (const host in endpoint.hosts.url) {
 		if (host !== "azureOpenAI" && endpoint.hosts.url[host as KnownHost]) return true;
 	}
 	// The rule compiler validates `endpoint-hosts` as an array of strings.
 	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
-	return url?.protocol === "https:" && declared?.includes(url.hostname) === true;
+	return /^https:/i.test(baseUrl) && hostname !== undefined && declared?.includes(hostname) === true;
 }
 
 interface OpenAIDetection {
@@ -553,7 +564,7 @@ function detectOpenAICompat(
 					? "qwen-chat-template"
 					: isQwen && (isFireworks || endpoint.hosts.url.venice)
 						? "openai"
-						: endpoint.hosts.url.alibabaDashscope || isQwen
+						: (endpoint.hosts.url.alibabaDashscope && !isAzureHostname(hostnameOf(spec.baseUrl))) || isQwen
 							? "qwen"
 							: "openai";
 
