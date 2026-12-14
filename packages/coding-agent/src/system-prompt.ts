@@ -629,6 +629,8 @@ export interface BuildSystemPromptOptions {
 	renderEmbeds?: boolean;
 	/** Whether the reader's UI charts numeric Markdown tables, so the prompt routes data to tables and forbids duplicate charts. Default: false */
 	autoGraph?: boolean;
+	/** Whether the reader's UI draws `:::` directive blocks (callouts, folds, tabs, columns), so the prompt offers them. Default: false */
+	renderBlocks?: boolean;
 	/** Whether the TUI lifts an opening emoji into a reaction badge on the user's message. Default: false */
 	reactions?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
@@ -774,6 +776,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg = false,
 		renderEmbeds = false,
 		autoGraph = false,
+		renderBlocks = false,
 		reactions = false,
 		mountedCommands = [],
 		toolCommandDocs = "",
@@ -1170,6 +1173,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg,
 		renderEmbeds,
 		autoGraph,
+		renderBlocks,
 		reactions,
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),
