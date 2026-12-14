@@ -550,6 +550,32 @@ describe("openSqliteReader preserveSidecars", () => {
 		expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
 	});
 
+	test("WAL with -shm opens read-only in place without copying", async () => {
+		await using dir = await TempDir.create("omp-sqlite-preserve-live-");
+		const dbPath = dir.join("live.db");
+		using writer = new Database(dbPath);
+		writer.run("PRAGMA journal_mode=WAL");
+		writer.run("CREATE TABLE t (x INTEGER)");
+		writer.run("INSERT INTO t VALUES (1)");
+		writer.run("INSERT INTO t VALUES (2)");
+		expect(fs.existsSync(`${dbPath}-wal`)).toBe(true);
+		expect(fs.existsSync(`${dbPath}-shm`)).toBe(true);
+		const base = fs.readFileSync(dbPath);
+		const wal = fs.readFileSync(`${dbPath}-wal`);
+
+		const before = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"));
+		const db = openSqliteReader(dbPath, { preserveSidecars: true });
+		try {
+			expect(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"))).toEqual(before);
+			expect(db.query<{ x: number }, []>("SELECT x FROM t ORDER BY x").all()).toEqual([{ x: 1 }, { x: 2 }]);
+		} finally {
+			db.close();
+		}
+		expect(fs.readFileSync(dbPath)).toEqual(base);
+		expect(fs.readFileSync(`${dbPath}-wal`)).toEqual(wal);
+		// -shm is volatile WAL index state and changes on any open; db and -wal must not.
+	});
+
 	test("default without preserveSidecars still opens a standalone WAL snapshot via the sidecar fallback", async () => {
 		await using dir = await TempDir.create("omp-sqlite-default-wal-");
 		const { base, wal } = standaloneWalSnapshot(dir.join("seed.db"));

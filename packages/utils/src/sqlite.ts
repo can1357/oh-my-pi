@@ -449,11 +449,12 @@ export interface SqliteReaderOptions {
 	 */
 	queryOnly?: boolean;
 	/**
-	 * Copy the database and its `-wal` (and `-shm` when present) into a temp directory and open the
-	 * copy, so SQLite's WAL recovery/checkpointing can never mutate or delete the originals. For
-	 * inspecting standalone snapshots; a live writer can still change the originals mid-copy. The
-	 * temp directory is removed on `close()`. Disabled by default: live credential/session stores
-	 * legitimately need the read-write sidecar fallback below.
+	 * Copy the database and its `-wal` into a temp directory and open the copy — only when `-wal`
+	 * exists and `-shm` is absent — so SQLite's WAL recovery/checkpointing can never mutate or delete
+	 * the originals. When both sidecars exist the database is live and already opens read-only
+	 * without touching the files, so no copy is made. A live writer can still change the originals
+	 * mid-copy. The temp directory is removed on `close()`. Disabled by default: live
+	 * credential/session stores legitimately need the read-write sidecar fallback below.
 	 */
 	preserveSidecars?: boolean;
 }
@@ -463,8 +464,8 @@ export interface SqliteReaderOptions {
  * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
  * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
  * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. With `preserveSidecars`, a present `-wal` is copied (with
- * the database and any `-shm`) to a temp directory and the copy is opened instead, so the originals
+ * sidecars; on macOS they stay after close. With `preserveSidecars`, a `-wal` present without `-shm`
+ * is copied (with the database) to a temp directory and the copy is opened instead, so the originals
  * are never mutated or deleted; the temp directory is removed on `close()`. Binding is strict (named
  * parameters without their prefix). Run statements via `db.query()`: an unfinalized `db.prepare()`
  * statement keeps the file open (Windows then refuses to delete it).
@@ -475,7 +476,8 @@ export function openSqliteReader(
 ): Database {
 	const openReadWrite = () =>
 		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
-	if (preserveSidecars && fs.existsSync(`${filePath}-wal`)) return openPreservedSqliteCopy(filePath, queryOnly);
+	if (preserveSidecars && fs.existsSync(`${filePath}-wal`) && !fs.existsSync(`${filePath}-shm`))
+		return openPreservedSqliteCopy(filePath, queryOnly);
 	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
 		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
