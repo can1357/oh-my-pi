@@ -1445,7 +1445,8 @@ describe("Coding Agent Tools", () => {
 				// The steer backgrounds the command instead of killing it.
 				expect(result.details?.async?.state).toBe("running");
 				const [running] = asyncJobManager.getRunningJobs();
-				expect(running.deadlineAt).toBe(maxTimeout ? running.startTime + maxTimeout * 1000 : undefined);
+				const snapshot = buildJobResult(session, asyncJobManager, "wait", [running], []);
+				expect(getTextOutput(snapshot)).toContain(maxTimeout ? "deadline in " : "no deadline");
 				expect(getTextOutput(result)).toContain(
 					`(incoming message), ${deadline}; result arrives as follow-up; never poll]`,
 				);

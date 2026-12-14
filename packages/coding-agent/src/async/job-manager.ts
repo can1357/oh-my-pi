@@ -1207,12 +1207,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.ownerId = ownerId;
 			job.quietEligible = false;
 			this.#watchedJobs.delete(job.id);
-			moved.push({
-				id: job.id,
-				label: job.label,
-				deadlineAt: job.deadlineAt ?? undefined,
-				observeOnly: job.holdsRun === false,
-			});
+			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
 		for (const job of moved) this.#notifyJobsChanged(job.id);
 		return moved;

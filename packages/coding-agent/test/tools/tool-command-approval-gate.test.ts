@@ -12,6 +12,7 @@ import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import {
@@ -22,6 +23,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { noopContextActions, noopExtensionActions } from "../helpers/sdk-bare-session";
 import { toolSession, resultText } from "../helpers/Ucodingagen5";
+import { taskResult } from "../helpers/Ucodingagen10";
 
 const COMMENT_TOOL = "jira_addcomment";
 const ISSUE_TOOL = "linear_create_issue";
@@ -192,7 +194,7 @@ it.each([
 });
 
 describe("tool-command approval inside a bash run", () => {
-	it("shows a paused deadline in wait and resumes it with the unspent budget", async () => {
+	it("shows a paused deadline in wait and the handoff summary, then resumes the timer", async () => {
 		const manager = new AsyncJobManager({});
 		const sessionManager = SessionManager.inMemory(root.path());
 		const verdict = Promise.withResolvers<void>();
@@ -202,6 +204,7 @@ describe("tool-command approval inside a bash run", () => {
 		});
 		const session = toolSession(root.path(), {
 			asyncJobManager: manager,
+			getAgentId: () => "Worker",
 			toolCommands: commandState(runner, mountedTool(COMMENT_TOOL, [], "exec")),
 			isToolActive: name => name === "bash",
 		});
@@ -216,6 +219,10 @@ describe("tool-command approval inside a bash run", () => {
 			const [job] = manager.getRunningJobs();
 			expect(result.details?.async?.jobId).toBe(job.id);
 			expect(resultText(buildJobResult(session, manager, "wait", [job], []))).toContain("deadline paused");
+			const handedOffJobs = manager.transferJobs("Worker", "Main");
+			const handoff = taskResult("Worker", "task", { handedOffJobs });
+			const summary = formatTaskResultSummary(handoff, { totalDurationMs: handoff.durationMs });
+			expect(summary).toContain("deadline paused");
 			verdict.resolve();
 			await job.promise;
 			expect(job.status).toBe("completed");
