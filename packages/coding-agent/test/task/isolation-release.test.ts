@@ -89,6 +89,8 @@ interface KeptAliveSetup {
 	cleanupDeadlineMs?: number;
 	/** The mocked `runSubprocess`; defaults to a finished, kept-alive agent. */
 	body?: (options: ExecutorOptions, result: SingleResult) => Promise<SingleResult>;
+	/** The run's merge mode; branch unless given. */
+	mergeMode?: "branch" | "patch";
 }
 
 /**
@@ -151,7 +153,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 			context: { repoRoot: "/repo" },
 			openWorkspace: nativeWorkspace(undefined),
 			agentId: id,
-			mergeMode: "branch",
+			mergeMode: setup.mergeMode ?? "branch",
 			artifactsDir,
 			cleanupDeadlineMs: setup.cleanupDeadlineMs,
 			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
@@ -538,20 +540,30 @@ describe("isolated agent release", () => {
 		expect(events).toContain("cleanup");
 	});
 
-	it("keeps the empty capture of a successful run whose release started before its run-end capture", async () => {
-		const t = await setupKeptAlive("SucceededEmptyAfterKill", {
-			releasePatch: "",
-			body: async (options, result) => {
-				await finishKeptAlive(options, lifecycleSession());
-				await AgentLifecycleManager.global().release(options.id);
-				return result;
-			},
-		});
-		const result = await t.run();
-		expect(result.error).toBeUndefined();
-		expect(result.patchPath).toBe(path.join(t.artifactsDir, "SucceededEmptyAfterKill.patch"));
-		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe("");
-	});
+	it.each([
+		["SucceededPatchAfterKill", patch],
+		["SucceededEmptyAfterKill", ""],
+	] as const)(
+		"hands a patch-mode run's patch, even an empty one, and no branch to the caller when its release started first (%s)",
+		async (id, releasePatch) => {
+			const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+			const t = await setupKeptAlive(id, {
+				mergeMode: "patch",
+				releasePatch,
+				body: async (options, result) => {
+					await finishKeptAlive(options, lifecycleSession());
+					await AgentLifecycleManager.global().release(options.id);
+					return result;
+				},
+			});
+			const result = await t.run();
+			expect(result.error).toBeUndefined();
+			expect(result.patchPath).toBe(path.join(t.artifactsDir, `${id}.patch`));
+			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(releasePatch);
+			expect(result.branchName).toBeUndefined();
+			expect(branchCleanup).toHaveBeenCalledWith("/repo", [`omp/task/${id}`]);
+		},
+	);
 
 	it("returns the release's branch for a successful run whose release started before its run-end capture", async () => {
 		const t = await setupKeptAlive("SucceededAfterKill", {
