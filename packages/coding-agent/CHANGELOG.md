@@ -8,6 +8,7 @@
 ### Fixed
 
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
+- Fixed overlapping session journal rewrites publishing the same journal more than once ([#22125](https://github.com/can1357/oh-my-pi/pull/22125) by [@brainage04](https://github.com/brainage04))
 
 ## [19.8.9] - 2026-12-22
 
