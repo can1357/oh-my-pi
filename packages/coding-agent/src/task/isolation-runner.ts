@@ -527,6 +527,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseCapturePromise: Promise<void> | undefined;
 	/** Why the release's task branch could not be committed; its patch is on disk regardless. */
 	let releaseBranchError: string | undefined;
+	/** A result reported (or dropped) {@link releaseBranchError}, or the log did. */
+	let branchErrorReported = false;
 	/** The lifecycle hook's release: the core, after the run-end phase when the run has already returned or thrown. */
 	let hookReleasePromise: Promise<void> | undefined;
 	/** `runSubprocess` has returned or thrown; the run-end capture phase is under way or done. */
@@ -626,7 +628,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// merged or applied: a branch now would only duplicate that work.
 		if (capture.fingerprint === handedOff) return;
 		// A failed commit leaves the patch on disk. Whether the branch matters is the result's call for a release
-		// the run joins (joinStartedRelease); a later release reports the failure here.
+		// the run joins (joinStartedRelease); otherwise reportBranchError logs the failure.
 		let commitResult: CommitToBranchResult | null;
 		try {
 			commitResult = await commitToBranch(
@@ -639,12 +641,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			);
 		} catch (commitErr) {
 			releaseBranchError = commitErr instanceof Error ? commitErr.message : String(commitErr);
-			if (!duringRun) {
-				logger.warn("Isolated release could not commit its task branch", {
-					agentId: opts.agentId,
-					error: releaseBranchError,
-				});
-			}
 			return;
 		}
 		releaseArtifacts = {
@@ -659,6 +655,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				nestedPatchPaths: patchResult.nestedPatchPaths,
 			});
 		}
+	};
+	/** Logs a branch-commit failure that no result reports. */
+	const reportBranchError = (): void => {
+		if (releaseBranchError === undefined || branchErrorReported) return;
+		branchErrorReported = true;
+		logger.warn("Isolated release could not commit its task branch", {
+			agentId: opts.agentId,
+			error: releaseBranchError,
+		});
 	};
 	let exitCovered = false;
 	/**
@@ -687,9 +692,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	 */
 	const releaseIsolation = (): Promise<void> => {
 		hookReleasePromise ??= (async () => {
-			if (runSettled) await runEnded.promise;
-			// releaseCore reports its own failures.
+			const afterRun = runSettled;
+			if (afterRun) await runEnded.promise;
+			// releaseCore reports its own failures; a branch-commit failure is the run's result's to report when
+			// the run joins this release (any that starts while it runs).
 			await releaseCore().catch(() => {});
+			if (afterRun) reportBranchError();
 		})();
 		coverExit();
 		return hookReleasePromise;
@@ -750,14 +758,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		let artifacts: Partial<SingleResult> = hasChanges || succeeded ? releaseArtifacts : {};
 		// A successful run in patch mode hands its patch to the caller to apply, as its own run-end capture does. A
 		// release that began during the run committed a task branch, not knowing the run would succeed; it would only
-		// duplicate the patch, so it goes (best effort, a partial one too) and the result, which the agent's history
-		// records, names neither it nor a failure to commit it.
+		// duplicate the patch, so it goes (best effort) and the result, which the agent's history records, names
+		// neither it nor a failure to commit it. A commit that failed is left as it is: the id's branch name may be
+		// another session's.
 		const keepsBranch = !succeeded || opts.mergeMode === "branch";
-		if (!keepsBranch && (artifacts.branchName || releaseBranchError)) {
-			const { branchName = `omp/task/${opts.agentId}`, branchBaseSha: _branchBaseSha, ...patchOnly } = artifacts;
+		if (!keepsBranch && artifacts.branchName) {
+			const { branchName, branchBaseSha: _branchBaseSha, ...patchOnly } = artifacts;
 			artifacts = patchOnly;
 			await cleanupTaskBranches(opts.context.repoRoot, [branchName]);
 		}
+		branchErrorReported = true;
 		const errors = [base.error, captureError, keepsBranch ? releaseBranchError : undefined].filter(
 			(error): error is string => error !== undefined,
 		);
@@ -986,7 +996,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					// A capture can fail after the workspace is retained or after the patch is on disk;
 					// releaseCore reports that, trackLateCleanup a plain cleanup's failure.
 					lateCleanup = captures
-						? deferredCleanup.then(() => releaseCore().catch(() => {}))
+						? deferredCleanup.then(() => releaseCore().then(reportBranchError, () => {}))
 						: deferredCleanup.then(cleanupHandle);
 					trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
 					// The caller removes the run's artifacts once the cleanup it was handed settles;
@@ -998,7 +1008,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					// The capture writes into the caller's artifacts, which it removes as soon as this
 					// returns, so the capture is awaited; the workspace removal after it runs on, and the id
 					// stays reserved for it below. A failed capture retains the workspace; the run's result stands.
-					await releaseCaptured().catch(() => {});
+					await releaseCaptured().then(reportBranchError, () => {});
 				} else {
 					await cleanupHandle();
 				}

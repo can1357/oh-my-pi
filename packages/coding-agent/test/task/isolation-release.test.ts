@@ -586,8 +586,22 @@ describe("isolated agent release", () => {
 		expect(result.error).toBeUndefined();
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
 		expect(result.branchName).toBeUndefined();
-		// A partial branch the failed commit may have left goes too.
-		expect(branchCleanup).toHaveBeenCalledWith("/repo", ["omp/task/SucceededPatchCommitFailed"]);
+		// The id's branch name may be another session's branch: a failed commit's ref is left alone.
+		expect(branchCleanup).not.toHaveBeenCalled();
+	});
+
+	it("names a joined release's branch-commit failure in a successful branch-mode run's result", async () => {
+		const t = await setupKeptAlive("SucceededBranchCommitFailed", {
+			commitError: new Error("commit exploded"),
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toContain("commit exploded");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
 	});
 
 	it("keeps the task branch of a failed patch-mode run whose release started during the run", async () => {
