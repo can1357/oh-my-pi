@@ -5,6 +5,8 @@
 ### Fixed
 
 - Fixed `--mode json` ending the run on a transient provider error (such as `504 Upstream idle timeout exceeded`) that arrived after the reply had streamed some text; the turn is now retried like in text mode, and the failed attempt's `message_end` (`stopReason: "error"`) followed by `auto_retry_start` marks it as discarded. A stream that stalls after text still continues from that text ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens))
+- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes
