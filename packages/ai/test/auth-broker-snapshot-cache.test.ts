@@ -63,7 +63,7 @@ describe("auth-broker snapshot cache", () => {
 		});
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@auth-broker-snapshot-cache-");
+		temp = await TempDir.create("auth-broker-snapshot-cache-");
 		cachePath = temp.join("snapshot.enc");
 	});
 

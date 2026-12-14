@@ -11,6 +11,7 @@ import {
 	type TabSnapshot,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import { relayNativeHostLauncher } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host-manifest";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as windowsDiscovery from "@oh-my-pi/pi-coding-agent/tools/browser/relay/windows-discovery";
 import * as networking from "@oh-my-pi/pi-coding-agent/tools/browser/relay/wsl-networking";
@@ -20,6 +21,7 @@ import { getTab, releaseTab, type TabSession } from "@oh-my-pi/pi-coding-agent/t
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getBrowserRelayInstallRegistryFile } from "@oh-my-pi/pi-utils/dirs";
+import { rejectionOf } from "../helpers/rejection";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
 const PANE = 3;
@@ -30,7 +32,15 @@ const BLOCKS = [
 	{ block: 7, url: "https://docs.example/c", title: "Docs C", owner: null, shown: true, driven: false },
 ];
 
-const ENV_KEYS = ["TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN", "PI_BROWSER_RELAY", "PI_PANEL_RELAY_URL"];
+// PI_CONFIG_DIR is cleared too, so a mocked home holds the relay's files.
+const ENV_KEYS = [
+	"TERN_PANE_SOCKET",
+	"TERN_PANE",
+	"PI_BROWSER_TERN",
+	"PI_BROWSER_RELAY",
+	"PI_PANEL_RELAY_URL",
+	"PI_CONFIG_DIR",
+];
 let savedEnv: Map<string, string | undefined>;
 
 let daemon: FakeDaemon | undefined;
@@ -343,14 +353,46 @@ describe("browser targets with the relay", () => {
 				}
 			}
 			expect(methods).toEqual(["GET"]);
-			await expect(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })).rejects.toThrow(
-				/configure browser\.relayUrl/,
-			);
 			mode.mockReturnValue("nat");
-			await expect(invoke(tool, { action: "targets", app: "relay" })).rejects.toThrow(/No local omp browser relay/);
+			expect(await rejectionOf(invoke(tool, { action: "targets", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(/^No omp browser relay found/),
+			});
 			expect(windows).toHaveBeenCalledTimes(2);
 		} finally {
 			for (const host of hosts) host.stop();
+		}
+	});
+
+	it("names a native host launcher that cannot run, and every repair, when no relay is found", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-absent-"));
+		spyOn(os, "homedir").mockReturnValue(home);
+		// Mirrored WSL would look for a Windows relay instead.
+		spyOn(networking, "getWslNetworkingMode").mockReturnValue(undefined);
+		try {
+			const tool = session();
+			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(
+					/^No omp browser relay found: omp has no relay endpoint to use, and no runnable native host launcher at ~.*`omp browser-relay install --no-chrome` .*`omp browser-relay install` sets the relay up/,
+				),
+			});
+			const launcher = relayNativeHostLauncher();
+			await fs.mkdir(path.dirname(launcher), { recursive: true });
+			await Bun.write(launcher, "");
+			if (process.platform !== "win32") {
+				// The shell reads the script, so an execute-only launcher cannot run either.
+				await fs.chmod(launcher, 0o100);
+				expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+					message: expect.stringMatching(/ no runnable native host launcher at ~/),
+				});
+			}
+			await fs.chmod(launcher, 0o700);
+			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(
+					/^No omp browser relay found: omp has no relay endpoint to use\. Chrome may be closed.*`omp browser-relay install --no-chrome` .*`omp browser-relay install` sets the relay up/,
+				),
+			});
+		} finally {
+			await fs.rm(home, { recursive: true, force: true });
 		}
 	});
 

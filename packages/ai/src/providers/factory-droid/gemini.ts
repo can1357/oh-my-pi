@@ -23,6 +23,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
+import { rawSseEvent } from "../../utils/sse-debug";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
 import {
 	extractGoogleErrorMessage,
@@ -35,6 +36,7 @@ import {
 	SKIP_THOUGHT_SIGNATURE,
 } from "../google-shared";
 import type { Content, GenerateContentResponse, Part } from "../google-types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
@@ -262,7 +264,7 @@ function toGeminiContents(
 			if (typeof message.content === "string") {
 				if (message.content) parts.push({ text: message.content });
 			} else {
-				for (const block of message.content) {
+				for (const block of flattenFallbackMediaBlocks(message.content)) {
 					if (block.type === "text" && block.text) parts.push({ text: block.text });
 					else if (block.type === "image")
 						parts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
@@ -308,7 +310,7 @@ function toGeminiContents(
 		}
 		const textParts: string[] = [];
 		const binaryParts: Part[] = [];
-		for (const block of message.content) {
+		for (const block of flattenFallbackMediaBlocks(message.content)) {
 			if (block.type === "text" && block.text) textParts.push(block.text);
 			else if (block.type === "image")
 				binaryParts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
@@ -509,7 +511,7 @@ export function streamFactoryDroidGemini(
 			clearTimeout(firstEventTimer);
 			const chunks = iterateWithIdleTimeout(
 				readSseJson<GenerateContentResponse>(response.body, tracker.requestSignal, event =>
-					options.onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, model),
+					options.onSseEvent?.(rawSseEvent(event), model),
 				),
 				{
 					idleTimeoutMs,

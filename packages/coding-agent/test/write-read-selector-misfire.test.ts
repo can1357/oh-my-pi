@@ -32,7 +32,7 @@ describe("write refuses read-selector misfires", () => {
 	const posixIt = it.skipIf(process.platform === "win32");
 
 	beforeEach(async () => {
-		workspace = await TempDir.create("@pi-write-selector-");
+		workspace = await TempDir.create("pi-write-selector-");
 		dir = workspace.path();
 		await fs.mkdir(workspace.join("src/components"), { recursive: true });
 		await Bun.write(workspace.join("src/components/LoraSelector.tsx"), "export const x = 1;\n");

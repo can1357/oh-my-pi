@@ -11,7 +11,7 @@ function galleryFileChanges() {
 		after: 'export const name = "omp";\nexport const retries = 5;\nexport const verbose = false;\n',
 	});
 	changes.add({ path: "src/generated/routes.ts", before: null, after: 'export const routes = ["/", "/login"];\n' });
-	return changes.dispatches();
+	return changes.details();
 }
 
 const GALLERY_DEPS = {
@@ -83,7 +83,7 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 		args: { command: "sed -i 's/retries = 3/retries = 5/' src/config.ts && python3 scripts/gen_routes.py" },
 		result: {
 			content: [{ type: "text", text: "wrote src/generated/routes.ts" }],
-			details: { exitCode: 0, wallTimeMs: 212, access: "execute", changes: galleryFileChanges() },
+			details: { exitCode: 0, wallTimeMs: 212, access: "execute", ...(await galleryFileChanges()) },
 		},
 	},
 

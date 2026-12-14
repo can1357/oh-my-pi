@@ -13,7 +13,6 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
@@ -44,6 +43,7 @@ import {
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
 	holdBrowser,
+	killParkedSpawnedApps,
 	type PuppeteerBrowserHandle,
 	type PuppeteerBrowserKind,
 	releaseBrowser,
@@ -137,6 +137,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Undefined when the acquirer did not identify itself.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the agent that created the tab, which a refused open names. */
+	ownerAgentId?: string;
+	/** Live session key (`instanceKey`) of the agent that created the tab; see `claimTabName`. */
+	ownerAgentKey?: string;
 	/**
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
@@ -259,6 +263,12 @@ export interface AcquireTabOptions {
 	 * dispose. Optional — omitting it opts the tab out of session-scoped reap.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentId?: string;
+	/** Session key (`instanceKey`) of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentKey?: string;
+	/** Session keys of the acquiring agent's ancestors, parent first; see `claimTabName`. */
+	ancestorAgentKeys?: readonly string[];
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
@@ -585,6 +595,40 @@ function workerTargetGone(tab: TabSession): boolean {
 	return !browser.targets().some(target => privateTargetId(target) === tab.targetId);
 }
 
+/** The agent opening a tab, as `acquireTab` records it on a tab it creates and `claimTabName` checks it. */
+export type TabOpener = Pick<
+	AcquireTabOptions,
+	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
+>;
+
+/**
+ * Refuses an open naming `tab` that would take over another agent's tab. Tab names are one namespace across the agents
+ * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
+ * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
+ * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
+ * tab would belong to the caller and close the page the ancestor may still be using. A tab already being closed holds
+ * no claim: the open joins its release and opens its own, as on any dead tab.
+ *
+ * The tab's creator is an ancestor when its session key is among the caller's ancestors (`ancestorAgentKeys`).
+ *
+ * Ownerless tabs and ownerless openers (an SDK host that passes no `ownerSessionId`) are not checked: names are then
+ * shared as before ownership existed, and the caller keeps them apart.
+ */
+export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
+	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
+	if (tab.ownerSessionId === opener.ownerSessionId) return;
+	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
+	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
+		if (use === "reuse") return;
+		throw new ToolError(
+			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
+		);
+	}
+	throw new ToolError(
+		`Tab ${JSON.stringify(tab.name)} is open in another agent${owner}; open your own tab under another name.`,
+	);
+}
+
 export function acquireTab(name: string, browser: BrowserHandle, opts: AcquireTabOptions): Promise<AcquireTabResult> {
 	// Keep the supervisor's Puppeteer handle connected until initialization,
 	// worker termination, and abandoned-target cleanup have all been scheduled.
@@ -653,16 +697,19 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
+		claimTabName(existing, opts, "reuse");
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
 			throw existing.ternTab.rendererFailure;
 		}
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
 			if (existing.backend === "cmux" && existing.cmuxAttachedSurface !== requestedCmuxSurface) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
@@ -670,10 +717,21 @@ async function acquireTabImpl(
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else {
+				// Worker-init options cannot reach a live tab. An open recycles its own tab for them before it is
+				// queued; an ancestor's tab that was published while the open waited is not its to recycle.
+				if (
+					(opts.initScripts?.length ?? 0) > 0 ||
+					opts.downloadsPath !== undefined ||
+					opts.userAgent !== undefined ||
+					opts.insecure === true
+				) {
+					claimTabName(existing, opts, "replace");
+				}
 				readoptHeldOutTab(name, opts.timeoutMs);
 				const readopting = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
 				if (readopting) await readopting;
@@ -777,6 +835,7 @@ async function acquireTabImpl(
 				return { tab: tabs.get(name)!, created: false, note };
 			}
 		} else {
+			claimTabName(existing, opts, "replace");
 			if (existing.browser === browser) {
 				holdBrowser(browser);
 				tempHold = true;
@@ -895,6 +954,8 @@ async function acquireTabImpl(
 		kindTag: browser.kind.kind,
 		ownsPage: ownsPage(initPayload),
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
@@ -1077,6 +1138,8 @@ async function acquireCmuxTab(
 			kindTag: browser.kind.kind,
 			cmuxAttachedSurface: attachedSurface,
 			ownerSessionId: opts.ownerSessionId,
+			ownerAgentId: opts.ownerAgentId,
+			ownerAgentKey: opts.ownerAgentKey,
 			persist: opts.persist ?? false,
 			lastActivityAt: Date.now(),
 			frozen: false,
@@ -1136,6 +1199,8 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
 		kindTag: browser.kind.kind,
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
@@ -1960,6 +2025,7 @@ async function releaseClosedTab(
 	try {
 		await releaseBrowser(tab.browser, {
 			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -2080,6 +2146,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	try {
 		await releaseBrowser(tab.browser, {
 			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -2119,6 +2186,7 @@ export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<numb
 	for (const name of names) {
 		if (await releaseTab(name, opts)) count++;
 	}
+	if (opts.kill) await killParkedSpawnedApps();
 	return count;
 }
 
@@ -2154,6 +2222,8 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 		const keepPage = tab?.persist === true && tab.kindTag === "relay";
 		if (await releaseTab(name, { ...opts, keepPage })) count++;
 	}
+	// Apps this owner spawned and left running after their last tab close die with it too (issue #15953).
+	if (opts.kill) await killParkedSpawnedApps(ownerId);
 	return count;
 }
 
@@ -2520,7 +2590,7 @@ function isLastSurfaceCloseError(err: unknown): boolean {
 	return /last/i.test(message);
 }
 
-function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
+export function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
 	if (!right || left.length !== right.length) return false;
 	return left.every((domain, index) => domain === right[index]);
 }
@@ -2719,6 +2789,8 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
+		// Browser navigation and reads do not need the eval tool bridge.
+		const { callSessionTool } = await import("../../eval/js/tool-bridge");
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
 			signal: ctrl.signal,

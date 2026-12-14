@@ -62,7 +62,7 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 			chalk.green(`\nLogged in to ${connectedProviderName(info.id, info.name)}${who ? ` as ${who}` : ""}\n`),
 		);
 		for (const { tone, text } of loginFollowUps(info.id, identity, `\`${APP_NAME} login ${info.id}\``)) {
-			process.stdout.write(`${tone === "warning" ? chalk.yellow(text) : chalk.dim(text)}\n`);
+			process.stdout.write(tone === "warning" ? `\n${chalk.yellow(text)}\n\n` : `${chalk.dim(text)}\n`);
 		}
 		const destination = await credentialStoreLabel(info.storeCredentialsAs ?? info.id);
 		process.stdout.write(chalk.dim(`Credentials saved to ${destination}\n`));

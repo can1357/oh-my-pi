@@ -225,6 +225,16 @@ describe("TodoTool operations", () => {
 		expect(statuses(start)).toEqual(before);
 	});
 
+	it("answers a numeric index miss with the label format and a capped list of open tasks", async () => {
+		const { run } = await init({ A: ["a1", "a2", "a3", "a4", "a5", "a6", "a7"] });
+		await run({ op: "done", task: "a1" });
+		const miss = await run({ op: "done", task: "1" });
+		expect(miss.isError).toBe(true);
+		expect(text(miss)).toContain(
+			'Task "1" not found; Tasks are referenced by their exact text, not by index or ID (task-1). Open tasks: "a2", "a3", "a4", "a5", "a6" (+1 more; use view)',
+		);
+	});
+
 	it("appends to the active phase unless an explicit phase overrides it", async () => {
 		const { session, run } = await init({ A: ["a1", "a2"], B: ["b1"] });
 		const first = await run({ op: "append", items: ["a3"] });

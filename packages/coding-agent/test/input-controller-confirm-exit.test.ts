@@ -15,7 +15,7 @@ afterEach(() => {
 
 describe("InputController confirmExit", () => {
 	it("quits immediately when the setting is off (default)", () => {
-		const t = createInputContext();
+		const t = createInputContext({ ctx: { settings: Settings.instance } });
 		new InputController(t.ctx).handleCtrlD();
 		expect(t.fn.shutdown).toHaveBeenCalledTimes(1);
 		expect(t.fn.showStatus).not.toHaveBeenCalled();
@@ -23,7 +23,7 @@ describe("InputController confirmExit", () => {
 
 	it("double: the first press hints instead of quitting, the second quits", async () => {
 		cfgConfirmExit.set(Settings.instance, "double");
-		const t = createInputContext();
+		const t = createInputContext({ ctx: { settings: Settings.instance } });
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlD();
 		expect(t.fn.shutdown).not.toHaveBeenCalled();
@@ -35,7 +35,7 @@ describe("InputController confirmExit", () => {
 	it("confirm: shutdown only after the dialog answers yes", async () => {
 		cfgConfirmExit.set(Settings.instance, "confirm");
 		const confirm = vi.fn(() => Promise.resolve(true));
-		const t = createInputContext({ ctx: { showHookConfirm: confirm } });
+		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm } });
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlD();
 		expect(t.fn.shutdown).not.toHaveBeenCalled();
@@ -47,7 +47,7 @@ describe("InputController confirmExit", () => {
 	it("confirm: no shutdown when the dialog is refused", async () => {
 		cfgConfirmExit.set(Settings.instance, "confirm");
 		const confirm = vi.fn(() => Promise.resolve(false));
-		const t = createInputContext({ ctx: { showHookConfirm: confirm } });
+		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm } });
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlD();
 		await Bun.sleep(0);
@@ -57,7 +57,9 @@ describe("InputController confirmExit", () => {
 	it("confirm: quits at once while teardown is already failing", () => {
 		cfgConfirmExit.set(Settings.instance, "confirm");
 		const confirm = vi.fn();
-		const t = createInputContext({ ctx: { showHookConfirm: confirm, teardownFailed: true } });
+		const t = createInputContext({
+			ctx: { settings: Settings.instance, showHookConfirm: confirm, teardownFailed: true },
+		});
 		new InputController(t.ctx).handleCtrlD();
 		expect(confirm).not.toHaveBeenCalled();
 		expect(t.fn.shutdown).toHaveBeenCalledTimes(1);

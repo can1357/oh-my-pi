@@ -23,6 +23,8 @@ export interface AgentThread {
 /** A background job's run as a wait card's console shows it. */
 export interface JobRun {
 	readonly status: JobSnapshot["status"];
+	/** The traced shell step for the wait console, never the job's clipped label. */
+	readonly step?: string;
 	/** What it printed: its output so far while it runs, then its result (a failure's error). */
 	readonly output: string;
 	readonly exitCode?: number;
@@ -34,8 +36,11 @@ export interface FleetView {
 	status(id: string): TspTrayStatus | undefined;
 	/** Agent `id`'s thread while it is unfolded (reactive). */
 	thread(id: string): AgentThread | undefined;
-	/** The fleet marks of prose `text`: one span per known agent or job name it mentions (reactive). */
-	marks(text: string): readonly TspSpan[] | undefined;
+	/**
+	 * The fleet marks of Markdown `text`: one ranged span per prose mention of a known agent or job,
+	 * none inside a `taken` mark's range, in text order (reactive).
+	 */
+	marks(text: string, taken?: readonly TspSpan[]): readonly TspSpan[] | undefined;
 	/** Open item `ref` for a mention chip's click (`fleet.thread`): an agent's chat, else its thread. */
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */

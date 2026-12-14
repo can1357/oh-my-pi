@@ -219,9 +219,22 @@ describe("o2ctl mcp mount", () => {
 });
 
 describe("o2ctl namespaces", () => {
+	it("refuses services on an external host without disabling mcp", async () => {
+		const { session, mounts } = mcpSession();
+		const external: ToolSession = { ...session, backgroundLifecycle: "externalHost" };
+		const refused = await runO2ctlCommand(external, { ...request([]), argv: ["services", "list"] }, BOTH);
+		expect(refused.exitCode).toBe(2);
+		expect(refused.stderr).toContain("unknown namespace `services` (available: `mcp`)");
+		expect(refused.stderr).not.toContain("o2ctl services");
+		const mounted = await runO2ctlCommand(external, request(["mount", "local", "--", "server"]), BOTH);
+		expect(mounted.exitCode).toBe(0);
+		expect(mounts.map(call => call.name)).toEqual(["local"]);
+	});
+
 	it("answers a disabled mcp namespace with usage naming the enabled ones", async () => {
 		const { session, mounts } = mcpSession();
-		const result = await runO2ctlCommand(session, request(["mount", "x", "--", "cmd"]), {
+		const interactive: ToolSession = { ...session, backgroundLifecycle: "interactive" };
+		const result = await runO2ctlCommand(interactive, request(["mount", "x", "--", "cmd"]), {
 			services: true,
 			mcp: false,
 		});

@@ -350,7 +350,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 		const version = wheel?.match(/^pyghidra-(.+)-py3-none-any\.whl$/)?.[1];
 		if (!version) throw new DisasmUnavailableError(`PyGhidra bundled wheel is missing: ${dist}`);
 		status = "installing PyGhidra (waiting for installation lock)";
-		return await withDownload(
+		const python = await withDownload(
 			"PyGhidra",
 			async tracker =>
 				ensureManagedVenv(
@@ -371,6 +371,11 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 				),
 			{ detail: "waiting for installation lock" },
 		);
+		if (process.platform !== "win32") return python;
+		// The venv's `python.exe` relaunches the base interpreter, which opens a visible console under the
+		// console-less daemon. The worker logs to a file and talks over a socket, so it runs windowless.
+		const pythonw = path.join(path.dirname(python), "pythonw.exe");
+		return (await Bun.file(pythonw).exists()) ? pythonw : python;
 	} catch (error) {
 		throw unavailable("PyGhidra", error);
 	} finally {

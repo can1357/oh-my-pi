@@ -28,6 +28,20 @@ describe("Python gateway environment filtering", () => {
 		expect(filtered.ANTHROPIC_API_KEY).toBeUndefined();
 		expect(filtered.UNSAFE_TOKEN).toBeUndefined();
 	});
+
+	it("keeps configured passthrough names and prefixes, but never denylisted keys or everything via a blank prefix", () => {
+		const filtered = filterEnv(
+			{
+				ST_AGENT: "agent/example/seat",
+				ATRIUM_PANE_ID: "7",
+				ATRIUM_WORKSPACE_ID: "ws",
+				OPENAI_API_KEY: "secret",
+				UNSAFE_TOKEN: "x",
+			},
+			{ names: [" ST_AGENT ", "OPENAI_API_KEY"], prefixes: ["ATRIUM_", "OPENAI_", "", "  "] },
+		);
+		expect(filtered).toEqual({ ST_AGENT: "agent/example/seat", ATRIUM_PANE_ID: "7", ATRIUM_WORKSPACE_ID: "ws" });
+	});
 });
 
 describe("enumeratePythonRuntimes", () => {

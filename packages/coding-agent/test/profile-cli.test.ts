@@ -105,6 +105,41 @@ describe("global --profile flag", () => {
 		expect(getAgentDbPath()).toBe(path.join(agent, "agent.db"));
 	});
 
+	it.each([
+		["no profile given", {}],
+		["another profile inherited from the environment", { OMP_PROFILE: "home" }],
+	] as const)(
+		"resumes a session file in the profile that owns it with %s (#22120)",
+		async (_case, env) => {
+			using root = TempDir.createSync("omp-profile-cli-resume-");
+			const file = root.join("home", ".test-config", "profiles", "work", "agent", "sessions", "s.jsonl");
+			const [stdout, stderr, exit] = await runProbe(
+				["--resume", file, "--help"],
+				'"\\nPROFILE=" + process.env.OMP_PROFILE',
+				env,
+				root.path(),
+			);
+			expect(exit, stderr).toBe(0);
+			expect(stdout).toContain("PROFILE=work");
+			if ("OMP_PROFILE" in env) expect(stderr).toContain('Resuming in profile "work"');
+			else expect(stderr).not.toContain("Resuming in profile");
+		},
+		30_000,
+	);
+
+	it("refuses an explicit --profile other than the session file's owner", async () => {
+		using root = TempDir.createSync("omp-profile-cli-resume-conflict-");
+		const file = root.join("home", ".test-config", "profiles", "work", "agent", "sessions", "s.jsonl");
+		const [, stderr, exit] = await runProbe(
+			["--profile", "home", `--resume=${file}`, "--help"],
+			'""',
+			{},
+			root.path(),
+		);
+		expect(exit).toBe(1);
+		expect(stderr).toContain('belongs to profile "work"');
+	}, 30_000);
+
 	it("installs a shell alias and exits before command dispatch", async () => {
 		const installSpy = vi.spyOn(profileAliasCli, "installProfileAlias").mockResolvedValue({
 			shell: "bash",
@@ -144,7 +179,7 @@ describe("global --profile flag", () => {
 	});
 
 	it("loads the profile's agent .env before command modules import pi-utils env", async () => {
-		using root = TempDir.createSync("@omp-profile-cli-env-");
+		using root = TempDir.createSync("omp-profile-cli-env-");
 		const config = root.join("home", ".test-config");
 		await Promise.all([
 			Bun.write(path.join(config, "agent", ".env"), "OMP_PROFILE_BOOTSTRAP_SENTINEL=default\n"),
@@ -162,7 +197,7 @@ describe("global --profile flag", () => {
 	}, 30_000);
 
 	it("handles an invalid OMP_PROFILE at dispatch instead of crashing the module import", async () => {
-		using root = TempDir.createSync("@omp-profile-cli-env-bad-");
+		using root = TempDir.createSync("omp-profile-cli-env-bad-");
 		const [stdout, stderr, exit] = await runProbe(["--version"], '"HANDLED"', { OMP_PROFILE: ".." }, root.path());
 		expect(stdout, stderr).toContain("HANDLED");
 		expect(stderr).toContain("Invalid OMP profile");

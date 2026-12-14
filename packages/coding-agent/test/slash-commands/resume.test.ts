@@ -60,7 +60,7 @@ async function resume(argument: string, cwd = tempDir, sessionDir = tempDir) {
 		sessionManager: { getCwd: () => cwd, getSessionDir: () => sessionDir },
 	});
 	expect(await h.run(`/resume${argument}`)).toBe(true);
-	expect(h.composer.setText).toHaveBeenCalledWith("");
+	expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	return h;
 }
 
@@ -75,6 +75,7 @@ describe("/resume slash command", () => {
 		["", undefined],
 		[" @claude", "claude"],
 		[" @codex", "codex"],
+		[" @agy", "agy"],
 	])("opens the session selector for /resume%s", async (argument, source) => {
 		const h = await resume(argument);
 		expect(h.showSessionSelector).toHaveBeenCalledTimes(1);

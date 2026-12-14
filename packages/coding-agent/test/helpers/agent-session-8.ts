@@ -228,7 +228,7 @@ export function stubTitleModel(...replies: string[]): string[] {
 export function useSessionHarness(): SessionHarness {
 	const harness = new SessionHarness();
 	beforeAll(() => {
-		harness.tempDir = TempDir.createSync("@pi-session-8-");
+		harness.tempDir = TempDir.createSync("pi-session-8-");
 		harness.authStorage = createInMemoryAuthStorage();
 		harness.authStorage.keys.setRuntime("anthropic", "test-key");
 		harness.modelRegistry = new ModelRegistry(harness.authStorage, path.join(harness.cwd, "models.yml"));

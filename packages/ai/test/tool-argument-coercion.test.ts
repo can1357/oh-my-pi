@@ -769,6 +769,27 @@ describe("single-string-field coercion", () => {
 	});
 });
 
+describe("Missing-argument errors", () => {
+	it("lists every parameter with its requirement when a call misses a required argument", () => {
+		const message = errorOf(() =>
+			run(open({ path: str, old_string: str, replace_all: bool }, ["path", "old_string"]), {
+				file_path: "a.ts",
+				old_string: "x",
+			}),
+		);
+		expect(message).toContain("Expected parameters: path (required), old_string (required), replace_all (optional)");
+	});
+
+	it("leaves unlisted parameters unlabelled when a composed keyword can require them", () => {
+		const schema = { ...open({ path: str, content: str }, ["path"]), anyOf: [{ required: ["content"] }] };
+		expect(errorOf(() => run(schema, { file: "a.ts" }))).toContain("Expected parameters: path (required), content\n");
+	});
+
+	it("adds no parameter list when every argument is present but mistyped", () => {
+		expect(errorOf(() => run(open({ count: num }), { count: { n: 1 } }))).not.toContain("Expected parameters");
+	});
+});
+
 describe("In-band arg spill healing", () => {
 	const todoSchema = type({
 		op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
@@ -810,10 +831,37 @@ describe("In-band arg spill healing", () => {
 			{ op: "done", task: "original" },
 		],
 		[
+			// Observed in the wild (task tool): the model dropped `</arg_value><arg_key>` between pairs, so
+			// `tasks` and the pair after it ran into `context` and the call failed with "Missing `tasks`".
+			"heals pairs whose <arg_key> opener is missing",
+			type({
+				context: type("string"),
+				tasks: type({ task: type("string") }).array(),
+				summary: type("string").optional(),
+			}),
+			{
+				context:
+					'Make surgical edits to three files.\n\ntasks</arg_key><arg_value>[{"task": "Edit config.go"}]\n\nsummary</arg_key><arg_value>Edit three files',
+			},
+			{
+				context: "Make surgical edits to three files.",
+				tasks: [{ task: "Edit config.go" }],
+				summary: "Edit three files",
+			},
+		],
+		[
 			"leaves valid calls with tag-like string content untouched",
 			type({ content: type("string") }),
 			{ content },
 			{ content },
 		],
 	]);
+
+	it.each([
+		["a name that does not open a line", "done task</arg_key><arg_value>Unify history column property"],
+		// Opener-less names are split only at a line start; a preceding closer keeps main's behaviour.
+		["a name delimited only by a preceding closer", "done</arg_key>task</arg_key><arg_value>Unify history"],
+	])("leaves %s in the value, where it has no <arg_key> opener", (_label, op) => {
+		expect(() => run(todoSchema, { op })).toThrow('Validation failed for tool "t"');
+	});
 });

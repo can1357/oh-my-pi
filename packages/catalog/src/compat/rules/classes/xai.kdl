@@ -1,6 +1,48 @@
 // Model-lineage compat for "xai"; regenerated from the frozen census using class taxonomy selectors.
 
 class "xai" {
+	// Grok's reasoning-effort dial is lineage, not a host contract: api.x.ai
+	// answers 400 to an effort field on every reasoning Grok except grok-3-mini,
+	// 4.3 through 4.7 and the multi-agent SKUs, which serve low/medium/high
+	// (4.6, 4.7 and multi-agent add xhigh). Every host relaying Grok, a custom
+	// gateway included, inherits it.
+	family "grok" {
+		reasoning-effort-map {
+			minimal "low"
+			xhigh "high"
+			max "high"
+		}
+		omit-reasoning-effort #true
+		supports-reasoning-effort #false
+		// Revisions also match vendor spellings such as `grok-4-3`.
+		revision ">=4.3 <4.20" {
+			omit-reasoning-effort #false
+			supports-reasoning-effort #true
+		}
+		// `grok-latest` follows the current flagship, which takes the dial.
+		// Globs lead with `*` to match vendor-prefixed ids (`x-ai/grok-3-mini`).
+		models "*grok-3-mini*" "*grok-4.20-multi-agent*" "*grok-latest" {
+			omit-reasoning-effort #false
+			supports-reasoning-effort #true
+		}
+		// 4.6, 4.7 and multi-agent serve xhigh natively.
+		revision ">=4.6 <4.20" {
+			reasoning-effort-map {
+				minimal "low"
+			}
+		}
+		models "*grok-4.20-multi-agent*" {
+			reasoning-effort-map {
+				minimal "low"
+			}
+		}
+		// residue: dial-less rows the revision range admits (reasoning-suffixed
+		// SKUs, grok-build, grok-code-fast, composer).
+		models "*reasoning" "*grok-build*" "*grok-code-fast*" "*composer*" {
+			omit-reasoning-effort #true
+			supports-reasoning-effort #false
+		}
+	}
 	// SuperGrok serves the >200K prompt tier at 2x the row's live list price
 	// on both the API and OAuth surfaces; the multiplier form tracks
 	// stencil.so price updates. Zero-cost subscription rows carry no tier.
@@ -49,13 +91,6 @@ class "xai" {
 		family "grok" {
 			models "grok-4.6*" "grok-4.7*" "grok-4.20-multi-agent*" {
 				thinking-efforts "minimal" "low" "medium" "high" "xhigh"
-			}
-		}
-	}
-	on "xai-oauth" {
-		family "grok" {
-			revision ">=0.1 <4.3" {
-				supports-reasoning-effort #false
 			}
 		}
 	}

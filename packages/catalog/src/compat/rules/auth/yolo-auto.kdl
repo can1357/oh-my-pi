@@ -1,5 +1,7 @@
 auth "yolo-auto" {
 	name "Yolo-Auto"
+	// Yolo-Auto shuts down its service on 2026-12-18.
+	disabled "Yolo-Auto shut down on 2026-12-18." from="2026-12-18T00:00:00Z"
 	login "api-key" {
 		// Yolo-Auto's `GET /v1/models` rejects missing or invalid bearer keys,
 		// so it serves as the model-agnostic identity check without token spend.

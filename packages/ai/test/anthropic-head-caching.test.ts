@@ -8,6 +8,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { claudeBillingHeaderPrefix } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -330,8 +331,11 @@ describe("anthropic head caching (general API-key path)", () => {
 
 		expect(cachedSystem(after)).toEqual([textSystem(after).length - 2]);
 		expect(cachedMessages(after)).toHaveLength(2);
+		// The billing block carries per-prompt attribution the API reads apart from the cached prefix.
 		const stable = (body: MessageCreateParams) =>
-			textSystem(body).flatMap(block => (block.text.startsWith("<memories>") ? [] : [block.text]));
+			textSystem(body).flatMap(block =>
+				block.text.startsWith("<memories>") || block.text.startsWith(claudeBillingHeaderPrefix) ? [] : [block.text],
+			);
 		expect(stable(after)).toEqual(stable(first.body));
 	});
 

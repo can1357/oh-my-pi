@@ -1,3 +1,5 @@
+import type { SessionForkTrigger } from "../../../session/session-entries";
+import type { ConversationNode } from "../../../session/conversation-tree";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
@@ -19,6 +21,14 @@ export interface SessionSelectorEntry {
 	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
+	/** What created this session from its parent; absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation. */
+	branchOf?: string;
+	/** One-line excerpt of the session's last prompt, when the listing read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the reply to that prompt, when it has one. */
+	lastReply?: string;
 }
 
 /**
@@ -31,6 +41,9 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 	sessions: T[];
 	complete?: Promise<T[]>;
 }
+
+/** Reads a fork family's conversation tree from its sessions' paths, root first (see `readFamilyTree`). */
+export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<ConversationNode | undefined>;
 
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;

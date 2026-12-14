@@ -16,7 +16,7 @@ describe("eval with a deleted session cwd", () => {
 	});
 
 	it("starts a fresh Python kernel from a fallback directory", async () => {
-		using tempDir = TempDir.createSync("@eval-deleted-cwd-fresh-");
+		using tempDir = TempDir.createSync("eval-deleted-cwd-fresh-");
 		const cwd = path.join(tempDir.path(), "worktree");
 		fs.mkdirSync(cwd);
 		fs.rmSync(cwd, { recursive: true });
@@ -34,7 +34,7 @@ describe("eval with a deleted session cwd", () => {
 	});
 
 	posixOnly("spawns hosted workers from an existing directory once the process cwd is deleted", async () => {
-		using tempDir = TempDir.createSync("@eval-deleted-cwd-worker-");
+		using tempDir = TempDir.createSync("eval-deleted-cwd-worker-");
 		const cwd = path.join(tempDir.path(), "worktree");
 		fs.mkdirSync(cwd);
 		const workerClient = path.resolve(import.meta.dir, "../../src/subprocess/worker-client.ts");

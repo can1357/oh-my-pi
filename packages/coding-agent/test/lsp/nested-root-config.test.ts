@@ -19,7 +19,7 @@ describe("nested project roots", () => {
 	});
 
 	async function project(): Promise<string> {
-		tempDir = TempDir.createSync("@omp-lsp-nested-root-");
+		tempDir = TempDir.createSync("omp-lsp-nested-root-");
 		const root = tempDir.path();
 		await Bun.write(path.join(root, ".omp", "lsp.json"), JSON.stringify({ servers: { "xyz-ls": SERVER } }));
 		await Bun.write(path.join(root, "apps", "web", "xyz.project"), "");
@@ -45,5 +45,25 @@ describe("nested project roots", () => {
 
 		expect(getServersForFile(config, loose)).toEqual([]);
 		expect(describeMissingServers(config, loose)).toContain("xyz-ls: no xyz.project");
+	});
+
+	test("finds the marker above a file outside the cwd but never runs that project's local binary", async () => {
+		tempDir = TempDir.createSync("omp-lsp-external-root-");
+		const root = tempDir.path();
+		const server = { command: "xyz-ls", fileTypes: [".xyz"], rootMarkers: ["pyproject.toml"] };
+		await Bun.write(
+			path.join(root, "session", ".omp", "lsp.json"),
+			JSON.stringify({ servers: { "xyz-ls": server } }),
+		);
+		await Bun.write(path.join(root, "a", "pyproject.toml"), "");
+		await Bun.write(path.join(root, "a", ".venv", "bin", "xyz-ls"), "");
+		const config = loadConfig(path.join(root, "session"));
+		const external = path.join(root, "a", "src", "main.xyz");
+		const loose = path.join(root, "loose", "main.xyz");
+
+		// The marker is found (the reason is the binary, not the marker), and the project's `.venv` is not used.
+		expect(getServersForFile(config, external)).toEqual([]);
+		expect(describeMissingServers(config, external)).toContain("xyz-ls: `xyz-ls` not found on PATH");
+		expect(describeMissingServers(config, loose)).toContain("xyz-ls: no pyproject.toml");
 	});
 });

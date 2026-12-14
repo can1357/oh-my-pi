@@ -135,6 +135,15 @@ describe("DOM scraper compatibility", () => {
 		expect(document.querySelector("svg title tspan")?.textContent).toBe("s");
 	});
 
+	test("keeps the case of camel-case SVG element names so serialized SVG still draws", () => {
+		const { document } = parseHTML(
+			'<svg><defs><lineargradient id="g"><stop offset="0"/></linearGradient><clipPath id="c"><rect/></clipPath></defs><rect fill="url(#g)"/></svg>',
+		);
+		expect(document.querySelector("svg")?.outerHTML).toBe(
+			'<svg><defs><linearGradient id="g"><stop offset="0"></stop></linearGradient><clipPath id="c"><rect></rect></clipPath></defs><rect fill="url(#g)"></rect></svg>',
+		);
+	});
+
 	test("supports every selector family used by consumers", () => {
 		const { document } = parseHTML(
 			'<main id="root"><article id="a" class="card featured" data-kind="news-item" title="alpha beta"><h2>A</h2><p class="body">One</p></article><article id="b" class="card" data-kind="blog"><h2>B</h2><p class="body muted">Two</p></article><aside id="c"></aside></main>',

@@ -3,16 +3,11 @@
  */
 import type { RelayRpcRequest } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { pastForeignFrames } from "../foreign-frames";
+import { attachTab, detachTab, sendToTab } from "./attachments";
 import { enqueueGroupOp, groupRelayTabs, isNonEmpty } from "./groups";
 import { relayOverlay } from "./overlay-host";
 import type { RelayLink } from "./relay";
-import {
-	allowAutomaticDownloads,
-	downloadForTab,
-	nameDownload,
-	relayInitiatedDetachTabs,
-	setDownloadNaming,
-} from "./relay-events";
+import { allowAutomaticDownloads, downloadForTab, nameDownload, setDownloadNaming } from "./relay-events";
 import { focusTab, navigateTab, removeTab, snapshot } from "./tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
@@ -20,18 +15,16 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 	switch (request.op) {
 		case "attach": {
 			const attach = () => chrome.debugger.attach({ tabId: request.tabId }, "1.3");
-			await (request.clearForeignFrames ? pastForeignFrames(request.tabId, attach) : attach());
+			await attachTab(
+				request.tabId,
+				origin,
+				request.clearForeignFrames ? () => pastForeignFrames(request.tabId, attach) : attach,
+			);
 			return {};
 		}
 		case "detach":
-			relayInitiatedDetachTabs.add(request.tabId);
-			try {
-				await chrome.debugger.detach({ tabId: request.tabId });
-				return {};
-			} catch (error) {
-				relayInitiatedDetachTabs.delete(request.tabId);
-				throw error;
-			}
+			await detachTab(request.tabId, origin);
+			return {};
 		case "send": {
 			const send = () =>
 				chrome.debugger.sendCommand(
@@ -39,7 +32,9 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 					request.method,
 					request.params,
 				);
-			return await (request.clearForeignFrames ? pastForeignFrames(request.tabId, send) : send());
+			const run = () => (request.clearForeignFrames ? pastForeignFrames(request.tabId, send) : send());
+			if (request.sessionId) return await run();
+			return await sendToTab(request.tabId, origin, request.method, request.params, run);
 		}
 		case "createTab": {
 			const tab = await chrome.tabs.create({ url: request.url, active: request.active ?? true });

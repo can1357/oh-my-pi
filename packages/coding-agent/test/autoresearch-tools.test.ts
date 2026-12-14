@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type ImageContent, type TextContent, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { type TextContent, type UserContentBlock, validateToolArguments } from "@oh-my-pi/pi-ai";
 import { createSessionRuntime } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
 import { closeAllAutoresearchStorages, openAutoresearchStorage } from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
 import { createInitExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/init-experiment";
@@ -15,7 +15,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
-function text(content: Array<TextContent | ImageContent>): string {
+function text(content: ReadonlyArray<UserContentBlock>): string {
 	const block = content.find((c): c is TextContent => c.type === "text");
 	if (!block) throw new Error("expected a text tool content block");
 	return block.text;
@@ -28,14 +28,14 @@ let templateBranchRepo: TempDir;
 let dbOverride: TempDir;
 
 beforeAll(async () => {
-	templateRepo = TempDir.createSync("@pi-autoresearch-template-");
+	templateRepo = TempDir.createSync("pi-autoresearch-template-");
 	await Bun.write(path.join(templateRepo.path(), "README.md"), "# baseline\n");
 	// maintenance.auto/gc.auto off: a background `git maintenance run --auto` lock would race the copies.
 	await $`git init --initial-branch=main && git config core.autocrlf false && git config core.fsmonitor false && git config maintenance.auto false && git config gc.auto 0 && git config user.email tester@example.com && git config user.name Tester && git add -A && git commit -m baseline`
 		.cwd(templateRepo.path())
 		.quiet();
 	// Harness committed and already on an `autoresearch/*` branch: log_experiment's on-branch baseline.
-	templateBranchRepo = TempDir.createSync("@pi-autoresearch-template-branch-");
+	templateBranchRepo = TempDir.createSync("pi-autoresearch-template-branch-");
 	fs.cpSync(templateRepo.path(), templateBranchRepo.path(), { recursive: true });
 	await Bun.write(path.join(templateBranchRepo.path(), "autoresearch.sh"), "#!/usr/bin/env bash\necho METRIC m=1\n");
 	await $`git add -A && git commit -m harness && git checkout -b autoresearch/base`
@@ -51,7 +51,7 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-	dbOverride = TempDir.createSync("@pi-autoresearch-db-");
+	dbOverride = TempDir.createSync("pi-autoresearch-db-");
 	process.env.OMP_AUTORESEARCH_DB_DIR = dbOverride.path();
 });
 
@@ -64,7 +64,7 @@ afterEach(async () => {
 
 /** An independent copy of a template repo; `harness` writes `autoresearch.sh` with that body. */
 async function repo(template: "main" | "branch", harness?: string): Promise<string> {
-	const dir = TempDir.createSync("@pi-autoresearch-tools-").path();
+	const dir = TempDir.createSync("pi-autoresearch-tools-").path();
 	fs.cpSync((template === "main" ? templateRepo : templateBranchRepo).path(), dir, { recursive: true });
 	if (harness !== undefined) await Bun.write(path.join(dir, "autoresearch.sh"), `#!/usr/bin/env bash\n${harness}\n`);
 	return dir;

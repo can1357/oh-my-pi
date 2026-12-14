@@ -1,0 +1,19 @@
+// Provider-wire compat for the "tensorrt-llm" serving engine (NVIDIA
+// `trtllm-serve`). Rules-only: custom providers select it with models.yml
+// `type: tensorrt-llm`.
+
+provider "tensorrt-llm" {
+	endpoint-type "engine" {
+		alias "trtllm" "trtllm-serve"
+		detect owned-by="tensorrt_llm"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// trtllm-serve maps top-level `reasoning_effort` (minimal…max, none) into
+		// the chat-template kwargs itself. Its request schema forbids unknown
+		// top-level fields and may reject unknown template kwargs, so only the
+		// top-level effort is sent; "none" turns thinking off.
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+	}
+}

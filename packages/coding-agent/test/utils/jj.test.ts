@@ -10,7 +10,7 @@ afterEach(async () => {
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
 function tempDir(): string {
-	const dir = TempDir.createSync("@omp-jj-");
+	const dir = TempDir.createSync("omp-jj-");
 	dirs.push(dir);
 	return dir.path();
 }

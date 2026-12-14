@@ -1,5 +1,6 @@
 /**
- * Chrome's preference authenticator plumbing: the shipped HMAC seed, the per-machine device id, and OSCrypt.
+ * Chrome's preference authenticator plumbing: the shipped HMAC seed and OSCrypt's input; the per-machine device id
+ * comes from `chromiumDeviceId` in `@oh-my-pi/pi-natives`.
  *
  * A tracked preference's authenticator is `HMAC-SHA256(seed, deviceId + prefPath + chromiumJson(value))`
  * (`services/preferences/tracked/pref_hash_calculator.cc`). The seed is a 64-byte binary resource
@@ -28,22 +29,6 @@ export interface AuthenticatorSample {
 	/** Value the authenticator covers; undefined for a preference that is absent (hashed as an empty string). */
 	value?: JsonValue;
 	mac: string;
-}
-
-/**
- * Chrome's machine id: the IOPlatformUUID on macOS, the registry MachineGuid on Windows, empty elsewhere
- * (`services/preferences/tracked/device_id_mac.cc`, `device_id_stub.cc`).
- */
-export async function deviceId(platform: NodeJS.Platform = process.platform): Promise<string> {
-	if (platform === "darwin") {
-		const result = await Bun.$`ioreg -rd1 -c IOPlatformExpertDevice`.quiet().nothrow();
-		return /"IOPlatformUUID" = "([^"]+)"/.exec(result.stdout.toString())?.[1] ?? "";
-	}
-	if (platform === "win32") {
-		const result = await Bun.$`reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid`.quiet().nothrow();
-		return /MachineGuid\s+REG_\w+\s+(\S+)/.exec(result.stdout.toString())?.[1] ?? "";
-	}
-	return "";
 }
 
 /** HMAC-SHA256 authenticator as Chrome stores it (uppercase hex). */

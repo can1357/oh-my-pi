@@ -31,7 +31,7 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "../path-utils";
-import { searchApprovalCacheTargets } from "../search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
 import { toolResult } from "../tool-result";
 import { type CascadeResult, runCascade } from "./cascade";
@@ -83,6 +83,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { query?: unknown; path?: unknown } | null | undefined;
+		const root = typeof a?.path === "string" ? [a.path] : [];
+		return searchApprovalDetails(this.session.cwd, root, { label: "Query", value: a?.query });
 	};
 	readonly loadMode = "essential";
 	readonly label = "Find";
@@ -155,6 +160,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				includeHidden: false,
 				signal,
 				deadline,
+				deadlineAt: started + timeoutMs,
 				threshold: cfgFindHitThreshold.get(this.session.settings),
 				onProgress: message => {
 					// Keep the phase the deadline interrupted; the cascade still reads files after it.

@@ -322,6 +322,64 @@ describe("code frame", () => {
 });
 
 describe("hyperlinks", () => {
+	it("keeps an OSC 8 target opaque to Markdown autolinks", () => {
+		const target = "file:///home/user@host.example/.omp/agent/skills/typescript/SKILL.md";
+		const rows = render(`see \x1b]8;;${target}\x07❯ typescript\x1b]8;;\x07 for example`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["see ❯ typescript for example"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("❯ typescript");
+	});
+
+	it("keeps delimiters inside an OSC 8 target from closing surrounding Markdown", () => {
+		const target = "file:///home/user/my_skills/a*b/c[1]/SKILL.md";
+		const rows = render(`*before \x1b]8;;${target}\x07chip\x1b]8;;\x07 after*`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["before chip after"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("chip");
+	});
+
+	it("keeps a strike open across a chip whose OSC 8 target holds `~~`", () => {
+		const target = "file:///home/proj~~old/SKILL.md";
+		const rows = render(`~~before \x1b]8;;${target}\x07chip\x1b]8;;\x07 after~~`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["before chip after"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("chip");
+	});
+
+	it("keeps pre-painted SGR styling across escaped text and trims space after <br> before SGR", () => {
+		const styled = render(`one<br>\x1b[38;2;255;0;0m   a\\_b\x1b[39m two`, 80, { textStyle: "userMessageText" });
+		expect(plainRows(styled)).toEqual(["one", "a_b two"]);
+		const row = cellGrid(styled)[1]!;
+		const aCell = row[0]!;
+		const underscoreCell = row[1]!;
+		const twoCell = row[4]!;
+		expect(underscoreCell.fg).toBe(aCell.fg);
+		expect(aCell.fg).not.toBe(twoCell.fg);
+	});
+
+	it("re-opens a pre-painted foreground after a nested style", () => {
+		const rows = render(`\x1b[31mred **bold** red\x1b[39m`, 80, { textStyle: "userMessageText" });
+		const cells = cellGrid(rows)[0]!;
+		expect(cells.slice(9, 12).map(cell => cell.fg)).toEqual(["p1", "p1", "p1"]);
+		expect(cells[4]!.bold).toBe(true);
+	});
+
+	it("keeps a pre-painted foreground on inline math inside it", () => {
+		const rows = render(`\x1b[31mred $\\alpha$ red\x1b[39m`, 80, { textStyle: "userMessageText" });
+		const cells = cellGrid(rows)[0]!;
+		const alpha = cells.find(cell => cell.ch === "α")!;
+		expect(alpha.fg).toBe(cells[0]!.fg);
+	});
+
 	it("links every wrapped fragment of a URL in code only when hyperlinks are on", () => {
 		const url =
 			"https://example.com/very/long/path/segment-one/segment-two/segment-three/segment-four?query=value&another=value";

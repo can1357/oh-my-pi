@@ -1,0 +1,33 @@
+// Snapcompact frame variant residue. Lineage rules live in classes/*.kdl;
+// readers without one take their wire API's default in `@oh-my-pi/snapcompact`
+// (Claude's `11on16-bw` on Anthropic Messages and Bedrock, `8on22-bw` elsewhere).
+
+// residue: rows the taxonomy leaves unclassified, whose names state a Kimi or
+// GLM lineage (or, for DeepClaude, a Claude answerer): they keep that
+// lineage's variant rather than their wire's default.
+provider "amazon-bedrock" {
+	models "*kimi-*" {
+		snapcompact-variant "8on22-bw"
+	}
+	models "*zai.glm-*" {
+		snapcompact-variant "8on16-bw"
+	}
+}
+provider "umans" {
+	models "umans-glm-*" {
+		snapcompact-variant "8on16-bw"
+	}
+}
+provider "venice" {
+	models token="glm" {
+		snapcompact-variant "8on16-bw"
+	}
+}
+provider "nanogpt" {
+	models "orca/orcacyber-glm-*" {
+		snapcompact-variant "8on16-bw"
+	}
+	models "deepclaude" {
+		snapcompact-variant "11on16-bw"
+	}
+}

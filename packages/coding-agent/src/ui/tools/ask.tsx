@@ -1,14 +1,16 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * `ask`: an HTML form the model asks the user with. While it waits, the ask
+ * `ask`: an HTML form the model asks the user with. While the model writes it,
+ * the call shows the form as it streams in, unanswerable; once it runs, the ask
  * panel over the composer owns the questions (the transcript shows nothing);
  * the result lists each question over its answer (passwords masked), the
- * notes on selected options, and a notice when the deadline answered.
+ * notes on chosen options and cards, and a notice when the deadline answered.
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */
 import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import {
 	cardQuestion,
@@ -17,8 +19,17 @@ import {
 	formContext,
 	type OptionNote,
 } from "../../tools/html-form/data";
-import { type HtmlForm, parseHtmlForm } from "../../tools/html-form/parse";
-import type { ToolHead, ToolPresenter, ToolView } from "./contract";
+import {
+	type FormBlock,
+	type FormField,
+	type HtmlForm,
+	parseHtmlForm,
+	type SwipeCard,
+	type TextField,
+} from "../../tools/html-form/parse";
+import { Block, tspSpans } from "../forms/html-form/html-form";
+import { fenced } from "../transcript/figures/svg-figure";
+import type { ToolHead, ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 import { NoteText } from "./run";
@@ -51,6 +62,10 @@ export interface AskTerm {
 	readonly fallback?: string;
 	readonly answers?: readonly AskTermAnswer[];
 	readonly timedOut?: boolean;
+	/** The form as streamed so far, drawn until the call runs. */
+	readonly draft?: HtmlForm;
+	/** The args still stream in. */
+	readonly spinning?: boolean;
 }
 
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
@@ -65,10 +80,18 @@ function oneLine(value: string): string {
 	return clean(value).replace(/\s+/g, " ").trim();
 }
 
-function argsForm(args: AskArgs | undefined): HtmlForm | undefined {
+/** `html` up to its last whole tag: a tag or entity still streaming in would read as text. */
+function streamedHtml(html: string): string {
+	const open = html.lastIndexOf("<");
+	const whole = open > html.lastIndexOf(">") ? html.slice(0, open) : html;
+	return whole.replace(/&#?\w*$/, "");
+}
+
+/** The form of `args`; before the args complete, only its whole tags. */
+function argsForm(args: AskArgs | undefined, state?: ToolViewState): HtmlForm | undefined {
 	const html = args?.html;
 	if (typeof html !== "string" || html.trim() === "") return undefined;
-	return parseHtmlForm(html);
+	return parseHtmlForm(state && !state.argsComplete ? streamedHtml(html) : html);
 }
 
 function passwordNames(form: HtmlForm | undefined): Set<string> {
@@ -98,15 +121,15 @@ function detailsNotes(details: AskDetails | undefined): OptionNote[] {
 	const notes: OptionNote[] = [];
 	for (const entry of raw) {
 		if (!isRecord(entry)) continue;
-		const { name, question, option, value, text } = entry;
+		// The transcript shows a note under its answer by label; the submitted value plays no part.
+		const { name, question, option, text } = entry;
 		if (
 			typeof name === "string" &&
 			typeof question === "string" &&
 			typeof option === "string" &&
-			typeof value === "string" &&
 			typeof text === "string"
 		)
-			notes.push({ name, question, option, value, text });
+			notes.push({ name, question, option, text });
 	}
 	return notes;
 }
@@ -135,6 +158,99 @@ function namedQuestions(form: HtmlForm | undefined): string[] {
 		...form.fields.flatMap(field => (field.name ? [questions.get(field) ?? field.name] : [])),
 		...form.cards.flatMap(card => (card.name ? [cardQuestion(card)] : [])),
 	];
+}
+
+/** A draft text field's answer well: its preset value (passwords masked), else its placeholder. */
+function DraftWell(props: { readonly field: TextField }): JSXNode {
+	const { field } = props;
+	const spans = field.value
+		? [{ s: "muted", t: field.type === "password" ? "•".repeat([...field.value].length) : flattenLine(field.value) }]
+		: [{ s: "dim", t: field.placeholder || "type your answer" }];
+	return <text key="well" role="omp.ask.fold.well" lines={1} truncate="end" spans={spans} />;
+}
+
+/** A draft field: its label over its options (preselected ones marked) or its answer well. */
+function DraftField(props: { readonly field: FormField; readonly nodeKey: string }): JSXNode {
+	const { field } = props;
+	const label = tspSpans(field.label);
+	if (label.length > 0 && field.required) label.push({ s: "error", t: " *" });
+	const role = field.kind === "choice" && field.multi ? "omp.ask.check" : "omp.ask.option";
+	return (
+		<col key={props.nodeKey} role="omp.ask.field" gap="xs">
+			{label.length > 0 ? <text key="label" role="omp.ask.label" wrap="word" spans={label} /> : null}
+			{field.kind === "text" ? (
+				<DraftWell field={field} />
+			) : (
+				<list key="options" role="omp.ask.options">
+					{field.options.map((option, i) => (
+						<item
+							key={`o${i}`}
+							role={role}
+							label={tspSpans(option.label)}
+							{...(option.disabled ? { disabled: true } : {})}
+							{...(option.checked && field.multi ? { icon: "check" } : {})}
+							{...(option.checked ? { tone: "accent" } : {})}
+						/>
+					))}
+					{field.other ? <item key="other" role={role} label={[{ t: "Other…" }]} /> : null}
+				</list>
+			)}
+		</col>
+	);
+}
+
+/**
+ * A draft content block. An `<svg>` is a fence Tern draws as it grows (the parser closes what is still open, so
+ * each update is a whole picture); the rest draw as the panel draws them, an `<img>` as its stand-in.
+ */
+function DraftBlock(props: { readonly block: FormBlock; readonly nodeKey: string }): JSXNode {
+	const { block, nodeKey } = props;
+	if (block.kind === "svg") return <md key={nodeKey} role="omp.ask.figure" text={fenced("svg", block.markup)} />;
+	return Block({ nodeKey, block, maxLines: 0 });
+}
+
+/** A draft deck card: its content over its swipe directions. */
+function DraftCard(props: { readonly card: SwipeCard; readonly nodeKey: string }): JSXNode {
+	const { card, nodeKey } = props;
+	return (
+		<col key={nodeKey} role="omp.ask.field" gap="xs">
+			{card.blocks.map((block, at) => DraftBlock({ block, nodeKey: `${nodeKey}.${at}` }))}
+			<text
+				key="swipe"
+				role="omp.ask.text"
+				spans={[
+					{ s: "error", t: `← ${card.no}` },
+					{ s: "muted", t: "   " },
+					{ s: "success", t: `${card.yes} →` },
+				]}
+			/>
+		</col>
+	);
+}
+
+/**
+ * The form as it streams in: its sections in order (legends, content, fields) and its deck's cards. Nothing is
+ * answerable; the ask panel takes over once the call runs.
+ */
+function DraftForm(props: { readonly form: HtmlForm }): JSXNode {
+	const { form } = props;
+	return (
+		<col gap="md">
+			{form.sections.map((section, s) => (
+				<col key={`s${s}`} gap="sm">
+					{section.title.length > 0 ? (
+						<text key="legend" role="omp.ask.legend" wrap="word" spans={tspSpans(section.title)} />
+					) : null}
+					{section.blocks.map((block, at) =>
+						block.kind === "field"
+							? DraftField({ field: block.field, nodeKey: `q${form.fields.indexOf(block.field)}` })
+							: DraftBlock({ block, nodeKey: `c${s}.${at}` }),
+					)}
+				</col>
+			))}
+			{form.cards.map((card, k) => DraftCard({ card, nodeKey: `k${k}` }))}
+		</col>
+	);
 }
 
 function AnswerSection(props: {
@@ -170,16 +286,26 @@ function AnswerSection(props: {
 
 export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 	merge: true,
-	call(args): ToolView {
-		const form = argsForm(args);
+	streamsBody: true,
+	call(args, state): ToolView {
+		const form = argsForm(args, state);
 		const questions = namedQuestions(form);
+		const head =
+			deckHead(form) ??
+			askHead(questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined);
+		if (state.executionStarted)
+			return {
+				head,
+				inline: true,
+				body: <text spans={[{ t: "Waiting for your answer…", s: "muted" }]} />,
+				term: { look: "ask" } satisfies AskTerm,
+			};
+		const drawn = form && (form.sections.length > 0 || form.cards.length > 0) ? form : undefined;
 		return {
-			head:
-				deckHead(form) ??
-				askHead(questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined),
+			head,
 			inline: true,
-			body: <text spans={[{ t: "Waiting for your answer…", s: "muted" }]} />,
-			term: { look: "ask" } satisfies AskTerm,
+			...(drawn ? { body: <DraftForm form={drawn} /> } : {}),
+			term: { look: "ask", ...(drawn ? { draft: drawn } : {}), spinning: !state.argsComplete } satisfies AskTerm,
 		};
 	},
 	result(result, _state, args): ToolView {

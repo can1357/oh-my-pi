@@ -101,7 +101,7 @@ describe("JSON selectors over SSH resources", () => {
 			bytes: new TextEncoder().encode('{"ok":'),
 			truncated: false,
 		});
-		await using scratch = await TempDir.create("@omp-json-error-test-");
+		await using scratch = await TempDir.create("omp-json-error-test-");
 		vi.spyOn(TempDir, "create").mockResolvedValue(scratch);
 		await expect(tool.execute("ssh-invalid-json", { path: "ssh://HOST/tmp/a.json?q=." })).rejects.toThrow(
 			/Failed to execute JSON query: jq: parse error:/,

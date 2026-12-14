@@ -11,7 +11,7 @@ const BIG = 600_000;
 
 /** Persist one assistant entry and return the message as it would be re-read from the JSONL line. */
 function persist(content: AssistantMessage["content"], providerPayload?: ProviderPayload): AssistantMessage {
-	using tempDir = TempDir.createSync("@pi-session-reasoning-");
+	using tempDir = TempDir.createSync("pi-session-reasoning-");
 	const entry: SessionMessageEntry = {
 		type: "message",
 		id: "entry-1",

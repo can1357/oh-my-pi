@@ -9,7 +9,6 @@ import { getBundledAgent } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
 import { parseEffort } from "../thinking/levels";
 import {
-	MODEL_MENTION_RE,
 	MODEL_MENTION_TAG_RE,
 	mentionDispatchSelector,
 	type ModelMention,
@@ -17,9 +16,7 @@ import {
 	type ModelMentionModifiers,
 	modelMentionDisplayName,
 	modelMentionName,
-	modelMentionTag,
 	parseModelMentionModifier,
-	resolveModelMentionToken,
 	withMentionModifiers,
 } from "./model-mention-syntax";
 import type { SessionEntry } from "./session-entries";
@@ -155,27 +152,23 @@ export class ModelMentionRegistry {
 		return undefined;
 	}
 
-	/** Register user-tagged models and replace their tokens with persisted agent tags. */
-	expandMentions(text: string): string {
-		if (!text.includes("^")) return text;
-		return text.replace(MODEL_MENTION_RE, (token, delimiter: string, selector: string) => {
-			const match = resolveModelMentionToken(
-				selector,
-				candidate => this.#bySelector.get(candidate) ?? this.resolve(candidate),
-			);
-			if (!match) return token;
-			let mention = this.#bySelector.get(match.value.selector);
-			if (!mention) {
-				let next = 1;
-				while (this.#agents.has(`m${next}`)) next++;
-				mention = { agent: `m${next}`, ...match.value };
-				this.#host.sessionManager.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, mention);
-				this.#mentions.push(mention);
-				this.#bySelector.set(mention.selector, mention);
-				this.#agents.add(mention.agent);
-			}
-			return `${delimiter}${modelMentionTag(mention)}${match.suffix}`;
-		});
+	/** Authorize a model selector explicitly introduced by the user. */
+	register(selector: string): ModelMention | undefined {
+		const match = this.#bySelector.get(selector) ?? this.resolve(selector);
+		return match && this.#registerResolved(match);
+	}
+
+	#registerResolved(match: ResolvedModelMention): ModelMention {
+		const existing = this.#bySelector.get(match.selector);
+		if (existing) return existing;
+		let next = 1;
+		while (this.#agents.has(`m${next}`)) next++;
+		const mention = { agent: `m${next}`, ...match };
+		this.#host.sessionManager.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, mention);
+		this.#mentions.push(mention);
+		this.#bySelector.set(mention.selector, mention);
+		this.#agents.add(mention.agent);
+		return mention;
 	}
 
 	/** Expose inherited and session-tagged models as general-purpose task agents. */

@@ -17,7 +17,6 @@
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
  */
-import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -90,9 +89,11 @@ export function buildResumeArgv(
 	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
+		// `--restore <file>` goes directly after the base command so trust rules can match
+		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
+		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
 			launchArgs,
-			sessionFile ? path.resolve(sessionFile) : undefined,
 			{
 				"--cwd": true,
 				...(activeProfile ? { "--profile": true } : undefined),
@@ -113,7 +114,7 @@ function isValidProgram(arg0: string): boolean {
 }
 
 function signBody(body: string, token: string): string {
-	const mac = crypto.createHash("sha256").update(`${body}:${token}`).digest("hex");
+	const mac = Bun.SHA256.hash(`${body}:${token}`, "hex");
 	return `${OSC_7577}${body}:mac=${mac}${ST}`;
 }
 

@@ -4,48 +4,57 @@
  * trace.
  */
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
-import { MARKER, norm, pairKey } from "./lines";
+import { MARKER, norm, pairKey, WITNESS_CHARS } from "./lines";
 import type { SourcePeak } from "./view";
 import type { Seen } from "./state";
-
-/** Lines inside runs of already-seen lines ({@link witnessedRuns}), and the first line of each run. */
-export interface Witnessed {
-	mask: boolean[];
-	/** Back to back runs are two passages of the context: each collapses to a marker of its own. */
-	starts: boolean[];
-}
 
 /**
  * Runs of ≥ `run` already-seen lines in the order the context holds them: each line came right after the one before
  * it in one text there (short lines inside a run count only so), and a run starts and ends on a seen line. A line
  * dropped, moved or changed between two passages splits them. A line `keep` marks never counts as seen and ends any
- * run it is in.
+ * run it is in. Neighbouring qualified runs share a marker, including an isolated brace or short block opener
+ * between them; novel text such as a changed status stays visible.
  */
-export function witnessedRuns(lines: readonly string[], seen: Seen, run: number, keep?: readonly boolean[]): Witnessed {
-	const mask = Array.from({ length: lines.length }, () => false);
-	const starts = Array.from({ length: lines.length }, () => false);
+export function witnessedRuns(
+	lines: readonly string[],
+	context: Seen,
+	provisional: Seen,
+	run: number,
+	keep?: readonly boolean[],
+): boolean[] {
+	const mask = Array.from<boolean>({ length: lines.length }).fill(false);
+	if (!context.lines.size && !provisional.lines.size) return mask;
 	const keys = lines.map(norm);
 	const open = (i: number) => !keep?.[i] && !MARKER.test(lines[i]);
 	for (let i = 0; i < lines.length;) {
-		if (!open(i) || !seen.lines.has(keys[i])) {
+		if (!open(i) || (!context.lines.has(keys[i]) && !provisional.lines.has(keys[i]))) {
 			i++;
 			continue;
 		}
 		let last = i;
 		let count = 1;
 		// A pair names two lines of the context, so a line it reaches is seen or short.
-		for (let j = i + 1; j < lines.length && open(j) && seen.pairs.has(pairKey(keys[j - 1], keys[j])); j++) {
-			if (!seen.lines.has(keys[j])) continue;
+		for (let j = i + 1; j < lines.length && open(j); j++) {
+			const pair = pairKey(keys[j - 1], keys[j]);
+			if (!context.pairs.has(pair) && !provisional.pairs.has(pair)) break;
+			if (!context.lines.has(keys[j]) && !provisional.lines.has(keys[j])) continue;
 			count++;
 			last = j;
 		}
 		if (count >= run) {
+			const gap = keys[i - 1];
+			if (
+				mask[i - 2] &&
+				open(i - 1) &&
+				(BARE.test(gap) || (gap.length < WITNESS_CHARS && (!gap || gap.endsWith("{"))))
+			) {
+				mask[i - 1] = true;
+			}
 			mask.fill(true, i, last + 1);
-			starts[i] = true;
 		}
 		i = last + 1;
 	}
-	return { mask, starts };
+	return mask;
 }
 
 /** Knobs of the valve window ({@link frameLines}). */

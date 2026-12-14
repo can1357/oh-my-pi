@@ -163,17 +163,14 @@ async fn envrc_stdlib_builds_the_exported_environment() {
 /// and its exit status; nothing loads into the calling shell.
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_runs_the_command_in_the_shell_with_the_loaded_environment() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let project = Project::new();
 	project.write("tree/proj/.envrc", "export FOO=from-envrc\nPATH_add bin\n");
 	std::fs::create_dir_all(project.root.join("tree/proj/bin")).expect("bin");
-	project.write("tree/proj/bin/tool", "#!/bin/sh\necho tool-ran \"$@\"\n");
-	std::fs::set_permissions(
-		project.root.join("tree/proj/bin/tool"),
-		std::fs::Permissions::from_mode(0o755),
-	)
-	.expect("make tool executable");
+	crate::testkit::program::write(
+		&project.root.join("tree/proj/bin/tool"),
+		"#!/bin/sh\necho tool-ran \"$@\"\n",
+		0o755,
+	);
 
 	let (status, output) = project
 		.run(

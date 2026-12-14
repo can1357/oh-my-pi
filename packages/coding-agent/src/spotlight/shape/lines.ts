@@ -4,7 +4,7 @@
  */
 
 /** A line of earlier shaping (fold, gap, dump marker, note): cheap and says what is where, so never hidden or collapsed. */
-export const MARKER = /^\s*(?:… \[|…\[|\[(?:display only|exit code|outline|cut|uniform)|\(\d+ rows\))/;
+export const MARKER = /^\s*(?:↺ :\d+-\d+\b|… \[|…\[|\[(?:display only|exit code|outline|cut|uniform)|\(\d+ rows\))/;
 
 /** Lines shorter than this (normalised) are too generic to count as already seen, or as hidden by a cut. */
 export const WITNESS_CHARS = 12;
@@ -47,6 +47,7 @@ export function identifiers(text: string): string[] {
 }
 
 /** Leading whitespace of the first non-blank line of `lines` ("" when all are blank). */
-export function indentOfFirst(lines: readonly string[]): string {
-	return /^\s*/.exec(lines.find(l => l.trim()) ?? "")?.[0] ?? "";
+export function indentOfFirst(lines: readonly string[], from = 0, to = lines.length): string {
+	for (let i = from; i < to; i++) if (lines[i].trim()) return /^\s*/.exec(lines[i])?.[0] ?? "";
+	return "";
 }
