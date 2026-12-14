@@ -163,7 +163,7 @@ function collapseSegment(segment: string): string {
  * Extended-length prefixes (`\\?\`, `\\?\UNC\`) are normalized first so the UNC server and share survive collapsing.
  * `\\` is a separator only in a Windows-shaped path (drive letter, UNC root, or `style: "windows"`); on POSIX it is an ordinary filename character.
  * `style` overrides the flavor inferred from `text`; pass it for prefix-stripped Windows paths so they keep their separator after collapsing.
- * POSIX style never treats `x:` as a drive, so `a:project` stays one component.
+ * POSIX style never treats `x:` as a drive or `\\` as a root, so `a:project` and `\\leaf` stay one component.
  * Separators render as `\\` for Windows-shaped paths and `/` otherwise.
  */
 export function collapsePathSegments(text: string, style?: "windows" | "posix"): string {
@@ -172,7 +172,7 @@ export function collapsePathSegments(text: string, style?: "windows" | "posix"):
 	const drive = style === "posix" || unc ? undefined : /^[A-Za-z]:(?=[\\/]|$)/.exec(source)?.[0];
 	const windows = style ? style === "windows" : unc !== undefined || drive !== undefined;
 	const separator = windows ? "\\" : "/";
-	const rooted = source.startsWith("/") || source.startsWith("\\");
+	const rooted = source.startsWith("/") || (windows && source.startsWith("\\"));
 	const anchored = unc ?? drive;
 	const prefix = unc ? `${unc}${separator}` : drive ? `${drive}${separator}` : rooted ? separator : "";
 	const body = source

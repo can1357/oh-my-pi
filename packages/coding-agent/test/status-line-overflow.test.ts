@@ -159,6 +159,15 @@ describe("status line segments under pressure", () => {
 		expect(pathText("/home/user/repos/a:project/sub")).toBe("a/sub");
 	});
 
+	it("collapseDirs keeps a leading backslash in a POSIX leaf name", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/home/user/repos/\\leaf")).toBe("\\leaf");
+	});
+
 	it("collapseDirs keeps whole graphemes when a component starts with a non-BMP character", () => {
 		const pathText = (cwd: string) =>
 			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
