@@ -237,6 +237,22 @@ function enforceResponsesDeploymentPolicy(
 		params.store = false;
 		delete params.previous_response_id;
 		delete params.conversation;
+		const input = params.input;
+		if (
+			(Array.isArray(input) &&
+				(input as { type?: string }[]).some(
+					item =>
+						item !== null &&
+						typeof item === "object" &&
+						(item.type === "compaction" ||
+							item.type === "compaction_summary" ||
+							item.type === "compaction_trigger"),
+				)) ||
+			(Array.isArray(params.context_management) &&
+				params.context_management.some(item => item?.type === "compaction"))
+		) {
+			throw new AIError.ConfigurationError("Native compaction is not supported with restricted bearer credentials");
+		}
 	}
 	if (policy.responsesBearerBaseUrl !== undefined && policy.omitMaxOutputTokens === true) {
 		delete params.max_output_tokens;
@@ -852,6 +868,16 @@ const streamOpenAIResponsesOnce = (
 				headers.Authorization = `Bearer ${apiKey}`;
 			}
 			const requestUrl = `${resolvedBaseUrl}/responses`;
+			const restrictedFetch: NonNullable<StreamOptions["fetch"]> = (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+				if (bearerBaseUrl && (url !== `${bearerBaseUrl}/responses` || method.toUpperCase() !== "POST")) {
+					throw new AIError.ConfigurationError(
+						"Restricted bearer credentials require a POST to the Responses endpoint",
+					);
+				}
+				return (options?.fetch ?? fetch)(input, bearerBaseUrl ? { ...init, redirect: "error" } : init);
+			};
 			let transportSessions = providerSessionState?.transports;
 			if (deployment.supportsWebsockets === false) {
 				attemptContext.mode = "sse";
@@ -1066,12 +1092,7 @@ const streamOpenAIResponsesOnce = (
 						signal: requestSignal,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(
-								bearerBaseUrl
-									? (input, init) => (options?.fetch ?? fetch)(input, { ...init, redirect: "error" })
-									: (options?.fetch ?? fetch),
-								model,
-							),
+							wrapFetchForRequestCompression(restrictedFetch, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1363,6 +1384,8 @@ const streamOpenAIResponsesOnce = (
 					// Gate on the cheap flags first so ordinary non-OpenRouter
 					// completions never run the output scans below.
 					if (
+						deployment.responsesStatelessOnly !== true &&
+						bearerBaseUrl === undefined &&
 						model.compat.isOpenRouterHost &&
 						output.stopReason === "stop" &&
 						!output.stopDetails &&
@@ -1388,7 +1411,7 @@ const streamOpenAIResponsesOnce = (
 								responseId: output.responseId,
 								outputTokens: output.usage.output,
 								reasoningTokens: output.usage.reasoningTokens,
-								fetch: options?.fetch,
+								fetch: restrictedFetch,
 								signal: requestSignal,
 							});
 							if (abortTracker.wasCallerAbort()) throw new AIError.AbortError();
@@ -1414,6 +1437,7 @@ const streamOpenAIResponsesOnce = (
 					const resumeId = output.responseId;
 					if (
 						!useWebSocket &&
+						deployment.responsesStatelessOnly !== true &&
 						resumeId !== undefined &&
 						canResumeOpenAIResponsesResultAfterDrop({
 							responseId: resumeId,
@@ -1428,7 +1452,7 @@ const streamOpenAIResponsesOnce = (
 					) {
 						const resumedResponse = await pollOpenAIResponsesResultForCompletion({
 							fetchImpl: wrapFetchForCopilotFallback(
-								options?.fetch,
+								restrictedFetch,
 								model.provider === "github-copilot",
 								resolveCopilotRequestIdentity(options?.headers),
 								copilotCacheKey,

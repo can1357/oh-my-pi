@@ -6,6 +6,7 @@ import { withOAuthAccess } from "../src/auth-retry";
 import type { OAuthSignOutResult } from "../src/auth/types";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { ProviderHttpError } from "../src/error";
+import { withChatGPTAccountMutation } from "../src/registry/oauth/openai-chatgpt-state";
 import type { FetchImpl } from "../src/types";
 import { diskAuthFixture } from "./helpers/uai1";
 import { fixtureJwk, signedToken } from "./registry/oauth/chatgpt-signing-fixture";
@@ -94,10 +95,17 @@ type OpenAIMock = {
 	setNonce(value: string | null): void;
 };
 
-async function signIn(auth: AuthStorage, openAI: OpenAIMock, client: string, selection = "1"): Promise<URL> {
+async function signIn(
+	auth: AuthStorage,
+	openAI: OpenAIMock,
+	client: string,
+	selection = "1",
+	signal?: AbortSignal,
+): Promise<URL> {
 	let authorization: URL | undefined;
 	let browser: Promise<Response> | undefined;
 	const identity = await auth.oauth.login(provider, {
+		signal,
 		fetch: openAI.fetch,
 		onPrompt: async () => selection,
 		onAuth(info) {
@@ -130,9 +138,87 @@ it("does not advertise subscription OAuth when an explicit provider key prevents
 	const { auth } = fixture;
 	await signIn(auth, mockOpenAI(), "oaiapp_first");
 	expect(auth.keys.source(provider)).toEqual({ kind: "oauth", concrete: true });
+	const id = auth.oauth.accounts(provider)[0]!.credentialId;
 	auth.keys.setConfig(provider, "configured-key");
 	expect(auth.keys.source(provider)).toBeUndefined();
 	await expect(auth.keys.get(provider)).rejects.toThrow("models.yml configures an apiKey");
+	expect(await auth.oauth.access(provider, undefined, { forceRefresh: true })).toBeUndefined();
+	expect(await auth.oauth.accessAll(provider, { forceRefresh: true })).toEqual([]);
+	expect(await auth.oauth.accessById(provider, id, { forceRefresh: true })).toBeUndefined();
+	expect(await auth.keys.peek(provider, { includeExpired: true })).toBeUndefined();
+	auth.keys.removeConfig(provider);
+	auth.keys.setRuntime(provider, "runtime-key");
+	expect((await auth.oauth.access(provider))?.accessToken).toBe("oaiapp_first-access");
+	expect(await auth.oauth.accessAll(provider)).toMatchObject([{ ok: true, credentialId: id }]);
+	expect(await auth.oauth.accessById(provider, id)).toMatchObject({ ok: true, credentialId: id });
+	expect(await auth.keys.peek(provider)).toBe("oaiapp_first-access");
+});
+
+it("publishes selection after the registration is committed", async () => {
+	const { auth } = fixture;
+	const openAI = mockOpenAI();
+	const observed: Array<string | undefined> = [];
+	const unsubscribe = auth.credentials.onGeneration(() => {
+		observed.push(auth.keys.source(provider)?.kind);
+	});
+	try {
+		await signIn(auth, openAI, "oaiapp_first");
+		expect(observed.at(-1)).toBe("oauth");
+		observed.length = 0;
+		await signIn(auth, openAI, "oaiapp_first");
+		expect(observed.at(-1)).toBe("oauth");
+	} finally {
+		unsubscribe();
+	}
+});
+
+it("does not commit a login cancelled while waiting for the registration lock", async () => {
+	const { auth, store } = fixture;
+	const openAI = mockOpenAI();
+	await signIn(auth, openAI, "oaiapp_first");
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const lock = withChatGPTAccountMutation(async () => {
+		entered.resolve();
+		await release.promise;
+	});
+	await entered.promise;
+	const queued = Promise.withResolvers<void>();
+	const wait = scheduler.wait.bind(scheduler);
+	vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+		if (delay === 100) queued.resolve();
+		return wait(delay, options);
+	});
+	const controller = new AbortController();
+	const exchanged = Promise.withResolvers<void>();
+	const login = signIn(
+		auth,
+		{
+			...openAI,
+			fetch: async (input, init) => {
+				const response = await openAI.fetch(input, init);
+				if (String(input) === `${issuer}/api/accounts/oauth/token`) exchanged.resolve();
+				return response;
+			},
+		},
+		"oaiapp_second",
+		"2",
+		controller.signal,
+	);
+	try {
+		await Promise.all([exchanged.promise, queued.promise]);
+		controller.abort();
+		release.resolve();
+		await expect(login).rejects.toThrow();
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toMatchObject([
+			{ clientId: "oaiapp_first" },
+		]);
+		expect(await auth.keys.peek(provider)).toBe("oaiapp_first-access");
+	} finally {
+		release.resolve();
+		await lock;
+		await Promise.allSettled([login]);
+	}
 });
 
 it("native login selects exactly one stored registration and never falls back after logout", async () => {
@@ -523,4 +609,49 @@ it("erases a definitively rejected grant instead of leaving a credential that lo
 	const reauth = await signIn(auth, openAI, "oaiapp_expired");
 	expect(reauth.searchParams.get("client_id")).toBe("oaiapp_expired");
 	expect(reauth.searchParams.has("id_token_hint")).toBe(false);
+});
+
+it("does not prepare a sibling when the rejected row disappears after preflight", async () => {
+	const { auth, store, dbPath } = fixture;
+	const openAI = mockOpenAI();
+	await signIn(auth, openAI, "oaiapp_first");
+	using db = new Database(dbPath);
+	const preparedIds: number[] = [];
+	Object.assign(store, {
+		prepareForRequest: async (id: number) => {
+			preparedIds.push(id);
+			return false;
+		},
+	});
+	const retryAuth = new AuthStorage(store);
+	await retryAuth.credentials.reload();
+	const first = (await retryAuth.oauth.access(provider))!;
+	await signIn(auth, openAI, "oaiapp_second", "2");
+	const second = store.listAuthCredentials(provider).find(row => row.id !== first.credentialId)!;
+	const before = second.credential;
+	preparedIds.length = 0;
+	const list = store.listAuthCredentials.bind(store);
+	let scheduled = false;
+	const removed = Promise.withResolvers<void>();
+	vi.spyOn(store, "listAuthCredentials").mockImplementation(name => {
+		const rows = list(name);
+		if (name === provider && !scheduled) {
+			scheduled = true;
+			queueMicrotask(() => {
+				db.query("DELETE FROM auth_credentials WHERE id = ?").run(first.credentialId!);
+				void retryAuth.credentials.reload().then(() => removed.resolve());
+			});
+		}
+		return rows;
+	});
+	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
+	const result = await retryAuth.oauth.access(provider, undefined, { rejectedAccessToken: first.accessToken });
+	await removed.promise;
+	expect(result).toBeUndefined();
+	expect(preparedIds).not.toContain(second.id);
+	expect(openAI.refreshForms).toEqual([]);
+	expect(list(provider)).toEqual([second]);
+	expect(list(provider)[0]?.credential).toEqual(before);
+	expect(store.listCredentialBlocks([second.id])).toEqual([]);
+	expect(await store.listDisabledCredentials(provider)).toEqual([]);
 });

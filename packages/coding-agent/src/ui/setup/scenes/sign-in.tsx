@@ -135,9 +135,11 @@ export const signInScene: SetupScene = {
 					onPrompt: prompt => state.showPrompt(prompt),
 					onProgress: message => state.showProgress(message),
 					onManualCodeInput: PASTE_CODE_LOGIN_PROVIDERS.has(providerId)
-						? signal =>
+						? (signal, hint) =>
 								state.showManualInput(
-									`Paste the address from your browser (or the code it shows), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
+									hint
+										? `${hint} Then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}.`
+										: `Paste the address from your browser (or the code it shows), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
 									signal,
 								)
 						: undefined,

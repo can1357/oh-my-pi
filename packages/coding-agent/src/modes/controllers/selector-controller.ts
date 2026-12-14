@@ -2586,9 +2586,11 @@ export class SelectorController {
 				// paste the OAuth flow consumes — the hidden composer's `/login <url>`
 				// path is unreachable while the dialog holds focus (#5339).
 				onManualCodeInput: useManualInput
-					? signal =>
+					? (signal, hint) =>
 							dialog.showManualInput(
-								`If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ${formatKeyHint("enter")}:`,
+								hint
+									? `${hint} Then press ${formatKeyHint("enter")}.`
+									: `If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ${formatKeyHint("enter")}:`,
 								signal,
 							)
 					: undefined,

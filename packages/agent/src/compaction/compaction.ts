@@ -1905,7 +1905,10 @@ export async function compact(
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
-		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
+		remoteEndpoint:
+			settings.remoteEnabled === false || resolveResponsesBearerBaseUrl(model) !== undefined
+				? undefined
+				: settings.remoteEndpoint,
 		summaryMaxTokens: options?.summaryMaxTokens ?? settings.summaryMaxTokens,
 		remoteSystemPrompt: options?.remoteSystemPrompt,
 		initiatorOverride: options?.initiatorOverride,

@@ -1,9 +1,9 @@
 /**
  * Copy stored provider credentials between machines.
  *
- * `omp auth export` prints every active credential in the local credential
- * store (`agent.db`) as JSON — API keys and OAuth logins, refresh tokens
- * included. `omp auth import <file>` merges such a file into the local store:
+ * `omp auth export` prints portable active credentials from the local store
+ * (`agent.db`) as JSON, including refresh tokens. Device-bound grants are
+ * never exported or imported. `omp auth import <file>` merges a file into the local store:
  * an imported OAuth login replaces the stored login of the same provider
  * account, an imported API key replaces the provider's stored API key, and
  * everything else is kept. `omp auth key` prints the master key that encrypts
@@ -20,7 +20,7 @@ import {
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
@@ -62,11 +62,14 @@ export class AuthTransferError extends Error {
 	}
 }
 
-/** Every active credential in `store`, in storage order. */
+/** Every portable active credential in `store`, in storage order. */
 export function exportAuthCredentials(store: Pick<AuthCredentialStore, "listAuthCredentials">): AuthExport {
 	return {
 		version: AUTH_EXPORT_VERSION,
-		credentials: store.listAuthCredentials().map(row => ({ provider: row.provider, credential: row.credential })),
+		credentials: store
+			.listAuthCredentials()
+			.filter(row => !providerDeviceBound(row.provider))
+			.map(row => ({ provider: row.provider, credential: row.credential })),
 	};
 }
 
@@ -154,6 +157,9 @@ export async function importAuthCredentials(
 ): Promise<AuthImportSummary> {
 	const byProvider = new Map<string, AuthCredential[]>();
 	for (const { provider, credential } of data.credentials) {
+		if (providerDeviceBound(provider)) {
+			throw new AuthTransferError(`Cannot import device-bound credentials for ${provider}. Sign in on this device.`);
+		}
 		const list = byProvider.get(provider);
 		if (list) list.push(credential);
 		else byProvider.set(provider, [credential]);
@@ -232,7 +238,7 @@ export default class Auth extends Command {
 	};
 
 	static examples = [
-		"# Write every stored credential to a file (keep it secret)\n  omp auth export > credentials.json",
+		"# Export portable credentials to a file (keep it secret)\n  omp auth export > credentials.json",
 		"# Merge them into this machine's credential store\n  omp auth import credentials.json",
 		"# Copy credentials to another machine over SSH\n  omp auth export | ssh host omp auth import -",
 		"# Print the master key that encrypts this machine's agent.db (keep it secret)\n  omp auth key",
@@ -315,6 +321,10 @@ export default class Auth extends Command {
 					? "No credentials to import.\n"
 					: `Imported ${summary.imported} credential(s) for ${summary.providers.join(", ")}.\n`,
 			);
+		} catch (error) {
+			if (!(error instanceof AuthTransferError)) throw error;
+			process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);
+			process.exitCode = 1;
 		} finally {
 			store.close();
 		}

@@ -133,6 +133,8 @@ export interface OAuthCallbackFlowOptions<T extends CallbackResult = CallbackRes
 	fallbackPort?: number;
 	/** Skip the local callback server entirely; the user pastes the code or redirect URL back. */
 	manualInputOnly?: boolean;
+	/** Provider-specific description of the accepted pasted input. */
+	manualInputHint?: string;
 	/** Receive a custom-scheme redirect through the native OS handler when supported. */
 	nativeScheme?: boolean;
 	/** How long to wait for the browser callback, in ms; defaults to 5 minutes. */
@@ -193,6 +195,7 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 	timeoutMs: number;
 	fallbackPort?: number;
 	#manualInputOnly: boolean;
+	#manualInputHint?: string;
 	#nativeScheme: boolean;
 	#callbackResolve?: (result: T) => void;
 	#callbackReject?: (error: Error) => void;
@@ -235,6 +238,7 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 		this.timeoutMs = preferredPortOrOptions.timeoutMs ?? DEFAULT_TIMEOUT;
 		this.fallbackPort = preferredPortOrOptions.fallbackPort;
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
+		this.#manualInputHint = preferredPortOrOptions.manualInputHint;
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
 		this.#parseCallback = preferredPortOrOptions.parseCallback;
 		if (preferredPortOrOptions.privateLaunch) {
@@ -777,7 +781,8 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 				while (true) {
 					const result = await Promise.race([
 						callbackPromise,
-						requestManualInput(signal).then((input): T | null => {
+						requestManualInput(signal, this.#manualInputHint).then((input): T | null | undefined => {
+							if (input === undefined) return undefined;
 							if (this.#parseCallback)
 								return this.#parseCallback(input, this.#activeRedirectUri!, expectedState, "manual");
 							const parsed = parseCallbackInput(input);
@@ -794,6 +799,10 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 							return { code: parsed.code, state: parsed.state ?? "" } as T;
 						}),
 					]);
+					if (result === undefined) {
+						if (this.#manualInputOnly && !nativeCallback) throw new AIError.LoginCancelledError();
+						return callbackPromise;
+					}
 					if (result) return result;
 				}
 			})();

@@ -149,8 +149,8 @@ export type OAuthBrowserSessionRequest = {
 export interface OAuthController {
 	onAuth?(info: OAuthAuthInfo): void;
 	onProgress?(message: string): void;
-	/** Request pasted callback input; stop any visible prompt when `signal` aborts. */
-	onManualCodeInput?(signal?: AbortSignal): Promise<string>;
+	/** Request pasted callback input; undefined dismisses it, and signal abort closes the prompt. */
+	onManualCodeInput?(signal?: AbortSignal, hint?: string): Promise<string | undefined>;
 	onPrompt?(prompt: OAuthPrompt): Promise<string>;
 	/** Complete browser login and return one matching cookie value privately. Reject on cancellation or failure. */
 	onBrowserSession?(request: OAuthBrowserSessionRequest, signal?: AbortSignal): Promise<string>;

@@ -17,7 +17,7 @@
  * stick or re-rank.
  */
 
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 
 import type { AuthStorage } from "./auth-storage";
 import type { SessionManager } from "./session-manager";
@@ -75,6 +75,17 @@ export function recordCredentialPin(
 	const hash = credentialPinHash(provider, identity);
 	if (!hash || sessionManager.getCredentialPins().get(provider)?.hash === hash) return;
 	sessionManager.appendCredentialPin(provider, hash);
+}
+
+/** Capture mandatory bindings, even when their registrations are disconnected. */
+export function captureRegistrationPins(authStorage: AuthStorage, sessionId: string): Map<string, string> {
+	const pins = new Map<string, string>();
+	for (const provider of authProviders()) {
+		if (provider.oauthIdentity !== "oidc-registration") continue;
+		const hash = authStorage.sessions.registrationHash(provider.id, sessionId);
+		if (hash !== undefined) pins.set(provider.id, hash);
+	}
+	return pins;
 }
 
 /**

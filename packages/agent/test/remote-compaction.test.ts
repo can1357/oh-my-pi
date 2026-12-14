@@ -1159,6 +1159,15 @@ describe("restricted bearer native compaction", () => {
 		).rejects.toBeInstanceOf(AIError.ConfigurationError);
 		expect(requests).toHaveLength(0);
 	});
+	test("uses ordinary summarization when a remote summary endpoint is configured", async () => {
+		const completeSpy = mockLocalSummary("ordinary summary");
+		const { fetch, requests } = recordFetch();
+		const preparation = makePreparation({}, { remoteEndpoint: "https://compaction.example/v1/chat/completions" });
+		const result = await runCompact(preparation, makeOpenAiModel({ provider: "openai-chatgpt" }), { fetch });
+		expect(result.summary).toContain("ordinary summary");
+		expect(completeSpy).toHaveBeenCalled();
+		expect(requests).toHaveLength(0);
+	});
 
 	test("rejects remote summary before invoking the subscription key resolver", async () => {
 		const model = makeOpenAiModel({ provider: "openai-chatgpt" });

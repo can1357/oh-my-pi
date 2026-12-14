@@ -3715,6 +3715,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+			let availableModels = modelRegistry.getAvailable(undefined, providerSessionId);
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
 				pattern.split(",").some(selector => {
 					const trimmedSelector = selector.trim();
@@ -3724,6 +3725,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						modelRegistry,
 						settings,
 						preferences: matchPreferences,
+						availableModels,
 					});
 					// Only a concretely resolved model counts as a runtime match. A role
 					// alias that expanded to `configuredPatterns` but resolved no model
@@ -3746,10 +3748,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
 					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider));
-			const availableModels =
-				disabledProviders.size === 0
-					? modelRegistry.getAvailable()
-					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			availableModels = modelRegistry.getAvailable(undefined, providerSessionId);
+			if (disabledProviders.size > 0) {
+				availableModels = availableModels.filter(candidate => !disabledProviders.has(candidate.provider));
+			}
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3759,6 +3761,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						modelRegistry,
 						settings,
 						preferences: matchPreferences,
+						availableModels,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
 						const primaryPatterns: Array<{
@@ -3925,7 +3928,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				let authFallbackUsed = false;
 				if (options.modelPatternParentFallback) {
-					const primaryKey = await modelRegistry.getApiKey(primary.model);
+					const primaryKey = await modelRegistry.getApiKey(primary.model, providerSessionId);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
 						const fallback = parseModelPattern(
 							options.modelPatternParentFallback,
@@ -3933,7 +3936,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							matchPreferences,
 						);
 						if (fallback.model) {
-							const fallbackKey = await modelRegistry.getApiKey(fallback.model);
+							const fallbackKey = await modelRegistry.getApiKey(fallback.model, providerSessionId);
 							if (isAuthenticated(fallbackKey)) {
 								selectedModel = fallback.model;
 								selectedThinkingLevel = fallback.thinkingLevel;

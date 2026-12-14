@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Sign in or reconnect to ChatGPT from the CLI or RPC, and keep the same registration when resuming or forking a conversation. ([#22847](https://github.com/can1357/oh-my-pi/pull/22847) by [@simonbunge](https://github.com/simonbunge))
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes

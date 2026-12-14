@@ -60,6 +60,21 @@ describe("OAuthCallbackFlow manual input retries", () => {
 		expect(prompts).toBe(1);
 	});
 
+	it("cancels when the only manual receiver is dismissed", async () => {
+		let prompts = 0;
+		const flow = new FixedStateFlow(
+			{
+				onManualCodeInput: async () => {
+					prompts++;
+					return undefined;
+				},
+			},
+			{ preferredPort: 0, redirectUri: "test-oauth://callback", manualInputOnly: true },
+		);
+		await expect(flow.login()).rejects.toMatchObject({ name: "LoginCancelledError" });
+		expect(prompts).toBe(1);
+	});
+
 	it("ends the login when the pasted redirect reports a denied consent for this flow", async () => {
 		const { flow } = manualFlow(["http://127.0.0.1:5/oauth2callback?error=access_denied&state=flow-state"]);
 		const error = await flow.login().catch((caught: unknown) => caught);

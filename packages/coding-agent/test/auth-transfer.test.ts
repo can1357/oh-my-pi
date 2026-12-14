@@ -50,23 +50,31 @@ it.each([[false], [true]])(
 	},
 );
 
-it("imports same-email ChatGPT registrations without merging distinct client IDs", async () => {
-	using dir = TempDir.createSync("omp-auth-registration-import-");
+it("omits device-bound grants on export and refuses mixed imports before writing any row", async () => {
+	using dir = TempDir.createSync("omp-auth-transfer-device-bound-");
 	const store = await SqliteAuthCredentialStore.open(dir.join("auth.db"));
 	try {
-		const first = { ...login, issuer: "https://auth.openai.com", subject: "subject", clientId: "client-a" };
-		const second = { ...first, access: "second-access", clientId: "client-b" };
-		await store.upsertAuthCredential("openai-chatgpt", first);
-		await importAuthCredentials(
-			store,
-			parseAuthExport(
-				JSON.stringify({
-					version: 1,
-					credentials: [{ provider: "openai-chatgpt", credential: second }],
-				}),
-			),
-		);
-		expect(store.listAuthCredentials("openai-chatgpt").map(row => row.credential)).toEqual([first, second]);
+		const grant = {
+			...login,
+			issuer: "https://auth.openai.com",
+			subject: "subject",
+			clientId: "client-a",
+			idToken: "test-id",
+		};
+		await store.upsertAuthCredential("openai-chatgpt", grant);
+		await store.upsertAuthCredential("openai", apiKey);
+		const before = store.listAuthCredentials();
+		expect(exportAuthCredentials(store).credentials).toEqual([{ provider: "openai", credential: apiKey }]);
+		await expect(
+			importAuthCredentials(store, {
+				version: 1,
+				credentials: [
+					{ provider: "anthropic", credential: login },
+					{ provider: "openai-chatgpt", credential: grant },
+				],
+			}),
+		).rejects.toThrow(/Cannot import device-bound credentials for openai-chatgpt/);
+		expect(store.listAuthCredentials()).toEqual(before);
 	} finally {
 		store.close();
 	}

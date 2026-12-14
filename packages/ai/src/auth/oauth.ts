@@ -1,4 +1,4 @@
-import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
@@ -12,7 +12,7 @@ import type { AccountPolicies } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { OAuthRefresher } from "./refresh";
 import type { CredentialSelector } from "./select";
-import { registrationIdentityHash } from "./sqlite-credential-store";
+import { registrationIdentityHash, resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type {
 	AuthAccountPolicy,
 	AuthApiKeyOptions,
@@ -137,9 +137,11 @@ export class OAuthAccounts implements OAuthApi {
 		const storedRegistration = registrationHookFor(storedAs, this.#deps.agentDir);
 		const credentialId = storedRegistration
 			? await storedRegistration.mutate(async () => {
+					if (ctrl.signal?.aborted) throw new AIError.LoginCancelledError();
 					const id = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
 					if (id === undefined) throw new AIError.ConfigurationError(`${storedAs} session could not be saved.`);
 					await storedRegistration.select(newCredential);
+					this.#deps.pool.bump("registration-selection");
 					return id;
 				})
 			: await this.#deps.pool.upsertOAuth(storedAs, newCredential);
@@ -294,7 +296,13 @@ export class OAuthAccounts implements OAuthApi {
 				providerKey,
 				undefined,
 				options,
-				{ checkUsage: false, allowBlocked: true, allowFallback: false },
+				{
+					checkUsage: false,
+					allowBlocked: true,
+					allowFallback: false,
+					exactCredentialId: selection.credentialId,
+					exactIdentity: resolveCredentialIdentityKey(provider, selection.credential) ?? undefined,
+				},
 			);
 			if (!resolved) {
 				return {
@@ -390,7 +398,7 @@ export class OAuthAccounts implements OAuthApi {
 	 * Selected-registration providers resolve the profile's current registration.
 	 */
 	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
-		if (!authPolicyFor(provider)?.noKeyFallback && this.#deps.overrides.has(provider)) {
+		if (this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, undefined))) {
 			return [];
 		}
 		const registration = registrationHookFor(provider, this.#deps.agentDir);
@@ -422,7 +430,7 @@ export class OAuthAccounts implements OAuthApi {
 		credentialId: number,
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthAccessResolution | undefined> {
-		if (!authPolicyFor(provider)?.noKeyFallback && this.#deps.overrides.has(provider)) {
+		if (this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, undefined))) {
 			return undefined;
 		}
 		if (registrationHookFor(provider)) await this.#deps.pool.adoptExternalChanges();

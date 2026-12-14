@@ -41,6 +41,22 @@ it("cycles role models without invoking the resolver", async () => {
 	expect(session.model?.id).toBe(to.id);
 	expect(getApiKey).not.toHaveBeenCalled();
 });
+it("updates scoped RPC picker rows when session availability changes", () => {
+	const { session } = setup();
+	const model = sonnet();
+	const image = { ...model, provider: "runner", id: "image-model", kind: "image" as const };
+	let connected = true;
+	const available = spyOn(h.registry, "getAvailable").mockImplementation(() => (connected ? [model, image] : [image]));
+	try {
+		session.setScopedModels([{ model }]);
+		const picker = new RpcModelPicker(session);
+		expect(picker.query("", 100).rows.map(row => row.id)).toEqual([model.id]);
+		connected = false;
+		expect(picker.query("", 100).rows).toEqual([]);
+	} finally {
+		available.mockRestore();
+	}
+});
 
 it("rejects the switch synchronously when no credential is configured, without calling the resolver", async () => {
 	const { session, getApiKey, hasAuth } = setup();

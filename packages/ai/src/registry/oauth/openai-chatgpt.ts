@@ -120,6 +120,7 @@ async function authorize(
 				callbackPath: CALLBACK_PATH,
 				callbackHostname: CALLBACK_HOST,
 				timeoutMs,
+				manualInputHint: "Paste the full callback URL from your browser:",
 				privateLaunch: true,
 				callbackHeaders: CALLBACK_HEADERS,
 				timeoutError: () =>

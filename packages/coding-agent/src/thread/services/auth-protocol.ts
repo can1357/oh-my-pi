@@ -66,6 +66,8 @@ import type {
 	ResolvedApiKey,
 	RotateCredentialOptions,
 	ServiceTier,
+	SessionPinOptions,
+	SessionPinTarget,
 	StoredAuthCredential,
 	StoredCredentialBlock,
 	UsageHistoryEntry,
@@ -233,7 +235,11 @@ export type AuthStorageProtocol = {
 		OAuthSignOutResult
 	>;
 
-	"sessions.pin": RpcMethod<Parameters<AuthStorage["sessions"]["pin"]>, boolean>;
+	"sessions.pin": RpcMethod<
+		[provider: string, sessionId: string, target: SessionPinTarget, options?: SessionPinOptions],
+		boolean
+	>;
+	"sessions.registrationHash": RpcMethod<[provider: string, sessionId: string], string | undefined>;
 	"sessions.inherit": RpcMethod<
 		[sourceSessionId: string, targetSessionId: string, include: InheritTable | undefined],
 		number

@@ -2,6 +2,12 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Model, OAuthCredential, UsageReport } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { registrationIdentityHash } from "@oh-my-pi/pi-ai/auth-storage";
+import {
+	clearChatGPTRegistration,
+	saveChatGPTRegistration,
+	selectChatGPTRegistration,
+} from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -12,9 +18,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { credentialPinHash, recordCredentialPin } from "@oh-my-pi/pi-coding-agent/session/credential-pin";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const PARENT = "parent-provider-session";
@@ -256,6 +263,190 @@ describe("task subagent OAuth pin inheritance", () => {
 			oauthAccountPools: pool ? { anthropic: ["email:b@example.com"] } : undefined,
 		});
 		expect(await keyOf(child)).toBe(expected);
+	});
+	it("restores a deferred child pattern through its saved registration without a profile default", async () => {
+		const previousAgentDir = getAgentDir();
+		setAgentDir(tempDir.path());
+		const provider = "openai-chatgpt";
+		const credential = {
+			type: "oauth" as const,
+			access: "child-access",
+			refresh: "child-refresh",
+			expires: Date.now() + 3_600_000,
+			issuer: "https://auth.openai.com",
+			subject: "child-subject",
+			clientId: "child-client",
+		};
+		try {
+			const auth = createInMemoryAuthStorage();
+			const { open } = await env(auth);
+			await auth.credentials.set(provider, [credential]);
+			await saveChatGPTRegistration(credential);
+			await selectChatGPTRegistration(credential);
+			const transcript = SessionManager.create(tempDir.path(), tempDir.join("child-sessions"));
+			transcript.appendMessage({ role: "user", content: "revive", timestamp: Date.now() });
+			transcript.appendMessage(createAssistantMessage("earlier reply"));
+			transcript.appendCredentialPin(provider, registrationIdentityHash(provider, credential)!);
+			await transcript.flush();
+			const file = transcript.getSessionFile()!;
+			await clearChatGPTRegistration(credential);
+			const child = await open({
+				model: undefined,
+				sessionManager: await SessionManager.open(file),
+				modelPattern: `${provider}/gpt-6.2-sol`,
+				modelPatternParentFallback: "anthropic/claude-sonnet-4-5",
+				credentialSourceSessionId: PARENT,
+			});
+			expect(child.model?.provider).toBe(provider);
+			expect(child.model?.id).toBe("gpt-6.2-sol");
+			expect(await keyOf(child, child.model!)).toBe("child-access");
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+	it("looks up destination models using the saved registration, not the active session", async () => {
+		const previousAgentDir = getAgentDir();
+		setAgentDir(tempDir.path());
+		const provider = "openai-chatgpt";
+		const b = {
+			type: "oauth" as const,
+			access: "access-b",
+			refresh: "refresh-b",
+			expires: Date.now() + 3_600_000,
+			issuer: "https://auth.openai.com",
+			subject: "subject-b",
+			clientId: "client-b",
+		};
+		const a = { ...b, subject: "subject-a", clientId: "client-a" };
+		try {
+			const auth = createInMemoryAuthStorage();
+			const { open } = await env(auth);
+			await auth.credentials.set(provider, [b]);
+			await saveChatGPTRegistration(b);
+			await selectChatGPTRegistration(b);
+			const session = await open({});
+			const storage = session.sessionManager.getStorage();
+			const makeDestination = async (credential: typeof b) => {
+				const manager = SessionManager.create(tempDir.path(), tempDir.join("destinations"), storage);
+				manager.appendMessage({ role: "user", content: "saved", timestamp: Date.now() });
+				manager.appendMessage(createAssistantMessage("saved reply"));
+				manager.appendCredentialPin(provider, registrationIdentityHash(provider, credential)!);
+				await manager.flush();
+				const file = manager.getSessionFile()!;
+				await manager.close();
+				return file;
+			};
+			const disconnected = await makeDestination(a);
+			const connected = await makeDestination(b);
+			const hasTarget = (models: Model[]) =>
+				models.some(candidate => candidate.provider === provider && candidate.id === "gpt-6.2-sol");
+			expect(hasTarget(await session.getAvailableModelsForDestination(disconnected))).toBe(false);
+			expect(hasTarget(await session.getAvailableModelsForDestination(connected))).toBe(true);
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+	it("preflights a new destination in custom storage against the prospective account pool", async () => {
+		const previousAgentDir = getAgentDir();
+		setAgentDir(tempDir.path());
+		const provider = "openai-chatgpt";
+		const a = {
+			type: "oauth" as const,
+			access: "access-a",
+			refresh: "refresh-a",
+			expires: Date.now() + 3_600_000,
+			issuer: "https://auth.openai.com",
+			subject: "subject-a",
+			clientId: "client-a",
+		};
+		const b = { ...a, access: "access-b", refresh: "refresh-b", subject: "subject-b", clientId: "client-b" };
+		try {
+			const auth = createInMemoryAuthStorage();
+			const { open } = await env(auth);
+			await auth.credentials.set(provider, [a, b]);
+			await saveChatGPTRegistration(a);
+			await saveChatGPTRegistration(b);
+			await selectChatGPTRegistration(a);
+			const storage = new MemorySessionStorage();
+			const destination = SessionManager.create(tempDir.path(), tempDir.join("memory-destinations"), storage);
+			destination.appendMessage({ role: "user", content: "saved", timestamp: Date.now() });
+			destination.appendMessage(createAssistantMessage("saved reply"));
+			destination.appendCredentialPin(provider, registrationIdentityHash(provider, b)!);
+			await destination.flush();
+			const file = destination.getSessionFile()!;
+			const destinationId = destination.getSessionId();
+			await destination.close();
+			const current = SessionManager.create(tempDir.path(), tempDir.join("memory-current"), storage);
+			const session = await open({
+				sessionManager: current,
+				oauthAccountPools: { [provider]: [`oidc:${JSON.stringify([a.issuer, a.subject, a.clientId])}`] },
+			});
+			expect(auth.oauth.accounts(provider, destinationId).some(account => account.pinned)).toBe(false);
+			expect((await session.getAvailableModelsForDestination(file)).some(model => model.provider === provider)).toBe(
+				false,
+			);
+			expect(auth.oauth.accounts(provider, destinationId).some(account => account.pinned)).toBe(false);
+			// A read-only probe must not install the prospective restriction on the destination.
+			expect(
+				auth.keys.source(provider, {
+					sessionId: destinationId,
+					prospectiveRegistration: {
+						hash: registrationIdentityHash(provider, b)!,
+					},
+				}),
+			).toBeDefined();
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+
+	it("does not bind a fixed provider session during a prospective destination lookup", async () => {
+		const previousAgentDir = getAgentDir();
+		setAgentDir(tempDir.path());
+		const provider = "openai-chatgpt";
+		const a = {
+			type: "oauth" as const,
+			access: "access-a",
+			refresh: "refresh-a",
+			expires: Date.now() + 3_600_000,
+			issuer: "https://auth.openai.com",
+			subject: "subject-a",
+			clientId: "client-a",
+		};
+		const b = { ...a, access: "access-b", refresh: "refresh-b", subject: "subject-b", clientId: "client-b" };
+		try {
+			const auth = createInMemoryAuthStorage();
+			const { open } = await env(auth);
+			await auth.credentials.set(provider, [a, b]);
+			await saveChatGPTRegistration(a);
+			await saveChatGPTRegistration(b);
+			await selectChatGPTRegistration(a);
+			const fixed = "fixed-provider-session";
+			const session = await open({ providerSessionId: fixed });
+			const destination = SessionManager.create(
+				tempDir.path(),
+				tempDir.join("fixed-destination"),
+				session.sessionManager.getStorage(),
+			);
+			destination.appendMessage({ role: "user", content: "saved", timestamp: Date.now() });
+			destination.appendMessage(createAssistantMessage("saved reply"));
+			destination.appendCredentialPin(provider, registrationIdentityHash(provider, b)!);
+			await destination.flush();
+			const file = destination.getSessionFile()!;
+			await destination.close();
+			expect(auth.oauth.accounts(provider, fixed).some(account => account.pinned)).toBe(false);
+			expect((await session.getAvailableModelsForDestination(file)).some(model => model.provider === provider)).toBe(
+				true,
+			);
+			expect(auth.oauth.accounts(provider, fixed).some(account => account.pinned)).toBe(false);
+			expect((await auth.oauth.access(provider, fixed))?.accessToken).toBe("access-a");
+			expect((await session.getAvailableModelsForDestination(file)).some(model => model.provider === provider)).toBe(
+				false,
+			);
+			expect((await auth.oauth.access(provider, fixed))?.accessToken).toBe("access-a");
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
 	});
 
 	it("keeps a child explicit through revival when the parent's pin predates its first run", async () => {

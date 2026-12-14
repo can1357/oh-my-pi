@@ -83,6 +83,11 @@ export class SessionAccountPoolScope {
 		this.restrict(primarySessionId);
 	}
 
+	/** The allowlist adoption will apply, without installing a restriction lease. */
+	prospectivePools(): OAuthAccountPools {
+		return this.#pools;
+	}
+
 	/** Restrict `sessionId` to the pools, once per id until {@link release}. */
 	restrict(sessionId: string): void {
 		if (this.#leases.has(sessionId)) return;

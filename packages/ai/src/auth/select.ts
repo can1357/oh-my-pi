@@ -102,6 +102,9 @@ export type TryOAuthOptions = {
 	sessionBasis?: SessionCredential;
 	/** Exact-row operations already establish their own registration boundary. */
 	exactCredentialId?: number;
+	exactIdentity?: string;
+	/** A rejected sessionless bearer may retain its original registration despite a default change. */
+	allowUnselectedRegistration?: boolean;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -1044,7 +1047,7 @@ export class CredentialSelector {
 					candidate.selection.credential = latestCredential;
 					return;
 				}
-				const credentialId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
+				const credentialId = initialCredentialId;
 				try {
 					// Hand the refresher a stale clone (expires:0) so its
 					// not-yet-expired short-circuit doesn't suppress the forced
@@ -1075,9 +1078,6 @@ export class CredentialSelector {
 					if (credentialId !== undefined) {
 						const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
 						if (idx !== -1) candidate.selection.index = idx;
-					} else {
-						const rowId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
-						if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
 					}
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
@@ -1211,6 +1211,8 @@ export class CredentialSelector {
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
 					exactCredentialId,
+					exactIdentity: rejectedIdentity,
+					allowUnselectedRegistration: exactCredentialId !== undefined && sessionId === undefined,
 				});
 				if (!resolved) continue;
 				if (
@@ -1283,22 +1285,6 @@ export class CredentialSelector {
 		);
 	}
 
-	async #prepareOAuthCredentialForRequest(
-		provider: string,
-		selection: { credential: OAuthCredential; index: number },
-		options: AuthApiKeyOptions | undefined,
-	): Promise<boolean> {
-		const stored = this.#deps.pool.entries(provider);
-		const selected = stored[selection.index];
-		if (selected?.credential.type !== "oauth") return false;
-
-		const prepare = this.#deps.store.prepareForRequest?.bind(this.#deps.store);
-		if (prepare) {
-			await prepare(selected.id, { signal: options?.signal });
-		}
-		return this.#syncOAuthSelectionFromStore(provider, selection, selected.id);
-	}
-
 	/** Attempts to use a single OAuth credential, checking usage and refreshing token. */
 	async tryOAuth(
 		provider: Provider,
@@ -1321,14 +1307,18 @@ export class CredentialSelector {
 			blockScopes,
 			allowFallback = true,
 		} = usageOptions;
+		const credentialId = usageOptions.exactCredentialId ?? this.#deps.pool.entries(provider)[selection.index]?.id;
+		if (credentialId === undefined || !this.#syncOAuthSelectionFromStore(provider, selection, credentialId))
+			return undefined;
+		if (
+			usageOptions.exactIdentity !== undefined &&
+			resolveCredentialIdentityKey(provider, selection.credential) !== usageOptions.exactIdentity
+		)
+			return undefined;
 		if (
 			!allowBlocked &&
 			this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
 		) {
-			return undefined;
-		}
-
-		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
 			return undefined;
 		}
 		if (
@@ -1337,11 +1327,22 @@ export class CredentialSelector {
 		) {
 			return undefined;
 		}
-		// Capture the row id once, immediately after #prepareOAuthCredentialForRequest
-		// resynced selection.index from the store. A concurrent disable during the
-		// usage/refresh awaits below can shift positional indices, so every later
-		// refresh / persist / CAS-disable addresses the row by this stable id.
-		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
+		const prepare = this.#deps.store.prepareForRequest?.bind(this.#deps.store);
+		if (prepare) await prepare(credentialId, { signal: options?.signal });
+		if (
+			!this.#syncOAuthSelectionFromStore(provider, selection, credentialId) ||
+			(usageOptions.exactIdentity !== undefined &&
+				resolveCredentialIdentityKey(provider, selection.credential) !== usageOptions.exactIdentity)
+		)
+			return undefined;
+		if (
+			(!allowBlocked &&
+				this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)) ||
+			(allowBlocked &&
+				this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, OAUTH_ORG_POLICY_BLOCK_SCOPE))
+		)
+			return undefined;
+		// Keep the captured row id across later usage and refresh awaits, which can shift indices.
 
 		const planGate = providedPlanGate ?? this.#deps.strategies(provider)?.planGate?.({ modelId: options?.modelId });
 		const hasPlanRequirement = planGate !== undefined;
@@ -1383,7 +1384,7 @@ export class CredentialSelector {
 		const registration = registrationHookFor(provider);
 		if (
 			registration &&
-			(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+			!usageOptions.allowUnselectedRegistration &&
 			!this.#deps.affinity.allows(provider, sessionId, selection.credential)
 		)
 			return undefined;
@@ -1436,7 +1437,7 @@ export class CredentialSelector {
 			}
 			if (
 				registration &&
-				(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+				!usageOptions.allowUnselectedRegistration &&
 				!this.#deps.affinity.allows(provider, sessionId, updated)
 			)
 				return undefined;

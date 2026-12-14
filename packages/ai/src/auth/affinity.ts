@@ -3,7 +3,14 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
 import { registrationHookFor } from "../registry/hooks/registration";
-import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
+import type {
+	AuthCredential,
+	OAuthCredential,
+	SessionPinOptions,
+	SessionPinTarget,
+	SessionRestrictionLease,
+	SessionsApi,
+} from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
@@ -144,6 +151,66 @@ export class SessionAffinity implements SessionsApi {
 		if (credential.type !== "oauth") return false;
 		const identityKey = resolveCredentialIdentityKey(provider, credential);
 		return identityKey !== null && allowed.has(identityKey);
+	}
+
+	#readRegistrationBinding(provider: string, sessionId: string): SessionCredential | undefined {
+		const live = this.#sessionLastCredential.get(provider)?.get(sessionId);
+		if (live) return live;
+		const raw =
+			this.#bindingRead(`${SESSION_BINDING_CACHE_PREFIX}${provider}:${sessionId}`) ??
+			this.#bindingRead(`${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`);
+		if (!raw) return undefined;
+		try {
+			return JSON.parse(raw) as SessionCredential;
+		} catch (error) {
+			throw new RegistrationBindingStorageError(error);
+		}
+	}
+
+	registrationHash(provider: string, sessionId: string): string | undefined {
+		if (!registrationHookFor(provider, this.#agentDir)) return undefined;
+		// Broker-only and custom stores without strict cache support cannot
+		// hold a binding for a provider absent from their credential pool.
+		if (!this.#store.getCacheStrict && !this.#pool.credentials(provider).length) return undefined;
+		const binding = this.#readRegistrationBinding(provider, sessionId);
+		if (!binding) return undefined;
+		const identity = binding.registrationIdentity;
+		if (!identity) throw new RegistrationBindingStorageError("Missing registration identity");
+		const hash = identity.startsWith("hash:") ? identity.slice(5) : registrationIdentityHash(provider, identity);
+		if (!hash) throw new RegistrationBindingStorageError("Invalid registration identity");
+		return hash;
+	}
+
+	/** Check a destination registration without changing any session binding. */
+	allowsProspective(
+		provider: string,
+		sessionId: string | undefined,
+		credential: AuthCredential,
+		hash?: string,
+		allowedIdentityKeys?: readonly string[],
+	): boolean {
+		const registration = registrationHookFor(provider, this.#agentDir);
+		if (!registration) return this.allows(provider, sessionId, credential);
+		if (credential.type !== "oauth") return false;
+		const pin = sessionId === undefined ? undefined : this.#readRegistrationBinding(provider, sessionId);
+		if (pin) {
+			if (!pin.registrationIdentity || (hash !== undefined && !this.#bindingMatchesHash(provider, pin, hash))) {
+				return false;
+			}
+			if (!this.#matchesRegistration(provider, credential, pin.registrationIdentity)) return false;
+		} else if (hash !== undefined) {
+			if (registrationIdentityHash(provider, credential) !== hash) return false;
+		} else if (!registration.matchesSelected(credential)) {
+			return false;
+		}
+		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
+		if (allowed === undefined && allowedIdentityKeys === undefined) return true;
+		const identityKey = resolveCredentialIdentityKey(provider, credential);
+		return (
+			identityKey !== null &&
+			(allowed === undefined || allowed.has(identityKey)) &&
+			(allowedIdentityKeys === undefined || allowedIdentityKeys.includes(identityKey))
+		);
 	}
 
 	#matchesRegistration(provider: string, credential: AuthCredential, identity: string): boolean {
@@ -536,12 +603,7 @@ export class SessionAffinity implements SessionsApi {
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
 	 */
-	pin(
-		provider: string,
-		sessionId: string,
-		credential: number | { registrationHash: string; restoredAtMs: number },
-		options?: { restoredAtMs?: number },
-	): boolean {
+	pin(provider: string, sessionId: string, credential: SessionPinTarget, options?: SessionPinOptions): boolean {
 		if (typeof credential !== "number") {
 			return this.#restoreRegistration(provider, sessionId, credential.registrationHash, credential.restoredAtMs);
 		}

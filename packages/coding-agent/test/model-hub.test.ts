@@ -348,6 +348,25 @@ describe("ModelHub", () => {
 	});
 
 	describe("role chips and roles view", () => {
+		test("scoped picker follows session availability without promoting non-chat runners", () => {
+			const source = createModelBrowserSource(Settings.isolated());
+			const runner = { ...IMAGE, provider: "runner" };
+			const registry = makeRegistry(() => [CHAT, runner]);
+			registry.getAvailable = (_kind, sessionId) => (sessionId === "connected" ? [CHAT, runner] : [runner]);
+			expect(buildSessionModelScope(source, registry, [CHAT], "connected").items.map(item => item.model)).toEqual([
+				CHAT,
+			]);
+			const disconnected = buildSessionModelScope(source, registry, [CHAT], "disconnected");
+			expect(disconnected.items).toEqual([]);
+			expect(disconnected.availableItems.map(item => item.model)).toEqual([runner]);
+			registry.getAvailable = () => {
+				throw new Error("availability failed");
+			};
+			const failed = buildSessionModelScope(source, registry, [CHAT], "connected");
+			expect(failed.items).toEqual([]);
+			expect(failed.error).toContain("availability failed");
+		});
+
 		test("a prewarmed chat picker opens the hub without resolving roles again or hiding kind runners", async () => {
 			const settings = Settings.isolated({ modelRoles: { image: "test/image-model" } });
 			const registry = Object.assign(

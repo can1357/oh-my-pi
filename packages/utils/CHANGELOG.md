@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported the atomic file writer so packages can publish complete files without exposing partial writes. ([#22847](https://github.com/can1357/oh-my-pi/pull/22847) by [@simonbunge](https://github.com/simonbunge))
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

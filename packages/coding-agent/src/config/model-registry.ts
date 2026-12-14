@@ -5115,7 +5115,11 @@ export class ModelRegistry {
 	 * per provider instead of once per model, which matters when filtering the
 	 * full bundled catalog (thousands of models, ~50 providers).
 	 */
-	#createProviderAvailabilityCheck(sessionId?: string): (provider: string) => boolean {
+	#createProviderAvailabilityCheck(
+		sessionId?: string,
+		registrationHashes?: ReadonlyMap<string, string>,
+		prospectivePools?: Readonly<Record<string, readonly string[]>>,
+	): (provider: string) => boolean {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const byProvider = new Map<string, boolean>();
 		return provider => {
@@ -5130,7 +5134,17 @@ export class ModelRegistry {
 				available =
 					!disabledProviders.has(provider) &&
 					(resolveResponsesBearerBaseUrl(provider) !== undefined
-						? this.authStorage.keys.source(provider, { sessionId }) !== undefined
+						? this.authStorage.keys.source(provider, {
+								sessionId,
+								...(registrationHashes && {
+									prospectiveRegistration: {
+										hash: registrationHashes.get(provider),
+										allowedIdentityKeys: Object.hasOwn(prospectivePools ?? {}, provider)
+											? prospectivePools?.[provider]
+											: undefined,
+									},
+								}),
+							}) !== undefined
 						: this.#keylessProviders.has(provider) ||
 							this.authStorage.keys.source(provider) !== undefined ||
 							this.authStorage.keys.keyless(provider));
@@ -5394,9 +5408,15 @@ export class ModelRegistry {
 		providers: ReadonlySet<string>,
 		kind: ModelKind | "all" = "chat",
 		sessionId?: string,
+		registrationHashes?: ReadonlyMap<string, string>,
+		prospectivePools?: Readonly<Record<string, readonly string[]>>,
 	): Model<Api>[] {
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
-		const isProviderAvailable = this.#createProviderAvailabilityCheck(sessionId);
+		const isProviderAvailable = this.#createProviderAvailabilityCheck(
+			sessionId,
+			registrationHashes,
+			prospectivePools,
+		);
 		const full = this.#fullSnapshotForRead();
 		if (full) {
 			// Both provider checks once per provider, not per model.
@@ -5434,9 +5454,20 @@ export class ModelRegistry {
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
 	 */
-	getAvailable(kind: ModelKind | "all" = "chat", sessionId?: string): Model<Api>[] {
+	getAvailable(
+		kind: ModelKind | "all" = "chat",
+		sessionId?: string,
+		registrationHashes?: ReadonlyMap<string, string>,
+		prospectivePools?: Readonly<Record<string, readonly string[]>>,
+	): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind, sessionId);
+		return this.getAvailableForProviders(
+			new Set(this.#knownStaticProviders()),
+			kind,
+			sessionId,
+			registrationHashes,
+			prospectivePools,
+		);
 	}
 
 	/**

@@ -330,6 +330,18 @@ function* roleAssignmentsWork(
 	return roles;
 }
 
+/** Keep the scoped objects and their routing while intersecting with availability. */
+export function availableScopedModels<T>(
+	scoped: readonly T[],
+	available: readonly Model[],
+	modelOf: (entry: T) => Model,
+): T[] {
+	// Availability is provider-scoped. Explicit models can be discovery results
+	// or routed variants not present in the registry's current catalog snapshot.
+	const providers = new Set(available.map(model => model.provider));
+	return scoped.filter(entry => providers.has(modelOf(entry).provider));
+}
+
 /**
  * Role-resolution pool for a `--models` scope: the scoped models plus every
  * available non-chat runner (the scope only filters chat models).
@@ -339,8 +351,9 @@ export function scopedRolePool(
 	registry: ModelBrowserRegistry,
 	sessionId?: string,
 ): Model[] {
-	const pool = [...scoped];
-	for (const model of registry.getAvailable("all", sessionId)) {
+	const available = registry.getAvailable("all", sessionId);
+	const pool = availableScopedModels(scoped, available, model => model);
+	for (const model of available) {
 		if (modelKind(model) === "chat" || scoped.some(entry => modelsAreEqual(entry, model))) continue;
 		pool.push(model);
 	}
@@ -585,9 +598,10 @@ function readScopeInputs(
 	if (scopedModels.length > 0) {
 		try {
 			const pool = scopedRolePool(scopedModels, registry, sessionId);
-			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
+			const scoped = availableScopedModels(scopedModels, pool, model => model);
+			return { scoped, allModels: pool, roleModels: pool, error: undefined };
 		} catch (cause) {
-			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
+			return { scoped: [], allModels: [], roleModels: [], error: errorMessage(cause) };
 		}
 	}
 	const loadError = registry.getError();

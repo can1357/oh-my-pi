@@ -40,7 +40,7 @@ import {
 } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
-import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
+import { availableScopedModels, type ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { MagicKeywordId } from "../modes/magic-keywords";
 import {
 	AUTO_THINKING,
@@ -479,24 +479,19 @@ export class ModelControls {
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
-		const apiKeysByProvider = new Map<string, string | undefined>();
+		const available = this.#host.modelRegistry.getAvailable("all", this.#host.sessionId());
+		const scoped = availableScopedModels(this.scopedModels, available, entry => entry.model);
+		const apiKeysByProvider = new Map<string, boolean>();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
-
-		for (const scoped of this.scopedModels) {
-			const provider = scoped.model.provider;
-			let apiKey: string | undefined;
-			if (apiKeysByProvider.has(provider)) {
-				apiKey = apiKeysByProvider.get(provider);
-			} else {
-				apiKey = await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId());
-				apiKeysByProvider.set(provider, apiKey);
+		for (const entry of scoped) {
+			const provider = entry.model.provider;
+			let usable = apiKeysByProvider.get(provider);
+			if (usable === undefined) {
+				usable = !!(await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId()));
+				apiKeysByProvider.set(provider, usable);
 			}
-
-			if (apiKey) {
-				result.push(scoped);
-			}
+			if (usable) result.push(entry);
 		}
-
 		return result;
 	}
 
@@ -536,13 +531,16 @@ export class ModelControls {
 
 		if (currentIndex === -1) currentIndex = 0;
 		const len = availableModels.length;
-		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
-		const nextModel = availableModels[nextIndex];
-
-		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
-		if (!apiKey) {
-			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
+		const step = direction === "forward" ? 1 : -1;
+		let nextModel: Model | undefined;
+		for (let offset = 1; offset < len; offset++) {
+			const candidate = availableModels[(currentIndex + step * offset + len) % len];
+			if (await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId())) {
+				nextModel = candidate;
+				break;
+			}
 		}
+		if (!nextModel) return undefined;
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
 		this.#host.clearActiveRetryFallback();
@@ -561,8 +559,18 @@ export class ModelControls {
 	 * `roleLookup` resolves role aliases in the patterns (default: the current roles).
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
-	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
-		const all = this.#host.modelRegistry.getAvailable(undefined, this.#host.sessionId());
+	getAvailableModels(
+		roleLookup?: ModelRoleLookup,
+		sessionId: string | null = this.#host.sessionId(),
+		registrationHashes?: ReadonlyMap<string, string>,
+		prospectivePools?: Readonly<Record<string, readonly string[]>>,
+	): Model[] {
+		const all = this.#host.modelRegistry.getAvailable(
+			undefined,
+			sessionId ?? undefined,
+			registrationHashes,
+			prospectivePools,
+		);
 		const patterns = cfgEnabledModels.get(this.#host.settings);
 		if (!patterns || patterns.length === 0) return all;
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);

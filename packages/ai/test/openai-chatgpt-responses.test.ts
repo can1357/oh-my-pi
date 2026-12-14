@@ -158,6 +158,82 @@ describe("ChatGPT subscription Responses transport", () => {
 			setRuntimeProviderRule("openai-chatgpt", undefined);
 		}
 	});
+	test.each(["compaction", "compaction_summary", "compaction_trigger", "context_management"])(
+		"rejects hook-injected %s before fetch",
+		async type => {
+			let called = false;
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [] },
+				{
+					apiKey: "synthetic-token",
+					onPayload: payload => ({
+						...(payload as object),
+						...(type === "context_management"
+							? { context_management: [{ type: "compaction", compact_threshold: 100 }] }
+							: { input: [{ type }] }),
+					}),
+					fetch: async () => {
+						called = true;
+						return completion();
+					},
+				},
+			).result();
+			expect(result.errorMessage).toContain("Native compaction");
+			expect(called).toBe(false);
+		},
+	);
+
+	test("rejects saved compaction history before fetch", async () => {
+		let called = false;
+		const result = await streamOpenAIResponses(
+			model,
+			{
+				messages: [
+					{
+						role: "user",
+						content: "continue",
+						timestamp: 0,
+						providerPayload: {
+							type: "openaiResponsesHistory",
+							items: [{ type: "compaction", encrypted_content: "synthetic" }],
+						},
+					},
+				],
+			},
+			{
+				apiKey: "synthetic-token",
+				fetch: async () => {
+					called = true;
+					return completion();
+				},
+			},
+		).result();
+		expect(result.errorMessage).toContain("Native compaction");
+		expect(called).toBe(false);
+	});
+
+	test("permits encrypted reasoning in the final payload", async () => {
+		let body: Record<string, unknown> | undefined;
+		await streamOpenAIResponses(
+			model,
+			{ messages: [] },
+			{
+				apiKey: "synthetic-token",
+				onPayload: payload => ({
+					...(payload as object),
+					input: [{ type: "reasoning", id: "rs_synthetic", summary: [], encrypted_content: "synthetic" }],
+				}),
+				fetch: async (_input, init) => {
+					body = JSON.parse(String(init?.body));
+					return completion();
+				},
+			},
+		).result();
+		expect(body?.input).toEqual([
+			{ type: "reasoning", id: "rs_synthetic", summary: [], encrypted_content: "synthetic" },
+		]);
+	});
 
 	test("plain Responses deployments retain conversation payloads", async () => {
 		const apiModel = getBundledModel<"openai-responses">("openai", "gpt-5.4");

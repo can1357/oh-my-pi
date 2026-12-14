@@ -38,8 +38,28 @@ async function registrations() {
 	return { first, second };
 }
 
+it("checks a prospective registration without binding or migrating the session", async () => {
+	const { first, second } = await registrations();
+	const { auth, store } = fixture;
+	const hash = registrationIdentityHash(provider, second)!;
+	const options = { sessionId: "prospective", prospectiveRegistration: { hash } };
+	expect(auth.keys.source(provider, options)).toEqual({ kind: "oauth", concrete: true });
+	expect(store.getCacheStrict(`session:binding:${provider}:prospective`)).toBeNull();
+	expect(await auth.keys.get(provider, "prospective")).toBe("first-access");
+	expect(auth.keys.source(provider, options)).toBeUndefined();
+	expect(await auth.keys.get(provider, "prospective")).toBe("first-access");
+
+	const lease = auth.sessions.restrict(provider, "restricted-probe", [resolveCredentialIdentityKey(provider, first)!]);
+	expect(
+		auth.keys.source(provider, { sessionId: "restricted-probe", prospectiveRegistration: { hash } }),
+	).toBeUndefined();
+	auth.sessions.unrestrict(provider, "restricted-probe", lease);
+	auth.keys.setConfig(provider, "configured-key");
+	expect(auth.keys.source(provider, { prospectiveRegistration: { hash } })).toBeUndefined();
+});
+
 it("inherits the original registration without substituting a child binding or bypassing restrictions", async () => {
-	const { second } = await registrations();
+	const { first, second } = await registrations();
 	const { auth, store } = fixture;
 	expect(await auth.keys.get(provider, "parent")).toBe("first-access");
 	await selectChatGPTRegistration(second);
@@ -57,6 +77,7 @@ it("inherits the original registration without substituting a child binding or b
 		.find(row => row.credential.type === "oauth" && row.credential.clientId === "first")!;
 	await store.deleteAuthCredential(firstRow.id, "removed");
 	await auth.credentials.reload();
+	expect(auth.sessions.registrationHash(provider, "parent")).toBe(registrationIdentityHash(provider, first));
 	auth.sessions.inherit("parent", "missing-child");
 	await expect(auth.keys.get(provider, "missing-child")).rejects.toThrow();
 	expect(await auth.keys.get(provider, "existing-child")).toBe("second-access");

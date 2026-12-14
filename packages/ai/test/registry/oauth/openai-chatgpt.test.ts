@@ -176,6 +176,25 @@ describe("ChatGPT OAuth login", () => {
 		expect(fx.requests[1]?.init?.redirect).toBe("error");
 	});
 
+	test("continues listening after the optional paste prompt is dismissed", async () => {
+		const fx = await oauthFixture();
+		let prompts = 0;
+		const dismissed = Promise.withResolvers<void>();
+		const attempt = beginLogin(fx, {
+			onManualCodeInput: async (_signal, hint) => {
+				expect(hint).toContain("full callback URL");
+				prompts++;
+				dismissed.resolve();
+				return undefined;
+			},
+		});
+		const authorization = await attempt.authorization();
+		await dismissed.promise;
+		expect((await sendCallback(authorization)).status).toBe(200);
+		await expect(attempt.login).resolves.toMatchObject({ clientId: CLIENT_ID });
+		expect(prompts).toBe(1);
+	});
+
 	test("persists its host identity before browser authorization and registration only after verification", async () => {
 		const fx = await oauthFixture({ tokenResponses: [Response.json({ access_token: "access" })] });
 		const attempt = beginLogin(fx);
@@ -249,7 +268,7 @@ describe("ChatGPT OAuth login", () => {
 
 	test("falls back when Bun reports a busy preferred port only in its message", async () => {
 		const serve = Bun.serve;
-		const spy = spyOn(Bun, "serve").mockImplementation(((options: Parameters<typeof Bun.serve>[0]) => {
+		const spy = spyOn(Bun, "serve").mockImplementation(((options: Bun.Serve.Options<unknown, string>) => {
 			if ("port" in options && options.port === 1455)
 				throw new Error("Failed to start server. Is port 1455 in use?");
 			return serve(options);

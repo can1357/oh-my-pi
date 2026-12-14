@@ -137,17 +137,21 @@ describe("logins an auth broker stores but does not serve", () => {
 				idToken: "local-identity",
 			};
 			const [row] = await brokerStorage.credentials.upsert(provider, credential);
-			const [legacyDisabled] = await brokerStorage.credentials.upsert(provider, {
-				...credential,
-				clientId: "legacy-disabled-client",
-				email: "legacy@example.com",
-			});
+			const legacyDisabled = (
+				await brokerStorage.credentials.upsert(provider, {
+					...credential,
+					clientId: "legacy-disabled-client",
+					email: "legacy@example.com",
+				})
+			).find(entry => entry.credential.type === "oauth" && entry.credential.clientId === "legacy-disabled-client");
 			if (!row || !legacyDisabled) throw new Error(`expected ${provider} credentials`);
+			expect(legacyDisabled.id).not.toBe(row.id);
 			// Old broker databases may retain disabled device-bound rows.
 			brokerDb
 				.query("UPDATE auth_credentials SET disabled_cause = ? WHERE id = ?")
 				.run("legacy disabled", legacyDisabled.id);
 			await brokerStorage.credentials.reload();
+			expect(brokerStore.listAuthCredentials(provider).map(entry => entry.id)).toContain(row.id);
 			const blockedUntilMs = Date.now() + 60_000;
 			brokerStorage.blocks.upsert({
 				credentialId: row.id,

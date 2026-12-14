@@ -267,8 +267,9 @@ class RemoteKeys
 	}
 
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
-		// The shared availability table describes the profile default, not session pins.
-		if (options?.sessionId !== undefined) return this.#remote.callSync("keys.source", provider, options);
+		// The shared availability table describes the profile default, not session pins or prospective bindings.
+		if (options?.sessionId !== undefined || options?.prospectiveRegistration !== undefined)
+			return this.#remote.callSync("keys.source", provider, options);
 		return this.#availability.source(provider, options?.env ?? "dedicated");
 	}
 	keyless(provider: string): boolean {
@@ -354,7 +355,7 @@ interface RemoteLease {
 
 class RemoteSessions
 	extends remoteClass<AuthStorageProtocol>()(
-		{ pin: "callSync", permits: "callSync", release: "callSync" },
+		{ pin: "callSync", registrationHash: "callSync", permits: "callSync", release: "callSync" },
 		"sessions.",
 	)
 	implements SessionsApi

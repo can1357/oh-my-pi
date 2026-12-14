@@ -125,6 +125,26 @@ afterEach(() => {
 });
 
 describe("openai-responses socket-drop resume", () => {
+	it("never polls a restricted bearer after a reasoning-only socket drop", async () => {
+		const subscription = getBundledModel<"openai-responses">("openai-chatgpt", "gpt-6.2-sol");
+		const requests: Array<{ url: string; method: string }> = [];
+		const fetch: FetchImpl = async (input, init) => {
+			requests.push({ url: String(input), method: init?.method ?? "GET" });
+			return new Response(dyingSseBody("resp_synthetic", { completedReasoning: true }), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		await streamOpenAIResponses(
+			{ ...subscription, compat: { ...subscription.compat, storeResponses: true } },
+			context,
+			{ apiKey: "synthetic-token", fetch, storeResponses: true, providerRetryWait: noWait },
+		).result();
+		expect(requests.length).toBeGreaterThan(0);
+		expect(
+			requests.every(request => request.method === "POST" && request.url === "https://api.openai.com/v1/responses"),
+		).toBe(true);
+	});
+
 	it("adopts the stored result on the bundled muse-code model instead of replaying the turn", async () => {
 		// The run keeps going server-side after the socket dies: an in-flight 404 first, then
 		// the finished result. The turn adopts it with one POST.

@@ -773,6 +773,8 @@ export interface ResetCreditAccountStatus extends UsageResetCredits {
 export interface AuthSourceOptions {
 	/** Resolve registration-bound credentials as of this session's selected account. */
 	sessionId?: string;
+	/** Evaluate a destination's saved binding without installing or migrating it. */
+	prospectiveRegistration?: { hash?: string; allowedIdentityKeys?: readonly string[] };
 	/**
 	 * `"dedicated"` (default): only the provider's own env var counts (xai-oauth: XAI_OAUTH_TOKEN only).
 	 * `"aliases"`: also accept cross-provider aliases (`getEnvApiKey(provider)`, e.g. xai-oauth borrowing XAI_API_KEY).
@@ -1341,6 +1343,14 @@ export interface OAuthApi {
  */
 export type SessionRestrictionLease = symbol;
 
+/** A stored credential or a durable registration restored from a transcript. */
+export type SessionPinTarget = number | { registrationHash: string; restoredAtMs: number };
+
+/** Restore an ordinary automatic affinity at its original last-use time. */
+export interface SessionPinOptions {
+	restoredAtMs?: number;
+}
+
 /** Session credential affinity operations. */
 export interface SessionsApi {
 	/**
@@ -1358,12 +1368,9 @@ export interface SessionsApi {
 	 * A registration hash instead restores the exact saved registration, even
 	 * when it is unavailable. In that case no other account can serve the session.
 	 */
-	pin(
-		provider: string,
-		sessionId: string,
-		target: number | { registrationHash: string; restoredAtMs: number },
-		options?: { restoredAtMs?: number },
-	): boolean;
+	pin(provider: string, sessionId: string, target: SessionPinTarget, options?: SessionPinOptions): boolean;
+	/** Read the mandatory registration binding, including a disconnected registration. */
+	registrationHash(provider: string, sessionId: string): string | undefined;
 	/**
 	 * Copy stored credential affinities from one live session to another.
 	 *

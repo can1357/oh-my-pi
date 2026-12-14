@@ -251,6 +251,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 
 		"sessions.pin": (storage, provider, sessionId, credentialId, options) =>
 			storage.sessions.pin(provider, sessionId, credentialId, options),
+		"sessions.registrationHash": (storage, provider, sessionId) =>
+			storage.sessions.registrationHash(provider, sessionId),
 		"sessions.inherit": (storage, source, target, table) =>
 			storage.sessions.inherit(
 				source,

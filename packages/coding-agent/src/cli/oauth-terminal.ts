@@ -183,8 +183,8 @@ export async function runTerminalOAuthLogin(
 		},
 		...(usesManualInput
 			? {
-					onManualCodeInput(signal) {
-						return ask("Paste the address from your browser (or the code it shows):", signal);
+					onManualCodeInput(signal, hint) {
+						return ask(hint ?? "Paste the address from your browser (or the code it shows):", signal);
 					},
 				}
 			: undefined),

@@ -15,7 +15,12 @@ import {
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createAgentSession } from "../src/sdk";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
-import { credentialPinHash, recordCredentialPin, seedCredentialPins } from "../src/session/credential-pin";
+import {
+	captureRegistrationPins,
+	credentialPinHash,
+	recordCredentialPin,
+	seedCredentialPins,
+} from "../src/session/credential-pin";
 import { SessionManager } from "../src/session/session-manager";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -179,6 +184,52 @@ describe("credential pins", () => {
 		const identity = storage.oauth.identity("anthropic", sessionId);
 		expect(manager.getCredentialPins().get("anthropic")?.hash).toBe(credentialPinHash("anthropic", identity!));
 	});
+	test("forks an ordinary broker-only conversation on a store without local registration bindings", async () => {
+		const broker = startAuthBroker({
+			storage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["test"],
+			disableRefresher: true,
+		});
+		let auth: AuthStorage | undefined;
+		try {
+			const client = new AuthBrokerClient({ url: broker.url, token: "test" });
+			const initial = await client.fetchSnapshot();
+			if (initial.status !== 200) throw new Error("Expected a broker snapshot");
+			auth = new AuthStorage(
+				new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot, streamSnapshots: false }),
+			);
+			await auth.credentials.reload();
+			const manager = SessionManager.create(tempDir.path(), tempDir.join("ordinary"));
+			manager.appendModelChange("anthropic/claude-sonnet-4-5");
+			manager.appendMessage({ role: "user", content: "keep this", timestamp: Date.now() });
+			const reply = manager.appendMessage(assistantMessage("anthropic", Date.now()));
+			await manager.flush();
+			const { session } = await createAgentSession({
+				...bareSessionOptions(),
+				authStorage: auth,
+				agentDir: tempDir.path(),
+				cwd: tempDir.path(),
+				sessionManager: manager,
+			});
+			try {
+				const original = session.sessionFile;
+				expect(await session.fork(reply)).toBe(true);
+				expect(session.sessionFile).toBeDefined();
+				expect(session.sessionFile).not.toBe(original);
+				expect(session.sessionManager.getBranch()).toContainEqual(
+					expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "keep this" }) }),
+				);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			auth?.close();
+			await broker.close();
+			storage.close();
+		}
+	});
+
 	test.each([true, false])(
 		"restores a ChatGPT registration through a fresh hybrid cache (available=%s)",
 		async available => {
@@ -235,6 +286,14 @@ describe("credential pins", () => {
 				const manager = SessionManager.create(tempDir.path(), tempDir.path());
 				const sessionId = manager.getSessionId();
 				expect((await first.auth.oauth.access(provider, sessionId))?.accessToken).toBe("access-a");
+				const noPin = SessionManager.create(tempDir.path(), tempDir.path());
+				const noPinReply = noPin.appendMessage(assistantMessage(provider, Date.now()));
+				noPin.createBranchedSession(noPinReply, {
+					trigger: "fork",
+					registrationPins: captureRegistrationPins(first.auth, sessionId),
+				});
+				const noPinFile = noPin.getSessionFile()!;
+				await noPin.close();
 				manager.appendModelChange(model);
 				manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 				manager.appendMessage(assistantMessage(provider, Date.now()));
@@ -255,6 +314,39 @@ describe("credential pins", () => {
 				await reopened.local.saveOAuth(provider, b);
 				await reopened.auth.credentials.reload();
 				const resumed = await SessionManager.open(file);
+				const noPinFork = await SessionManager.open(noPinFile);
+				seedCredentialPins(reopened.auth, noPinFork, noPinFork.getSessionId());
+				expect((await reopened.auth.oauth.access(provider, noPinFork.getSessionId()))?.accessToken).toBe(
+					available ? "access-a" : undefined,
+				);
+				await noPinFork.close();
+				// The first assistant reply precedes its pin in the journal. Cutting
+				// there must retain A's binding even after B becomes the default.
+				const cut = await SessionManager.open(file);
+				const reply = cut.getBranch().find(entry => entry.type === "message" && entry.message.role === "assistant");
+				if (!reply) throw new Error("Expected an assistant reply");
+				cut.createBranchedSession(reply.id, { trigger: "fork" });
+				const forkId = cut.getSessionId();
+				const forkFile = cut.getSessionFile()!;
+				seedCredentialPins(reopened.auth, cut, forkId);
+				expect((await reopened.auth.oauth.access(provider, forkId))?.accessToken).toBe(
+					available ? "access-a" : undefined,
+				);
+				const forkClient = await openClient("fork-reopened.db");
+				try {
+					if (available) await forkClient.local.saveOAuth(provider, a);
+					await forkClient.local.saveOAuth(provider, b);
+					await forkClient.auth.credentials.reload();
+					const reopenedFork = await SessionManager.open(forkFile);
+					seedCredentialPins(forkClient.auth, reopenedFork, forkId);
+					expect((await forkClient.auth.oauth.access(provider, forkId))?.accessToken).toBe(
+						available ? "access-a" : undefined,
+					);
+					await reopenedFork.close();
+				} finally {
+					forkClient.auth.close();
+					await cut.close();
+				}
 				expect(reopened.auth.oauth.accounts(provider, sessionId).find(account => account.active)?.pinned).toBe(
 					false,
 				);
@@ -315,6 +407,15 @@ describe("credential pins", () => {
 								await child.dispose();
 							}
 						}
+						expect(await session.fork(reply.id)).toBe(true);
+						expect((await client.auth.oauth.access(provider, session.sessionId))?.accessToken).toBe("access-a");
+						const forkedFile = session.sessionFile;
+						if (!forkedFile) throw new Error("Expected an entry-fork session file");
+						const forked = await SessionManager.open(forkedFile);
+						expect(forked.getCredentialPins().get(provider)?.hash).toBe(
+							resumed.getCredentialPins().get(provider)?.hash,
+						);
+						await forked.close();
 						const fresh = session.freshSession();
 						expect(fresh?.sessionId).not.toBe(sessionId);
 						expect((await client.auth.oauth.access(provider, session.sessionId))?.accessToken).toBe("access-a");

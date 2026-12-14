@@ -246,14 +246,27 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated", sessionId }: AuthSourceOptions = {}): AuthSource | undefined {
+	source(
+		provider: string,
+		{ env = "dedicated", sessionId, prospectiveRegistration }: AuthSourceOptions = {},
+	): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
 		if (authPolicyFor(provider)?.noKeyFallback) {
 			if (this.#deps.overrides.configKey(provider) !== undefined) return undefined;
 			return this.#deps.pool
 				.credentials(provider)
 				.some(
-					credential => credential.type === "oauth" && this.#deps.affinity.allows(provider, sessionId, credential),
+					credential =>
+						credential.type === "oauth" &&
+						(prospectiveRegistration
+							? this.#deps.affinity.allowsProspective(
+									provider,
+									sessionId,
+									credential,
+									prospectiveRegistration.hash,
+									prospectiveRegistration.allowedIdentityKeys,
+								)
+							: this.#deps.affinity.allows(provider, sessionId, credential)),
 				)
 				? { kind: "oauth", concrete: true }
 				: undefined;
@@ -301,6 +314,7 @@ export class KeyCascade implements KeysApi {
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (providerPauseReason(provider) !== undefined) return undefined;
 		const subscription = authPolicyFor(provider)?.noKeyFallback === true;
+		if (subscription && this.#deps.overrides.configKey(provider) !== undefined) return undefined;
 		const runtimeKey = subscription ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;

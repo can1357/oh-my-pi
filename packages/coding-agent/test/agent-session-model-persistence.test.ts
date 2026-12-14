@@ -233,6 +233,19 @@ describe("AgentSession model persistence", () => {
 		expect(modelValue(created.session.model!)).toBe(modelValue(result!.model));
 		expect(created.settings.getModelRole("default")).toBe(defaultValue);
 	});
+	it("cycles past an unavailable credential to the next usable model", async () => {
+		const created = createSession({ initialModel: sonnet45 });
+		const available = spyOn(sharedModelRegistry, "getAvailable").mockReturnValue([sonnet45, glm, sonnet46]);
+		const key = spyOn(sharedModelRegistry, "getApiKey").mockImplementation(async model =>
+			model.id === glm.id ? undefined : "test-key",
+		);
+		try {
+			expect((await created.session.cycleModel())?.model.id).toBe(sonnet46.id);
+		} finally {
+			available.mockRestore();
+			key.mockRestore();
+		}
+	});
 
 	it("cycles from a pinned free model using its unpinned scope slot", async () => {
 		const free = { ...glm, id: `${glm.id}:free` };
