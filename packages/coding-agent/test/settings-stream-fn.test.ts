@@ -10,7 +10,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	cfgProvidersKimiApiFormat,
 	cfgProvidersMuseCodeStoreResponses,
-	cfgThinkingBudgets,
 	cfgThinkingBudgetsLow,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
@@ -102,21 +101,21 @@ function replayedReasoningContext(producer: Model): Context {
 
 describe("createSettingsAwareStreamFn", () => {
 	it("sends configured thinking budgets and Kimi format when the caller omits them", () => {
-		// Advisor reviews and other callers of this wrapper never saw these settings while
-		// they lived only on the primary stream wrapper: a budget or Kimi format change
-		// was silently ignored.
+		// Advisor reviews use this wrapper. Schema defaults must not ride along: an
+		// unset effort stays absent so the model keeps its own budget (Gemini 2.5 Pro
+		// high is 32,768 in the catalog, 16,384 in the settings default).
 		const settings = Settings.isolated({});
 		const { fn, calls } = captureBase();
 		const wrapped = createSettingsAwareStreamFn(settings, fn);
 
 		wrapped(stubModel, stubContext, { apiKey: "k" });
-		expect(calls[0]?.options?.thinkingBudgets).toEqual(cfgThinkingBudgets.get(settings));
+		expect(calls[0]?.options?.thinkingBudgets).toBeUndefined();
 		expect(calls[0]?.options?.kimiApiFormat).toBeUndefined();
 
 		cfgThinkingBudgetsLow.set(settings, 777);
 		cfgProvidersKimiApiFormat.set(settings, "openai");
 		wrapped(stubModel, stubContext, undefined);
-		expect(calls[1]?.options?.thinkingBudgets?.low).toBe(777);
+		expect(calls[1]?.options?.thinkingBudgets).toEqual({ low: 777 });
 		expect(calls[1]?.options?.kimiApiFormat).toBe("openai");
 
 		// A caller-supplied value replaces the setting, including a zeroed cache-warm budget.
@@ -126,7 +125,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 		cfgProvidersKimiApiFormat.set(settings, "auto");
 		wrapped(stubModel, stubContext, { thinkingBudgets: undefined });
-		expect(calls[3]?.options?.thinkingBudgets?.low).toBe(777);
+		expect(calls[3]?.options?.thinkingBudgets).toEqual({ low: 777 });
 		expect(calls[3]?.options?.kimiApiFormat).toBeUndefined();
 	});
 
