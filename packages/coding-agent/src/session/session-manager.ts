@@ -3940,6 +3940,9 @@ export class SessionManager {
 								oldSessionFile,
 								newSessionFile,
 								() => !this.#relocationOwnershipLost(),
+								() => {
+									if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = true;
+								},
 							);
 						}
 						sessionMoved = true;

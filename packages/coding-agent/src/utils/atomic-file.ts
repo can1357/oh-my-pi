@@ -148,6 +148,7 @@ export async function moveFileAcrossDevices(
 	source: string,
 	destination: string,
 	shouldPublish?: () => boolean,
+	onPublished?: () => void,
 ): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
@@ -176,6 +177,7 @@ export async function moveFileAcrossDevices(
 				fs.unlinkSync(destination);
 				throw error;
 			}
+			onPublished?.();
 			return;
 		}
 	} finally {

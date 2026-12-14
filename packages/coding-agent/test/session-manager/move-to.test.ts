@@ -366,6 +366,43 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("does not write to a recreated source during cross-device staging cleanup", async () => {
+		const { session, oldFile } = await customSession();
+		const originalSize = fs.statSync(oldFile).size;
+		const foreign = "foreign".padEnd(originalSize, "x");
+		const unlink = fs.promises.unlink.bind(fs.promises);
+		const cleanupStarted = Promise.withResolvers<void>();
+		const resumeCleanup = Promise.withResolvers<void>();
+		let paused = false;
+		const unlinkSpy = spyOn(fs.promises, "unlink").mockImplementation(async file => {
+			if (!paused && file.toString().endsWith(".move")) {
+				paused = true;
+				cleanupStarted.resolve();
+				await resumeCleanup.promise;
+			}
+			return unlink(file);
+		});
+		const renameSpy = failRename(from => (from === oldFile ? fsError("EXDEV", "cross-device move") : undefined));
+
+		const moving = session.moveTo(cwdB);
+		moving.catch(() => undefined);
+		try {
+			await cleanupStarted.promise;
+			await Bun.write(oldFile, foreign);
+			session.appendMessage({ role: "user", content: "during cleanup", timestamp: 2 });
+			resumeCleanup.resolve();
+			await moving;
+		} finally {
+			resumeCleanup.resolve();
+			unlinkSpy.mockRestore();
+			renameSpy.mockRestore();
+		}
+
+		expect(await Bun.file(oldFile).text()).toBe(foreign);
+		expect(hasUserMessage(await loadEntriesFromFile(session.getSessionFile()!), "during cleanup")).toBe(true);
+		await session.close();
+	});
+
 	it.each([
 		{ failure: "publication finds an occupied destination", error: undefined },
 		{ failure: "its artifacts cannot be relocated", error: "artifact move denied" },
