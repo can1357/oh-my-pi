@@ -55,6 +55,10 @@ it.each([
 	{ mode: "json" as const, outputSchema: undefined, stream: "stderr" },
 	// A schema run's stdout is the result alone.
 	{ mode: undefined, outputSchema: "{}", stream: "stderr" },
+	// Protocol clients read only frames on stdout.
+	{ mode: "rpc" as const, outputSchema: undefined, stream: "stderr" },
+	{ mode: "rpc-ui" as const, outputSchema: undefined, stream: "stderr" },
+	{ mode: "acp" as const, outputSchema: undefined, stream: "stderr" },
 ])("writeStartupNotice writes to $stream for mode=$mode schema=$outputSchema", ({ mode, outputSchema, stream }) => {
 	const written = { stdout: "", stderr: "" };
 	for (const name of ["stdout", "stderr"] as const) {

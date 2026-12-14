@@ -1,14 +1,16 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
+	directoryIsEnterable,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
@@ -141,7 +143,8 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
-import { sessionDirForCwd } from "./session/session-paths";
+import { readSessionHeaderPrefix } from "./session/session-header-id";
+import { isSameDirectory, sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -265,12 +268,20 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 	};
 }
 
-/** A startup notice goes to stdout, except where stdout carries structured output: `--mode json` and `--output-schema`. */
+/**
+ * A startup notice goes to stdout, except where stdout carries structured output: `--mode json`, `--output-schema`,
+ * and the protocol modes (`rpc`, `rpc-ui`, `acp`), whose clients read only frames there.
+ */
 export function writeStartupNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): void {
 	startupNoticeStream(parsedArgs).write(text);
 }
 
 function startupNoticeStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
+	return parsedArgs.mode === "acp" || isRpcMode(parsedArgs.mode) ? process.stderr : commandOutputStream(parsedArgs);
+}
+
+/** Where a command's own result (`--version`, `--export`) goes: stdout, unless it carries `--mode json` or a schema result. */
+function commandOutputStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
 	return parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout;
 }
 
@@ -1078,6 +1089,40 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 }
 
 /**
+ * Refuses to resume a session recorded in an enterable directory other than an explicit `--cwd`:
+ * startup would move into the recorded directory and leave `--cwd` unused. A recorded directory
+ * that is gone or cannot be entered keeps its own handling (move prompt, launch-cwd fallback).
+ */
+async function assertResumeMatchesExplicitCwd(
+	parsed: Pick<Args, "cwd" | "restore">,
+	sessionArg: string,
+	forkArg: string,
+	recordedCwd: string | undefined,
+): Promise<void> {
+	const explicitCwd = parsed.cwd;
+	// `--restore` resumes in place in --cwd: omp's own relaunch (`/restart`, OSC 7577) passes the live cwd,
+	// which differs from the header when the session fell back to --cwd.
+	if (!explicitCwd || !recordedCwd || parsed.restore) return;
+	if (path.resolve(recordedCwd) === path.resolve(explicitCwd)) return;
+	if (!(await directoryIsEnterable(recordedCwd))) return;
+	if (await isSameDirectory(recordedCwd, explicitCwd)) return;
+	throw new SessionResolutionError(
+		`Session "${sessionArg}" was recorded in ${recordedCwd}, not in --cwd ${explicitCwd}.`,
+		`Drop --cwd to resume it in ${recordedCwd}, or replace the resume flag with --fork ${forkArg} to continue it as a new session in ${explicitCwd}.`,
+	);
+}
+
+/** The cwd in a session file's header; `undefined` when the file is missing or holds no valid header, which the open then reports. */
+async function readRecordedCwd(sessionPath: string): Promise<string | undefined> {
+	try {
+		return (await readSessionHeaderPrefix(sessionPath))?.header.cwd;
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
+		throw err;
+	}
+}
+
+/**
  * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
  * Returns `undefined` when the user declines the move.
  */
@@ -1386,6 +1431,14 @@ export async function createSessionManager(
 		if (isSessionPathArg(sessionArg)) {
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = await findSessionContinuation(sessionArg);
+			// Only an explicit --cwd pays for reading the header before the open.
+			if (parsed.cwd) {
+				// `--fork` does not follow continuations: name the copy that holds the newest turns.
+				const recorded = continuation
+					? { cwd: continuation.session.cwd, forkArg: continuation.session.path }
+					: { cwd: await readRecordedCwd(sessionArg), forkArg: sessionArg };
+				await assertResumeMatchesExplicitCwd(parsed, sessionArg, recorded.forkArg, recorded.cwd);
+			}
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -1401,6 +1454,8 @@ export async function createSessionManager(
 		}
 		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
+		const forkArg = target.continuation ? target.session.path : sessionArg;
+		await assertResumeMatchesExplicitCwd(parsed, sessionArg, forkArg, target.session.cwd);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
 		return manager && (await forkIfMovedAway(manager, sessionDir));
@@ -1837,7 +1892,7 @@ export async function runRootCommand(
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
 		if (parsedArgs.version) {
-			writeStartupNotice(parsedArgs, `${VERSION}\n`);
+			commandOutputStream(parsedArgs).write(`${VERSION}\n`);
 			process.exit(0);
 		}
 
@@ -1851,7 +1906,7 @@ export async function runRootCommand(
 			} catch (error: unknown) {
 				exitWithError(`Error: ${error instanceof Error ? error.message : "Failed to export session"}`);
 			}
-			writeStartupNotice(parsedArgs, `Exported to: ${result}\n`);
+			commandOutputStream(parsedArgs).write(`Exported to: ${result}\n`);
 			process.exit(0);
 		}
 
@@ -2111,6 +2166,10 @@ export async function runRootCommand(
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
+		const warnBeforeSession = (notice: string) => {
+			if (isInteractive) notifs.push({ kind: "warn", message: notice });
+			else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
+		};
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
 		const adoptResumedProject = async (manager: SessionManager, recordedCwd: string | undefined) => {
 			const previousCwd = cwd;
@@ -2122,17 +2181,27 @@ export async function runRootCommand(
 			);
 			cwd = resumedProject.cwd;
 			if (resumedProject.chdirFailed) {
-				const notice = `Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`;
-				if (isInteractive) notifs.push({ kind: "warn", message: notice });
-				else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
+				warnBeforeSession(`Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`);
 			}
 			if (cwd !== previousCwd) {
-				// Keep session construction on the destination even past an explicit --cwd.
+				// Keep session construction on the destination even past an explicit --cwd: the picker
+				// and imports may choose another project's session (`--resume <id>` refuses a mismatch).
 				parsedArgs.cwd = cwd;
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		if (typeof parsedArgs.resume === "string" && parsedArgs.cwd && sessionManager && !parsedArgs.noSession) {
+			// An explicit --cwd keeps startup on that path. The open may still have chosen another: a header directory
+			// that became enterable or a session another process moved since the check, a `--restore` in place, or
+			// another path to --cwd itself (a bind mount) whose parents and project discovery differ.
+			const openedCwd = sessionManager.getCwd();
+			if (normalizePathForComparison(openedCwd) !== normalizePathForComparison(cwd)) {
+				sessionManager.setCwdWithoutRelocation(cwd);
+				if (!(await isSameDirectory(openedCwd, cwd))) {
+					warnBeforeSession(`Resumed session opened in ${openedCwd}; staying in --cwd ${cwd}.`);
+				}
+			}
+		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
 		}
 
@@ -2180,7 +2249,7 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await SessionManager.open(chosen.path, parsedArgs.sessionDir),
 					parsedArgs.sessionDir,
 				),
 			);

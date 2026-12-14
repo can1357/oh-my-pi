@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+
 ### Fixed
 
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- `/fork` and `/new` now save to `--session-dir` in a session picked from `omp --resume`, and in one resumed outside its recorded directory unless `--session-dir` is named like the recorded project's session folder ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- `--continue` on a volume without file IDs (which reports inode 0 for every directory) no longer takes an unrelated directory on the same volume for the session's moved project ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- Subagents revived in a session that runs outside the directory they recorded (a resume with `--cwd`, `/restart` after a fallback) now work in the session's directory instead of the recorded one; subagents spawned under an isolated subagent keep its worktree, and those of other sessions keep their recorded directory ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ## [19.6.1] - 2026-12-14
 
