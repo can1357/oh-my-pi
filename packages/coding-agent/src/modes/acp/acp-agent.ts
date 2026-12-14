@@ -2310,12 +2310,8 @@ export class AcpAgent implements Agent {
 			}
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
-				const calls = promptTurn.publishedToolCalls;
-				if (calls.size >= 4096) {
-					const oldest = calls.keys().next().value;
-					if (oldest !== undefined) calls.delete(oldest);
-				}
-				calls.set(event.toolCallId, {
+				// Bounded by in-flight calls: every start/end above removes its entry.
+				promptTurn.publishedToolCalls.set(event.toolCallId, {
 					name: event.toolName,
 					delivered: delivery.then(
 						() => true,

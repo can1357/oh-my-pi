@@ -1,6 +1,5 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ToolAbortError } from "../tools/tool-errors";
-import type { ClientBridgePermissionOutcome } from "./client-bridge";
 import type { SessionToolsHost } from "./session-tools";
 
 type PermissionHost = Pick<
@@ -9,18 +8,15 @@ type PermissionHost = Pick<
 >;
 
 /** Runs an ACP permission wait with the owning turn's user-steering and abort semantics. */
-export async function requestPermissionWithSteering(
+export async function requestPermissionWithSteering<T>(
 	host: PermissionHost,
 	signal: AbortSignal | undefined,
 	context: AgentToolContext | undefined,
-	request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
+	request: (steeringSignal: AbortSignal) => Promise<T>,
 	beforeWait?: () => void | Promise<void>,
-): Promise<Extract<ClientBridgePermissionOutcome, { outcome: "selected" }>> {
+): Promise<T> {
 	if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
-	type PermissionRaceResult =
-		| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
-		| { kind: "aborted" }
-		| { kind: "steered" };
+	type PermissionRaceResult = { kind: "permission"; outcome: T } | { kind: "aborted" } | { kind: "steered" };
 	const { promise: abortPromise, resolve: resolveAbort } = Promise.withResolvers<PermissionRaceResult>();
 	const onAbort = () => resolveAbort({ kind: "aborted" });
 	signal?.addEventListener("abort", onAbort, { once: true });
@@ -76,18 +72,11 @@ export async function requestPermissionWithSteering(
 	};
 	// Side loops observe the session queue directly; primary calls must also satisfy
 	// the loop's interrupt policy, signalled by its batch steering signal.
+	// An already-aborted arrival signal adds nothing: its wake needs an aborted loop signal, handled here.
 	const canInterrupt = !context?.primarySessionToolCall || !primarySteeringSignal || steeringSignal.aborted;
 	if (canInterrupt) onLoopSteer();
-	if (steeringSignal.aborted) {
-		onLoopSteer();
-	} else {
-		steeringSignal.addEventListener("abort", onLoopSteer);
-	}
-	if (arrivalSignal.aborted) {
-		onArrival();
-	} else {
-		arrivalSignal.addEventListener("abort", onArrival);
-	}
+	if (!steeringSignal.aborted) steeringSignal.addEventListener("abort", onLoopSteer);
+	arrivalSignal.addEventListener("abort", onArrival);
 
 	try {
 		// The announcement may flush the journal; keep the parked steering window active throughout it.
@@ -102,8 +91,7 @@ export async function requestPermissionWithSteering(
 			return Promise.race([permissionPromise, abortPromise, steerPromise]);
 		});
 		if (raced.kind === "steered") throw new ToolAbortError("Permission request superseded by user steering");
-		if (raced.kind === "aborted" || signal?.aborted || raced.outcome.outcome === "cancelled")
-			throw new ToolAbortError("Permission request cancelled");
+		if (raced.kind === "aborted" || signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 		return raced.outcome;
 	} finally {
 		signal?.removeEventListener("abort", onAbort);

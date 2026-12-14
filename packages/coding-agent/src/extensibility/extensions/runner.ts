@@ -1,8 +1,8 @@
-import type { ClientBridge, ClientBridgePermissionOutcome } from "../../session/client-bridge";
 /**
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ClientBridge } from "../../session/client-bridge";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -656,11 +656,11 @@ export class ExtensionRunner {
 	/** ACP client capabilities used by tool approval prompts in this session. */
 	clientBridge: ClientBridge | undefined;
 	/** Runs ACP permissions with the owning session steering policy. */
-	requestAcpPermission?: (
+	requestAcpPermission?: <T>(
 		signal: AbortSignal | undefined,
 		context: AgentToolContext | undefined,
-		request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
-	) => Promise<ClientBridgePermissionOutcome>;
+		request: (steeringSignal: AbortSignal) => Promise<T>,
+	) => Promise<T>;
 	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
@@ -1254,11 +1254,6 @@ export class ExtensionRunner {
 	 */
 	setUserWaitTracker(track: UserWaitTracker): void {
 		this.#trackUserWait = track;
-	}
-
-	/** Tracks a direct client approval request as a wait for the user. */
-	waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
-		return this.#trackUserWait ? this.#trackUserWait(dialog) : dialog();
 	}
 
 	/** Waits until the interactive transcript can show the tool call being approved. */

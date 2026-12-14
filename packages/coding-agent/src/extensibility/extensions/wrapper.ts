@@ -305,13 +305,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			safe.stack = stack;
 			throw safe;
 		} finally {
-			if (permissionOnly.bridge?.finishPermissionToolCall) {
-				try {
-					await permissionOnly.bridge.finishPermissionToolCall(permissionOnly.toolCallId ?? toolCallId, status);
-				} catch (error) {
+			permissionOnly.bridge
+				?.finishPermissionToolCall?.(permissionOnly.toolCallId ?? toolCallId, status)
+				.catch(error => {
 					logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
-				}
-			}
+				});
 		}
 	}
 
@@ -554,113 +552,100 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 			const bridge = this.runner.clientBridge;
 			const safetyChecks = pendingSafetyChecks.length > 0;
+			const requestAcpPermission = this.runner.requestAcpPermission;
 			const usePermission =
 				!!bridge?.capabilities.requestPermission &&
 				!!bridge.requestPermission &&
+				!!requestAcpPermission &&
 				approvalMode !== "always-ask-cached" &&
 				resolved.source !== "restriction" &&
 				!safetyChecks;
 			const hasUI = this.runner.hasUI() || usePermission;
-			let parkedSteering: AbortSignal | undefined;
-			let brokerSignal = signal;
-			const acpUI: ApprovalUI | undefined =
-				usePermission && bridge?.requestPermission
-					? {
-							select: async () => undefined,
-							approve: async (prompt, dialogOptions) => {
-								const dialogSignal = dialogOptions?.signal;
-								const combinedSignal =
-									signal && dialogSignal ? AbortSignal.any([signal, dialogSignal]) : (signal ?? dialogSignal);
-								const options = PERMISSION_OPTIONS.filter(
-									option =>
-										option.kind === "allow_once" ||
-										option.kind === "reject_once" ||
-										(option.kind === "allow_always" && sessionScope !== undefined),
-								).map(option =>
-									option.kind === "allow_always"
-										? { ...option, name: "Always allow in this session" }
-										: option,
-								);
-								const primaryCall = context?.primarySessionToolCall === true;
-								const scheduled = context?.toolCall?.toolCalls[context.toolCall.index];
-								const cursorCall = context?.cursorToolCall;
-								const emittedName =
-									!inheritedLoopDispatch && loopDispatchedToolCall && scheduled?.id === toolCallId
-										? scheduled.name
-										: cursorCall?.id === toolCallId && cursorCall.resolvedName === this.tool.name
-											? cursorCall.name
-											: undefined;
-								const published =
-									primaryCall &&
-									((await bridge.isToolCallPublished?.(
-										toolCallId,
-										this.tool.name,
-										this.tool.customWireName,
-										emittedName,
-									)) ??
-										false);
-								// An unpublished call may reuse an ID from an earlier, completed card.
-								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
-								const label = this.tool.label || this.tool.name;
-								const editLocations =
-									this.tool instanceof EditTool
-										? extractPermissionLocations(
-												observableArgs,
-												this.runner.cwd,
-												this.tool
-													.approvalTargets(observableArgs)
-													.filter(path => !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)),
-											)
-										: [];
-								const request = (steeringSignal: AbortSignal | undefined) => {
-									return bridge.requestPermission!(
-										{
-											toolCallId: wireToolCallId,
-											status: "pending",
-											rawInput: observableArgs,
-											...(!published || replacementInputProvided
-												? {
-														title: secrets?.sanitizeText(label) ?? label,
-														kind: "other",
-														...(published ? { locations: [] } : {}),
-														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
-													}
-												: {}),
-											...(this.tool instanceof EditTool ? { locations: editLocations } : {}),
-										},
-										options,
-										combinedSignal,
-										steeringSignal,
-										() => {
-											if (!published) {
-												permissionOnly.bridge = bridge;
-												permissionOnly.toolCallId = wireToolCallId;
-											}
-										},
-									);
-								};
-								const answer = parkedSteering
-									? await request(parkedSteering)
-									: await this.runner.waitForUser(() => request(undefined));
-								if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
-								const option = options.find(candidate => candidate.optionId === answer.optionId);
-								return option?.kind === "allow_once"
-									? "once"
-									: option?.kind === "allow_always"
-										? "session"
-										: "deny";
-							},
-						}
-					: undefined;
+			// Built inside the steering wait, so the card is dismissed by the same steer that ends the wait.
+			const acpUI = (acpBridge: ClientBridge, steeringSignal: AbortSignal): ApprovalUI => ({
+				select: async () => undefined,
+				approve: async (approvalPrompt, dialogOptions) => {
+					const dialogSignal = dialogOptions?.signal;
+					const combinedSignal =
+						signal && dialogSignal ? AbortSignal.any([signal, dialogSignal]) : (signal ?? dialogSignal);
+					const options = PERMISSION_OPTIONS.filter(
+						option =>
+							option.kind === "allow_once" ||
+							option.kind === "reject_once" ||
+							(option.kind === "allow_always" && sessionScope !== undefined),
+					).map(option =>
+						option.kind === "allow_always" ? { ...option, name: "Always allow in this session" } : option,
+					);
+					const primaryCall = context?.primarySessionToolCall === true;
+					const scheduled = context?.toolCall?.toolCalls[context.toolCall.index];
+					const cursorCall = context?.cursorToolCall;
+					const emittedName =
+						!inheritedLoopDispatch && loopDispatchedToolCall && scheduled?.id === toolCallId
+							? scheduled.name
+							: cursorCall?.id === toolCallId && cursorCall.resolvedName === this.tool.name
+								? cursorCall.name
+								: undefined;
+					const published =
+						primaryCall &&
+						((await acpBridge.isToolCallPublished?.(
+							toolCallId,
+							this.tool.name,
+							this.tool.customWireName,
+							emittedName,
+						)) ??
+							false);
+					// An unpublished call may reuse an ID from an earlier, completed card.
+					const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
+					const label = this.tool.label || this.tool.name;
+					const editLocations =
+						this.tool instanceof EditTool
+							? extractPermissionLocations(
+									observableArgs,
+									this.runner.cwd,
+									this.tool
+										.approvalTargets(observableArgs)
+										.filter(path => !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)),
+								)
+							: [];
+					const answer = await acpBridge.requestPermission!(
+						{
+							toolCallId: wireToolCallId,
+							status: "pending",
+							rawInput: observableArgs,
+							...(!published || replacementInputProvided
+								? {
+										title: secrets?.sanitizeText(label) ?? label,
+										kind: "other",
+										...(published ? { locations: [] } : {}),
+										content: [{ type: "content", content: { type: "text", text: approvalPrompt.full } }],
+									}
+								: {}),
+							...(this.tool instanceof EditTool ? { locations: editLocations } : {}),
+						},
+						options,
+						combinedSignal,
+						steeringSignal,
+						() => {
+							if (!published) {
+								permissionOnly.bridge = acpBridge;
+								permissionOnly.toolCallId = wireToolCallId;
+							}
+						},
+					);
+					if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
+					const option = options.find(candidate => candidate.optionId === answer.optionId);
+					return option?.kind === "allow_once" ? "once" : option?.kind === "allow_always" ? "session" : "deny";
+				},
+			});
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
-				const askBroker = () =>
+				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) =>
 					this.runner.approvalBroker.request(
-						acpUI ?? (hasUI ? this.runner.getUIContext() : undefined),
+						ui,
 						() =>
 							buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
 								reason: approvalCheck.reason,
@@ -694,19 +679,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							},
 						},
 					);
-				if (usePermission && this.runner.requestAcpPermission) {
-					let brokerOutcome: ApprovalOutcome | undefined;
-					await this.runner.requestAcpPermission(signal, context, async steering => {
-						parkedSteering = steering;
-						brokerSignal = signal ? AbortSignal.any([signal, steering]) : steering;
-						brokerOutcome = await askBroker();
-						return { outcome: "selected", optionId: "broker" };
-					});
-					if (!brokerOutcome) throw new ToolAbortError("Permission request cancelled");
-					outcome = brokerOutcome;
-				} else {
-					outcome = await askBroker();
-				}
+				outcome = usePermission
+					? await requestAcpPermission!(signal, context, steering =>
+							askBroker(acpUI(bridge!, steering), signal ? AbortSignal.any([signal, steering]) : steering),
+						)
+					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
 			} catch (err) {
 				cancelPreflight();
 				throw err;
