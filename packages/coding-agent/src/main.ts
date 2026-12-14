@@ -6,7 +6,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir, isFsError } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
@@ -144,7 +144,7 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { readSessionHeaderPrefix } from "./session/session-header-id";
-import { sessionDirForCwd } from "./session/session-paths";
+import { isSameDirectory, sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -1110,25 +1110,6 @@ async function assertResumeMatchesExplicitCwd(
 		`Session "${sessionArg}" was recorded in ${recordedCwd}, not in --cwd ${explicitCwd}.`,
 		`Drop --cwd to resume it in ${recordedCwd}, or replace the resume flag with --fork ${forkArg} to continue it as a new session in ${explicitCwd}.`,
 	);
-}
-
-/**
- * Whether two paths name one directory: the same spelling, or the same device and inode (a symlink,
- * letter case on a case-insensitive volume). A path that cannot be read (gone, permission revoked) is not proven the same.
- */
-async function isSameDirectory(a: string, b: string): Promise<boolean> {
-	if (path.resolve(a) === path.resolve(b)) return true;
-	let stats: [fsSync.BigIntStats, fsSync.BigIntStats];
-	try {
-		stats = await Promise.all([fsSync.promises.stat(a, { bigint: true }), fsSync.promises.stat(b, { bigint: true })]);
-	} catch (err) {
-		if (isFsError(err)) return false;
-		throw err;
-	}
-	const [statA, statB] = stats;
-	// Volumes without file IDs report inode 0 for every directory: compare canonical paths there.
-	if (statA.ino === 0n || statB.ino === 0n) return normalizePathForComparison(a) === normalizePathForComparison(b);
-	return statA.dev === statB.dev && statA.ino === statB.ino;
 }
 
 /** The cwd in a session file's header; `undefined` when the file is missing or holds no valid header, which the open then reports. */
