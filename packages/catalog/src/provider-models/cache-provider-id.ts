@@ -58,6 +58,8 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// A Fluence key's roster follows its access list, guardrail and price caps.
+	fluence: true,
 };
 
 /**
@@ -97,6 +99,8 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 			return normalizeModalBaseUrl(Bun.env.MODAL_BASE_URL);
 		case "arkanecloud":
 			return "https://console.arkanecloud.com/api/v2";
+		case "fluence":
+			return "https://api.fluence.cloud/v1";
 		case "otari":
 			return Bun.env.OTARI_BASE_URL?.trim() || OTARI_US_BASE_URL;
 		case "refuseless":
@@ -234,7 +238,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "fluence": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;

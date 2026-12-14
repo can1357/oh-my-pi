@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolveProviderModels } from "../src/model-manager";
 import { fluenceModelManagerOptions } from "../src/provider-models/openai-compat";
 
 const ROSTER = {
@@ -10,41 +13,91 @@ const ROSTER = {
 			protocols: ["chat/completions", "responses"],
 			protocol_limits: { "chat/completions": { context_length: 1048576, max_output_tokens: 384000 } },
 			pricing: { input: "0.065", output: "0.018", cache_read: "0.007", cache_write: "0.065" },
+			pricing_tiers: [],
 			tools: true,
 			reasoning: true,
+		},
+		{
+			id: "google/gemini-2.5-pro",
+			protocols: ["chat/completions"],
+			protocol_limits: { "chat/completions": { context_length: 1048576, max_output_tokens: 65536 } },
+			pricing: { input: "1.18", output: "9.45", cache_read: "1.18", cache_write: "1.18" },
+			pricing_tiers: [
+				{
+					above_input_tokens: 200000,
+					pricing: { input: "1.389", output: "11.112", cache_read: "1.389", cache_write: "1.389" },
+				},
+			],
 		},
 		{ id: "vendor/decision-only", protocols: ["systemone"] },
 	],
 };
 
+function listFetch(data: object[]) {
+	const seen: string[] = [];
+	const fetchImpl = Object.assign(
+		async (input: string | URL | Request) => {
+			seen.push(String(input));
+			return Response.json({ object: "list", data });
+		},
+		{ preconnect: fetch.preconnect },
+	);
+	return { fetch: fetchImpl, seen };
+}
+
 describe("Fluence discovery", () => {
-	test("maps live limits, prices and capabilities, and skips non-chat rows", async () => {
-		let requested = "";
-		const options = fluenceModelManagerOptions({
-			apiKey: "test-key",
-			fetch: Object.assign(
-				async (input: string | URL | Request) => {
-					requested = String(input);
-					return Response.json(ROSTER);
-				},
-				{ preconnect: fetch.preconnect },
-			),
-		});
+	test("maps the client window, prices and capabilities, and skips non-chat rows", async () => {
+		const { fetch, seen } = listFetch(ROSTER.data);
 
-		const models = await options.fetchDynamicModels?.();
+		const models = await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.();
 
-		expect(requested).toBe("https://api.fluence.cloud/v1/models");
-		expect(models).toHaveLength(1);
-		expect(models?.[0]).toMatchObject({
-			id: "deepseek/deepseek-v4.1-flash",
+		expect(seen).toEqual(["https://api.fluence.cloud/v1/models"]);
+		expect(models?.map(model => model.id).sort()).toEqual(["deepseek/deepseek-v4.1-flash", "google/gemini-2.5-pro"]);
+		expect(models?.find(model => model.id === "deepseek/deepseek-v4.1-flash")).toMatchObject({
 			provider: "fluence",
 			api: "openai-completions",
 			baseUrl: "https://api.fluence.cloud/v1",
-			contextWindow: 1048576,
+			// 70% of the 1,048,576-token route window.
+			contextWindow: 734003,
 			maxTokens: 384000,
 			reasoning: true,
 			supportsTools: true,
 			cost: { input: 0.065, output: 0.018, cacheRead: 0.007, cacheWrite: 0.065 },
 		});
+	});
+
+	test("prices requests above a tier threshold at the tier's rates", async () => {
+		const { fetch } = listFetch(ROSTER.data);
+
+		const models = await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.();
+
+		expect(models?.find(model => model.id === "google/gemini-2.5-pro")?.cost.longContext).toEqual({
+			inputThreshold: 200000,
+			input: 1.389,
+			output: 11.112,
+			cacheRead: 1.389,
+			cacheWrite: 1.389,
+		});
+	});
+
+	test("refetches a warm cache, and never serves one key's roster to another", async () => {
+		using dir = TempDir.createSync("@fluence-cache-");
+		const cacheDbPath = path.join(dir.path(), "models.db");
+		const resolve = async (apiKey: string, data: object[]) => {
+			const { fetch } = listFetch(data);
+			const options = { ...fluenceModelManagerOptions({ apiKey, fetch }), cacheDbPath };
+			const result = await resolveProviderModels(options, "online-if-uncached");
+			return result.models.map(model => model.id).sort();
+		};
+
+		expect(await resolve("key-a", ROSTER.data)).toEqual(["deepseek/deepseek-v4.1-flash", "google/gemini-2.5-pro"]);
+		// Same key, warm cache: the newer roster wins.
+		expect(await resolve("key-a", ROSTER.data.slice(0, 1))).toEqual(["deepseek/deepseek-v4.1-flash"]);
+		const offline = async (apiKey: string) => {
+			const options = { ...fluenceModelManagerOptions({ apiKey }), cacheDbPath };
+			return (await resolveProviderModels(options, "offline")).models.map(model => model.id);
+		};
+		expect(await offline("key-a")).toEqual(["deepseek/deepseek-v4.1-flash"]);
+		expect(await offline("key-b")).toEqual([]);
 	});
 });

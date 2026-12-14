@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/login fluence` and `FLUENCE_API_KEY` support ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
