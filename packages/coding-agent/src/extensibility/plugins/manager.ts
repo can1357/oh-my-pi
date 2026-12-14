@@ -1200,11 +1200,21 @@ export class PluginManager {
 							});
 						} else {
 							// A missing cache may hide a scoped runtime name different from the catalog id.
-							if (marketplace.unresolved.size) {
+							// Installs record the registry version in the lock, so only a matching version can be one.
+							const lockVersion = config.plugins[name].version;
+							const owners = new Set<string>();
+							for (const candidates of marketplace.byName.values()) {
+								for (const candidate of candidates) {
+									if (candidate.version === lockVersion && marketplace.unresolved.has(candidate.pluginId)) {
+										owners.add(candidate.pluginId);
+									}
+								}
+							}
+							if (owners.size) {
 								checks.push({
 									name: `plugin:${name}`,
 									status: "error",
-									message: `Kept settings; cannot verify runtime names for ${[...marketplace.unresolved].join(", ")}`,
+									message: `Kept settings; cannot verify runtime names for ${[...owners].join(", ")}`,
 								});
 								continue;
 							}

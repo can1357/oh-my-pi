@@ -618,6 +618,18 @@ describe("MarketplaceManager", () => {
 		expect((await doctor.doctor({ fix: true })).filter(check => check.name.includes("hello-plugin"))).toEqual([]);
 	});
 
+	it("doctor still removes unrelated orphans while a marketplace cache is missing", async () => {
+		await installHelloIn("user");
+		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
+			setField(config.plugins as Json, "ghost", { version: "3.0.0", enabledFeatures: null, enabled: true });
+		});
+		fs.rmSync(realLink("hello-plugin"), { recursive: true });
+		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "orphan:ghost", status: "warning", fixed: true }),
+		);
+		expect(await lockKeys()).toEqual(["hello-plugin"]);
+	});
+
 	it("doctor keeps marketplace settings when the cache target is gone", async () => {
 		await installHelloIn("user");
 		const before = await lock();
