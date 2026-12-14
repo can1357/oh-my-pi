@@ -384,10 +384,10 @@ export function buildPlaceholder(hint: PlaceholderCaseHint | undefined, base: st
 /** Regex matching `$$HASH$$`, `$$HASH:U$$`, and `$$FRIENDLY_HASH(:hint)$$` placeholders. */
 export const PLACEHOLDER_RE = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/g;
 
-export function resumePlaceholderScanAfterRejectedCandidate(match: RegExpExecArray): void {
+export function resumePlaceholderScanAfterRejectedCandidate(regex: RegExp, match: RegExpExecArray): void {
 	// RegExp#exec does not find overlapping matches. Restart at the rejected
 	// candidate's closing delimiter, which can open an immediately adjacent placeholder.
-	PLACEHOLDER_RE.lastIndex = match.index + match[0].length - 2;
+	regex.lastIndex = match.index + match[0].length - 2;
 }
 
 export function placeholderWithoutFriendlyName(placeholder: string): string | undefined {
