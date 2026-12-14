@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -190,17 +189,6 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
-	/**
-	 * Folders main session transcripts are filed in: the live root's own, the session folders it designates, and the
-	 * project buckets of the default sessions root.
-	 */
-	const isMainSessionFolder = (folder: string): boolean => {
-		const rootFile = ctx.session.sessionFile;
-		if (rootFile && path.resolve(path.dirname(rootFile)) === folder) return true;
-		const designated = ctx.session.sessionManager.getSessionStorageDirs?.() ?? [];
-		if (designated.some(dir => path.resolve(dir) === folder)) return true;
-		return path.dirname(folder) === path.resolve(getSessionsDir());
-	};
 	/** Ancestors whose spawn contract was read; a written contract never changes, so one parse serves every revive. */
 	const ancestorKinds = new Map<string, Promise<AncestorKind | undefined>>();
 	return async ref => {
@@ -222,19 +210,16 @@ export function createPersistedSubagentReviverFactory(
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
 		const ancestorKind = (file: string): Promise<AncestorKind | undefined> => {
-			if (file === ctx.session.sessionFile) return Promise.resolve("main");
+			// The live root's own transcript, whatever entries it carries (a fork of a subagent's keeps its contract).
+			const rootFile = ctx.session.sessionFile;
+			if (rootFile && path.resolve(file) === path.resolve(rootFile)) return Promise.resolve("main");
 			let kind = ancestorKinds.get(file);
 			if (!kind) {
-				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read => {
-					if (!read) return undefined;
-					// Where it sits decides first: a transcript filed where main sessions are is the main session,
-					// whatever entries it carries (a fork of a subagent's transcript keeps its contract).
-					if (isMainSessionFolder(path.resolve(path.dirname(file)))) return "main";
-					// Anywhere else it is a spawn (its parent's transcript may even be gone): without its contract yet
-					// (a copy under way) it is not known.
-					if (!read.init) return undefined;
-					return read.init.isolated ? "isolated" : "spawn";
-				});
+				// Any other transcript is read by its spawn contract: without one (another session's main transcript,
+				// a spawn whose contract is not written yet, a file that is gone) it is not known.
+				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read =>
+					!read?.init ? undefined : read.init.isolated ? "isolated" : "spawn",
+				);
 				ancestorKinds.set(file, kind);
 				// Only a spawn contract that was read stays: a file that cannot be read, or shows none (yet), is
 				// read again next time.
@@ -273,8 +258,9 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
-				// The adoption keeps this reviver across parks: an ancestor that could not be read yet is read again.
-				followsRootCwd: followsRootCwd || (await ranWhereRootRan(sessionFile, ancestorKind)),
+				// The adoption keeps this reviver across parks and session changes: the walk is redone against the
+				// live root and any ancestor not known before.
+				followsRootCwd: await ranWhereRootRan(sessionFile, ancestorKind),
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -301,17 +287,15 @@ export function createPersistedSubagentReviverFactory(
 	};
 }
 
-/**
- * An ancestor transcript: the main session (the live root's, or one with no spawn contract outside any other
- * transcript's artifacts folder), or a spawn.
- */
+/** An ancestor transcript: the live root's own (`main`), or a spawn read by its contract. */
 type AncestorKind = "main" | "spawn" | "isolated";
 
 /**
  * Whether the subagent whose transcript is `sessionFile` ran where the root session ran. A spawn's transcript lives in
  * its parent's artifacts directory (`<parent>/<child>.jsonl`), and a non-isolated spawn records its parent's cwd, so up
- * a chain of non-isolated parents to the main session that is the root's. An isolated ancestor ran in its own
- * worktree, and a parent transcript that cannot be read (`undefined`) is not assumed to be the root.
+ * a chain of non-isolated parents to the live root's own transcript that is the root's. An isolated ancestor ran in
+ * its own worktree, and an ancestor not known (`undefined`: another session's transcript, one without its contract
+ * yet, one that is gone) stops the walk.
  */
 async function ranWhereRootRan(
 	sessionFile: string,

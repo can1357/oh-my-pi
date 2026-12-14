@@ -399,9 +399,9 @@ describe("persisted subagent revival", () => {
 		const recorded = makeTempDir();
 		// A resume pinned to --cwd runs the root outside the directory its subagents recorded.
 		const rootCwd = makeTempDir();
-		// Main session transcripts are filed beside the live root's.
+		// The tree's top is the live root's own transcript (`parent.jsonl` in the root's fixture).
 		const tree = rootCwd;
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "parent.jsonl"));
 		let parentDir = rootFile.slice(0, -6);
 		if (parent === "unknown") parentDir = path.join(tree, "gone");
 		if (parent === "plain" || parent === "isolated") {
@@ -427,15 +427,32 @@ describe("persisted subagent revival", () => {
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});
 
-	it("reads a top-level transcript as the main session even when it carries a spawn contract", async () => {
+	it("keeps a child of another session's tree in the directory it recorded", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		// Main session transcripts are filed beside the live root's.
+		// A session from before a `/resume` into another one, filed beside the live root's.
+		const otherRoot = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "other.jsonl"));
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(otherRoot.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		await (
+			await reviverFor(rootCwd, ref)
+		)(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(recorded);
+	});
+
+	it("reads the live root's transcript as the main session even when it carries a spawn contract", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		// The tree's top is the live root's own transcript (`parent.jsonl` in the root's fixture).
 		const tree = rootCwd;
 		// A session forked from a subagent's transcript keeps its contract but sits where main sessions do.
 		const rootFile = await placeTranscript(
 			await createPersistedSession(recorded, { isolated: true }),
-			path.join(tree, "root.jsonl"),
+			path.join(tree, "parent.jsonl"),
 		);
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
@@ -452,9 +469,9 @@ describe("persisted subagent revival", () => {
 	it("reads a parent transcript again after it could not be read", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		// Main session transcripts are filed beside the live root's.
+		// The tree's top is the live root's own transcript (`parent.jsonl` in the root's fixture).
 		const tree = rootCwd;
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "parent.jsonl"));
 		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
@@ -478,9 +495,9 @@ describe("persisted subagent revival", () => {
 	it("reads a parent transcript again after its spawn contract was not there yet", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		// Main session transcripts are filed beside the live root's.
+		// The tree's top is the live root's own transcript (`parent.jsonl` in the root's fixture).
 		const tree = rootCwd;
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "parent.jsonl"));
 		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
@@ -509,7 +526,7 @@ describe("persisted subagent revival", () => {
 	it("keeps a child of an isolated parent in its directory when an ancestor's transcript is gone", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "parent.jsonl"));
 		// `<root>/Missing.jsonl` is gone; `<root>/Missing/Isolated.jsonl` and its child remain.
 		const isolatedFile = await placeTranscript(
 			await createPersistedSession(recorded, { isolated: true }),
@@ -530,7 +547,7 @@ describe("persisted subagent revival", () => {
 	it("reads an ancestor again when a kept reviver runs after the ancestor's contract appeared", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "parent.jsonl"));
 		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
@@ -550,9 +567,9 @@ describe("persisted subagent revival", () => {
 	it("revives a child that follows the root although the directory it recorded is gone", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		// Main session transcripts are filed beside the live root's.
+		// The tree's top is the live root's own transcript (`parent.jsonl` in the root's fixture).
 		const tree = rootCwd;
-		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "parent.jsonl"));
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
 			path.join(rootFile.slice(0, -6), "Child.jsonl"),
