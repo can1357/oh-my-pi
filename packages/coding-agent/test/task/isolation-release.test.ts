@@ -126,10 +126,13 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 		rootPatch: setup.releasePatch ?? patch,
 		nestedPatches: [],
 	});
-	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (...args) => {
 		commitStarted.resolve();
 		await setup.commitGate;
 		if (setup.commitError) throw setup.commitError;
+		// Like the real one, a release's empty delta commits no branch.
+		const delta = args[5];
+		if (delta && !delta.rootPatch && delta.nestedPatches.length === 0) return null;
 		events.push("commit");
 		return {
 			branchName: `omp/task/${id}`,
@@ -562,10 +565,30 @@ describe("isolated agent release", () => {
 			expect(result.patchPath).toBe(path.join(t.artifactsDir, `${id}.patch`));
 			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(releasePatch);
 			expect(result.branchName).toBeUndefined();
-			expect(branchCleanup).toHaveBeenCalledWith("/repo", [`omp/task/${id}`]);
+			if (releasePatch) expect(branchCleanup).toHaveBeenCalledWith("/repo", [`omp/task/${id}`]);
+			else expect(branchCleanup).not.toHaveBeenCalled();
 			expect(AgentRegistry.global().get(id)?.history?.branchName).toBeUndefined();
 		},
 	);
+
+	it("hands a patch-mode run its patch when the release it joins could not commit a branch", async () => {
+		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const t = await setupKeptAlive("SucceededPatchCommitFailed", {
+			mergeMode: "patch",
+			commitError: new Error("commit exploded"),
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toBeUndefined();
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(result.branchName).toBeUndefined();
+		// A partial branch the failed commit may have left goes too.
+		expect(branchCleanup).toHaveBeenCalledWith("/repo", ["omp/task/SucceededPatchCommitFailed"]);
+	});
 
 	it("keeps the task branch of a failed patch-mode run whose release started during the run", async () => {
 		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
