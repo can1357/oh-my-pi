@@ -84,12 +84,13 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
-import { displaceableBy } from "../utils/displaceable";
+import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
+import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -450,10 +451,11 @@ export class EventController {
 	readonly composerPrediction: ComposerPredictionController;
 	// Insertion order is the eviction order when a burst exceeds the live-region cap.
 	#liveIrcCards = new Map<string, { card: IrcCard; timer: NodeJS.Timeout }>();
-	// Most recent `wait` tool block whose result still had every watched job
-	// running. Kept un-finalized (live) so the next `wait` call displaces it —
-	// one persistent poll instead of a stack of "waiting on N jobs" frames —
-	// and sealed in place the moment anything else lands below it.
+	// Most recent `wait` tool block left open by its result (see `displaceable.ts`):
+	// every watched job still running, or cut short by news. Kept un-finalized
+	// (live) so the job output that woke it joins it and the next `wait` call
+	// takes its place — one persistent card instead of a stack of waits — and
+	// sealed in place the moment anything else lands below it.
 	#displaceablePollComponent: PendingTool | undefined = undefined;
 	// Most recent successful `todo` snapshot in the active turn, with the call id it completed
 	// under (a card streamed before its id keeps the placeholder it was created with). Its block
@@ -1168,8 +1170,17 @@ export class EventController {
 		return view;
 	}
 
-	/** Mount a call's card (or reply block) and route its events to it. */
-	#presentToolCard(toolCallId: string, name: string, args: unknown, tool: AgentTool | undefined): PendingTool {
+	/**
+	 * Mount a call's card (or reply block) and route its events to it. A `wait` card carries `run`, the
+	 * wait run of the card it replaced.
+	 */
+	#presentToolCard(
+		toolCallId: string,
+		name: string,
+		args: unknown,
+		tool: AgentTool | undefined,
+		run?: WaitRun,
+	): PendingTool {
 		const card = this.ctx.presentToolCall({
 			name,
 			args,
@@ -1179,6 +1190,7 @@ export class EventController {
 			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
 			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
 		});
+		if (run) card.call?.setRun(run);
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
 		this.ctx.pendingTools.set(toolCallId, card);
@@ -1936,9 +1948,13 @@ export class EventController {
 				// (its terminal async update); the agent's receipt (with the tray), else
 				// a toast, stands in for the delivery, which draws no task job natively.
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast, feedback.hint);
-			} else {
+			} else if (
+				!this.#displaceablePollComponent ||
+				!joinNotify(this.#displaceablePollComponent, event.message, this.ctx.shell.transcript)
+			) {
 				this.ctx.addMessageToChat(event.message);
 				if (event.message.role !== "custom" || event.message.display) {
+					this.#closeOpenWait();
 					this.#repositionPendingReply();
 				}
 			}
@@ -2045,6 +2061,7 @@ export class EventController {
 		if (this.#renderedCustomMessages.has(signature)) return;
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
+		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);
 		this.#repositionPendingReply();
 		if (!block) return;
@@ -2161,27 +2178,26 @@ export class EventController {
 	}
 
 	/**
-	 * Resolve the pending displaceable poll block before the next block lands.
-	 * A follow-up `wait` call displaces it — the stale "waiting on N jobs" frame
-	 * is removed so repeated polls read as one persistent poll — while anything
-	 * else seals it in place as final history. Removal is gated on none of the
-	 * block's rows having entered native scrollback: rows already on the tape
-	 * are immutable visual history, so a scrolled-off poll seals instead of
+	 * Resolve the pending open wait block before the next block lands. A
+	 * follow-up `wait` call displaces it — the stale "waiting on N jobs" frame
+	 * is removed so repeated polls read as one persistent poll, and a card
+	 * holding job output hands its run to the new card (returned) — while
+	 * anything else seals it in place as final history. Removal is gated on none
+	 * of the block's rows having entered native scrollback: rows already on the
+	 * tape are immutable visual history, so a scrolled-off card seals instead of
 	 * being retracted.
 	 */
-	#resolveDisplaceablePoll(nextToolName?: string): void {
+	#resolveDisplaceablePoll(nextToolName?: string): WaitRun | undefined {
 		const previous = this.#displaceablePollComponent;
-		if (!previous) return;
+		if (!previous) return undefined;
 		this.#displaceablePollComponent = undefined;
-		if (
-			nextToolName === "wait" &&
-			displaceableBy(previous) !== undefined &&
-			!this.ctx.shell.transcript.retired(previous.block)
-		) {
-			this.ctx.shell.transcript.remove(previous.block);
-		}
-		// Sealing stops the waiting-poll spinner and settles the block.
-		previous.seal();
+		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
+	}
+
+	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
+	#closeOpenWait(): void {
+		const open = this.#displaceablePollComponent;
+		if (open && closeOpenWait(open)) this.#displaceablePollComponent = undefined;
 	}
 
 	/** The turn is over: the tracked `todo` snapshot is final. */
@@ -2477,6 +2493,7 @@ export class EventController {
 			).length;
 			if (visibleBlockCount > this.#lastVisibleBlockCount) {
 				this.#resetReadGroup();
+				this.#closeOpenWait();
 				this.#lastVisibleBlockCount = visibleBlockCount;
 			}
 
@@ -2567,9 +2584,9 @@ export class EventController {
 					renderArgs = content.arguments;
 				}
 				if (isNew) {
-					this.#resolveDisplaceablePoll(renderToolName);
+					const run = this.#resolveDisplaceablePoll(renderToolName);
 					this.#resetReadGroup();
-					const component = this.#presentToolCard(content.id, renderToolName, renderArgs, tool);
+					const component = this.#presentToolCard(content.id, renderToolName, renderArgs, tool, run);
 					this.#streamBlocks.add(component.block);
 					this.#toolArgsReveal.bind(content.id, component);
 					// A held completion settles only the new card; its user-facing
@@ -2854,7 +2871,7 @@ export class EventController {
 				this.#setWorkingToolIntent(event.toolCallId, intent);
 			}
 		}
-		this.#resolveDisplaceablePoll(renderToolName);
+		const run = this.#resolveDisplaceablePoll(renderToolName);
 		if (!this.ctx.pendingTools.has(event.toolCallId) && !this.#toolTimelineComponents.has(event.toolCallId)) {
 			const stale = this.#priorTurnToolComponents.get(event.toolCallId);
 			if (stale) {
@@ -2881,6 +2898,7 @@ export class EventController {
 				renderToolName,
 				renderArgsWithIntent(event.args, event.intent),
 				tool,
+				run,
 			);
 			component.setArgsComplete(event.toolCallId);
 			component.setExecutionStarted(event.toolCallId);

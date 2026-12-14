@@ -289,6 +289,8 @@ describe("file:line chips", () => {
 		["see foo.ts:42 now", "see [F]\u00a0foo.ts:42 now"],
 		["`./a/b.rs:3:7`", "[F]\u00a0./a/b.rs:3:7"],
 		["(src/x.ts:4-9)", "([F]\u00a0src/x.ts:4-9)"],
+		["`view/file/disk.rs:108,234`", "[F]\u00a0view/file/disk.rs:108,234"],
+		["see a.rs:3-5,9, then", "see [F]\u00a0a.rs:3-5,9, then"],
 		["Fixed foo.ts:42.", "Fixed [F]\u00a0foo.ts:42."],
 	])("chips %s", (source, expected) => {
 		expect(rows(source, 80)).toEqual([expected]);
