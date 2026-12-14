@@ -231,6 +231,9 @@ export function isPerCallContextMessage(message: PerCallContextMessageCarrier | 
 	return message?.[kPerCallContextMessage] === true;
 }
 
+/** A live developer directive omitted from saved history. Object spread preserves it; JSON does not. */
+export const kTransientControl = Symbol("agent.message.transientControl");
+
 /**
  * Marks the first message a side request adds after the conversation history it
  * replays (a `/btw` reminder, a handoff prompt, an auto-learn nudge). Request

@@ -58,7 +58,7 @@ import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICodexResponsesOptions } from "./providers/openai-codex-responses";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import type { OpenAIResponsesOptions } from "./providers/openai-responses";
-import type { kStreamingPartialJson } from "./utils/block-symbols";
+import type { kStreamingPartialJson, kTransientControl } from "./utils/block-symbols";
 import type { AssistantMessageEventStream } from "./utils/event-stream";
 
 export type { StopDetails } from "./providers/anthropic-wire";
@@ -1592,6 +1592,8 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
+	/** In-memory instruction, delivered normally but not part of durable history. */
+	[kTransientControl]?: "plan" | "vibe" | "continuation" | "prewalk";
 	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;

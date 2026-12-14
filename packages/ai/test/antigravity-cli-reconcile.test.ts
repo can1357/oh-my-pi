@@ -1,11 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import {
+	ledgerDevelopers,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	DeveloperMessage,
+	ImageContent,
+	Message,
+	TextContent,
+	UserMessage,
+} from "@oh-my-pi/pi-ai/types";
+import { kTransientControl } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -29,7 +38,7 @@ function turn(): Message[] {
 describe("antigravity-cli planTurn", () => {
 	it("resumes the live conversation after omp prunes a tool result agy already received", () => {
 		const messages = turn();
-		const ledger = { entries: ledgerEntries(messages) };
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
 		const next = user("commit and push the changes");
 
@@ -38,7 +47,7 @@ describe("antigravity-cli planTurn", () => {
 
 	it("reseeds when a tool result changes without being pruned or a pruned result belongs to another call", () => {
 		const rewritten = turn();
-		const ledger = { entries: ledgerEntries(rewritten) };
+		const ledger = { entries: ledgerEntries(rewritten), developers: ledgerDevelopers(rewritten) };
 		rewritten[2] = toolResultMessage("agy_1", "different output");
 		expect(planTurn([...rewritten, user("next")], ledger).kind).toBe("fresh");
 
@@ -57,7 +66,7 @@ describe("antigravity-cli planTurn", () => {
 			{ stopReason: "stop" },
 		);
 		const messages = [user([{ type: "text", text: `Analyze\n${fence}` }, img("A")]), answer];
-		const ledger = { entries: ledgerEntries(messages) };
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		const next = user("latest request");
 		const reduced = user([
 			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
@@ -73,15 +82,94 @@ describe("antigravity-cli planTurn", () => {
 
 	it("reseeds if a shake placeholder conceals an edit to non-eligible text", () => {
 		const messages = [user("Please keep this instruction"), ...turn().slice(1)];
-		const ledger = { entries: ledgerEntries(messages) };
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		messages[0] = user("[shaken ~20 tokens]");
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("keeps durable @file developers in identity: OLD to NEW reseeds instead of restoring", () => {
+		const oldFile: DeveloperMessage = { role: "developer", content: "@file OLD", timestamp: 0, attribution: "user" };
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const base = [user("check"), oldFile, answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(base),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const branched: Message[] = [user("check"), { ...oldFile, content: "@file NEW" }, answer, user("next")];
+		expect(planTurn(branched, undefined).kind).toBe("fresh");
+		// Unchanged durable rows still restore.
+		expect(planTurn([...base, user("next")], undefined).kind).toBe("restore");
+	});
+
+	it("resumes when a transient-marked row was recorded then dropped from the rebuilt transcript", () => {
+		const control: DeveloperMessage = {
+			role: "developer",
+			content: "delegate",
+			timestamp: 0,
+			[kTransientControl]: "vibe",
+		};
+		const messages = turn();
+		const withControl = [messages[0]!, control, ...messages.slice(1)];
+		const ledger = { entries: ledgerEntries(withControl), developers: ledgerDevelopers(withControl) };
+		const next = user("next");
+		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+		// Present in both: still resumes past it without re-sending.
+		expect(planTurn([...withControl, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+	});
+
+	it("reseeds on a changed or inserted durable developer mid-prefix", () => {
+		const durable: DeveloperMessage = { role: "developer", content: "@file A", timestamp: 0, attribution: "user" };
+		const messages = turn();
+		const withDurable = [messages[0]!, durable, ...messages.slice(1)];
+		const ledger = { entries: ledgerEntries(withDurable), developers: ledgerDevelopers(withDurable) };
+		expect(ledger.entries).toHaveLength(messages.length + 1);
+		const changed = [messages[0]!, { ...durable, content: "@file B" }, ...messages.slice(1), user("next")];
+		expect(planTurn(changed, ledger).kind).toBe("fresh");
+		const inserted = [messages[0]!, durable, { ...durable, content: "@file B" }, ...messages.slice(1), user("next")];
+		expect(planTurn(inserted, ledger).kind).toBe("fresh");
+	});
+
+	it("reseeds when durable developers are reordered mid-prefix", () => {
+		const d1: DeveloperMessage = { role: "developer", content: "one", timestamp: 0, attribution: "agent" };
+		const d2: DeveloperMessage = { role: "developer", content: "two", timestamp: 0, attribution: "agent" };
+		const messages = turn();
+		const held = [messages[0]!, d1, d2, ...messages.slice(1)];
+		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
+		const reordered = [messages[0]!, d2, d1, ...messages.slice(1), user("next")];
+		expect(planTurn(reordered, ledger).kind).toBe("fresh");
+	});
+
+	it("resumes with a developer-only tail after a complete transcript", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
+		const tail: DeveloperMessage = { role: "developer", content: "new note", timestamp: 0, attribution: "agent" };
+		expect(planTurn([...messages, tail], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [tail] });
+	});
+
+	it("does not restore when a durable developer is inserted before the checkpoint assistant", () => {
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const base = [user("check"), answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(base),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const inserted: DeveloperMessage = { role: "developer", content: "@file NEW", timestamp: 0, attribution: "user" };
+		const branched: Message[] = [user("check"), inserted, answer, user("next")];
+		expect(planTurn(branched, undefined).kind).toBe("fresh");
 	});
 
 	it("reseeds when dropping thinking also changes a tool call", () => {
 		const call = { type: "toolCall" as const, id: "agy_1", name: "read", arguments: { path: "foo" } };
 		const messages = [user("check foo"), assistantMessage([{ type: "thinking", thinking: "old" }, call])];
-		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: call.id };
+		const ledger = {
+			entries: ledgerEntries(messages),
+			developers: ledgerDevelopers(messages),
+			pendingToolCallId: call.id,
+		};
 		const result = toolResultMessage(call.id);
 		const edited = assistantMessage([{ ...call, arguments: { path: "bar" } }]);
 		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
@@ -95,7 +183,7 @@ describe("antigravity-cli planTurn", () => {
 			user([{ type: "text", text: "compare" }, img("A"), img("B"), img("C")]),
 			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
 		];
-		const ledger1 = { entries: ledgerEntries(messages) };
+		const ledger1 = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		messages[0] = user([reminder, { type: "text", text: "[image omitted: provider image limit]" }]);
 		messages[2] = user([
 			{ type: "text", text: "compare" },
@@ -110,7 +198,10 @@ describe("antigravity-cli planTurn", () => {
 			input: [next1],
 		});
 
-		const ledger2 = { entries: ledgerEntries([...messages, next1]) };
+		const ledger2 = {
+			entries: ledgerEntries([...messages, next1]),
+			developers: ledgerDevelopers([...messages, next1]),
+		};
 		messages[2] = user([
 			{ type: "text", text: "compare" },
 			{ type: "text", text: "[3 images omitted: provider image limit]" },
@@ -157,7 +248,7 @@ describe("antigravity-cli planTurn", () => {
 			user([{ type: "text", text: "before" }, img("A"), { type: "text", text: "after" }, img("B")]),
 			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
 		];
-		const ledger = { entries: ledgerEntries(messages) };
+		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
 	});
