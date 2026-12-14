@@ -40,9 +40,7 @@ import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { RichTextTermChip } from "../../../atoms";
-import { isSettingsInitialized, settings } from "../../../config/settings";
-import { cfgTuiThinkingFaint } from "../../../modes/settings";
-import { thinkingFaintApplies, thinkingStyleTokens } from "./thinking-faint";
+import { thinkingFaintApplies, thinkingFaintEnabled, thinkingStyleTokens } from "./thinking-faint";
 import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
@@ -137,7 +135,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
-		? thinkingStyleTokens(theme, isSettingsInitialized() && cfgTuiThinkingFaint.get(settings))
+		? thinkingStyleTokens(theme, thinkingFaintEnabled())
 		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
 	const schemes = thinking ? undefined : routedLinkSchemes();
 	const look = markdownLook();
@@ -191,7 +189,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 function pulseRow(cx: PaintContext, dots: { tokens: number; rate: number }): string {
 	const theme = cx.theme;
 	const frame = cx.reduceMotion ? 0 : Math.floor(cx.now() / PULSE_FRAME_MS) % PULSE_FRAMES.length;
-	const faint = thinkingFaintApplies(theme, isSettingsInitialized() && cfgTuiThinkingFaint.get(settings));
+	const faint = thinkingFaintApplies(theme, thinkingFaintEnabled());
 	const glyph = faint
 		? theme.style("thinkingText faint", PULSE_FRAMES[frame]!)
 		: theme.fg("thinkingText", PULSE_FRAMES[frame]!);

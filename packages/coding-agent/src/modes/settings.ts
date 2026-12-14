@@ -578,7 +578,8 @@ export const cfgTuiThinkingFaint = register({
 		group: "Display",
 		label: "Faint Thinking Text",
 		description:
-			"Render thinking traces with the terminal's faint attribute (SGR 2) on dark themes, so they stay distinguishable from the answer text whatever the terminal's default foreground is",
+			"Opt-in: render thinking prose faint (SGR 2) on dark themes, so it stays distinguishable from the answer text whatever the terminal's default foreground is. ANSI terminal rendering only (hidden on the native Tern view) and needs a terminal that honours SGR 2 (faint). Blockquotes and fenced code inside a thinking trace keep their own styling.",
+		condition: "ansiTerminal",
 	},
 });
 

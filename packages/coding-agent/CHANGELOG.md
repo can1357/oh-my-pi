@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enable `tui.thinkingFaint` to render thinking prose faint (SGR 2) on dark themes, keeping it distinguishable from the answer text whatever the terminal's default foreground is. Opt-in, ANSI terminal rendering only (hidden on the native Tern view), requires a terminal that honours SGR 2 (faint), and covers thinking prose — blockquotes and fenced code inside a thinking trace keep their own styling ([#22879](https://github.com/can1357/oh-my-pi/pull/22879) by [@Mirr0ch1](https://github.com/Mirr0ch1)).
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
