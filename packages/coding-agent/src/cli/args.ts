@@ -6,6 +6,7 @@ import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -53,6 +54,8 @@ export interface Args extends TableFlagFields {
 	/** `--motion <full|reduced|none>`: ephemeral `tui.motion` override — one switch over every animation. */
 	motion?: MotionMode;
 	approvalMode?: ApprovalMode;
+	/** `--output-schema-mode`; with `--output-schema` the session defaults to `strict`. */
+	outputSchemaMode?: StructuredSubagentSchemaMode;
 	messages: string[];
 	fileArgs: string[];
 	/** Extension-registered flags this parse recognized — name to value. */
@@ -83,7 +86,7 @@ export function validateGoalLaunch(args: Args, interactive: boolean): void {
 	if (!interactive) {
 		throw new CliUsageError("--goal requires an interactive terminal (not --print or --mode).");
 	}
-	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex) {
+	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex || args.fromAgy) {
 		throw new CliUsageError("--goal requires a fresh session (no resume, continue, fork, or import).");
 	}
 }
@@ -97,7 +100,15 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 	if (!interactive) {
 		throw new CliUsageError("--restore requires an interactive terminal (not --print or --mode).");
 	}
-	if (args.continue || args.fork || args.fromClaude || args.fromCodex || args.noSession || args.goal !== undefined) {
+	if (
+		args.continue ||
+		args.fork ||
+		args.fromClaude ||
+		args.fromCodex ||
+		args.fromAgy ||
+		args.noSession ||
+		args.goal !== undefined
+	) {
 		throw new CliUsageError(
 			"--restore resumes one existing session (no continue, fork, import, goal, or --no-session).",
 		);
@@ -146,6 +157,8 @@ const PARSE_DEPS: ParseDeps = {
 const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
 	"--preset": "--preset requires a preset name.",
+	"--output-schema": "--output-schema requires a JSON Schema or a file path.",
+	"--output-schema-mode": "--output-schema-mode requires a value (strict or permissive).",
 };
 
 const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {

@@ -8,6 +8,7 @@ import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/ext
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -308,7 +309,7 @@ describe("interactive native input ingress", () => {
 	});
 
 	it("Ctrl+Enter skill dispatch preserves drafts typed during both interception and queue rejection", async () => {
-		using temp = TempDir.createSync("@omp-native-input-skill-");
+		using temp = TempDir.createSync("omp-native-input-skill-");
 		const hook = gate();
 		const dispatch = gate();
 		const h = await createHarness(holdInput(hook));
@@ -619,6 +620,21 @@ describe("interactive native input ingress", () => {
 		expect(callback.mock.calls[0][0]).toMatchObject({ resume: true, started: true });
 		expect(seen).toHaveLength(1);
 		expect(h.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("continue shortcuts left out of input.continueShortcuts are sent as normal prompts", async () => {
+		const seen: InputEvent[] = [];
+		const h = await createHarness(pi => pi.on("input", event => void seen.push(event)));
+		cfgContinueShortcuts.override(h.ctx.settings, ["."]);
+		const callback = vi.fn();
+		h.ctx.onInputCallback = callback;
+		for (const text of ["c", "."]) {
+			h.editor.setText(text);
+			await h.pressSubmit(ENTER);
+		}
+		expect(seen.map(event => event.text)).toEqual(["c"]);
+		expect(h.prompt.mock.calls.map(([text]) => text)).toEqual(["c"]);
+		expect(callback.mock.calls.map(([input]) => [input.text, input.resume])).toEqual([[".", true]]);
 	});
 
 	it("Ctrl+Enter transforms before compacting a skill-shaped input without expanding it", async () => {

@@ -341,6 +341,20 @@ function unitToMs(unit: string): number | undefined {
 	}
 }
 
+/** One retry `fetchWithRetry` is about to wait for, reported to {@link FetchWithRetryOptions.onRetry}. */
+export interface FetchRetry {
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Total attempt budget (initial + retries). */
+	maxAttempts: number;
+	/** HTTP status of the retried response; absent for network errors. */
+	status?: number;
+	/** Network error message, or the response's `statusText` when non-empty. */
+	reason?: string;
+	/** Backoff before the next attempt. */
+	delayMs: number;
+}
+
 export interface FetchWithRetryOptions extends RequestInit {
 	/** Total fetch attempts (initial + retries). Default `5`. */
 	maxAttempts?: number;
@@ -382,6 +396,11 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 * number sets a custom ceiling in ms. Bare browser/Node fetch ignores it.
 	 */
 	timeout?: number | false;
+	/**
+	 * Observer called right before each retry backoff wait (network error or
+	 * retryable status). Diagnostic only; never forwarded to `fetch`.
+	 */
+	onRetry?: (retry: FetchRetry) => void;
 }
 
 const DEFAULT_MAX_DELAY_MS = 60_000;
@@ -408,6 +427,7 @@ export async function fetchWithRetry(
 		shouldRetryResponse,
 		fetch: fetchImpl = fetch,
 		timeout = false,
+		onRetry,
 		...baseInit
 	} = options;
 	const signal = baseInit.signal as AbortSignal | undefined;
@@ -435,7 +455,9 @@ export async function fetchWithRetry(
 			if (signal?.aborted) throw new Error("Request was aborted");
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
-			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
+			const delayMs = resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs);
+			onRetry?.({ attempt: attempt + 1, maxAttempts, reason: wrapped.message, delayMs });
+			await waitForRetry(delayMs, signal);
 			continue;
 		}
 
@@ -451,6 +473,13 @@ export async function fetchWithRetry(
 		const delayMs = Math.min(hint ?? resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), maxDelayMs);
 		// The retried response is discarded; release its unread tee branch.
 		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
+		onRetry?.({
+			attempt: attempt + 1,
+			maxAttempts,
+			status: response.status,
+			reason: response.statusText || undefined,
+			delayMs,
+		});
 		await waitForRetry(delayMs, signal);
 	}
 }
@@ -583,8 +612,28 @@ export function isUnexpectedSocketCloseMessage(message: string): boolean {
 	);
 }
 
-const TRANSIENT_MESSAGE_PATTERN =
-	/overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|unable to connect|fetch failed|network error|stream stall|other side closed|socket hang up|tls handshake (?:failed|timed? ?out|error)|disconnected before secure tls connection was established|\bFailedToOpenSocket\b|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)/i;
+/** Errno / undici codes for transient network failures; shared by the code and message checks. */
+const TRANSIENT_ERRNO_CODES =
+	"E(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)|UND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)";
+
+const TRANSIENT_ERRNO_CODE_PATTERN = new RegExp(`^(?:${TRANSIENT_ERRNO_CODES})$`, "i");
+
+/** `true` if the error code string identifies a transient network/socket failure. */
+export function isTransientErrnoCode(code: string): boolean {
+	return TRANSIENT_ERRNO_CODE_PATTERN.test(code);
+}
+
+/** `true` if the error or its cause chain (up to depth 2) carries a transient errno code. */
+export function hasTransientErrnoCode(error: unknown, depth = 0): boolean {
+	if (depth > 2 || typeof error !== "object" || error === null) return false;
+	if ("code" in error && typeof error.code === "string" && isTransientErrnoCode(error.code)) return true;
+	return "cause" in error && error.cause !== undefined ? hasTransientErrnoCode(error.cause, depth + 1) : false;
+}
+
+const TRANSIENT_MESSAGE_PATTERN = new RegExp(
+	String.raw`overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|connection reset|unable to connect|fetch failed|network error|stream stall|other side closed|socket hang up|tls handshake (?:failed|timed? ?out|error)|disconnected before secure tls connection was established|\bFailedToOpenSocket\b|\b(?:${TRANSIENT_ERRNO_CODES})\b|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)`,
+	"i",
+);
 
 const VALIDATION_MESSAGE_PATTERN =
 	/invalid|validation|bad request|unsupported|schema|missing required|not found|unauthorized|forbidden/i;
@@ -607,6 +656,7 @@ export function isRetryableError(error: unknown): boolean {
 		if (status >= 400 && status < 500) return false;
 	}
 
+	if (hasTransientErrnoCode(error)) return true;
 	if (VALIDATION_MESSAGE_PATTERN.test(message)) return false;
 	return isUnexpectedSocketCloseMessage(message) || TRANSIENT_MESSAGE_PATTERN.test(message);
 }

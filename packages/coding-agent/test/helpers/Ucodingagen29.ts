@@ -13,7 +13,7 @@ export function useMcpConfigFixture() {
 	const dirs = { project: "", agent: "" };
 	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 	beforeEach(async () => {
-		root = await TempDir.create("@omp-mcp-config-");
+		root = await TempDir.create("omp-mcp-config-");
 		dirs.project = root.join("project");
 		dirs.agent = root.join("agent");
 		originalHome = process.env.HOME;
@@ -91,7 +91,7 @@ export function useStatsSandbox(close: () => void, ...extraUnset: string[]): voi
 	let previousAgentDir: string;
 	let previousEnv: Array<[string, string | undefined]>;
 	beforeEach(() => {
-		temp = TempDir.createSync("@omp-stats-sandbox-");
+		temp = TempDir.createSync("omp-stats-sandbox-");
 		previousAgentDir = getAgentDir();
 		const keys = [
 			...xdgPaths.filter(key => key !== "XDG_CONFIG_HOME"),

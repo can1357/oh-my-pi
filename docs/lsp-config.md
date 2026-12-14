@@ -17,6 +17,8 @@ OMP starts from the built-in server definitions, applies config overrides, then 
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
+When the server's directory holds a Python virtual environment (`.venv/` or `venv/` with a `pyvenv.cfg`), the server starts with it activated: `VIRTUAL_ENV` points at it and its `bin/` (`Scripts\` on Windows) leads `PATH`. Python servers such as pyright then resolve the project's installed packages without any `venvPath` setting.
+
 ## Config file locations
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:

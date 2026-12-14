@@ -36,7 +36,8 @@ const registry: BenchModelRegistry = {
 	resolver: () => () => "test-key",
 };
 
-function reply(text: string, errorMessage?: string) {
+function reply(text: string, opts: { error?: string; stopReason?: "stop" | "length" } = {}) {
+	const reason = opts.stopReason ?? "stop";
 	const message: AssistantMessage = {
 		role: "assistant",
 		api: model.api,
@@ -51,13 +52,13 @@ function reply(text: string, errorMessage?: string) {
 			totalTokens: 22,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
-		stopReason: errorMessage ? "error" : "stop",
-		errorMessage,
+		stopReason: opts.error ? "error" : reason,
+		errorMessage: opts.error,
 		timestamp: 0,
 	};
 	const stream = new AssistantMessageEventStream();
-	if (errorMessage) stream.push({ type: "error", reason: "error", error: message });
-	else stream.push({ type: "done", reason: "stop", message });
+	if (opts.error) stream.push({ type: "error", reason: "error", error: message });
+	else stream.push({ type: "done", reason, message });
 	return stream;
 }
 
@@ -197,6 +198,44 @@ describe("size-bench", () => {
 		expect(exitCode).toBe(0);
 	});
 
+	it("excludes replies cut off before an answer instead of scoring them as refusals or misses", async () => {
+		const summary = await runSizeBenchCommand(
+			{ models: ["openrouter/acme/size-test"], flags: { probes: 6, json: true } },
+			{
+				createRuntime: async () => ({ modelRegistry: registry }),
+				streamSimple: (_model, context) => {
+					const user = context.messages[0];
+					const prompt = user?.role === "user" && typeof user.content === "string" ? user.content : "";
+					const factIdx = SIZE_BENCH_PROBES.facts.findIndex(p => prompt.includes(`${p.label} (`));
+					if (factIdx >= 0) {
+						const year = SIZE_BENCH_PROBES.facts[factIdx]!.year;
+						// 0-1: budget spent reasoning, no answer; 2: cut off after the year arrived; 5: real refusal.
+						if (factIdx < 2) return reply("", { stopReason: "length" });
+						if (factIdx === 2) return reply(String(year), { stopReason: "length" });
+						if (factIdx === 4) return reply(String(year + 10));
+						if (factIdx === 5) return reply("UNKNOWN");
+						return reply(String(year));
+					}
+					const verbIdx = SIZE_BENCH_PROBES.verbatim.findIndex(p => prompt === `"${p.prefix}"`);
+					if (verbIdx === 0) return reply("", { stopReason: "length" });
+					return reply(verbIdx === 5 ? "wrongword" : SIZE_BENCH_PROBES.verbatim[verbIdx]!.answer);
+				},
+				writeStdout: () => {},
+				writeStderr: () => {},
+				setExitCode: () => {},
+				stdoutIsTTY: false,
+			},
+		);
+		const report = summary.models[0]!;
+		expect(report.truncated).toBe(3);
+		expect(report.providerErrors).toBe(0);
+		expect(report.factAnswered).toBe(4);
+		expect(report.factAccuracy).toBeCloseTo(0.5, 5);
+		expect(report.factRefusalRate).toBeCloseTo(0.25, 5);
+		expect(report.verbatimAnswered).toBe(5);
+		expect(report.verbatimAccuracy).toBeCloseTo(0.8, 5);
+	});
+
 	it("renders live segmented progress bars in interactive TTY mode", async () => {
 		let ttyOut = "";
 		await runSizeBenchCommand(
@@ -234,7 +273,7 @@ describe("size-bench", () => {
 			{ models: ["openrouter/acme/size-test"], flags: { probes: 6 } },
 			{
 				createRuntime: async () => ({ modelRegistry: registry }),
-				streamSimple: () => reply("", "provider down"),
+				streamSimple: () => reply("", { error: "provider down" }),
 				writeStdout: () => {},
 				writeStderr: () => {},
 				setExitCode: code => {

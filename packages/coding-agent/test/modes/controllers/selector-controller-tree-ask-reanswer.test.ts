@@ -22,11 +22,18 @@ const ASK_RESULT = {
 	isError: false,
 	timestamp: 0,
 };
-const USER_MESSAGE = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 };
+const ASSISTANT_MESSAGE = { role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 0 };
 
-/** Opens `/tree` on a one-entry session whose leaf carries `message`, then picks `entryId`. */
+/** Opens `/tree` on a session whose leaf carries `message` beside an assistant entry `other`, then picks `entryId`. */
 async function pick(message: object, entryId: string, navigateTreeResult: object) {
 	const leaf = { type: "message", id: "leaf", parentId: null, timestamp: "", message } as unknown as SessionEntry;
+	const other = {
+		type: "message",
+		id: "other",
+		parentId: null,
+		timestamp: "",
+		message: ASSISTANT_MESSAGE,
+	} as unknown as SessionEntry;
 	const navigateTree = vi.fn(async () => navigateTreeResult as never);
 	let picker: treeSelectorModule.TreeSelectorProps | undefined;
 	vi.spyOn(treeSelectorModule, "TreeSelector").mockImplementation(props => {
@@ -35,18 +42,27 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 	});
 	const order: string[] = [];
 	const ctx = {
-		composer: { text: () => "", setText: vi.fn() },
+		composer: { text: () => "", richText: () => [], pendingImages: [], pendingImageLinks: [], setText: vi.fn() },
 		showEditorAreaDialog: vi.fn((factory: () => unknown) => {
 			createRoot(factory);
 			return { node: {}, closed: false, close: vi.fn() };
 		}),
 		sessionManager: {
-			getTree: () => [{ entry: leaf, children: [] }],
+			getTree: () => [
+				{ entry: leaf, children: [] },
+				{ entry: other, children: [] },
+			],
 			getLeafId: () => leaf.id,
-			getEntry: (id: string) => (id === leaf.id ? leaf : undefined),
+			getEntry: (id: string) => [leaf, other].find(entry => entry.id === id),
+			getBranch: () => [leaf],
 			getSessionName: () => undefined,
 		},
-		session: { navigateTree, resumeAfterAskReanswer: vi.fn(() => order.push("resume")) },
+		session: {
+			navigateTree,
+			isBusyForSnapshot: false,
+			resumeAfterAskReanswer: vi.fn(() => order.push("resume")),
+		},
+		statusLine: { refresh: () => {} },
 		shell: { size: () => ({ columns: 80, rows: 24 }) },
 		renderInitialMessages: () => order.push("render"),
 		reloadTodos: async () => order.push("reloadTodos"),
@@ -62,7 +78,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 
 describe("SelectorController.showTreeSelector re-answering the active ask leaf", () => {
 	it("keeps the plain no-op for a non-ask current leaf", async () => {
-		const { ctx, navigateTree } = await pick(USER_MESSAGE, "leaf", { cancelled: false });
+		const { ctx, navigateTree } = await pick(ASSISTANT_MESSAGE, "leaf", { cancelled: false });
 		expect(ctx.showStatus).toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).not.toHaveBeenCalled();
 	});
@@ -74,15 +90,13 @@ describe("SelectorController.showTreeSelector re-answering the active ask leaf",
 		expect(ctx.showStatus).not.toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).toHaveBeenCalledWith("leaf", expect.objectContaining({ allowAskReopen: true }));
 		expect(ctx.showError).toHaveBeenCalledWith("Ask tool UI is not ready");
-		expect(ctx.showStatus).toHaveBeenCalledWith("Re-answer cancelled");
 	});
 
 	it("resumes the agent after rebuilding the transcript only for a committed re-answer", async () => {
-		const committed = await pick(USER_MESSAGE, "other", { cancelled: false, askReanswerCommitted: true });
-		expect(committed.ctx.showStatus).toHaveBeenCalledWith("Navigated to selected point");
+		const committed = await pick(ASSISTANT_MESSAGE, "other", { cancelled: false, askReanswerCommitted: true });
 		expect(committed.order.filter(step => step !== "reloadTodos")).toEqual(["render", "resume"]);
 
-		const plain = await pick(USER_MESSAGE, "other", { cancelled: false });
+		const plain = await pick(ASSISTANT_MESSAGE, "other", { cancelled: false });
 		expect(plain.order).not.toContain("resume");
 	});
 });

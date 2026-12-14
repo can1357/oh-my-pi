@@ -49,7 +49,6 @@ describe("Terminal-Bench dataset", () => {
 				image: "terminal-bench/alpha:latest",
 				cpus: 2,
 				memoryMb: 4096,
-				storageMb: 8192,
 				agentTimeoutSec: 900,
 				verifierTimeoutSec: 900,
 				environmentEnv: { STRING_VALUE: "ready", NUMBER_VALUE: "7", BOOL_VALUE: "true" },

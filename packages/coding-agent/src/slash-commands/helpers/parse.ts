@@ -1,3 +1,4 @@
+import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 
 export interface ParsedSubcommand {
@@ -20,19 +21,8 @@ export interface NamedScopeArgs {
  * `/foo bar` and `/foo:bar` map to `{ name: "foo", args: "bar" }`.
  */
 export function parseSlashCommand(text: string): ParsedSlashCommand | null {
-	if (!text.startsWith("/")) return null;
-	const body = text.slice(1);
-	if (!body) return null;
-	const firstWhitespace = body.search(/\s/);
-	const firstColon = body.indexOf(":");
-	const firstSeparator =
-		firstWhitespace === -1 ? firstColon : firstColon === -1 ? firstWhitespace : Math.min(firstWhitespace, firstColon);
-	if (firstSeparator === -1) return { name: body, args: "", text };
-	return {
-		name: body.slice(0, firstSeparator),
-		args: body.slice(firstSeparator + 1).trim(),
-		text,
-	};
+	const name = slashCommandName(text);
+	return name === undefined ? null : { name, args: text.slice(name.length + 2).trim(), text };
 }
 
 /**
@@ -68,7 +58,8 @@ export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boo
  * automation does not treat a failed builtin as success.
  */
 export async function usage(text: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	await runtime.output(text);
+	if (runtime.warn) runtime.warn(text);
+	else await runtime.output(text);
 	return commandConsumed({ failed: true });
 }
 

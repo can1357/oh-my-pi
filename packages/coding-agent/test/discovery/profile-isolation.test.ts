@@ -41,9 +41,9 @@ describe("native user-level discovery follows the active profile", () => {
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
-		home = TempDir.createSync("@omp-profile-iso-home-");
-		project = TempDir.createSync("@omp-profile-iso-project-");
-		profile = TempDir.createSync("@omp-profile-iso-agent-");
+		home = TempDir.createSync("omp-profile-iso-home-");
+		project = TempDir.createSync("omp-profile-iso-project-");
+		profile = TempDir.createSync("omp-profile-iso-agent-");
 		process.env.HOME = home.path();
 		vi.spyOn(os, "homedir").mockReturnValue(home.path());
 		await writeAgentDir(profile.path(), "profile");

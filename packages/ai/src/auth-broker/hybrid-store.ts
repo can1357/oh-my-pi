@@ -19,7 +19,12 @@
  */
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { CredentialRefreshLeaseFence, AuthCredentialStore } from "../auth/store";
+import type {
+	AuthCredentialStore,
+	CredentialRefreshLeaseFence,
+	CredentialRefreshLeaseHolder,
+	CredentialRefreshLeaseStore,
+} from "../auth/store";
 import type { SqliteAuthCredentialStore } from "../auth/sqlite-credential-store";
 import type {
 	AuthCredential,
@@ -60,11 +65,11 @@ export interface HybridAuthCredentialStoreOptions {
  * Row ids share one number space: a local row carries its SQLite id negated, so
  * id-only calls (blocks, disables, refresh) route without a provider.
  *
- * Limits for local providers: tokens refresh in this process without the durable
- * cross-process refresh lease (the broker store has none to share), and usage
- * reports come only from the broker, so local providers report no usage.
+ * Local providers use this machine's SQLite refresh leases. Broker-managed
+ * credentials use the broker's own leases and usage reports; `AuthStorage` probes local
+ * providers' usage on this machine ({@link HybridAuthCredentialStore.localUsageProviders}).
  */
-export class HybridAuthCredentialStore implements AuthCredentialStore {
+export class HybridAuthCredentialStore implements AuthCredentialStore, CredentialRefreshLeaseStore {
 	readonly #broker: RemoteAuthCredentialStore;
 	readonly #local: SqliteAuthCredentialStore;
 	#routes: Set<string> | undefined;
@@ -167,6 +172,41 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		// The broker persists its own refreshes; mirror the row as AuthStorage does for a store without CAS.
 		this.#broker.updateAuthCredential(id, credential);
 		return true;
+	}
+
+	/** Broker-owned rows coordinate refreshes on the broker, not this machine. */
+	supportsCredentialRefreshLease(credentialId: number): boolean {
+		return isLocalId(credentialId);
+	}
+
+	/** Claim refresh ownership for a local row in SQLite. */
+	tryAcquireCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean {
+		return this.#local.tryAcquireCredentialRefreshLease(-credentialId, owner, expiresAtMs);
+	}
+
+	/** Read when a local row's refresh lease expires. */
+	getCredentialRefreshLeaseExpiresAt(credentialId: number): number | undefined {
+		return this.#local.getCredentialRefreshLeaseExpiresAt(-credentialId);
+	}
+
+	/** Release refresh ownership for a local row. */
+	releaseCredentialRefreshLease(credentialId: number, owner: string): void {
+		this.#local.releaseCredentialRefreshLease(-credentialId, owner);
+	}
+
+	/** Extend a local row's refresh lease without changing its owner. */
+	renewCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean {
+		return this.#local.renewCredentialRefreshLease(-credentialId, owner, expiresAtMs);
+	}
+
+	/** Read the last refresh lease holder for a local row, even if expired. */
+	getCredentialRefreshLeaseHolder(credentialId: number): CredentialRefreshLeaseHolder | undefined {
+		return this.#local.getCredentialRefreshLeaseHolder(-credentialId);
+	}
+
+	/** Restore a local row's prior refresh lease after a failed takeover. */
+	handBackCredentialRefreshLease(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean {
+		return this.#local.handBackCredentialRefreshLease(-credentialId, owner, holder);
 	}
 
 	replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
@@ -303,6 +343,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	async prepareForRequest(credentialId: number, opts?: { signal?: AbortSignal }): Promise<boolean> {
 		return isLocalId(credentialId) ? false : this.#broker.prepareForRequest(credentialId, opts);
+	}
+
+	localUsageProviders(): ReadonlySet<Provider> {
+		return this.#localProviders;
 	}
 
 	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {

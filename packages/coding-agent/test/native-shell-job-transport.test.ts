@@ -1,0 +1,110 @@
+import { expect, it } from "bun:test";
+import { Process, Shell, type ShellJobEvent, type ShellJobInfo } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+it("cancels a disowned nohup unit during another native run without disturbing its sibling or root", async () => {
+	const dir = TempDir.createSync("omp-unit-transport-");
+	const shell = new Shell();
+	const exits = new Map<number, ShellJobEvent>();
+	const waiters = new Map<number, (event: ShellJobEvent) => void>();
+	const waitExit = (token: number): Promise<ShellJobEvent> => {
+		const event = exits.get(token);
+		if (event) return Promise.resolve(event);
+		const { promise, resolve } = Promise.withResolvers<ShellJobEvent>();
+		waiters.set(token, resolve);
+		return promise;
+	};
+	shell.onJobEvent((error, event) => {
+		if (!error && event.kind === "settled") {
+			exits.set(event.token, event);
+			waiters.get(event.token)?.(event);
+		}
+	});
+	let units: ShellJobInfo[] = [];
+	let busy: Promise<unknown> | undefined;
+	try {
+		const result = await shell.run({
+			cwd: dir.path(),
+			observeJobs: true,
+			jobLimit: 2,
+			command:
+				"nohup sleep 30 & disown; (until test -e finish; do sleep 0.02; done; printf 'survived\\n'; exit 7) & echo started",
+		});
+		units = result.jobs;
+		expect(result.exitCode).toBe(0);
+		expect(new Set(units.map(job => job.token)).size).toBe(2);
+		const target = units.find(job => job.command.includes("nohup"));
+		const sibling = units.find(job => job !== target);
+		if (!target || !sibling) throw new Error("missing native shell job");
+		const started = Promise.withResolvers<void>();
+		busy = shell.run(
+			{ cwd: dir.path(), command: "echo busy; until test -e unblock; do sleep 0.02; done" },
+			(error, chunk) => {
+				if (!error && chunk.includes("busy")) started.resolve();
+			},
+		);
+		await started.promise;
+		expect(shell.cancelJob(target.token)).toBe(true);
+		expect((await waitExit(target.token)).exit?.kind).toBe("cancelled");
+		expect(shell.cancelJob(target.token)).toBe(false);
+		expect(shell.jobExit(sibling.token)).toBeNull();
+		await Bun.write(dir.join("finish"), "");
+		expect((await waitExit(sibling.token)).exit).toMatchObject({ kind: "exited", status: 7 });
+		expect(shell.jobExit(sibling.token)).toMatchObject({ kind: "exited", status: 7 });
+		await Bun.write(dir.join("unblock"), "");
+		await busy;
+		expect(await shell.jobStreams(sibling.token)?.readLines(0, { from: 1, max: 1 })).toMatchObject({
+			from: 1,
+			lines: ["survived"],
+		});
+		shell.releaseJob(sibling.token);
+		expect(shell.jobExit(sibling.token)).toBeNull();
+		expect(shell.jobStreams(sibling.token)).toBeNull();
+	} finally {
+		await Bun.write(dir.join("unblock"), "");
+		await busy;
+		for (const { token } of units) {
+			if (shell.cancelJob(token)) await waitExit(token);
+			shell.releaseJob(token);
+		}
+		shell.onJobEvent(null);
+		await dir.remove();
+	}
+});
+
+it.skipIf(process.platform === "win32")(
+	"host exit leaves externalHost children alive but stops interactive children",
+	async () => {
+		const children: Process[] = [];
+		const host = Bun.spawn([process.execPath, `${import.meta.dir}/fixtures/shell-job-host.ts`], {
+			stdout: "ignore",
+			stderr: "inherit",
+			timeout: 10_000,
+			ipc(pid, sender) {
+				// Pin the real child before allowing the host to dispose its manager and exit.
+				if (typeof pid === "number") {
+					const child = Process.fromPid(pid);
+					if (child) children.push(child);
+				}
+				sender.send("release");
+			},
+		});
+		try {
+			expect(await host.exited).toBe(0);
+			const [external, interactive] = children;
+			if (!external || !interactive) throw new Error("host did not launch both external children");
+			expect(await interactive.waitForExit({ timeoutMs: 1_000 })).toBe(true);
+			expect(await external.waitForExit({ timeoutMs: 100 })).toBe(false);
+		} finally {
+			for (const child of children) child.killTree();
+		}
+	},
+	15_000,
+);
+
+it("does not publish an in-command wait as a new shell job", async () => {
+	const shell = new Shell();
+	const result = await shell.run({ command: "(exit 8) & wait $!", observeJobs: true, jobLimit: 1 });
+	expect(result.exitCode).toBe(8);
+	expect(result.jobs).toEqual([]);
+});

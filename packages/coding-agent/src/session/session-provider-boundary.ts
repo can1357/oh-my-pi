@@ -2,7 +2,14 @@
 
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	UserContentBlock,
+} from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
@@ -31,7 +38,7 @@ import {
 	validateProviderMaxInFlightRequests,
 } from "./settings";
 
-type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
+type NormalizableContentBlock = AssistantMessage["content"][number] | UserContentBlock;
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {

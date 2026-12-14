@@ -15,6 +15,8 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { Composer, ComposerChips, type DraftImage } from "../../../src/ui/composer";
 
 const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
@@ -107,6 +109,7 @@ describe("attachment band", () => {
 				background: null,
 				dark: true,
 				cell: { w: 10, h: 20 },
+				cellAspect: null,
 				multiplexer: null,
 				textSizing: false,
 				tsp: false,
@@ -150,6 +153,53 @@ describe("attachment band", () => {
 		}));
 });
 
+describe("submitting audio chips", () => {
+	const clip = (data: string): AudioContent => ({ type: "audio", data, mimeType: "audio/mpeg" });
+
+	/** What the submit handler can read: the sent structure and the recordings left in the draft's slots. */
+	function sentAudios(composer: Composer) {
+		let sent:
+			| { richText: readonly RichTextPart[]; audios: AudioContent[]; links: (string | undefined)[] }
+			| undefined;
+		composer.onSubmit = (_text, richText) => {
+			sent = { richText, audios: composer.pendingAudios.slice(), links: composer.pendingAudioLinks.slice() };
+		};
+		composer.submit();
+		return sent;
+	}
+
+	// The draft reset on Enter used to restore only the images, so recordings never reached the prompt.
+	test("the submit handler receives the attached recording and its source path", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const song = clip(Buffer.from("song").toString("base64"));
+			composer.attachAudio(song, { link: "/tmp/song.mp3", duration: 585 });
+			composer.insertText("whats this");
+			const sent = sentAudios(composer);
+			expect(sent?.audios).toEqual([song]);
+			expect(sent?.links).toEqual(["/tmp/song.mp3"]);
+			expect(sent?.richText[0]).toMatchObject({ type: "audio", n: 1, link: "/tmp/song.mp3" });
+			dispose();
+		}));
+
+	test("a recording whose chip left the draft is not sent, and the rest are renumbered from #1", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const dropped = clip(Buffer.from("dropped").toString("base64"));
+			const kept = clip(Buffer.from("kept").toString("base64"));
+			composer.attachAudio(dropped, { link: "/tmp/dropped.mp3" });
+			composer.attachAudio(kept, { link: "/tmp/kept.mp3" });
+			const second = composer
+				.richText()
+				.find(part => typeof part !== "string" && part.type === "audio" && part.n === 2);
+			composer.setRichText([second!, " this one"]);
+			const sent = sentAudios(composer);
+			expect(sent?.audios).toEqual([kept]);
+			expect(sent?.links).toEqual(["/tmp/kept.mp3"]);
+			expect(sent?.richText[0]).toMatchObject({ type: "audio", n: 1, link: "/tmp/kept.mp3" });
+			dispose();
+		}));
+});
 describe("annotating an image chip", () => {
 	// Same size keeps the marker; a crop's size becomes the marker's, in the card's caption and the prompt.
 	test.each([

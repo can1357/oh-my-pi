@@ -22,6 +22,8 @@ import {
 	APP_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
+	normalizeProfileName,
+	profileOwningPath,
 	resolveProfileEnv,
 	setProfile,
 	VERSION,
@@ -40,6 +42,7 @@ import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
+import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
@@ -47,7 +50,10 @@ import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
+	MNEMOPI_STORE_WORKER_ARG,
+	JUDGMENT_CACHE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
+	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
@@ -55,9 +61,11 @@ import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
@@ -165,11 +173,14 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
 	const { smokeTestTtsWorker } = await import("./tts/tts-client");
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
+	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
+	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
+	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
+	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -177,6 +188,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSyncWorker();
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
+		await smokeTestJudgmentCacheWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -198,7 +210,15 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();
 		await smokeTestMnemopiEmbedWorker();
+		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
+		const leasePeer = await probeDaemon({ strict: true });
+		if (!leasePeer) throw new Error("Session lease worker smoke: isolated daemon did not answer");
+		try {
+			await smokeTestSessionLeaseWorker(leasePeer);
+		} finally {
+			leasePeer.close();
+		}
 		await smokeTestSubagentWorker();
 	} finally {
 		await cleanupDaemon();
@@ -304,10 +324,29 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await startMnemopiEmbedWorker();
 		return true;
 	}
+	if (arg === MNEMOPI_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./mnemopi/store-worker");
+		return true;
+	}
+	if (arg === JUDGMENT_CACHE_WORKER_ARG) {
+		// Only the selected worker host may load this module: it binds the worker's parent port.
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./judgment/cache-worker");
+		return true;
+	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./stats/activity-worker");
+		return true;
+	}
+	if (arg === SESSION_LEASE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./session/lease-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {
@@ -508,8 +547,26 @@ export async function runCli(argv: string[]): Promise<void> {
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
+		// A session file under a named profile's root resumes in that profile: its models and
+		// credentials live there (#22120). An ID prefix names no file and picks nothing.
+		const owner =
+			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
+				? profileOwningPath(extracted.resume)
+				: undefined;
 		if (extracted.profile !== undefined) {
+			const requested = normalizeProfileName(extracted.profile);
+			if (owner !== undefined && requested !== owner) {
+				throw new Error(
+					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
+				);
+			}
 			setProfile(extracted.profile);
+		} else if (owner !== undefined) {
+			const inherited = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+			if (inherited !== undefined && inherited !== owner) {
+				process.stderr.write(`Resuming in profile "${owner}", which owns the session file (not "${inherited}")\n`);
+			}
+			setProfile(owner);
 		} else {
 			// No explicit --profile: activate any OMP_PROFILE/PI_PROFILE inherited
 			// from the environment. Module-load resolution deliberately swallows an
@@ -559,6 +616,8 @@ export async function runCli(argv: string[]): Promise<void> {
 	// worker's parked initial messages as soon as the entry module's
 	// top-level evaluation finishes.
 	if (isWorker) {
+		// Worker threads profile themselves when the main thread opens a sampling window (`dev.perfSampling`).
+		if (!Bun.isMainThread) listenForPerfWindows(workerSelector);
 		// Invoke dispatch first so its inbox is installed before asynchronous
 		// process-name setup yields; neither dependency belongs in prepaint.
 		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);

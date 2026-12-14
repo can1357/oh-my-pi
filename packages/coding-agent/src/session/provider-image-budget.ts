@@ -8,9 +8,11 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	ToolResultProviderMetadata,
+	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { adoptFactoryReplay, toGeminiTools } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -26,12 +28,12 @@ import { imageDecodeFailureReason } from "../utils/image-input";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
-	text: "[image omitted: provider image limit]",
+	text: PROVIDER_IMAGE_OMISSION_TEXT,
 };
 
 /** Says `count` images were dropped from a message that keeps other content. */
 function omittedImages(count: number): TextContent {
-	return { type: "text", text: `[${count} image${count === 1 ? "" : "s"} omitted: provider image limit]` };
+	return { type: "text", text: formatProviderImageOmission(count) };
 }
 
 /**
@@ -138,11 +140,8 @@ function needsImageDrop(state: ImageBudgetState): boolean {
 	return state.remainingDrops > 0 || state.inlineBytes > state.byteBudget;
 }
 
-function clampContent(
-	content: readonly (TextContent | ImageContent)[],
-	state: ImageBudgetState,
-): (TextContent | ImageContent)[] | undefined {
-	let clamped: (TextContent | ImageContent)[] | undefined;
+function clampContent(content: readonly UserContentBlock[], state: ImageBudgetState): UserContentBlock[] | undefined {
+	let clamped: UserContentBlock[] | undefined;
 	let dropped = 0;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
@@ -296,7 +295,10 @@ function newestImageMessages(
  * `stringArguments` (the Responses and Chat Completions wires), each tool call's arguments as the JSON string that
  * wire sends, whose quotes and backslashes the body escapes again. The Anthropic and Gemini wires send an object.
  */
-function measuredContent<T extends { type: string }>(content: readonly T[], stringArguments: boolean): readonly T[] {
+function measuredContent(
+	content: ReadonlyArray<{ type: string; data?: string; arguments?: unknown }>,
+	stringArguments: boolean,
+): ReadonlyArray<{ type: string; data?: string; arguments?: unknown }> {
 	if (!content.some(part => part.type === "image" || (stringArguments && part.type === "toolCall"))) return content;
 	return content.map(part => {
 		if (part.type === "image") return { ...part, data: "" };
@@ -333,7 +335,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 		const message = gemini ? adoptFactoryReplay(original, gemini, nativeReplay) : original;
 		if (message.role === "toolResult") {
 			const metadata = message.providerMetadata;
-			if (!metadata || sentScreenshotBytes(message, metadataWire) === undefined) {
+			if (metadata?.type !== "computer" || sentScreenshotBytes(message, metadataWire) === undefined) {
 				return {
 					...message,
 					content: measuredContent(message.content, stringArguments),
@@ -541,10 +543,10 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 
 /** `undefined` when every image decodes, so callers can keep the original array. */
 async function replaceUnreadableContent(
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly UserContentBlock[],
 	model: Model,
-): Promise<(TextContent | ImageContent)[] | undefined> {
-	let replaced: (TextContent | ImageContent)[] | undefined;
+): Promise<UserContentBlock[] | undefined> {
+	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type !== "image" || !sendsInlineImageBytes(part, model)) continue;

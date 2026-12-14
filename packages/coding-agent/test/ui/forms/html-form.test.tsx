@@ -5,6 +5,9 @@
  */
 import { expect, test, vi } from "bun:test";
 import { nativeShell } from "../../helpers/native-shell";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { TspEditorDecoration, TspSpan } from "@oh-my-pi/pi-wire";
+import { formatAtomChip } from "../../../src/atoms";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -38,6 +41,8 @@ const choice = (type: string, name: string, value: string, label: string, checke
 /** `count` paragraphs, the i-th reading `text(i)`. */
 const paragraphs = (count: number, text: (i: number) => string) =>
 	Array.from({ length: count }, (_, i) => `<p>${text(i)}</p>`).join("");
+const marked = (from: number, count: number, text = "") =>
+	`<ul>${Array.from({ length: count }, (_, i) => `<li>R${from + i}${text}</li>`).join("")}</ul>`;
 /** A two-option radio question `Question n`, with `after` below its options. */
 const question = (n: number, after = "") =>
 	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
@@ -106,6 +111,19 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 				.screen()
 				.slice(-rows)
 				.some(row => row.includes(text)),
+		marks: () =>
+			term
+				.screen()
+				.slice(-rows)
+				.flatMap(row => {
+					const mark = /\bR(\d+)\b/.exec(row);
+					return mark ? [Number(mark[1])] : [];
+				}),
+		wheel(button: "wheel-up" | "wheel-down") {
+			const top = term.screen().findIndex(row => row.startsWith("╭"));
+			term.mouse({ row: top + 2, col: 4, button, action: "press", mods: [] });
+			term.render();
+		},
 		/** The hardware cursor's row as plain text, split at the cursor: the cells before it and `cells` under it. */
 		caret(cells = 1): { before: string; at: string } | undefined {
 			const cursor = term.cursor();
@@ -178,9 +196,107 @@ test("native form checkboxes and option-note menus reach the submitted answers",
 	ui.send({ ev: "activate", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
 	expect(ui.node("item", "o1").p.icon).toBe("check");
 	ui.click("button", "submit");
-	expect(onSubmit).toHaveBeenCalledWith({ parts: ["leg"] }, [
-		expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
+	expect(onSubmit).toHaveBeenCalledWith({
+		data: { parts: ["leg"] },
+		notes: [expect.objectContaining({ name: "parts", value: "leg", text: "repair" })],
+	});
+});
+
+const NATIVE_IMAGE = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+} as const;
+
+function expectNativeImageEditor(props: Record<string, unknown>, prefix: string): void {
+	const atom = { type: "image", n: 1, dims: { w: 1, h: 1 } } as const;
+	const chip = formatAtomChip(atom);
+	const text = prefix + chip.label;
+	expect(props.text).toBe(text);
+	expect(props.cursor).toBe(text.length);
+	expect(props.decor).toEqual([
+		{
+			from: prefix.length,
+			to: text.length,
+			atom: true,
+			richAtom: atom,
+			s: chip.style,
+			plain: "",
+			blob: expect.any(String),
+		},
 	]);
+	const [{ blob }] = props.decor as [TspEditorDecoration];
+	expect(Buffer.from(getBlob(blob!)!.bytes).toString("base64")).toBe(NATIVE_IMAGE.data);
+}
+
+/** Native icon normalization can split a Nerd Font icon off from the number and drop its padding space. */
+function expectNativeImageSpans(value: unknown): void {
+	const chip = formatAtomChip({ type: "image", n: 1 });
+	const colored = (value as TspSpan[]).filter(span => span.fg === chip.fg && span.s?.includes("strong"));
+	expect(
+		colored
+			.map(span => span.t)
+			.join("")
+			.replaceAll(" ", ""),
+	).toBe(chip.label.replaceAll(" ", ""));
+}
+
+test.each([
+	["input", `<input name="answer">`],
+	["editor", `<textarea name="answer"></textarea>`],
+])("native %s decorates only the owned chip, at UTF-16 offsets, and retains it in the fold", async (kind, control) => {
+	await using ui = await nativeShell();
+	const model = new HtmlFormModel(parseHtmlForm(`<form>${control}<input name="next"></form>`), {
+		onSubmit: noop,
+		onCancel: noop,
+		onPasteImage: noop,
+	});
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	const prefix = `🌳 ${formatAtomChip({ type: "image", n: 1 }).label} `;
+	ui.send({
+		ev: "edit",
+		sf: ui.sf,
+		id: ui.node(kind).id,
+		from: 0,
+		to: 0,
+		len: 0,
+		text: prefix,
+		cursor: prefix.length,
+	});
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node(kind).p, prefix);
+	ui.click("col", "g1");
+	expectNativeImageSpans(ui.node("text", "g0.summary").p.spans);
+});
+
+test("native Other, saved option notes and their folded previews retain the composer image chip", async () => {
+	await using ui = await nativeShell();
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form>${choice("checkbox", "parts", "arm", "Arm", true)}${choice("checkbox", "parts", "leg", "Leg")}<input name="next"></form>`,
+		),
+		{ onSubmit: noop, onCancel: noop, onPasteImage: noop },
+	);
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node("input").p, "");
+	expectNativeImageSpans(ui.node("item", "other").p.label);
+
+	const option = ui.node("item", "o0");
+	ui.send({ ev: "action", sf: ui.sf, id: option.id, act: (option.p.actions as { menu: string[] }).menu[0]! });
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node("editor", "input").p, "");
+	ui.click("button", "save-note");
+	expectNativeImageSpans(ui.node("item", "o0").p.detail);
+
+	ui.click("col", "g1");
+	const folded = ui.children(ui.node("row", "g0.summary"));
+	expectNativeImageSpans(folded.find(node => node.p.role === "omp.ask.fold.note")?.p.spans);
+	const other = folded.find(node => node.p.title === `Other: ${formatAtomChip({ type: "image", n: 1 }).label}`)!;
+	expectNativeImageSpans(other.p.spans);
+	ui.click("text", other.id.split("/").at(-1)!);
+	expectNativeImageSpans(ui.node("item", "other").p.label);
 });
 
 test.each<[string, string, number, string[]]>([
@@ -302,7 +418,7 @@ test("wraps a long textarea line and keeps the caret row visible in a short term
 	expect(f.text()).toContain("Use the mXarked trail");
 	expect(f.text()).not.toContain("at sunrise.");
 	term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ notes: start.replace("Use the m", "Use the mX") + suffix }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { notes: start.replace("Use the m", "Use the mX") + suffix } });
 });
 
 test.each(["radio", "checkbox"])("wraps a long %s Other answer and keeps it editable at both ends", type => {
@@ -330,7 +446,7 @@ test.each(["radio", "checkbox"])("wraps a long %s Other answer and keeps it edit
 	term.type("Please ");
 	term.press("enter");
 	const edited = `Please ${ANSWER}!`;
-	expect(f.onSubmit).toHaveBeenCalledWith({ route: type === "checkbox" ? ["road", edited] : edited }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { route: type === "checkbox" ? ["road", edited] : edited } });
 });
 
 test("wraps a long ordinary input under its bar and keeps it editable at both ends", () => {
@@ -348,7 +464,7 @@ test("wraps a long ordinary input under its bar and keeps it editable at both en
 	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ $/), at: "U" });
 	f.term.type("Please ");
 	f.term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ route: `Please ${ANSWER}!` }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { route: `Please ${ANSWER}!` } });
 });
 
 test("puts the hardware cursor on a CJK input's caret so an IME composes in the field", () => {
@@ -563,7 +679,7 @@ test("places the masked password caret after one bullet for an emoji", () => {
 	).toMatch(/│ •$/);
 	term.type("x");
 	term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ code: "😀xab" }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { code: "😀xab" } });
 });
 
 test("Up at the top of a question taller than the card scrolls up through its text before leaving it", () => {
@@ -657,6 +773,135 @@ test("Down reads text below a question's last option before leaving, and Up scro
 	term.press("up");
 	expect([model.active(), model.row()]).toEqual([1, last]);
 	expect(shows("Other:")).toBe(true);
+});
+
+test("PageDown and PageUp page through a question taller than the card before opening the next or previous one", () => {
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${marked(1, 12)}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}${marked(13, 30)}<p>FIRST-END</p></fieldset>
+			<fieldset><legend>Second question</legend>${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}</fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows, marks } = f;
+	expect(shows("Alpha")).toBe(true);
+	expect(shows("FIRST-END")).toBe(false);
+	term.press("pageDown");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("Alpha")).toBe(false);
+	const page = marks();
+	const last = page.at(-1)!;
+	term.press("pageDown");
+	expect(marks()).toEqual(Array.from({ length: page.length }, (_, i) => last + i));
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => shows("FIRST-END"),
+		10,
+	);
+	expect(shows("FIRST-END")).toBe(true);
+	expect(model.active()).toBe(0);
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Gamma")).toBe(true);
+
+	term.press("pageUp");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("First question")).toBe(false);
+	const pages = repeatUntil(
+		() => term.press("pageUp"),
+		() => shows("First question"),
+		12,
+	);
+	expect(shows("First question")).toBe(true);
+	expect(pages).toBeGreaterThan(0);
+	expect(pages).toBeLessThan(12);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	term.press("pageUp");
+	expect(shows("First question")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
+test("PageDown and PageUp page through every field of a question with several fields before leaving it", () => {
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset>
+			<fieldset><legend>Second question</legend><p>SECOND-START</p>${marked(1, 12)}${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}<label>Reason <input type="text" name="why"></label>${marked(13, 20)}<p>SECOND-END</p></fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Reason")).toBe(true);
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => shows("SECOND-END") || model.active() !== 1,
+		10,
+	);
+	expect(shows("SECOND-END")).toBe(true);
+	expect(model.active()).toBe(1);
+	term.press("pageDown");
+	expect(model.active()).toBe("submit");
+
+	term.press("pageUp");
+	repeatUntil(
+		() => term.press("down"),
+		() => model.active() === 2,
+		6,
+	);
+	expect(model.active()).toBe(2);
+	expect(shows("SECOND-START")).toBe(false);
+	repeatUntil(
+		() => term.press("pageUp"),
+		() => shows("SECOND-START") || model.active() !== 2,
+		10,
+	);
+	expect(shows("SECOND-START")).toBe(true);
+	expect(model.active()).toBe(2);
+	term.press("pageUp");
+	expect(model.active()).toBe(0);
+});
+
+test("PageUp after a resize pages from the rows on screen", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>Only question</legend>${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}${marked(1, 40, ` ${"wrapping words ".repeat(5)}`)}</fieldset></form>`,
+		{ columns: 40 },
+	);
+	const { term, marks } = f;
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => marks().includes(40),
+		60,
+	);
+	expect(marks()).toContain(40);
+	term.resize(120, 16);
+	const top = Math.min(...marks());
+	term.press("pageUp");
+	expect(Math.min(...marks())).toBeLessThan(top);
+});
+
+test("the mouse wheel over the card scrolls a question taller than the card both ways without moving the highlight", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>First question</legend><p>FIRST-START</p>${marked(1, 20)}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset></form>`,
+		{ columns: 60 },
+	);
+	const { model, shows, wheel } = f;
+	expect(shows("Alpha")).toBe(true);
+	repeatUntil(
+		() => wheel("wheel-up"),
+		() => shows("FIRST-START"),
+		12,
+	);
+	expect(shows("FIRST-START")).toBe(true);
+	expect(shows("Alpha")).toBe(false);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => shows("Alpha"),
+		12,
+	);
+	expect(shows("Alpha")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
 });
 
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {
@@ -932,9 +1177,11 @@ corpusSuite({
 		const model = new HtmlFormModel(
 			form,
 			{
-				onSubmit: (data, notes) => void events.push(`submit ${JSON.stringify({ data, notes })}`),
+				onSubmit: result =>
+					void events.push(`submit ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
 				onCancel: () => void events.push("cancel"),
-				onTimeout: (data, notes) => void events.push(`timeout ${JSON.stringify({ data, notes })}`),
+				onTimeout: result =>
+					void events.push(`timeout ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
 				releaseKeys: () => void events.push("releaseKeys"),
 				claimKeys: () => void events.push("claimKeys"),
 			},

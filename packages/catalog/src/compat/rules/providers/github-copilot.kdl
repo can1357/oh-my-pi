@@ -98,10 +98,20 @@ provider "github-copilot" {
 	}
 	// Terminal usage events carry a separate server-reported AI-credit charge.
 	// Observed on `/v1/messages` (`message_delta`) and `/responses`
-	// (`response.completed`); `/chat/completions` was never captured on this
-	// account, so it stays unmarked and is neither parsed nor counted as missing.
+	// (`response.completed`).
 	on-api "anthropic-messages" "openai-responses" {
 		reports-aiu #true
+	}
+	// Gemini's captured `/chat/completions` frame rides the chunk with
+	// `finish_reason` and final `usage`; earlier frames are placeholders (#21875).
+	// Kimi is named in the report but no frame was captured, so it is not
+	// marked until one is. The rule declares where missing frames count as
+	// unknown; legacy models have different frame availability on Copilot
+	// Business and Enterprise.
+	on-api "openai-completions" {
+		models "gemini-*" {
+			reports-aiu #true
+		}
 	}
 
 	// Replaces the strict-mode provider whitelist entry.
@@ -149,6 +159,21 @@ provider "github-copilot" {
 	on-api "openai-completions" {
 		supports-reasoning-params #false
 		reasoning-opaque-replay #true
+	}
+	// Decision models (`capabilities.type: "decisions"` rows) answer on the
+	// route their `supported_endpoints` names, below the account's plan host:
+	// `/v1/decisions` (OpenAI Decisions, whose wire posts `/decisions` under a
+	// `/v1` base) and `/v1/systemone` (System One, whose wire posts the full
+	// path). Caps measured 2026-12-12 on the direct API, not the Copilot SDK's
+	// `decisions.ask` (32): `/v1/decisions` accepts 400 questions and rejects
+	// 401 with `array_above_max_length`, so 256 keeps a margin; `/v1/systemone`
+	// accepts 255 and rejects 256 with `upstream_request_rejected`.
+	on-api "openai-decisions" {
+		judgment-base-path "/v1"
+		judgment-questions-max 256
+	}
+	on-api "typesafe" {
+		judgment-questions-max 255
 	}
 	class "anthropic" {
 		revision ">=4 <4.6" {

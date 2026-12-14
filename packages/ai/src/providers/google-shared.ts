@@ -26,11 +26,15 @@ import type {
 } from "../types";
 import { shouldSendServiceTier } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
+import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	Content,
 	FinishReason,
@@ -44,7 +48,7 @@ import type {
 	UsageMetadata,
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
@@ -243,7 +247,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				const supportsImages = model.input.includes("image");
 				const parts: Part[] = [];
 				let omittedImages = false;
-				for (const item of msg.content) {
+				for (const item of flattenFallbackMediaBlocks(msg.content)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -1132,7 +1136,7 @@ export function googleStreamRequestId(response: Response): string | null {
 	);
 }
 
-export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
+function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
 	api: T;
@@ -1163,6 +1167,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			timestamp: Date.now(),
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let skipOuterProviderRetry = false;
 
 		try {
 			const plan = await prepare();
@@ -1201,17 +1206,23 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				maxAttempts: number,
 			): Promise<ReadableStream<Uint8Array>> => {
 				let clearWatchdog: (() => void) | undefined;
+				let watchdogSignal: AbortSignal | undefined;
 				let response: Response;
+				// The verdict describes the latest request only: a regional 404's veto must not
+				// leak into the global fallback attempt.
+				skipOuterProviderRetry = false;
 				try {
 					response = await fetchWithRetry(requestUrl, {
 						method: "POST",
 						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 						body: requestBody,
 						signal: options?.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
 							clearWatchdog = watchdog.clear;
+							watchdogSignal = watchdog.signal;
 							return { signal: watchdog.signal };
 						},
 						maxAttempts,
@@ -1220,13 +1231,21 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 						timeout: false,
 					});
 					if (!response.ok) {
+						if (response.status === 429 || getShouldRetryFromHeaders(response.headers) === false) {
+							skipOuterProviderRetry = true;
+						}
 						const errorText = await response.text().catch(() => "");
 						throw new AIError.GoogleApiError(
-							`Google API error (${response.status}): ${extractGoogleErrorMessage(errorText, response.status)}`,
+							`Google API error (${response.status}): ${extractGoogleErrorMessage(errorText, response.status, response.headers.get("content-type"))}`,
 							response.status,
 							{ headers: response.headers },
 						);
 					}
+				} catch (error) {
+					if (watchdogSignal?.aborted && !options?.signal?.aborted) {
+						skipOuterProviderRetry = true;
+					}
+					throw error;
 				} finally {
 					clearWatchdog?.();
 				}
@@ -1267,7 +1286,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			// observer turns on per-line raw capture in `readSseJson`.
 			const onSseEvent = options?.onSseEvent;
 			const sseObserver: SseEventObserver | undefined = onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model)
+				? event => onSseEvent(rawSseEvent(event), model)
 				: undefined;
 			// Gemini occasionally finishes with `finishReason: STOP` while emitting only an empty
 			// text part and no tool call. Delivered as-is the agent receives a blank message and
@@ -1302,6 +1321,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					break;
 				}
 				if (emptyAttempt >= MAX_EMPTY_STREAM_RETRIES) {
+					skipOuterProviderRetry = true;
 					throw new AIError.ProviderResponseError(
 						`Google API returned an empty response (finishReason STOP with no content) after ${MAX_EMPTY_STREAM_RETRIES + 1} attempts`,
 						{ provider: model.provider, kind: "empty-body" },
@@ -1318,12 +1338,41 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 
 			finishStream(stream, output, output.stopReason as "length" | "stop" | "toolUse", startTime, firstTokenTime);
 		} catch (error) {
-			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal, rawRequestDump });
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				signal: options?.signal,
+				rawRequestDump,
+			});
+			if (skipOuterProviderRetry) transportExhaustedMessages.add(output);
 			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 
 	return stream;
+}
+
+const GOOGLE_PROVIDER_ERROR_RETRIES = 1;
+
+export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
+	model: Model<T>;
+	context: Context;
+	options: GoogleSharedStreamOptions | undefined;
+	api: T;
+	prepare: () => GoogleGenAIRequestPlan | Promise<GoogleGenAIRequestPlan>;
+}): AssistantMessageEventStream {
+	return withReplaySafeStreamRetry(
+		args.model,
+		args.context,
+		args.options,
+		(_model, _context, attemptOptions) => streamGoogleGenAIOnce({ ...args, options: attemptOptions }),
+		{
+			retryEmptyCompletion: false,
+			retryProviderErrors: true,
+			maxProviderErrorRetries: GOOGLE_PROVIDER_ERROR_RETRIES,
+		},
+	);
 }
 
 /**
@@ -1375,7 +1424,7 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * a per-minute throttle (retryable), and reducing the body to `error.message`
  * hid both, so every billing 429 replayed as a transient rate limit (#13090).
  */
-export function extractGoogleErrorMessage(errorText: string, status: number): string {
+export function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
 	if (!errorText) return "Unknown error";
 	try {
 		const parsed = JSON.parse(errorText) as {
@@ -1389,6 +1438,6 @@ export function extractGoogleErrorMessage(errorText: string, status: number): st
 			? error.message
 			: `${error.message} ${JSON.stringify(residue)}`;
 	} catch {
-		return errorText;
+		return AIError.summarizeHtmlErrorBody(errorText, status, contentType) ?? errorText;
 	}
 }

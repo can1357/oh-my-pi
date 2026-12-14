@@ -229,6 +229,41 @@ describe("GlobTool hard-cap limit notice", () => {
 });
 
 describe("GlobTool custom backend contract", () => {
+	test("keeps an explicit path when the pattern has no glob entries", async () => {
+		for (const pattern of ["", "   ", "; ;"]) {
+			const searchRoots: string[] = [];
+			const tool = globTool({
+				operations: {
+					exists: () => true,
+					glob: (_pattern, cwd) => {
+						searchRoots.push(cwd);
+						return [];
+					},
+				},
+			});
+
+			const args = { path: "src", pattern };
+			const result = await tool.execute("glob-empty-pattern-scope", args);
+
+			expect(searchRoots).toEqual([path.join(process.cwd(), "src")]);
+			expect(result.details?.scopePath).toBe("src");
+		}
+	});
+
+	test("rejects a pattern with no glob entries when no path is supplied", async () => {
+		const tool = globTool({
+			operations: {
+				exists: () => true,
+				glob: () => [],
+			},
+		});
+
+		const args = { hidden: true, pattern: "; ;" };
+		await expect(tool.execute("glob-empty-pattern-no-path", args)).rejects.toThrow(
+			"`path` must contain non-empty globs or paths",
+		);
+	});
+
 	test.each([
 		// A custom backend is third-party code that can hang forever, in glob() or in exists() (a cold SSH round
 		// trip): the call must return at the deadline, and an unanswered exists() must not read as a missing root.

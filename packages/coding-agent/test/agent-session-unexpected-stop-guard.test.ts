@@ -54,7 +54,7 @@ const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by fin
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
 function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJudgeTimeoutMs?: number) {
-	const tempDir = TempDir.createSync("@pi-unexpected-stop-guard-");
+	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));

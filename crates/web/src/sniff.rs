@@ -110,22 +110,6 @@ fn sample_looks_binary(bytes: &[u8], encoding: Option<&'static Encoding>) -> boo
 	replacements >= 3 && replacements * 100 > chars
 }
 
-/// True when up to 4096 leading bytes of a body hold bytes no text decoding
-/// reads, such as a compressed body served despite `Accept-Encoding: identity`.
-/// A declared UTF-16 body is never binary.
-pub fn looks_binary(content_type: Option<&str>, prefix: &[u8]) -> bool {
-	let sample = &prefix[..prefix.len().min(4096)];
-	let bom = Encoding::for_bom(sample);
-	let encoding = bom
-		.map(|(enc, _)| enc)
-		.or_else(|| content_type.and_then(charset));
-	if encoding.is_some_and(|enc| enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE) {
-		return false;
-	}
-	let sample = bom.map_or(sample, |(_, skip)| &sample[skip..]);
-	sample_looks_binary(sample, encoding)
-}
-
 /// Classify a response using the declared media type, URL suffix and up to
 /// 4096 leading bytes. An HTML signature can correct a plain-text or blob
 /// label.

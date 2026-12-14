@@ -1,13 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashInterceptorRule } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { DEFAULT_BASH_INTERCEPTOR_RULES } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { BashTool, type BashToolInput } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { checkBashInterception } from "@oh-my-pi/pi-coding-agent/tools/bash-interceptor";
 
 function createBashTool(rules: BashInterceptorRule[]): BashTool {
@@ -15,9 +14,6 @@ function createBashTool(rules: BashInterceptorRule[]): BashTool {
 		settings: Settings.isolated({
 			"bashInterceptor.enabled": true,
 			"bashInterceptor.patterns": rules,
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 		}),
 		getSessionFile: () => null,
 	} as unknown as ToolSession;
@@ -189,8 +185,6 @@ describe("default rules", () => {
 		["vite --host 0.0.0.0", "bash"],
 		["lldb ./app", "bash"],
 		["bun test --watch", "bash"],
-		["nohup server", "bash"],
-		["server &", "bash"],
 		["git diff -w", undefined],
 		["docker compose up -d", undefined],
 		["bun test", undefined],
@@ -246,22 +240,6 @@ describe("default Perl in-place rule", () => {
 	});
 });
 
-describe("BashTool argument validation", () => {
-	it("preserves async requests so disabled async mode returns the explicit error", async () => {
-		const tool = createBashTool([]);
-		const args = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "tool-call",
-			name: tool.name,
-			arguments: { command: "echo should-not-run", async: true },
-		});
-
-		await expect(tool.execute("tool-call", args as unknown as BashToolInput)).rejects.toThrow(
-			"Async bash execution is disabled",
-		);
-	});
-});
-
 describe("pre-approval refusal gate", () => {
 	const createSession = (settingsOverrides: Record<string, unknown> = {}, toolNames = ["read", "grep", "bash"]) =>
 		({
@@ -271,7 +249,6 @@ describe("pre-approval refusal gate", () => {
 			isToolActive: (name: string) => toolNames.includes(name),
 			getToolContext: () => ({ toolNames, hasUI: true, ui: {} }) as unknown as AgentToolContext,
 			settings: Settings.isolated({
-				"async.enabled": true,
 				"launch.enabled": true,
 				"bashInterceptor.enabled": true,
 				"bashInterceptor.patterns": DEFAULT_BASH_INTERCEPTOR_RULES,

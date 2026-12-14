@@ -36,7 +36,7 @@ import type { Screen } from "../output/writer";
 import { type Accessor, batch, getOwner, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, RESERVED_ROW, reservedRows } from "./anchor";
-import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox } from "./fit";
+import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox, layoutCell } from "./fit";
 import { itermImage } from "./iterm";
 import {
 	KITTY_MAX_ID,
@@ -208,13 +208,14 @@ export class TerminalImages {
 			request.maxColumns === undefined ? request.fallback : truncate(request.fallback, request.maxColumns);
 		const protocol = caps.images;
 		if (protocol === null) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
-		const cell = caps.cell ?? DEFAULT_CELL;
-		let box = fitImage(source.widthPx, source.heightPx, request, cell);
+		const raster = caps.cell ?? DEFAULT_CELL;
+		const cell = layoutCell(raster, caps.cellAspect);
+		let box = fitImage(source.widthPx, source.heightPx, request, cell, raster);
 		if (protocol === "sixel" || protocol === "iterm") {
 			// Taller than the screen, its first row would be above the top when its last row draws it.
 			const screenRows = this.#screenRows();
 			if (box.rows > screenRows) {
-				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell);
+				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell, raster);
 			}
 		}
 		const placeholders = protocol === "kitty" && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows);

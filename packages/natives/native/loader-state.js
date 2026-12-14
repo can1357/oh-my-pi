@@ -198,7 +198,9 @@ function parseReleaseVersion(version) {
 
 function isOlderReleaseVersion(candidate, current) {
 	const candidateParts = parseReleaseVersion(candidate);
-	const currentParts = parseReleaseVersion(current);
+	// A prerelease (`19.4.11-canary.1`) counts as its release here: every release below
+	// 19.4.11 is older, 19.4.11 itself and anything above stays.
+	const currentParts = parseReleaseVersion(current.replace(/-[0-9A-Za-z.-]+$/, ""));
 	if (!candidateParts || !currentParts) return false;
 	for (let index = 0; index < candidateParts.length; index++) {
 		if (candidateParts[index] !== currentParts[index]) {

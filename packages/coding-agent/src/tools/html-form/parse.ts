@@ -175,6 +175,17 @@ function appendSpan(spans: FormSpan[], text: string, style: FormSpanStyle | unde
 	else spans.push(style ? { text, style } : { text });
 }
 
+/** Joins the non-empty parts into one line, separated by " · ". */
+function joinSpans(parts: FormSpan[][]): FormSpan[] {
+	const joined: FormSpan[] = [];
+	for (const part of parts) {
+		if (part.length === 0) continue;
+		if (joined.length > 0) appendSpan(joined, " · ", undefined);
+		for (const span of part) appendSpan(joined, span.text, span.style);
+	}
+	return joined;
+}
+
 /**
  * Collapse whitespace like HTML layout does: runs become one space, spaces
  * next to a hard break vanish, and the ends are trimmed. Empty spans drop.
@@ -195,6 +206,19 @@ function normalizeSpans(spans: FormSpan[]): FormSpan[] {
 /** Plain text of spans, for labels that fall back to a single string. */
 export function spansText(spans: readonly FormSpan[]): string {
 	return spans.map(span => span.text).join("");
+}
+
+/** The `#groups` key of a radio or checkbox: one field per type and name. Undefined for other controls. */
+function choiceGroupKey(control: Element): string | undefined {
+	const type = (control.getAttribute("type") ?? "").toLowerCase();
+	if (control.localName !== "input" || (type !== "radio" && type !== "checkbox")) return undefined;
+	return `${type}\0${control.getAttribute("name") ?? ""}`;
+}
+
+/** Whether {@link FormBuilder} makes a field of `control`: hidden inputs, buttons and file pickers ask nothing. */
+function isField(control: Element): boolean {
+	const type = (control.getAttribute("type") ?? "").toLowerCase();
+	return control.localName !== "input" || (type !== "hidden" && !IGNORED_INPUTS[type]);
 }
 
 /** An inline svg's accessible name: its `aria-label`, else its `<title>`. */
@@ -495,29 +519,82 @@ class FormBuilder {
 			if (cells.some(row => row.length > 0)) this.#section.blocks.push({ kind: "table", rows: cells, headerRows });
 			return;
 		}
-		// A table of controls (a decision matrix): each row's text becomes a line and each
-		// unlabeled control borrows its column header as its label.
+		// A table of controls. In a decision matrix (a group's options side by side in one row)
+		// each row's text becomes a line and each unlabeled control borrows its column header as
+		// its label. A group spread down a column, one option per row, is a list of options
+		// instead: a shared header cannot tell them apart, so each is labeled by its row's text.
+		const rowKeys = rows.map(row =>
+			cellsOf(row).flatMap(cell => cell.querySelectorAll(CONTROL_SELECTOR).filter(isField).map(choiceGroupKey)),
+		);
+		// A merged cell moves the cells after it out of their rows and columns, so neither a row's
+		// text nor a column header can be trusted to label one option. A table with a rowspan or
+		// colspan other than 1 (a rowspan of 0 spans to the end of its section) keeps the matrix rules.
+		const merged = rows.some(row =>
+			cellsOf(row).some(cell =>
+				["rowspan", "colspan"].some(name => {
+					const span = Number.parseInt(cell.getAttribute(name) ?? "1", 10);
+					return !Number.isNaN(span) && span !== 1;
+				}),
+			),
+		);
+		const hasText = rows.map(row =>
+			cellsOf(row).some(cell => !cell.querySelector(CONTROL_SELECTOR) && this.#spansOf(cell).length > 0),
+		);
+		// A row without text cannot label its option. Its group still lists its options by row when
+		// at least two of its rows have text; with fewer, a lone text cell is more likely a question
+		// spanning the rows, so the group keeps the matrix rules.
+		const isRowOption = (key: string | undefined): key is string =>
+			!merged &&
+			key !== undefined &&
+			rowKeys.every(keys => keys.indexOf(key) === keys.lastIndexOf(key)) &&
+			rowKeys.filter((keys, at) => hasText[at] && keys.includes(key)).length > 1;
 		let header: FormSpan[][] = [];
-		for (const row of rows) {
+		for (const [index, row] of rows.entries()) {
 			const cells = cellsOf(row);
 			if (cells.every(cell => cell.localName === "th") && !row.querySelector(CONTROL_SELECTOR)) {
 				header = cells.map(cell => this.#spansOf(cell));
 				continue;
 			}
-			const text: FormSpan[] = [];
-			for (const cell of cells) {
-				if (cell.querySelector(CONTROL_SELECTOR)) continue;
-				const spans = this.#spansOf(cell);
-				if (spans.length === 0) continue;
-				if (text.length > 0) appendSpan(text, " · ", undefined);
-				for (const span of spans) appendSpan(text, span.text, span.style);
-			}
-			if (text.length > 0) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
+			const plain = cells.filter(cell => !cell.querySelector(CONTROL_SELECTOR)).map(cell => this.#spansOf(cell));
+			const text = joinSpans(plain);
+			const cellTexts = plain.map(spansText);
+			const keys = rowKeys[index]!;
+			// A row that holds only row options adds no line of its own: its text joins their labels.
+			// A card drops its controls, so its rows stay text.
+			const optionRow = !this.#inCard && hasText[index]! && keys.length > 0 && keys.every(isRowOption);
+			if (text.length > 0 && !optionRow) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
+			// A column header captions a row option group where its first option shows, when several
+			// groups share that row, or when no text or legend before the table asks the question.
+			const asked = this.#section.blocks.at(-1)?.kind === "text" || this.#section.title.length > 0;
+			const captioned = !this.#inCard && (new Set(keys.filter(isRowOption)).size > 1 || !asked);
 			cells.forEach((cell, column) => {
 				for (const control of cell.querySelectorAll(CONTROL_SELECTOR)) {
+					const key = choiceGroupKey(control);
 					const own = control.closest("label");
 					const spans = own && cell.contains(own) ? this.#spansOf(own) : this.#spansOf(cell);
-					this.#control(control, spans.length > 0 ? spans : (header[column] ?? []));
+					let label = spans.length > 0 ? spans : (header[column] ?? []);
+					if (optionRow) {
+						// The option's own label comes first, unless one of the row's cells already reads the same.
+						const named = spans.length > 0 ? spans : this.#detachedLabel(control);
+						label = joinSpans([cellTexts.includes(spansText(named)) ? [] : named, text]);
+					} else if (spans.length === 0 && isRowOption(key)) {
+						// A row option beside other controls takes its own label, else its row's text,
+						// which also shows above it. A row without text, such as "Other: <input>", lends
+						// it the text beside its other controls, else it keeps the column header.
+						const named = this.#detachedLabel(control);
+						const rowLabel =
+							named.length > 0
+								? named
+								: text.length > 0
+									? text
+									: joinSpans(cells.map(other => (other === cell ? [] : this.#spansOf(other))));
+						if (rowLabel.length > 0) label = rowLabel;
+					}
+					const caption = header[column];
+					if (captioned && isRowOption(key) && !this.#groups.has(key) && caption && caption.length > 0) {
+						this.#section.blocks.push({ kind: "text", spans: caption, heading: false });
+					}
+					this.#control(control, label);
 				}
 			});
 		}
@@ -574,10 +651,9 @@ class FormBuilder {
 			return;
 		}
 		const type = (control.getAttribute("type") ?? "text").toLowerCase();
-		if (IGNORED_INPUTS[type]) return;
 		const value = control.getAttribute("value");
-		if (type === "hidden") {
-			if (name) this.#hidden.push([name, value ?? ""]);
+		if (!isField(control)) {
+			if (type === "hidden" && name) this.#hidden.push([name, value ?? ""]);
 			return;
 		}
 		if (type === "radio" || type === "checkbox") {
@@ -587,7 +663,7 @@ class FormBuilder {
 				checked: control.hasAttribute("checked"),
 				disabled: control.hasAttribute("disabled"),
 			};
-			const key = `${type}\0${name}`;
+			const key = choiceGroupKey(control)!;
 			const group = this.#groups.get(key);
 			if (group) {
 				group.field.options.push(option);

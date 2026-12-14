@@ -25,7 +25,7 @@ afterEach(() => {
 });
 
 it("shares Vibe sibling cache routing by worker type while keeping conversations separate", async () => {
-	using directory = TempDir.createSync("@omp-vibe-cache-");
+	using directory = TempDir.createSync("omp-vibe-cache-");
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 	// Task workers classify each turn's difficulty through the judge role, whose native backends
 	// retry a failed request with backoff; fail the classification outright, as offline, so each

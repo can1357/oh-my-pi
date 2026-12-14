@@ -392,7 +392,12 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 	const provs = providers();
 	return {
 		getDisabledExtensions: () => disabled,
-		setDisabledExtensions: ids => void disabled.splice(0, disabled.length, ...ids),
+		setExtensionDisabled: (id, off) => {
+			const at = disabled.indexOf(id);
+			if (off && at === -1) disabled.push(id);
+			else if (!off && at !== -1) disabled.splice(at, 1);
+		},
+		getToggleBlocks: () => ({ ids: new Map() }),
 		getProviders: () => provs,
 		loadExtensions: async ids =>
 			all().map(ext =>

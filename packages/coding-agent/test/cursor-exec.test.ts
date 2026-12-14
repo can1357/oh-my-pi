@@ -1361,7 +1361,7 @@ describe("CursorExecHandlers passive tool context", () => {
 
 describe("CursorExecHandlers.write edit materialization worktree notice", () => {
 	it("attaches checkoutNotice on details and content when materializing an edit into a sibling worktree", async () => {
-		using temp = TempDir.createSync("@omp-cursor-worktree-");
+		using temp = TempDir.createSync("omp-cursor-worktree-");
 		const fixture = await initWorktreeFixture(temp, [{ name: "linked", branch: "preview" }]);
 		const h = bridge({
 			cwd: fixture.cwd,
@@ -1480,6 +1480,37 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 					rawArgs: {},
 				}),
 			).toBe(true);
+		} finally {
+			await removeWithRetries(workspace);
+		}
+	});
+
+	it("materializes Cursor edit writes to internal URLs without resolving them as host paths", async () => {
+		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-internal-edit-"));
+		try {
+			const calls: Array<{ path: string; content: string }> = [];
+			const writeTool: Tool = {
+				name: "write",
+				label: "Write",
+				description: "Write file",
+				parameters: type({ path: "string", content: "string" }),
+				async execute(_toolCallId: string, params: unknown) {
+					const { path: targetPath, content } = params as { path: string; content: string };
+					calls.push({ path: targetPath, content });
+					return { content: [{ type: "text", text: `Wrote ${targetPath}` }], details: undefined };
+				},
+			} as unknown as Tool;
+			const handlers = new CursorExecHandlers({
+				cwd: workspace,
+				tools: new Map<string, Tool>([["write", writeTool]]),
+			});
+			const res = await handlers.write(
+				create(WriteArgsSchema, { path: "local://PLAN.md", fileText: "# Plan\n", toolCallId: "edit-internal-1" }),
+				{ editMaterialization: true },
+			);
+			expect(res.isError).toBe(false);
+			expect(res.toolName).toBe("edit");
+			expect(calls).toEqual([{ path: "local://PLAN.md", content: "# Plan\n" }]);
 		} finally {
 			await removeWithRetries(workspace);
 		}

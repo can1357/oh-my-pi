@@ -22,6 +22,7 @@ export type UiEvent =
 	| { readonly type: "activate"; readonly key: string; readonly item: string }
 	| { readonly type: "range"; readonly key: string; readonly from: number; readonly to: number }
 	| {
+			/** A control's act; an `<act>=<ref>` one reads through {@link actionRef}. */
 			readonly type: "action";
 			readonly key: string;
 			readonly act: string;
@@ -88,6 +89,16 @@ export interface TextEdit {
 	readonly len: number;
 	/** The edit types a bracketed paste: content, not typing (no completion opens for it). */
 	readonly paste?: boolean;
+}
+
+/**
+ * The name and ref of an `<act>=<ref>` control's action. Tern sends them apart (`act`, `value`);
+ * a terminal synthesizing the event sends `act=value` in one string. `ref` is empty when neither
+ * carries one.
+ */
+export function actionRef(act: string, value: string | undefined): { readonly name: string; readonly ref: string } {
+	const split = value === undefined ? act.indexOf("=") : -1;
+	return split < 0 ? { name: act, ref: value ?? "" } : { name: act.slice(0, split), ref: act.slice(split + 1) };
 }
 
 /** One key press, release or repeat, as the driver decoded it. */

@@ -157,7 +157,7 @@ describe("MCP tool arguments", () => {
 	);
 
 	it("resolves only standalone local image paths before tools/call", async () => {
-		using tempDir = TempDir.createSync("@pi-mcp-local-image-");
+		using tempDir = TempDir.createSync("pi-mcp-local-image-");
 		const { context, expectedPath } = await createLocalImageContext(tempDir);
 		for (const [input, output] of [
 			["local://image-issue.png", expectedPath],

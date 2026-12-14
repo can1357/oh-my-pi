@@ -300,13 +300,24 @@ export function resolveOwnedLiveSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 ): RpcOwnedSubagent | undefined {
+	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
+	return ref?.session ? { ref, session: ref.session } : undefined;
+}
+
+/**
+ * {@link resolveOwnedLiveSubagent}, also accepting a running agent an extension runs elsewhere, which has no local
+ * session and is reached through its job and bus receiver instead. A local spawn still opening its session is not
+ * accepted.
+ */
+export function resolveOwnedRunningSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
+	subagentId: string,
+): AgentRef | undefined {
 	const snapshot = subagentRegistry.getSubagents().find(candidate => candidate.id === subagentId);
 	// Progress can briefly report a terminal status before the terminal
 	// lifecycle frame prunes the snapshot; treat that as not running.
 	if ((snapshot?.status !== "running" && snapshot?.status !== "pending") || !snapshot.sessionFile) return undefined;
 	const ref = AgentRegistry.global().get(subagentId);
-	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== snapshot.sessionFile) {
-		return undefined;
-	}
-	return { ref, session: ref.session };
+	if (ref?.kind !== "sub" || ref.status !== "running" || ref.sessionFile !== snapshot.sessionFile) return undefined;
+	return ref.session || ref.runsElsewhere ? ref : undefined;
 }

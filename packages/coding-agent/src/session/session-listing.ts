@@ -994,7 +994,8 @@ export function isForeignSession(session: SessionInfo): boolean {
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
- * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
+ * consumer (GC, ACP load/resume, `resolveResumableSession`) keeps the
+ * unfiltered scan; ACP `session/list` skips them too.
  */
 export function isEmptySession(session: SessionInfo): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;

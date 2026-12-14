@@ -29,7 +29,9 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				sectionStart = content.length;
 				break;
 			case "url":
-				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, cx.width)) {
+				// Always the URL itself, never a label: a terminal selection copies it
+				// and the block keeps one size under a height cap (#22259).
+				for (const row of wrap(piece.url, cx.width)) {
 					links.push(theme.fg("accent", link(piece.url, row)));
 				}
 				break;

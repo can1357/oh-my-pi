@@ -29,6 +29,7 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
@@ -741,6 +742,49 @@ describe("Agent", () => {
 		});
 	});
 
+	it("marks a throw nothing classifies as internal and logs it with its stack; a provider failure stays one", async () => {
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		try {
+			const crash = new TypeError("request.instrument is not a function");
+			const { agent: crashed } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw crash;
+					},
+				},
+			);
+			await crashed.prompt("go");
+			expect(lastAssistant(crashed)).toMatchObject({
+				stopReason: "error",
+				errorMessage: crash.message,
+				errorInternal: true,
+			});
+
+			const unavailable = Object.assign(new Error("Service Unavailable"), { status: 503 });
+			const { agent: rejected } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw unavailable;
+					},
+				},
+			);
+			await rejected.prompt("go");
+			expect(lastAssistant(rejected)).toMatchObject({ stopReason: "error", errorStatus: 503 });
+			expect(lastAssistant(rejected).errorInternal).toBeUndefined();
+
+			expect(logged).toEqual([crash]);
+		} finally {
+			unregister();
+		}
+	});
+
 	it("on a failed partial stream, pairs completed tool calls with synthetic results and drops incomplete ones", async () => {
 		const errorText = "connection reset during tool arguments";
 		const complete = toolCall("tool-1", "alpha", { value: "hello" });
@@ -1000,6 +1044,7 @@ describe("Agent", () => {
 		// the tool sees the cooperative steering signal before the abort lands.
 		const started = Promise.withResolvers<void>();
 		let steeringSignal: AbortSignal | undefined;
+		let detachSignal: AbortSignal | undefined;
 		const work = emptyTool<Record<string, never>>("work", async (_toolCallId, _params, signal) => {
 			const outcome = Promise.withResolvers<string>();
 			steeringSignal?.addEventListener("abort", () => outcome.resolve("detached"), { once: true });
@@ -1014,6 +1059,7 @@ describe("Agent", () => {
 				interruptMode: "wait",
 				getToolContext: call => {
 					steeringSignal = call?.steeringSignal;
+					detachSignal = call?.detachSignal;
 					return {};
 				},
 			},
@@ -1025,6 +1071,9 @@ describe("Agent", () => {
 		await running;
 
 		expect(toolResults(agent)[0]).toMatchObject({ isError: false, content: [{ type: "text", text: "detached" }] });
+		// A tool that cannot observe the cooperative signal first (its wait starts after the
+		// detach and the abort landed together) decides from the request itself.
+		expect(detachSignal?.aborted).toBe(true);
 	});
 
 	it.each(["done", "fail"] as const)(

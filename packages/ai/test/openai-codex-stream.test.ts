@@ -450,6 +450,31 @@ describe("openai-codex streaming", () => {
 		if (reasoning) expect(body.reasoning).toEqual(reasoning);
 	});
 
+	it.each([
+		[false, "disabled"],
+		[true, "low"],
+	] as const)("streamSimple distinguishes persistent from disableReasoning=%s", async (disableReasoning, expected) => {
+		const model = createCodexTestModel(undefined, {
+			id: "gpt-6.3-astra",
+			preferWebsockets: false,
+			compat: { reasoningDisableMode: "lowest-effort" },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Persistent, Effort.Low, Effort.High],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const fetch = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch,
+			reasoning: Effort.Persistent,
+			disableReasoning,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+	});
+
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
 		it.each([
 			["top-level headers", "top", { "Retry-After": "425" }, 425_000, undefined],
@@ -1387,13 +1412,31 @@ describe("openai-codex streaming", () => {
 	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
-			if (request.signal?.aborted) throw request.signal.reason;
-			if (index < stalls) return createStalledErrorResponse(200, request.signal);
-			return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (!request.signal) throw new Error("expected Codex request signal");
+			const signal = request.signal;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						start(controller) {
+							signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+						},
+						pull() {
+							// Let the pending read return to the iterator so it can arm the
+							// SSE first-event watchdog before advancing the clock.
+							queueMicrotask(() => vi.advanceTimersByTime(10));
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
 		});
 	}
 
 	it("recovers an empty SSE watchdog timeout without inheriting the aborted transport", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(1);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1407,6 +1450,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1422,6 +1466,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
+		vi.useFakeTimers();
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
@@ -1564,16 +1609,23 @@ describe("openai-codex streaming", () => {
 	it("routes a side request with its parent's cache affinity while keeping its own identity", async () => {
 		// The backend derives prompt-cache affinity from the session headers.
 		const fetchMock = captureFetch();
-		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+		const side = {
 			fetch: fetchMock,
 			sessionId: "main-session:side:1",
 			parentSessionId: "main-session",
 			preferWebsockets: false,
+		};
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), side);
+		// Caching off: nothing to reuse, so the side request keeps its own route.
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+			...side,
+			cacheRetention: "none",
 		});
-		const [{ headers, body }] = fetchMock.requests;
+		const [{ headers, body }, uncached] = fetchMock.requests;
 		expect(headers.get("session-id")).toBe("main-session");
 		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
 		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
+		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
 	it("applies cache retention resolution to direct Codex request body construction", async () => {

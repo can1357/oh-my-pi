@@ -310,6 +310,27 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		]);
 	});
 
+	it("strips the kwargs effort on the first 5xx template render crash instead of exhausting transport retries", async () => {
+		const renderCrash = () =>
+			jsonResponse(500, {
+				error: {
+					message:
+						"Internal server error: apply_chat_template() got multiple values for keyword argument 'reasoning_effort'",
+					type: "server_error",
+				},
+			});
+		const { fetch, bodies } = bodyFetch((_body, attempt) => (attempt === 1 ? renderCrash() : chatSse()));
+
+		expect((await chat(qwen("vllm", "http://127.0.0.1:8000/v1"), fetch, { reasoning: "high" })).stopReason).toBe(
+			"stop",
+		);
+
+		expect(bodies.map(body => [body.reasoning_effort, body.chat_template_kwargs])).toEqual([
+			[undefined, { preserve_thinking: true, thinking: true, enable_thinking: true, reasoning_effort: "high" }],
+			["high", { preserve_thinking: true, thinking: true, enable_thinking: true }],
+		]);
+	});
+
 	it("hoists the effort onto the top-level field when the kwargs-only dialect is rejected", async () => {
 		const { fetch, bodies } = bodyFetch((_body, attempt) => (attempt === 1 ? kwargRejection() : chatSse()));
 

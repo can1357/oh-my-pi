@@ -40,7 +40,7 @@ let agentDir: TempDir;
 let originalAgentDir: string;
 beforeEach(() => {
 	originalAgentDir = getAgentDir();
-	agentDir = TempDir.createSync("@hindsight-backend-");
+	agentDir = TempDir.createSync("hindsight-backend-");
 	setAgentDir(agentDir.path());
 	resetSettingsForTest();
 	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);

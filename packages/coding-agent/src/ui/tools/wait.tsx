@@ -13,27 +13,47 @@
  * it again; a task's tile or an agent row opens that agent's chat
  * (`fleet.open=<id>`).
  *
+ * A card standing for a wait run (`run`: the job output that woke its waits,
+ * see `modes/utils/displaceable.ts`) counts the waits in its head and shows
+ * that output above the rest of its body, a box per job or service: its
+ * latest lines under `ssh-xeon-7 · 4 lines`.
+ *
  * Terminal look: `wait` (`src/ui/styles/tools/wait.ts`), from the snapshot
  * on `term.wait`.
  */
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatCount, sanitizeText } from "@oh-my-pi/pi-utils";
 import { jobDisplayLabel } from "../../async/job-label";
+import type { AsyncNotifyReport } from "../../session/transcript/messages";
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
 import type { FleetView, JobRun } from "../fleet/types";
-import { ErrorText } from "./agent-common";
+import { countText, ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { type JobTile, JobTiles, type TileClick } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
-import { NoteText, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "./run";
+import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
 /** Lines of a job's output its console shows before its "N more lines" button. */
 const CONSOLE_PREVIEW_LINES = 10;
+
+/**
+ * Consecutive waits on jobs that report output (`notify`) as one card: each wait's card gives way to
+ * the next, which carries the waits, their time and the output that woke them
+ * (`modes/utils/displaceable.ts`).
+ */
+export interface WaitRun {
+	/** Wait calls the card stands for, its own included. */
+	readonly waits: number;
+	/** Time the earlier waits took: the card's clock counts on from it. */
+	readonly earlierMs: number;
+	/** The output the jobs reported (`async-notify` notices), one report per job or service. */
+	readonly reports: readonly AsyncNotifyReport[];
+}
 
 /** What the transcript threads to a wait card. */
 interface WaitContext {
@@ -43,6 +63,13 @@ interface WaitContext {
 	readonly openJob?: string;
 	/** Show job `id`'s console, or close it when it shows. */
 	readonly toggleJob?: (id: string) => void;
+	/** The wait run the card stands for. */
+	readonly run?: WaitRun;
+}
+
+/** What an `async-notify` notice calls its source. */
+export function notifySourceLabel(report: AsyncNotifyReport): string {
+	return report.type === "service" ? "Supervised process output" : "Background job output";
 }
 
 const RUN_STATE: Record<JobSnapshot["status"], RunState> = {
@@ -58,6 +85,8 @@ const STATUS_ORDER: Record<JobSnapshot["status"], number> = { running: 0, failed
 export type WaitTerm =
 	| { readonly kind: "empty"; readonly text: string }
 	| { readonly kind: "interrupted" }
+	/** Cut short by the job output of its run (`term.run`). */
+	| { readonly kind: "run" }
 	| {
 			readonly kind: "jobs";
 			readonly jobs: readonly JobSnapshot[];
@@ -120,16 +149,14 @@ function tileClick(job: JobSnapshot, context: WaitContext): TileClick | undefine
 	};
 }
 
-/** A job's console: its command, what it printed (following the tail) and a foot with its state and time. */
-function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun }): JSXNode {
-	const { job, run } = props;
-	const state = RUN_STATE[run.status];
+/** A job's console: the executing shell step, output tail and status. Untraced jobs show no command header. */
+function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun; readonly live: boolean }): JSXNode {
+	const { job, run, live } = props;
+	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
 	const output = run.output.trimEnd();
 	return (
 		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
-			{job.type === "bash" ? (
-				<RunInput source={plainText(job.label)} role="omp.wait.command" lang="bash" wrap />
-			) : undefined}
+			{run.step && <code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />}
 			{output ? (
 				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
 			) : (
@@ -174,11 +201,53 @@ function waitHead(...parts: (TspSpan | undefined)[]): TspSpan[] {
 	return [{ s: "toolTitle strong", t: "Wait" }, ...parts.filter((part): part is TspSpan => part !== undefined)];
 }
 
+/** One job's or service's output in a wait run: its latest lines over the source and count. */
+function RunReport(props: { readonly report: AsyncNotifyReport }): JSXNode {
+	const { report } = props;
+	const facts = `${report.id} · ${formatCount("line", report.lines.length + report.omitted)}`;
+	return (
+		<RunBox nodeKey={`notify:${report.type}:${report.id}`}>
+			<text role="omp.wait.notify" spans={[{ s: "muted", t: `${notifySourceLabel(report)} · ${facts}` }]} />
+			<RunOutput output={report.lines.join("\n")} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
+			{report.stopped ? <NoteText text="Matched too often: notify is off for it" token="warning" /> : undefined}
+		</RunBox>
+	);
+}
+
+/**
+ * `view` as the card of wait run `run`: the waits counted in its head, the jobs' output leading its
+ * body. Never folded, even while it waits: the output stays in view as the notices it replaced did.
+ */
+function withRun(view: ToolView, run: WaitRun | undefined): ToolView {
+	if (!run) return view;
+	const label: readonly TspSpan[] = typeof view.label === "string" ? [{ t: view.label }] : (view.label ?? []);
+	return {
+		...view,
+		label: run.waits > 1 ? [...label, { s: "muted", t: ` · ${countText(run.waits, "wait")}` }] : label,
+		inline: false,
+		folded: false,
+		// Each output box clamps itself, as a job's console does.
+		preview: "children",
+		body: [...run.reports.map(report => <RunReport report={report} />), ...[view.body].flat()],
+		term: { ...view.term, run },
+	};
+}
+
 function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewState): ToolView {
+	const run = (state.renderContext as WaitContext | undefined)?.run;
+	// The job output that cut the wait short is the card's own: no "interrupted by message".
+	if (run && result.details?.interrupted && !result.isError) {
+		return withRun({ label: waitHead(), tone: "info", term: { look: "wait", wait: { kind: "run" } } }, run);
+	}
+	return withRun(jobsView(result, state), run);
+}
+
+function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState): ToolView {
 	const details = result.details;
 	const jobs = details?.jobs ?? [];
 	const agents = details?.agents ?? [];
-	const spinning = state.isPartial;
+	const live = state.isPartial && !state.cancelled;
+	const spinning = live;
 	if (result.isError) {
 		return {
 			label: waitHead(),
@@ -220,6 +289,7 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		open &&
 		(context.fleet?.job(open.id) ?? {
 			status: open.status,
+			step: open.step,
 			output: open.resultText ?? open.errorText ?? "",
 			...(open.exitCode === undefined ? {} : { exitCode: open.exitCode }),
 			durationMs: open.durationMs,
@@ -231,13 +301,13 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		// The tiles are what a wait shows: clamping the body by lines would cut them.
 		preview: "children",
 		// While it waits, the host's jobs tray already shows these jobs live: the card starts folded.
-		...(state.isPartial ? { folded: true } : {}),
+		...(live ? { folded: true } : {}),
 		inline: false,
 		body: [
 			shown.length > 0 ? (
 				<JobTiles
 					nodeKey="tiles"
-					tiles={shown.map(job => jobTile(job, state.isPartial))}
+					tiles={shown.map(job => jobTile(job, live))}
 					click={tile => {
 						const job = shown.find(candidate => candidate.id === tile.id);
 						return job && tileClick(job, context);
@@ -245,14 +315,14 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 					open={open?.id}
 				/>
 			) : undefined,
-			open && run ? <JobConsole job={open} run={run} /> : undefined,
+			open && run ? <JobConsole job={open} run={run} live={live} /> : undefined,
 			rest > 0 ? (
 				<text
 					role="omp.wait.more"
 					spans={[{ s: "dim", t: `+${rest} more ${rest === 1 ? "job" : "jobs"} · /jobs` }]}
 				/>
 			) : undefined,
-			...agents.map(agent => <AgentRow agent={agent} live={state.isPartial} />),
+			...agents.map(agent => <AgentRow agent={agent} live={live} />),
 		],
 		term: { look: "wait", spinning, wait: jobsTerm(result) },
 	};
@@ -272,7 +342,8 @@ export const waitPresenter: ToolPresenter<Record<string, unknown>, CoordinationD
 	inline: true,
 	merge: true,
 	activity: () => ({ label: "Wait", detail: "Background work or peer message" }),
-	call: () => ({ label: waitHead(), term: { look: "wait" } }),
+	call: (_args, state) =>
+		withRun({ label: waitHead(), term: { look: "wait" } }, (state.renderContext as WaitContext | undefined)?.run),
 	result: (result, state) => resultView(result, state),
 };
 

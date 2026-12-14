@@ -17,7 +17,7 @@ describe("managed-skills discovery", () => {
 	const originalAgentDir = getAgentDir();
 
 	beforeEach(() => {
-		home = TempDir.createSync("@omp-managed-disco-home-");
+		home = TempDir.createSync("omp-managed-disco-home-");
 		// cwd lives under the fake home so loadSkills' ancestor walk is bounded (full-suite-safe).
 		cwd = home.join("work");
 		fs.mkdirSync(cwd);

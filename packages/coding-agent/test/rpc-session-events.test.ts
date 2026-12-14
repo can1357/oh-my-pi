@@ -377,7 +377,7 @@ describe("delta message updates over a real session run", () => {
 				return stream;
 			};
 
-			tempDir = TempDir.createSync("@rpc-delta-rebuild-");
+			tempDir = TempDir.createSync("rpc-delta-rebuild-");
 			authStorage = await AuthStorage.create(":memory:");
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			const agent = new Agent({
