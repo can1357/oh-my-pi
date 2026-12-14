@@ -785,7 +785,7 @@ function mergeDynamicModel<TApi extends Api>(
 	const liveReasoning = dynamicModel.thinking?.unverified ? undefined : dynamicModel.reasoning;
 	const fallbackReasoning = existingModel.thinking?.unverified ? undefined : existingModel.reasoning;
 	const reasoning =
-		authority.reasoning || dynamicModel.reasoningAuthoritative
+		authority.reasoning || dynamicModel.advertisedReasoning !== undefined
 			? (liveReasoning ?? fallbackReasoning)
 			: liveReasoning === true || fallbackReasoning === true
 				? true
@@ -823,7 +823,10 @@ function mergeDynamicModel<TApi extends Api>(
 		liveCompat !== undefined &&
 		"trustExplicitThinkingOnly" in liveCompat &&
 		liveCompat.trustExplicitThinkingOnly === true;
-	const thinking = trustsOwnThinking || "thinking" in dynamicModel ? dynamicModel.thinking : existingModel.thinking;
+	const thinking =
+		dynamicModel.advertisedReasoning !== undefined || trustsOwnThinking || "thinking" in dynamicModel
+			? dynamicModel.thinking
+			: existingModel.thinking;
 	return buildModel({
 		...existingModel,
 		...dynamicModel,

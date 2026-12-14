@@ -5563,8 +5563,24 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 						maxTokens: null,
 					};
 					const advertised = extractAdvertisedReasoning(entry);
+					if (advertised) {
+						spec.advertisedReasoning = advertised.kind;
+						if (advertised.kind !== "none" && advertised.requiresEffort) spec.reasoningRequired = true;
+					}
+					if (advertised?.kind === "ladder") {
+						const openAI = spec.api === "openai-completions" || spec.api === "openai-responses";
+						if (advertised.acceptsNone && openAI) {
+							// The route's off switch outranks an inherited lock, but not its own mandatory declaration.
+							advertised.requiresEffort ??= false;
+						}
+						if (advertised.effortMap) {
+							for (const effort of STANDARD_EFFORTS) {
+								const target = advertised.effortMap[effort];
+								if (target && !advertised.efforts.includes(target)) delete advertised.effortMap[effort];
+							}
+						}
+					}
 					const model = withAdvertisedEfforts(spec, advertised, spec.api === "anthropic-messages");
-					if (advertised) model.reasoningAuthoritative = true;
 					const input = isRecord(entry.modalities) ? entry.modalities.input : undefined;
 					if (Array.isArray(input) || typeof entry.attachment === "boolean") {
 						model.inputAuthoritative = true;
@@ -5573,9 +5589,13 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 							: entry.attachment
 								? ["text", "image"]
 								: ["text"];
-						if (Array.isArray(input) && input.includes("audio")) model.input.push("audio");
+						if (model.api === "openai-responses" && Array.isArray(input) && input.includes("audio")) {
+							model.input.push("audio");
+						}
 					}
 					if (!seed) return model;
+					// Only the trusted seed API can authorize updating a bundled non-chat runner.
+					if (advertised || model.inputAuthoritative) model.kind ??= runnerApiKind(seed.api);
 					seeds.set(model.id, model);
 					return null;
 				},
