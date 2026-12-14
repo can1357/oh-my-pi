@@ -18,7 +18,7 @@ import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { quotePosixArgv } from "../utils/shell-quote";
+import { quotePosixArgument, quotePosixArgv } from "../utils/shell-quote";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -58,10 +58,14 @@ export interface EvalShellResult {
 	timedOut?: boolean;
 }
 
+/** A program word the shell reads literally even unquoted, so interception rules anchored on a bare name match it. */
+const PLAIN_PROGRAM = /^[\w./+-]+$/;
+
 /**
  * The command line an `sh` call runs. A `command` string goes to the shell as written; an `argv`
  * list runs its first element with the rest as literal arguments, every element single-quoted so
- * the shell expands, substitutes, and splits none of them.
+ * the shell expands, substitutes, and splits none of them. A plain program word stays bare, so
+ * `bashInterception` sees `rg 'foo'` just as it sees the string form `rg foo`.
  */
 function evalShellCommand(args: Record<string, unknown>): string {
 	if (typeof args.command === "string") return args.command;
@@ -75,7 +79,9 @@ function evalShellCommand(args: Record<string, unknown>): string {
 		words.push(word);
 	}
 	if (words[0] === "") throw new ToolError("sh() argv list must name a program");
-	return quotePosixArgv(words);
+	const [program, ...rest] = words;
+	const head = PLAIN_PROGRAM.test(program) ? program : quotePosixArgument(program);
+	return rest.length === 0 ? head : `${head} ${quotePosixArgv(rest)}`;
 }
 
 /**

@@ -545,6 +545,14 @@ describe("eval sh() bash interceptor (#20033)", () => {
 		expect(result.output).not.toContain("content");
 	});
 
+	it("refuses a matching argv list like its string form", async () => {
+		const result = await runEvalShell({ argv: ["cat", "f.txt"] }, { session: interceptedSession(true) });
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toStartWith("Blocked:");
+		expect(result.output).toContain("Original command: cat 'f.txt'");
+		expect(result.output).not.toContain("content");
+	});
+
 	it("runs non-matching commands, and everything when disabled", async () => {
 		const ok = await runEvalShell({ command: "echo hi" }, { session: interceptedSession(true) });
 		expect(ok).toEqual({ output: "hi\n", exitCode: 0 });

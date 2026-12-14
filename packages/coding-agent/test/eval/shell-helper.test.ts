@@ -62,4 +62,22 @@ describe("eval sh helper", () => {
 			},
 		);
 	}
+
+	it("js: rejects an empty argv list and a non-string argv element", async () => {
+		const session = sandbox.session({});
+		const code = [
+			"const errors = [];",
+			"for (const argv of [[], ['ls', 3]]) {",
+			"  try { await sh(argv); errors.push(null); } catch (error) { errors.push(error.message); }",
+			"}",
+			"print('RESULT ' + JSON.stringify(errors));",
+		].join("\n");
+		const result = await new EvalTool(session).execute("call", { language: "js", code, timeout: 60 });
+		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
+		if (!line) throw new Error(`no RESULT line in eval output:\n${text}`);
+		const [empty, nonString] = JSON.parse(line.slice("RESULT ".length));
+		expect(empty).toContain("sh() argv list must name a program");
+		expect(nonString).toContain("sh() argv list must contain only strings");
+	});
 });
