@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { getEventListeners } from "node:events";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
@@ -176,5 +177,30 @@ describe("coworkFetch bodyless response", () => {
 		controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
 
 		expect(request.destroyed).toBe(false);
+	});
+});
+
+// `https.request` validates header names and values and throws synchronously
+// on a bad one, so the request object never exists and neither its 'error' nor
+// a response 'close' can remove a listener added before it: each rejected
+// attempt left one listener on the caller's signal, and a later abort ran it
+// against the uninitialized `request` and threw an uncaught ReferenceError.
+describe("coworkFetch abort listener retention", () => {
+	it("holds no listener for a request rejected before it reaches the wire", async () => {
+		const controller = new AbortController();
+		for (let n = 0; n < 5; n++) {
+			const rejected = await coworkFetch("https://api.anthropic.com/v1/messages", {
+				method: "POST",
+				headers: { accept: "text/event-stream", "x-trace": "line\nbreak" },
+				body: "{}",
+				signal: controller.signal,
+			}).then(
+				() => undefined,
+				(reason: unknown) => reason,
+			);
+			expect(rejected).toBeInstanceOf(Error);
+		}
+
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 	});
 });

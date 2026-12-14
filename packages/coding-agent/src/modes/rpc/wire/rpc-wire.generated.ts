@@ -36,6 +36,18 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+/** Inline audio attachment carried in user or tool-result messages. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	mimeType: string;
+	format?: string;
+	sampleRate?: number;
+	durationSeconds?: number;
+	sourcePath?: string;
+}
+
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -60,7 +72,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent;
+export type UserContent = TextContent | ImageContent | AudioContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -331,13 +343,13 @@ export interface AssistantErrorEvent {
 /** Streaming update for one assistant message, discriminated by `type`. */
 export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
 
-export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Thinking selector; `inherit` defers to a higher-level selector. */
-export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** User-configured thinking selector, including automatic selection. */
-export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Per-million-token USD rates. */
 export interface ModelCost {
@@ -696,6 +708,7 @@ export interface RestoredQueuedMessage {
 	text: string;
 	richText?: unknown;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -1419,6 +1432,8 @@ export interface SelectUiRequest {
 	checkedIndices?: number[];
 	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
+	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+	approval?: boolean;
 	timeout?: number;
 }
 

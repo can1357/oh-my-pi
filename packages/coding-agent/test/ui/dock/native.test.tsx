@@ -476,7 +476,13 @@ describe("job lines", () => {
 		k: "row",
 		key: trayKey(id),
 		p: {
-			actions: { click: `jobs.open=${id}` },
+			actions: {
+				click: `jobs.open=${id}`,
+				menu: [
+					{ id: `jobs.open=${id}`, label: "Show job details" },
+					{ id: `jobs.cancel=${id}`, label: "Cancel job", danger: true },
+				],
+			},
 			align: "center",
 			aria: `${id} name, ${id} tail`,
 			gap: "xs",
@@ -531,6 +537,25 @@ describe("job lines", () => {
 			},
 			described(() => <JobLines model={model} now={() => NOW} />),
 		);
+	});
+
+	test("a menu pick cancels its job even when another line now occupies its position", () => {
+		const model = new JobLinesModel();
+		model.lines.set([line("building"), line("queued", { queued: true })]);
+		model.onCancel = id => model.lines.set(model.lines().filter(job => job.id !== id));
+		createRoot(dispose => {
+			const root = resolveChildren(<JobLines model={model} />)()[0]!;
+			model.lines.set([line("queued", { queued: true }), line("building")]);
+			root.handlers.onAction?.("jobs.cancel", {
+				type: "action",
+				key: "",
+				act: "jobs.cancel",
+				value: "queued",
+				mods: [],
+			});
+			expect(model.lines().map(job => job.id)).toEqual(["building"]);
+			dispose();
+		});
 	});
 
 	test("a host that cannot draw job lines gets none, and gets them back when it can", () => {

@@ -471,6 +471,24 @@ describe("ProcessTerminalInput probe replies", () => {
 		]);
 	});
 
+	it("keeps Tern's profile only when the hello batch's reply comes before its DA1", async () => {
+		// An editor's xterm.js terminal launched from a Tern shell inherits TERM_PROGRAM=tern and Tern's kitty markers.
+		const env = { TERM_PROGRAM: "tern", TERM: "xterm-256color", COLORTERM: "truecolor", KITTY_WINDOW_ID: "1" };
+		const hello = '\x1b_tsp;q;{"q":"hello","v":[1],"app":"omp"}\x1b\\';
+		const facts = (input: ProcessTerminalInput) => [
+			input.identity.id,
+			input.identity.notify,
+			input.capabilities.images,
+			input.tspExpected,
+		];
+		const inherited = await started({ env, hello });
+		expect(facts(inherited.input)).toEqual(["trueColor", "bell", null, false]);
+		const tern = begin({ env, hello });
+		tern.bytes('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		tern.settle();
+		expect(facts(tern.input)).toEqual(["tern", "osc99", "kitty", true]);
+	});
+
 	it("answers cursor queries 0-based, and null when the terminal stays silent", async () => {
 		const h = begin();
 		const position = h.input.queryCursor();
@@ -809,6 +827,9 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			begin({ env, hello: HELLO, tmux }).out().includes(HELLO);
 		expect(sent({})).toBe(true);
 		expect(sent({ PI_TUI_NATIVE: "0" })).toBe(false);
+		expect(sent({ TERM_PROGRAM: "tern", TERN_TSP: "0" })).toBe(false);
+		expect(sent({ TERN_TSP: "0", PI_TUI_NATIVE: "1" })).toBe(false);
+		expect(sent({ TERN_TSP: "1" })).toBe(true);
 		expect(sent({ STY: "1.pts" })).toBe(false);
 		expect(sent({ ZELLIJ: "0", PI_TUI_NATIVE: "1" })).toBe(true);
 		expect(sent({ DEVENV_RELOAD_FILE: "/tmp/r" })).toBe(false);

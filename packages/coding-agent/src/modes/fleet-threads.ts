@@ -32,6 +32,7 @@ import type { TanResultDetails } from "../session/transcript/messages";
 import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
+import { shellStep } from "../tools/shell-commands";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
@@ -255,6 +256,8 @@ export class FleetThreads<Block> implements FleetView {
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
+	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
+	readonly #tallied = new WeakSet<object>();
 	readonly #disposers: (() => void)[] = [];
 
 	constructor(host: FleetThreadsHost<Block>) {
@@ -344,6 +347,7 @@ export class FleetThreads<Block> implements FleetView {
 		const exitCode = job.latestDetails?.exitCode;
 		return {
 			status: job.status,
+			step: shellStep(job.process?.trace?.()),
 			output: output ?? "",
 			...(typeof exitCode === "number" ? { exitCode } : {}),
 			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
@@ -561,8 +565,14 @@ export class FleetThreads<Block> implements FleetView {
 		const progress = this.#host.observers.getSession(id)?.progress;
 		let tally = this.#edits.get(id);
 		if (!progress) return tally;
-		for (const call of progress.recentTools) {
+		const recent = progress.recentTools;
+		if (this.#tallied.has(recent)) return tally;
+		this.#tallied.add(recent);
+		for (const call of recent) {
 			if (!call.added && !call.removed) continue;
+			// Snapshots copy the window but share its calls; a cloned call still dedupes by key.
+			if (this.#tallied.has(call)) continue;
+			this.#tallied.add(call);
 			const key = `${call.endMs}\u0000${call.tool}\u0000${call.argsKey ?? call.args}`;
 			tally ??= { seen: new Set(), added: 0, removed: 0 };
 			if (tally.seen.has(key)) continue;

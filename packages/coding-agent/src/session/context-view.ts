@@ -1,5 +1,5 @@
 import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AnthropicServerToolContent, AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AnthropicServerToolContent, AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	CONTEXT_CATEGORIES,
@@ -28,13 +28,15 @@ function opaqueSize(name: string, value: string): string {
 	return `${name} · ${value.length.toLocaleString("en-US")} chars`;
 }
 
-/** One text or image block as readable text, without retaining binary data. */
-function summarizeBlockForView(block: TextContent | ImageContent): string {
+/** One content block as readable text, without retaining binary data. */
+function summarizeBlockForView(block: UserContentBlock): string {
 	if (block.type === "text") return block.text;
-	return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	if (block.type === "image") return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	if (block.type === "audio") return `[audio · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	return `[video · ${block.videoId}]`;
 }
 
-function summarizeContentForView(content: string | readonly (TextContent | ImageContent)[]): string {
+function summarizeContentForView(content: string | readonly UserContentBlock[]): string {
 	return typeof content === "string" ? content : content.map(summarizeBlockForView).join("\n");
 }
 

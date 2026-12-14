@@ -332,7 +332,7 @@ const OS_JUNK_NAMES: &[&[u8]] = &[
 ];
 
 /// Whether `name` is OS metadata: an [`OS_JUNK_NAMES`] entry (ASCII
-/// case-insensitive) or a macOS `._*` AppleDouble sidecar.
+/// case-insensitive) or a macOS `._*` `AppleDouble` sidecar.
 fn is_os_junk(name: &[u8]) -> bool {
 	name.starts_with(b"._")
 		|| OS_JUNK_NAMES

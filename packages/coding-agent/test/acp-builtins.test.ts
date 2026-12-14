@@ -242,7 +242,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",

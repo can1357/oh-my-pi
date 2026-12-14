@@ -8,7 +8,7 @@
  * identity (e.g. Anthropic's resize memo) stay warm.
  */
 
-import type { Context, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Context, ImageContent, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { rejectsRemoteImageUrls } from "@oh-my-pi/pi-catalog/compat/remote-image-urls";
 
 /** Responses/Chat APIs whose `image_url` accepts arbitrary https URLs. */
@@ -50,7 +50,7 @@ function mapContextImages(context: Context, mapBlock: (block: ImageContent) => I
 	const messages = context.messages.map(message => {
 		if (!isImageBearing(message) || !Array.isArray(message.content)) return message;
 		let contentChanged = false;
-		const content = message.content.map((block): TextContent | ImageContent => {
+		const content = message.content.map((block): UserContentBlock => {
 			if (block.type !== "image") return block;
 			const next = mapBlock(block);
 			if (next !== block) contentChanged = true;
@@ -110,7 +110,7 @@ export async function inlineContextImages(
 			if (!isImageBearing(message) || !Array.isArray(message.content)) return message;
 			let contentChanged = false;
 			const content = await Promise.all(
-				message.content.map(async (block): Promise<TextContent | ImageContent> => {
+				message.content.map(async (block): Promise<UserContentBlock> => {
 					if (block.type !== "image" || (!block.url && !block.providerFile)) return block;
 					contentChanged = true;
 					const { url: _url, providerFile: _providerFile, ...rest } = block;

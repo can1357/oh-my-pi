@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
-import { DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
@@ -86,8 +87,13 @@ class LeaseBridge {
 		// have published paths this realm has not received.
 	}
 
+	/** The daemon connection is gone; the daemon dropped every claim made through it. */
+	get lost(): boolean {
+		return Atomics.load(this.#state, 1) !== 0;
+	}
+
 	assertConnected(): void {
-		if (Atomics.load(this.#state, 1)) throw new Error("Session lease daemon connection was lost");
+		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}
 
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
@@ -120,6 +126,8 @@ function daemonTarget() {
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	const existing = bridges.get(endpoint);
 	if (existing) return existing;
+	// The test runner must never reach the user's daemon, only one a test isolated via the env.
+	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
@@ -256,7 +264,8 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			claim.client?.request({ method: "release", params: { profile, key } });
+			// A lost connection already released the claim daemon-side.
+			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
 	};
 }

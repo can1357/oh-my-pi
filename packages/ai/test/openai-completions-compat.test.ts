@@ -729,6 +729,7 @@ describe("kimi model detection via detectCompat", () => {
 	});
 
 	const kimi26 = opencodeGo("kimi-k2.6");
+	const refuselessKimi = getBundledModel<"openai-completions">("refuseless", "kimi-k3.1-pro-abliterated");
 	it.each<{
 		name: string;
 		model: Model<"openai-completions">;
@@ -746,6 +747,38 @@ describe("kimi model detection via detectCompat", () => {
 			content: [thinking("Need to read.", "reasoning")],
 			options: { reasoning: "high" },
 			assistant: { reasoning_content: "Need to read.", reasoning: undefined },
+		},
+		{
+			name: "Kimi replaying another API's readable summaries without the encrypted item or duplicate prose",
+			model: refuselessKimi,
+			content: [
+				{ type: "thinking", thinking: "Check the docs.", summary: true },
+				{ type: "text", text: "Reading now." },
+				{ type: "thinking", thinking: "Look in README.", summary: true, thinkingSignature: '{"id":"rs_prev"}' },
+			],
+			identity: { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" },
+			options: { reasoning: "high" },
+			assistant: {
+				reasoning_content: "Check the docs.\nLook in README.",
+				content: "Reading now.",
+				reasoning_details: undefined,
+			},
+		},
+		{
+			name: "Kimi replaying another completions model's reasoning in its own field",
+			model: refuselessKimi,
+			content: [thinking("Check README.", "reasoning")],
+			identity: { provider: "refuseless", model: "deepseek-v4.1-flash" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", reasoning: undefined, content: "." },
+		},
+		{
+			name: "Kimi retaining the tool-call placeholder when only opaque state survives",
+			model: refuselessKimi,
+			content: [thinking("", '{"id":"rs_prev","encrypted_content":"opaque"}')],
+			identity: { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: ".", reasoning_details: undefined },
 		},
 		{
 			name: "kimi demoting cross-api reasoning",
@@ -801,7 +834,7 @@ describe("kimi model detection via detectCompat", () => {
 			options: {},
 			assistant: noReasoning,
 		},
-	])("replays opencode-go tool calls for $name", async ({ model, content, options, assistant, payload, identity }) => {
+	])("replays tool calls for $name", async ({ model, content, options, assistant, payload, identity }) => {
 		const body = await capturePayload(model, toolReplay(model, content, identity), options);
 		expectFields(wireAssistant(body.messages), assistant);
 		if (payload) expectFields(body, payload);
@@ -1566,6 +1599,25 @@ describe("GitHub Copilot opaque reasoning replay", () => {
 			content: "Answer",
 			reasoning_opaque: "mirrored-state",
 			reasoning_text: "Mirrored summary",
+		});
+	});
+
+	it("keeps earlier inline thinking out of the provider's opaque replay summary", async () => {
+		const model = copilotGemini();
+		const result = await streamOpenAICompletions(model, userContext(), {
+			apiKey: "test-key",
+			fetch: recordingFetch(
+				deltaStream([
+					{ content: "<think>First.</think>" },
+					{ reasoning_text: "Signed summary.", reasoning_opaque: "state", content: "Answer." },
+				]),
+			),
+		}).result();
+		const wire = await capturePayload(model, userContext("next", { messages: [result] }));
+		expect(wire.messages.find(message => message.role === "assistant")).toMatchObject({
+			content: "Answer.",
+			reasoning_text: "Signed summary.",
+			reasoning_opaque: "state",
 		});
 	});
 

@@ -20,7 +20,9 @@
 import {
 	type Accessor,
 	batch,
+	computed,
 	createContext,
+	createRoot,
 	effect,
 	getOwner,
 	isSettled,
@@ -162,13 +164,17 @@ export class Transcript {
 	readonly #byNode = new WeakMap<UiNode, TranscriptBlock>();
 	readonly #holds = new WeakMap<UiNode, BlockHolds>();
 	/** Native wrappers of compact runs, keyed by the run's first member. */
-	#wrappers = new Map<UiNode, CompactRun>();
+	readonly #wrappers = new Map<UiNode, CompactRun>();
 	/** Blocks a {@link commit} put aside: mounted, off-screen until {@link unpark} or {@link dropParked}. */
 	readonly #parked = new ViewList<TranscriptBlock>();
 	readonly #cover = signal(false);
 	#repair: BlockRepair | undefined;
 	/** {@link #wrappers} of the parked blocks' compact runs, kept so they come back as they were. */
 	#parkedWrappers = new Map<UiNode, CompactRun>();
+	readonly #nativeRuns = new NativeRuns(
+		() => this.#wrappers,
+		() => this.#parkedWrappers,
+	);
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 
@@ -516,11 +522,7 @@ export class Transcript {
 	 * reused while its run starts with the same block and settles with its
 	 * last member.
 	 */
-	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
-		const { nodes, wrappers } = nativeRuns(this.#shown.entries(), this.#wrappers);
-		this.#wrappers = wrappers;
-		return nodes;
-	};
+	readonly nativeNodes: Accessor<readonly UiNode[]> = () => this.#nativeRuns.nodes(this.#shown.entries());
 
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
@@ -554,24 +556,32 @@ export class Transcript {
 			? mountNode(build, "A transcript block")
 			: mountNode(() => <col role="omp.block">{build()}</col>, "A transcript block");
 		this.#holds.set(entry.node, holds!);
+		const own: readonly UiNode[] = [entry.node];
 		const native: Accessor<readonly UiNode[]> = options?.spacedBelow
 			? options.inline
 				? () => entry.node.children()
-				: () => [entry.node]
+				: () => own
 			: () => entry.node.children();
 		// A `select` nothing inside the block took (a link label in Markdown) reaches the transcript,
 		// as does an action nothing inside it handled (a task card's agent row). Natively the
 		// block's own nodes are the top of the path: they carry the fallbacks too.
 		this.#fallback(entry.node);
+		let fallen: readonly UiNode[] | undefined;
+		// Every native region pass reads each block's packing: memoized, a change elsewhere in a block
+		// (a streaming tool's args) does not recompute it, nor make the region pass again.
+		const compact = options?.compact;
 		const block: TranscriptBlock = {
 			...entry,
-			compact: options?.compact ?? NOT_COMPACT,
+			compact: compact ? runWithOwner(holds!.owner, () => computed(() => compact())) : NOT_COMPACT,
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
 			native: () => {
 				const nodes = native();
-				for (const node of nodes) this.#fallback(node);
+				if (nodes !== fallen) {
+					fallen = nodes;
+					for (const node of nodes) this.#fallback(node);
+				}
 				return nodes;
 			},
 		};
@@ -580,43 +590,222 @@ export class Transcript {
 	}
 }
 
+/** Blocks per chunk of {@link NativeRuns}. */
+const CHUNK_BLOCKS = 64;
+const NO_WRAPPERS: readonly CompactRun[] = [];
+
+/** A chunk's share of the native region; its edge compact blocks are joined with its neighbours' by the pass. */
+interface ChunkRuns {
+	/** Compact blocks at its start (all of them when every block is compact). */
+	readonly head: number;
+	/** Compact blocks after its last non-compact one. */
+	readonly tail: number;
+	/** The native nodes of the blocks between, their compact runs wrapped. */
+	readonly nodes: readonly UiNode[];
+}
+
+interface Chunk {
+	readonly blocks: readonly TranscriptBlock[];
+	readonly runs: Accessor<ChunkRuns>;
+	/** The wrappers of its compact runs (held). */
+	wrappers: readonly CompactRun[];
+	readonly dispose: () => void;
+}
+
 /**
- * `blocks` as Tern receives them: runs of two or more consecutive compact blocks wrapped in one
- * gapless `col`. A wrapper in `previous` is reused while its run starts with the same block and
- * settles with its last member; the others are disposed.
+ * Blocks as Tern receives them: runs of two or more consecutive compact blocks wrapped in one
+ * gapless `col`. A wrapper in the registry is reused while its run starts with the same block and
+ * settles with its last member; the others are disposed (a parked one is kept).
+ *
+ * The blocks are taken in chunks, each a cached computation over its own blocks: a pass recomputes
+ * only the chunks whose blocks, or whose blocks' nodes, packing or settledness, changed (an append,
+ * a streaming block), and joins the runs crossing chunk edges.
  */
-function nativeRuns(
-	blocks: readonly TranscriptBlock[],
-	previous: ReadonlyMap<UiNode, CompactRun>,
-): { nodes: UiNode[]; wrappers: Map<UiNode, CompactRun> } {
-	const nodes: UiNode[] = [];
-	const wrappers = new Map<UiNode, CompactRun>();
-	const run: TranscriptBlock[] = [];
-	const flush = (): void => {
-		if (!run.length) return;
-		if (run.length === 1) nodes.push(...run[0]!.native());
-		else if (run.length > 1) {
-			const first = run[0]!.node;
-			const members = run.flatMap(block => block.native());
-			let wrapper = previous.get(first);
-			if (wrapper) wrapper.members.set(members);
-			else wrapper = compactRun(members);
-			if (run.every(block => isSettled(block.node))) settle(wrapper.node);
-			wrappers.set(first, wrapper);
-			nodes.push(wrapper.node);
+class NativeRuns {
+	readonly #registry: () => Map<UiNode, CompactRun>;
+	readonly #parked: () => ReadonlyMap<UiNode, CompactRun>;
+	#chunks: Chunk[] = [];
+	/** The wrappers of the runs across chunk edges in the last pass. */
+	#edges: readonly CompactRun[] = [];
+	/** Wrappers a chunk or the edge runs let go of: disposed at the end of the pass unless held again. */
+	#dropped: CompactRun[] = [];
+
+	constructor(registry: () => Map<UiNode, CompactRun>, parked: () => ReadonlyMap<UiNode, CompactRun>) {
+		this.#registry = registry;
+		this.#parked = parked;
+	}
+
+	nodes(blocks: readonly TranscriptBlock[]): UiNode[] {
+		const count = Math.ceil(blocks.length / CHUNK_BLOCKS);
+		for (let c = 0; c < count; c++) {
+			const start = c * CHUNK_BLOCKS;
+			const end = Math.min(start + CHUNK_BLOCKS, blocks.length);
+			const chunk = this.#chunks[c];
+			if (chunk && sameRange(chunk.blocks, blocks, start, end)) continue;
+			if (chunk) {
+				this.#hold(chunk.wrappers, NO_WRAPPERS);
+				chunk.dispose();
+			}
+			this.#chunks[c] = this.#chunk(blocks.slice(start, end));
 		}
-		run.length = 0;
-	};
-	for (const block of blocks) {
-		if (block.compact()) run.push(block);
-		else {
-			flush();
-			nodes.push(...block.native());
+		while (this.#chunks.length > count) {
+			const chunk = this.#chunks.pop()!;
+			this.#hold(chunk.wrappers, NO_WRAPPERS);
+			chunk.dispose();
+		}
+		const nodes: UiNode[] = [];
+		const edges: CompactRun[] = [];
+		/** First block of the compact run reaching the current chunk; -1 when none does. */
+		let run = -1;
+		for (let c = 0; c < count; c++) {
+			const chunk = this.#chunks[c]!;
+			const runs = chunk.runs();
+			const start = c * CHUNK_BLOCKS;
+			if (runs.head > 0 && run < 0) run = start;
+			if (runs.head === chunk.blocks.length) continue;
+			if (run >= 0) this.#run(blocks, run, start + runs.head, nodes, edges);
+			pushAll(nodes, runs.nodes);
+			run = runs.tail > 0 ? start + chunk.blocks.length - runs.tail : -1;
+		}
+		if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
+		this.#hold(this.#edges, edges);
+		this.#edges = edges;
+		const dropped = this.#dropped;
+		this.#dropped = [];
+		for (const wrapper of dropped) {
+			if (wrapper.holds > 0) continue;
+			const first = wrapper.blocks[0]!.node;
+			if (this.#parked().get(first) === wrapper) continue;
+			const registry = this.#registry();
+			if (registry.get(first) === wrapper) registry.delete(first);
+			wrapper.dispose();
+		}
+		return nodes;
+	}
+
+	/** Hand the holds of `previous` to `next`; a wrapper let go of is disposed at the pass's end unless held again. */
+	#hold(previous: readonly CompactRun[], next: readonly CompactRun[]): void {
+		for (const wrapper of next) wrapper.holds++;
+		for (const wrapper of previous) {
+			wrapper.holds--;
+			this.#dropped.push(wrapper);
 		}
 	}
-	flush();
-	for (const [first, wrapper] of previous) if (wrappers.get(first) !== wrapper) wrapper.dispose();
-	return { nodes, wrappers };
+
+	#chunk(blocks: readonly TranscriptBlock[]): Chunk {
+		// Owned by no pass: a chunk outlives the region computation that made it.
+		return createRoot(dispose => {
+			const chunk: Chunk = {
+				blocks,
+				wrappers: [],
+				dispose,
+				// It may run ahead of the pass (a pass's reader checking its sources): held wrappers are
+				// counted, so the pass disposes only those nothing holds.
+				runs: computed(() => {
+					let head = 0;
+					while (head < blocks.length && blocks[head]!.compact()) head++;
+					if (head === blocks.length) {
+						this.#hold(chunk.wrappers, NO_WRAPPERS);
+						chunk.wrappers = NO_WRAPPERS;
+						return { head, tail: 0, nodes: [] };
+					}
+					let last = blocks.length;
+					while (blocks[last - 1]!.compact()) last--;
+					const nodes: UiNode[] = [];
+					const wrappers: CompactRun[] = [];
+					let end = head;
+					for (let start = head; start < last; start = end) {
+						end = start + 1;
+						if (!blocks[start]!.compact()) {
+							pushAll(nodes, blocks[start]!.native());
+							continue;
+						}
+						while (blocks[end]!.compact()) end++;
+						this.#run(blocks, start, end, nodes, wrappers);
+					}
+					this.#hold(chunk.wrappers, wrappers);
+					chunk.wrappers = wrappers;
+					return { head, tail: blocks.length - last, nodes };
+				}),
+			};
+			return chunk;
+		});
+	}
+
+	/** Add the compact run `blocks[start..end)` to `nodes`: a lone block's nodes, else its wrapper (into `used`). */
+	#run(blocks: readonly TranscriptBlock[], start: number, end: number, nodes: UiNode[], used: CompactRun[]): void {
+		const block = blocks[start]!;
+		if (end - start === 1) {
+			pushAll(nodes, block.native());
+			return;
+		}
+		const registry = this.#registry();
+		let wrapper = registry.get(block.node);
+		// Settling is final: a settled run of the same blocks needs no settledness read.
+		const same = wrapper !== undefined && sameRange(wrapper.blocks, blocks, start, end);
+		let settled = same && wrapper!.settled;
+		if (!settled) {
+			settled = true;
+			for (let i = start; i < end && settled; i++) settled = isSettled(blocks[i]!.node);
+		}
+		// A run growing past its settled wrapper gets a fresh one (taking over the old one's wire id):
+		// Tern follows the new member's changes, instead of getting the whole run again on each.
+		if (wrapper?.settled && !settled) wrapper = undefined;
+		if (!wrapper) {
+			wrapper = compactRun(runMembers(blocks, start, end), blocks.slice(start, end));
+			registry.set(block.node, wrapper);
+		} else {
+			if (!same) wrapper.blocks = blocks.slice(start, end);
+			if (!sameMembers(wrapper.members.peek(), blocks, start, end))
+				wrapper.members.set(runMembers(blocks, start, end));
+		}
+		if (settled && !wrapper.settled) {
+			wrapper.settled = true;
+			settle(wrapper.node);
+		}
+		used.push(wrapper);
+		nodes.push(wrapper.node);
+	}
+}
+
+function pushAll<T>(out: T[], items: readonly T[]): void {
+	for (let i = 0; i < items.length; i++) out.push(items[i]!);
+}
+
+/** The native nodes of `blocks[start..end)`. */
+function runMembers(blocks: readonly TranscriptBlock[], start: number, end: number): UiNode[] {
+	const members: UiNode[] = [];
+	for (let i = start; i < end; i++) pushAll(members, blocks[i]!.native());
+	return members;
+}
+
+/** Whether `members` are the native nodes of `blocks[start..end)` (each block's are read). */
+function sameMembers(
+	members: readonly UiNode[],
+	blocks: readonly TranscriptBlock[],
+	start: number,
+	end: number,
+): boolean {
+	let at = 0;
+	let same = true;
+	for (let i = start; i < end; i++) {
+		const native = blocks[i]!.native();
+		if (!same) continue;
+		for (let j = 0; j < native.length && same; j++) same = members[at++] === native[j];
+	}
+	return same && at === members.length;
+}
+
+/** Whether `run` is `blocks[start..end)`. */
+function sameRange(
+	run: readonly TranscriptBlock[],
+	blocks: readonly TranscriptBlock[],
+	start: number,
+	end: number,
+): boolean {
+	if (run.length !== end - start) return false;
+	for (let i = start; i < end; i++) if (run[i - start] !== blocks[i]) return false;
+	return true;
 }
 
 /** Mark `block` final: its node, and the nodes Tern receives for it. */
@@ -683,10 +872,16 @@ defineRolePainter("col", "omp.block", paintBlock);
 interface CompactRun {
 	readonly node: UiNode;
 	readonly members: Signal<readonly UiNode[]>;
+	/** The blocks it was last built over. */
+	blocks: readonly TranscriptBlock[];
+	/** Its node was settled (with every member). */
+	settled: boolean;
+	/** How many {@link NativeRuns} chunks (or its edge runs) use it. */
+	holds: number;
 	dispose(): void;
 }
 
-function compactRun(initial: readonly UiNode[]): CompactRun {
+function compactRun(initial: readonly UiNode[], blocks: readonly TranscriptBlock[]): CompactRun {
 	const members = signal(initial);
 	// Members belong to their blocks; the wrapper only lists them, so it is built outside the
 	// region's reactive scope (a recompute must not dispose it).
@@ -698,5 +893,5 @@ function compactRun(initial: readonly UiNode[]): CompactRun {
 		),
 		"A compact run",
 	);
-	return { node: entry.node, members, dispose: entry.dispose };
+	return { node: entry.node, members, blocks, settled: false, holds: 0, dispose: entry.dispose };
 }
