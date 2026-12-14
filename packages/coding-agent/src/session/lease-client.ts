@@ -35,9 +35,10 @@ class LeaseBridge {
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
 	#nextId = 0;
-	// A request that timed out while the worker is still busy. Its late reply is
-	// drained by id before any new request is posted, so replies never shift.
-	#stuck: number | undefined;
+	// Requests that timed out (or were posted behind a timed-out request)
+	// while the worker is still busy. Their late replies are discarded by id
+	// before any new awaited request is posted, so replies never shift.
+	readonly #abandoned = new Set<number>();
 
 	constructor(
 		readonly endpoint: string,
@@ -112,25 +113,19 @@ class LeaseBridge {
 		for (;;) {
 			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
 			if (!reply) return undefined;
-			if (reply.id === this.#stuck) this.#stuck = undefined;
+			if (this.#abandoned.delete(reply.id)) continue;
 			if (reply.id === id) return reply;
 		}
 	}
 
-	/** True once the stuck request's late reply has been consumed and discarded. */
-	#drainStuck(): boolean {
-		const stuck = this.#stuck;
-		if (stuck === undefined) return true;
-		for (;;) {
+	/** True once every abandoned request's late reply has been consumed and discarded. */
+	#drainAbandoned(): boolean {
+		while (this.#abandoned.size) {
 			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
 			if (!reply) return false;
-			if (reply.id === stuck) {
-				this.#stuck = undefined;
-				// Drop anything else already queued; later waits re-check the port anyway.
-				while (receiveMessageOnPort(this.#replies)) {}
-				return true;
-			}
+			this.#abandoned.delete(reply.id);
 		}
+		return true;
 	}
 
 	#timeout(request: LeaseRequest): boolean | boolean[] | null | undefined {
@@ -141,11 +136,21 @@ class LeaseBridge {
 
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
 		this.assertConnected();
-		if (!this.#drainStuck()) {
+		if (!this.#drainAbandoned()) {
 			// The worker is still busy with a timed-out request (e.g. stuck in the
-			// cold preamble against a silent endpoint). Queueing more work behind
-			// it only re-pays that wait; fail fast through the existing offline /
-			// unknown / reconcile paths until its reply lands and is drained.
+			// cold preamble against a silent endpoint). Queueing claim/probe work
+			// behind it only re-pays that wait, so those fail fast through the
+			// existing offline / unknown / reconcile paths. A release/updateOwner
+			// is not safe to drop, though: the daemon would retain the lease (or
+			// the stale owner) on this live connection forever. Post it behind
+			// the stuck request, mark its id abandoned, and return at once --
+			// the synchronous contract (no wait in the stuck window) holds and
+			// its late reply is discarded by id.
+			if (request.method === "release" || request.method === "updateOwner") {
+				const id = ++this.#nextId;
+				this.#abandoned.add(id);
+				this.#worker.postMessage({ type: "request", id, ...request } satisfies LeaseWorkerInput);
+			}
 			return this.#timeout(request);
 		}
 		const id = ++this.#nextId;
@@ -185,7 +190,7 @@ class LeaseBridge {
 			}
 			Atomics.wait(this.#state, 0, Atomics.load(this.#state, 0), Math.min(500, deadline - now));
 		}
-		this.#stuck = id;
+		this.#abandoned.add(id);
 		if (request.method === "claim") {
 			// Let the worker release a claim it grants after we gave up, instead of
 			// leaking it on the live connection. The bridge stays open: closing it
