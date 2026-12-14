@@ -146,6 +146,7 @@ async function spawnAndPark() {
 			const owner = {
 				sessionManager: {
 					getCwd: () => cwd,
+					getRecordedCwd: () => cwd,
 					getArtifactManager: () => undefined,
 					getSessionId: () => "root-session",
 				},

@@ -204,12 +204,15 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	/** The directory the root's transcript records; defaults to the root's cwd. */
+	recordedCwd?: string;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
+			getRecordedCwd: () => owner.recordedCwd ?? cwd,
 			getArtifactManager: () => undefined,
 			getSessionId: () => "root-session",
 			getStorage: () => new FileSessionStorage(),
@@ -373,18 +376,21 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
-	it("revives a child in the root's current directory, not the one its transcript records", async () => {
+	it.each([
+		["follows a root pinned away from the directory both recorded", true],
+		["stays in a directory the root did not record", false],
+	] as const)("revives a child that %s", async (_name, sharedRecord) => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
 		const sessionFile = await createPersistedSession(recorded);
 		const ref = createRef(sessionFile);
 		const created = stubCreate();
 		await (
-			await reviverFor(rootCwd, ref)
+			await reviverFor(rootCwd, ref, { recordedCwd: sharedRecord ? recorded : makeTempDir() })
 		)(ref);
 
 		const manager = created.options?.sessionManager;
-		expect(manager?.getCwd()).toBe(path.resolve(rootCwd));
+		expect(manager?.getCwd()).toBe(sharedRecord ? path.resolve(rootCwd) : recorded);
 		expect(manager?.getRecordedCwd()).toBe(recorded);
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});

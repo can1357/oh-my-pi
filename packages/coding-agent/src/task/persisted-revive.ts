@@ -105,6 +105,8 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	/** The directory {@link root}'s transcript records, which a resume pinned to `--cwd` runs it outside of. */
+	readonly rootRecordedCwd: string | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -229,6 +231,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				rootRecordedCwd: root.sessionManager.getRecordedCwd(),
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -470,9 +473,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
-		// Tools take the cwd from the manager, which reopened in the directory the transcript records. The child
-		// runs where the root runs now (a resume pinned to --cwd, a later move), as the cwd passed below says.
-		if (path.resolve(reopened.getCwd()) !== path.resolve(cwd)) reopened.setCwdWithoutRelocation(cwd);
+		// A child recorded in the root's recorded directory ran where the root ran, so it follows a root that a
+		// resume pinned to --cwd runs elsewhere: tools take the cwd from the manager, which reopened in the recorded
+		// one. A child recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
+		const childRecordedCwd = reopened.getRecordedCwd();
+		if (
+			spec.rootRecordedCwd &&
+			childRecordedCwd &&
+			path.resolve(childRecordedCwd) === path.resolve(spec.rootRecordedCwd) &&
+			path.resolve(reopened.getCwd()) !== path.resolve(cwd)
+		) {
+			reopened.setCwdWithoutRelocation(cwd);
+		}
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&

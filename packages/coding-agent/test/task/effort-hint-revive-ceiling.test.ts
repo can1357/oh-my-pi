@@ -103,6 +103,7 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 		const owner = {
 			sessionManager: {
 				getCwd: () => cwd,
+				getRecordedCwd: () => cwd,
 				getArtifactManager: () => undefined,
 				getSessionId: () => "live-session",
 			},
