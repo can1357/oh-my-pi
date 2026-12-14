@@ -9,25 +9,29 @@
  * - `git://branch/<name>` — branch tip commit, ahead/behind vs default branch, and recent commits.
  * - `git://tag/<name>` — tag target commit details and co-located tags.
  * - `git://diff[/staged|/unstaged|<base>|<a..b>|<a...b>]` — stats and patch (`?stat=1`, `?path=<p>`; >64 KiB spills to `local://<N>.log`).
+ * - `git://show/<rev>:<path>` — a file or directory as of `<rev>`, path from the repository root.
  * - `git://<rev>` — friendly fallback resolving any revision as a commit.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	VcsCommitDetails,
-	VcsDiffOptions,
-	VcsGitRepo,
-	VcsHeadState,
-	VcsLogEntry,
-	VcsNumstatEntry,
-	VcsStatusOptions,
+import {
+	type VcsCommitDetails,
+	type VcsDiffOptions,
+	type VcsGitRepo,
+	type VcsHeadState,
+	type VcsLogEntry,
+	type VcsNumstatEntry,
+	type VcsStatusOptions,
+	VcsTreeNodeKind,
 } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { formatBytes, spillUrl } from "@oh-my-pi/pi-utils";
 import { parsePositiveDecimalInt } from "../tools/gh-common";
+import { decodeUtf8Text } from "../tools/read-format";
 import { saveOutputArtifact } from "../tools/streaming-output";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import gitReferenceDoc from "../prompts/internal-urls/git-reference.md" with { type: "text" };
+import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
 import { resolveCwd } from "./forge-diff";
 import type {
 	InternalResource,
@@ -52,6 +56,10 @@ const LOG_LIMIT_MAX = 200;
 const COMPLETE_BRANCH_LIMIT = 50;
 const COMPLETE_COMMIT_LIMIT = 20;
 const COMPLETE_TAG_LIMIT = 30;
+/** Largest blob `git://show` loads. */
+const MAX_SHOW_BLOB_BYTES = 32 * 1024 * 1024;
+/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
+const MAX_SYMLINK_TARGET_BYTES = 4096;
 
 type ParsedGitUrl =
 	| { kind: "overview" }
@@ -61,6 +69,7 @@ type ParsedGitUrl =
 	| { kind: "branch"; name: string }
 	| { kind: "tag"; name: string }
 	| { kind: "diff"; mode: GitDiffMode; base?: string; head?: string }
+	| { kind: "show"; rev: string; path: string }
 	| { kind: "rev"; rev: string };
 
 /** What `git://diff[/…]` compares. */
@@ -241,8 +250,15 @@ function parseGitUrl(url: InternalUrl): ParsedGitUrl {
 		if (range) return { kind: "diff", mode: range.kind, base: range.base, head: range.head };
 		return { kind: "diff", mode: "branch", base: targetPath };
 	}
+	if (lowered === "show") {
+		// Ref names cannot contain `:`, so the first one ends the revision, as in `git show <rev>:<path>`.
+		const sep = targetPath.indexOf(":");
+		const rev = sep === -1 ? targetPath : targetPath.slice(0, sep);
+		if (!rev) throw new Error("Invalid git:// URL: expected git://show/<rev>:<path>");
+		return { kind: "show", rev, path: sep === -1 ? "" : targetPath.slice(sep + 1) };
+	}
 	if (lowered === "tree") {
-		throw new Error('git://tree/ is not supported. Use read(path="<path>", rev="<rev>") instead.');
+		throw new Error("git://tree/ is not supported. Use git://show/<rev>:<path> instead.");
 	}
 	const rev = host ? (targetPath ? `${host}/${targetPath}` : host) : targetPath;
 	return { kind: "rev", rev };
@@ -1017,7 +1033,72 @@ async function resolveTag(
 }
 
 /**
- * Handler for `git://` URLs: repository overview, commits, branches, and tags.
+ * Resolves `git://show/<rev>:<path>`: one tree entry as of `<rev>`, without checking it out. UTF-8 files
+ * resolve to text; other blobs (and every PDF) resolve to bytes, which `read` decodes like a local file.
+ * Directories list their entries; symlinks and submodules describe themselves.
+ *
+ * Throws when `<rev>` does not resolve, `<path>` is missing at `<rev>`, or the blob exceeds 32 MiB.
+ */
+async function resolveShow(
+	repo: VcsGitRepo,
+	rev: string,
+	entryPath: string,
+	url: InternalUrl,
+	signal: AbortSignal | undefined,
+): Promise<InternalResource<string | Buffer>> {
+	// Reftable repositories resolve through `git rev-parse`, where a leading `-` reads as an option.
+	if (rev.startsWith("-")) throw new Error(`Invalid git revision: ${rev}`);
+	const sha = await repo.resolveRef(rev, signal);
+	if (!sha) throw new Error(`Git revision not found: ${rev}`);
+	const shown = entryPath || ".";
+	const entry = await repo.treeEntryInfo(sha, entryPath, signal);
+	if (!entry) throw new Error(`Path not found at git revision ${rev}: ${shown}`);
+
+	const resource = (content: string | Buffer, contentType: string): InternalResource<string | Buffer> => ({
+		url: url.rawHref ?? url.href,
+		content,
+		contentType,
+		size: typeof content === "string" ? Buffer.byteLength(content, "utf-8") : content.length,
+		// No edit path reaches a revision's tree, so reads never mint hashline anchors.
+		immutable: true,
+	});
+	switch (entry.kind) {
+		case VcsTreeNodeKind.Tree: {
+			const entries = await repo.readTreeDir(sha, entryPath, signal);
+			const listing = formatDirectoryListing(
+				entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
+			);
+			return resource(listing, "text/plain");
+		}
+		case VcsTreeNodeKind.Submodule:
+			return resource(`Submodule (gitlink) at ${shown} (${rev})`, "text/plain");
+		case VcsTreeNodeKind.Symlink: {
+			if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
+				throw new Error(
+					`Symlink '${shown}' at git revision ${rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
+				);
+			}
+			const { data } = await repo.readTreeBlob(sha, entryPath, MAX_SYMLINK_TARGET_BYTES, signal);
+			return resource(`Symlink at ${shown} (${rev}) -> ${data.toString("utf8")}`, "text/plain");
+		}
+		case VcsTreeNodeKind.Blob: {
+			if (entry.size > MAX_SHOW_BLOB_BYTES) {
+				throw new Error(
+					`File '${shown}' at git revision ${rev} is ${formatBytes(entry.size)}, exceeding the ${formatBytes(MAX_SHOW_BLOB_BYTES)} read limit.`,
+				);
+			}
+			const { data } = await repo.readTreeBlob(sha, entryPath, MAX_SHOW_BLOB_BYTES, signal);
+			// A PDF can be plain ASCII; as bytes, `read` still converts it.
+			const text = path.extname(entryPath).toLowerCase() === ".pdf" ? null : decodeUtf8Text(data);
+			return text === null
+				? resource(data, "application/octet-stream")
+				: resource(text, contentTypeForPath(entryPath));
+		}
+	}
+}
+
+/**
+ * Handler for `git://` URLs: repository overview, commits, branches, tags, and files at a revision.
  */
 export class GitProtocolHandler implements ProtocolHandler {
 	readonly scheme = "git";
@@ -1031,7 +1112,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 		return gitReferenceDoc.trim();
 	}
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
 		const repo = vcs.git(cwd);
@@ -1055,6 +1136,8 @@ export class GitProtocolHandler implements ProtocolHandler {
 				return resolveTag(repo, parsed.name, url, signal);
 			case "diff":
 				return resolveDiff(repo, parsed.mode, parsed.base, parsed.head, url, context, signal);
+			case "show":
+				return resolveShow(repo, parsed.rev, parsed.path, url, signal);
 		}
 	}
 
