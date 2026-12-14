@@ -14156,7 +14156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#fallBackFromTitleFork(input, signal);
 						return;
 					}
-					// A reply that broke the card form (no code, a code over 6 letters) still
+					// A reply that broke the card form (no code, punctuation in the code) still
 					// names the session; the request stays in flight while it gets its card.
 					const named = await this.#cardTitle(title).finally(() => {
 						if (this.#titleGenerationInFlightFor === sessionId) this.#titleGenerationInFlightFor = undefined;
