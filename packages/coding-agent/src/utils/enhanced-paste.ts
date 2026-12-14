@@ -365,7 +365,7 @@ export class EnhancedPasteController {
 		// separated list (see `fulfill_read_request` in
 		// kovidgoyal/kitty:kitty/clipboard.py). The 5522-mode ancillary
 		// spec instead encodes each type as its own DATA packet with an
-		// empty payload. Support both — fall through to the per-packet
+		// empty payload. Support both – fall through to the per-packet
 		// form when the dot sentinel has no payload, or when the packet
 		// already names a concrete MIME type.
 		if (mimeType === MIME_LISTING_TARGET) {
