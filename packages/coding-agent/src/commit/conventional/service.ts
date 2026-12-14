@@ -7,6 +7,7 @@ import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
+import { buildStandaloneObfuscator } from "../../secrets";
 import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
 import type { ConventionalCommit } from "../types";
@@ -103,6 +104,7 @@ async function createOmpInference(
 		const cache = config.cacheEnabled
 			? await CommitInferenceCache.open(getCommitCacheDbPath(), config.cacheTtlDays)
 			: null;
+		const obfuscator = await buildStandaloneObfuscator(settings, options.cwd);
 		return new OmpCommitInference({
 			primary,
 			smol,
@@ -113,6 +115,8 @@ async function createOmpInference(
 			onProgress: options.onProgress,
 			signal: options.signal,
 			usageLedger: options.usageLedger,
+			obfuscator,
+			settings,
 		});
 	} catch (error) {
 		authStorage.close();

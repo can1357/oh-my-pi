@@ -22,6 +22,7 @@ import type {
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { completeWithSecretBoundary, obfuscateTextsWithBoundary } from "../secrets/side-completion";
 import { rpcSync } from "../thread/rpc";
 import { tinyModelClient } from "../tiny/title-client";
 import { unmeteredMessage } from "../utils/title-generator";
@@ -610,21 +611,34 @@ async function resolveMnemopiProviderOptions(
 					if (model.api === "local-inference") {
 						// The tiny worker may download its runtime or model on first use.
 						if (cfgOffline.get(settings)) continue;
+						const obfuscator = session.obfuscator;
+						const wasObfuscating = obfuscator?.obfuscates() === true;
+						const [safePrompt, safeSystemPrompt] = obfuscateTextsWithBoundary(obfuscator, [
+							request.prompt,
+							request.systemPrompt,
+						]);
 						const started = performance.now();
-						const result = await tinyModelClient.complete(model.id, request.prompt, {
+						const result = await tinyModelClient.complete(model.id, safePrompt, {
 							maxTokens: opts?.maxTokens,
-							systemPrompt: request.systemPrompt,
+							systemPrompt: safeSystemPrompt,
 							signal,
 						});
 						if (result !== null) {
+							const safeResult =
+								wasObfuscating && obfuscator?.hasSecrets()
+									? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(result))
+									: result;
 							// A null result may never have reached the worker, so only produced output is journaled.
-							if (result) {
+							if (safeResult) {
 								journal?.(
-									{ ...unmeteredMessage(model, result), duration: Math.round(performance.now() - started) },
-									request.prompt,
+									{
+										...unmeteredMessage(model, safeResult),
+										duration: Math.round(performance.now() - started),
+									},
+									safePrompt,
 								);
 							}
-							return result;
+							return safeResult;
 						}
 						if (signal?.aborted) return null;
 						logger.warn("Mnemopi: local memory completion failed; trying the next configured fallback.", {
@@ -645,31 +659,36 @@ async function resolveMnemopiProviderOptions(
 					}
 					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
 					const level = concreteThinkingLevel(thinkingLevel);
+					let safePrompt = request.prompt;
 					const message = await retryTransientCompletion(
 						() => {
 							if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
 								throw new Error("Memory model provider differs from the active session provider");
 							}
 							return withLoopPhase("mnemopi.extract", () =>
-								completeSimple(
-									model,
+								completeWithSecretBoundary(
 									{
 										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
 										messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
 									},
-									{
-										apiKey: modelRegistry.resolver(model, sessionId),
-										sessionId,
-										maxTokens: opts?.maxTokens,
-										temperature: opts?.temperature,
-										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
-										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
-										signal,
+									{ obfuscator: session.obfuscator, settings, obfuscateSystemPrompt: true },
+									safeContext => {
+										const content = safeContext.messages[0]?.content;
+										if (typeof content === "string") safePrompt = content;
+										return completeSimple(model, safeContext, {
+											apiKey: modelRegistry.resolver(model, sessionId),
+											sessionId,
+											maxTokens: opts?.maxTokens,
+											temperature: opts?.temperature,
+											reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+											disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+											signal,
+										});
 									},
 								),
 							);
 						},
-						{ provider: model.provider, signal, onAttempt: message => journal?.(message, request.prompt) },
+						{ provider: model.provider, signal, onAttempt: message => journal?.(message, safePrompt) },
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {

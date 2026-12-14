@@ -19,6 +19,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatBytes, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { getKeybindings } from "../config/keybindings/keybindings";
 import type { Settings } from "../config/settings";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { buildSampleImage } from "../modes/view-model/apps/debug/protocol-probe";
 import { collectTerminalState, formatTerminalState } from "../modes/view-model/apps/debug/terminal-info";
 import { cfgTuiHyperlinks, cfgTuiTextSizing } from "../modes/settings";
@@ -279,6 +280,7 @@ export class DebugTools {
 					agents: await snapshotAgents(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
+					obfuscator: isLocalAgentSession(this.#host.viewSession) ? this.#host.viewSession.obfuscator : undefined,
 				});
 			});
 			this.#present(reportLines("Performance report saved", result));
@@ -310,6 +312,7 @@ export class DebugTools {
 					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
+					obfuscator: isLocalAgentSession(this.#host.viewSession) ? this.#host.viewSession.obfuscator : undefined,
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -328,6 +331,7 @@ export class DebugTools {
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					memoryStats,
+					obfuscator: isLocalAgentSession(this.#host.viewSession) ? this.#host.viewSession.obfuscator : undefined,
 				});
 			});
 			this.#present([

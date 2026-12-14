@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
@@ -8,6 +9,9 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import extractInputTemplate from "../prompts/memories/sharpshooter-extract-input.md" with { type: "text" };
 import extractSystemTemplate from "../prompts/memories/sharpshooter-extract-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -250,33 +254,42 @@ async function runSharpshooterExtraction(
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
 	const journal = journalCompletion(session.sessionManager, { purpose: "sharpshooter:extract" });
+	let safeInput = input;
 	const response = await retryTransientCompletion(
 		() => {
 			if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
 				throw new Error("Sharpshooter model provider differs from the active session provider");
 			}
-			return completeSimple(
-				model,
+			return completeWithSecretBoundary(
 				{
 					systemPrompt: [prompt.render(extractSystemTemplate)],
 					messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
 					tools: [recordDeltasTool],
 				},
-				{
-					apiKey: modelRegistry.resolver(model, session.sessionId),
-					sessionId: session.sessionId,
-					maxTokens: 2048,
-					reasoning: clampThinkingLevelForModel(model, Effort.Low),
-					toolChoice: "required",
+				{ obfuscator: session.obfuscator, settings, obfuscateSystemPrompt: true },
+				safeContext => {
+					const firstBlock = safeContext.messages[0]?.content;
+					if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
+						safeInput = firstBlock[0].text;
+					}
+					return completeSimple(model, safeContext, {
+						apiKey: modelRegistry.resolver(model, session.sessionId),
+						sessionId: session.sessionId,
+						maxTokens: 2048,
+						reasoning: clampThinkingLevelForModel(model, Effort.Low),
+						toolChoice: "required",
+					});
 				},
 			);
 		},
-		{ provider: model.provider, onAttempt: message => journal?.(message, input) },
+		{ provider: model.provider, onAttempt: message => journal?.(message, safeInput) },
 	);
 	if (response.stopReason === "error") {
 		throw new Error(response.errorMessage || "Sharpshooter extraction model error");
 	}
 
+	const sentPrompt = obfuscateTextWithBoundary(session.obfuscator, envelope.prompt);
+	const scannerEnabled = isSecretsScannerEnabled(cfgSecretsEnabled.get(settings));
 	for (const block of response.content) {
 		if (block.type !== "toolCall" || block.name !== recordDeltasTool.name) continue;
 		const args = block.arguments;
@@ -285,15 +298,35 @@ async function runSharpshooterExtraction(
 			continue;
 		}
 		for (const candidate of args.deltas) {
-			const delta = admitDelta(candidate, envelope.prompt, session.sessionId);
+			const delta = admitDelta(candidate, sentPrompt, session.sessionId, scannerEnabled);
 			if (!delta) continue;
 			if (session.isDisposed) return;
-			await appendSharpshooterDelta(agentDir, session.sessionManager.getCwd(), delta);
+			const scrubbedDelta: SharpshooterDelta = {
+				...delta,
+				statement: redactMemorySecrets(obfuscateTextWithBoundary(session.obfuscator, delta.statement)),
+				evidence: redactMemorySecrets(obfuscateTextWithBoundary(session.obfuscator, delta.evidence)),
+				...(delta.rejectedAlternative !== undefined
+					? {
+							rejectedAlternative: redactMemorySecrets(
+								obfuscateTextWithBoundary(session.obfuscator, delta.rejectedAlternative),
+							),
+						}
+					: {}),
+				...(delta.rationale !== undefined
+					? { rationale: redactMemorySecrets(obfuscateTextWithBoundary(session.obfuscator, delta.rationale)) }
+					: {}),
+			};
+			await appendSharpshooterDelta(agentDir, session.sessionManager.getCwd(), scrubbedDelta);
 		}
 	}
 }
 
-function admitDelta(candidate: unknown, currentPrompt: string, sessionId: string): SharpshooterDelta | undefined {
+function admitDelta(
+	candidate: unknown,
+	sentPrompt: string,
+	sessionId: string,
+	scannerEnabled: boolean,
+): SharpshooterDelta | undefined {
 	if (!candidate || typeof candidate !== "object") {
 		logger.debug("Sharpshooter extraction rejected non-object delta");
 		return undefined;
@@ -303,7 +336,13 @@ function admitDelta(candidate: unknown, currentPrompt: string, sessionId: string
 		logger.debug("Sharpshooter extraction rejected delta with empty statement");
 		return undefined;
 	}
-	if (typeof raw.evidence !== "string" || !raw.evidence || !currentPrompt.includes(raw.evidence)) {
+	if (typeof raw.evidence !== "string" || raw.evidence.length === 0) {
+		logger.debug("Sharpshooter extraction rejected delta with unverifiable evidence", { evidence: raw.evidence });
+		return undefined;
+	}
+	const wirePrompt = withCredentialRedaction(scannerEnabled, () => redactSensitiveCredentials(sentPrompt));
+	const matchesEvidence = sentPrompt.includes(raw.evidence) || wirePrompt.includes(raw.evidence);
+	if (!matchesEvidence) {
 		logger.debug("Sharpshooter extraction rejected delta with unverifiable evidence", { evidence: raw.evidence });
 		return undefined;
 	}

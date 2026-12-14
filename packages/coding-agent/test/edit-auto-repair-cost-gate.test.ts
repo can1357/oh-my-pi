@@ -8,6 +8,7 @@ import { attemptEditAutoRepair } from "@oh-my-pi/pi-coding-agent/edit/auto-repai
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -329,5 +330,42 @@ describe("edit auto-repair", () => {
 		expect(outcome).toEqual({ status: "skipped", reason: "changed" });
 		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).text()).toBe(concurrentSave);
+	});
+
+	it("skips auto-repair without calling the model or writing redacted tokens when a replace-mode secret matches the repair window", async () => {
+		using tempDir = TempDir.createSync("omp-edit-repair-replace-secret-");
+		const secretVal = "super_secret_replace_only_token_999";
+		const prev = [
+			`const API_SECRET = "${secretVal}";`,
+			"export function beta(b: number): number {",
+			"\tconst doubled = b * 2;",
+			"\treturn doubled;",
+			"}",
+		].join("\n");
+		const broken = prev.replace("const doubled = b * 2;", "const doubled = (b * 2;");
+		const filePath = path.join(tempDir.path(), "sample.ts");
+		await Bun.write(filePath, broken);
+
+		const obfuscator = new SecretObfuscator(
+			[{ type: "plain", content: secretVal, mode: "replace", replacement: "[REDACTED_SECRET]" }],
+			"Q".repeat(43),
+		);
+		const settings = Settings.isolated({ "edit.autoRepair.enabled": true, "secrets.enabled": "on" });
+		const session = repairSession(settings, { getObfuscator: () => obfuscator });
+		const completeSpy = vi.spyOn(ai, "completeSimple");
+		let wrote = false;
+		const outcome = await attemptEditAutoRepair({
+			session,
+			snapshot: { path: filePath, prev, next: broken },
+			writethrough: async () => {
+				wrote = true;
+				return { warnings: [], finalContent: broken };
+			},
+		});
+
+		expect(outcome).toBeUndefined();
+		expect(completeSpy).not.toHaveBeenCalled();
+		expect(wrote).toBe(false);
+		expect(await Bun.file(filePath).text()).toBe(broken);
 	});
 });

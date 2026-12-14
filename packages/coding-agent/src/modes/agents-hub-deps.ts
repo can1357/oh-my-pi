@@ -17,6 +17,7 @@ import {
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import agentCreationArchitectPrompt from "../prompts/system/agent-creation-architect.md" with { type: "text" };
+import type { NamedSecretEntry } from "../secrets/obfuscator";
 import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" with { type: "text" };
 import { createAgentSession } from "../sdk";
 import { refreshAgentDiscovery } from "../task";
@@ -60,6 +61,7 @@ export function createAgentsHubDeps(
 	activeModelPattern?: string,
 	defaultModelPattern?: string,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	getInheritedSecrets?: () => { namedSecrets?: readonly NamedSecretEntry[]; keyDir?: string },
 ): AgentsHubDeps {
 	return {
 		browserSource: createModelBrowserSource(settings, sessionServiceTier),
@@ -152,6 +154,8 @@ export function createAgentsHubDeps(
 				authStorage: modelRegistry.authStorage,
 				modelRegistry,
 				settings,
+				inheritedNamedSecrets: getInheritedSecrets?.().namedSecrets,
+				inheritedSecretKeyDir: getInheritedSecrets?.().keyDir,
 				model: selectedModel,
 				systemPrompt: [prompt.render(agentCreationArchitectPrompt, {})],
 				hasUI: false,

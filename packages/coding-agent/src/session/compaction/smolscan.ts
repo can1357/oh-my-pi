@@ -77,7 +77,11 @@ export type SmolscanCompleteFn = (
 ) => Promise<AssistantMessage>;
 
 /** Options for {@link runSmolscanCompaction}. */
+import type { SecretObfuscator } from "../../secrets";
+import { completeWithSecretBoundary } from "../../secrets/side-completion";
+
 export interface RunSmolscanOptions {
+	obfuscator?: SecretObfuscator;
 	entries: SessionEntry[];
 	tokenizer: Tokenizer;
 	smolModel: Model;
@@ -966,14 +970,15 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 	const complete = options.completeImpl ?? completeSimple;
 	let marks = new Map<number, SmolscanMark>();
 	try {
-		const reply = await complete(
-			options.smolModel,
+		const reply = await completeWithSecretBoundary(
 			{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
-			{
-				apiKey: options.apiKey,
-				reasoning: options.reasoning,
-				signal: options.signal,
-			},
+			{ obfuscator: options.obfuscator },
+			safeContext =>
+				complete(options.smolModel, safeContext, {
+					apiKey: options.apiKey,
+					reasoning: options.reasoning,
+					signal: options.signal,
+				}),
 		);
 		options.onAttempt?.(reply);
 		if (reply.stopReason === "aborted") return undefined;

@@ -60,6 +60,7 @@ import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
 	AudioContent,
+	AssistantMessageEventStream,
 	CodexCompactionContext,
 	Context,
 	ImageContent,
@@ -280,10 +281,16 @@ import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
-import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
+import {
+	maskAssistantMessage,
+	obfuscateProviderError,
+	obfuscateProviderStream,
+	obfuscateRawSseEvent,
+} from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
-import { SessionSecrets } from "../secrets/session-secrets";
+import { collectRetainedInheritedSecrets, SessionSecrets } from "../secrets/session-secrets";
+import { completeWithSecretBoundary, withScopedSideCompletionBoundary } from "../secrets/side-completion";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import {
@@ -293,6 +300,7 @@ import {
 	agentTranscriptStorage,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { obfuscateTextsWithBoundary } from "../secrets/side-completion";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
@@ -2788,6 +2796,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
+						obfuscator: () => this.#obfuscator,
 					},
 					timeoutMs,
 				),
@@ -2888,6 +2897,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal,
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
+					obfuscator: () => this.#obfuscator,
 				}),
 		});
 		this.#modelMentions = new ModelMentionRegistry({
@@ -2922,6 +2932,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -2999,6 +3011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -3075,7 +3088,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		const sideStreamFn = config.sideStreamFn ?? streamSimple;
+		// Side requests over this history (native compaction, handoff) send it as
+		// the live turns do: once this session leaves other models' reasoning out,
+		// so do they. Enforce the session secret boundary here too so direct
+		// `AgentSession` callers without a secret-wrapping `sideStreamFn` override
+		// still obfuscate outbound messages and mask streamed replies/errors.
+		this.#sideStreamFn = (model, context, options) => {
+			const effectiveOptions = this.#recovery.omitsDemotedReasoning(model)
+				? { ...options, omitDemotedReasoning: true }
+				: options;
+			const obfuscator = this.#obfuscator?.obfuscates() ? this.#obfuscator : undefined;
+			const safeContext = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+			const maskError = (error: unknown) =>
+				obfuscator ? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error)) : error;
+			let stream: AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+			try {
+				stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
+					sideStreamFn(model, safeContext, effectiveOptions),
+				);
+			} catch (error) {
+				throw maskError(error);
+			}
+			if (!obfuscator) return stream;
+			const scrub = (inner: AssistantMessageEventStream) =>
+				obfuscator.withOutputRedaction(() => obfuscateProviderStream(obfuscator, inner));
+			return stream instanceof Promise
+				? stream.then(scrub, error => {
+						throw maskError(error);
+					})
+				: scrub(stream);
+		};
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -3310,6 +3353,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			toolContext: {
+				get toolSecrets() {
+					return config.getToolSecrets?.();
+				},
+			},
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
@@ -3372,6 +3420,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					telemetry: this.agent.telemetry,
 					cache: sharedJudgmentCache(),
 					costGate: this.#costGate,
+					obfuscator: () => this.#obfuscator,
 				});
 				return {
 					label: chainJudge.label,
@@ -3558,6 +3607,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
+			sideStreamFn: config.sideStreamFn ? this.#sideStreamFn : undefined,
+			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			transformToolCallArguments: config.transformToolCallArguments,
+			prepareToolExecutionArguments: config.prepareToolExecutionArguments,
+			transformToolResult: config.transformToolResult,
+			sanitizeToolText: config.sanitizeToolText,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
@@ -3732,6 +3787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			obfuscator: () => this.#obfuscator,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
@@ -4302,6 +4358,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get obfuscator(): SecretObfuscator | undefined {
 		return this.#obfuscator;
 	}
+	get secretKeyDir(): string | undefined {
+		return this.#secrets.keyDir;
+	}
 
 	/** Open the user's saved-secret store only when listing, saving, or introducing a reference. */
 	get userSecretStore() {
@@ -4859,6 +4918,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -4878,6 +4938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -12030,7 +12091,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const args = parseCommandArgs(argsString);
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
-			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			// Bundled commands also receive a narrow, one-way side-completion secret boundary
+			// via async scope so third-party custom commands never see `SecretObfuscator` or `Settings`.
+			const result = await withActiveSettings(this.settings, () =>
+				loaded.source === "bundled"
+					? withScopedSideCompletionBoundary(
+							(context, run, boundaryOptions) =>
+								completeWithSecretBoundary(
+									context,
+									{ ...boundaryOptions, obfuscator: this.#obfuscator, settings: this.settings },
+									run,
+								),
+							() => loaded.command.execute(args, ctx, argsString),
+						)
+					: loaded.command.execute(args, ctx, argsString),
+			);
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
 			return result ?? "";
@@ -14130,7 +14205,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 			// Journaled where the billed message exists, so a fork that ends in a
 			// provider error still records its spend before rejecting.
-			onUsage: message => this.#reportTitleUsage(usageOwner, "title-fork", message),
+			onUsage: message => {
+				const obfuscator = this.#obfuscator;
+				const safeMessage = obfuscator?.obfuscates()
+					? obfuscator.withOutputRedaction(() => maskAssistantMessage(obfuscator, message))
+					: message;
+				this.#reportTitleUsage(usageOwner, "title-fork", safeMessage);
+			},
 			signal: AbortSignal.any([signal, AbortSignal.timeout(TITLE_FORK_TIMEOUT_MS)]),
 		})
 			.then(
@@ -14322,27 +14403,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (titleSignal.aborted || costGate.check()) return null;
 		// The title request carries user text, so it follows this session's own credential
 		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
+		const sendObfuscator = this.#obfuscator;
+		const wasObfuscating = sendObfuscator?.obfuscates() === true;
+		const rawSystemPrompt = customSystemPrompt ?? this.#titleSystemPrompt;
+		const [safeFirstMessage, safeSystemPrompt] = obfuscateTextsWithBoundary(sendObfuscator, [
+			firstMessage,
+			rawSystemPrompt,
+		]);
 		const title = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
 			generateSessionTitle(
-				this.#providerBoundary.obfuscateText(firstMessage) ?? firstMessage,
+				safeFirstMessage,
 				this.#modelRegistry,
 				this.settings,
 				sessionId,
 				this.model,
 				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				customSystemPrompt ?? this.#titleSystemPrompt,
+				safeSystemPrompt,
 				titleSignal,
 				parentSessionId,
-				(message, prompt) => {
+				(message, promptText) => {
 					costGate.record(message.usage.cost.total);
-					this.#reportTitleUsage(usageOwner, "title", message, prompt);
+					const safeMessage =
+						wasObfuscating && sendObfuscator?.hasSecrets()
+							? sendObfuscator.withOutputRedaction(() => maskAssistantMessage(sendObfuscator, message))
+							: message;
+					const safePrompt =
+						wasObfuscating && sendObfuscator?.hasSecrets()
+							? sendObfuscator.withOutputRedaction(() => sendObfuscator.obfuscate(promptText))
+							: promptText;
+					this.#reportTitleUsage(usageOwner, "title", safeMessage, safePrompt);
 				},
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
-		return !titleSignal.aborted && this.sessionId === parentSessionId && title !== null
-			? (this.#providerBoundary.obfuscateText(title) ?? title)
-			: null;
+		if (titleSignal.aborted || this.sessionId !== parentSessionId || title === null) return null;
+		if (wasObfuscating && sendObfuscator?.hasSecrets()) {
+			return sendObfuscator.withOutputRedaction(() => sendObfuscator.obfuscate(title));
+		}
+		return this.#providerBoundary.obfuscateText(title) ?? title;
 	}
 
 	/**
@@ -14480,6 +14578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
 			costGate: this.#costGate,
+			obfuscator: () => this.#obfuscator,
 		});
 		const recent = buildTitleDriftTurns(this.agent.state.messages).map(turn => ({
 			...turn,
@@ -17444,6 +17543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const completed = await this.#branchIntoNewSession("branch", entryId, draft.parentId, {
 			copyArtifacts: true,
 			trigger: "rewind",
+			extraDrafts: [selectedEntry],
 		});
 		if (completed && draft.images.length) {
 			await carryDraftImageFiles(
@@ -17468,7 +17568,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
+		options: {
+			trigger: SessionForkTrigger;
+			copyArtifacts?: boolean;
+			requireIdleFor?: string;
+			extraDrafts?: readonly unknown[];
+		},
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
@@ -17549,7 +17654,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(this.#obfuscator, retainedBranch, options?.extraDrafts),
+				);
 				this.#recordActivation();
 				this.#recordModelPreset();
 				this.#bash.markSessionTransition(bashTransition);
@@ -17670,6 +17779,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			const preBranchObfuscator = this.#obfuscator;
+			const safeQuestion = this.#providerBoundary.obfuscateText(question) ?? question;
+			const questionParts = preBranchObfuscator?.hasSecrets()
+				? obfuscateRichText(safeQuestion, preBranchObfuscator)
+				: undefined;
+			const safeRichText = questionParts?.some(part => typeof part !== "string") ? questionParts : undefined;
 			try {
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
@@ -17679,7 +17794,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(preBranchObfuscator, retainedBranch, [
+						safeQuestion,
+						...(safeRichText ? [safeRichText] : []),
+						assistantMessage,
+					]),
+				);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -17693,7 +17816,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rehydrateCheckpointRewindState();
 			this.sessionManager.appendMessage({
 				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				content: [{ type: "text", text: safeQuestion }, ...(promotedImages ?? [])],
+				...(safeRichText && { richText: safeRichText }),
 				attribution: "user",
 				timestamp: Date.now(),
 			});
@@ -18999,7 +19123,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param outputPath Optional output path
 	 * @param useUserThemes Bundle the dark and light TUI themes selected in settings
 	 */
-	async exportToHtml(outputPath?: string, useUserThemes = false): Promise<string> {
+	async exportToHtml(
+		outputPath?: string,
+		useUserThemes = false,
+		options?: { obfuscator?: SecretObfuscator },
+	): Promise<string> {
 		// Lazy import: the export module embeds the HTML template and pre-built
 		// tool renderers as text; only `/export` should pay that load.
 		const { exportSessionToHtml } = await import("../export/html");
@@ -19012,6 +19140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						light: cfgThemeLight.get(this.settings),
 					}
 				: undefined,
+			obfuscator: options?.obfuscator,
 		});
 	}
 

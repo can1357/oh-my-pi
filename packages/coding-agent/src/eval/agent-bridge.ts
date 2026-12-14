@@ -20,6 +20,8 @@ import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "
 import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
+import { obfuscateTextWithBoundary, obfuscateValueWithBoundary } from "../secrets/side-completion";
+import { mapNativeSchema, schemaHasSecretConstraint } from "../secrets/message-transform";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -194,14 +196,24 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		? createEvalCustomTools(options.session, await describeEvalTools(options.session, parsed.tools, options.signal))
 		: undefined;
 
+	const obfuscator = options.session.getObfuscator?.();
+	if (Object.hasOwn(parsed, "schema") && obfuscator && schemaHasSecretConstraint(parsed.schema, obfuscator)) {
+		throw new ToolError("agent() schema constraints (enum, const, default, pattern) cannot contain secrets.");
+	}
+	const safePrompt = obfuscateTextWithBoundary(obfuscator, parsed.prompt);
+	const safeLabel = parsed.label === undefined ? undefined : obfuscateTextWithBoundary(obfuscator, parsed.label);
+	const safeSchema =
+		Object.hasOwn(parsed, "schema") && obfuscator?.obfuscates()
+			? mapNativeSchema(parsed.schema, text => obfuscator.obfuscate(text))
+			: parsed.schema;
 	try {
 		const policy = await resolveEffectiveSubagentPolicy({
 			session: options.session,
 			invocationKind: "eval",
-			assignment: parsed.prompt,
+			assignment: safePrompt,
 			...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 			...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
-			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+			...(Object.hasOwn(parsed, "schema") ? { outputSchema: safeSchema } : {}),
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
 			...(customTools ? { customTools } : {}),
@@ -210,7 +222,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (!manager) {
 			throw new ToolError("agent() needs the session's async job manager; unavailable here");
 		}
-		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
+		const id = await reserveStructuredSubagentId(options.session, { label: safeLabel });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		manager.register(
 			"task",
@@ -218,34 +230,55 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			async ({ signal, reportProgress, markRunning }) => {
 				markRunning();
 				let latestProgress: AgentProgress | undefined;
+				const wasObfuscating = obfuscator?.obfuscates() === true;
+				const maskText = (text: string): string =>
+					wasObfuscating && obfuscator?.hasSecrets()
+						? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text))
+						: obfuscateTextWithBoundary(obfuscator, text);
+				const maskValue = <T>(val: T): T =>
+					wasObfuscating && obfuscator?.hasSecrets()
+						? obfuscator.withOutputRedaction(() => obfuscateValueWithBoundary(obfuscator, val))
+						: obfuscateValueWithBoundary(obfuscator, val);
 				try {
 					const execution = await runStructuredSubagent({
 						session: options.session,
 						invocationKind: "eval",
-						assignment: parsed.prompt,
+						assignment: safePrompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
-						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+						...(Object.hasOwn(parsed, "schema") ? { outputSchema: safeSchema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
-						identity: { id, label: parsed.label },
+						identity: { id, label: safeLabel },
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
 						keepAlive: true,
 						signal,
 						onProgress: progress => {
-							latestProgress = progress;
-							void reportProgress(`Running agent ${progress.id}...`, { progress: [progress] });
+							const safeProgress = maskValue(progress);
+							latestProgress = safeProgress;
+							void reportProgress(`Running agent ${safeProgress.id}...`, { progress: [safeProgress] });
 						},
 					});
 					const result = await buildEvalAgentResult(execution);
-					await reportProgress(result.text, {
-						progress: latestProgress ? [latestProgress] : [],
-						evalResult: result,
+					const safeResultText = maskText(result.text);
+					const safeEvalResult = {
+						...result,
+						text: safeResultText,
+						...(result.data !== undefined ? { data: maskValue(result.data) } : {}),
+						...(result.details !== undefined ? { details: maskValue(result.details) } : {}),
+					};
+					const safeProgress = latestProgress ? [maskValue(latestProgress)] : [];
+					await reportProgress(safeResultText, {
+						progress: safeProgress,
+						evalResult: safeEvalResult,
 					});
-					return result.text;
+					return safeResultText;
 				} catch (error) {
-					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
+					const rawMsg = error instanceof Error ? error.message : String(error);
+					const safeMsg = maskText(rawMsg);
+					if (error instanceof StructuredSubagentError) throw new ToolError(safeMsg);
+					if (error instanceof Error && safeMsg !== error.message) throw new Error(safeMsg);
 					throw error;
 				}
 			},

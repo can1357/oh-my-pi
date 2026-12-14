@@ -157,13 +157,18 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
+			const sanitize = ctx.toolSecrets?.sanitizeText;
 			const result = await synthesizeSpeech(
 				model,
 				{
-					text: params.text,
+					text: sanitize ? sanitize(params.text) : params.text,
 					format: modelCodec,
-					...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
-					...(params.language !== undefined ? { language: params.language } : {}),
+					...(params.voice_id !== undefined
+						? { voice: sanitize ? sanitize(params.voice_id) : params.voice_id }
+						: {}),
+					...(params.language !== undefined
+						? { language: sanitize ? sanitize(params.language) : params.language }
+						: {}),
 					...(xai && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
 					...(xai && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 				},
@@ -212,7 +217,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
 					throw error;
 				}
-				failures.push(`${label}: ${error.message}`);
+				const sanitize = ctx.toolSecrets?.sanitizeText;
+				failures.push(`${label}: ${sanitize ? sanitize(error.message) : error.message}`);
 			}
 		}
 		return textResult(`Speech synthesis failed for every candidate: ${failures.join("; ")}`);
