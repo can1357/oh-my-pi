@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -189,6 +190,17 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
+	/**
+	 * Folders main session transcripts are filed in: the live root's own, the session folders it designates, and the
+	 * project buckets of the default sessions root.
+	 */
+	const isMainSessionFolder = (folder: string): boolean => {
+		const rootFile = ctx.session.sessionFile;
+		if (rootFile && path.resolve(path.dirname(rootFile)) === folder) return true;
+		const designated = ctx.session.sessionManager.getSessionStorageDirs?.() ?? [];
+		if (designated.some(dir => path.resolve(dir) === folder)) return true;
+		return path.dirname(folder) === path.resolve(getSessionsDir());
+	};
 	/** Ancestors whose spawn contract was read; a written contract never changes, so one parse serves every revive. */
 	const ancestorKinds = new Map<string, Promise<AncestorKind | undefined>>();
 	return async ref => {
@@ -209,17 +221,17 @@ export function createPersistedSubagentReviverFactory(
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
-		const followsRootCwd = await ranWhereRootRan(sessionFile, file => {
+		const ancestorKind = (file: string): Promise<AncestorKind | undefined> => {
 			if (file === ctx.session.sessionFile) return Promise.resolve("main");
 			let kind = ancestorKinds.get(file);
 			if (!kind) {
-				kind = SessionManager.peekSessionInit(file, sessionStorage).then(async read => {
+				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read => {
 					if (!read) return undefined;
-					// Where it sits decides first: a transcript in no other transcript's artifacts folder is the main
-					// session, whatever entries it carries (a fork of a subagent's transcript keeps its contract).
-					const folderOwner = `${path.dirname(file)}.jsonl`;
-					if (!(await (sessionStorage?.exists(folderOwner) ?? fs.exists(folderOwner)))) return "main";
-					// A spawn: without its contract yet (a copy under way) it is not known.
+					// Where it sits decides first: a transcript filed where main sessions are is the main session,
+					// whatever entries it carries (a fork of a subagent's transcript keeps its contract).
+					if (isMainSessionFolder(path.resolve(path.dirname(file)))) return "main";
+					// Anywhere else it is a spawn (its parent's transcript may even be gone): without its contract yet
+					// (a copy under way) it is not known.
 					if (!read.init) return undefined;
 					return read.init.isolated ? "isolated" : "spawn";
 				});
@@ -231,7 +243,8 @@ export function createPersistedSubagentReviverFactory(
 				});
 			}
 			return kind;
-		});
+		};
+		const followsRootCwd = await ranWhereRootRan(sessionFile, ancestorKind);
 		// The directory it will run in must exist: the root's for one that follows it.
 		try {
 			await fs.stat(followsRootCwd ? ctx.session.sessionManager.getCwd() : peek.cwd);
@@ -260,7 +273,8 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
-				followsRootCwd,
+				// The adoption keeps this reviver across parks: an ancestor that could not be read yet is read again.
+				followsRootCwd: followsRootCwd || (await ranWhereRootRan(sessionFile, ancestorKind)),
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,

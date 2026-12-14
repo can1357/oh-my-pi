@@ -399,7 +399,8 @@ describe("persisted subagent revival", () => {
 		const recorded = makeTempDir();
 		// A resume pinned to --cwd runs the root outside the directory its subagents recorded.
 		const rootCwd = makeTempDir();
-		const tree = makeTempDir();
+		// Main session transcripts are filed beside the live root's.
+		const tree = rootCwd;
 		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
 		let parentDir = rootFile.slice(0, -6);
 		if (parent === "unknown") parentDir = path.join(tree, "gone");
@@ -429,7 +430,8 @@ describe("persisted subagent revival", () => {
 	it("reads a top-level transcript as the main session even when it carries a spawn contract", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const tree = makeTempDir();
+		// Main session transcripts are filed beside the live root's.
+		const tree = rootCwd;
 		// A session forked from a subagent's transcript keeps its contract but sits where main sessions do.
 		const rootFile = await placeTranscript(
 			await createPersistedSession(recorded, { isolated: true }),
@@ -450,7 +452,8 @@ describe("persisted subagent revival", () => {
 	it("reads a parent transcript again after it could not be read", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const tree = makeTempDir();
+		// Main session transcripts are filed beside the live root's.
+		const tree = rootCwd;
 		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
 		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
 		const sessionFile = await placeTranscript(
@@ -475,7 +478,8 @@ describe("persisted subagent revival", () => {
 	it("reads a parent transcript again after its spawn contract was not there yet", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const tree = makeTempDir();
+		// Main session transcripts are filed beside the live root's.
+		const tree = rootCwd;
 		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
 		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
 		const sessionFile = await placeTranscript(
@@ -502,10 +506,52 @@ describe("persisted subagent revival", () => {
 		expect(await revive()).toBe(path.resolve(rootCwd));
 	});
 
+	it("keeps a child of an isolated parent in its directory when an ancestor's transcript is gone", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "root.jsonl"));
+		// `<root>/Missing.jsonl` is gone; `<root>/Missing/Isolated.jsonl` and its child remain.
+		const isolatedFile = await placeTranscript(
+			await createPersistedSession(recorded, { isolated: true }),
+			path.join(rootFile.slice(0, -6), "Missing", "Isolated.jsonl"),
+		);
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(isolatedFile.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		await (
+			await reviverFor(rootCwd, ref)
+		)(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(recorded);
+	});
+
+	it("reads an ancestor again when a kept reviver runs after the ancestor's contract appeared", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(rootCwd, "root.jsonl"));
+		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(parentFile.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		// The adoption keeps the reviver the factory built while the parent's transcript was still missing.
+		const reviver = await reviverFor(rootCwd, ref);
+		await reviver(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(recorded);
+		await placeTranscript(await createPersistedSession(recorded), parentFile);
+		await reviver(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(path.resolve(rootCwd));
+	});
+
 	it("revives a child that follows the root although the directory it recorded is gone", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
-		const tree = makeTempDir();
+		// Main session transcripts are filed beside the live root's.
+		const tree = rootCwd;
 		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
 		const sessionFile = await placeTranscript(
 			await createPersistedSession(recorded),
