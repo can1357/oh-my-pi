@@ -72,8 +72,8 @@ export function createAcpClientBridge(
 			createTerminalHandle(connection, sessionId, params);
 	}
 
-	bridge.requestPermission = (toolCall, options, signal, steeringSignal, onRequestOpened) =>
-		requestPermission(connection, sessionId, toolCall, options, signal, steeringSignal, onRequestOpened);
+	bridge.requestPermission = (toolCall, options, signal) =>
+		requestPermission(connection, sessionId, toolCall, options, signal);
 
 	return bridge;
 }
@@ -124,8 +124,6 @@ async function requestPermission(
 	toolCall: ClientBridgePermissionToolCall,
 	options: ClientBridgePermissionOption[],
 	signal: AbortSignal | undefined,
-	steeringSignal: AbortSignal | undefined,
-	onRequestOpened: (() => void) | undefined,
 ): Promise<ClientBridgePermissionOutcome> {
 	const update: ToolCallUpdate = {
 		toolCallId: toolCall.toolCallId,
@@ -133,7 +131,6 @@ async function requestPermission(
 		...(toolCall.kind ? { kind: toolCall.kind as ToolCallUpdate["kind"] } : {}),
 		...(toolCall.status ? { status: toolCall.status as ToolCallUpdate["status"] } : {}),
 		...(toolCall.rawInput !== undefined ? { rawInput: toolCall.rawInput } : {}),
-		...(toolCall._meta !== undefined ? { _meta: toolCall._meta } : {}),
 		...(toolCall.content ? { content: toolCall.content as ToolCallUpdate["content"] } : {}),
 		...(toolCall.locations ? { locations: toolCall.locations } : {}),
 	};
@@ -150,29 +147,17 @@ async function requestPermission(
 	if (signal?.aborted) {
 		return { outcome: "cancelled" };
 	}
-	// Either a hard turn abort or a superseding user steer cancels the wire dialog.
-	const cancellationSignal =
-		signal && steeringSignal ? AbortSignal.any([signal, steeringSignal]) : (signal ?? steeringSignal);
 	const { promise, cancel } = connection.requestPermissionWithCancel(request);
-	onRequestOpened?.();
-	if (!cancellationSignal) {
+	if (!signal) {
 		const response = await promise;
 		return permissionOutcomeFromResponse(response, options);
-	}
-	if (cancellationSignal.aborted) {
-		cancel();
-		// `cancel()` rejects the wire promise (RequestError.requestCancelled)
-		// that nothing else will observe on this early-exit path; keep it
-		// handled so the rejection cannot take down the process.
-		void promise.catch(() => undefined);
-		return { outcome: "cancelled" };
 	}
 	const cancelled = Promise.withResolvers<void>();
 	const onCancel = () => {
 		cancel();
 		cancelled.resolve();
 	};
-	cancellationSignal.addEventListener("abort", onCancel, { once: true });
+	signal.addEventListener("abort", onCancel, { once: true });
 	try {
 		const winner = await Promise.race([
 			promise.then(
@@ -195,7 +180,7 @@ async function requestPermission(
 		}
 		return permissionOutcomeFromResponse(winner.response, options);
 	} finally {
-		cancellationSignal.removeEventListener("abort", onCancel);
+		signal.removeEventListener("abort", onCancel);
 	}
 }
 

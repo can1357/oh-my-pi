@@ -145,10 +145,8 @@ export interface SessionToolsHost {
 	 * races it against its elicit so a steer supersedes an open dialog.
 	 */
 	steeringArrivalSignal(): AbortSignal;
-	/** Promote all still-queued user steers in admission order. */
-	steeringArrivalPromote(): void;
-	/** User-authored steering messages still queued, in admission order. */
-	steeringArrivalAdmitted(): readonly AgentMessage[] | undefined;
+	/** Promotes every still-queued user steer in admission order; false when none is queued. */
+	steeringArrivalPromote(): boolean;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;
 	model(): Model | undefined;
@@ -1559,8 +1557,9 @@ export class SessionTools {
 							this.#host,
 							signal,
 							ctx,
-							userSteering =>
-								bridge.requestPermission!(
+							requestSignal =>
+								this.#host.waitForUser(() =>
+									bridge.requestPermission!(
 									{
 										toolCallId,
 										toolName: target.name,
@@ -1575,9 +1574,9 @@ export class SessionTools {
 											permissionIntent.paths,
 										),
 									},
-									PERMISSION_OPTIONS,
-									signal,
-									userSteering,
+										PERMISSION_OPTIONS,
+										requestSignal,
+									),
 								),
 							async () => {
 								settleApproval = await this.#announceAcpApproval(

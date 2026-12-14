@@ -236,7 +236,7 @@ type PromptTurnState = {
 	 * "turn in flight" predicate (`isPromptTurnInFlight`) every consumer gates on.
 	 */
 	cleanup: Promise<void> | undefined;
-	publishedToolCalls: Map<string, { name: string; delivered: Promise<boolean> }>;
+	publishedToolCalls: Map<string, { name: string; delivered: Promise<void> }>;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
@@ -2073,7 +2073,10 @@ export class AcpAgent implements Agent {
 			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
 				const entry = record.promptTurn?.publishedToolCalls.get(toolCallId);
 				return entry && (entry.name === toolName || entry.name === customWireName || entry.name === emittedName)
-					? entry.delivered
+					? entry.delivered.then(
+							() => true,
+							() => false,
+						)
 					: false;
 			},
 			get deferAgentInitiatedTurns() {
@@ -2313,10 +2316,7 @@ export class AcpAgent implements Agent {
 				// Bounded by in-flight calls: every start/end above removes its entry.
 				promptTurn.publishedToolCalls.set(event.toolCallId, {
 					name: event.toolName,
-					delivered: delivery.then(
-						() => true,
-						() => false,
-					),
+					delivered: delivery,
 				});
 			}
 			if (streamedAssistantError) {

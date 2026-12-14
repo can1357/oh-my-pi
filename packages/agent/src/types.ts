@@ -783,8 +783,6 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
-	/** Whether user steering may interrupt this tool batch. IRC can still abort the signal in wait mode. */
-	userSteeringInterruptible?: boolean;
 	/**
 	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
 	 * `detachTools`) just before the hard abort signal, so a tool that can move
@@ -1256,6 +1254,9 @@ export interface AgentTool<
 	 * approving the call can record them. Omit it (or return `undefined`) and the call prompts by tier.
 	 */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
+
+	/** Paths the call names (including move destinations), shown as locations on an approval card. */
+	approvalTargets?: (args: unknown) => readonly string[];
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.

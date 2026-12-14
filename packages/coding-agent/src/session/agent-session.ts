@@ -437,7 +437,7 @@ import {
 	isSuccessfulCheckpointEntry,
 	semanticToolResult,
 } from "./checkpoint-entries";
-import { requestPermissionWithSteering } from "./acp-permission-steering";
+import { createAcpToolApprovals } from "./acp-tool-approvals";
 import type { ClientBridge } from "./client-bridge";
 import {
 	type ClaudeResetAction,
@@ -1302,6 +1302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
+	readonly #sessionToolsHost: SessionToolsHost;
 	readonly #prewalk: PrewalkCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
@@ -3295,7 +3296,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
-			steeringArrivalAdmitted: () => this.#steeringArrivalAdmitted(),
 			steeringArrivalPromote: () => this.#steeringArrivalPromote(),
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
@@ -3339,10 +3339,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
 		});
-		if (this.#extensionRunner) {
-			this.#extensionRunner.requestAcpPermission = (signal, context, request) =>
-				requestPermissionWithSteering(sessionToolsHost, signal, context, request);
-		}
+		this.#sessionToolsHost = sessionToolsHost;
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
 		const ttsrHost: TtsrCoordinatorHost = {
@@ -9994,7 +9991,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setClientBridge(bridge: ClientBridge | undefined): void {
 		this.#clientBridge = bridge;
-		if (this.#extensionRunner) this.#extensionRunner.clientBridge = bridge;
+		if (this.#extensionRunner) {
+			this.#extensionRunner.acpToolApprovals = bridge && createAcpToolApprovals(this.#sessionToolsHost, bridge);
+		}
 		this.#tools.refreshAcpPermissionGates();
 	}
 
@@ -12620,39 +12619,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#steeringArrivalController = new AbortController();
 
 	/** User arrival groups retained in admission order while queued. */
-	#steeringArrivalPendingGroups: { group: readonly AgentMessage[] }[] = [];
+	#steeringArrivalPendingGroups: (readonly AgentMessage[])[] = [];
 
 	#steeringArrivalSignal(): AbortSignal {
 		return this.#steeringArrivalController.signal;
 	}
 
 	#pruneSteeringArrivals(): void {
+		if (this.#steeringArrivalPendingGroups.length === 0) return;
 		// Dequeued messages can still be restored after abort, including live steering.
 		const queued = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekUndeliveredQueuedMessages()]);
-		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry =>
-			entry.group.some(message => queued.has(message)),
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(group =>
+			group.some(message => queued.has(message)),
 		);
 	}
 
-	/** User messages still queued, in admission order. */
-	#steeringArrivalAdmitted(): readonly AgentMessage[] | undefined {
+	/** Promotes every still-queued user arrival, in admission order; false when none is queued. */
+	#steeringArrivalPromote(): boolean {
+		if (this.#steeringArrivalPendingGroups.length === 0) return false;
 		const queued = new Set(this.agent.peekSteeringQueue());
-		const messages = this.#steeringArrivalPendingGroups
-			.flatMap(entry => entry.group)
-			.filter(message => queued.has(message));
-		return messages.length > 0 ? messages : undefined;
-	}
-
-	/** Promote all queued user arrivals in admission order. */
-	#steeringArrivalPromote(): void {
-		const messages = this.#steeringArrivalAdmitted();
-		if (messages) this.agent.prioritizeSteering(messages);
+		const messages = this.#steeringArrivalPendingGroups.flat().filter(message => queued.has(message));
+		if (messages.length === 0) return false;
+		this.agent.prioritizeSteering(messages);
+		return true;
 	}
 
 	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
 		const previous = this.#steeringArrivalController;
 		this.#pruneSteeringArrivals();
-		this.#steeringArrivalPendingGroups.push({ group: admitted });
+		this.#steeringArrivalPendingGroups.push(admitted);
 		this.#steeringArrivalController = new AbortController();
 		previous.abort();
 	}

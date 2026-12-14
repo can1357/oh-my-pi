@@ -28,8 +28,6 @@ declare module "@oh-my-pi/pi-agent-core" {
 		primarySessionToolCall?: boolean;
 		/** Cursor bridge identity of the selected call, including its emitted spelling. */
 		cursorToolCall?: { id: string; name: string; resolvedName: string };
-		/** User-steering policy for a primary call dispatched outside the agent tool loop. */
-		userSteeringInterruptible?: boolean;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
@@ -78,13 +76,15 @@ export class ToolContextStore {
 		private readonly trackUserWait?: UserWaitTracker,
 	) {}
 
-	getContext(toolCall?: ToolCallContext): AgentToolContext {
+	/** `primarySessionToolCall` marks calls of the session's own agent loop, not its advisors or side loops. */
+	getContext(toolCall?: ToolCallContext, primarySessionToolCall?: boolean): AgentToolContext {
 		return {
 			...this.getBaseContext(),
 			ui: this.#uiContext,
 			hasUI: this.#hasUI,
 			toolNames: this.#toolNames,
 			toolCall,
+			primarySessionToolCall,
 			// Direct (non-loop) executors such as the Cursor bridge install their own sink.
 			addAdditionalContext: toolCall?.addAdditionalContext,
 		};

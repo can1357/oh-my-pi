@@ -9,7 +9,7 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { logger, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -26,10 +26,6 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { ToolAbortError } from "../../tools/tool-errors";
-import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
-import { EditTool } from "../../edit";
-import type { ClientBridge } from "../../session/client-bridge";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -268,9 +264,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		const permissionOnly: { bridge?: ClientBridge; toolCallId?: string } = {};
 		const secrets = context?.toolSecrets;
-		let status: "completed" | "failed" = "failed";
+		if (!secrets && !this.runner.acpToolApprovals) {
+			return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		}
+		// An ACP card for a call the client never saw needs a terminal update once the call settles.
+		let finishCard: ((status: "completed" | "failed") => void) | undefined;
 		try {
 			const result = await withToolApprovalScope(() =>
 				this.#execute(
@@ -281,12 +280,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						? update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))
 						: onUpdate,
 					context,
-					permissionOnly,
+					finish => {
+						finishCard = finish;
+					},
 				),
 			);
-			status = result.isError ? "failed" : "completed";
+			finishCard?.(result.isError ? "failed" : "completed");
 			return secrets ? (secrets.transformResult(result, this.tool.name) as typeof result) : result;
 		} catch (error) {
+			finishCard?.("failed");
 			if (!secrets) throw error;
 			const original = toError(error);
 			const message = secrets.sanitizeText(original.message);
@@ -304,12 +306,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			safe.name = name;
 			safe.stack = stack;
 			throw safe;
-		} finally {
-			permissionOnly.bridge
-				?.finishPermissionToolCall?.(permissionOnly.toolCallId ?? toolCallId, status)
-				.catch(error => {
-					logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
-				});
 		}
 	}
 
@@ -324,7 +320,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
 		context: AgentToolContext | undefined,
-		permissionOnly: { bridge?: ClientBridge; toolCallId?: string },
+		onCardOpened?: (finish: (status: "completed" | "failed") => void) => void,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
@@ -550,93 +546,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
-			const bridge = this.runner.clientBridge;
 			const safetyChecks = pendingSafetyChecks.length > 0;
-			const requestAcpPermission = this.runner.requestAcpPermission;
-			const usePermission =
-				!!bridge?.capabilities.requestPermission &&
-				!!bridge.requestPermission &&
-				!!requestAcpPermission &&
-				approvalMode !== "always-ask-cached" &&
-				resolved.source !== "restriction" &&
-				!safetyChecks;
-			const hasUI = this.runner.hasUI() || usePermission;
-			// Built inside the steering wait, so the card is dismissed by the same steer that ends the wait.
-			const acpUI = (acpBridge: ClientBridge, steeringSignal: AbortSignal): ApprovalUI => ({
-				select: async () => undefined,
-				approve: async (approvalPrompt, dialogOptions) => {
-					const dialogSignal = dialogOptions?.signal;
-					const combinedSignal =
-						signal && dialogSignal ? AbortSignal.any([signal, dialogSignal]) : (signal ?? dialogSignal);
-					const options = PERMISSION_OPTIONS.filter(
-						option =>
-							option.kind === "allow_once" ||
-							option.kind === "reject_once" ||
-							(option.kind === "allow_always" && sessionScope !== undefined),
-					).map(option =>
-						option.kind === "allow_always" ? { ...option, name: "Always allow in this session" } : option,
-					);
-					const primaryCall = context?.primarySessionToolCall === true;
-					const scheduled = context?.toolCall?.toolCalls[context.toolCall.index];
-					const cursorCall = context?.cursorToolCall;
-					const emittedName =
-						!inheritedLoopDispatch && loopDispatchedToolCall && scheduled?.id === toolCallId
-							? scheduled.name
-							: cursorCall?.id === toolCallId && cursorCall.resolvedName === this.tool.name
-								? cursorCall.name
-								: undefined;
-					const published =
-						primaryCall &&
-						((await acpBridge.isToolCallPublished?.(
-							toolCallId,
-							this.tool.name,
-							this.tool.customWireName,
-							emittedName,
-						)) ??
-							false);
-					// An unpublished call may reuse an ID from an earlier, completed card.
-					const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
-					const label = this.tool.label || this.tool.name;
-					const editLocations =
-						this.tool instanceof EditTool
-							? extractPermissionLocations(
-									observableArgs,
-									this.runner.cwd,
-									this.tool
-										.approvalTargets(observableArgs)
-										.filter(path => !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)),
-								)
-							: [];
-					const answer = await acpBridge.requestPermission!(
-						{
-							toolCallId: wireToolCallId,
-							status: "pending",
-							rawInput: observableArgs,
-							...(!published || replacementInputProvided
-								? {
-										title: secrets?.sanitizeText(label) ?? label,
-										kind: "other",
-										...(published ? { locations: [] } : {}),
-										content: [{ type: "content", content: { type: "text", text: approvalPrompt.full } }],
-									}
-								: {}),
-							...(this.tool instanceof EditTool ? { locations: editLocations } : {}),
-						},
-						options,
-						combinedSignal,
-						steeringSignal,
-						() => {
-							if (!published) {
-								permissionOnly.bridge = acpBridge;
-								permissionOnly.toolCallId = wireToolCallId;
-							}
-						},
-					);
-					if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
-					const option = options.find(candidate => candidate.optionId === answer.optionId);
-					return option?.kind === "allow_once" ? "once" : option?.kind === "allow_always" ? "session" : "deny";
-				},
-			});
+			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
+			// no ACP permission options; they keep the session UI path.
+			const acpApprovals =
+				approvalMode !== "always-ask-cached" && resolved.source !== "restriction" && !safetyChecks
+					? this.runner.acpToolApprovals
+					: undefined;
+			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
@@ -679,9 +596,22 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							},
 						},
 					);
-				outcome = usePermission
-					? await requestAcpPermission!(signal, context, steering =>
-							askBroker(acpUI(bridge!, steering), signal ? AbortSignal.any([signal, steering]) : steering),
+				outcome = acpApprovals
+					? await acpApprovals.request(
+							{
+								tool: this.tool,
+								toolCallId,
+								args: observableArgs,
+								cwd: this.runner.cwd,
+								loopDispatched: loopDispatchedToolCall && !inheritedLoopDispatch,
+								replacedInput: replacementInputProvided,
+								sessionGrant: sessionScope !== undefined,
+								sanitizeText: secrets?.sanitizeText,
+								signal,
+								context,
+								onCardOpened,
+							},
+							askBroker,
 						)
 					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
 			} catch (err) {
