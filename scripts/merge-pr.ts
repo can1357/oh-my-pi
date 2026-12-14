@@ -18,6 +18,7 @@
  *   git mpr feature-branch
  */
 import { $ } from "bun";
+import { MERGE_DRIVER_CMD, MERGE_DRIVER_NAME } from "./merge-changelog";
 
 interface PrMeta {
 	number: number;
@@ -135,6 +136,7 @@ if (import.meta.main) {
 		process.exit(0);
 	}
 
-	const merge = await $`git merge --no-ff -m ${message} ${mergeRef}`.nothrow();
+	const merge =
+		await $`git -c merge.changelog.name=${MERGE_DRIVER_NAME} -c merge.changelog.driver=${MERGE_DRIVER_CMD} merge --no-ff -m ${message} ${mergeRef}`.nothrow();
 	process.exit(merge.exitCode);
 }

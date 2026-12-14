@@ -1,0 +1,944 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { $ } from "bun";
+import { mergeChangelogContent } from "./merge-changelog";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const MERGE_SCRIPT = path.join(REPO_ROOT, "scripts", "merge-changelog.ts");
+const FIX_SCRIPT = path.join(REPO_ROOT, "scripts", "fix-changelogs.ts");
+
+const ARCHIVE_FOOTER =
+	"Older entries are archived in [packages/coding-agent/CHANGELOG.md@0123456789ab](https://github.com/can1357/oh-my-pi/blob/0123456789abcdef0123456789abcdef01234567/packages/coding-agent/CHANGELOG.md).";
+
+async function runGit(
+	cwd: string,
+	args: readonly string[],
+	allowFailure = false,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+	const result = await $`git -c core.fsmonitor=false -c commit.gpgsign=false -c tag.gpgsign=false ${args}`
+		.cwd(cwd)
+		.quiet()
+		.nothrow();
+	const stdout = result.stdout.toString();
+	const stderr = result.stderr.toString();
+	if (!allowFailure && result.exitCode !== 0) {
+		throw new Error(`git ${args.join(" ")} failed (${result.exitCode}):\n${stdout}\n${stderr}`);
+	}
+	return { exitCode: result.exitCode, stdout, stderr };
+}
+
+async function initTempRepo(): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-merge-changelog-test-"));
+	await runGit(dir, ["init", "-b", "main"]);
+	await runGit(dir, ["config", "user.name", "Test User"]);
+	await runGit(dir, ["config", "user.email", "test@example.com"]);
+	await runGit(dir, ["config", "commit.gpgsign", "false"]);
+	await runGit(dir, ["config", "merge.changelog.name", "Keep-a-Changelog semantic merge driver"]);
+	await runGit(dir, ["config", "merge.changelog.driver", `bun ${MERGE_SCRIPT} %O %A %B %L %P`]);
+	await Bun.write(path.join(dir, ".gitattributes"), "packages/*/CHANGELOG.md merge=changelog\n");
+	return dir;
+}
+
+async function commitFile(dir: string, relPath: string, content: string, message: string): Promise<void> {
+	await Bun.write(path.join(dir, relPath), content);
+	await runGit(dir, ["add", relPath]);
+	await runGit(dir, ["commit", "-m", message]);
+}
+
+describe("mergeChangelogContent", () => {
+	test("merges concurrent PR additions to same and different subsections while preserving historical sections and footer", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Historical   quirky   spacing",
+			"",
+			"   - Historically indented item",
+			"",
+			ARCHIVE_FOOTER,
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Fixed alpha race",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Historical   quirky   spacing",
+			"",
+			"   - Historically indented item",
+			"",
+			ARCHIVE_FOOTER,
+			"",
+		].join("\n");
+
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Added beta command",
+			"",
+			"### Fixed",
+			"",
+			"- Fixed gamma crash",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Historical   quirky   spacing",
+			"",
+			"   - Historically indented item",
+			"",
+			ARCHIVE_FOOTER,
+			"",
+		].join("\n");
+
+		const result = mergeChangelogContent(base, ours, theirs);
+		expect(result.status).toBe("merged");
+		if (result.status !== "merged") return;
+
+		expect(result.content).toBe(
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- Added beta command",
+				"",
+				"### Fixed",
+				"",
+				"- Fixed alpha race",
+				"- Fixed gamma crash",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Historical   quirky   spacing",
+				"",
+				"   - Historically indented item",
+				"",
+				ARCHIVE_FOOTER,
+				"",
+			].join("\n"),
+		);
+	});
+
+	test("handles rebase across release cut and reverse merge from released main", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Existing unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const mainWithRelease = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Existing unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const prBranch = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Existing unreleased fix",
+			"- New PR fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const expected = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- New PR fix",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Existing unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		// Rebase onto main (ours = mainWithRelease, theirs = prBranch)
+		const rebaseResult = mergeChangelogContent(base, mainWithRelease, prBranch);
+		expect(rebaseResult).toEqual({ status: "merged", content: expected });
+
+		// Reverse git merge main into PR branch (ours = prBranch, theirs = mainWithRelease)
+		const mergeResult = mergeChangelogContent(base, prBranch, mainWithRelease);
+		expect(mergeResult).toEqual({ status: "merged", content: expected });
+	});
+
+	test("preserves rewrite-changelog consolidation in both directions without resurrecting old bullets", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Internal fix one",
+			"- Internal fix two",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const rewrittenMain = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Consolidated user-facing fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const prBranch = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Internal fix one",
+			"- Internal fix two",
+			"- Unrelated PR fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const expected = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Consolidated user-facing fix",
+			"- Unrelated PR fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, rewrittenMain, prBranch)).toEqual({ status: "merged", content: expected });
+		expect(mergeChangelogContent(base, prBranch, rewrittenMain)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Unrelated PR fix",
+				"- Consolidated user-facing fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("replaces a bullet in-place on 1:1 follow-up attribution/reword edit", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- First bullet",
+			"- Target bullet",
+			"- Last bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- New feature",
+			"",
+			"### Fixed",
+			"",
+			"- First bullet",
+			"- Target bullet",
+			"- Last bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const theirsWithAttribution = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- First bullet",
+			"- Target bullet ([#42](https://github.com/can1357/oh-my-pi/pull/42) by [@dev](https://github.com/dev))",
+			"- Last bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const result = mergeChangelogContent(base, ours, theirsWithAttribution);
+		expect(result.status).toBe("merged");
+		if (result.status !== "merged") return;
+
+		expect(result.content).toBe(
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- New feature",
+				"",
+				"### Fixed",
+				"",
+				"- First bullet",
+				"- Target bullet ([#42](https://github.com/can1357/oh-my-pi/pull/42) by [@dev](https://github.com/dev))",
+				"- Last bullet",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		);
+	});
+
+	test("auto-heals a poisoned commit that added a bullet into an existing released section", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Clean unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"",
+		].join("\n");
+
+		const poisonedSide = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Clean unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"- Poisoned PR bullet",
+			"",
+		].join("\n");
+
+		const cleanOtherSide = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Clean unreleased fix",
+			"- Other PR fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"",
+		].join("\n");
+
+		const result = mergeChangelogContent(base, cleanOtherSide, poisonedSide);
+		expect(result.status).toBe("merged");
+		if (result.status !== "merged") return;
+
+		expect(result.content).toBe(
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased fix",
+				"- Other PR fix",
+				"- Poisoned PR bullet",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		);
+	});
+
+	test("preserves multi-line bullet with indented sub-bullets as one item", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Parent bullet",
+			"  - Sub-bullet one",
+			"  - Sub-bullet two",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Another feature",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const result = mergeChangelogContent(base, ours, theirs);
+		expect(result.status).toBe("merged");
+		if (result.status !== "merged") return;
+
+		expect(result.content).toContain("- Parent bullet\n  - Sub-bullet one\n  - Sub-bullet two\n- Another feature");
+	});
+
+	test("falls back on genuine conflicts and unsafe edits", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const oursEdit = base.replace("- Shared bullet", "- Shared bullet (ours)");
+		const theirsEdit = base.replace("- Shared bullet", "- Shared bullet (theirs)");
+		expect(mergeChangelogContent(base, oursEdit, theirsEdit).status).toBe("fallback");
+
+		const oursReleased = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+		expect(mergeChangelogContent(base, oursReleased, theirsEdit).status).toBe("fallback");
+
+		const theirsReleased = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.1] - 2026-12-11",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+		expect(mergeChangelogContent(base, oursReleased, theirsReleased).status).toBe("fallback");
+
+		const withMarkers = `${oursEdit}\n<<<<<<< ours\nfoo\n=======\nbar\n>>>>>>> theirs\n`;
+		expect(mergeChangelogContent(base, withMarkers, theirsEdit).status).toBe("fallback");
+	});
+});
+
+describe("git integration", () => {
+	test("rebases a 6-PR stack (with attribution edit and poisoned release bullet) across concurrent PRs, rewrite-changelog, and release cut", async () => {
+		const repo = await initTempRepo();
+		try {
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const baseChangelog = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Base churn one",
+				"- Base churn two",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Original 19.5.0 fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, baseChangelog, "chore: base changelog");
+
+			// Create 6-commit PR stack from base
+			await runGit(repo, ["checkout", "-b", "pr-stack"]);
+
+			const stack1 = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Base churn one",
+				"- Base churn two",
+				"- Stack PR 1 fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Original 19.5.0 fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, stack1, "fix: stack 1");
+
+			const stack2 = stack1.replace("- Stack PR 1 fix", "- Stack PR 1 fix\n- Stack PR 2 fix");
+			await commitFile(repo, changelogRel, stack2, "fix: stack 2");
+
+			// Commit 3: attribution edit on stack 2's bullet
+			const stack3 = stack2.replace(
+				"- Stack PR 2 fix",
+				"- Stack PR 2 fix ([#102](https://github.com/can1357/oh-my-pi/pull/102) by [@alice](https://github.com/alice))",
+			);
+			await commitFile(repo, changelogRel, stack3, "docs: attribute stack 2");
+
+			const stack4 = stack3.replace(
+				"- Stack PR 2 fix ([#102](https://github.com/can1357/oh-my-pi/pull/102) by [@alice](https://github.com/alice))",
+				"- Stack PR 2 fix ([#102](https://github.com/can1357/oh-my-pi/pull/102) by [@alice](https://github.com/alice))\n- Stack PR 4 fix",
+			);
+			await commitFile(repo, changelogRel, stack4, "fix: stack 4");
+
+			// Commit 5: poisoned commit adding a bullet directly into ## [19.5.0]
+			const stack5 = stack4.replace("- Original 19.5.0 fix", "- Original 19.5.0 fix\n- Stack PR 5 poisoned fix");
+			await commitFile(repo, changelogRel, stack5, "fix: stack 5 poisoned");
+
+			// Commit 6: Added subsection bullet
+			const stack6 = stack5.replace(
+				"## [Unreleased]\n\n### Fixed",
+				"## [Unreleased]\n\n### Added\n\n- Stack PR 6 feature\n\n### Fixed",
+			);
+			await commitFile(repo, changelogRel, stack6, "feat: stack 6");
+
+			// Advance main: concurrent PR, rewrite-changelog consolidation, release 19.6.0, then another main PR
+			await runGit(repo, ["checkout", "main"]);
+			const main1 = baseChangelog.replace("- Base churn two", "- Base churn two\n- Concurrent main PR");
+			await commitFile(repo, changelogRel, main1, "fix: concurrent main PR");
+
+			const mainRewritten = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Consolidated base fixes",
+				"- Concurrent main PR",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Original 19.5.0 fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, mainRewritten, "chore: rewrite changelog");
+
+			const mainReleased = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"## [19.6.0] - 2026-12-10",
+				"",
+				"### Fixed",
+				"",
+				"- Consolidated base fixes",
+				"- Concurrent main PR",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Original 19.5.0 fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, mainReleased, "chore: release 19.6.0");
+
+			const mainPostRelease = mainReleased.replace(
+				"## [Unreleased]\n",
+				"## [Unreleased]\n\n### Fixed\n\n- Post-release main fix\n",
+			);
+			await commitFile(repo, changelogRel, mainPostRelease, "fix: post-release main");
+
+			// Rebase pr-stack onto main
+			await runGit(repo, ["checkout", "pr-stack"]);
+			const rebase = await runGit(repo, ["rebase", "main"]);
+			expect(rebase.exitCode).toBe(0);
+
+			const finalContent = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(finalContent).not.toContain("<<<<<<<");
+			expect(finalContent).toBe(
+				[
+					"# Changelog",
+					"",
+					"## [Unreleased]",
+					"",
+					"### Added",
+					"",
+					"- Stack PR 6 feature",
+					"",
+					"### Fixed",
+					"",
+					"- Post-release main fix",
+					"- Stack PR 1 fix",
+					"- Stack PR 2 fix ([#102](https://github.com/can1357/oh-my-pi/pull/102) by [@alice](https://github.com/alice))",
+					"- Stack PR 4 fix",
+					"- Stack PR 5 poisoned fix",
+					"",
+					"## [19.6.0] - 2026-12-10",
+					"",
+					"### Fixed",
+					"",
+					"- Consolidated base fixes",
+					"- Concurrent main PR",
+					"",
+					"## [19.5.0] - 2026-12-01",
+					"",
+					"### Fixed",
+					"",
+					"- Original 19.5.0 fix",
+					"",
+				].join("\n"),
+			);
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("falls back to standard git conflict markers when both branches edit the same bullet", async () => {
+		const repo = await initTempRepo();
+		try {
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const base = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Shared entry",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, base, "chore: base");
+
+			await runGit(repo, ["checkout", "-b", "branch-a"]);
+			await commitFile(repo, changelogRel, base.replace("- Shared entry", "- Shared entry (branch A)"), "fix: a");
+
+			await runGit(repo, ["checkout", "main"]);
+			await commitFile(repo, changelogRel, base.replace("- Shared entry", "- Shared entry (main)"), "fix: main");
+
+			const merge = await runGit(repo, ["merge", "branch-a"], true);
+			expect(merge.exitCode).not.toBe(0);
+
+			const conflicted = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(conflicted).toContain("<<<<<<< ours");
+			expect(conflicted).toContain("=======");
+			expect(conflicted).toContain(">>>>>>> theirs");
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("fix-changelogs.ts --branch <base> promotes misplaced branch additions without modifying historical formatting", async () => {
+		const repo = await initTempRepo();
+		try {
+			const changelogRel = "packages/coding-agent/CHANGELOG.md";
+			const base = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased entry",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+				"## [19.4.0] - 2026-11-20",
+				"",
+				"### Fixed",
+				"",
+				"- Quirky   historical   item",
+				"",
+				"   - Indented historical entry",
+				"",
+				ARCHIVE_FOOTER,
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, base, "chore: base");
+
+			await runGit(repo, ["checkout", "-b", "poisoned-pr"]);
+			const poisoned = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased entry",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Added",
+				"",
+				"- Misplaced branch feature",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"- Misplaced branch fix",
+				"",
+				"## [19.4.0] - 2026-11-20",
+				"",
+				"### Fixed",
+				"",
+				"- Quirky   historical   item",
+				"",
+				"   - Indented historical entry",
+				"",
+				ARCHIVE_FOOTER,
+				"",
+			].join("\n");
+			await commitFile(repo, changelogRel, poisoned, "fix: poisoned branch commit");
+
+			const proc = await $`bun ${FIX_SCRIPT} --branch main --repo-root ${repo}`.quiet().nothrow();
+			expect(proc.exitCode).toBe(0);
+
+			const repaired = await Bun.file(path.join(repo, changelogRel)).text();
+			expect(repaired).toBe(
+				[
+					"# Changelog",
+					"",
+					"## [Unreleased]",
+					"",
+					"### Added",
+					"",
+					"- Misplaced branch feature",
+					"",
+					"### Fixed",
+					"",
+					"- Clean unreleased entry",
+					"- Misplaced branch fix",
+					"",
+					"## [19.5.0] - 2026-12-01",
+					"",
+					"### Fixed",
+					"",
+					"- Released fix",
+					"",
+					"## [19.4.0] - 2026-11-20",
+					"",
+					"### Fixed",
+					"",
+					"- Quirky   historical   item",
+					"",
+					"   - Indented historical entry",
+					"",
+					ARCHIVE_FOOTER,
+					"",
+				].join("\n"),
+			);
+		} finally {
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+});
