@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Z.AI (GLM Coding Plan) accounts now auto-claim coding-plan reset opportunities before their ~2-hour claim window closes and spend granted resets before they expire, with the same consent, salvage, and last-chance rules as Codex/Claude; controlled by the new `zaiResets.autoRedeem` setting (Settings → Providers → Services), `/usage reset`, and `omp usage reset` ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes
@@ -10,12 +14,6 @@
 
 ### Added
 
-- Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Replies can now use callouts (`:::note`, `:::warning`, `:::insight`, …), folded details, tabs, columns, card grids, step timelines, stat tiles and trees; `[INFERENCE]` marks render as a pill, `path:line` references as clickable chips, and `diff` fences with per-line colors
-- `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
-- In Tern, clicking a pasted text's label (`📄 #3`) in a sent message opens the whole text in Tern's editor
-- Opt in with `wait.watchdog: true` to stop the main agent sitting in a long `wait` while you hear nothing: after 3 minutes of only waiting, the wait ends and tells the agent to act when a job has printed nothing for 5 minutes, a subagent has made no request for 5 minutes, you have heard nothing for 10 minutes, or finished results are being held back
-- Z.AI (GLM Coding Plan) accounts now auto-claim coding-plan reset opportunities before their ~2-hour claim window closes and spend granted resets before they expire, with the same consent, salvage, and last-chance rules as Codex/Claude; controlled by the new `zaiResets.autoRedeem` setting (Settings → Providers → Services), `/usage reset`, and `omp usage reset` ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
 - Use `/modelpreset clear` or choose “no preset” in the picker to return to the configured role models and start new sessions without a preset ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Replies now support callouts, collapsible details, tabs, columns, card grids, timelines, stat tiles, and trees. Inference markers stand out, file-and-line references are clickable, and diff blocks highlight changes line by line.
 - `/precise` now follows up on suspected anomalies with measurements or diagnosis, checking whether a proposed action would affect running sessions, services, user data, or version history before proceeding.
