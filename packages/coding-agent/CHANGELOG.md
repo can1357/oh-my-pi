@@ -107,7 +107,7 @@
 - In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
 - The Cancel and Select buttons under menus over Tern's composer; Enter picks and Esc cancels
 - Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
-- Set `git.openPrOnly: true` (**Open PRs Only** in `/settings`) to show the current branch's pull request in the status line only while it is open, hiding merged and closed ones ([#22750](https://github.com/can1357/oh-my-pi/issues/22750))
+- Set `git.openPrOnly: true` (**Open PRs Only** in `/settings`) to show the current branch's pull request in the status line only while it is open, hiding merged and closed ones ([#22750](https://github.com/can1357/oh-my-pi/issues/22750), [#22785](https://github.com/can1357/oh-my-pi/pull/22785) by [@ykakade](https://github.com/ykakade))
 
 ### Fixed
 

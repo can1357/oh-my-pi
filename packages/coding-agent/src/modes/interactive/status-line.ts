@@ -27,7 +27,7 @@ import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@o
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import { getActiveProfile, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
@@ -999,9 +999,9 @@ export class SessionStatusLine implements StatusLineModel {
 		try {
 			const result = await statusLineHost.lookupPullRequest(cwd);
 			if (result.exitCode !== 0) return null;
-			const parsed = JSON.parse(result.stdout) as { number?: unknown; url?: unknown; state?: unknown };
+			const parsed: unknown = JSON.parse(result.stdout);
 			entry.pr =
-				typeof parsed.number === "number" && typeof parsed.url === "string"
+				isRecord(parsed) && typeof parsed.number === "number" && typeof parsed.url === "string"
 					? { number: parsed.number, url: parsed.url, open: parsed.state === "OPEN" }
 					: null;
 			return entry.pr;
