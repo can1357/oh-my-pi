@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
