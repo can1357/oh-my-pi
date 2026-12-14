@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added bf16.ai API-key authentication via `BF16_API_KEY` or an interactive login that verifies the key before saving it ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))

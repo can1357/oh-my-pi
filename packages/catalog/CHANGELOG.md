@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `bf16` provider with six bundled 1M-context models and live pricing and availability for the configured API key ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

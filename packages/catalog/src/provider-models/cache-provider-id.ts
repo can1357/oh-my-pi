@@ -58,6 +58,8 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// BF16 discovery forwards the key even though /models also accepts anonymous requests.
+	bf16: true,
 };
 
 /**
@@ -225,16 +227,15 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
-		// Per-key rosters (Otari: one workspace's enabled models; Bifrost: one
-		// virtual key's allowed models; Refuseless: one account's private models
-		// and rates) behind a configurable endpoint: scope by both so switching
-		// either re-runs discovery.
+		// Authenticated rosters behind configurable endpoints: scope by both key
+		// and endpoint so switching either re-runs discovery.
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "bf16": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;

@@ -1,0 +1,14 @@
+// Validation targets `/v1/me`, not `/v1/models`: `/v1/models` is public and
+// returns 200 with no credentials, whereas `/v1/me` is an authenticated,
+// non-billable GET that returns the account object on success and 401
+// otherwise.
+auth "bf16" {
+	name "BF16"
+	login "api-key" {
+		auth-url "https://bf16.ai/dashboard/keys"
+		instructions "Create or copy an API key from your bf16.ai dashboard"
+		prompt "Paste your bf16.ai API key" placeholder="sk-bf16-v1-..."
+		normalize "strip-bearer"
+		validate "models-endpoint" label="BF16" url="https://api.bf16.ai/v1/me"
+	}
+}
