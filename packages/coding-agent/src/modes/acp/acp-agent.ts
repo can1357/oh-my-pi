@@ -1965,26 +1965,51 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		const cwd = path.resolve(params.cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(params.cwd), {
+			await this.#createSession(cwd, {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
+		let forkPath: string | undefined;
+		let switched = false;
 		try {
-			const success = await session.switchSession(sourcePath);
-			if (!success) {
+			// Copy the source instead of opening it: another live process may own its file, and
+			// opening a session persists what its rebuild appends (the eval snapshot) into that file.
+			const fork = await SessionManager.forkFrom(
+				sourcePath,
+				cwd,
+				session.sessionManager.getSessionDir(),
+				undefined,
+				{
+					trigger: "fork",
+					// The source may be mid-turn in its own process.
+					repairInterruptedTail: true,
+				},
+			);
+			forkPath = fork.getSessionFile();
+			await fork.close();
+			if (!forkPath) throw new Error(`ACP session fork failed: ${params.sessionId}`);
+			switched = await session.switchSession(forkPath);
+			if (!switched) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
-			}
-			const forked = await session.fork();
-			if (!forked) {
-				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
 			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
+			if (forkPath && !switched) await this.#dropOrphanedFork(session, forkPath);
 			throw error;
 		}
 		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+	}
+
+	/** Delete the copy a fork made before the session could open it; failures only log. */
+	async #dropOrphanedFork(session: AgentSession, forkPath: string): Promise<void> {
+		try {
+			await session.sessionManager.dropSession(forkPath);
+		} catch (error) {
+			logger.warn("Failed to delete orphaned ACP session fork", { forkPath, error });
+		}
 	}
 
 	async #openStoredSession(

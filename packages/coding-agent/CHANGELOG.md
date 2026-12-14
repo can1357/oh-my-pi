@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- ACP `session/fork` no longer fails with an internal error when the source session ran `eval` and is still open in another `omp acp` process; the fork copies the source without writing to it ([#22860](https://github.com/can1357/oh-my-pi/issues/22860))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 
 ## [19.6.1] - 2026-12-14
