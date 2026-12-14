@@ -426,6 +426,31 @@ describe("persisted subagent revival", () => {
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});
 
+	it("reads a parent transcript again after it could not be read", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const tree = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(parentFile.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		const factory = createFactory(rootCwd);
+		const revive = async () => {
+			const reviver = await factory(ref);
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+			return created.options?.sessionManager?.getCwd();
+		};
+		// The parent's transcript is not written yet (a branch still copying artifacts, say).
+		expect(await revive()).toBe(recorded);
+		await placeTranscript(await createPersistedSession(recorded), parentFile);
+		expect(await revive()).toBe(path.resolve(rootCwd));
+	});
+
 	it("revives a child that follows the root although the directory it recorded is gone", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();

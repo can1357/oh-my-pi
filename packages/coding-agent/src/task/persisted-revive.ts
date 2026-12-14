@@ -189,8 +189,8 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
-	/** Transcript peeks of ancestors, which never change once written: one parse per file for every revive. */
-	const ancestorPeeks = new Map<string, Promise<TranscriptPeek>>();
+	/** What each ancestor transcript read as; a written spawn contract never changes, so one parse serves every revive. */
+	const ancestorKinds = new Map<string, Promise<AncestorKind | undefined>>();
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
@@ -198,7 +198,7 @@ export function createPersistedSubagentReviverFactory(
 		// Revive only through the backend holding the transcript; the same path in another one is a different file.
 		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
-		// No persisted contract (pre-session_init file) or the recorded workspace
+		// No persisted contract (pre-session_init file), or (below) the directory it would run in
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
 		if (!peek?.init) return undefined;
@@ -210,9 +210,19 @@ export function createPersistedSubagentReviverFactory(
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
 		const followsRootCwd = await ranWhereRootRan(sessionFile, file => {
-			let peeked = ancestorPeeks.get(file);
-			if (!peeked) ancestorPeeks.set(file, (peeked = SessionManager.peekSessionInit(file, sessionStorage)));
-			return peeked;
+			if (file === ctx.session.sessionFile) return Promise.resolve("main");
+			let kind = ancestorKinds.get(file);
+			if (!kind) {
+				kind = SessionManager.peekSessionInit(file, sessionStorage).then(read =>
+					!read ? undefined : !read.init ? "main" : read.init.isolated ? "isolated" : "spawn",
+				);
+				ancestorKinds.set(file, kind);
+				// One that cannot be read (not written yet, a read error) is read again next time.
+				void kind.then(read => {
+					if (read === undefined) ancestorKinds.delete(file);
+				});
+			}
+			return kind;
 		});
 		// The directory it will run in must exist: the root's for one that follows it.
 		try {
@@ -269,27 +279,25 @@ export function createPersistedSubagentReviverFactory(
 	};
 }
 
-/** A transcript's recorded cwd and spawn contract, or null when it cannot be read. */
-type TranscriptPeek = { cwd: string; init: PersistedSessionInit | null } | null;
+/** An ancestor transcript: the main session (the live root's, or one with no spawn contract), or a spawn. */
+type AncestorKind = "main" | "spawn" | "isolated";
 
 /**
  * Whether the subagent whose transcript is `sessionFile` ran where the root session ran. A spawn's transcript lives in
  * its parent's artifacts directory (`<parent>/<child>.jsonl`), and a non-isolated spawn records its parent's cwd, so up
- * a chain of non-isolated parents to the main session (a transcript with no `session_init`) that is the root's. An
- * isolated ancestor ran in its own worktree, and a parent transcript that cannot be read is not assumed to be the root.
+ * a chain of non-isolated parents to the main session that is the root's. An isolated ancestor ran in its own
+ * worktree, and a parent transcript that cannot be read (`undefined`) is not assumed to be the root.
  */
 async function ranWhereRootRan(
 	sessionFile: string,
-	peekAncestor: (file: string) => Promise<TranscriptPeek>,
+	ancestorKind: (file: string) => Promise<AncestorKind | undefined>,
 ): Promise<boolean> {
 	let file = sessionFile;
 	for (;;) {
 		const parentFile = `${path.dirname(file)}.jsonl`;
 		if (parentFile === file) return false;
-		const parent = await peekAncestor(parentFile);
-		if (!parent) return false;
-		if (!parent.init) return true;
-		if (parent.init.isolated) return false;
+		const kind = await ancestorKind(parentFile);
+		if (kind !== "spawn") return kind === "main";
 		file = parentFile;
 	}
 }
