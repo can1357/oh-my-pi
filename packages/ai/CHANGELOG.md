@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `startup: "pin"` to `auth.accountPolicies`, so a new session starts on a chosen account even when it is nearly out of 5-hour quota or inside its reserve. A blocked account still falls through to a sibling ([#19676](https://github.com/can1357/oh-my-pi/pull/19676) by [@JoshKirk800](https://github.com/JoshKirk800)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
