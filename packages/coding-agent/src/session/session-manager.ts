@@ -2403,7 +2403,14 @@ export class SessionManager {
 		if (!relocating) return null;
 		// Once the rename lands the destination is the only live path, even if
 		// a foreign journal later reappears at the vacated source.
-		if (relocating.moved) return relocating.dest;
+		if (relocating.moved) {
+			// A rollback may have restored the source while this state still
+			// points at the destination: prefer the path that actually exists.
+			if (!this.#storage.existsSync(relocating.dest) && this.#storage.existsSync(relocating.source)) {
+				return relocating.source;
+			}
+			return relocating.dest;
+		}
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		// Rename in flight with neither path visible (rare cross-device edge):
@@ -3978,9 +3985,12 @@ export class SessionManager {
 						try {
 							try {
 								await fs.promises.rename(newSessionFile, oldSessionFile);
+								if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = false;
 							} catch (error) {
 								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								await moveFileAcrossDevices(newSessionFile, oldSessionFile, undefined, () => {
+									if (this.#sessionFileRelocating) this.#sessionFileRelocating.moved = false;
+								});
 							}
 						} catch (rollbackErr) {
 							throw new Error(
