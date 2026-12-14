@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ollama-cloud` still listing models Ollama has retired (which fail with HTTP 410); the picker now shows only what `/api/tags` serves ([#22825](https://github.com/can1357/oh-my-pi/issues/22825))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
