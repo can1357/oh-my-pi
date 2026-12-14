@@ -2499,10 +2499,7 @@ export interface ExtensionAPI {
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
 	 */
-	sendMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void;
+	sendMessage<T = unknown>(message: CustomMessagePayload<T>, options?: SendMessageOptions): void;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2764,6 +2761,16 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+/** Controls when an extension message is delivered and whether it needs a reply. */
+export interface SendMessageOptions {
+	/** Start a model turn if the session can accept an autonomous wake. */
+	triggerTurn?: boolean;
+	/** Queue placement for a busy session and delivery behavior when idle. */
+	deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	/** Allow a successful stop without visible output when only opted-in agent notifications need a reply. */
+	acceptTerminalEmptyStop?: boolean;
+}
+
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2773,7 +2780,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: SendMessageOptions,
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool

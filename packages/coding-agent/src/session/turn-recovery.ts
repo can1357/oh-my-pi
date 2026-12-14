@@ -507,7 +507,6 @@ export class TurnRecovery {
 	#lastPrecisePrediction: string | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
-	#acceptTerminalEmptyStopForPrompt = false;
 	// Three fields sit near the word "serve" and are deliberately distinct:
 	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
 	// event for the current arm, `#fallbackRouted` says how the CURRENT model was
@@ -665,7 +664,7 @@ export class TurnRecovery {
 		}
 	}
 
-	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
+	/** Resets per-prompt recovery counters. */
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
@@ -673,7 +672,6 @@ export class TurnRecovery {
 		this.#lastPrecisePrediction = undefined;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
-		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
 	}
 
@@ -683,9 +681,10 @@ export class TurnRecovery {
 		this.#lastPrecisePrediction = undefined;
 	}
 
-	/** Sets whether one terminal empty stop is accepted for the current prompt. */
-	setAcceptTerminalEmptyStop(accept: boolean): void {
-		this.#acceptTerminalEmptyStopForPrompt = accept;
+	/** Completes a notification-only stop without either stop guard initiating a retry. */
+	acceptSilentStop(): void {
+		this.#emptyStopRetryCount = 0;
+		this.#unexpectedStopRetryCount = 0;
 	}
 
 	/** Consumes any queued Anthropic fallback credit handle for the retry turn. */
@@ -1316,13 +1315,6 @@ export class TurnRecovery {
 			return undefined;
 		}
 
-		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
-			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
-			this.#emptyStopRetryCount = 0;
-			return undefined;
-		}
-
 		this.#emptyStopRetryCount++;
 		if (this.#emptyStopRetryCount > EMPTY_STOP_MAX_RETRIES) {
 			const attempts = this.#emptyStopRetryCount - 1;
@@ -1785,32 +1777,6 @@ export class TurnRecovery {
 			return;
 		}
 		this.#host.agent.appendMessage(assistantMessage);
-	}
-
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				this.#isSameAssistantMessage(entry.message, assistantMessage),
-		);
-		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
-		// A branch entry's parent is the entry before it on the branch.
-		const parentEntry =
-			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		const prunePrompt = parentEntry?.type === "custom_message";
-
-		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
-		const messages = this.#host.agent.state.messages;
-		const promptIndex = lastContextIndex(messages);
-		if (prunePrompt && messages[promptIndex]?.role === "custom") {
-			this.#host.agent.replaceMessages(messages.toSpliced(promptIndex, 1));
-		}
-
-		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
-		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
 	/**

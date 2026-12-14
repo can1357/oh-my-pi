@@ -20,6 +20,7 @@ import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { CacheWarmingAction, CacheWarmingRentMethod } from "../session/cache-warmer";
+import type { CustomMessage } from "../session/messages";
 import type { TodoItem } from "../tools/details/todo";
 import type { BashToolDetails } from "../tools/details/bash";
 import type { EditToolDetails } from "../tools/details/edit";
@@ -252,6 +253,8 @@ export interface AgentStartEvent {
 export interface AgentEndEvent {
 	type: "agent_end";
 	messages: AgentMessage[];
+	/** Opted-in notifications completed by this loop, not repeated in later events. */
+	completedNotifications?: readonly CustomMessage[];
 	/**
 	 * When true, this is not a terminal settle: an automatic continuation is
 	 * scheduled, or background work may resume the session. See

@@ -292,18 +292,18 @@ describe("AgentSession bash session ownership", () => {
 		}
 	});
 
-	it("keeps a queued bash result on the branch discarded by an empty stop", async () => {
+	it("keeps a queued bash result on the branch of a successful silent notification", async () => {
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		let returnEmptyStop = true;
 		createSession(sessionManager, undefined, () => (returnEmptyStop ? [] : ["Done"]));
 		let streaming = false;
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
-		let discardedAssistantTimestamp: number | undefined;
+		let silentAssistantTimestamp: number | undefined;
 		const unsubscribe = session.agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant" && returnEmptyStop) {
 				streaming = true;
-				discardedAssistantTimestamp = event.message.timestamp;
-				session.recordBashResult("discarded-turn-command", bashResult);
+				silentAssistantTimestamp = event.message.timestamp;
+				session.recordBashResult("silent-turn-command", bashResult);
 			} else if (event.type === "agent_end") {
 				streaming = false;
 			}
@@ -316,24 +316,21 @@ describe("AgentSession bash session ownership", () => {
 		unsubscribe();
 		expect(started).toBe(true);
 		expect(session.hasPendingBashMessages).toBe(true);
-		const discardedAssistantEntry = sessionManager
+		const silentAssistantEntry = sessionManager
 			.getEntries()
 			.find(
 				entry =>
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
-					entry.message.timestamp === discardedAssistantTimestamp,
+					entry.message.timestamp === silentAssistantTimestamp,
 			);
-		if (!discardedAssistantEntry) throw new Error("Expected discarded assistant entry");
+		if (!silentAssistantEntry) throw new Error("Expected silent assistant entry");
 
 		returnEmptyStop = false;
 		await session.prompt("flush queued bash result");
 		await session.waitForIdle();
 
-		expect(findBashEntry(sessionManager.getEntries(), "discarded-turn-command")?.parentId).toBe(
-			discardedAssistantEntry.id,
-		);
-		expect(findBashEntry(sessionManager.getBranch(), "discarded-turn-command")).toBeUndefined();
+		expect(findBashEntry(sessionManager.getBranch(), "silent-turn-command")?.parentId).toBe(silentAssistantEntry.id);
 	});
 
 	it("releases the bash owner when session transition preparation fails", async () => {

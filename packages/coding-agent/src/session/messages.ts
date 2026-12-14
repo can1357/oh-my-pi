@@ -1333,6 +1333,9 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			return converted ? [converted] : [];
 		}
 		case "assistant": {
+			// A successful silent notification is retained for history and usage, not replayed as
+			// an empty assistant frame. Keep signed reasoning and provider request controls.
+			if (m.stopReason === "stop" && m.requestControls === undefined && isEmptyAssistantStop(m)) return [];
 			// Persisted/displayed messages retain interrupted thinking. Signed or
 			// encrypted blocks replay natively; incomplete unsigned runs are
 			// stripped whether or not they were long enough for a continuity note.

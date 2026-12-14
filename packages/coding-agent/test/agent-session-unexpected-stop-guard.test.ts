@@ -2,14 +2,19 @@ import { afterAll, afterEach, describe, expect, it, type Mock, vi } from "bun:te
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AgentEndEvent, SendMessageHandler } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -53,8 +58,13 @@ const PREMATURE = "Looks like that command syntax didn't work right — let me v
 const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by finding where the flag is set.";
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
-function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJudgeTimeoutMs?: number) {
-	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
+function createHarness(
+	responses: MockHandler[],
+	mode?: Mode,
+	unexpectedStopJudgeTimeoutMs?: number,
+	extension?: { tempDir: TempDir; sessionManager: SessionManager; runner: ExtensionRunner },
+) {
+	const tempDir = extension?.tempDir ?? TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
@@ -84,7 +94,8 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 	});
 	const session: AgentSession = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(tempDir.path()),
+		sessionManager: extension?.sessionManager ?? SessionManager.inMemory(tempDir.path()),
+		extensionRunner: extension?.runner,
 		settings,
 		modelRegistry,
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
@@ -96,6 +107,60 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 	});
 	return { session, mock };
 }
+
+const notification = {
+	customType: "test.notification",
+	content: "Informational update only",
+	display: true,
+	details: { id: "notification-1" },
+};
+
+async function createNotificationHarness(responses: MockHandler[]) {
+	const tempDir = TempDir.createSync("pi-notification-stop-");
+	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const runtime = new ExtensionRuntime();
+	let send: SendMessageHandler | undefined;
+	let sent: Promise<unknown> | undefined;
+	const firstEnd = Promise.withResolvers<AgentEndEvent>();
+	const ends: AgentEndEvent[] = [];
+	const extension = await loadExtensionFromFactory(
+		pi => {
+			send = pi.sendMessage.bind(pi);
+			pi.on("agent_end", event => {
+				ends.push(event);
+				firstEnd.resolve(event);
+			});
+		},
+		tempDir.path(),
+		new EventBus(),
+		runtime,
+		"notification-test",
+	);
+	const runner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+	const harness = createHarness(responses, undefined, undefined, { tempDir, sessionManager, runner });
+	await initializeExtensions(harness.session, {
+		reportSendError: vi.fn(),
+		reportRuntimeError: vi.fn(),
+		trackExtensionSend: task => {
+			sent = task;
+		},
+	});
+	return {
+		...harness,
+		sendNotification(deliverAs: "followUp" | "nextTurn" = "followUp") {
+			if (!send) throw new Error("Extension did not load");
+			send(notification, { deliverAs, triggerTurn: true, acceptTerminalEmptyStop: true });
+			return sent;
+		},
+		firstEnd: firstEnd.promise,
+		ends,
+	};
+}
+
+const silentResponses: [string, MockResponse][] = [
+	["empty", { content: [], stopReason: "stop", usage: { output: 5 } }],
+	["signed thinking-only", { ...thinkingStop("No action needed."), usage: { output: 5 } }],
+];
 
 async function run(responses: MockResponse[], mode?: Mode, prompt = "do the thing") {
 	const harness = createHarness(responses, mode);
@@ -137,6 +202,142 @@ async function waitForCall(spy: Mock<(...args: never[]) => unknown>): Promise<vo
 }
 
 describe("AgentSession unexpected stop guard", () => {
+	it.each(silentResponses)(
+		"settles an opted-in follow-up wake with a %s response without retrying",
+		async (_shape, response) => {
+			const { session, mock, sendNotification, firstEnd, ends } = await createNotificationHarness([
+				response,
+				textStop("Later"),
+			]);
+			await sendNotification();
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(1);
+			expect((await firstEnd).completedNotifications).toMatchObject([notification]);
+			const history = session.sessionManager.buildSessionContext().messages;
+			expect(history.find(message => message.role === "custom")).toMatchObject(notification);
+			expect(history.find(message => message.role === "assistant")).toMatchObject({
+				content: response.content,
+				usage: { output: 5 },
+			});
+
+			await session.prompt("A new question");
+			await session.waitForIdle();
+			expect(mock.calls[1]?.context.messages.filter(message => message.role === "assistant")).toMatchObject(
+				response.content?.length ? [{ content: response.content }] : [],
+			);
+			expect(ends.flatMap(event => event.completedNotifications ?? [])).toMatchObject([notification]);
+		},
+	);
+
+	it.each(silentResponses)(
+		"allows a queued notification's %s stop after the human task finishes",
+		async (_shape, response) => {
+			const started = Promise.withResolvers<void>();
+			const reply = Promise.withResolvers<MockResponse>();
+			const { session, mock, sendNotification, firstEnd } = await createNotificationHarness([
+				() => {
+					started.resolve();
+					return reply.promise;
+				},
+				response,
+				textStop("Unexpected retry"),
+			]);
+			const task = session.prompt("Complete the human task");
+			await started.promise;
+			await sendNotification();
+			reply.resolve(textStop("Human task complete"));
+			await task;
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(2);
+			expect((await firstEnd).completedNotifications).toMatchObject([notification]);
+		},
+	);
+
+	it.each(["unfinished human task", "mixed follow-up batch"])("preserves recovery for a %s", async scenario => {
+		const started = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<MockResponse>();
+		const { session, mock, sendNotification, firstEnd } = await createNotificationHarness([
+			() => {
+				started.resolve();
+				return reply.promise;
+			},
+			thinkingStop("Still have work to do."),
+			textStop("Recovered answer"),
+		]);
+		session.agent.setFollowUpMode("all");
+		const task = session.prompt("Complete the human task");
+		await started.promise;
+		await sendNotification();
+		if (scenario === "mixed follow-up batch") {
+			await session.sendUserMessage("Finish this new request too", { deliverAs: "followUp" });
+			reply.resolve(textStop("First task complete"));
+		} else {
+			reply.resolve(thinkingStop("First task unfinished."));
+		}
+		await task;
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(3);
+		expect(reminderCount(session)).toBe(1);
+		expect((await firstEnd).completedNotifications).toBeUndefined();
+	});
+
+	it.each<[string, MockResponse, number]>([
+		["an orphaned tool stop", { content: [], stopReason: "toolUse" }, 2],
+		["an aborted stop", { content: [], stopReason: "aborted", errorMessage: "Interrupted by user" }, 1],
+		["a provider error", { content: [], stopReason: "error", errorMessage: "Bad request" }, 1],
+	])("does not acknowledge %s as a completed notification", async (_shape, response, calls) => {
+		const { session, mock, sendNotification, firstEnd } = await createNotificationHarness([
+			response,
+			textStop("Recovery"),
+		]);
+		await sendNotification();
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(calls);
+		expect((await firstEnd).completedNotifications).toBeUndefined();
+	});
+
+	it("does not acknowledge a notification when the session stops before the provider call", async () => {
+		const { session, mock, sendNotification, firstEnd, ends } = await createNotificationHarness([textStop("Answer")]);
+		const removeGate = session.agent.addBeforeModelCall(() => ({ stop: true }));
+		await sendNotification();
+		expect(mock.calls).toHaveLength(0);
+		removeGate();
+
+		await session.prompt("A new question");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+		expect((await firstEnd).completedNotifications).toBeUndefined();
+		expect(ends.flatMap(event => event.completedNotifications ?? [])).toEqual([]);
+	});
+
+	it("keeps the silent-stop allowance on a deferred next-turn wake", async () => {
+		const started = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<MockResponse>();
+		const { session, mock, sendNotification, firstEnd, ends } = await createNotificationHarness([
+			() => {
+				started.resolve();
+				return reply.promise;
+			},
+			thinkingStop("No action needed."),
+			textStop("Unexpected retry"),
+		]);
+		const task = session.prompt("Complete the human task");
+		await started.promise;
+		await sendNotification("nextTurn");
+		reply.resolve(textStop("Human task complete"));
+		await task;
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		await firstEnd;
+		expect(ends.flatMap(event => event.completedNotifications ?? [])).toMatchObject([notification]);
+	});
+
 	it.each<[string, Mode | undefined, MockResponse[], boolean, number, number]>([
 		["mode is none", "none", [textStop(PREMATURE)], true, 0, 1],
 		["mechanical mode delivered text", undefined, [textStop(PREMATURE)], true, 0, 1],

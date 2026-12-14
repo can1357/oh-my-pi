@@ -204,6 +204,7 @@ import type {
 	ExtensionRunner,
 	ExtensionUIContext,
 	PreparedExtension,
+	SendMessageOptions,
 	SessionBeforeBranchResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
@@ -920,6 +921,8 @@ interface LoopEnd {
 	readonly event: AgentEndEvent;
 	/** Session messages at the loop end, for the extension `agent_end`. */
 	readonly activeMessages: AgentMessage[];
+	/** Newly completed opted-in notifications, for the extension `agent_end`. */
+	readonly completedNotifications?: readonly CustomMessage[];
 	/** The model finished its turn (`agent_pause.yielded`). */
 	readonly yielded: boolean;
 	/** `agent_pause` was emitted for this loop. */
@@ -1050,6 +1053,13 @@ type AgentContinueOutcome =
  * nothing.
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
+
+type CustomMessageDeliveryOptions = SendMessageOptions & { queueChipText?: string };
+
+type NotificationOutcome = {
+	silentStop?: AssistantMessage;
+	completed?: CustomMessage[];
+};
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
@@ -5223,6 +5233,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
+	/** Opt-ins belong to live delivery objects, never to serialized conversation history. */
+	#silentStopNotifications?: WeakSet<CustomMessage>;
 	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
@@ -6240,7 +6252,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// TTSR retry work runs concurrently and clears the live flag before
 			// maintenance can emit agent_end, so preserve the state at settle entry.
 			const ttsrAbortPendingAtAgentEnd = this.#ttsr.abortPending;
-			const endLoop = (options?: LoopEndOptions) => this.#endLoop(event, activeMessages, loopEpoch, options);
+			const notifications =
+				this.#abortInProgress || eventPromptGeneration !== this.#activeAgentPromptGeneration
+					? undefined
+					: this.#notificationOutcome(settledMessages);
+			const endLoop = (options?: LoopEndOptions) =>
+				this.#endLoop(event, activeMessages, loopEpoch, options, notifications?.completed);
 			await this.#goalRuntime.onAgentEnd({ currentUsage: () => this.#goalUsage() });
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
@@ -6381,7 +6398,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
+			// The message_end payload and the loop's final assistant are separate snapshots.
+			const silentStop = fallbackAssistant !== undefined && notifications?.silentStop === fallbackAssistant;
+			if (silentStop) {
+				await this.#waitForSessionMessagePersistence(msg);
+				this.#recovery.acceptSilentStop();
+			}
+			const emptyOutputRecovery = silentStop ? undefined : await this.#recovery.handleEmptyAssistantStop(msg);
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
 				endLoop({ continuing: true });
@@ -6436,7 +6459,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			if (await this.#recovery.handleUnexpectedAssistantStop(msg)) {
+			if (!silentStop && (await this.#recovery.handleUnexpectedAssistantStop(msg))) {
 				maintenanceRoute("unexpected-stop-handled");
 				endLoop({ continuing: true });
 				return;
@@ -6614,6 +6637,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (
 				msg.stopReason === "stop" &&
+				!silentStop &&
 				emptyOutputRecovery !== "terminal" &&
 				(await this.#recovery.handlePreciseModeStop(msg))
 			) {
@@ -7168,6 +7192,61 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return undefined;
 	}
 
+	/** Associate admitted notification inputs with stops, not with their presence in historical context. */
+	#notificationOutcome(messages: readonly AgentMessage[]): NotificationOutcome | undefined {
+		const optIns = this.#silentStopNotifications;
+		if (!optIns || !messages.some(message => message.role === "custom" && optIns.has(message))) return undefined;
+		let pending: CustomMessage[] | undefined;
+		let requiresOutput = false;
+		let outcome: NotificationOutcome | undefined;
+		for (const message of messages) {
+			switch (message.role) {
+				case "custom":
+					if (optIns.delete(message)) {
+						(pending ??= []).push(message);
+						break;
+					}
+					if (!message.excludeFromContext) requiresOutput = true;
+					break;
+				case "user":
+				case "developer":
+				case "hookMessage":
+					requiresOutput = true;
+					break;
+				case "assistant": {
+					const stopType = message.stopDetails?.type;
+					if (
+						message.stopReason !== "stop" ||
+						stopType === "pause_turn" ||
+						stopType === "refusal" ||
+						stopType === "sensitive" ||
+						message.content.some(block => block.type === "toolCall")
+					) {
+						break;
+					}
+					const delivered =
+						assistantTurnDelivered(presentNarrationAsAnswer(message)) ||
+						message.content.some(block => block.type === "anthropicServerTool");
+					if (!delivered && (requiresOutput || !pending)) {
+						// A follow-up after an unfinished turn must not waive its stop guard.
+						requiresOutput = true;
+						break;
+					}
+					if (pending) {
+						outcome ??= {};
+						if (outcome.completed) outcome.completed.push(...pending);
+						else outcome.completed = pending;
+						if (!delivered) outcome.silentStop = message;
+						pending = undefined;
+					}
+					requiresOutput = false;
+					break;
+				}
+			}
+		}
+		return outcome;
+	}
+
 	/**
 	 * A model loop's `agent_end` reached its routing decision. `continuing`: the
 	 * session scheduled its own follow-up (retry, compaction continuation, reminder,
@@ -7177,20 +7256,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * MUST reach this exactly once; `#dispatchAgentEvent` calls it when maintenance
 	 * throws first.
 	 */
-	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
+	#endLoop(
+		event: AgentEndEvent,
+		activeMessages: AgentMessage[],
+		loopEpoch: number,
+		options?: LoopEndOptions,
+		completedNotifications?: readonly CustomMessage[],
+	): void {
 		this.#settledAgentEnd = event;
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
 		// extensions, notified per loop, still hear of it.
 		if (loopEpoch !== this.#runEpoch) {
-			void this.#notifyExtensionsLoopEnd(activeMessages, { awaiting: false });
+			void this.#notifyExtensionsLoopEnd(activeMessages, completedNotifications, { awaiting: false });
 			return;
 		}
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
+		const end: LoopEnd = {
+			event,
+			activeMessages,
+			completedNotifications,
+			yielded: !options?.continuing,
+			paused: false,
+		};
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
@@ -7213,7 +7304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			yielded: end.yielded,
 			awaiting,
 		}).catch(error => logger.warn("agent_pause session event emission failed", { error: String(error) }));
-		void this.#notifyExtensionsLoopEnd(end.activeMessages, { awaiting });
+		void this.#notifyExtensionsLoopEnd(end.activeMessages, end.completedNotifications, { awaiting });
 	}
 
 	/**
@@ -7221,11 +7312,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run goes on (`willContinue`, plus `awaitingAsyncWork` when only outside work resumes
 	 * it); without it the notification is the run's end.
 	 */
-	async #notifyExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
+	async #notifyExtensionsLoopEnd(
+		messages: AgentMessage[],
+		completedNotifications: readonly CustomMessage[] | undefined,
+		pause?: { awaiting: boolean },
+	): Promise<void> {
 		try {
 			await this.#extensionRunner?.emit({
 				type: "agent_end",
 				messages: [...messages],
+				...(completedNotifications ? { completedNotifications } : {}),
 				...(pause ? { willContinue: true } : {}),
 				...(pause?.awaiting ? { awaitingAsyncWork: true } : {}),
 			});
@@ -7294,7 +7390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A subscriber may queue input from `agent_end` itself (a collab guest's steer racing
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
-		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+		void this.#notifyExtensionsLoopEnd(end.activeMessages, end.paused ? undefined : end.completedNotifications);
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -11503,7 +11599,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
-			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 		},
@@ -11554,7 +11649,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
 			// Validate model
 			const model = this.model;
@@ -12922,10 +13016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
-	async #promptAgentInitiatedMessage(
-		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
-	): Promise<boolean> {
+	async #promptAgentInitiatedMessage(message: CustomMessage): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
@@ -12934,11 +13025,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let observation: TurnObservation | undefined;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
-			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
-			if (acceptTerminalEmptyStop) {
-				this.#resetPromptMaintenanceState();
-			}
-			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			if (this.#silentStopNotifications?.has(message)) this.#resetPromptMaintenanceState();
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -12963,7 +13050,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
-			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			// Release the in-flight bracket BEFORE settling owned async work,
 			// matching the idle-delivery and wake paths.
@@ -13105,12 +13191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: CustomMessageDeliveryOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
 	}
@@ -13133,12 +13214,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: CustomMessageDeliveryOptions,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -13158,14 +13234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options:
-			| {
-					triggerTurn?: boolean;
-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-					queueChipText?: string;
-					acceptTerminalEmptyStop?: boolean;
-			  }
-			| undefined,
+		options: CustomMessageDeliveryOptions | undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
@@ -13217,6 +13286,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (
+			options?.acceptTerminalEmptyStop === true &&
+			normalizedAppMessage.attribution === "agent" &&
+			!normalizedAppMessage.excludeFromContext
+		) {
+			(this.#silentStopNotifications ??= new WeakSet()).add(normalizedAppMessage);
+		}
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -13266,9 +13342,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
-				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-				});
+				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
 				return outcome.sessionClaimed;
 			}
 			this.#appendCustomMessage(normalizedAppMessage);
@@ -13308,9 +13382,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-			});
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
 			return outcome.sessionClaimed;
 		}
 
