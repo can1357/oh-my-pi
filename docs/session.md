@@ -229,10 +229,15 @@ identified by `purpose`.
 
 - `duration` / `ttft`: request wall time and time to first token, in ms.
 - `judgment`: a native judge query (TypeSafe jev and other judgment APIs).
-  `state` is the `sha256` of the canonical state, which is `states.id` in the
-  judgment answer cache (`~/.omp/cache/judgment-cache.db`): that database holds
-  the state text once and, under `oracle(state, model, name)`, each question's
-  rendered instructions, criteria, and full answer. `answers` keeps the headline
+  `state` is the `sha256` of the canonical state. The judgment answer cache
+  (`~/.omp/cache/judgment-cache.db`) stores its compressed text once under
+  `judgment_state.hash`. Each `judgment_answer` links that state to the model,
+  the rendered `judgment_question` (instructions and criteria), and its full answer.
+  The cache keeps the newest 10,000 answers per question, shared across models. Once all a state's
+  answers have aged out, the cache drops its text and billing rows; the journal keeps
+  the hash and answer summaries. Billing rows for retained states can still list
+  answer IDs that have been pruned.
+  `answers` keeps the headline
   of each answer the request produced, by question id: a noul's probability of
   yes, `[label, confidence]` for a choice, `[score, confidence]` for a score,
   `[top, bottom, left, right, confidence]` for a box. `cached` counts questions
@@ -252,7 +257,10 @@ identified by `purpose`.
   (provider-native compaction, including OpenAI `/responses/compact` and V2
   streaming), `compaction:soft` (local summary requests), `compaction:handoff`
   (the handoff document); an advisor compacting its own history journals
-  `compaction:advisor`.
+  `compaction:advisor`. A `step-summary` entry (`display.stepSummaries`) keeps
+  only the caption as `reply`, secret placeholders as the model wrote them;
+  its `parentId` is the session's newest entry once the step's messages are
+  saved, which ties the caption to that step.
 
 An on-device model call that produced output is journaled with zero usage, so
 its count and `duration` are still visible.
@@ -657,12 +665,11 @@ Ordinary completed appends update memory and local file storage synchronously on
 
 - `flush()` drains async disk/storage queues and the open writer (no `fsync`); `flushSync()` drains synchronously supported work or rewrites a non-current file. It cannot confirm queued remote publication; those backends still require awaited `flush()`/drain.
 - Atomic full rewrites use storage `writeTextAtomic` with a commit guard and expected byte-size precondition; file storage stages then renames over the target, including an EPERM-safe move-aside fallback.
-- Local appends and publication share a cross-process publish lock. A changed byte size raises `SessionWriteConflictError`; lock contention raises `SessionLockError` without publishing the staged rewrite. This is not a content-hash comparison and cannot protect against non-cooperating external writers.
-- `FileSessionStorage` holds a process-owned OS lease on each session a process writes, keyed by the session id rather than the file's path, so every process that reaches one journal (through a symlink, a hard link, or after a move) meets the same lease. The lease is `pi-utils` `tryAcquireFileLock` on `<session-owners>/<session-id>`, where `<session-owners>` is `~/.omp/run/session-owners` (XDG: `$XDG_STATE_HOME/omp/run/session-owners`), shared across profiles: on Windows a named mutex, which creates no file; on Linux an open-file-description (`F_OFD_SETLK`) lock and on macOS and other Unix a `flock`, both on a sidecar in that directory. On Linux a lease whose abstract-socket name an older omp build still binds also counts as held. Only write paths claim it, so the first process to write a session owns it; opening a session to inspect it (`omp share`, `--export`, `render`) never does. Managers in one process share the lease; it is released on close or once a switch to another session commits. A failed or refused switch, and a reload of the same session, normally keep it. Rollback releases all of the manager's claims on the outgoing session if the journal's header now names another session. A failed switch also releases those claims if the working directory cannot be restored and the session fails closed. Another process can then claim the session. The kernel drops the lease when its process exits. Processes with different home or state directories do not meet in this lease. A plain copy of a session file keeps its id, so a process writing the copy while the original's writer is live moves to a sibling; a collab guest's replica takes its own id (`parentSession` is the host's) so it never contends with the host.
+- With a daemon, local writers coordinate journal ownership by session ID and publication by path. Opening a journal to inspect it does not claim it. Closing a writer releases its claim; a lost connection releases its daemon leases. A changed byte size still raises `SessionWriteConflictError`.
+- If an older daemon lacks the session-lease protocol, the writer or `omp mv` requests a handoff to its build and uses the successor's leases. If the daemon declines or no compatible daemon is available, OMP proceeds without lock files. Concurrent appends, rewrites, moves and GC are not protected across processes in that mode.
 - A process never writes a session whose lease another live process holds: its first write moves the session to a fresh sibling `<timestamp>_<new-session-id>.jsonl` in the same directory, publishes the whole in-memory transcript there once, and continues appending incrementally. The owner's file is left untouched. Like `fork`, the sibling gets a new session id with `parentSession` pointing at the old one and keeps the provider prompt-cache key, so resume-by-id, the title index, and the picker never see two files for one id. The artifacts directory is copied in the background without overwriting files the moved session has already written; its artifact manager waits for the copy before allocating ids or resolving spills, and `flush()`/`close()` await it. `local://` and `agent://` reads that bypass the artifact manager can miss pre-move files until the copy finishes.
 - `moveTo()` refuses, before anything moves or any directory is created, to move a session another live process writes or to replace a destination file whose session (by its header id) another live process writes.
-- Another program can check ownership without claiming: `isSessionLeaseHeld(sessionId)`, `omp session lease --json -- <id>...` (`{"held": [...], "unknown": [...]}`), and RPC `get_session_lease` observe the lease without taking it (an `F_OFD_GETLK` query plus a connect probe of the older abstract-socket name on Linux, `F_GETLK` on other Unix, a `\BaseNamedObjects` directory listing on Windows), so they never make a concurrent claim fork the session.
-- Under `bun test`, the lease directory is `<os temp>/omp-test-session-owners-<uid>` instead of the real state directory. It is exported as `PI_TEST_SESSION_OWNERS_DIR` when `session-storage` loads; a test that spawns an omp process which writes sessions must pass `env: process.env` (Bun's default is the launch environment), or run under `ci-test-ts`, whose children inherit `PI_TEST_RUNTIME=1` and derive the same directory.
+- `isSessionLeaseHeld(sessionId)`, `omp session lease --json -- <id>...` (`{"held": [...], "unknown": [...]}`), and RPC `get_session_lease` observe ownership without taking a claim. Cross-process ownership tests run against a private daemon.
 - On the file and memory backends, a `SessionWriteConflictError` on durable bytes during a full rewrite means a writer without the lease (an older omp, an external tool) changed the file. The manager reads it back, keeps the entries it lacks as a side branch (the active leaf stays its own), and retries against the size it read, up to three times per rewrite. If that writer changes the file inside every retry, the session leaves the file to it and moves to a sibling (`reason: "contested"`) rather than re-serializing the transcript on every later write. A deleted file is recreated; a file that no longer reads as this session is left untouched and the session moves to a sibling. Indexed backends keep reporting the conflict, since there it can be the manager racing its own unconfirmed publish.
 - `appendEntriesAtomically()` groups a synchronous callback's appends into one atomic publication. Failure rolls back staged entries and repairs retained concurrent work.
 - Rewrites serve renames, entry rewrites, migrations/sanitization, move/fork, and recovery. Session-title changes normally update the fixed-width title slot and append a `title_change` audit entry instead of rewriting the body.

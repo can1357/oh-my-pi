@@ -12,6 +12,14 @@ export function isWaitingPollDetails(details: unknown): boolean {
 	return d.jobs.every(job => job?.status === "running");
 }
 
+/**
+ * A wait result whose card stays open for what follows: a waiting poll ({@link isWaitingPollDetails}),
+ * or a wait cut short by news that lands next, such as the job output that woke it.
+ */
+export function isOpenWaitDetails(details: unknown): boolean {
+	return isWaitingPollDetails(details) || (details as CoordinationDetails | undefined)?.interrupted === true;
+}
+
 /** Coordination details retained by wait and background job operations. */
 export type CoordinationOp = "send" | "wait" | "cancel";
 
@@ -21,6 +29,8 @@ export interface JobSnapshot {
 	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
+	/** The shell step executing when sampled, or the final step of a settled command. */
+	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
 	durationMs: number;

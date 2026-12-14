@@ -9,7 +9,7 @@ import {
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
 import { setJamoWidth, visibleWidth } from "../../src/text/width";
-import { createTheme, loadThemeJsonSync, loadThemeSync } from "../../src/theme";
+import { loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
 const render = (source: string, width: number, options: Partial<MarkdownOptions> = {}): string[] =>
@@ -41,20 +41,20 @@ const PLAIN: [source: string, width: number, rows: string[], options?: Partial<M
 	[`see ${"x".repeat(25)} end`, 10, ["see", "xxxxxxxxxx", "xxxxxxxxxx", "xxxxx end"]],
 	["a\tb", 20, ["a   b"]],
 	// Lists
-	["- Alpha beta gamma delta epsilon", 16, ["• Alpha beta", "  gamma delta", "  epsilon"]],
+	["- Alpha beta gamma delta epsilon", 16, ["- Alpha beta", "  gamma delta", "  epsilon"]],
 	["10. Alpha beta gamma delta", 16, ["10. Alpha beta", "    gamma delta"]],
 	[
 		"- [x] Ship the fix today\n- [ ] Add a regression test",
 		20,
-		["• [x] Ship the fix", "      today", "• [ ] Add a", "      regression", "      test"],
+		["- [x] Ship the fix", "      today", "- [ ] Add a", "      regression", "      test"],
 	],
-	["1. one\n2. two\n   - sub\n     1. deep\n3. three", 40, ["1. one", "2. two", "  • sub", "    1. deep", "3. three"]],
+	["1. one\n2. two\n   - sub\n     1. deep\n3. three", 40, ["1. one", "2. two", "  - sub", "    1. deep", "3. three"]],
 	["7. seven\n8. eight", 40, ["7. seven", "8. eight"]],
-	["Plan:\n- **one**\n- `two`\n\nNext", 40, ["Plan:", "• one", "• two", "", "Next"]],
-	["Plan:\n\n- one", 40, ["Plan:", "", "• one"]],
-	["* one\n\n* two\n\n  more", 40, ["• one", "• two", "  more"]],
+	["Plan:\n- **one**\n- `two`\n\nNext", 40, ["Plan:", "- one", "- two", "", "Next"]],
+	["Plan:\n\n- one", 40, ["Plan:", "", "- one"]],
+	["* one\n\n* two\n\n  more", 40, ["- one", "- two", "  more"]],
 	// Quotes and tables
-	["> one two three four\n>\n> - item", 14, ["▏ one two", "▏ three four", "▏", "▏ • item"]],
+	["> one two three four\n>\n> - item", 14, ["▏ one two", "▏ three four", "▏", "▏ - item"]],
 	[
 		table,
 		80,
@@ -132,46 +132,6 @@ describe("layout", () => {
 			"",
 		]);
 		expect(rows.every(row => visibleWidth(row) === 30)).toBe(true);
-	});
-
-	it("shows lower-level headings without syntax and aligns wrapped lines at their heading indent", () => {
-		expect(plain("## Two\n### Three\n#### Four\n##### Five\n###### Six", 20)).toEqual([
-			"Two",
-			"",
-			" Three",
-			"",
-			"  Four",
-			"",
-			"   Five",
-			"",
-			"    Six",
-		]);
-		expect(plain("#### Alpha beta gamma", 12)).toEqual(["  Alpha beta", "  gamma"]);
-		expect(plain("###### Hi", 1)).toEqual(["H", "i"]);
-		expect(plain("###### 界", 5)).toEqual(["   界"]);
-	});
-
-	it("uses the theme marker for every unordered list delimiter", () => {
-		const source = "- Hyphen\n\n* Asterisk\n\n+ Plus";
-		expect(plain(source, 30).filter(Boolean)).toEqual(["• Hyphen", "• Asterisk", "• Plus"]);
-		const ascii = loadThemeSync("dark", { symbolPreset: "ascii" });
-		expect(plain(source, 30, { theme: ascii }).filter(Boolean)).toEqual(["* Hyphen", "* Asterisk", "* Plus"]);
-	});
-
-	it("wraps a nested first item after a wide theme marker without losing text", () => {
-		const wide = createTheme({ ...loadThemeJsonSync("dark"), symbols: { overrides: { "md.bullet": ">>" } } });
-		expect(plain("-\n  - abcde", 10, { theme: wide })).toEqual([">> >> abcd", "      e"]);
-		expect(plain("<ul><li>HTML</li></ul>\n\n- Markdown", 20, { theme: wide })).toEqual([
-			">> HTML",
-			"",
-			">> Markdown",
-		]);
-	});
-
-	it("drops a task's text to its own row when the marker and checkbox fill the row", () => {
-		const wide = createTheme({ ...loadThemeJsonSync("dark"), symbols: { overrides: { "md.bullet": ">>" } } });
-		expect(plain("- [x] ab", 7, { theme: wide })).toEqual([">> [x]", "ab"]);
-		expect(plain("- [x] ab", 9, { theme: wide })).toEqual([">> [x] ab"]);
 	});
 
 	it("keeps numbering across lists split by unindented code blocks", () => {

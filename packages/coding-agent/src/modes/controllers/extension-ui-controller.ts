@@ -15,6 +15,7 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -35,6 +36,7 @@ import type {
 	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUISearchSource,
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
@@ -89,6 +91,7 @@ import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/ap
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
@@ -260,6 +263,7 @@ export class ExtensionUiController {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
+			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
@@ -433,7 +437,7 @@ export class ExtensionUiController {
 			reload: async () => {
 				await session.reload();
 				await this.#reloadTranscript();
-				this.ctx.showStatus("Reloaded session");
+				this.ctx.showStatus("Reloaded session", feedback.state);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -459,7 +463,7 @@ export class ExtensionUiController {
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
+				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
@@ -471,7 +475,7 @@ export class ExtensionUiController {
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}
-				this.ctx.showStatus("Navigated to selected point");
+				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
@@ -704,12 +708,15 @@ export class ExtensionUiController {
 								}),
 							)),
 					);
+					// The dialog holds focus, so the draft's terminal caret follows the dialog's focus.
+					const releaseCaretFocus = node ? composer.lendCaretFocus(node) : () => {};
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
+						releaseCaretFocus();
 						releaseComposerOwner();
 						slot.clear();
 						this.#focusComposer();
@@ -1536,6 +1543,34 @@ export class ExtensionUiController {
 						onRight: thenCancel("onRight"),
 						maxVisible,
 						slider: extra?.slider,
+					}),
+				focusKind("picker", "list"),
+			);
+			return () => this.hideHookSelector();
+		});
+	}
+
+	/**
+	 * Show a selector over options `source` fetches as the user types. Local only: a collab guest
+	 * cannot drive a live search, so it is not offered to one.
+	 */
+	showSearchSelector<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined> {
+		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
+			this.ctx.hookSelector = this.#showEditorAreaDialog(
+				() =>
+					SearchSelector({
+						title,
+						source,
+						onSelect: value => settle(value),
+						onCancel: () => settle(undefined),
+						maxVisible,
+						helpText: dialogOptions?.helpText,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
 			);

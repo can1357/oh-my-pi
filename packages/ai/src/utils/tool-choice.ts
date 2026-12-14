@@ -1,7 +1,16 @@
 /**
  * Utility functions for mapping unified ToolChoice to provider-specific formats.
  */
-import type { ToolChoice } from "../types";
+import type { Model, ToolChoice } from "../types";
+
+/** Whether the model's wire policy allows a forced tool choice rather than dropping or downgrading it. */
+export function allowsForcedToolChoice({ compat }: Model): boolean {
+	if (!compat) return true;
+	return (
+		(!("supportsToolChoice" in compat) || compat.supportsToolChoice !== false) &&
+		(!("supportsForcedToolChoice" in compat) || compat.supportsForcedToolChoice !== false)
+	);
+}
 
 /** OpenAI Completions API tool choice format */
 export type OpenAICompletionsToolChoice =

@@ -1,0 +1,412 @@
+/**
+ * Audio attachment probing, validation, and preparation for native audio models.
+ *
+ * OpenAI Responses API (`gpt-6.3-astra`) accepts inline `input_audio` data URLs up to
+ * 20 minutes and 50 MiB (including the data URL prefix and base64 payload) in WAV, MP3,
+ * M4A, WebM, Ogg, or raw PCM. Native formats within those limits ship verbatim without
+ * requiring ffmpeg; other formats (FLAC, AAC, AIFF, Opus, WMA) or oversized uncompressed
+ * WAV files transcode to M4A via system ffmpeg.
+ */
+import * as path from "node:path";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
+import {
+	findMediaBinary,
+	formatByteSize,
+	formatDurationLong,
+	runFfmpeg,
+	VideoError,
+	waitForMediaProcess,
+} from "./video";
+
+/** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
+export const MAX_AUDIO_DURATION_SEC = 20 * 60;
+/** Maximum inline `audio_url` data URL length accepted by the OpenAI Responses API (50 MiB). */
+export const MAX_INLINE_AUDIO_DATA_URL_BYTES = 50 * 1024 * 1024;
+/** Number of normalized amplitude bins extracted for audio attachment waveforms. */
+export const AUDIO_WAVEFORM_BINS = 32;
+/** Static waveform silhouette used when an audio file's peaks cannot be decoded locally. */
+export const FALLBACK_AUDIO_WAVEFORM: readonly number[] = [
+	0.18, 0.34, 0.56, 0.42, 0.78, 0.94, 0.62, 0.38, 0.72, 0.88, 0.54, 0.32, 0.64, 0.48, 0.28, 0.16,
+];
+
+/** Stream-level facts surfaced in audio attachment metadata text and hovercards. */
+export interface AudioMetadata {
+	readonly durationSec: number | undefined;
+	readonly audioCodec: string | undefined;
+	readonly sampleRate: number | undefined;
+	readonly channels: number | undefined;
+	readonly bitrate: number | undefined;
+	readonly formatName: string | undefined;
+}
+
+/** Raised when an audio file cannot be probed, transcoded, or exceeds inline media limits. */
+export class AudioError extends Error {}
+
+interface FfprobeAudioStream {
+	codec_type?: string;
+	codec_name?: string;
+	sample_rate?: string;
+	channels?: number;
+	bit_rate?: string;
+	duration?: string;
+}
+
+interface FfprobeAudioFormat {
+	duration?: string;
+	format_name?: string;
+	bit_rate?: string;
+}
+
+const EMPTY_AUDIO_METADATA: AudioMetadata = {
+	durationSec: undefined,
+	audioCodec: undefined,
+	sampleRate: undefined,
+	channels: undefined,
+	bitrate: undefined,
+	formatName: undefined,
+};
+
+/** Exact UTF-8 length of `data:<mime>;base64,<base64>` for a payload of `byteLength` raw bytes. */
+export function inlineDataUrlLength(mimeType: string, byteLength: number): number {
+	return `data:${mimeType};base64,`.length + 4 * Math.ceil(byteLength / 3);
+}
+
+/**
+ * Probe audio container metadata with ffprobe. Returns empty metadata when ffprobe is
+ * unavailable so native formats (`.mp3`, `.wav`, `.m4a`, `.ogg`) still attach without ffmpeg.
+ */
+export async function probeAudio(absolutePath: string, signal?: AbortSignal): Promise<AudioMetadata> {
+	const ffprobe = findMediaBinary("ffprobe");
+	if (!ffprobe) return EMPTY_AUDIO_METADATA;
+	if (signal?.aborted) throw new AudioError("Audio operation aborted.");
+	const child = Bun.spawn(
+		[
+			ffprobe,
+			"-v",
+			"error",
+			"-show_entries",
+			"format=duration,format_name,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate,duration",
+			"-of",
+			"json",
+			absolutePath,
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	);
+	let stdout: string;
+	let stderr: string;
+	let exitCode: number;
+	try {
+		[stdout, stderr, exitCode] = await waitForMediaProcess(child, signal);
+	} catch (error) {
+		if (error instanceof VideoError) throw new AudioError(error.message);
+		throw error;
+	}
+	if (exitCode !== 0) {
+		throw new AudioError(
+			`Could not probe audio '${path.basename(absolutePath)}': ${stderr.trim().slice(-300) || `ffprobe exited ${exitCode}`}`,
+		);
+	}
+	let parsed: { streams?: FfprobeAudioStream[]; format?: FfprobeAudioFormat };
+	try {
+		parsed = JSON.parse(stdout);
+	} catch {
+		return EMPTY_AUDIO_METADATA;
+	}
+	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
+	const rawDuration = parsed.format?.duration ?? audio?.duration;
+	const duration = rawDuration === undefined ? undefined : Number.parseFloat(rawDuration);
+	const sampleRate = audio?.sample_rate === undefined ? undefined : Number.parseInt(audio.sample_rate, 10);
+	const rawBitrate = audio?.bit_rate ?? parsed.format?.bit_rate;
+	const bitrate = rawBitrate === undefined ? undefined : Number.parseInt(rawBitrate, 10);
+	return {
+		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+		audioCodec: audio?.codec_name,
+		sampleRate: sampleRate !== undefined && Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : undefined,
+		channels: audio?.channels && audio.channels > 0 ? audio.channels : undefined,
+		bitrate: bitrate !== undefined && Number.isFinite(bitrate) && bitrate > 0 ? bitrate : undefined,
+		formatName: parsed.format?.format_name,
+	};
+}
+
+/** One-line text details for an audio file: name, MIME, duration, codec, sample rate, channels, size. */
+export function formatAudioDetails(
+	displayPath: string,
+	meta: AudioMetadata,
+	fileSize: number,
+	mimeType: string | undefined,
+): string {
+	const parts: string[] = [];
+	if (mimeType) parts.push(mimeType);
+	if (meta.durationSec !== undefined) parts.push(formatDurationLong(meta.durationSec));
+	if (meta.audioCodec) parts.push(meta.audioCodec);
+	if (meta.sampleRate !== undefined) {
+		const khz =
+			meta.sampleRate >= 1000 ? `${Number((meta.sampleRate / 1000).toFixed(1))} kHz` : `${meta.sampleRate} Hz`;
+		parts.push(khz);
+	}
+	if (meta.channels !== undefined) {
+		parts.push(meta.channels === 1 ? "mono" : meta.channels === 2 ? "stereo" : `${meta.channels}ch`);
+	}
+	parts.push(formatByteSize(fileSize));
+	return `${displayPath} (${parts.join(", ")})`;
+}
+
+/** Short duration badge for audio chips and hovercards (`3m 24s`, `42s`). */
+export function formatAudioDuration(seconds: number | undefined): string | undefined {
+	if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return undefined;
+	return formatDurationLong(seconds);
+}
+
+export interface PreparedAudioResult {
+	readonly audio: AudioContent;
+	readonly meta: AudioMetadata;
+	readonly transcoded: boolean;
+	/** Normalized 0–1 amplitude peaks for UI waveform rendering, when decodable. */
+	readonly waveform?: number[];
+}
+
+/** Bucket signed 16-bit PCM samples into `bins` normalized 0–1 amplitude bars. */
+function computeWaveformPeaksFromPcm16(samples: Int16Array, stride: number, bins: number): number[] | undefined {
+	const frames = Math.floor(samples.length / stride);
+	if (frames === 0 || bins <= 0) return undefined;
+	const raw = new Float64Array(bins);
+	let globalMax = 0;
+	for (let b = 0; b < bins; b++) {
+		const start = Math.floor((b * frames) / bins);
+		const end = Math.max(start + 1, Math.floor(((b + 1) * frames) / bins));
+		let sumSq = 0;
+		let peak = 0;
+		let count = 0;
+		for (let f = start; f < end && f < frames; f++) {
+			let mono = 0;
+			const base = f * stride;
+			for (let ch = 0; ch < stride; ch++) {
+				mono += samples[base + ch]! / 32768;
+			}
+			const abs = Math.abs(mono / stride);
+			sumSq += abs * abs;
+			if (abs > peak) peak = abs;
+			count++;
+		}
+		if (count === 0) continue;
+		const rms = Math.sqrt(sumSq / count);
+		const level = 0.65 * rms + 0.35 * peak;
+		raw[b] = level;
+		if (level > globalMax) globalMax = level;
+	}
+	if (globalMax <= 1e-6) return Array.from({ length: bins }, () => 0);
+	const out: number[] = [];
+	for (let b = 0; b < bins; b++) {
+		const norm = raw[b]! / globalMax;
+		const shaped = norm > 0 ? Math.min(1, Math.pow(norm, 0.72)) : 0;
+		out.push(Math.round(shaped * 100) / 100);
+	}
+	return out;
+}
+
+/** Fast in-process PCM16 WAV peak extraction without spawning ffmpeg. */
+function extractWavPcm16Waveform(bytes: Uint8Array, bins: number): number[] | undefined {
+	if (bytes.byteLength < 44) return undefined;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (
+		view.getUint32(0, false) !== 0x52494646 || // "RIFF"
+		view.getUint32(8, false) !== 0x57415645 // "WAVE"
+	) {
+		return undefined;
+	}
+	let offset = 12;
+	let audioFormat = 0;
+	let channels = 0;
+	let bitsPerSample = 0;
+	let dataOffset = -1;
+	let dataSize = 0;
+	while (offset + 8 <= bytes.byteLength) {
+		const chunkId = view.getUint32(offset, false);
+		const chunkSize = view.getUint32(offset + 4, true);
+		const payloadStart = offset + 8;
+		if (chunkId === 0x666d7420 && chunkSize >= 16 && payloadStart + 16 <= bytes.byteLength) {
+			audioFormat = view.getUint16(payloadStart, true);
+			channels = view.getUint16(payloadStart + 2, true);
+			bitsPerSample = view.getUint16(payloadStart + 14, true);
+		} else if (chunkId === 0x64617461) {
+			dataOffset = payloadStart;
+			dataSize = Math.min(chunkSize, bytes.byteLength - payloadStart);
+			break;
+		}
+		offset = payloadStart + chunkSize + (chunkSize & 1);
+	}
+	if (audioFormat !== 1 || bitsPerSample !== 16 || channels < 1 || dataOffset < 0 || dataSize < 2) {
+		return undefined;
+	}
+	const sampleCount = Math.floor(dataSize / 2);
+	const samples = new Int16Array(sampleCount);
+	for (let i = 0; i < sampleCount; i++) {
+		samples[i] = view.getInt16(dataOffset + i * 2, true);
+	}
+	return computeWaveformPeaksFromPcm16(samples, channels, bins);
+}
+
+/**
+ * Extract normalized 0–1 amplitude peaks for UI waveform rendering.
+ * Decodes PCM16 WAV directly in JS and falls back to a lightweight mono 1 kHz ffmpeg decode
+ * for compressed formats (MP3, M4A, OGG, WebM, FLAC). Returns `undefined` when unavailable.
+ */
+export async function extractAudioWaveform(
+	absolutePath: string,
+	bins = AUDIO_WAVEFORM_BINS,
+	signal?: AbortSignal,
+	prefetchedBytes?: Uint8Array,
+): Promise<number[] | undefined> {
+	if (prefetchedBytes) {
+		const wav = extractWavPcm16Waveform(prefetchedBytes, bins);
+		if (wav) return wav;
+	}
+	const ffmpeg = findMediaBinary("ffmpeg");
+	if (!ffmpeg || signal?.aborted) return undefined;
+	try {
+		const proc = Bun.spawn(
+			[ffmpeg, "-v", "error", "-i", absolutePath, "-vn", "-ac", "1", "-ar", "1000", "-f", "s16le", "pipe:1"],
+			{ stdout: "pipe", stderr: "ignore" },
+		);
+		const onAbort = () => {
+			try {
+				proc.kill();
+			} catch {}
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			const [pcmBuf, exitCode] = await Promise.all([new Response(proc.stdout).arrayBuffer(), proc.exited]);
+			if (exitCode !== 0 || pcmBuf.byteLength < 2) return undefined;
+			const sampleCount = Math.floor(pcmBuf.byteLength / 2);
+			const view = new DataView(pcmBuf);
+			const samples = new Int16Array(sampleCount);
+			for (let i = 0; i < sampleCount; i++) samples[i] = view.getInt16(i * 2, true);
+			return computeWaveformPeaksFromPcm16(samples, 1, bins);
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Prepare a local audio file as an inline `AudioContent` block ready for Responses API input.
+ * Validates the 20-minute duration cap and 50 MiB inline data URL cap, transcoding non-native
+ * formats or oversized uncompressed files to mono AAC M4A via ffmpeg when needed.
+ */
+export async function prepareAudioContent(
+	absolutePath: string,
+	options?: {
+		signal?: AbortSignal;
+		/** Durable source path (`local://` URL or original path) attached to `AudioContent.sourcePath`. */
+		sourcePath?: string;
+		/** Pre-probed metadata to avoid spawning ffprobe twice. */
+		meta?: AudioMetadata;
+		/** Override detected MIME (e.g. `audio/webm` for audio-only `.webm` files). */
+		mimeType?: string;
+	},
+): Promise<PreparedAudioResult> {
+	const signal = options?.signal;
+	const meta = options?.meta ?? (await probeAudio(absolutePath, signal));
+	if (meta.durationSec !== undefined && meta.durationSec > MAX_AUDIO_DURATION_SEC) {
+		throw new AudioError(
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(meta.durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit.`,
+		);
+	}
+
+	const detectedMime = options?.mimeType ?? audioMimeForPath(absolutePath);
+	const file = Bun.file(absolutePath);
+	const byteSize = file.size;
+	if (byteSize === 0) {
+		throw new AudioError(`Audio file '${path.basename(absolutePath)}' is empty.`);
+	}
+
+	const nativeOk =
+		detectedMime !== undefined &&
+		isNativeResponsesAudioMime(detectedMime) &&
+		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
+
+	if (nativeOk) {
+		const bytes = Buffer.from(await file.arrayBuffer());
+		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
+		return {
+			audio: {
+				type: "audio",
+				data: bytes.toBase64(),
+				mimeType: detectedMime,
+				...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+				...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
+			},
+			meta,
+			transcoded: false,
+			...(waveform ? { waveform } : {}),
+		};
+	}
+
+	if (!findMediaBinary("ffmpeg")) {
+		if (!isNativeResponsesAudioMime(detectedMime)) {
+			throw new AudioError(
+				`Audio format '${path.extname(absolutePath) || detectedMime || "unknown"}' requires ffmpeg to transcode (install ffmpeg, or convert to .mp3, .wav, .m4a, or .ogg).`,
+			);
+		}
+		throw new AudioError(
+			`Audio '${path.basename(absolutePath)}' (${formatByteSize(byteSize)}) exceeds the 50 MiB inline limit and ffmpeg is not installed to compress it.`,
+		);
+	}
+
+	const tmp = TempDir.createSync("@pi-audio-transcode-");
+	try {
+		const outPath = path.join(tmp.path(), "audio.m4a");
+		try {
+			await runFfmpeg(
+				[
+					"-y",
+					"-i",
+					absolutePath,
+					"-vn",
+					"-ac",
+					"1",
+					"-c:a",
+					"aac",
+					"-b:a",
+					"96k",
+					"-movflags",
+					"+faststart",
+					outPath,
+				],
+				signal,
+			);
+		} catch (error) {
+			if (error instanceof VideoError) throw new AudioError(error.message);
+			throw error;
+		}
+		const transcodedBytes = Buffer.from(await Bun.file(outPath).arrayBuffer());
+		if (transcodedBytes.byteLength === 0) {
+			throw new AudioError(`Audio '${path.basename(absolutePath)}' produced no decodable audio stream.`);
+		}
+		const targetMime = "audio/mp4";
+		if (inlineDataUrlLength(targetMime, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
+			throw new AudioError(
+				`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
+			);
+		}
+		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
+		return {
+			audio: {
+				type: "audio",
+				data: transcodedBytes.toBase64(),
+				mimeType: targetMime,
+				...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+				...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
+			},
+			meta,
+			transcoded: true,
+			...(waveform ? { waveform } : {}),
+		};
+	} finally {
+		tmp.removeSync();
+	}
+}

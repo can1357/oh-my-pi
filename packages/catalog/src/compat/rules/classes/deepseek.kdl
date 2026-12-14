@@ -144,7 +144,10 @@ class "deepseek" {
 	// current multimodal Flash (api-docs.deepseek.com/guides/vision; the
 	// response reports `model: deepseek-flash`), so neither may inherit the
 	// V4.0 text-only strip. Hosts that still run V4.0 weights or the preview
-	// keep their fallback.
+	// keep their fallback. Live rows already reach this through the V4.1
+	// revision block (taxonomy/deepseek.kdl); bundled rows keep their baked
+	// V4.0 identity until models.json is regenerated, so this repeats it until
+	// then.
 	on "deepseek" {
 		models "deepseek-v4-flash" "deepseek-v4-flash-vision-exp" {
 			strip-image-input #false

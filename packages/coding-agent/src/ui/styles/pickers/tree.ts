@@ -28,7 +28,7 @@ import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { keyLabel } from "../../keys/hints";
 import { bindingGlyph, keyLabels } from "../panels/common";
 import type { SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
-import { graphRow } from "./fork-graph";
+import { graphRow, termLaneWindow } from "./fork-graph";
 
 /** One visible entry. */
 export type TreeLookRow = {
@@ -155,6 +155,16 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		for (let i = start; i < end; i++)
 			if (!term.entries[i]!.graph) deepest = Math.max(deepest, term.entries[i]!.depth);
 		const windowOffset = Math.max(0, deepest - maxLevels);
+		// Branches rows keep the same content budget: past it, the graph shows the lanes around the selected row's
+		// node, those off either side behind a `…` column.
+		let lanes = 0;
+		for (let i = start; i < end; i++) lanes = Math.max(lanes, term.entries[i]!.graph?.cells.length ?? 0);
+		const focus = term.entries[selectedIndex]?.graph?.cells.indexOf("node") ?? 0;
+		const lanesWindow = termLaneWindow(
+			lanes,
+			Math.max(0, focus),
+			rowWidth - 2 - Math.max(TREE_MIN_CONTENT, Math.floor(inner / 2)),
+		);
 		for (let i = start; i < end; i++) {
 			const row = term.entries[i]!;
 			const selected = row.id === props.selected;
@@ -170,7 +180,8 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			text = marks + (selected ? theme.style("strong", text) : text);
 			const lead = selected ? theme.style("accent", "› ") : "  ";
 			let line: string;
-			if (row.graph) line = `${lead}${graphRow(theme, row.graph.cells, row.active, row.graph.split)}${text}`;
+			if (row.graph)
+				line = `${lead}${graphRow(theme, row.graph.cells, row.active, row.graph.split, lanesWindow)}${text}`;
 			else {
 				let prefix = guide(theme, row);
 				const hidden = Math.min(windowOffset, row.depth) * 3;

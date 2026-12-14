@@ -34,16 +34,18 @@ irm https://omp.sh/install.ps1 | iex
 
 The installer places `omp` in `~/.local/bin/omp` on macOS and Linux (or `%LOCALAPPDATA%\omp\omp.exe` on Windows and adds it to your user `PATH`). Set `PI_INSTALL_DIR` to install into a different directory.
 
-To pin a specific release tag:
+The installer only installs a release whose build manifest is signed by Stencil's release key, and checks the binary against it; on macOS and Linux that check needs `openssl`.
+
+To pin a specific release tag (19.4.11 or later: earlier releases have no signed manifest):
 
 ```sh
 # macOS / Linux
-curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.0
+curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
 ```
 
 ```powershell
 # Windows (PowerShell)
-& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary -Ref v19.4.0
+& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary -Ref v19.4.11
 ```
 
 To install from source via Bun instead (installing Bun if needed, and allowing branch or commit refs):

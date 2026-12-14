@@ -629,11 +629,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
-		// Coordination writes and replies touch no files, so neither file gate applies to them.
+		// Coordination writes touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
-			policy?.scope === "coordination" ||
-			policy?.scope === "reply" ||
-			(target !== undefined && policy?.cancels?.(target.url) === true);
+			policy?.scope === "coordination" || (target !== undefined && policy?.cancels?.(target.url) === true);
 		const emitWriteProgress = (byteLength: number, displayPath: string, resolvedPath?: string) =>
 			onUpdate?.({
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],

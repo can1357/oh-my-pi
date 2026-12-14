@@ -1,4 +1,5 @@
-import { directoryExists } from "@oh-my-pi/pi-utils";
+import { directoryExists, normalizePathForComparison } from "@oh-my-pi/pi-utils";
+import type * as AgyStore from "./agy-session-store";
 import type * as ClaudeStore from "./claude-session-store";
 import type * as CodexStore from "./codex-session-store";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./foreign-session-store";
@@ -11,42 +12,76 @@ export function createForeignSessionStore(source: ForeignSessionSource): Foreign
 		const { ClaudeSessionStore } = require("./claude-session-store") as typeof ClaudeStore;
 		return new ClaudeSessionStore();
 	}
+	if (source === "agy") {
+		const { AgySessionStore } = require("./agy-session-store") as typeof AgyStore;
+		return new AgySessionStore();
+	}
 	const { CodexSessionStore } = require("./codex-session-store") as typeof CodexStore;
 	return new CodexSessionStore();
 }
 
+const FOREIGN_SOURCE_NAMES: Record<ForeignSessionSource, string> = {
+	claude: "Claude",
+	codex: "Codex",
+	agy: "Antigravity",
+};
+
 /** Display name for a supported foreign session source. */
 export function foreignSessionSourceName(source: ForeignSessionSource): string {
-	return source === "claude" ? "Claude" : "Codex";
+	return FOREIGN_SOURCE_NAMES[source];
 }
 
-/** Convert lightweight foreign metadata for the existing session picker. */
-export function foreignSessionInfoToSessionInfo(info: ForeignSessionInfo): SessionInfo {
-	const firstMessage = info.firstMessage ?? "(no messages)";
-	return {
-		path: info.path,
-		id: info.id,
-		cwd: info.cwd,
-		title: info.title,
-		created: info.created,
-		modified: info.modified,
-		messageCount: info.messageCount ?? 0,
-		size: 0,
-		firstMessage,
-		allMessagesText: firstMessage,
-	};
+/** The session picker's two scopes over foreign sessions, as `omp --resume` has them over its own. */
+export interface ForeignSessionListings {
+	/** Sessions recorded in the launch directory: the picker opens on these. */
+	readonly folder: SessionInfo[];
+	/** Every session, behind Tab. */
+	readonly all: SessionInfo[];
+}
+
+/** Foreign sessions as picker rows, split by whether each was recorded in `cwd`. */
+export function foreignSessionListings(sessions: readonly ForeignSessionInfo[], cwd: string): ForeignSessionListings {
+	const here = normalizePathForComparison(cwd);
+	// Sessions share a handful of directories; resolve each once.
+	const inFolder = new Map<string, boolean>();
+	const folder: SessionInfo[] = [];
+	const all: SessionInfo[] = [];
+	for (const info of sessions) {
+		const firstMessage = info.firstMessage ?? "(no messages)";
+		const row: SessionInfo = {
+			path: info.path,
+			id: info.id,
+			cwd: info.cwd,
+			title: info.title,
+			created: info.created,
+			modified: info.modified,
+			messageCount: info.messageCount ?? 0,
+			size: 0,
+			firstMessage,
+			allMessagesText: firstMessage,
+		};
+		all.push(row);
+		let local = inFolder.get(info.cwd);
+		if (local === undefined) {
+			local = normalizePathForComparison(info.cwd) === here;
+			inFolder.set(info.cwd, local);
+		}
+		if (local) folder.push(row);
+	}
+	return { folder, all };
 }
 
 /** Record where a conversation came from before saving the copy. */
 export function recordForeignSessionImport(
 	manager: SessionManager,
-	info: Pick<ForeignSessionInfo, "source" | "id" | "path"> & { cwd?: string },
+	info: Pick<ForeignSessionInfo, "source" | "id" | "path" | "forkedFrom"> & { cwd?: string },
 ): void {
 	manager.appendCustomEntry("foreign_session_import", {
 		source: info.source,
 		sourceId: info.id,
 		sourcePath: info.path,
 		...(info.cwd === undefined ? {} : { sourceCwd: info.cwd }),
+		...(info.forkedFrom ? { sourceForkedFrom: info.forkedFrom } : {}),
 	});
 }
 
