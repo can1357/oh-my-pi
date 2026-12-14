@@ -45,6 +45,7 @@
 			"kitty-vt-wasm": "^0.2.0",
 			"lint-staged": "^17.6.2",
 			"lucide-react": "^1.79.0",
+			"music-metadata": "^13.6.0",
 			"onnxruntime-node": "1.21.0",
 			"oxfmt": "^0.80.0",
 			"oxlint": "^1.95.0",

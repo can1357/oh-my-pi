@@ -3,22 +3,17 @@
  *
  * OpenAI Responses API (`gpt-6.3-astra`) accepts inline `input_audio` data URLs up to
  * 20 minutes and 50 MiB (including the data URL prefix and base64 payload) in WAV, MP3,
- * M4A, WebM, Ogg, or raw PCM. Native formats within those limits ship verbatim without
- * requiring ffmpeg; other formats (FLAC, AAC, AIFF, Opus, WMA) or oversized uncompressed
- * WAV files transcode to M4A via system ffmpeg.
+ * M4A, WebM, Ogg, or raw PCM. Metadata is read in-process, so the duration limit holds
+ * without ffmpeg. Native formats within those limits ship verbatim without requiring ffmpeg;
+ * other formats (FLAC, AAC, AIFF, WMA) or oversized uncompressed WAV files transcode to M4A
+ * via system ffmpeg.
  */
 import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { type IAudioMetadata, type IFormat, parseFile } from "music-metadata";
 import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
-import {
-	findMediaBinary,
-	formatByteSize,
-	formatDurationLong,
-	runFfmpeg,
-	VideoError,
-	waitForMediaProcess,
-} from "./video";
+import { findMediaBinary, formatByteSize, formatDurationLong, runFfmpeg, VideoError } from "./video";
 
 /** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
@@ -44,29 +39,42 @@ export interface AudioMetadata {
 /** Raised when an audio file cannot be probed, transcoded, or exceeds inline media limits. */
 export class AudioError extends Error {}
 
-interface FfprobeAudioStream {
-	codec_type?: string;
-	codec_name?: string;
-	sample_rate?: string;
-	channels?: number;
-	bit_rate?: string;
-	duration?: string;
-}
-
-interface FfprobeAudioFormat {
-	duration?: string;
-	format_name?: string;
-	bit_rate?: string;
-}
-
-const EMPTY_AUDIO_METADATA: AudioMetadata = {
-	durationSec: undefined,
-	audioCodec: undefined,
-	sampleRate: undefined,
-	channels: undefined,
-	bitrate: undefined,
-	formatName: undefined,
+/** FFmpeg codec names for `music-metadata` names that differ by more than case. */
+const CODEC_NAMES: Record<string, string> = {
+	"MPEG-4/AAC": "aac",
+	"Vorbis I": "vorbis",
+	"AC-3": "ac3",
+	"E-AC-3": "eac3",
+	ALAW: "pcm_alaw",
+	MULAW: "pcm_mulaw",
+	ADPCM: "adpcm_ms",
+	DVI_ADPCM: "adpcm_ima_wav",
+	"Windows Media Audio V8": "wmav2",
 };
+
+/**
+ * Short FFmpeg-style codec name (`mp3`, `pcm_s16le`) for a parsed format. Names that are not
+ * plain short text are dropped: AIFF-C stores a free-form codec description in the file.
+ */
+function codecName({ codec, container, bitsPerSample }: IFormat): string | undefined {
+	if (!codec) return undefined;
+	if (Object.hasOwn(CODEC_NAMES, codec)) return CODEC_NAMES[codec];
+	// "MPEG 1 Layer 3" from an MPEG stream, "MPEG-1 layer 3" from an MP4 sample entry.
+	const mpegLayer = /^MPEG[ -][\d.]+ layer ([123])$/i.exec(codec)?.[1];
+	if (mpegLayer) return `mp${mpegLayer}`;
+	if (codec === "IEEE_FLOAT") return `pcm_f${bitsPerSample ?? 32}le`;
+	if (codec === "PCM" || codec === "PCM (byte swapped)") {
+		const aiff = container?.startsWith("AIFF") === true;
+		if (!bitsPerSample) return "pcm";
+		if (bitsPerSample === 8) return aiff ? "pcm_s8" : "pcm_u8";
+		return `pcm_s${bitsPerSample}${aiff && codec === "PCM" ? "be" : "le"}`;
+	}
+	return /^[\w.+/ -]{1,32}$/.test(codec) ? codec.toLowerCase() : undefined;
+}
+
+function positive(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
 
 /** Exact UTF-8 length of `data:<mime>;base64,<base64>` for a payload of `byteLength` raw bytes. */
 export function inlineDataUrlLength(mimeType: string, byteLength: number): number {
@@ -74,59 +82,34 @@ export function inlineDataUrlLength(mimeType: string, byteLength: number): numbe
 }
 
 /**
- * Probe audio container metadata with ffprobe. Returns empty metadata when ffprobe is
- * unavailable so native formats (`.mp3`, `.wav`, `.m4a`, `.ogg`) still attach without ffmpeg.
+ * Read audio container metadata in-process, without ffprobe. Throws an `AudioError` when the
+ * file cannot be read or holds no audio. `durationSec` is undefined when the length is unknown.
  */
 export async function probeAudio(absolutePath: string, signal?: AbortSignal): Promise<AudioMetadata> {
-	const ffprobe = findMediaBinary("ffprobe");
-	if (!ffprobe) return EMPTY_AUDIO_METADATA;
-	if (signal?.aborted) throw new AudioError("Audio operation aborted.");
-	const child = Bun.spawn(
-		[
-			ffprobe,
-			"-v",
-			"error",
-			"-show_entries",
-			"format=duration,format_name,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate,duration",
-			"-of",
-			"json",
-			absolutePath,
-		],
-		{ stdout: "pipe", stderr: "pipe" },
-	);
-	let stdout: string;
-	let stderr: string;
-	let exitCode: number;
+	const name = path.basename(absolutePath);
+	let parsed: IAudioMetadata;
 	try {
-		[stdout, stderr, exitCode] = await waitForMediaProcess(child, signal);
+		// `duration` scans files that don't declare their length, such as VBR MP3 without a Xing header.
+		parsed = await parseFile(absolutePath, { duration: true, skipCovers: true, signal });
 	} catch (error) {
-		if (error instanceof VideoError) throw new AudioError(error.message);
-		throw error;
+		if (signal?.aborted) throw new AudioError("Audio operation aborted.");
+		// File errors such as ENOENT and EACCES name the full path; the model and the transcript get the file name only.
+		const message = (error instanceof Error ? error.message : String(error)).replaceAll(absolutePath, name);
+		throw new AudioError(`Could not probe audio '${name}': ${message}`, { cause: error });
 	}
-	if (exitCode !== 0) {
-		throw new AudioError(
-			`Could not probe audio '${path.basename(absolutePath)}': ${stderr.trim().slice(-300) || `ffprobe exited ${exitCode}`}`,
-		);
+	const { format } = parsed;
+	const duration = format.containerDuration ?? format.duration;
+	// Content that is not audio can parse without an error: no audio track, no codec, or no frames.
+	if (!format.hasAudio || !format.codec || duration === 0) {
+		throw new AudioError(`Could not probe audio '${name}': no audio found.`);
 	}
-	let parsed: { streams?: FfprobeAudioStream[]; format?: FfprobeAudioFormat };
-	try {
-		parsed = JSON.parse(stdout);
-	} catch {
-		return EMPTY_AUDIO_METADATA;
-	}
-	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
-	const rawDuration = parsed.format?.duration ?? audio?.duration;
-	const duration = rawDuration === undefined ? undefined : Number.parseFloat(rawDuration);
-	const sampleRate = audio?.sample_rate === undefined ? undefined : Number.parseInt(audio.sample_rate, 10);
-	const rawBitrate = audio?.bit_rate ?? parsed.format?.bit_rate;
-	const bitrate = rawBitrate === undefined ? undefined : Number.parseInt(rawBitrate, 10);
 	return {
-		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
-		audioCodec: audio?.codec_name,
-		sampleRate: sampleRate !== undefined && Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : undefined,
-		channels: audio?.channels && audio.channels > 0 ? audio.channels : undefined,
-		bitrate: bitrate !== undefined && Number.isFinite(bitrate) && bitrate > 0 ? bitrate : undefined,
-		formatName: parsed.format?.format_name,
+		durationSec: positive(duration),
+		audioCodec: codecName(format),
+		sampleRate: positive(format.sampleRate),
+		channels: positive(format.numberOfChannels),
+		bitrate: positive(format.bitrate),
+		formatName: format.container,
 	};
 }
 
@@ -303,7 +286,7 @@ export async function prepareAudioContent(
 		signal?: AbortSignal;
 		/** Durable source path (`local://` URL or original path) attached to `AudioContent.sourcePath`. */
 		sourcePath?: string;
-		/** Pre-probed metadata to avoid spawning ffprobe twice. */
+		/** Pre-probed metadata to avoid reading the file twice. */
 		meta?: AudioMetadata;
 		/** Override detected MIME (e.g. `audio/webm` for audio-only `.webm` files). */
 		mimeType?: string;
