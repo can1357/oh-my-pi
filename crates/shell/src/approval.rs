@@ -980,13 +980,17 @@ impl SegmentCollector {
 	}
 }
 
+const fn is_backtick_escape(next: u8, in_dquote: bool) -> bool {
+	matches!(next, b'$' | b'`' | b'\\') || (in_dquote && next == b'"')
+}
+
 fn unescape_backtick(bytes: &[u8], in_dquote: bool) -> Vec<u8> {
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut i = 0usize;
 	while i < bytes.len() {
 		if bytes[i] == b'\\'
 			&& let Some(&next) = bytes.get(i + 1)
-			&& (matches!(next, b'$' | b'`' | b'\\') || (in_dquote && next == b'"'))
+			&& is_backtick_escape(next, in_dquote)
 		{
 			out.push(next);
 			i += 2;
@@ -996,6 +1000,26 @@ fn unescape_backtick(bytes: &[u8], in_dquote: bool) -> Vec<u8> {
 		i += 1;
 	}
 	out
+}
+
+/// Source byte offset inside `bytes` for each byte produced by
+/// [`unescape_backtick`].
+pub(crate) fn backtick_unescape_offsets(bytes: &[u8], in_dquote: bool) -> Vec<u32> {
+	let mut offsets = Vec::with_capacity(bytes.len() + 1);
+	let mut i = 0usize;
+	while i < bytes.len() {
+		offsets.push(i as u32);
+		if bytes[i] == b'\\'
+			&& let Some(&next) = bytes.get(i + 1)
+			&& is_backtick_escape(next, in_dquote)
+		{
+			i += 2;
+			continue;
+		}
+		i += 1;
+	}
+	offsets.push(bytes.len() as u32);
+	offsets
 }
 
 struct QuoteState {
@@ -1085,7 +1109,7 @@ pub(crate) const fn zsh_has_nested_sub(bytes: &[u8]) -> bool {
 pub(crate) enum ZshNestedSub<'a> {
 	Parsed { offset: usize, slice: &'a [u8], program: Program },
 	Slice { offset: usize, slice: &'a [u8] },
-	Backtick { offset: usize, raw: &'a [u8], unescaped: Vec<u8> },
+	Backtick { offset: usize, raw: &'a [u8], unescaped: Vec<u8>, in_dquote: bool },
 	Arith { offset: usize, slice: &'a [u8] },
 	Unparsed(&'a [u8]),
 	Incomplete,
@@ -1124,7 +1148,12 @@ pub(crate) fn scan_zsh_nested_subs<'a>(
 			if j < bytes.len() {
 				let raw = &bytes[start..j];
 				let unescaped = unescape_backtick(raw, quotes.in_dquote);
-				visit(ZshNestedSub::Backtick { offset: start, raw, unescaped });
+				visit(ZshNestedSub::Backtick {
+					offset: start,
+					raw,
+					unescaped,
+					in_dquote: quotes.in_dquote,
+				});
 				i = j + 1;
 				continue;
 			}

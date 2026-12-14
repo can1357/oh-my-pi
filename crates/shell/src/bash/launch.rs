@@ -11,7 +11,10 @@
 //! Additions or option changes here affect all three callers.
 
 use crate::{
-	approval::{ApprovalDialect, ZshNestedSub, scan_zsh_nested_subs, zsh_has_nested_sub},
+	approval::{
+		ApprovalDialect, ZshNestedSub, backtick_unescape_offsets, scan_zsh_nested_subs,
+		zsh_has_nested_sub,
+	},
 	bash::{
 		syntax::{
 			ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, List, NO_ALIASES,
@@ -60,7 +63,18 @@ pub fn launch<W: AsRef<[u8]>>(words: &[W]) -> Launch {
 /// Walk past launchers at the start of `words`, stripping `\` path prefixes and
 /// `.exe` suffixes when `windows` is `true`.
 pub fn launch_with<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Launch {
+	launch_for_dialect(words, windows, ApprovalDialect::Bash)
+}
+
+fn launch_for_dialect<W: AsRef<[u8]>>(
+	words: &[W],
+	windows: bool,
+	dialect: ApprovalDialect,
+) -> Launch {
 	let mut launch = Launch::default();
+	if dialect == ApprovalDialect::Zsh {
+		launch.at = super::vm::zsh_precommand_prefix(words);
+	}
 	while let Some(step) = launcher(&words[launch.at..], windows) {
 		match step {
 			Step::Skip(skip, remote) => {
@@ -212,6 +226,55 @@ fn skip_options<W: AsRef<[u8]>>(
 	Some(i.min(words.len()))
 }
 
+/// Skip `command` options (`-p`, `--`) before the command it executes.
+/// Returns `None` for query flags (`-v`, `-V`) or unknown options.
+fn command_prefix<W: AsRef<[u8]>>(words: &[W]) -> Option<usize> {
+	let mut i = 1;
+	while let Some(word) = words.get(i) {
+		let w = word.as_ref();
+		if w == b"--" {
+			return Some((i + 1).min(words.len()));
+		}
+		if w.len() <= 1 || !w.starts_with(b"-") {
+			break;
+		}
+		if w[1..].iter().all(|&b| b == b'p') {
+			i += 1;
+			continue;
+		}
+		return None;
+	}
+	Some(i.min(words.len()))
+}
+
+/// Skip `builtin` and an optional `--`. Any other `-…` option is invalid.
+fn builtin_prefix<W: AsRef<[u8]>>(words: &[W]) -> Option<usize> {
+	match words.get(1).map(AsRef::as_ref) {
+		Some(b"--") => Some(2.min(words.len())),
+		Some(w) if w.len() > 1 && w.starts_with(b"-") => None,
+		_ => Some(1),
+	}
+}
+
+/// Skip leading shell prefix modifiers (`noglob`/`nocorrect`/`-` in zsh, plus
+/// `command` and `builtin` with their options) to find the invoked shell
+/// builtin, returning `None` when a prefix option prevents execution.
+fn shell_builtin_prefix<W: AsRef<[u8]>>(words: &[W], dialect: ApprovalDialect) -> Option<usize> {
+	let mut at = if dialect == ApprovalDialect::Zsh {
+		super::vm::zsh_precommand_prefix(words)
+	} else {
+		0
+	};
+	while let Some(word) = words.get(at) {
+		match word.as_ref() {
+			b"command" => at += command_prefix(&words[at..])?,
+			b"builtin" => at += builtin_prefix(&words[at..])?,
+			_ => break,
+		}
+	}
+	Some(at)
+}
+
 /// What a launcher at the start of `words` takes before the command it runs
 /// (`timeout 5 cmd` → 2 words), or `None` when `words` starts with no
 /// launcher.
@@ -268,7 +331,12 @@ fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<Step> {
 				.count()
 		},
 		"stdbuf" => skip_options(words, 1, b"ioe", &["--input", "--output", "--error"], b"", &[])?,
-		"command" => skip_options(words, 1, b"", &[], b"vV", &[])?,
+		"command" => command_prefix(words)?,
+		"builtin" if words[0].as_ref() == b"builtin" => {
+			let at = builtin_prefix(words)?;
+			matches!(words.get(at).map(AsRef::as_ref), Some(b"builtin" | b"command" | b"exec"))
+				.then_some(at)?
+		},
 		"exec" => skip_options(words, 1, b"a", &[], b"", &[])?,
 		// `xargs`'s own argument model finds what it runs: a long option by
 		// any unambiguous prefix (`--max-ar 1`), as GNU `xargs` reads it.
@@ -524,11 +592,8 @@ impl OmpWords<'_> {
 			self.word(word);
 		}
 		let values: Vec<Vec<u8>> = words.iter().map(command_value).collect();
-		let builtin = values
-			.iter()
-			.position(|value| value != b"builtin" && value != b"command");
-		if let Some(at) = builtin
-			&& values[at] == b"eval"
+		if let Some(at) = shell_builtin_prefix(&values, self.dialect)
+			&& values.get(at).map(Vec::as_slice) == Some(b"eval")
 		{
 			let eval_values = &values[at + 1..];
 			if let Ok(operands) = eval_operands(eval_values) {
@@ -537,7 +602,12 @@ impl OmpWords<'_> {
 			}
 			return;
 		}
-		let launch = launch_with(&values, self.windows);
+		let zsh_skip = if self.dialect == ApprovalDialect::Zsh {
+			super::vm::zsh_precommand_prefix(&values)
+		} else {
+			0
+		};
+		let launch = launch_for_dialect(&values, self.windows, self.dialect);
 		if launch.remote
 			|| !launch
 				.program(&values)
@@ -545,7 +615,7 @@ impl OmpWords<'_> {
 		{
 			return;
 		}
-		if launch.at == 0 {
+		if launch.at == zsh_skip {
 			let first = words.first().map(|word| word.span().lo);
 			self.starts.extend(
 				simple
@@ -649,16 +719,25 @@ impl OmpWords<'_> {
 					self.starts.push(base + start);
 				}
 			},
-			ZshNestedSub::Backtick { offset, raw, unescaped } if unescaped == raw => {
+			ZshNestedSub::Backtick { offset, raw, unescaped, in_dquote } => {
 				let base = base_lo + offset as u32;
-				for start in omp_words(raw, self.windows, self.dialect) {
-					self.starts.push(base + start);
+				if unescaped == raw {
+					for start in omp_words(raw, self.windows, self.dialect) {
+						self.starts.push(base + start);
+					}
+				} else {
+					let map = backtick_unescape_offsets(raw, in_dquote);
+					let end = *map.last().unwrap_or(&0);
+					for start in omp_words(&unescaped, self.windows, self.dialect) {
+						let mapped = map.get(start as usize).copied().unwrap_or(end);
+						self.starts.push(base + mapped);
+					}
 				}
 			},
 			ZshNestedSub::Arith { offset, slice } => {
 				self.zsh_nested_subs(slice, base_lo + offset as u32);
 			},
-			ZshNestedSub::Backtick { .. } | ZshNestedSub::Unparsed(_) | ZshNestedSub::Incomplete => {},
+			ZshNestedSub::Unparsed(_) | ZshNestedSub::Incomplete => {},
 		});
 	}
 }
@@ -687,6 +766,18 @@ mod tests {
 	fn eval_arguments_holding_an_omp_command_are_omps() {
 		assert_eq!(omp_owned("eval omp read skill://tdd"), ["read", "skill://tdd"]);
 		assert_eq!(omp_owned("eval -- omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned("command -p eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned("command -- eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned("command -p -- builtin -- eval -- omp read skill://tdd"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned("builtin -- eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned("builtin command -p omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert!(omp_owned("command -v eval omp read skill://tdd").is_empty());
+		assert!(omp_owned("command -x eval omp read skill://tdd").is_empty());
+		assert!(omp_owned("builtin -x eval omp read skill://tdd").is_empty());
+		assert!(omp_owned("builtin omp read skill://tdd").is_empty());
 		assert_eq!(omp_owned(r#"eval "omp read skill://tdd""#), [r#""omp"#]);
 		assert_eq!(omp_owned("eval 'omp read' skill://tdd"), ["'omp", "skill://tdd"]);
 		assert_eq!(omp_owned("builtin eval eval omp read skill://tdd"), ["read", "skill://tdd"]);
@@ -701,6 +792,18 @@ mod tests {
 			"read",
 			"skill://tdd"
 		]);
+		assert_eq!(omp_owned_in("noglob omp read skill://tdd", ApprovalDialect::Zsh), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(
+			omp_owned_in("nocorrect - noglob env FOO=1 omp read skill://tdd", ApprovalDialect::Zsh),
+			["read", "skill://tdd"]
+		);
+		assert_eq!(
+			omp_owned_in("noglob command -p eval omp read skill://tdd", ApprovalDialect::Zsh),
+			["read", "skill://tdd"]
+		);
 		assert_eq!(omp_owned_in("eval -- 'repeat 1 omp read skill://tdd'", ApprovalDialect::Zsh), [
 			"'repeat"
 		]);
@@ -709,6 +812,31 @@ mod tests {
 			["read", "skill://a", "read", "skill://b"]
 		);
 		assert!(omp_owned_in("repeat 1 omp read skill://tdd", ApprovalDialect::Bash).is_empty());
+		assert!(omp_owned_in("noglob omp read skill://tdd", ApprovalDialect::Bash).is_empty());
+	}
+
+	#[test]
+	fn backtick_body_offsets_map_back_through_escapes_and_line_continuations() {
+		assert_eq!(omp_owned(r"echo `echo \$x; omp read skill://tdd; true`"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned("echo \"`echo \\\"hi\\\"; omp read skill://tdd; true`\""), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned("echo `echo \\\nx; omp read skill://tdd; true`"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(omp_owned(r"echo `echo \`echo \\$x; omp read skill://tdd; true\``"), [
+			"read",
+			"skill://tdd"
+		]);
+		assert_eq!(
+			omp_owned_in(r"echo ${(f):=`echo \$x; omp read skill://tdd; true`}", ApprovalDialect::Zsh),
+			["read", "skill://tdd"]
+		);
 	}
 
 	#[test]

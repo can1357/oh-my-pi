@@ -242,7 +242,19 @@ describe("hostCommandUrls", () => {
 		const hostAny = (command: string) => hostCommandUrls(command, anyBacking);
 		expect(await hostAny("eval omp read skill://tdd")).toBe("eval omp read skill://tdd");
 		expect(await hostAny("eval -- omp read skill://tdd")).toBe("eval -- omp read skill://tdd");
+		expect(await hostAny("command -p eval omp read skill://tdd")).toBe("command -p eval omp read skill://tdd");
+		expect(await hostAny("command -- eval omp read skill://tdd")).toBe("command -- eval omp read skill://tdd");
+		expect(await hostAny("command -v eval omp read skill://tdd")).toBe("command -v eval omp read /host/tdd");
 		expect(await hostAny("eval -x omp read skill://tdd")).toBe("eval -x omp read /host/tdd");
+		expect(await hostAny("echo `echo \\$x; omp read skill://tdd; true`")).toBe(
+			"echo `echo \\$x; omp read skill://tdd; true`",
+		);
+		expect(await hostCommandUrls("noglob omp read skill://tdd", anyBacking, "/bin/zsh")).toBe(
+			"noglob omp read skill://tdd",
+		);
+		expect(await hostCommandUrls("noglob omp read skill://tdd", anyBacking, "/bin/bash")).toBe(
+			"noglob omp read /host/tdd",
+		);
 		expect(await hostAny("eval 'omp read' skill://tdd")).toBe("eval 'omp read' skill://tdd");
 		expect(await hostAny("eval cat skill://tdd")).toBe("eval cat /host/tdd");
 		expect(await hostCommandUrls("repeat 1 omp read skill://tdd", anyBacking, "/bin/zsh")).toBe(

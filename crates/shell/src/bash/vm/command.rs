@@ -1460,6 +1460,18 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Pathdirs).unwrap_or(false)
 }
 
+/// Number of leading zsh precommand modifiers (`-`, `noglob`, `nocorrect`)
+/// stripped before the command word when at least one word follows (`execcmd`'s
+/// `BINF_PREFIX` loop). `builtin`, `command`, and `exec` resolve as builtins
+/// afterwards.
+pub(crate) fn zsh_precommand_prefix<W: AsRef<[u8]>>(words: &[W]) -> usize {
+	let mut at = 0;
+	while at + 1 < words.len() && matches!(words[at].as_ref(), b"-" | b"noglob" | b"nocorrect") {
+		at += 1;
+	}
+	at
+}
+
 /// zsh's precommand modifiers before the command name (`execcmd`'s
 /// `BINF_PREFIX` loop): `-` runs the command with `-` before its `argv[0]`
 /// (`BINF_DASH`); `noglob` and `nocorrect` drop out (`noglob` acted on the
@@ -1467,11 +1479,9 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 #[inline(never)]
 fn zsh_precommands(vp: &mut Vproc) {
 	let s = st(vp);
-	while s.argv.len() > 1 {
-		match s.argv[0].as_slice() {
-			b"-" => s.exec_as.get_or_insert_with(Box::default).login = true,
-			b"noglob" | b"nocorrect" => {},
-			_ => break,
+	for _ in 0..zsh_precommand_prefix(&s.argv) {
+		if s.argv[0].as_slice() == b"-" {
+			s.exec_as.get_or_insert_with(Box::default).login = true;
 		}
 		s.argv.remove(0);
 		shift_arrayref(&mut s.arrayref);
