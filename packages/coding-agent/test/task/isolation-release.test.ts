@@ -395,36 +395,43 @@ describe("isolated agent release", () => {
 		},
 	);
 
-	it("waits for the deferred cleanup before capturing a failed run whose adoption is released at its end", async () => {
-		const deferredGate = Promise.withResolvers<void>();
-		const bodyReturned = Promise.withResolvers<void>();
-		const deferred = deferredGate.promise.then(() => void events.push("deferred settled"));
-		let releasing: (() => Promise<boolean> | undefined) | undefined;
-		const t = await setupKeptAlive("ReleasedAtReturnDeferred", {
-			body: async (options, result) => {
-				options.onCleanupDeferred?.(deferred);
-				releasing = await adoptReleasedAtFirstCheck(options);
-				bodyReturned.resolve();
-				return { ...result, exitCode: 1, error: "boom" };
-			},
-		});
-		let settled = false;
-		const running = t.run().finally(() => {
-			settled = true;
-		});
-		await bodyReturned.promise;
-		const turn = Promise.withResolvers<void>();
-		setImmediate(turn.resolve);
-		await turn.promise;
-		expect(t.captureSpy).not.toHaveBeenCalled();
-		expect(settled).toBe(false);
-		deferredGate.resolve();
-		const result = await running;
-		await releasing?.();
-		expect(events).toEqual(["deferred settled", "commit", "cleanup"]);
-		expect(result.branchName).toBe("omp/task/ReleasedAtReturnDeferred");
-		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
-	});
+	it.each([
+		["ReleasedAtReturnDeferred", false],
+		["ReleasedAtThrowDeferred", true],
+	] as const)(
+		"waits for the deferred cleanup before capturing a failed run whose adoption is released at its end (%s)",
+		async (id, throws) => {
+			const deferredGate = Promise.withResolvers<void>();
+			const bodyReturned = Promise.withResolvers<void>();
+			const deferred = deferredGate.promise.then(() => void events.push("deferred settled"));
+			let releasing: (() => Promise<boolean> | undefined) | undefined;
+			const t = await setupKeptAlive(id, {
+				body: async (options, result) => {
+					options.onCleanupDeferred?.(deferred);
+					releasing = await adoptReleasedAtFirstCheck(options);
+					bodyReturned.resolve();
+					if (throws) throw new Error("boom");
+					return { ...result, exitCode: 1, error: "boom" };
+				},
+			});
+			let settled = false;
+			const running = t.run().finally(() => {
+				settled = true;
+			});
+			await bodyReturned.promise;
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			expect(t.captureSpy).not.toHaveBeenCalled();
+			expect(settled).toBe(false);
+			deferredGate.resolve();
+			const result = await running;
+			await releasing?.();
+			expect(events).toEqual(["deferred settled", "commit", "cleanup"]);
+			expect(result.branchName).toBe(`omp/task/${id}`);
+			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		},
+	);
 
 	it("returns a failed run's capture only after its deferred cleanup settled", async () => {
 		const deferredGate = Promise.withResolvers<void>();

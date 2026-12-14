@@ -533,7 +533,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The workspace cleanup the run's `finally` chains after the executor's deferred cleanup. */
 	let lateCleanup: Promise<void> | undefined;
-	/** When the run returned; the deferred cleanup's deadline counts from here. */
+	/** When the run returned or threw; the deferred cleanup's deadline counts from here. */
 	let runEndedAt: number | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
@@ -706,9 +706,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	/**
 	 * A failed kept-alive run that will capture is captured before its result is returned, so the patch and
 	 * branch reach the caller, which removes a temporary artifact directory when it is done with the result.
-	 * The capture is awaited wherever it comes from: one a lifecycle hook already started (a kill, a shutdown),
-	 * one the executor's deferred cleanup starts, or one begun here; all join the same memoised release. A
-	 * capture that fails names its error in the result. Only a capture with changes is merged in.
+	 * The capture is awaited wherever it comes from: one a lifecycle hook started while the run was running (a
+	 * kill, a shutdown), or one begun here, which a hook arriving after the run settled waits for and joins; all
+	 * are the same memoised release. A capture that fails names its error in the result. Only a capture with
+	 * changes is merged in.
 	 */
 	const captureFailedRun = async (failed: SingleResult): Promise<SingleResult> => {
 		if (!keptAlive || failed.refused || !workspace || !changes) return rememberAgentArtifacts(failed);
@@ -719,9 +720,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			if (AgentLifecycleManager.global().has(opts.agentId)) return (leftToAdoption = rememberAgentArtifacts(failed));
 			if (deferredCleanup) {
 				// The deferred cleanup still owns the worktree and may release the agent itself.
-				if (!(await deferredCleanupSettled()) && !releaseCorePromise)
-					return await retainForPendingCleanup(workspace, failed);
-				if (!releaseCorePromise && AgentLifecycleManager.global().has(opts.agentId)) {
+				// No capture can have started meanwhile: a hook arriving now waits for the run-end phase.
+				if (!(await deferredCleanupSettled())) return await retainForPendingCleanup(workspace, failed);
+				if (AgentLifecycleManager.global().has(opts.agentId)) {
 					return (leftToAdoption = rememberAgentArtifacts(failed));
 				}
 			}
