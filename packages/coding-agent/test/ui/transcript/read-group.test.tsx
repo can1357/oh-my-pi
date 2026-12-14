@@ -9,7 +9,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createRoot, isUiNode, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 import {
@@ -102,14 +102,13 @@ function caseFailures(corpusCase: CorpusCase): string[] {
 	const inputs = corpusCase.inputs as { readonly component: string; readonly presenter?: string };
 	const group = new ReadGroup({ showContentPreview: /showContentPreview: true/.test(inputs.component) });
 	if (inputs.presenter) group.setPresenter(PRESENTER);
-	const holder = createRoot(() => (<col>{ReadGroupBlock({ group }) as unknown as JSXNode}</col>) as unknown) as UiNode;
+	const mounted = mountBlock(group);
 	const failures: string[] = [];
 	corpusCase.stages.forEach((stage, index) => {
 		const step = STEPS[stage.label];
 		if (!step) throw new Error(`read group: unknown step ${JSON.stringify(stage.label)}`);
 		step(group);
-		const block = holder.children()[0];
-		if (!isUiNode(block)) throw new Error("read group: block must be one node");
+		const block = mounted();
 		const native = firstDiff(stageNative(corpusCase, index), describeTree(block, env));
 		if (native) failures.push(`${stage.label} native: ${native}`);
 		for (const width of corpusCase.widths) {
@@ -122,7 +121,48 @@ function caseFailures(corpusCase: CorpusCase): string[] {
 
 const CASE_DIR = path.join(CORPUS_DIR, SCREEN);
 
+/** The block's top node, mounted under a column. */
+function mountBlock(group: ReadGroup): () => UiNode {
+	const holder = createRoot(() => (<col>{ReadGroupBlock({ group }) as unknown as JSXNode}</col>) as unknown) as UiNode;
+	return () => {
+		const block = holder.children()[0];
+		if (!isUiNode(block)) throw new Error("read group: block must be one node");
+		return block;
+	};
+}
+
+function propsOf(node: UiNode): Record<string, unknown> {
+	return untrack(() => node.props() as Record<string, unknown>);
+}
+
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
+	// A new node per delta made the native transcript re-send the whole block on every streamed argument.
+	test("streaming a read redraws the group's node in place", () => {
+		const group = new ReadGroup();
+		const block = mountBlock(group);
+		group.updateArgs({ path: "src/a" }, "a");
+		const first = block();
+		group.updateArgs({ path: "src/a.ts:1-20" }, "a");
+		group.updateArgs({ path: "src/b.ts" }, "b");
+		group.updateResult(result("ok"), false, "a");
+		expect(block()).toBe(first);
+		expect(propsOf(first).target).toBe("a.ts, b.ts");
+		group.updateResult(result("ok"), false, "b");
+		expect(propsOf(block()).status).toBe("done");
+	});
+
+	test("streaming a compact read redraws its row in place", () => {
+		const group = new ReadGroup();
+		group.setPresenter(block => ({ compact: { label: block.isPartial ? "Reading" : "Read" } }));
+		const block = mountBlock(group);
+		group.updateArgs({ path: "src/a" }, "a");
+		const row = block().children()[0] as UiNode;
+		group.updateArgs({ path: "src/a.ts" }, "a");
+		group.updateResult(result("ok"), false, "a");
+		expect(block().children()[0]).toBe(row);
+		expect(propsOf(row).target).toBe("Read");
+	});
+
 	test("opening a grouped Markdown preview leaves the other read folded", async () => {
 		const group = new ReadGroup({ showContentPreview: true });
 		for (const id of ["a", "b"]) {

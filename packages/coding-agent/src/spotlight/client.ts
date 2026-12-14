@@ -40,14 +40,30 @@ const busy = new Map<string, Pause>();
 const processVerdicts = new Map<string, AccessVerdict>();
 /** Denials (endpoint and account) the user was already told about, so each is shown once per process. */
 const deniedNoticed = new Set<string>();
+/** The last {@link accountKey} computed: checks repeat with one credential, so its JWT decode and hash are reused. */
+let lastAccountKey: { url: string; token: string; key: string } | undefined;
+
+/**
+ * How long a verdict read from agent.db is served from memory before re-reading, so another process's newer
+ * verdict is still picked up promptly while repeated checks skip the sqlite read (and worker RPC).
+ */
+const STORED_VERDICT_MEMO_MS = 2_000;
+const kStoredVerdicts = Symbol("spotlight.storedVerdicts");
+/** An agent.db handle carrying the verdicts read from (or written to) it, by account key, with when they were read. */
+interface VerdictMemoStorage extends AgentStorageApi {
+	[kStoredVerdicts]?: Map<string, { verdict: AccessVerdict | undefined; readAt: number }>;
+}
 
 /**
  * Endpoint and account of a credential: a login token's `sub` (stable across refreshes), else the key itself. Hashed,
  * since it names an agent.db row and an API key must not land there.
  */
 function accountKey(url: string, token: string): string {
+	if (lastAccountKey && lastAccountKey.url === url && lastAccountKey.token === token) return lastAccountKey.key;
 	const sub = decodeJwtPayload(token)?.sub;
-	return Bun.hash(`${url}\n${typeof sub === "string" && sub ? sub : token}`).toString(36);
+	const key = Bun.hash(`${url}\n${typeof sub === "string" && sub ? sub : token}`).toString(36);
+	lastAccountKey = { url, token, key };
+	return key;
 }
 
 function parseVerdict(raw: string | null): AccessVerdict | undefined {
@@ -79,13 +95,28 @@ function parseVerdict(raw: string | null): AccessVerdict | undefined {
 
 /** The verdict standing for `key`: from agent.db when given (shared by every omp process), else this process's. */
 function standingVerdict(key: string, storage: AgentStorageApi | null | undefined): AccessVerdict | undefined {
-	const verdict = storage ? parseVerdict(storage.getCache(ACCESS_CACHE_PREFIX + key)) : processVerdicts.get(key);
-	return verdict && verdict.until > Date.now() ? verdict : undefined;
+	const now = Date.now();
+	let verdict: AccessVerdict | undefined;
+	if (storage) {
+		const memo = ((storage as VerdictMemoStorage)[kStoredVerdicts] ??= new Map());
+		const hit = memo.get(key);
+		if (hit && now - hit.readAt < STORED_VERDICT_MEMO_MS) {
+			verdict = hit.verdict;
+		} else {
+			verdict = parseVerdict(storage.getCache(ACCESS_CACHE_PREFIX + key));
+			memo.set(key, { verdict, readAt: now });
+		}
+	} else {
+		verdict = processVerdicts.get(key);
+	}
+	return verdict && verdict.until > now ? verdict : undefined;
 }
 
 function recordVerdict(key: string, verdict: AccessVerdict, storage: AgentStorageApi | null | undefined): void {
-	if (storage) storage.setCache(ACCESS_CACHE_PREFIX + key, JSON.stringify(verdict), Math.ceil(verdict.until / 1000));
-	else processVerdicts.set(key, verdict);
+	if (storage) {
+		storage.setCache(ACCESS_CACHE_PREFIX + key, JSON.stringify(verdict), Math.ceil(verdict.until / 1000));
+		(storage as VerdictMemoStorage)[kStoredVerdicts]?.set(key, { verdict, readAt: Date.now() });
+	} else processVerdicts.set(key, verdict);
 }
 
 /** What is known of a Stencil account's Spotlight access; see {@link spotlightAccess}. */
