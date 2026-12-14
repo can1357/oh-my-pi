@@ -448,6 +448,14 @@ export interface SqliteReaderOptions {
 	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
 	 */
 	queryOnly?: boolean;
+	/**
+	 * Copy the database and its `-wal` (and `-shm` when present) into a temp directory and open the
+	 * copy, so SQLite's WAL recovery/checkpointing can never mutate or delete the originals. For
+	 * inspecting standalone snapshots; a live writer can still change the originals mid-copy. The
+	 * temp directory is removed on `close()`. Disabled by default: live credential/session stores
+	 * legitimately need the read-write sidecar fallback below.
+	 */
+	preserveSidecars?: boolean;
 }
 
 /**
@@ -455,13 +463,19 @@ export interface SqliteReaderOptions {
  * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
  * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
  * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
- * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
- * open (Windows then refuses to delete it).
+ * sidecars; on macOS they stay after close. With `preserveSidecars`, a present `-wal` is copied (with
+ * the database and any `-shm`) to a temp directory and the copy is opened instead, so the originals
+ * are never mutated or deleted; the temp directory is removed on `close()`. Binding is strict (named
+ * parameters without their prefix). Run statements via `db.query()`: an unfinalized `db.prepare()`
+ * statement keeps the file open (Windows then refuses to delete it).
  */
-export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+export function openSqliteReader(
+	filePath: string,
+	{ queryOnly = true, preserveSidecars = false }: SqliteReaderOptions = {},
+): Database {
 	const openReadWrite = () =>
 		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
+	if (preserveSidecars && fs.existsSync(`${filePath}-wal`)) return openPreservedSqliteCopy(filePath, queryOnly);
 	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
 		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
@@ -482,6 +496,71 @@ function walSidecarsMissing(filePath: string): boolean {
 	}
 	if (formatVersions[0] !== 2 && formatVersions[1] !== 2) return false;
 	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
+}
+
+/**
+ * Opens a throwaway copy of a standalone database plus its sidecars. WAL recovery, index rebuild,
+ * and checkpoint-on-close all land on the copy in a temp directory, which `close()` removes, so the
+ * originals stay byte-identical.
+ */
+function openPreservedSqliteCopy(filePath: string, queryOnly: boolean): Database {
+	assertReadableWalHeader(`${filePath}-wal`);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sqlite-preserved-"));
+	try {
+		const copyPath = path.join(dir, path.basename(filePath));
+		fs.copyFileSync(filePath, copyPath);
+		fs.copyFileSync(`${filePath}-wal`, `${copyPath}-wal`);
+		if (fs.existsSync(`${filePath}-shm`)) fs.copyFileSync(`${filePath}-shm`, `${copyPath}-shm`);
+		let db: Database;
+		try {
+			db = new Database(copyPath, { readonly: true, strict: true });
+		} catch (error) {
+			if (!isSqliteCantOpenError(error)) throw error;
+			// A read-only WAL open can still demand sidecar recovery the handle cannot perform (macOS);
+			// on the copy that recovery is safe.
+			db = new Database(copyPath, { readwrite: true, create: false, strict: true });
+		}
+		removeDirOnClose(db, dir);
+		return configureSqliteReader(db, queryOnly);
+	} catch (error) {
+		fs.rmSync(dir, { recursive: true, force: true });
+		throw error;
+	}
+}
+
+/** Removes `dir` when `db` closes (idempotently); a failed configure step closes `db` itself, so this also covers the error path. */
+function removeDirOnClose(db: Database, dir: string): void {
+	const close = db.close.bind(db);
+	let closed = false;
+	db.close = () => {
+		if (closed) return;
+		closed = true;
+		try {
+			close();
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	};
+}
+
+/**
+ * A WAL with an unreadable header must surface as an error rather than be silently discarded by
+ * recovery on the copy, which would present the checkpointed rows as the whole database. WALs
+ * shorter than a header carry no frames SQLite could read either; those open as-is.
+ */
+function assertReadableWalHeader(walPath: string): void {
+	if (fs.statSync(walPath).size < 32) return;
+	const magic = new Uint8Array(4);
+	const fd = fs.openSync(walPath, "r");
+	try {
+		fs.readSync(fd, magic, 0, 4, 0);
+	} finally {
+		fs.closeSync(fd);
+	}
+	const isWalMagic = magic[0] === 0x37 && magic[1] === 0x7f && magic[2] === 0x06 && (magic[3] === 0x82 || magic[3] === 0x83);
+	if (!isWalMagic) {
+		throw new Error(`Cannot read WAL file "${walPath}": invalid WAL header (the original files are unchanged)`);
+	}
 }
 
 function configureSqliteReader(db: Database, queryOnly: boolean): Database {
