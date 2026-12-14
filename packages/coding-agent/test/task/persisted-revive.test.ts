@@ -451,6 +451,32 @@ describe("persisted subagent revival", () => {
 		expect(await revive()).toBe(path.resolve(rootCwd));
 	});
 
+	it("reads a parent transcript again after its spawn contract was not there yet", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const tree = makeTempDir();
+		const rootFile = await placeTranscript(await createMainSession(recorded), path.join(tree, "root.jsonl"));
+		const parentFile = path.join(rootFile.slice(0, -6), "Parent.jsonl");
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(parentFile.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		const factory = createFactory(rootCwd);
+		const revive = async () => {
+			const reviver = await factory(ref);
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+			return created.options?.sessionManager?.getCwd();
+		};
+		// A copy under way has written the parent's header but not yet its contract, which marks it isolated.
+		await placeTranscript(await createMainSession(recorded), parentFile);
+		expect(await revive()).toBe(path.resolve(rootCwd));
+		await placeTranscript(await createPersistedSession(recorded, { isolated: true }), parentFile);
+		expect(await revive()).toBe(recorded);
+	});
+
 	it("revives a child that follows the root although the directory it recorded is gone", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();

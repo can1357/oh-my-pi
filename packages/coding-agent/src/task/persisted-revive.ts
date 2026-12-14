@@ -189,7 +189,7 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
-	/** What each ancestor transcript read as; a written spawn contract never changes, so one parse serves every revive. */
+	/** Ancestors whose spawn contract was read; a written contract never changes, so one parse serves every revive. */
 	const ancestorKinds = new Map<string, Promise<AncestorKind | undefined>>();
 	return async ref => {
 		const sessionFile = ref.sessionFile;
@@ -217,9 +217,10 @@ export function createPersistedSubagentReviverFactory(
 					!read ? undefined : !read.init ? "main" : read.init.isolated ? "isolated" : "spawn",
 				);
 				ancestorKinds.set(file, kind);
-				// One that cannot be read (not written yet, a read error) is read again next time.
+				// Only a spawn contract that was read stays: a file that cannot be read, or shows none yet (not
+				// written, a copy still under way, a read error), is read again next time.
 				void kind.then(read => {
-					if (read === undefined) ancestorKinds.delete(file);
+					if (read !== "spawn" && read !== "isolated") ancestorKinds.delete(file);
 				});
 			}
 			return kind;
