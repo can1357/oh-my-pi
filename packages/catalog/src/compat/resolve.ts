@@ -347,8 +347,8 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
  * naming no known host, any Azure address — gets the empty turn, both fields
  * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
  * into its next reply. Synthetic reasoning stays allowed there, so after a
- * model switch the earlier model's tool-turn thinking goes to that field
- * instead of becoming visible text.
+ * model switch a reasoning Kimi model that takes `reasoning_content` gets the
+ * earlier model's tool-turn thinking in that field, as at Fireworks.
  * The provider's bundled base URL does not count: `gen:models` bakes these
  * flags while it rewrites `models.json`, so a provider new to that file would
  * bake differently on its first and second run.
