@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { $, Glob } from "bun";
 
 const CHANGELOG_GLOB = "packages/*/CHANGELOG.md";
-export const ORDERED_SECTION_TITLES = ["Breaking Changes", "Added", "Changed", "Fixed", "Removed"] as const;
+const ORDERED_SECTION_TITLES = ["Breaking Changes", "Added", "Changed", "Fixed", "Removed"] as const;
 const CHANGELOG_BASELINE_REF = "refs/clog";
 const CHANGELOG_BASELINE_NAME = "clog";
 /** Per-file size ceiling; larger changelogs get their oldest releases collapsed into an archive link. */
@@ -233,6 +233,10 @@ export function syntheticLines(lines: readonly string[]): NumberedLine[] {
 	return lines.map(text => ({ text, lineNumber: 0 }));
 }
 
+export function reindexLines(lines: readonly NumberedLine[]): NumberedLine[] {
+	return lines.map((line, index) => ({ text: line.text, lineNumber: index + 1 }));
+}
+
 export function appendSubsectionLines(target: Subsection, sourceLines: readonly string[]): void {
 	const trimmedSource = trimBlankLines(sourceLines);
 	if (trimmedSource.length === 0) return;
@@ -309,7 +313,7 @@ export function itemTextKey(itemLines: readonly string[]): string {
 	return trimBlankLines(itemLines).join("\n");
 }
 
-export function subsectionHasItem(subsection: Subsection, itemLines: readonly string[]): boolean {
+function subsectionHasItem(subsection: Subsection, itemLines: readonly string[]): boolean {
 	const wanted = itemTextKey(itemLines);
 	if (!wanted) return true;
 	for (const item of parseItems(subsection.lines)) {
@@ -318,15 +322,22 @@ export function subsectionHasItem(subsection: Subsection, itemLines: readonly st
 	return false;
 }
 
+export function collectSectionItemKeys(section: ReleaseSection): Set<string> {
+	const keys = new Set<string>();
+	for (const subsection of section.subsections) {
+		for (const item of parseItems(subsection.lines)) {
+			keys.add(itemTextKey(item.lines));
+		}
+	}
+	return keys;
+}
+
 export function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 	const keys = new Set<string>();
 	for (const section of document.sections) {
 		if (section.title === "Unreleased") continue;
-		for (const subsection of section.subsections) {
-			for (const item of parseItems(subsection.lines)) {
-				const key = itemTextKey(item.lines);
-				if (key) keys.add(key);
-			}
+		for (const key of collectSectionItemKeys(section)) {
+			keys.add(key);
 		}
 	}
 	return keys;
@@ -419,7 +430,7 @@ export function normalizeSection(section: ReleaseSection): FixCounters {
 	const normalizedSubsections: Subsection[] = [];
 
 	for (const subsection of section.subsections) {
-		const trimmedLines = compactAdjacentListSpacing(trimBlankLines(numberedText(subsection.lines)));
+		const trimmedLines = compactAdjacentListSpacing(numberedText(subsection.lines));
 
 		if (trimmedLines.length === 0) {
 			counters.removedEmptyHeadings++;
@@ -442,6 +453,9 @@ export function normalizeSection(section: ReleaseSection): FixCounters {
 	}
 
 	if (section.title === "Unreleased") {
+		for (const subsection of normalizedSubsections) {
+			subsection.lines = syntheticLines(dedupeSubsectionItems(subsection.lines));
+		}
 		normalizedSubsections.sort((a, b) => titleOrder(a.title) - titleOrder(b.title));
 	}
 
@@ -581,34 +595,38 @@ export function splitArchiveFooter(content: string): { body: string; archiveLink
 	return { body: `${lines.slice(0, bodyEnd).join("\n")}\n`, archiveLink: last };
 }
 
-export function appendArchiveFooter(body: string, archiveLink: string): string {
+function appendArchiveFooter(body: string, archiveLink: string): string {
 	return `${body}\n${archiveLink}\n`;
 }
 
 function dedupeSubsectionItems(lines: readonly NumberedLine[]): string[] {
-	const indexed = lines.map((line, index) => ({ text: line.text, lineNumber: index + 1 }));
+	const indexed = reindexLines(lines);
 	const items = parseItems(indexed);
 	if (items.length <= 1) return trimBlankLines(numberedText(lines));
 
 	const seen = new Set<string>();
-	const duplicateLines = new Set<number>();
+	const duplicateItems: ParsedItem[] = [];
 	for (const item of items) {
 		const key = itemTextKey(item.lines);
-		if (!key) continue;
 		if (seen.has(key)) {
-			for (let ln = item.startLine; ln <= item.endLine; ln++) {
-				duplicateLines.add(ln);
-			}
+			duplicateItems.push(item);
 		} else {
 			seen.add(key);
 		}
 	}
-	if (duplicateLines.size === 0) return trimBlankLines(numberedText(lines));
+	if (duplicateItems.length === 0) return trimBlankLines(numberedText(lines));
 
+	const duplicateLines = lineRangeSet(duplicateItems);
 	const kept = indexed.filter(line => !duplicateLines.has(line.lineNumber)).map(line => line.text);
-	return compactAdjacentListSpacing(trimBlankLines(kept));
+	return compactAdjacentListSpacing(kept);
 }
 
+/**
+ * Splice an updated `[Unreleased]` section into `rawContent` while preserving
+ * the raw released tail verbatim. `releasedLinesToDelete` uses 1-based line
+ * numbers from `rawContent`, and `## [Unreleased]` is assumed to precede
+ * released sections.
+ */
 export function spliceUnreleasedSection(
 	rawContent: string,
 	unreleased: ReleaseSection,
@@ -652,7 +670,7 @@ export function spliceUnreleasedSection(
 		output.push("", ...leading);
 	}
 	for (const subsection of unreleased.subsections) {
-		const lines = dedupeSubsectionItems(subsection.lines);
+		const lines = trimBlankLines(numberedText(subsection.lines));
 		if (lines.length === 0) continue;
 		output.push("", `### ${subsection.title}`, "", ...lines);
 	}
@@ -1103,18 +1121,18 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 
 			const droppedReleasedDuplicates = dropUnreleasedDuplicatesOfReleased(document);
-			let unreleased = document.sections.find(section => section.title === "Unreleased");
-			if (!unreleased && promotedCandidates.length === 0 && droppedReleasedDuplicates === 0) {
+			const existingUnreleased = document.sections.find(section => section.title === "Unreleased");
+			if (!existingUnreleased && promotedCandidates.length === 0) {
 				continue;
 			}
 
 			const nonDeletedReleasedKeys = collectReleasedItemKeys(document);
+			const unreleased = existingUnreleased ?? getOrCreateUnreleasedSection(document);
 			let promotedItems = 0;
 			if (promotedCandidates.length > 0) {
-				unreleased ??= getOrCreateUnreleasedSection(document);
 				for (const candidate of promotedCandidates) {
 					const key = itemTextKey(candidate.lines);
-					if (key && !nonDeletedReleasedKeys.has(key)) {
+					if (!nonDeletedReleasedKeys.has(key)) {
 						const targetSubsection = getOrCreateSubsection(unreleased, candidate.category);
 						if (!subsectionHasItem(targetSubsection, candidate.lines)) {
 							appendSubsectionLines(targetSubsection, candidate.lines);
@@ -1124,7 +1142,6 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 				}
 			}
 
-			unreleased ??= getOrCreateUnreleasedSection(document);
 			const counters = normalizeSection(unreleased);
 			const finalContent = spliceUnreleasedSection(rawContent, unreleased, releasedLinesToDelete);
 			if (finalContent === rawContent) continue;

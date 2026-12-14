@@ -622,6 +622,279 @@ describe("mergeChangelogContent", () => {
 		const withMarkers = `${oursEdit}\n<<<<<<< ours\nfoo\n=======\nbar\n>>>>>>> theirs\n`;
 		expect(mergeChangelogContent(base, withMarkers, theirsEdit).status).toBe("fallback");
 	});
+
+	test("auto-heals poisoned ours and preserves modified prefix on clean ours when theirs is poisoned", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"Original intro.",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Clean unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"",
+		].join("\n");
+
+		const poisonedOurs = base.replace("- Released fix", "- Released fix\n- Poisoned ours bullet");
+		const cleanTheirs = base.replace("- Clean unreleased fix", "- Clean unreleased fix\n- Clean theirs fix");
+
+		const oursPoisonedResult = mergeChangelogContent(base, poisonedOurs, cleanTheirs);
+		expect(oursPoisonedResult).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"Original intro.",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased fix",
+				"- Poisoned ours bullet",
+				"- Clean theirs fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		});
+
+		const cleanOursModifiedPrefix = base
+			.replace("Original intro.", "Updated intro on ours.")
+			.replace("- Clean unreleased fix", "- Clean unreleased fix\n- Clean ours fix");
+		const poisonedTheirs = base.replace("- Released fix", "- Released fix\n- Poisoned theirs bullet");
+
+		const theirsPoisonedResult = mergeChangelogContent(base, cleanOursModifiedPrefix, poisonedTheirs);
+		expect(theirsPoisonedResult).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"Updated intro on ours.",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Clean unreleased fix",
+				"- Clean ours fix",
+				"- Poisoned theirs bullet",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("handles overlapping removal and replacement matrix", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Target bullet",
+			"- Kept bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const pureDelete = base.replace("- Target bullet\n", "");
+		const editBullet = base.replace("- Target bullet", "- Target bullet (edited)");
+
+		// (a) Both sides purely delete the same bullet -> merged
+		expect(mergeChangelogContent(base, pureDelete, pureDelete)).toEqual({
+			status: "merged",
+			content: pureDelete,
+		});
+
+		// Non-conflicting addition in another category alongside identical pure delete -> merged
+		const pureDeleteOurs = pureDelete.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\n### Added\n\n- Ours feature\n\n### Fixed",
+		);
+		const pureDeleteTheirs = pureDelete.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\n### Changed\n\n- Theirs change\n\n### Fixed",
+		);
+		expect(mergeChangelogContent(base, pureDeleteOurs, pureDeleteTheirs)).toEqual({
+			status: "merged",
+			content: pureDelete.replace(
+				"## [Unreleased]\n\n### Fixed",
+				"## [Unreleased]\n\n### Added\n\n- Ours feature\n\n### Changed\n\n- Theirs change\n\n### Fixed",
+			),
+		});
+
+		// (b) One side deletes while the other edits -> fallback
+		expect(mergeChangelogContent(base, pureDelete, editBullet).status).toBe("fallback");
+		expect(mergeChangelogContent(base, editBullet, pureDelete).status).toBe("fallback");
+
+		// (c) Both sides make identical 1:1 replacement -> merged
+		const editOurs = editBullet.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\n### Added\n\n- Ours feature\n\n### Fixed",
+		);
+		const editTheirs = editBullet.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\n### Changed\n\n- Theirs change\n\n### Fixed",
+		);
+		expect(mergeChangelogContent(base, editOurs, editTheirs)).toEqual({
+			status: "merged",
+			content: editBullet.replace(
+				"## [Unreleased]\n\n### Fixed",
+				"## [Unreleased]\n\n### Added\n\n- Ours feature\n\n### Changed\n\n- Theirs change\n\n### Fixed",
+			),
+		});
+	});
+
+	test("promotes a poisoned new subsection added inside a released section to [Unreleased]", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const cleanOurs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Clean fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const poisonedNewSubsection = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Added",
+			"",
+			"- Misplaced new feature",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, cleanOurs, poisonedNewSubsection)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- Misplaced new feature",
+				"",
+				"### Fixed",
+				"",
+				"- Clean fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("merges single-side unreleased leading text edits and falls back on divergent edits", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Base fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const oursWithBullet = base.replace("- Base fix", "- Base fix\n- Ours fix");
+		const theirsWithLeading = base.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\nHighlights for upcoming release.\n\n### Fixed",
+		);
+
+		expect(mergeChangelogContent(base, oursWithBullet, theirsWithLeading)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"Highlights for upcoming release.",
+				"",
+				"### Fixed",
+				"",
+				"- Base fix",
+				"- Ours fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+
+		const oursDivergentLeading = base.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\nOurs leading note.\n\n### Fixed",
+		);
+		expect(mergeChangelogContent(base, oursDivergentLeading, theirsWithLeading).status).toBe("fallback");
+	});
 });
 
 describe("git integration", () => {

@@ -6,7 +6,7 @@
  * `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel. Flags after `--` are
  * appended to the native build invocation.
  *
- * On Windows the final `link omp` step runs natively in this file instead of
+ * On Windows the `link omp` step runs natively in this file instead of
  * spawning `sh` (issue #12483): same target check, same global-bin lookup
  * order, symlink with copy fallback.
  */
