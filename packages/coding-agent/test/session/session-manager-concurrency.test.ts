@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 class GatedStorage extends FileSessionStorage {
 	gate: Promise<void> | undefined;
@@ -23,29 +23,6 @@ class GatedStorage extends FileSessionStorage {
 		};
 		return writer;
 	}
-}
-
-async function restartDaemon(daemon: IsolatedDaemon) {
-	const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
-	if (!witness) throw new Error("Could not acquire a restart witness");
-	try {
-		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-		await waitFor(() => {
-			try {
-				witness.assertHeld();
-				return false;
-			} catch (error) {
-				if (error instanceof Error && error.message.includes("connection was lost")) return true;
-				throw error;
-			}
-		}, "lease connection loss");
-	} finally {
-		witness.release();
-	}
-	await closeDaemonClient();
-	const peer = await daemonClient();
-	daemon.track(peer.welcome.daemon.pid);
-	return peer;
 }
 
 async function openJournal(manager: SessionManager) {
@@ -104,7 +81,7 @@ describe("session manager ownership windows", () => {
 			const moving = manager.moveTo(target, target);
 			await storage.entered.promise;
 
-			const peer = await restartDaemon(daemon);
+			const peer = await daemon.restart();
 			const claim = { profile: getSessionsDir(), key: `session:${id}` };
 			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
 			try {
@@ -184,7 +161,7 @@ describe("session manager ownership windows", () => {
 			storage.entered = Promise.withResolvers<void>();
 			const moving = manager.moveTo(target, target);
 			await storage.entered.promise;
-			await restartDaemon(daemon);
+			await daemon.restart();
 			gate.resolve();
 			await expect(moving).rejects.toBeInstanceOf(SessionMoveRefusedError);
 

@@ -12,7 +12,8 @@ import * as path from "node:path";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../../src/daemon/protocol";
+import { tryAcquireSessionLease } from "../../src/session/session-storage";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
 
@@ -79,6 +80,36 @@ export class IsolatedDaemon {
 			await harness.dispose();
 			throw error;
 		}
+	}
+
+	/** Connect (starting the daemon if needed), track its pid, and return the client. */
+	async peer(): Promise<DaemonClient> {
+		const peer = await daemonClient();
+		this.track(peer.welcome.daemon.pid);
+		return peer;
+	}
+
+	/** Kill the daemon, wait for lease loss, optionally act while stopped, then reconnect. */
+	async restart(whileStopped?: () => Promise<void>): Promise<DaemonClient> {
+		const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
+		if (!witness) throw new Error("Could not acquire a restart witness");
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await waitFor(() => {
+				try {
+					witness.assertHeld();
+					return false;
+				} catch (error) {
+					if (error instanceof Error && error.message.includes("connection was lost")) return true;
+					throw error;
+				}
+			}, "lease connection loss");
+		} finally {
+			witness.release();
+		}
+		await closeDaemonClient();
+		await whileStopped?.();
+		return this.peer();
 	}
 
 	[Symbol.asyncDispose](): Promise<void> {
