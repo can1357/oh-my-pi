@@ -8,6 +8,7 @@
  */
 import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { ConcatSink, ptree } from "@oh-my-pi/pi-utils";
+import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { buildRemoteCommand, ensureConnection, ensureHostInfo, type SSHConnectionTarget } from "./connection-manager";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { wrapInPosixShell } from "./utils";
@@ -82,19 +83,18 @@ export function sshTargetKey(target: SSHConnectionTarget): string {
 
 /**
  * Spawn `remoteCommand` on `target` over ssh, piping `stdin` when given, bounded by the caller's signal
- * and timeout (default {@link DEFAULT_TIMEOUT_MS}).
+ * and timeout (default {@link DEFAULT_TIMEOUT_MS}). The deadline starts after argument preparation. Its
+ * signal is returned for a caller that must stop a direct stdout read on the same deadline.
  */
 async function spawnSshCommand(
 	target: SSHConnectionTarget,
 	remoteCommand: string,
 	opts: { signal?: AbortSignal; timeoutMs?: number },
 	stdin?: Uint8Array,
-): Promise<ptree.ChildProcess> {
+): Promise<{ child: ptree.ChildProcess; signal: AbortSignal | undefined }> {
 	const args = await buildRemoteCommand(target, remoteCommand, stdin ? { allowStdin: true } : undefined);
-	return ptree.spawn(["ssh", ...args], {
-		...(stdin ? { stdin } : {}),
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	const signal = ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+	return { child: ptree.spawn(["ssh", ...args], { ...(stdin ? { stdin } : {}), signal }), signal };
 }
 
 /** Resolve the remote account's HOME without shell-expanding any caller-supplied path. */
@@ -107,7 +107,7 @@ export async function remoteHomeDirectory(
 	const cached = remoteHomes.get(key);
 	if (cached !== undefined) return cached;
 	const shell = await ensurePosixRemote(target);
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`), opts);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`), opts)).child;
 	const home = new TextDecoder("utf-8", { fatal: true }).decode(await child.bytes());
 	await child.exitedCleanly;
 	if (!home.startsWith("/") || home.includes("\0")) {
@@ -206,7 +206,7 @@ export async function readRemoteFileForEdit(
 ): Promise<RemoteFileReadResult> {
 	const shell = await ensurePosixRemote(target);
 	const command = `p=${quotePosixArgument(remotePath)}; ${EDIT_REGULAR_FILE_GUARD}exec head -c ${opts.maxBytes + 1} "$p"`;
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, command), opts)).child;
 	const raw = await child.bytes();
 	await awaitEditTransfer(child, raw, remotePath);
 	const truncated = raw.length > opts.maxBytes;
@@ -240,7 +240,7 @@ export async function updateRemoteFileIfUnchanged(
 		`c=$(cksum < "$p" | { read -r crc size && printf '%s %s' "$crc" "$size"; }) || exit 1; ` +
 		`[ "$c" = ${quotePosixArgument(checksum)} ] || exit ${REMOTE_CHANGED_EXIT}; ` +
 		`cat "$t" > "$p"`;
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content)).child;
 	const out = await child.bytes();
 	await awaitEditTransfer(child, out, remotePath);
 }
@@ -265,7 +265,7 @@ export async function readRemoteFile(
 	const command =
 		`head -c ${opts.maxBytes + 1} ${p} || { s=$?; ` +
 		`if [ ! -e ${p} ] && [ ! -L ${p} ]; then exit ${REMOTE_MISSING_EXIT}; fi; exit $s; }`;
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, command), opts)).child;
 	// Drain stdout before awaiting exit so a full pipe can't deadlock the child.
 	const raw = await child.bytes();
 	try {
@@ -335,7 +335,7 @@ export async function writeRemoteFile(
 		`elif [ -e ${dest} ] && [ ! -L ${dest} ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; ` +
 		`else mv "$t" ${dest}; fi; ` +
 		`}`;
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content)).child;
 	await child.exitedCleanly;
 }
 
@@ -354,7 +354,7 @@ export async function statRemotePath(
 	const shell = await ensurePosixRemote(target);
 	const p = quotePosixArgument(remotePath);
 	const command = `if [ -d ${p} ]; then echo directory; elif [ -f ${p} ]; then echo file; elif [ -e ${p} ]; then echo other; else echo missing; fi`;
-	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
+	using child = (await spawnSshCommand(target, wrapInPosixShell(shell, command), opts)).child;
 	const out = new TextDecoder().decode(await child.bytes()).trim();
 	await child.exitedCleanly;
 	return out === "directory" || out === "file" || out === "other" ? out : "missing";
@@ -385,10 +385,14 @@ export async function listRemoteDir(
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +\n`;
 	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
 	// fish and csh parse differently from POSIX shells.
-	using child = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
+	const spawned = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
+	using child = spawned.child;
+	// The listing reads stdout itself, outside the child's tracked readers, so the abort must end that read too: a
+	// remote descendant can hold stdout open after the root exits, where killing the tree no longer reaches it.
+	const signal = spawned.signal;
 	const buffer = new ConcatSink();
 	let size = 0;
-	for await (const chunk of child.proc.stdout) {
+	for await (const chunk of abortableSource(child.proc.stdout, signal)) {
 		size += chunk.length;
 		if (size > DIRECTORY_MAX_BYTES) {
 			throw new Error("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope");
