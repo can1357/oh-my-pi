@@ -779,6 +779,8 @@ export class ModelRegistry {
 	#initialRefreshWaiters = new Set<() => void>();
 	/** Next refresh of the endpoint rosters (`#scheduleEndpointRosterRefresh`). */
 	#endpointRosterRefreshTimer?: NodeJS.Timeout;
+	/** An online discovery pass has run, so the endpoint rosters are refreshed periodically. */
+	#onlineDiscoverySeen = false;
 	/** Called after each discovery pass lands; see {@link onDiscoveryLanded}. */
 	readonly #discoveryLandedListeners = new Set<() => void>();
 	/** Per provider, how many times its endpoint or key changed (`#registerProvider`); a pass from before lands nothing. */
@@ -2711,16 +2713,27 @@ export class ModelRegistry {
 	/**
 	 * Whether `providerId` is a built-in provider configured at an endpoint that
 	 * is not its vendor's. That endpoint's model list, once it answers, is the
-	 * provider's chat roster: the endpoint serves what it lists, whatever the
-	 * vendor's catalog holds. At the vendor's endpoint, or before the endpoint
-	 * has ever answered, the catalog stays as before.
+	 * provider's roster: the endpoint serves what it lists, whatever the vendor's
+	 * catalog holds. At the vendor's endpoint, or before the endpoint has ever
+	 * answered, the catalog stays as before. An extension that registers the
+	 * provider with its own `fetchDynamicModels` (a runtime model manager)
+	 * supplies that list itself, under its own rules.
 	 */
 	#takesRosterFromEndpoint(providerId: string): boolean {
+		return this.#atRedirectedEndpoint(providerId) && !this.#runtimeModelManagers.has(providerId);
+	}
+
+	/**
+	 * Whether `providerId` is a built-in provider configured at an endpoint that
+	 * is not its vendor's, whoever supplies its model list. A pi-native gateway, a
+	 * `discovery:` entry and a provider whose own discovery is authoritative
+	 * (typesafe) have their own rules and never count.
+	 */
+	#atRedirectedEndpoint(providerId: string): boolean {
 		if (ENDPOINT_ROSTER_PROVIDER_IDS[providerId] !== true) return false;
 		const runtime = this.#runtimeProviderOverrides.get(providerId);
 		const config = this.#providerOverrides.get(providerId);
 		const baseUrl = runtime?.baseUrl ?? config?.baseUrl;
-		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
 		const origin = URL.parse(baseUrl)?.origin;
@@ -2840,6 +2853,16 @@ export class ModelRegistry {
 			}
 		}, ENDPOINT_ROSTER_CACHE_TTL_MS);
 		this.#endpointRosterRefreshTimer.unref();
+	}
+
+	/**
+	 * After an extension stops supplying a provider's list, that provider's
+	 * endpoint roster is refreshed periodically again: arm the timer when an
+	 * online pass has run and none is pending. A mirror runs no discovery.
+	 */
+	#resumeEndpointRosterRefresh(): void {
+		if (this.#owner || !this.#onlineDiscoverySeen || this.#endpointRosterRefreshTimer) return;
+		this.#scheduleEndpointRosterRefresh();
 	}
 
 	/**
@@ -3550,7 +3573,10 @@ export class ModelRegistry {
 			this.#scheduleMirrorFlush();
 			// A pass may land a roster that misses accounts the pool already holds.
 			this.#queueAccountCoverageCheck();
-			if (strategy !== "offline") this.#scheduleEndpointRosterRefresh();
+			if (strategy !== "offline") {
+				this.#onlineDiscoverySeen = true;
+				this.#scheduleEndpointRosterRefresh();
+			}
 		}
 	}
 
@@ -6176,6 +6202,7 @@ export class ModelRegistry {
 		}
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+			this.#resumeEndpointRosterRefresh();
 		}
 	}
 
@@ -6201,6 +6228,7 @@ export class ModelRegistry {
 		if (!this.#owner) this.#ensureFullSnapshot();
 		this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		this.#resumeEndpointRosterRefresh();
 	}
 
 	/**
@@ -6251,7 +6279,10 @@ export class ModelRegistry {
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
 		const endpoint = this.#endpointRosterIdentity(providerName);
+		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
 		this.#applyProviderRegistration(providerName, config, sourceId);
+		// Another source took the provider without a list of its own: its endpoint roster is refreshed again.
+		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		// An endpoint's list never answers for another endpoint or key: offer the
 		// catalog until the new one answers.
 		if (this.#endpointRosterIdentity(providerName) === endpoint) return;
@@ -6269,9 +6300,13 @@ export class ModelRegistry {
 		this.#invalidateProviderModelCache(providerName);
 	}
 
-	/** The endpoint and key a provider's roster comes from; undefined while it does not take one from its endpoint. */
+	/**
+	 * The endpoint and key a redirected provider's list comes from, whoever
+	 * supplies it (its built-in manager or an extension's own discovery);
+	 * undefined at the vendor's endpoint.
+	 */
 	#endpointRosterIdentity(providerId: string): string | undefined {
-		return this.#takesRosterFromEndpoint(providerId)
+		return this.#atRedirectedEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, providerId)
 			: undefined;
 	}

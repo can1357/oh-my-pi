@@ -558,6 +558,71 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
 
+		/** A model an extension's own `fetchDynamicModels` returns. */
+		const extensionModel = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8_192,
+		});
+
+		test("an extension's provider moved to another address stops offering the old address's models at once", async () => {
+			const extension = (address: string, id: string) => ({
+				baseUrl: address,
+				api: "anthropic-messages" as const,
+				...credentials,
+				fetchDynamicModels: async () => [extensionModel(id)],
+			});
+			const registry = newRegistry(routes({ "https://catalog.stencil.so/models.json.zstd": {} }));
+			registry.registerProvider("anthropic", extension(GATEWAY, "claude-extension-a-4172"), "ext://moving");
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toContain("claude-extension-a-4172");
+
+			// The old address's list never answers for the new one, also before the new one answers.
+			registry.registerProvider("anthropic", extension(OTHER_GATEWAY, "claude-extension-b-4172"), "ext://moving");
+			expect(registry.find("anthropic", "claude-extension-a-4172")).toBeUndefined();
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toContain("claude-extension-b-4172");
+			expect(registry.find("anthropic", "claude-extension-a-4172")).toBeUndefined();
+		});
+
+		test("an endpoint roster an extension stops supplying rejoins the periodic refresh", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const supplying = {
+				baseUrl: GATEWAY,
+				api: "anthropic-messages" as const,
+				fetchDynamicModels: async () => [extensionModel("claude-extension-4172")],
+			};
+			// The extension's source is cleared, or another source takes the provider without a list of its own.
+			const handBack = [
+				(registry: ModelRegistry) => registry.clearSourceRegistrations("ext://roster"),
+				(registry: ModelRegistry) =>
+					registry.registerProvider("anthropic", { headers: { "x-team": "b" } }, "ext://headers"),
+			];
+			for (const release of handBack) {
+				const fetch = listing({ [GATEWAY]: ["claude-sonnet-4-5"] });
+				vi.useFakeTimers();
+				try {
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("anthropic", "online");
+					// While an extension supplies the list, the endpoint roster is not refreshed.
+					registry.registerProvider("anthropic", supplying, "ext://roster");
+					await registry.refreshProvider("anthropic", "online");
+					release(registry);
+					const asked = fetch.to(GATEWAY).length;
+
+					vi.advanceTimersByTime(30 * 60 * 1000);
+					await registry.awaitBackgroundRefresh();
+					expect(fetch.to(GATEWAY).length).toBe(asked + 1);
+				} finally {
+					vi.useRealTimers();
+				}
+			}
+		});
+
 		test("a runtime change of endpoint or key drops the old endpoint's roster at once", async () => {
 			const rotated = { ["api" + "Key"]: "rotated-key" };
 			// Composed lazily, and composed whole by an earlier full read.
