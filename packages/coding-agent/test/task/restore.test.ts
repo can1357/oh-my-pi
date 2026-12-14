@@ -13,7 +13,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { recordSessionActivation, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -693,6 +693,7 @@ describe("restoreSession with a delivered result", () => {
 		"ViaMessage",
 		"Failed",
 		"Exact",
+		"Marked",
 		"Live",
 		"Waited",
 		"Probed",
@@ -732,6 +733,7 @@ describe("restoreSession with a delivered result", () => {
 		id: string,
 		childAt: string,
 		deliver: (main: SessionManager, beforeDelivery: string) => void | Promise<void>,
+		exitAt?: string,
 	): Promise<string[]> {
 		setSystemTime(new Date("2026-10-16T00:00:00Z"));
 		tempDir = TempDir.createSync("@pi-restore-delivered-");
@@ -742,7 +744,17 @@ describe("restoreSession with a delivered result", () => {
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		setSystemTime(new Date(childAt));
-		await writeSubagent(mainFile, cwd, id, cutOff, "scout");
+		const childFile = await writeSubagent(mainFile, cwd, id, cutOff, "scout");
+		if (exitAt) {
+			setSystemTime(new Date(exitAt));
+			const child = await SessionManager.open(childFile);
+			child.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+				reason: "SIGTERM",
+				kind: "signal",
+				recordedAt: exitAt,
+			});
+			await child.close();
+		}
 		// The parent builds the delivery long after the job settled.
 		setSystemTime(new Date("2026-10-16T00:04:00Z"));
 		await deliver(main, beforeDelivery);
@@ -777,14 +789,31 @@ describe("restoreSession with a delivered result", () => {
 		expect(restored).toEqual(["Woke"]);
 	});
 
-	it("skips a child whose last entry predates the job's end, however late the delivery was written", async () => {
+	it("skips a child whose last message predates the job's end, however late the delivery was written", async () => {
 		const restored = await restoreChild("Gone", "2026-10-16T00:01:00Z", main => {
 			main.appendCustomMessageEntry("async-result", "Background job Gone has completed.", true, taskDetails("Gone"));
 		});
 		expect(restored).toEqual([]);
 	});
 
-	it("skips a child whose last entry is exactly the job's end time", async () => {
+	it("skips a child whose only entry after the job's end is a later shutdown marker", async () => {
+		const restored = await restoreChild(
+			"Marked",
+			"2026-10-16T00:01:00Z",
+			main => {
+				main.appendCustomMessageEntry(
+					"async-result",
+					"Background job Marked has completed.",
+					true,
+					taskDetails("Marked"),
+				);
+			},
+			"2026-10-16T00:03:00Z",
+		);
+		expect(restored).toEqual([]);
+	});
+
+	it("skips a child whose last message is exactly the job's end time", async () => {
 		const restored = await restoreChild("Exact", ENDED_AT, main => {
 			main.appendCustomMessageEntry(
 				"async-result",
