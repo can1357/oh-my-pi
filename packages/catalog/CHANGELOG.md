@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the Fluence provider: `/login fluence` or `FLUENCE_API_KEY`, with models, limits and prices discovered live
+- Added the Fluence provider: `/login fluence` or `FLUENCE_API_KEY`, with models, limits and prices discovered live ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
 
 ## [19.6.1] - 2026-12-14
 
