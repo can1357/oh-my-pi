@@ -70,6 +70,7 @@ export interface StreamRetryOptions {
 	onProviderRetry?: StreamOptions["onProviderRetry"];
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
+	retryRateLimits?: StreamOptions["retryRateLimits"];
 	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
 }
 
@@ -178,6 +179,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
+				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(
 						failedMessage.errorMessage,

@@ -2937,7 +2937,14 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
+					// A caller that can send the request to another model takes a rate limit at once.
+					const rateLimitForCaller = options?.retryRateLimits === false && AIError.status(streamFailure) === 429;
+					if (
+						activeAbortTracker.wasCallerAbort() ||
+						providerRetryAttempt >= PROVIDER_MAX_RETRIES ||
+						rateLimitForCaller ||
+						!canRetry
+					) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;

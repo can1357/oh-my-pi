@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `retryRateLimits` stream option: set it to `false` and the Anthropic Messages, OpenAI Chat Completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo providers return a rate limit (HTTP 429) after one request, with its retry hint in the error, instead of sending the same request again ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

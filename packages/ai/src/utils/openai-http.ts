@@ -77,6 +77,8 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
+	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
+	retryRateLimits?: boolean;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -123,9 +125,11 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// being slept-and-retried here; session recovery owns its backoff/fallback
 			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
 			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
+			// So does every 429 under `retryRateLimits: false`: the caller has another model.
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
+				!(response.status === 429 && init.retryRateLimits === false) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).

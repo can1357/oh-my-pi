@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A rate limit (HTTP 429) on a model with a usable fallback in `retry.fallbackChains` now moves to the fallback after one request on Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer sends the refused request again first (up to 10 times on Anthropic). Without a fallback the session can switch to, the provider keeps its retries ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))

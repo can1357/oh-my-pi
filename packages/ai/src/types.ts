@@ -648,6 +648,21 @@ export interface StreamOptions {
 	 */
 	maxRetryDelayMs?: number;
 	/**
+	 * Whether the provider sends a request again after a rate limit (HTTP 429)
+	 * refused it. Default `true`: the provider waits the response's retry hint
+	 * (or its own backoff) and resends it, within its retry budget. A caller
+	 * that can send the request to another model sets `false`: the 429 ends the
+	 * call after one request, with its retry hint kept in the error message.
+	 *
+	 * Honored by: `anthropic-messages`, `openai-completions` (Kimi Code and
+	 * Synthetic included), `openai-responses`, `azure-openai-responses`, and
+	 * GitLab Duo's routes to them. Anthropic Messages still sends a request
+	 * again after a 429 that fast mode or the subscription's opt-in slow lane
+	 * answers: without fast mode, on the slow lane, or after a slow-lane
+	 * capacity wait.
+	 */
+	retryRateLimits?: boolean;
+	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.
 	 * For example, Anthropic uses `user_id` for abuse tracking and rate limiting.
