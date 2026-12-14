@@ -5,6 +5,12 @@
 ### Added
 
 - Added the `zai-api` web-search grounding to `zai` and `zhipu-coding-plan` models, so GLM sessions search through Z.AI's Web Search API ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
 
 ## [19.6.0] - 2026-12-12
 

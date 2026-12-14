@@ -1109,7 +1109,17 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 	}
 }
 
-/** Best-effort image-use probe on macOS. Errors and warnings always retain the file. */
+/**
+ * lsof's mount-table warning for a filesystem it cannot stat, e.g. an unreachable
+ * Time Machine SMB share: `lsof: WARNING: can't stat() smbfs file system /Volumes/x`,
+ * followed by indented detail lines. lsof prints it for every query on that host.
+ */
+const LSOF_UNSTATTABLE_MOUNT = /^lsof: WARNING: can't stat\(\) \S+ file system (.+)$/;
+
+/**
+ * Best-effort image-use probe on macOS. Errors and warnings retain the file, except
+ * stat warnings for mounts that do not hold it: those say nothing about its users.
+ */
 async function executableAppearsUnused(filePath: string): Promise<boolean> {
 	try {
 		// Unlike -t, +w keeps lsof's diagnostics enabled.
@@ -1118,7 +1128,18 @@ async function executableAppearsUnused(filePath: string): Promise<boolean> {
 			allowNonZero: true,
 			stderr: "full",
 		});
-		return result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
+		if (result.exitCode !== 1 || result.stdout.length > 0) return false;
+		if (result.stderr.length === 0) return true;
+		// Never realpath the mounts: stat on an unreachable share can block.
+		const target = await fs.promises.realpath(filePath);
+		let warned = false;
+		for (const line of result.stderr.trimEnd().split("\n")) {
+			if (warned && /^\s/.test(line)) continue;
+			const mount = LSOF_UNSTATTABLE_MOUNT.exec(line)?.[1];
+			if (mount === undefined || pathIsWithinLexical(mount, target)) return false;
+			warned = true;
+		}
+		return true;
 	} catch {
 		return false;
 	}
