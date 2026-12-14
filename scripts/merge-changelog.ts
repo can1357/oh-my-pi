@@ -73,6 +73,24 @@ function arraysEqual(left: readonly string[], right: readonly string[]): boolean
 	return true;
 }
 
+function setsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+	if (left.size !== right.size) return false;
+	for (const value of left) {
+		if (!right.has(value)) return false;
+	}
+	return true;
+}
+
+function sameCategoryDelta(left: UnreleasedDelta, right: UnreleasedDelta, category: string): boolean {
+	const leftRemoved = new Set(left.removed.filter(entry => entry.category === category).map(entry => entry.key));
+	const rightRemoved = new Set(right.removed.filter(entry => entry.category === category).map(entry => entry.key));
+	if (!setsEqual(leftRemoved, rightRemoved)) return false;
+
+	const leftAdded = new Set(left.added.filter(entry => entry.category === category).map(entry => entry.key));
+	const rightAdded = new Set(right.added.filter(entry => entry.category === category).map(entry => entry.key));
+	return setsEqual(leftAdded, rightAdded);
+}
+
 function collectSubsectionAnalysis(subsections: readonly Subsection[]): {
 	nonBulletLines: string[];
 	items: Array<{ key: string; lines: string[] }>;
@@ -618,6 +636,10 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 			repl => repl.category === theirsRem.category && repl.oldKey === theirsRem.key,
 		);
 		if (oursRepl && theirsRepl && oursRepl.newEntry.key === theirsRepl.newEntry.key) {
+			continue;
+		}
+
+		if (sameCategoryDelta(oursDelta, theirsDelta, oursRem.category)) {
 			continue;
 		}
 

@@ -2229,6 +2229,95 @@ describe("git integration", () => {
 		}
 	});
 
+	test("merges identical multi-item rewrites in one category alongside independent additions in another", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Internal fix one",
+			"- Internal fix two",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Feature from ours",
+			"",
+			"### Fixed",
+			"",
+			"- Consolidated fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Feature from theirs",
+			"",
+			"### Fixed",
+			"",
+			"- Consolidated fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const result = mergeChangelogContent(base, ours, theirs);
+		expect(result.status).toBe("merged");
+		if (result.status !== "merged") return;
+		expect(result.content).toBe(
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- Feature from ours",
+				"- Feature from theirs",
+				"",
+				"### Fixed",
+				"",
+				"- Consolidated fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		);
+	});
+
 	test("MERGE_DRIVER_CMD falls back to git merge-file with conflict markers when scripts/merge-changelog.ts is absent", async () => {
 		const repo = await initTempRepo();
 		try {
