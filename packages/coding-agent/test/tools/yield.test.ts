@@ -117,7 +117,6 @@ describe("YieldTool", () => {
 
 			items = twoItems;
 			expect(toRecord(tool.parameters).required).toEqual(["key"]);
-			expect(tool.description).toContain("ONE workpool item at a time");
 			const first = await tool.execute("pool-1", { key: 1, data: "one" });
 			expect(first.content).toEqual([{ type: "text", text: "Item 1 submitted. Remaining item(s): 2." }]);
 			expect(first.details).toMatchObject({ status: "success", type: ["review#1"], complete: undefined });

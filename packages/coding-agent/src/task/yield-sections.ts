@@ -4,14 +4,16 @@ import type { YieldItem } from "./task-details";
 /**
  * Whether a recorded yield ends the run: a terminal yield, an abort, a section that completes a
  * workpool batch, or any section once the last reminder has pinned `toolChoice` to `yield`
- * (`forcedFinal`).
+ * (`forcedFinal`), unless a keyed workpool yield leaves the pool incomplete (`batchOpen`): then only the yield that completes the pool ends the run.
  */
 export function endsRunOnYield(
-	item: { type?: unknown; complete?: unknown; status?: unknown } | undefined,
+	item: { type?: unknown; complete?: unknown; status?: unknown; batchOpen?: unknown } | undefined,
 	forcedFinal: boolean,
 ): boolean {
 	const incremental = Array.isArray(item?.type) && item.type.length > 0;
-	return !incremental || forcedFinal || item?.complete === true || item?.status === "aborted";
+	return (
+		!incremental || (forcedFinal && item?.batchOpen !== true) || item?.complete === true || item?.status === "aborted"
+	);
 }
 
 /** Whether `value` is a `yield` `type`: a label (terminal) or a non-empty array of labels (incremental). */
@@ -37,6 +39,7 @@ export function yieldItem(details: unknown): YieldItem | undefined {
 		error: typeof details.error === "string" ? details.error : undefined,
 		type: isYieldType(details.type) ? details.type : undefined,
 		complete: details.complete === true ? true : undefined,
+		batchOpen: details.batchOpen === true ? true : undefined,
 		schemaOverridden: details.schemaOverridden === true ? true : undefined,
 	};
 }

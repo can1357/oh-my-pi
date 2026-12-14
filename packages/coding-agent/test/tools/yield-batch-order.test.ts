@@ -160,7 +160,7 @@ describe("yield in a tool batch", () => {
 		const batch = heldBatch();
 		const controller = new AbortController();
 		const submit = (key: number) =>
-			tool.execute("id", { key, error: "failed item" }, controller.signal, undefined, batch.context);
+			tool.execute(`call-${key}`, { key, error: "failed item" }, controller.signal, undefined, batch.context);
 		try {
 			expect((await submit(1)).details).toMatchObject({ type: ["one"], complete: undefined });
 			const final = submit(2);

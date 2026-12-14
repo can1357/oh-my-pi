@@ -5,6 +5,7 @@
 ### Fixed
 
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Subagents in a workpool no longer lose items after their last reminder: the run stays open until every item is submitted, so items sent in one message, or one per message on providers that cannot send several at once, are all kept, and a key whose result an extension turned into an error can be resent while the batch is still open. A workpool subagent's run is no longer reported as unfinished when one item's result lands after the item that completed the batch ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.6.1] - 2026-12-14
 

@@ -1,11 +1,11 @@
 {% if workPoolItems %}
-Submit ONE workpool item at a time as `{ key, data }` or `{ key, error }`:
+Submit workpool items one per `yield` call as `{ key, data }` or `{ key, error }`:
 - `key`: its 1-based number.
 - `data`: the self-contained outcome/evidence value.
 - `error`: a failure reason.
 
-The result tells you which keys remain. The final key ends the turn automatically.
-NEVER submit multiple items together.
+The result tells you which keys remain. The run ends when every key is submitted; resend a rejected key.
+NEVER put several items in one `yield` call.
 {% else %}
 Submit subagent output: `{ data: <your output> }` for success, `{ error: "message" }` for failure.
 Never both; never a bare payload outside `data`.

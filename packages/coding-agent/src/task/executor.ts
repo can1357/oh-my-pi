@@ -1773,11 +1773,19 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let activeSession: AgentSession | null = null;
 	let completionProbeStarted = false;
 	let yieldCalled = false;
-	let yieldCallPending = false;
+	/** The yield that set {@link yieldCalled} completed a workpool batch. */
+	let yieldCompletedPool = false;
+	/**
+	 * Ids of yield calls announced (by their assistant message or their start) whose result has not
+	 * landed. A message can carry several, so the budget check stays deferred until the last one ends.
+	 * Cursor exec-resolved calls already ran while their message streamed, so they are never added;
+	 * ids whose end never arrives are dropped at the next assistant `message_start`.
+	 */
+	const pendingYieldCalls = new Set<string>();
 	/**
 	 * A `yield` awaiting validation suppresses the soft-budget check for its
 	 * own turn (#5006). The check is deferred, not dropped: every turn that
-	 * carries a yield latches {@link yieldCallPending}, so dropping it lets a
+	 * carries a yield fills {@link pendingYieldCalls}, so dropping it lets a
 	 * run of yield-only turns bypass the budget entirely.
 	 */
 	let budgetCheckDeferred = false;
@@ -2254,10 +2262,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
-			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
+			const endsRun = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
+			// A sibling of the call that completed a workpool batch can deliver its own, non-completing
+			// result later (a slow `tool_result` hook): keep its data, but it does not reopen the batch.
+			// Any other section after a terminal yield still reopens the run, so reminders ask for a fresh one.
+			if (yieldCalled && yieldCompletedPool && !endsRun) return;
+			yieldCalled = endsRun;
+			yieldCompletedPool = endsRun && item?.complete === true;
 			yieldFailed = item?.status === "aborted";
-			yieldCallPending = false;
 			if (yieldCalled) {
+				pendingYieldCalls.clear();
 				yieldInvalidatedByAsync = false;
 				yieldAcceptedAt = Date.now();
 				// Submitted: the remaining work is finalization (or waiting on owned
@@ -2343,6 +2357,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_start":
 				if (event.message?.role === "assistant") {
 					assistantStreaming = true;
+					// The loop collects every tool result of a message before it requests the next one, so
+					// an id still pending here never saw its end event: forget it rather than defer forever.
+					if (pendingYieldCalls.size > 0) {
+						pendingYieldCalls.clear();
+						if (budgetCheckDeferred) {
+							budgetCheckDeferred = false;
+							if (!yieldCalled) evaluateSoftRequestBudget();
+						}
+					}
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
@@ -2402,7 +2425,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.lastIntent = intent;
 				}
 				if (event.toolName === "yield" && !yieldCalled) {
-					yieldCallPending = true;
+					pendingYieldCalls.add(event.toolCallId);
 				}
 				// Reset any prior in-flight task snapshot so we don't show stale
 				// nested progress when the agent enters a fresh `task` call.
@@ -2487,8 +2510,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 
 					if (event.toolName === "yield") {
-						yieldCallPending = false;
-						if (budgetCheckDeferred) {
+						pendingYieldCalls.delete(event.toolCallId);
+						// A later yield of the same message still validating may be the run's
+						// terminal report: its end runs the deferred check.
+						if (budgetCheckDeferred && pendingYieldCalls.size === 0) {
 							budgetCheckDeferred = false;
 							// The yield validated without ending the run: the turn
 							// that submitted it still counts against the budget.
@@ -2555,7 +2580,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.requests += 1;
 					// A sibling yield still validating may be the run's terminal
 					// report; checking now could abort the response before it lands.
-					if (yieldCallPending) budgetCheckDeferred = true;
+					if (pendingYieldCalls.size > 0) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();
 				}
 				break;
@@ -2656,8 +2681,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							}
 							if (block.type !== "toolCall" || typeof block.name !== "string") continue;
 							if (block.name === "yield") {
-								if (!yieldCalled) {
-									yieldCallPending = true;
+								// A Cursor exec-resolved call already ran while the message streamed: its end event
+								// came before this one, so nothing would ever remove its id.
+								if (!yieldCalled && typeof block.id === "string" && !isCursorExecResolved(block)) {
+									pendingYieldCalls.add(block.id);
 									flushProgress = true;
 								}
 								continue;
@@ -2698,9 +2725,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
-					// yield turn latches the pending flag, so dropping the check
+					// yield turn fills the pending set, so dropping the check
 					// lets a run of yield-only turns never account for a request.
-					if (yieldCallPending) budgetCheckDeferred = true;
+					if (pendingYieldCalls.size > 0) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();
 				} else if (role === "toolResult") {
 					awaitingToolReply = true;
