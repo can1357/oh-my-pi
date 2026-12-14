@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -15,4 +16,23 @@ it("deleteSessionWithArtifacts removes the session's own .bak siblings so the pi
 	expect(await Bun.file(sessionPath).exists()).toBe(false);
 	expect(await Bun.file(ownBak).exists()).toBe(false);
 	expect(await Bun.file(otherBak).exists()).toBe(true);
+});
+
+it("hasDirectorySync distinguishes absence from stat failures", async () => {
+	await using dir = await TempDir.create("omp-hasdir-");
+	const storage = new FileSessionStorage();
+	const file = path.join(dir.path(), "file.txt");
+	await Bun.write(file, "x");
+	const locked = path.join(dir.path(), "locked");
+	await Bun.write(path.join(locked, "inner.txt"), "x");
+	await fs.chmod(locked, 0o000);
+	try {
+		expect(storage.hasDirectorySync(dir.path())).toBe(true);
+		expect(storage.hasDirectorySync(path.join(dir.path(), "missing"))).toBe(false);
+		expect(storage.hasDirectorySync(file)).toBe(false);
+		expect(storage.hasDirectorySync(path.join(file, "child"))).toBe(false);
+		expect(() => storage.hasDirectorySync(path.join(locked, "inner.txt"))).toThrow();
+	} finally {
+		await fs.chmod(locked, 0o700);
+	}
 });

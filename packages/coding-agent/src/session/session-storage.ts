@@ -802,8 +802,9 @@ export class FileSessionStorage implements SessionStorage {
 	hasDirectorySync(dir: string): boolean {
 		try {
 			return fs.statSync(dir).isDirectory();
-		} catch {
-			return false;
+		} catch (err) {
+			if (isEnoent(err) || hasFsCode(err, "ENOTDIR")) return false;
+			throw err;
 		}
 	}
 
