@@ -355,6 +355,29 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		expect(registry.find("vllm", "gpt-oss-20b")?.baseUrl).toBe(VLLM_CUSTOM_URL);
 	}, 30_000);
 
+	test("a bare vllm-local credential discovers without bearer auth", async () => {
+		// Pre-envelope rows store the bare marker; discovery must drop it, never send Bearer vllm-local.
+		const storage = await AuthStorage.create(path.join(tempDir, "vllm-bare.db"));
+		storages.push(storage);
+		// Sqlite replacement: a re-login's set overwrites the prior row, leaving only the bare marker.
+		await storage.credentials.set("vllm", {
+			type: "api_key",
+			key: JSON.stringify({ token: "stale-secret", baseUrl: VLLM_CUSTOM_URL }),
+		});
+		await storage.credentials.set("vllm", { type: "api_key", key: "vllm-local" });
+		expect(await storage.keys.peek("vllm")).toBe("vllm-local");
+		const registry = new ModelRegistry(storage, path.join(tempDir, "models.yml"), {
+			cacheDbPath: path.join(tempDir, "models.db"),
+			fetch: hermeticFetch,
+		});
+		await registry.refreshDiscoverableProviders(["vllm"], "online");
+		expect(vllmProbeAuth.length).toBeGreaterThan(0);
+		for (const auth of vllmProbeAuth) expect(auth).not.toBe("Bearer vllm-local");
+		for (const auth of vllmProbeAuth) expect(auth).toBeUndefined();
+		const model = registry.find("vllm", "qwen3-8b")!;
+		expect(await registry.getApiKey(model)).toBe(kNoAuth);
+	}, 30_000);
+
 	test("a vllm login with a custom endpoint and an empty key probes that endpoint without bearer auth", async () => {
 		// Failure mode: the empty-key placeholder is sent as a bearer, or request setup falls back to the default endpoint.
 		const { registry } = await boot("vllm-custom-keyless", { provider: "vllm", key: "", endpoint: VLLM_CUSTOM_URL });

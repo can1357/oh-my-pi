@@ -18,6 +18,11 @@ export async function loginVllm(options: OAuthController): Promise<string> {
 		throw new AIError.OnPromptRequiredError("vLLM");
 	}
 
+	options.onAuth?.({
+		url: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html",
+		instructions: "Paste your vLLM API key if your server requires auth. Leave empty for local no-auth mode.",
+	});
+
 	const baseUrlInput = await options.onPrompt({
 		message: "Enter your vLLM OpenAI-compatible base URL",
 		placeholder: DEFAULT_BASE_URL,
@@ -27,14 +32,10 @@ export async function loginVllm(options: OAuthController): Promise<string> {
 	}
 	const typedBaseUrl = baseUrlInput.trim().replace(/\/+$/, "");
 
-	options.onAuth?.({
-		url: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html",
-		instructions: "Paste your vLLM API key if your server requires auth. Leave empty for local no-auth mode.",
-	});
-
 	const apiKeyInput = await options.onPrompt({
 		message: "Paste your vLLM API key (optional for local no-auth)",
 		placeholder: DEFAULT_API_KEY,
+		secret: true,
 	});
 	if (options.signal?.aborted) {
 		throw new AIError.LoginCancelledError();

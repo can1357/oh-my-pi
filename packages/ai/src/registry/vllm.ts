@@ -4,10 +4,11 @@ import { DEFAULT_API_KEY } from "./oauth/vllm";
 
 /**
  * vLLM login stores `{ token, baseUrl }` as JSON, so both model discovery and requests must
- * read the endpoint and key from it. A plain key stored before the endpoint prompt is not JSON
- * and is left as-is.
+ * read the endpoint and key from it. Only an object with a string `token` or string `baseUrl`
+ * is the envelope; any other value — a plain key, or raw JSON like `{"key":"secret"}` — is
+ * left verbatim, never unwrapped.
  */
-function parseVllmCredential(raw: string): { token: string | undefined; baseUrl: string | undefined } | undefined {
+export function parseVllmCredential(raw: string): { token: string | undefined; baseUrl: string | undefined } | undefined {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
@@ -16,10 +17,11 @@ function parseVllmCredential(raw: string): { token: string | undefined; baseUrl:
 	}
 	if (typeof parsed !== "object" || parsed === null) return undefined;
 	const { token, baseUrl } = parsed as { token?: unknown; baseUrl?: unknown };
-	return {
+	const envelope = {
 		token: typeof token === "string" ? token : undefined,
 		baseUrl: typeof baseUrl === "string" ? baseUrl : undefined,
 	};
+	return envelope.token !== undefined || envelope.baseUrl !== undefined ? envelope : undefined;
 }
 
 export const vllmTransport: ProviderTransport = {
@@ -36,6 +38,7 @@ export const vllmTransport: ProviderTransport = {
 	},
 	prepareModelDiscovery: config => {
 		if (!config.apiKey) return config;
+		if (config.apiKey === DEFAULT_API_KEY) return { ...config, apiKey: undefined };
 		const credential = parseVllmCredential(config.apiKey);
 		if (!credential) return config;
 		const apiKey = credential.token === DEFAULT_API_KEY ? undefined : credential.token;
