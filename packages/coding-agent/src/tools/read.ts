@@ -1214,7 +1214,9 @@ function attachSelectorToReadPath(
 			: withoutQuestion;
 	const urlTarget = parseReadUrlTarget(urlInput);
 	if (urlTarget) {
-		const merged = mergeParsedSelector(urlTarget.sel, rangeSel, wantRaw);
+		// A separately supplied line is never part of the URL. Keep it explicit as :N-N, not an ambiguous :N.
+		const urlRange = rangeSel?.replace(/^(\d+)$/, "$1-$1");
+		const merged = mergeParsedSelector(urlTarget.sel, urlRange, wantRaw);
 		if (merged === undefined) return undefined;
 		let base = urlTarget.path;
 		if (merged && /^(?:https?:\/\/|www\.)[^/?#]+$/i.test(base)) base = `${base}/`;
@@ -2472,7 +2474,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						programmatic,
 						immutable: true,
 					});
-				if (mayBeLiteral && urlSel.ranges[0].startLine > countTextLines(entry.content)) {
+				// Even an empty response owns :1; report the empty page instead of trying a different URL.
+				if (mayBeLiteral && urlSel.ranges[0].startLine > Math.max(1, countTextLines(entry.content))) {
 					return await literal().catch(selected);
 				}
 				return selected();
