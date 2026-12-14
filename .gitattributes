@@ -50,8 +50,9 @@ poetry.lock -text
 *.cmd text eol=crlf
 *.bat text eol=crlf
 
-# Changelogs use a semantic Keep-a-Changelog merge driver (configured via `bun run setup:git`).
-packages/*/CHANGELOG.md merge=changelog
+# Changelogs default to union merge for clones without setup; `bun run setup:git`
+# overrides this locally via .git/info/attributes with the semantic merge driver.
+packages/*/CHANGELOG.md merge=union
 
 # Minified JSON artifacts: regenerate instead of diffing/merging.
 packages/catalog/src/models.json binary

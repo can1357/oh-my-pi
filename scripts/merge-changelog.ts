@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { $ } from "bun";
 import {
 	appendSubsectionLines,
@@ -25,6 +27,7 @@ import {
 export const MERGE_DRIVER_NAME = "Keep-a-Changelog semantic merge driver";
 export const MERGE_DRIVER_CMD =
 	'sh -c \'if command -v bun >/dev/null 2>&1 && [ -f scripts/merge-changelog.ts ]; then exec bun scripts/merge-changelog.ts "$@"; else exec git merge-file -L ours -L base -L theirs --marker-size "$4" "$2" "$1" "$3"; fi\' merge-changelog %O %A %B %L %P';
+export const CHANGELOG_ATTRIBUTES_LINE = "packages/*/CHANGELOG.md merge=changelog";
 
 export type MergeChangelogResult =
 	| { status: "merged"; content: string }
@@ -679,6 +682,61 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 	};
 }
 
+function hasChangelogAttributeRule(content: string): boolean {
+	for (const rawLine of content.replace(/\r\n/g, "\n").split("\n")) {
+		const trimmed = rawLine.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const tokens = trimmed.split(/\s+/);
+		if (tokens[0] === "packages/*/CHANGELOG.md" && tokens.includes("merge=changelog")) {
+			return true;
+		}
+	}
+	return false;
+}
+
+async function readAttributesFile(filePath: string): Promise<{ existed: boolean; content: string }> {
+	try {
+		return { existed: true, content: await fs.readFile(filePath, "utf8") };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { existed: false, content: "" };
+		}
+		throw error;
+	}
+}
+
+async function appendChangelogAttributeRule(attributesPath: string, existing: string): Promise<void> {
+	await fs.mkdir(path.dirname(attributesPath), { recursive: true });
+	const separator = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+	await fs.writeFile(attributesPath, `${existing}${separator}${CHANGELOG_ATTRIBUTES_LINE}\n`, "utf8");
+}
+
+// Temporarily ensures `<git-common-dir>/info/attributes` activates `merge=changelog`
+// for `packages/*/CHANGELOG.md` (overriding `.gitattributes`'s `merge=union` default)
+// for the duration of `fn`, restoring the original state afterwards.
+export async function withChangelogMergeAttributes<T>(fn: () => Promise<T>): Promise<T> {
+	const check = await $`git rev-parse --git-common-dir`.quiet().nothrow();
+	if (check.exitCode !== 0) {
+		return fn();
+	}
+	const gitCommonDir = path.resolve(process.cwd(), check.stdout.toString().trim());
+	const attributesPath = path.join(gitCommonDir, "info", "attributes");
+	const { existed, content } = await readAttributesFile(attributesPath);
+	if (hasChangelogAttributeRule(content)) {
+		return fn();
+	}
+	await appendChangelogAttributeRule(attributesPath, content);
+	try {
+		return await fn();
+	} finally {
+		if (existed) {
+			await fs.writeFile(attributesPath, content, "utf8");
+		} else {
+			await fs.rm(attributesPath, { force: true });
+		}
+	}
+}
+
 async function installMergeDriver(ifGitRepo: boolean): Promise<number> {
 	const check = await $`git rev-parse --git-common-dir`.quiet().nothrow();
 	if (check.exitCode !== 0) {
@@ -700,6 +758,13 @@ async function installMergeDriver(ifGitRepo: boolean): Promise<number> {
 	if (setDriver.exitCode !== 0) {
 		console.error(`Failed to set git config merge.changelog.driver: ${setDriver.stderr.toString().trim()}`);
 		return 1;
+	}
+
+	const gitCommonDir = path.resolve(process.cwd(), check.stdout.toString().trim());
+	const attributesPath = path.join(gitCommonDir, "info", "attributes");
+	const { content } = await readAttributesFile(attributesPath);
+	if (!hasChangelogAttributeRule(content)) {
+		await appendChangelogAttributeRule(attributesPath, content);
 	}
 
 	console.log(`Configured git merge.changelog driver: ${MERGE_DRIVER_CMD}`);

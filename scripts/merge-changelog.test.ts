@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { parseItems, syntheticLines } from "./fix-changelogs";
-import { MERGE_DRIVER_CMD, mergeChangelogContent } from "./merge-changelog";
+import { CHANGELOG_ATTRIBUTES_LINE, MERGE_DRIVER_CMD, mergeChangelogContent } from "./merge-changelog";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const MERGE_SCRIPT = path.join(REPO_ROOT, "scripts", "merge-changelog.ts");
@@ -2036,11 +2036,24 @@ describe("git integration", () => {
 			expect(failProc.exitCode).toBe(1);
 
 			await runGit(repo, ["init", "-b", "main"]);
+			await Bun.write(path.join(repo, ".gitattributes"), "packages/*/CHANGELOG.md merge=union\n");
+			const beforeAttr = await runGit(repo, ["check-attr", "merge", "packages/coding-agent/CHANGELOG.md"]);
+			expect(beforeAttr.stdout.trim()).toBe("packages/coding-agent/CHANGELOG.md: merge: union");
+
 			const installProc = await $`bun ${MERGE_SCRIPT} --install`.cwd(repo).quiet().nothrow();
 			expect(installProc.exitCode).toBe(0);
 
 			const driver = await runGit(repo, ["config", "--local", "--get", "merge.changelog.driver"]);
 			expect(driver.stdout.trim()).toBe(MERGE_DRIVER_CMD);
+
+			const afterAttr = await runGit(repo, ["check-attr", "merge", "packages/coding-agent/CHANGELOG.md"]);
+			expect(afterAttr.stdout.trim()).toBe("packages/coding-agent/CHANGELOG.md: merge: changelog");
+
+			// Re-running --install is idempotent and does not duplicate the info/attributes line.
+			const reinstallProc = await $`bun ${MERGE_SCRIPT} --install`.cwd(repo).quiet().nothrow();
+			expect(reinstallProc.exitCode).toBe(0);
+			const infoAttrs = await Bun.file(path.join(repo, ".git", "info", "attributes")).text();
+			expect(infoAttrs.split("\n").filter(line => line.trim() === CHANGELOG_ATTRIBUTES_LINE)).toHaveLength(1);
 		} finally {
 			await fs.rm(nonGitDir, { recursive: true, force: true });
 			await fs.rm(repo, { recursive: true, force: true });
