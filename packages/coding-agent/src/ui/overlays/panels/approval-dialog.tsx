@@ -28,6 +28,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { firstCompoundPromptIndex } from "../../../tools/approval";
 import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -56,6 +57,10 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** Start expanded with full details instead of the compact summary. */
+	readonly expanded?: boolean;
+	/** Terminal size, used to allow expanded details up to half the viewport before scrolling. */
+	readonly terminalSize?: Accessor<{ readonly columns: number; readonly rows: number }>;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -115,9 +120,20 @@ function segmentSpans(line: string): TspSpan[] | undefined {
 	return spans;
 }
 
-/** Details rows shown before they scroll. */
-const DETAIL_ROWS = 8;
+/** Index of the first prompted (`? `) segment in a compound `Command:` detail block, or `-1`. */
+function focusCompoundPromptIndex(lines: readonly string[]): number {
+	const commandAt = lines.indexOf("Command:");
+	if (commandAt < 0) return -1;
+	const inCommand = firstCompoundPromptIndex(lines.slice(commandAt));
+	return inCommand < 0 ? -1 : commandAt + inCommand;
+}
 
+/** Details rows shown in compact mode (or without a terminal height) before they scroll. */
+const DETAIL_ROWS = 8;
+/** Fraction of the viewport an expanded prompt's details may use before scrolling. */
+const EXPANDED_HEIGHT_RATIO = 0.5;
+/** Rows reserved for dialog chrome (4) + composer/status (4) when growing taller. */
+const BASE_RESERVED_ROWS = 8;
 export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const options = props.options ?? {};
 	const now = options.now ?? Date.now;
@@ -126,7 +142,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
 	const grants = options.grants ?? [];
-	const expanded = signal(false);
+	const expanded = signal(options.expanded === true && full !== undefined);
+	const revealSeq = signal(0);
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -182,19 +199,28 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
+	const detailRows = (): number => {
+		if (!expanded()) return DETAIL_ROWS;
+		const rows = options.terminalSize?.().rows;
+		if (rows === undefined || rows <= 0) return DETAIL_ROWS;
+		const budget = rows - (BASE_RESERVED_ROWS + ids.length);
+		return Math.max(1, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), budget));
+	};
+	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
-		const page = DETAIL_ROWS - 1;
-		offset.set(
-			Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), details().length - DETAIL_ROWS)),
-		);
+		const page = Math.max(1, detailRows() - 1);
+		const next = untrack(offset) + (by === "page-down" ? page : -page);
+		const hasFocus = untrack(expanded) && focusCompoundPromptIndex(details()) >= 0;
+		offset.set(hasFocus ? next : Math.max(0, next));
 	};
 	const toggle = () => {
 		if (!full) return;
-		expanded.set(!untrack(expanded));
+		const next = !untrack(expanded);
+		expanded.set(next);
 		offset.set(0);
+		if (next) revealSeq.set(untrack(revealSeq) + 1);
 	};
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
 	let timer: Timer | undefined;
@@ -220,15 +246,21 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		<col
 			role="omp.editor.ask.approval"
 			gap="md"
-			term={() => ({
-				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
-				drafting: drafting(),
-				draftHost: options.draft !== undefined,
-				strict,
-				expandable: full !== undefined,
-				expanded: expanded(),
-				offset: offset(),
-			})}
+			term={() => {
+				const rows = detailRows();
+				const focusLine = expanded() ? focusCompoundPromptIndex(details()) : -1;
+				return {
+					title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
+					drafting: drafting(),
+					draftHost: options.draft !== undefined,
+					strict,
+					expandable: full !== undefined,
+					expanded: expanded(),
+					offset: offset(),
+					...(rows !== DETAIL_ROWS ? { detailRows: rows } : {}),
+					...(focusLine >= 0 ? { focusLine } : {}),
+				};
+			}}
 			onKey={key => {
 				if (key.kind === "release") return false;
 				resetCountdown();
@@ -319,16 +351,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			<text key="title" role="omp.approval.title" tone="accent" text={title} />
 			{() =>
 				details().length > 0 && (
-					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
+					<list key="details-scroll" max={() => ({ lines: detailRows() })}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								const cut = !(expanded() && full);
-								return details().map((line, i) => {
+								const isExpanded = expanded();
+								const cut = !isExpanded;
+								const lines = details();
+								const focusLine = isExpanded ? focusCompoundPromptIndex(lines) : -1;
+								const seq = revealSeq();
+								return lines.map((line, i) => {
 									const spans = segmentSpans(line);
+									const reveal =
+										i === focusLine
+											? seq === 0 || i >= summary.length - 1
+												? ("nearest" as const)
+												: { at: "nearest" as const, n: seq }
+											: undefined;
 									return spans ? (
-										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
+										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} reveal={reveal} />
 									) : (
-										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
+										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} reveal={reveal} />
 									);
 								});
 							}}
