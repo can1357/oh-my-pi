@@ -12,6 +12,14 @@ export function isWaitingPollDetails(details: unknown): boolean {
 	return d.jobs.every(job => job?.status === "running");
 }
 
+/**
+ * A wait result whose card stays open for what follows: a waiting poll ({@link isWaitingPollDetails}),
+ * or a wait cut short by news that lands next, such as the job output that woke it.
+ */
+export function isOpenWaitDetails(details: unknown): boolean {
+	return isWaitingPollDetails(details) || (details as CoordinationDetails | undefined)?.interrupted === true;
+}
+
 /** Coordination details retained by wait and background job operations. */
 export type CoordinationOp = "send" | "wait" | "cancel";
 
