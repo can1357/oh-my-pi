@@ -133,6 +133,19 @@ async function expectLeaseLostOnAppend(manager: SessionManager, file: string, id
 	});
 }
 
+class GatedAtomicStorage extends FileSessionStorage {
+	gate: Promise<void> | undefined;
+	entered: PromiseWithResolvers<void> | undefined;
+
+	override async writeLinesAtomic(...args: Parameters<FileSessionStorage["writeLinesAtomic"]>) {
+		if (this.gate) {
+			this.entered?.resolve();
+			await this.gate;
+		}
+		return super.writeLinesAtomic(...args);
+	}
+}
+
 describe("session leases after a daemon restart", () => {
 	it.each(["append", "rewrite"])(
 		"keeps the original journal and reclaims its lease on an uncontested %s",
@@ -593,6 +606,43 @@ describe("session leases after a daemon restart", () => {
 			expect(storage.hasSessionClaim(id, file)).toBe(true);
 		} finally {
 			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not mark a rewrite current when ownership is lost while it stages", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-staged-refusal-");
+		const storage = new GatedAtomicStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "revised";
+
+			const gate = Promise.withResolvers<void>();
+			storage.gate = gate.promise;
+			storage.entered = Promise.withResolvers<void>();
+			const rewriting = manager.rewriteEntries();
+			await storage.entered.promise;
+			const peer = await restartDaemon(daemon);
+			expect(
+				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
+			).toBe(true);
+			gate.resolve();
+			await rewriting;
+
+			storage.gate = undefined;
+			manager.flushSync();
+			const files = storage.listFilesSync(dir.path(), "*.jsonl");
+			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
+			// The refused rewrite must not be acknowledged as durable: the next
+			// flush continues lease-lost with the revised entry intact, and the
+			// peer-owned original file still holds the pre-rewrite entry.
+			expect(texts.some(t => t.includes("revised"))).toBe(true);
+			expect(await Bun.file(file).text()).toContain("before");
+		} finally {
+			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
 });

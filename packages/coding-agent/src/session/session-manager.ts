@@ -233,16 +233,15 @@ function publishStagedFileSync(from: string, to: string): void {
 		fs.linkSync(from, to);
 	} catch (linkError) {
 		if (isFsError(linkError) && linkError.code === "EEXIST") return;
-		const temp = `${to}.tmp-${crypto.randomUUID()}`;
+		// Filesystems without hard links (exFAT, some SMB mounts) fail the link
+		// itself; fall back to an exclusive copy like moveEntryWithoutReplacing,
+		// removing any partial destination on failure.
 		try {
-			fs.copyFileSync(from, temp);
-			try {
-				fs.linkSync(temp, to);
-			} catch (publishError) {
-				if (!isFsError(publishError) || publishError.code !== "EEXIST") throw publishError;
-			}
-		} finally {
-			fs.rmSync(temp, { force: true });
+			fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+		} catch (copyError) {
+			if (isFsError(copyError) && copyError.code === "EEXIST") return;
+			fs.rmSync(to, { force: true });
+			throw copyError;
 		}
 	}
 }
@@ -2571,13 +2570,17 @@ export class SessionManager {
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
 				const body = this.#serializeBody();
+				let ownershipRefused = false;
 				const options = {
 					expectedSize: this.#expectedDiskSize,
-					commitGuard: () =>
-						!this.#released &&
-						this.#diskEpoch === epoch &&
-						!this.#continuationReason() &&
-						!this.#relocationOwnershipLost(),
+					commitGuard: () => {
+						if (this.#released || this.#diskEpoch !== epoch) return false;
+						if (this.#continuationReason() || this.#relocationOwnershipLost()) {
+							ownershipRefused = true;
+							return false;
+						}
+						return true;
+					},
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
@@ -2607,6 +2610,15 @@ export class SessionManager {
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
+					return false;
+				}
+				if (ownershipRefused) {
+					// Ownership was lost while staging and the epoch never moved, so
+					// no superseding rewrite owns durability: nothing published.
+					// Stay non-current; the next write continues lease-lost with
+					// every entry still in memory.
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
 					return false;
 				}
 				this.#recordFullRewrite(body.bytes);

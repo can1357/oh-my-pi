@@ -159,6 +159,27 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
+	it("copies artifacts when hard links are unsupported", async () => {
+		using dir = TempDir.createSync("omp-artifacts-nolink-");
+		const source = dir.join("source.jsonl");
+		const dest = dir.join("dest.jsonl");
+		await Bun.write(dir.join("source", "keep.log"), "existing");
+		await Bun.write(dir.join("source", "new.log"), "fresh");
+		await Bun.write(dir.join("dest", "keep.log"), "original");
+		const spy = spyOn(fs, "linkSync").mockImplementation(() => {
+			const error = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+			error.code = "EPERM";
+			throw error;
+		});
+		try {
+			await copySessionArtifacts(source, dest);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await Bun.file(dir.join("dest", "keep.log")).text()).toBe("original");
+		expect(await Bun.file(dir.join("dest", "new.log")).text()).toBe("fresh");
+	}, 30_000);
+
 	it("does not let a superseded async copy recreate a draft consumed after flushSync", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-artifacts-supersede-");
