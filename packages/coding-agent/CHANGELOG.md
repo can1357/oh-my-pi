@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `wait` now shows the time left for a `bash` command that moved to the background instead of saying `no deadline`. It also shows when the timer is paused for approval.
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes

@@ -45,7 +45,7 @@ export interface AsyncJobWire {
 	readonly generation: number;
 	readonly origin?: AsyncJob["origin"];
 	readonly holdsRun?: boolean;
-	readonly deadlineAt?: number;
+	readonly deadlineAt?: AsyncJob["deadlineAt"];
 	readonly quietEligible?: boolean;
 	readonly quiet?: boolean;
 	readonly resultTail?: JobResultTail;
@@ -139,6 +139,7 @@ export interface WireRunContext {
 	readonly signal: AbortSignal;
 	readonly reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	readonly markRunning: WireCallback<[]>;
+	readonly setDeadlineAt?: WireCallback<[deadlineAt: number | null]>;
 	/** Present for jobs registered with a feed: applies the body's final delta before its result lands. */
 	readonly pushFeed?: WireCallback<[delta: JobFeedDelta]>;
 }

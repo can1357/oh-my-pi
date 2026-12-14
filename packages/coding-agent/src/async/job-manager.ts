@@ -161,7 +161,8 @@ export interface AsyncJob {
 	readonly generation: number;
 	origin?: AsyncJobOrigin;
 	holdsRun?: boolean;
-	deadlineAt?: number;
+	/** Absolute time in ms, null while the clock is paused, undefined for an unbounded job. */
+	deadlineAt?: number | null;
 	quietEligible?: boolean;
 	quiet?: boolean;
 	outputs?: JobOutputSet;
@@ -432,6 +433,8 @@ export interface AsyncJobRunContext {
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	/** Clear the queued flag once the job actually starts executing. */
 	markRunning: () => void;
+	/** Keep a pausable command's displayed deadline in sync with its execution clock. */
+	setDeadlineAt?: (deadlineAt: number | null) => void;
 }
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
@@ -851,6 +854,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					jobId: id,
 					signal: abortController.signal,
 					reportProgress,
+					setDeadlineAt:
+						job.origin === "command" && job.deadlineAt !== undefined
+							? at => {
+									job.deadlineAt = at;
+								}
+							: undefined,
 					markRunning: () => {
 						if (!job.queued) return;
 						job.queued = false;
@@ -1198,7 +1207,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.ownerId = ownerId;
 			job.quietEligible = false;
 			this.#watchedJobs.delete(job.id);
-			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
+			moved.push({
+				id: job.id,
+				label: job.label,
+				deadlineAt: job.deadlineAt ?? undefined,
+				observeOnly: job.holdsRun === false,
+			});
 		}
 		for (const job of moved) this.#notifyJobsChanged(job.id);
 		return moved;

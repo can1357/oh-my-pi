@@ -806,8 +806,15 @@ function toolCommandSignal(signal: AbortSignal | undefined): { signal: AbortSign
  * the user's time is not the run's, and `hold` (the waiting call's foreground hold) is taken, until the
  * returned release runs once.
  */
-function verdictWait(deadline: ShellDeadline | undefined, hold?: () => () => void): () => void {
-	if (deadline) pauseShellJobDeadline(deadline);
+function verdictWait(
+	deadline: ShellDeadline | undefined,
+	setDeadlineAt?: (at: number | null) => void,
+	hold?: () => () => void,
+): () => void {
+	if (deadline) {
+		pauseShellJobDeadline(deadline);
+		setDeadlineAt?.(null);
+	}
 	const release = hold?.();
 	let open = true;
 	return () => {
@@ -815,6 +822,11 @@ function verdictWait(deadline: ShellDeadline | undefined, hold?: () => () => voi
 		open = false;
 		release?.();
 		deadline?.resume();
+		if (deadline && setDeadlineAt) {
+			// Nested approval waits only restart the clock on the last release.
+			const remaining = deadline.remainingMs();
+			if (remaining !== null) setDeadlineAt(Date.now() + remaining);
+		}
 	};
 }
 
@@ -1739,23 +1751,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
 		// run while the call still waits on it; once backgrounded the run just waits for the user.
+		const startedAt = Date.now();
 		const deadline = options.timeoutMs ? new ShellDeadline(options.timeoutMs) : undefined;
 		const { onApprovalPrompt, onAwaitingVerdict } = options;
-		const toolContext: AgentToolContext | undefined = options.context && {
-			...options.context,
-			...(onApprovalPrompt && {
-				onApprovalPrompt: () => {
-					if (!backgrounded) onApprovalPrompt();
-				},
-			}),
-			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
-			awaitingApproval: () => verdictWait(deadline),
-		};
-
 		const jobId = manager.register(
 			"bash",
 			label,
-			async ({ jobId, signal: runSignal, reportProgress }) => {
+			async ({ jobId, signal: runSignal, reportProgress, setDeadlineAt }) => {
+				const toolContext: AgentToolContext | undefined = options.context && {
+					...options.context,
+					...(onApprovalPrompt && {
+						onApprovalPrompt: () => {
+							if (!backgrounded) onApprovalPrompt();
+						},
+					}),
+					awaitingVerdict: () =>
+						verdictWait(deadline, setDeadlineAt, backgrounded ? undefined : onAwaitingVerdict),
+					awaitingApproval: () => verdictWait(deadline, setDeadlineAt),
+				};
 				// Records the job's progress and shows it on the call's card: plain output
 				// while the call still waits on it, the job frame (`details.async`) once
 				// backgrounded, so the card keeps filling and settles with the job.
@@ -1941,6 +1954,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				foreground: true,
 				origin: "command",
+				startTime: startedAt,
+				deadlineAt: options.timeoutMs === undefined ? undefined : startedAt + options.timeoutMs,
 				outputs: runJobOutputs(journal, streams, sanitizeOutput),
 				process: {
 					command: observableCommand,
