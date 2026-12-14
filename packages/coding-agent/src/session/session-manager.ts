@@ -5000,6 +5000,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
+		promptPrelude?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5019,6 +5020,7 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
+			promptPrelude,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

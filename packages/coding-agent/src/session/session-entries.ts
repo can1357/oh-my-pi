@@ -569,6 +569,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	excludeFromContext?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this entry. */
 	historyRewriteAt?: number;
+	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
+	promptPrelude?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
