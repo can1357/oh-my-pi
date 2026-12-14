@@ -606,6 +606,52 @@ function hasPwshReinterpretableArg(
 	return false;
 }
 
+/** A word the analyzer could leave raw that is still plain text: no quotes, globs, braces, tilde or `$`. */
+const PLAIN_WORD_RE = /^[A-Za-z0-9_@%+=:,./-]+$/u;
+/**
+ * A word whose only expansions are plain parameters inside double quotes (`"$NAME"`, `"${NAME}"`,
+ * also amid quoted or plain text). Such an expansion yields exactly one word: no field splitting,
+ * no globbing, and nothing runs. Unquoted parameters, `${NAME...}` operators, special and
+ * positional parameters, substitutions and backslashes do not match.
+ */
+const QUOTED_PARAMETER_WORD_RE =
+	/^(?:[A-Za-z0-9_@%+=:,./-]|"(?:[^"\\`$]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])|\$\{[A-Za-z_][A-Za-z0-9_]*\})*")+$/u;
+const PARAMETER_NAME_RE = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/gu;
+
+/**
+ * Returns `true` when a single simple command is literal except for plain double-quoted parameters in
+ * its arguments, so an `allow` rule may vouch for it. The command word stays literal; it is not a shell,
+ * interpreter, launcher or state-changing builtin; it is not a `git push`; there are no leading
+ * assignments; and `IFS` is never tolerated. The caller must still let every `deny`/`prompt` rule
+ * that matches outrank the `allow`.
+ */
+export function isQuotedParameterAllowEligible(simple: ApprovalSimpleCommand): boolean {
+	if (simple.expansionFree || simple.assignNames.length > 0 || simple.argv.length < 2) return false;
+	const [executable, ...args] = simple.argv as [string, ...string[]];
+	if (!PLAIN_WORD_RE.test(executable)) return false;
+	const commandName = commandBasename(executable);
+	if (
+		SHELL_STATEFUL_COMMANDS.has(commandName) ||
+		SHELL_INTERPRETER_COMMANDS.has(commandName) ||
+		Object.hasOwn(LAUNCHERS, commandName.toLowerCase()) ||
+		commandName === "eval" ||
+		commandName === "xargs"
+	) {
+		return false;
+	}
+	if (commandName === "git" && args.includes("push")) return false;
+	let hasParameter = false;
+	for (const word of args) {
+		if (PLAIN_WORD_RE.test(word)) continue;
+		if (!QUOTED_PARAMETER_WORD_RE.test(word)) return false;
+		for (const [, name] of word.matchAll(PARAMETER_NAME_RE)) {
+			if (name === "IFS") return false;
+			hasParameter = true;
+		}
+	}
+	return hasParameter && !hasReinterpretableExecutionArg(simple.argv, simple.globWordIndices);
+}
+
 /** Returns `true` when an `&&` clause is a strictly literal, non-stateful simple command eligible for per-clause `allow`. */
 export function isCompoundLiteralClauseEligible(
 	clause: ApprovalAndClause,

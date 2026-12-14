@@ -106,6 +106,7 @@ import {
 	extractLiteralAndChainFromAnalysis,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
+	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
 import {
@@ -474,7 +475,22 @@ function findBashApprovalPatternRule(
 		extraRestrictionSegments.length === 0 &&
 		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
 	if (!allowEligible) {
-		return findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		const restriction = findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		if (
+			restriction ||
+			extraRestrictionSegments.length > 0 ||
+			!analysis ||
+			analysis.hasComment ||
+			!simple ||
+			!isQuotedParameterAllowEligible(simple)
+		) {
+			return restriction;
+		}
+		// Plain double-quoted parameters in arguments: an `allow` may vouch for the command, but only
+		// once no `deny` or `prompt` rule matches, whatever the list order.
+		return rules.find(
+			rule => rule.approval === "allow" && simpleCommandAllowsRule(command, simple, rule, allowedEnvVars),
+		);
 	}
 	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
 }

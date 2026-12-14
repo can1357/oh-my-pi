@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash `allow` rules now vouch for a command whose arguments hold plain double-quoted parameters (`gh api "repos/$OWNER/$REPO"`, `rm -f "$TMPDIR/x"`). The command word stays literal; shells, interpreters, launchers, state-changing builtins and `git push` are excluded; `IFS`, unquoted, positional and special parameters and `${NAME...}` operators stay control; and any matching `deny` or `prompt` rule outranks the `allow`
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
