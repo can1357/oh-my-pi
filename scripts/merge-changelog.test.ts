@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
+import { parseItems, syntheticLines } from "./fix-changelogs";
 import { mergeChangelogContent } from "./merge-changelog";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -36,7 +37,8 @@ async function initTempRepo(): Promise<string> {
 	await runGit(dir, ["config", "user.email", "test@example.com"]);
 	await runGit(dir, ["config", "commit.gpgsign", "false"]);
 	await runGit(dir, ["config", "merge.changelog.name", "Keep-a-Changelog semantic merge driver"]);
-	const quotedScript = `'${MERGE_SCRIPT.replaceAll("\\", "/").replaceAll("'", "'\\''").replaceAll("%", "%%")}'`;
+	const normalizedScript = process.platform === "win32" ? MERGE_SCRIPT.replaceAll("\\", "/") : MERGE_SCRIPT;
+	const quotedScript = `'${normalizedScript.replaceAll("'", "'\\''").replaceAll("%", "%%")}'`;
 	await runGit(dir, ["config", "merge.changelog.driver", `bun ${quotedScript} %O %A %B %L %P`]);
 	await Bun.write(path.join(dir, ".gitattributes"), "packages/*/CHANGELOG.md merge=changelog\n");
 	return dir;
@@ -1486,6 +1488,221 @@ describe("mergeChangelogContent", () => {
 		expect(mergeChangelogContent(base, oursWideMarkers, theirs)).toEqual({
 			status: "fallback",
 			reason: "existing conflict markers",
+		});
+	});
+
+	test("does not treat pre-existing historical keys as newly released when both sides make identical historical edits (R2-1)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"- Old typo",
+			"",
+		].join("\n");
+
+		const ours = base.replace("- Old typo", "- Fixed old typo").replace("### Fixed\n\n- Shared bullet\n\n", "");
+		const theirs = base
+			.replace("- Old typo", "- Fixed old typo")
+			.replace(
+				"## [Unreleased]\n\n### Fixed\n\n- Shared bullet",
+				"## [Unreleased]\n\n### Fixed\n\n- Shared bullet reworded",
+			);
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "fallback",
+			reason: "both sides modified the same unreleased entry",
+			semantic: true,
+		});
+	});
+
+	test("marks fallback as semantic when both sides modify released sections differently (R2-2)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Shared bullet",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const theirs = base
+			.replace("- Shared bullet", "- Shared bullet reworded")
+			.replace("- Old fix", "- Old fix corrected");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "fallback",
+			reason: "both sides modified released sections",
+			semantic: true,
+		});
+	});
+
+	test("parses CommonMark tab indentation, marker content column, and ATX headings in parseItems and mergeChangelogContent (R2-3)", () => {
+		const tabNested = parseItems(syntheticLines(["- Parent", "\t- Nested"]));
+		expect(tabNested).toEqual([
+			{
+				startLine: 0,
+				endLine: 0,
+				lines: ["- Parent", "\t- Nested"],
+			},
+		]);
+
+		const markerCol = parseItems(syntheticLines(["-   A", "  - B"]));
+		expect(markerCol).toEqual([
+			{
+				startLine: 0,
+				endLine: 0,
+				lines: ["-   A"],
+			},
+			{
+				startLine: 0,
+				endLine: 0,
+				lines: ["  - B"],
+			},
+		]);
+
+		const atxTerminated = parseItems(syntheticLines(["- Item", "#### Details", "- Next"]));
+		expect(atxTerminated).toEqual([
+			{
+				startLine: 0,
+				endLine: 0,
+				lines: ["- Item"],
+			},
+			{
+				startLine: 0,
+				endLine: 0,
+				lines: ["- Next"],
+			},
+		]);
+
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Existing unreleased",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released parent",
+			"",
+		].join("\n");
+		const ours = base.replace("- Existing unreleased", "- Existing unreleased\n- Ours fix");
+		const theirs = base.replace("- Released parent", "- Released parent\n\t- Nested");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Existing unreleased",
+				"- Ours fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released parent",
+				"\t- Nested",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("preserves target entries in chained cross-category replacements (R2-4)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- A",
+			"",
+			"### Fixed",
+			"",
+			"- B",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = base.replace("- A", "- A\n- Ours addition");
+		const theirs = base
+			.replace("### Added\n\n- A", "### Added\n\n- B")
+			.replace("### Fixed\n\n- B", "### Fixed\n\n- C");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- B",
+				"- Ours addition",
+				"",
+				"### Fixed",
+				"",
+				"- C",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
 		});
 	});
 });

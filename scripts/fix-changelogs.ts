@@ -129,7 +129,39 @@ function isListItemLine(line: string): boolean {
 }
 
 function leadingIndent(line: string): number {
-	return line.length - line.trimStart().length;
+	let col = 0;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (ch === " ") {
+			col += 1;
+		} else if (ch === "\t") {
+			col += 4 - (col % 4);
+		} else {
+			break;
+		}
+	}
+	return col;
+}
+
+function itemContentColumn(line: string): number {
+	const indent = leadingIndent(line);
+	const afterDash = line.trimStart().slice(1);
+	let spacesAfterDash = 0;
+	let col = indent + 1;
+	for (let i = 0; i < afterDash.length; i++) {
+		const ch = afterDash[i];
+		if (ch === " ") {
+			spacesAfterDash += 1;
+			col += 1;
+		} else if (ch === "\t") {
+			const advance = 4 - (col % 4);
+			spacesAfterDash += advance;
+			col += advance;
+		} else {
+			break;
+		}
+	}
+	return spacesAfterDash > 4 ? indent + 2 : indent + 1 + spacesAfterDash;
 }
 
 function normalizeItemText(text: string): string {
@@ -264,7 +296,7 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 			continue;
 		}
 
-		const currentItemIndent = leadingIndent(line.text);
+		const currentContentCol = itemContentColumn(line.text);
 		const start = index;
 		index++;
 		let sawBlankLine = false;
@@ -276,7 +308,7 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 				continue;
 			}
 			if (isListItemLine(nextText)) {
-				if (leadingIndent(nextText) < currentItemIndent + 2) {
+				if (leadingIndent(nextText) < currentContentCol) {
 					break;
 				}
 				sawBlankLine = false;
@@ -284,8 +316,8 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 				continue;
 			}
 			if (
-				leadingIndent(nextText) < currentItemIndent + 2 &&
-				(sawBlankLine || /^(?:[*+] |1[.)] )/.test(nextText.trimStart()))
+				leadingIndent(nextText) < currentContentCol &&
+				(sawBlankLine || /^(?:[*+] |1[.)] )/.test(nextText.trimStart()) || /^\s*#{1,6}\s/.test(nextText))
 			) {
 				break;
 			}

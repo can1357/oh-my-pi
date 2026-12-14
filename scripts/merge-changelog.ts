@@ -442,9 +442,31 @@ function applyDeltaToUnreleased(
 		}
 	}
 
+	const pendingRemovalCounts = new Map<string, number>();
+	const countedReplacementTargets = new Set<string>();
+	for (const replacement of delta.replacements) {
+		const targetComposite = compositeKey(replacement.category, replacement.oldKey);
+		if (countedReplacementTargets.has(targetComposite)) continue;
+		countedReplacementTargets.add(targetComposite);
+		let count = 0;
+		for (const subsection of unreleased.subsections) {
+			if (subsection.title !== replacement.category) continue;
+			for (const item of parseItems(subsection.lines)) {
+				if (itemTextKey(item.lines) === replacement.oldKey) {
+					count++;
+				}
+			}
+		}
+		if (count > 0) {
+			pendingRemovalCounts.set(replacement.oldKey, (pendingRemovalCounts.get(replacement.oldKey) ?? 0) + count);
+		}
+	}
+
 	for (const replacement of delta.replacements) {
 		const { category, oldKey, newEntry } = replacement;
-		const alreadyExists = (unreleasedKeyCounts.get(newEntry.key) ?? 0) > 0 || releasedKeys.has(newEntry.key);
+		const survivingCount =
+			(unreleasedKeyCounts.get(newEntry.key) ?? 0) - (pendingRemovalCounts.get(newEntry.key) ?? 0);
+		const alreadyExists = survivingCount > 0 || releasedKeys.has(newEntry.key);
 		const replacedCount = replaceItemInCategory(
 			unreleased,
 			category,
@@ -453,6 +475,7 @@ function applyDeltaToUnreleased(
 		);
 		if (replacedCount > 0) {
 			decrementKeyCount(unreleasedKeyCounts, oldKey, replacedCount);
+			decrementKeyCount(pendingRemovalCounts, oldKey, replacedCount);
 			if (!alreadyExists) {
 				unreleasedKeyCounts.set(newEntry.key, (unreleasedKeyCounts.get(newEntry.key) ?? 0) + 1);
 			}
@@ -539,10 +562,16 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 		haveIdenticalReleases(oursSplit.archiveLink, oursDoc, theirsSplit.archiveLink, theirsDoc);
 
 	if (oursRel.changedReleases && theirsRel.changedReleases && !bothChangedIdenticalReleases) {
-		return { status: "fallback", reason: "both sides modified released sections" };
+		return { status: "fallback", reason: "both sides modified released sections", semantic: true };
 	}
 
-	const identicalReleaseKeys = bothChangedIdenticalReleases ? collectReleasedItemKeys(oursDoc) : new Set<string>();
+	const identicalReleaseKeys = new Set<string>();
+	if (bothChangedIdenticalReleases) {
+		const baseReleasedKeys = collectReleasedItemKeys(baseDoc);
+		for (const key of collectReleasedItemKeys(oursDoc)) {
+			if (!baseReleasedKeys.has(key)) identicalReleaseKeys.add(key);
+		}
+	}
 	const oursDelta = computeUnreleasedDelta(baseDoc, oursDoc, oursRel.misplacedAdditions, identicalReleaseKeys);
 	const theirsDelta = computeUnreleasedDelta(baseDoc, theirsDoc, theirsRel.misplacedAdditions, identicalReleaseKeys);
 
