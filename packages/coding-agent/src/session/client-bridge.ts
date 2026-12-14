@@ -1,3 +1,5 @@
+import type { TodoPhase } from "../tools/details/todo";
+
 /**
  * ClientBridge — abstraction over capabilities provided by an external client
  * (e.g. ACP editor host) that the agent can route through instead of operating
@@ -74,6 +76,8 @@ export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
+	/** A journaled edit outside a native todo result, with secrets masked as in history. */
+	onTodoCommit?(phases: TodoPhase[]): void;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
 	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;

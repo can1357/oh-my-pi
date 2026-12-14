@@ -13873,8 +13873,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
-		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: this.#todo.phases });
+		// Hooks can edit a copy of the native tool's unmasked cache. Only the
+		// projected snapshot may cross into history or the editor's plan.
+		const snapshot = this.#todo.phases;
+		const visible = this.#obfuscator?.obfuscateObject(snapshot) ?? snapshot;
+		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: visible });
 		for (const id of this.#pendingTodoResults.keys()) this.#pendingTodoResults.set(id, true);
+		this.#clientBridge?.onTodoCommit?.(visible);
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

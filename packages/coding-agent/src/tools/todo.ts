@@ -207,20 +207,23 @@ function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
 	return Array.isArray(phases) ? withoutBlocked(phases as TodoPhase[]) : undefined;
 }
 
+/** The latest canonical snapshot and its journal source, including explicit clears. */
+export function getLatestTodoSnapshot(
+	entries: readonly SessionEntry[],
+): { entry: SessionEntry; phases: TodoPhase[] } | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		const phases = canonicalTodoPhases(entry);
+		if (phases) return { entry, phases };
+	}
+	return undefined;
+}
+
 /** Identify the latest durable canonical todo snapshot on the active branch. */
 export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnapshotIdentity | undefined {
-	let latest: TodoPhase[] | undefined;
-	let sourceEntryId: string | undefined;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const phases = canonicalTodoPhases(entries[i]);
-		if (phases) {
-			latest = phases;
-			sourceEntryId = entries[i].id;
-			break;
-		}
-	}
-	if (!latest || !sourceEntryId) return undefined;
-	return { sourceEntryId, fingerprint: todoPhasesFingerprint(latest) };
+	const snapshot = getLatestTodoSnapshot(entries);
+	if (!snapshot) return undefined;
+	return { sourceEntryId: snapshot.entry.id, fingerprint: todoPhasesFingerprint(snapshot.phases) };
 }
 
 /** Return the persisted HUD choice only when it targets the current canonical snapshot exactly. */
@@ -257,11 +260,8 @@ export function createTodoHudStateData(
 }
 
 export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const phases = canonicalTodoPhases(entries[i]);
-		if (phases) return clonePhases(phases);
-	}
-	return [];
+	const snapshot = getLatestTodoSnapshot(entries);
+	return snapshot ? clonePhases(snapshot.phases) : [];
 }
 
 /** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */

@@ -103,6 +103,7 @@ import {
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
 import { ToolError } from "../../tools/tool-errors";
+import { getLatestTodoSnapshot } from "../../tools/todo";
 import {
 	DEFAULT_TTS_SPEED,
 	DEFAULT_TTS_VOICE,
@@ -118,6 +119,7 @@ import { createAcpClientBridge } from "./acp-client-bridge";
 import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
+	mapTodoPhasesToPlanUpdate,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
@@ -432,6 +434,8 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	pendingTodoPlan?: SessionUpdate;
+	todoDelivery?: Promise<void>;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
@@ -1419,6 +1423,18 @@ export class AcpAgent implements Agent {
 	}
 
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		if (
+			(event.type === "tool_execution_end" && event.toolName === "todo") ||
+			event.type === "todo_reminder" ||
+			event.type === "todo_auto_clear"
+		) {
+			const turn = record.promptTurn;
+			this.#queueTodoDelivery(record, async () => {
+				// Cancel cleanup may have released the slot to the next prompt.
+				if (record.promptTurn === turn) await this.#handlePromptEvent(record, event);
+			});
+			return;
+		}
 		const handling = this.#handlePromptEvent(record, event).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
@@ -1426,6 +1442,23 @@ export class AcpAgent implements Agent {
 		void handling.finally(() => {
 			record.promptEventHandlers.delete(handling);
 		});
+	}
+
+	// A native result awaits its tool card before publishing its plan. Reserve
+	// its place now so a later hook edit cannot be overtaken by that await.
+	#queueTodoDelivery(record: ManagedSessionRecord, deliver: () => Promise<void>): void {
+		const delivery = record.todoDelivery ? record.todoDelivery.then(deliver) : deliver();
+		record.todoDelivery = this.#trackLifetimeDelivery(record, "plan", delivery);
+	}
+
+	#publishTodoPlan(record: ManagedSessionRecord, update: SessionUpdate): void {
+		if (!record.lifetimeUpdatesReady) {
+			record.pendingTodoPlan = update;
+			return;
+		}
+		this.#queueTodoDelivery(record, () =>
+			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }),
+		);
 	}
 
 	async #waitForPromptEventHandlers(record: ManagedSessionRecord): Promise<void> {
@@ -2022,6 +2055,7 @@ export class AcpAgent implements Agent {
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
 			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
+			onTodoCommit: phases => this.#publishTodoPlan(record, mapTodoPhasesToPlanUpdate(phases)),
 			get deferAgentInitiatedTurns() {
 				const promptTurn = record.promptTurn;
 				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
@@ -2149,11 +2183,15 @@ export class AcpAgent implements Agent {
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
+		if (record.pendingTodoPlan) {
+			this.#publishTodoPlan(record, record.pendingTodoPlan);
+			record.pendingTodoPlan = undefined;
+		}
 	}
 
-	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
+	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): Promise<void> {
 		record.promptEventHandlers.add(delivery);
-		void delivery.then(
+		return delivery.then(
 			() => {
 				record.promptEventHandlers.delete(delivery);
 			},
@@ -2267,6 +2305,7 @@ export class AcpAgent implements Agent {
 			await this.#flushUnreportedTurnError(record, event);
 			await this.#emitEndOfTurnUpdates(record);
 			await this.#waitForAcpPromptIdle(record, promptTurn);
+			if (record.todoDelivery) await record.todoDelivery;
 			// A follow-up turn's `agent_end` handler can settle the prompt first; this
 			// handler must not then reset or settle the next prompt's state.
 			if (promptTurn.settled) return;
@@ -3221,6 +3260,16 @@ export class AcpAgent implements Agent {
 			)) {
 				await this.#connection.sessionUpdate(notification);
 			}
+		}
+		// Custom edits are not messages. Restore one only when it still owns
+		// the list; a later native result has already published its own plan.
+		const snapshot = getLatestTodoSnapshot(record.session.sessionManager.getBranchView());
+		if (snapshot?.entry.type === "custom") {
+			record.pendingTodoPlan = undefined;
+			await this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: mapTodoPhasesToPlanUpdate(snapshot.phases),
+			});
 		}
 	}
 

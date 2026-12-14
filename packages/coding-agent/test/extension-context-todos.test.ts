@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, discoverAuthStorage, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -15,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { ClientSideConnection, ndJsonStream, type SessionUpdate } from "@oh-my-pi/pi-utils/acp";
 
 const PHASES: TodoPhase[] = [
 	{ name: "Build", tasks: [{ content: "Parse receipts", status: "completed" }] },
@@ -173,6 +175,139 @@ describe("ExtensionContext todo phases", () => {
 			expect(replay(session)[1]?.tasks[0]?.status).toBe("completed");
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	async function openAcp(extension: ExtensionFactory) {
+		const session = await open(extension);
+		authStorage.keys.setRuntime("openai", "test-key");
+		const updates: SessionUpdate[] = [];
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+				sessionUpdate: async ({ update }) => void updates.push(update),
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async () => session,
+		);
+		await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+		const cwd = session.sessionManager.getCwd();
+		const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+		return {
+			session,
+			server,
+			updates,
+			plans: () => updates.filter(update => update.sessionUpdate === "plan").map(update => update.entries),
+			prompt: (text: string) => client.prompt({ sessionId, prompt: [{ type: "text", text }] }),
+			reload: async () => {
+				updates.length = 0;
+				await client.loadSession({ sessionId, cwd, mcpServers: [] });
+			},
+			async [Symbol.asyncDispose]() {
+				await client.closeSession({ sessionId });
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			},
+		};
+	}
+
+	it("keeps superseded todo snapshots on ACP cards while streaming and replaying masked edits and clears", async () => {
+		const secret = "synthetic-acp-todo-secret-987";
+		await using acp = await openAcp(pi => {
+			pi.on("tool_result", (event, ctx) => {
+				if (event.toolName !== "todo" || event.input.op !== "init") return;
+				if (event.toolCallId === "clear") {
+					ctx.commitTodoPhases([]);
+					return;
+				}
+				const task = ctx.getTodoPhases()[0]!.tasks[0]!;
+				ctx.commitTodoPhases([
+					{ name: "Build", tasks: [{ content: `Review ${task.content}`, status: "abandoned" }] },
+					PHASES[1]!,
+				]);
+			});
+		});
+		const { session, plans, updates } = acp;
+		const { placeholder } = await session.registerNamedSecret("acp-todo-token", secret);
+		const call = (id: string, args: Record<string, unknown>) => ({
+			content: [{ type: "toolCall" as const, id, name: "todo", arguments: args }],
+		});
+		session.agent.streamFn = createMockModel({
+			responses: [
+				call("replace", { op: "init", items: [placeholder, "Old"] }),
+				{ content: ["ok"] },
+				call("finish", { op: "done", task: "Publish" }),
+				{ content: ["ok"] },
+				call("clear", { op: "init", items: ["Discard"] }),
+				{ content: ["ok"] },
+			],
+		}).stream;
+		const review = { content: `Review ${placeholder}`, status: "completed", priority: "medium" } as const;
+		const publish = { content: "Publish", status: "in_progress", priority: "medium" } as const;
+		await acp.prompt("plan");
+		expect(plans()).toEqual([[review, publish]]);
+		expect(
+			updates.find(update => update.sessionUpdate === "tool_call_update" && update.status === "completed"),
+		).toMatchObject({
+			toolCallId: "replace",
+			rawOutput: { details: { phases: [{ tasks: [{ content: placeholder }, { content: "Old" }] }] } },
+		});
+		expect(JSON.stringify(updates)).not.toContain(secret);
+		expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(secret);
+
+		await acp.reload();
+		expect(plans()).toEqual([[review, publish]]);
+		await acp.prompt("finish");
+		await acp.prompt("clear");
+		expect(plans()).toEqual([[review, publish], [review, { ...publish, status: "completed" }], []]);
+		expect(JSON.stringify(updates)).not.toContain(secret);
+		await acp.reload();
+		expect(plans()).toEqual([[review, { ...publish, status: "completed" }], []]);
+	});
+
+	it("orders startup and tool_execution_end edits around a delayed ACP todo card", async () => {
+		const edited = Promise.withResolvers<void>();
+		await using acp = await openAcp(pi => {
+			pi.on("session_start", (_event, ctx) => ctx.commitTodoPhases(PHASES));
+			pi.on("tool_execution_end", (event, ctx) => {
+				if (event.toolName !== "todo") return;
+				ctx.commitTodoPhases([]);
+				edited.resolve();
+			});
+		});
+		acp.session.agent.streamFn = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "init", name: "todo", arguments: { op: "init", items: ["Initial"] } }],
+				},
+				{ content: ["ok"] },
+			],
+		}).stream;
+		const send = acp.server.sessionUpdate.bind(acp.server);
+		const delivery = vi.spyOn(acp.server, "sessionUpdate").mockImplementation(async notification => {
+			const { update } = notification;
+			if (update.sessionUpdate === "tool_call_update" && update.status === "completed") await edited.promise;
+			await send(notification);
+		});
+		try {
+			await acp.prompt("plan");
+			expect(acp.plans()).toEqual([
+				[
+					{ content: "Parse receipts", priority: "medium", status: "completed" },
+					{ content: "Publish", priority: "medium", status: "in_progress" },
+				],
+				[{ content: "Initial", priority: "medium", status: "in_progress" }],
+				[],
+			]);
+		} finally {
+			delivery.mockRestore();
 		}
 	});
 
