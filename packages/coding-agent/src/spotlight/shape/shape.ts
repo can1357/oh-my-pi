@@ -253,15 +253,17 @@ async function base(run: Run, subject: Subject): Promise<Base> {
 			if (input.raw) {
 				// Wide `:raw` reads skip outlining (verbatim lines) and go straight to seen-collapse + Spotlight window.
 				recovery = await trackReadRecovery(run);
-			} else {
+			} else if (!input.read.unreopenable) {
 				const o = await outlineRead(run, READ_WHOLE);
 				if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
 				recovery = o.recovery;
 			}
 		}
 		if (!input.raw) {
-			const doc = await foldReadDoc(run);
-			if (doc) return { view: doc, steps: ["docs"], recovery };
+			if (!input.read.unreopenable) {
+				const doc = await foldReadDoc(run);
+				if (doc) return { view: doc, steps: ["docs"], recovery };
+			}
 			const dump = await shapeDumpRead(run);
 			if (dump) return { view: dump, steps: ["dump"], recovery };
 		}
@@ -319,7 +321,7 @@ async function base(run: Run, subject: Subject): Promise<Base> {
  */
 function cutTarget(run: Run, view: View): { url: string; spans: Span[] | null } {
 	const read = run.input.read;
-	if (read && view.spans) return { url: read.path, spans: view.spans };
+	if (read && view.spans && !read.unreopenable) return { url: read.path, spans: view.spans };
 	const copy = view.lines.join("\n");
 	const own = run.input.artifact;
 	if (own && copy.replace(/\n+$/, "") === run.input.text.replace(/\n+$/, "")) return { url: own, spans: null };
@@ -386,13 +388,18 @@ function rangeMarker(
 	j: number,
 	kind: "seen" | "gap",
 	dataUrl?: string,
+	spans: readonly Span[] | null = view.spans,
 ): string {
-	const [a, z] = runLines(view.spans, i, j);
-	const indent = !read
-		? ""
-		: view.spans
-			? indentOfFirst(read.lines, a - read.firstLine, z - read.firstLine + 1)
-			: indentOfFirst(view.lines, i, j);
+	const [a, z] = runLines(spans, i, j);
+	let indent = "";
+	if (read) {
+		if (view.spans) {
+			const [fa, fz] = runLines(view.spans, i, j);
+			indent = indentOfFirst(read.lines, fa - read.firstLine, fz - read.firstLine + 1);
+		} else {
+			indent = indentOfFirst(view.lines, i, j);
+		}
+	}
 	if (dataUrl) return `${indent}… [${j - i} lines: read ${dataUrl}:${a}-${z}]`;
 	const marker = kind === "seen" ? `↺ :${a}-${z}` : `… [${a}-${z}]`;
 	return indent + marker + commitNote(view.lines, i, j);
@@ -706,10 +713,10 @@ async function shapeSubject(
 			}
 		}
 		if (fresh) {
-			out.push(rangeMarker(input.read, view, i, j, "gap", addressGaps ? target.url : undefined));
+			out.push(rangeMarker(input.read, view, i, j, "gap", addressGaps ? target.url : undefined, target.spans));
 			hidden += j - i;
 		} else {
-			out.push(rangeMarker(input.read, view, i, j, "seen"));
+			out.push(rangeMarker(input.read, view, i, j, "seen", undefined, target.spans));
 			omitted += j - i;
 		}
 		outSpans.push(spans && runSpan(spans, i, j));
@@ -1002,7 +1009,7 @@ function traceLines(run: Pick<Run, "input" | "base" | "heat" | "why" | "rank">, 
 		const gap = gapRun(line);
 		if (!gap || gap.count < 1) return;
 		const starts = [cursor];
-		if (read && gap.range && (gap.target === undefined || gap.target === read.path)) {
+		if (read && !read.unreopenable && gap.range && (gap.target === undefined || gap.target === read.path)) {
 			starts.unshift(gap.range[0] - read.firstLine);
 		}
 		const next = shown[k + 1];

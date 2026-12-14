@@ -12,6 +12,7 @@ import {
 	resolveModelFromString,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
+import { completeWithSecretBoundary } from "../secrets/side-completion";
 import { journalCompletion } from "../session/model-usage-journal";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -168,11 +169,12 @@ export async function askImageQuestion(
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
 
 	session.costGate?.admit();
+	const obfuscator = session.getObfuscator?.();
 	const journal = journalCompletion(session.sessionManager, { purpose: "image-question" });
 	let response: AssistantMessage;
 	try {
-		response = await instrumentedCompleteSimple(
-			model,
+		let safeQuestion = question;
+		response = await completeWithSecretBoundary(
 			{
 				systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
 				messages: [
@@ -186,15 +188,27 @@ export async function askImageQuestion(
 					},
 				],
 			},
-			{
-				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
-				signal: effectiveSignal,
-				reasoning,
+			{ obfuscator, settings: session.settings },
+			safeContext => {
+				const firstContent = safeContext.messages[0]?.content;
+				if (Array.isArray(firstContent)) {
+					const textBlock = firstContent.find(block => block.type === "text");
+					if (textBlock?.type === "text") safeQuestion = textBlock.text;
+				}
+				return instrumentedCompleteSimple(
+					model,
+					safeContext,
+					{
+						apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
+						signal: effectiveSignal,
+						reasoning,
+					},
+					{ telemetry, oneshotKind: "image_question", completeImpl },
+				);
 			},
-			{ telemetry, oneshotKind: "image_question", completeImpl },
 		);
 		session.costGate?.record(response.usage.cost.total);
-		journal?.(response, question);
+		journal?.(response, safeQuestion);
 	} catch (error) {
 		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
 			if (timedOut()) throw new ToolError(formatTimeoutMessage());

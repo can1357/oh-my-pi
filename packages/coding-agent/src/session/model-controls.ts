@@ -39,6 +39,7 @@ import {
 	supportedModelSpeeds,
 } from "../config/service-tier";
 import type { Settings } from "../config/settings";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import { containsMagicKeyword } from "./magic-keywords";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { MagicKeywordId } from "../modes/magic-keywords";
@@ -152,6 +153,8 @@ export interface ModelControlsHost {
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+	obfuscator?(): SecretObfuscator | undefined;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -755,6 +758,7 @@ export class ModelControls {
 							if (entryId) usageOwner.parentId = entryId;
 						},
 						telemetry: this.#host.agent.telemetry,
+						obfuscator: () => this.#host.obfuscator?.(),
 					},
 				);
 			} catch (error) {

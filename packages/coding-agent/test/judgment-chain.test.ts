@@ -26,6 +26,7 @@ import {
 	nativeJudgeRejection,
 	onJudgeRejection,
 } from "@oh-my-pi/pi-coding-agent/judgment";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
@@ -1366,5 +1367,35 @@ describe("ChainJudge", () => {
 			["judgment", cost],
 			["judgment", cost],
 		]);
+	});
+
+	it("redacts reported attempt errorMessage using the send-time obfuscator snapshot if secrets are disabled mid-flight", async () => {
+		const { judge } = setup([JEV_PREVIEW]);
+		const secret = "sk_live_judge_snapshot_secret_777";
+		let activeObfuscator: SecretObfuscator | undefined = new SecretObfuscator(
+			[{ type: "plain", content: secret, friendlyName: "judge-key" }],
+			"Q".repeat(43),
+		);
+		mockFetch(() => {
+			// Simulate secrets toggled off mid-flight (both live getter cleared and instance toggled off).
+			activeObfuscator?.setObfuscating(false);
+			activeObfuscator = undefined;
+			return new Response(JSON.stringify({ error: { message: `upstream failure for ${secret}` } }), {
+				status: 500,
+				headers: { "content-type": "application/json" },
+			});
+		});
+		const onUsage = vi.fn();
+		await expect(
+			judge({
+				onUsage,
+				obfuscator: () => activeObfuscator,
+			}).judge(LEVEL_REQUEST),
+		).rejects.toThrow(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		const reportedError = String(onUsage.mock.calls[0]?.[0]?.errorMessage ?? "");
+		expect(reportedError).not.toContain(secret);
+		expect(reportedError).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 	});
 });

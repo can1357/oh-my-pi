@@ -15,7 +15,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { formatBytes, getReportsDir, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import { existingSubagentWorkerPool } from "../thread/subagent-worker";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { cpuProfileToFolded, renderCpuProfile } from "../utils/cpuprofile";
@@ -203,6 +203,7 @@ async function mainSessionBundleOptions(): Promise<ReportBundleOptions> {
 		sessionFile: session.sessionFile,
 		settings: { model: session.model?.id, thinkingLevel: session.thinkingLevel },
 		agents,
+		obfuscator: isLocalAgentSession(session) ? session.obfuscator : undefined,
 	};
 }
 

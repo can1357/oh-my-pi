@@ -53,7 +53,8 @@ export async function shapeDumpRead(run: Run): Promise<View | undefined> {
 	if (!read) return undefined;
 	const raw = read.lines.join("\n");
 	if (read.lines.length <= PASS_LINES && raw.length <= PASS_CHARS) return undefined;
-	const verbatim = async () => read.path;
+	let saved: Promise<string> | undefined;
+	const verbatim = read.unreopenable ? () => (saved ??= run.sink.save(raw, run.input.tool)) : async () => read.path;
 	if (SOURCE_PATH.test(read.path)) return jsonFileDump(run, raw, verbatim);
 	return compactDump(run, raw, verbatim);
 }

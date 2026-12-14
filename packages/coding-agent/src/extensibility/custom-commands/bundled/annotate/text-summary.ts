@@ -1,7 +1,9 @@
-import { completeSimple } from "@oh-my-pi/pi-ai";
+import { type Context, completeSimple } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { settings as defaultSettings, findScopedSettings } from "../../../../config/settings";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import { journalCompletion } from "../../../../session/model-usage-journal";
+import { completeWithSecretBoundary, getScopedSideCompletionBoundary } from "../../../../secrets/side-completion";
 import summaryPrompt from "./prompts/text-summary.md" with { type: "text" };
 import { normalizeTextReviewContextSummary } from "./text-review";
 
@@ -20,20 +22,30 @@ export async function generateTextReviewContextSummary(
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	// The command context types its manager read-only; the session manager behind it journals, any other is skipped.
 	const journal = journalCompletion(ctx.sessionManager, { purpose: "annotate-summary" });
-	const message = await completeSimple(
-		model,
-		{
-			systemPrompt: [prompt.render(summaryPrompt)],
-			messages: [{ role: "user", content: sourceText, timestamp: Date.now() }],
-		},
-		{
+	let safeSourceText = sourceText;
+	const summaryContext: Context = {
+		systemPrompt: [prompt.render(summaryPrompt)],
+		messages: [{ role: "user", content: sourceText, timestamp: Date.now() }],
+	};
+	const runSummary = (safeContext: Context) => {
+		const content = safeContext.messages[0]?.content;
+		if (typeof content === "string") safeSourceText = content;
+		return completeSimple(model, safeContext, {
 			apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
 			disableReasoning: true,
 			maxTokens: 512,
 			signal: requestSignal,
-		},
-	);
-	journal?.(message, sourceText);
+		});
+	};
+	const scopedBoundary = getScopedSideCompletionBoundary();
+	const message = await (scopedBoundary
+		? scopedBoundary(summaryContext, runSummary)
+		: completeWithSecretBoundary(
+				summaryContext,
+				{ obfuscator: undefined, settings: findScopedSettings() ?? defaultSettings },
+				runSummary,
+			));
+	journal?.(message, safeSourceText);
 	if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
 	const completion = message.content
 		.filter((part): part is Extract<(typeof message.content)[number], { type: "text" }> => part.type === "text")
