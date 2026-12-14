@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.6.1] - 2026-12-14
+
 ### Fixed
 
-- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+- Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
 
 ## [19.6.0] - 2026-12-12
 
@@ -2298,19 +2300,4 @@
 
 - Fixed an issue where Ollama requests without a user-role message would fail to generate output or silently fail with a misleading error.
 
-## [17.2.5] - 2026-08-03
-
-### Changed
-
-- Standardized tool-call examples in `renderToolExamples` and `renderToolInventory` to use Python keyword-argument syntax (`name(key="value")`) across all models, removing the model-specific dialect parameter and the `DialectRenderOptions.example` flag.
-- Updated `renderToolInventory` to render the tool catalog as a unified OpenAI-Harmony-style `## functions` block using TypeScript type declarations and comments, replacing the previous per-tool Markdown sections.
-- Added a `style: "harmony"` option to `jsonSchemaToTypeScript` for generating compact, comma-delimited TypeScript definitions.
-
-### Fixed
-
-- Fixed a session-blocking issue where unescaped Harmony control tokens in replayed assistant responses and tool inputs caused subsequent requests to be rejected with `invalid_prompt` errors.
-- Fixed an issue where Codex Responses dropped native image-generation results from assistant content and replays due to stale `generating` statuses.
-- Fixed Anthropic stream truncation handling where unexpected connection closures were incorrectly treated as clean stops, causing the agent loop to halt silently mid-sentence.
-- Optimized Anthropic prompt caching to prevent unnecessary cache invalidation of the entire system prefix when volatile project footer details (such as current working directory, date, or workspace tree) change.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@806879e4da60](https://github.com/can1357/oh-my-pi/blob/806879e4da606ed7b83b854a33b9694b0c238550/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@0759d4c4a1cf](https://github.com/can1357/oh-my-pi/blob/0759d4c4a1cfa9061c158bea26fe73bdbe05b39b/packages/ai/CHANGELOG.md).
