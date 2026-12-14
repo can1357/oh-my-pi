@@ -459,6 +459,53 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await manager.close();
 	});
 
+	it("recreates a session file deleted under its open append writer instead of appending to the orphan", async () => {
+		using tempDir = TempDir.createSync("@omp-session-deleted-under-writer-");
+		const { file } = await createSession(tempDir.path());
+		const storage = new FileSessionStorage();
+		const ours = await openFile(file, tempDir.path(), storage);
+		const { notices, errors } = watch(ours);
+		// Opens the hot-path append writer on the file's descriptor.
+		const held = "our turn before the delete";
+		ours.appendMessage(userTurn(held));
+
+		// Something outside omp deletes the live transcript; the writer's descriptor now names an unlinked inode.
+		// One attempt meets the stale size and one republishes the whole transcript; later turns append again.
+		const rewrites = await countFullRewrites(storage, ours, async () => {
+			await fs.unlink(file);
+			ours.appendMessage(userTurn(ourTurnsAfter[0]));
+			// Durable before any later write or close: the last turn before an exit is not left behind.
+			expect(await fs.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
+		});
+		expect(rewrites).toBe(2);
+		expect(ours.getSessionFile()).toBe(file);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+		await ours.close();
+
+		const reopened = await openFile(file, tempDir.path());
+		expect(userTurnsOf(reopened.getBranch())).toEqual([before, held, ourTurnsAfter[0], ...ourTurnsAfter]);
+		await reopened.close();
+	});
+
+	it("does not recreate a journal deleted together with its directory, as `/delete` removes a parent's subagent journals", async () => {
+		using tempDir = TempDir.createSync("@omp-session-tree-removed-");
+		// A subagent journal lives in its parent session's artifacts directory, which a session delete removes whole.
+		const dir = path.join(tempDir.path(), "deleted-parent-artifacts");
+		const { file } = await createSession(dir);
+		const ours = await openFile(file, dir);
+		const { notices, errors } = watch(ours);
+		ours.appendMessage(userTurn("our turn before the delete"));
+
+		await fs.rm(dir, { recursive: true });
+		ours.appendMessage(userTurn("our turn after the delete"));
+		await ours.close();
+
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
 	/** Reports session `ownedElsewhere` as held by another live process. */
 	class OwnedElsewhereStorage extends FileSessionStorage {
 		constructor(readonly ownedElsewhere: string) {
@@ -569,6 +616,46 @@ const hasCustom = (manager: SessionManager, type: string) =>
 	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
 
 describe("SessionManager atomic entry batches", () => {
+	it("rolls back a shake whose append reached storage but reported failure", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage({
+			...assistant("answer"),
+			content: [
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "answer" },
+			],
+		});
+		await manager.ensureOnDisk();
+		const file = fileOf(manager);
+		const original = await storage.readText(file);
+		const delta = { at: Date.now(), ops: [{ kind: "thinking" as const, entryId: last }] };
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, text) => {
+			append(file, text);
+			throw new Error("could not confirm append");
+		});
+		try {
+			await expect(manager.appendShakeDelta(delta)).rejects.toThrow("could not confirm append");
+			expect(manager.getLeafId()).toBe(last);
+			expect(await storage.readText(file)).toEqual(original);
+
+			await manager.appendShakeDelta(delta);
+			expect(manager.buildSessionContext().messages[0]).toMatchObject({
+				content: [{ type: "text", text: "answer" }],
+			});
+			expect(manager.buildSessionContext({ transcript: true }).messages[0]).toMatchObject({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "text", text: "answer" },
+				],
+			});
+			expect((await storage.readText(file)).startsWith(original)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("restores the exact active branch when an atomic batch publish fails", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");
 		manager.branch(ids[0]);

@@ -1,13 +1,15 @@
-/** A run stays open while a child agent can still wake it and ends on its own once nothing can. */
+/** A run stays open while a child agent or a job of its own can still wake it and ends on its own once nothing can. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { TAN_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
-describe("AgentSession run held open by a child agent", () => {
+describe("AgentSession run held open by a child agent or an owned job", () => {
 	const harness = useSessionHarness();
 	let registry: AgentRegistry;
 	let session: AgentSession;
@@ -168,6 +170,165 @@ describe("AgentSession run held open by a child agent", () => {
 		expect(stallNotices()).toEqual([]);
 		expect(session.wakeSources?.jobs).toEqual([gateJob]);
 		expect(session.hasPendingWake).toBe(true);
+	});
+
+	/**
+	 * A `/tan` of Main's as its controller sets it up: the clone joins the registry as Main's
+	 * running child, and a job carrying the user's request runs it. The returned function ends
+	 * it as the job body does: the clone parks, then the job settles with its report.
+	 */
+	function startTangent(): (report: string) => void {
+		registerRunningChild("tan-also");
+		const run = Promise.withResolvers<string>();
+		cleanup.push(() => run.resolve("done"));
+		jobs.register("task", "/tan also check the deploy host", () => run.promise, {
+			ownerId: "Main",
+			agentId: "tan-also",
+			request: "also check the deploy host",
+		});
+		return report => {
+			registry.setStatus("tan-also", "parked");
+			run.resolve(report);
+		};
+	}
+
+	/** Main's jobs have settled, every delivery for them has resolved, and the session is quiet again. */
+	async function settleOwnedJobs(): Promise<void> {
+		await jobs.waitForOwnerJobs("Main");
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: "Main" } });
+		await session.waitForIdle();
+		await Promise.resolve();
+	}
+
+	it("ends Main's run while a tangent and its clone keep running", async () => {
+		startTangent();
+		await promptUntilIdle("Do the work");
+
+		// The tangent is the user's work: neither its job nor its clone can resume this run.
+		expect(session.wakeSources).toBeUndefined();
+		expect(session.isRunActive).toBe(false);
+		expect(runEvents).toEqual(["end"]);
+		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("keeps the answer to a message the user sent a finished tangent out of Main: no turn, no result", async () => {
+		const finishTangent = startTangent();
+		await promptUntilIdle("Do the work");
+		finishTangent("Deploy host is healthy.");
+		await settleOwnedJobs();
+
+		// The user messaged the parked tangent; its turn's answer comes back as a job of Main's.
+		jobs.publishCompleted(
+			"task",
+			"tan-also",
+			{ text: "The disk is 40% full." },
+			{ id: "tan-also", agentId: "tan-also", ownerId: "Main" },
+		);
+		await settleOwnedJobs();
+
+		expect(modelCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		const results = session.messages.filter(
+			message => message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE,
+		);
+		expect(results).toEqual([]);
+	});
+
+	it("leaves a finished tangent's breadcrumb and record without a turn or a reopened run", async () => {
+		const finishTangent = startTangent();
+		await promptUntilIdle("Do the work");
+		await promptUntilIdle("commit");
+
+		finishTangent("Deploy host is healthy.");
+		await settleOwnedJobs();
+
+		expect(modelCalls).toBe(2);
+		expect(session.isRunActive).toBe(false);
+		expect(runEvents).toEqual(["end", "end"]);
+		expect(runStates).toEqual(["running", "idle", "running", "idle"]);
+		const rows = session.messages.flatMap(message =>
+			message.role === "custom" && message.customType === TAN_RESULT_MESSAGE_TYPE
+				? [{ shown: message.display, inContext: message.excludeFromContext !== true }]
+				: [],
+		);
+		// The user's breadcrumb, kept from the model, then the model's hidden record.
+		expect(rows).toEqual([
+			{ shown: true, inContext: false },
+			{ shown: false, inContext: true },
+		]);
+	});
+
+	it("pauses on a job of Main's own and resumes once its result is delivered", async () => {
+		const gate = Promise.withResolvers<string>();
+		const gateJob = jobs.register("bash", "run the gate", () => gate.promise, { ownerId: "Main" });
+		// A tangent running beside it stays out of what the run waits on.
+		startTangent();
+		await promptUntilIdle("Start the gate, then stop");
+
+		expect(runEvents).toEqual(["pause:true"]);
+		expect(session.isRunActive).toBe(true);
+		expect(session.wakeSources).toEqual({ jobs: [gateJob], agents: [], queued: false });
+
+		gate.resolve("gate: ALL GREEN");
+		await jobs.waitForOwnerJobs("Main", { excludeSuppressed: true });
+		// The delivery resolves when the turn it wakes takes the result.
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		await session.waitForRunEnd();
+
+		// The result started the turn that resumed the run, and nothing is left to wait on.
+		expect(modelCalls).toBe(2);
+		const results = session.messages.filter(
+			message => message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE,
+		);
+		expect(JSON.stringify(results)).toContain("gate: ALL GREEN");
+		expect(session.isRunActive).toBe(false);
+		expect(runEvents).toEqual(["pause:true", "end"]);
+		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("ends the paused run when the job it waited on is cancelled", async () => {
+		const gate = Promise.withResolvers<string>();
+		const gateJob = jobs.register(
+			"bash",
+			"run the gate",
+			({ signal }) => {
+				signal.addEventListener("abort", () => gate.reject(new Error("cancelled")), { once: true });
+				return gate.promise;
+			},
+			{ ownerId: "Main" },
+		);
+		await promptUntilIdle("Start the gate, then stop");
+		expect(session.wakeSources?.jobs).toEqual([gateJob]);
+
+		// A cancelled job delivers nothing: no result will wake the run.
+		jobs.cancel(gateJob);
+		await settleOwnedJobs();
+
+		expect(modelCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		expect(runEvents).toEqual(["pause:true", "end"]);
+	});
+
+	it("ends the paused run when the shell job it waited on is retired", async () => {
+		const run = Promise.withResolvers<string>();
+		cleanup.push(() => run.resolve("done"));
+		const server = jobs.register("bash", "bun run dev", () => run.promise, {
+			ownerId: "Main",
+			origin: "shellChild",
+		});
+		const generation = jobs.getJob(server)?.generation;
+		if (generation === undefined) throw new Error("Expected the job row");
+		await promptUntilIdle("Start the server, then stop");
+		expect(session.wakeSources?.jobs).toEqual([server]);
+
+		// A retired row never settles: nothing else would tell the run its job is gone.
+		jobs.retireShellJob(server, generation);
+		await session.waitForIdle();
+		await Promise.resolve();
+
+		expect(modelCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		expect(runEvents).toEqual(["pause:true", "end"]);
 	});
 
 	it("does not wait for a child that is itself blocked until Main acts", async () => {

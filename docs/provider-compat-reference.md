@@ -43,7 +43,7 @@ Types: `OpenAICompat` / `ResolvedOpenAISharedCompat` in `packages/catalog/src/ty
 
 | Flag                                   | Default detection                                                                                | Wire effect                                                                                                                 |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `supportsDeveloperRole`                | Chat: OpenAI/Azure hosts. Responses: adds GitHub Copilot hosts; model/provider rules may opt out | On reasoning-capable models, system prompt sent as role `developer` instead of `system`                                     |
+| `supportsDeveloperRole`                | Chat: OpenAI/Azure hosts. Responses: adds GitHub Copilot hosts; model/provider rules may opt out | On reasoning-capable models, system prompt sent as role `developer` instead of `system`; GPT-6.2+ Responses send `developer` items regardless unless `uncachedInstructions` is `false` |
 | `requiresToolResultName`               | Chat: `true` for Mistral. Responses: always `false`                                              | Adds `name: <toolName>` on `role: "tool"` messages                                                                          |
 | `requiresAssistantAfterToolResult`     | Chat: `true` for Mistral. Responses: always `false`                                              | Inserts a synthetic assistant message between a tool result and a following user message (strict role alternation)          |
 | `requiresThinkingAsText`               | Chat: `true` for Mistral. Responses: always `false`                                              | Replays assistant thinking as `<thinking>...</thinking>` text instead of a native reasoning field (`transform-messages.ts`) |
@@ -134,6 +134,7 @@ Types: `OpenAICompat` / `ResolvedOpenAISharedCompat` in `packages/catalog/src/ty
 | `supportsPromptCacheKey`                       | Kimi Code                                                                                                                    | Emits the normalized top-level `prompt_cache_key`                                                                                                                    |
 | `nativeKimiK3Reasoning`                        | K3 on native Kimi/Moonshot routes                                                                                            | Preserves native effort with forced `"required"`                                                                                                                     |
 | `zaiReasoningEffortDialect`                    | GLM-5.2 on Z.AI/Zhipu                                                                                                        | Adds `tool_stream: true` with tools and uses the model output ceiling                                                                                                |
+| `zaiPreservedThinking`                         | GLM 4.7+ on Z.AI/Zhipu hosts                                                                                                 | Adds `thinking.clear_thinking: false` while thinking is enabled                                                                                                      |
 
 ### Responses-only flags (`ResolvedOpenAIResponsesCompat`)
 
@@ -151,6 +152,7 @@ Types: `OpenAICompat` / `ResolvedOpenAISharedCompat` in `packages/catalog/src/ty
 | `harmonyLeakMitigation`                | Codex provider                                                      | Enables Harmony-protocol leak detection/mitigation                                                                                                                                                                                                                                    |
 | `supportsConfigurationUpdate`          | `true` for `gpt-6-astra` (class rule, any host); `false` otherwise  | Pins request-level `reasoning.effort` to the session baseline and carries later changes as `configuration_update` input items; set `false` in `models.yml` for custom proxies that 400 on the item type — the changed effort is then sent at the request level and no item is emitted |
 | `supportsSteering`                     | `true` for GPT-6+ (class rule, any host); `false` otherwise         | Codex WebSocket turns send queued user steering as `response.steer` into the streaming response; the next request reads the server's automatic continuation or sends only the pending tool output                                                                                     |
+| `uncachedInstructions`                 | `true` for GPT-6.2+ (class rule, any host); `false` otherwise       | Standard Responses requests send system prompts as leading `developer` input items instead of the uncached top-level `instructions` field                                                                                                                                              |
 | `supportsObfuscationOptOut`            | Official OpenAI                                                     | Allows `stream_options: { include_obfuscation: false }`                                                                                                                                                                                                                               |
 
 Stateful chaining precedence is the call's `statefulResponses` option, then
@@ -166,7 +168,9 @@ or any other official-only behavior. Chaining requires `sessionId` and
 
 ### The effort model
 
-The canonical intensity scale is the `Effort` enum (`packages/catalog/src/effort.ts`): `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+The ordinary reasoning depths are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+`persistent` is a separate, opt-in mode. On supported Codex models it maps to wire effort
+`disabled`, not `none`. Neither automatic selection nor a request for the greatest depth activates it.
 
 Per-model capabilities live in `ThinkingConfig` (`packages/catalog/src/types.ts`), resolved at build time by `resolveModelPolicy` (`packages/catalog/src/compat/resolve.ts`). Explicit spec metadata wins; KDL rules and identity/API fallbacks fill absent fields:
 

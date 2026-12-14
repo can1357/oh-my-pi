@@ -35,32 +35,21 @@ const capabilities = {
 
 type ZellijLaunchRequest = Extract<TerminalLaunchRequest, { multiplexer: "zellij" }>;
 
-/** Parsed `zellij --version` per CLI runner; the installed CLI does not change while omp runs. */
-const zellijVersions = new WeakMap<TerminalLaunchCliRunner, readonly number[]>();
-
-function parseVersion(text: string): readonly number[] | undefined {
-	const match = /(\d+)\.(\d+)\.(\d+)/u.exec(text);
-	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
-}
-
-function isAtLeast(version: readonly number[], minimum: readonly number[]): boolean {
-	for (let index = 0; index < minimum.length; index++) {
-		if (version[index] !== minimum[index]) return version[index]! > minimum[index]!;
-	}
-	return true;
-}
+/** The installed Zellij version is stable for the lifetime of a CLI runner. */
+const zellijVersion = Symbol("zellij.version");
 
 // Older Zellij CLIs fail on these flags with a bare usage error; name the required version instead.
 async function requireZellijVersion(
 	request: ZellijLaunchRequest,
-	runCli: TerminalLaunchCliRunner,
+	runCli: TerminalLaunchCliRunner & { [zellijVersion]?: string },
 	minimum: string,
 	flag: string,
 ): Promise<void> {
-	let version = zellijVersions.get(runCli);
+	let version = runCli[zellijVersion];
 	if (!version) {
-		version = parseVersion(await runStep(request, "--version", ["zellij", "--version"], request.cwd, runCli));
-		if (version) zellijVersions.set(runCli, version);
+		const output = await runStep(request, "--version", ["zellij", "--version"], request.cwd, runCli);
+		version = /\d+\.\d+\.\d+/u.exec(output)?.[0];
+		if (version) runCli[zellijVersion] = version;
 	}
 	if (!version) {
 		throw launchError(
@@ -69,12 +58,8 @@ async function requireZellijVersion(
 			`zellij ${flag} requires Zellij ${minimum} or newer, and the installed version could not be determined.`,
 		);
 	}
-	if (!isAtLeast(version, parseVersion(minimum)!)) {
-		throw launchError(
-			request,
-			"version",
-			`zellij ${flag} requires Zellij ${minimum} or newer (found ${version.join(".")}).`,
-		);
+	if (!Bun.semver.satisfies(version, `>=${minimum}`)) {
+		throw launchError(request, "version", `zellij ${flag} requires Zellij ${minimum} or newer (found ${version}).`);
 	}
 }
 

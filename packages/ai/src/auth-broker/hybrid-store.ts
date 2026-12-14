@@ -66,7 +66,8 @@ export interface HybridAuthCredentialStoreOptions {
  * id-only calls (blocks, disables, refresh) route without a provider.
  *
  * Local providers use this machine's SQLite refresh leases. Broker-managed
- * credentials use the broker's own leases and usage reports; local providers report no usage.
+ * credentials use the broker's own leases and usage reports; `AuthStorage` probes local
+ * providers' usage on this machine ({@link HybridAuthCredentialStore.localUsageProviders}).
  */
 export class HybridAuthCredentialStore implements AuthCredentialStore, CredentialRefreshLeaseStore {
 	readonly #broker: RemoteAuthCredentialStore;
@@ -342,6 +343,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 
 	async prepareForRequest(credentialId: number, opts?: { signal?: AbortSignal }): Promise<boolean> {
 		return isLocalId(credentialId) ? false : this.#broker.prepareForRequest(credentialId, opts);
+	}
+
+	localUsageProviders(): ReadonlySet<Provider> {
+		return this.#localProviders;
 	}
 
 	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {

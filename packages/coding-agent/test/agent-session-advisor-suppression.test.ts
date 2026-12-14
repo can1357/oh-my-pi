@@ -481,6 +481,79 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	/** A final answer whose advisor review parks on a tool until `release`; records the run's event order. */
+	async function finalAnswerWithParkedReview(syncBacklog: string) {
+		const reviewParked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const parkTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Parks until released",
+			parameters: type({ "path?": "string" }),
+			execute: async () => {
+				reviewParked.resolve();
+				await release.promise;
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const harness = await createSession({
+			mock: { responses: [{ content: ["FINAL ANSWER"], stopReason: "stop" }] },
+			advisor: {
+				responses: [{ content: [{ type: "toolCall", name: "read", arguments: { path: "a.ts" } }] }],
+				handler: () => SILENT,
+			},
+			advisorTools: [parkTool],
+			settings: { "advisor.syncBacklog": syncBacklog },
+		});
+		const events: string[] = [];
+		const catchupStarted = Promise.withResolvers<void>();
+		harness.session.subscribe(event => {
+			if (event.type === "advisor_catchup_start") catchupStarted.resolve();
+			if (
+				event.type === "advisor_catchup_start" ||
+				event.type === "advisor_catchup_end" ||
+				event.type === "agent_end" ||
+				(event.type === "message_end" && event.message.role === "assistant")
+			)
+				events.push(event.type);
+		});
+		expect(harness.session.setAdvisorEnabled(true)).toBe(true);
+		const running = harness.session.prompt("finish the task").catch(() => {});
+		await reviewParked.promise;
+		return { ...harness, running, release, events, catchupStarted: catchupStarted.promise };
+	}
+
+	it("announces a strict final-review wait after the answer and ends it before the run settles", async () => {
+		const { session, running, release, events, catchupStarted } = await finalAnswerWithParkedReview("strict");
+		await catchupStarted;
+		expect(events).toEqual(["message_end", "advisor_catchup_start"]);
+		// A view returning mid-wait reads the parked wait from here; the default advisor has no name.
+		expect(session.advisorCatchup).toEqual([]);
+
+		release.resolve();
+		await session.waitForIdle();
+		await running;
+		expect(events).toEqual(["message_end", "advisor_catchup_start", "advisor_catchup_end", "agent_end"]);
+		expect(session.advisorCatchup).toBeUndefined();
+	});
+
+	it("ends the announced review wait when the user stops the run", async () => {
+		const harness = await finalAnswerWithParkedReview("strict");
+		await harness.catchupStarted;
+
+		await userInterrupt(harness);
+		harness.release.resolve();
+		expect(harness.events).toEqual(["message_end", "advisor_catchup_start", "advisor_catchup_end", "agent_end"]);
+	});
+
+	it("announces no review wait when the primary does not wait on its advisors", async () => {
+		const { session, running, release, events } = await finalAnswerWithParkedReview("off");
+		await session.waitForIdle();
+		await running;
+		release.resolve();
+		expect(events).toEqual(["message_end", "agent_end"]);
+	});
+
 	it("wakes a turn for an IRC aside stranded across a user interrupt", async () => {
 		const parked = await startParked({ content: ["replying to peer"] });
 		await ircPing(parked.session, "m1");

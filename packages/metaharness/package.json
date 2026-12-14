@@ -36,10 +36,10 @@
     "@oh-my-pi/pi-ai": "catalog:",
     "@oh-my-pi/pi-catalog": "catalog:",
     "@oh-my-pi/pi-coding-agent": "catalog:",
+    "@oh-my-pi/pi-natives": "catalog:",
     "@oh-my-pi/pi-utils": "catalog:",
     "@oh-my-pi/typescript-edit-benchmark": "workspace:*",
-    "@stencil-hq/vibemon": "^0.3.2",
-    "@oh-my-pi/pi-natives": "catalog:",
+    "e2b": "2.67.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
