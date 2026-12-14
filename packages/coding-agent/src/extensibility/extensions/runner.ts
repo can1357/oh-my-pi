@@ -2750,6 +2750,7 @@ export class ExtensionRunner {
 		event: ToolResultEvent,
 		agent?: ExtensionAgentIdentity,
 		todoRevision = this.#todoCommitRevision,
+		secrets?: AgentToolContext["toolSecrets"],
 	): Promise<ToolResultEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
 		const currentEvent: ToolResultEvent = { ...event };
@@ -2795,11 +2796,17 @@ export class ExtensionRunner {
 			event.toolName === "todo" &&
 			todoRevision !== this.#todoCommitRevision &&
 			isRecord(currentEvent.details) &&
-			currentEvent.details.op !== "view" &&
-			!Bun.deepEquals(currentEvent.details.phases, this.#todoActions?.getTodoPhases())
+			currentEvent.details.op !== "view"
 		) {
-			currentEvent.details = { ...currentEvent.details, superseded: true };
-			modified = true;
+			// Hooks already see masked details. Project the cache for comparison, never unmask the result.
+			const phases = this.#todoActions?.getTodoPhases();
+			const visiblePhases = secrets
+				? secrets.transformResult({ content: [], details: phases }, "todo").details
+				: phases;
+			if (!Bun.deepEquals(currentEvent.details.phases, visiblePhases)) {
+				currentEvent.details = { ...currentEvent.details, superseded: true };
+				modified = true;
+			}
 		}
 
 		const additionalContext = joinAdditionalContext(contexts);

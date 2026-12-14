@@ -672,6 +672,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				},
 				this.#agent,
 				todoRevision,
+				secrets,
 			);
 
 			// Handler context reports into this call's sink like tool-authored

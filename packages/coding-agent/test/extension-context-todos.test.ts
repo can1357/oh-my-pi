@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, discoverAuthStorage, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -19,6 +20,10 @@ const PHASES: TodoPhase[] = [
 	{ name: "Build", tasks: [{ content: "Parse receipts", status: "completed" }] },
 	{ name: "Ship", tasks: [{ content: "Publish", status: "in_progress" }] },
 ];
+
+function replay(session: AgentSession): TodoPhase[] {
+	return getLatestTodoPhasesFromEntries(session.sessionManager.getBranch());
+}
 
 describe("ExtensionContext todo phases", () => {
 	let tempDir: string;
@@ -44,7 +49,7 @@ describe("ExtensionContext todo phases", () => {
 			modelRegistry,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(backend ? { "todo.backend": backend } : { "todo.reminders": false }),
-			toolNames: ["read", "todo"],
+			toolNames: ["read", "todo", "eval"],
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			disableExtensionDiscovery: true,
 			extensions: [extension],
@@ -75,7 +80,7 @@ describe("ExtensionContext todo phases", () => {
 		try {
 			await session.prompt("/set-plan");
 			expect(readBack).toEqual(PHASES);
-			expect(getLatestTodoPhasesFromEntries(session.sessionManager.getBranch())).toEqual(PHASES);
+			expect(replay(session)).toEqual(PHASES);
 		} finally {
 			await session.dispose();
 		}
@@ -91,13 +96,54 @@ describe("ExtensionContext todo phases", () => {
 			async execute(_id, args, _signal, _onUpdate, ctx) {
 				if (!ctx.invokeTool) throw new Error("Native todo delegation unavailable");
 				const params = parameters.assert(args);
-				if (params.op === "done") ctx.commitTodoPhases(PHASES);
+				if (params.op === "done" || params.op === "append") ctx.commitTodoPhases(PHASES);
 				const result = await ctx.invokeTool(params);
 				if (params.op === "init") ctx.commitTodoPhases(PHASES);
 				return result;
 			},
 		});
 	};
+
+	it.each(["direct", "eval"] as const)("replays the last edit around a masked %s todo delegation", async route => {
+		const secret = "synthetic-todo-secret-987";
+		const results: unknown[] = [];
+		let nativePhases: TodoPhase[] | undefined;
+		const session = await open(pi => {
+			wrapTodo(pi);
+			pi.on("tool_result", (event, ctx) => {
+				if (event.toolName !== "todo") return;
+				results.push(event.details);
+				if (event.input.op === "append") nativePhases = ctx.getTodoPhases();
+			});
+		});
+		try {
+			authStorage.keys.setRuntime("openai", "test-key");
+			const { placeholder } = await session.registerNamedSecret("todo-token", secret);
+			const call = (op: string) => {
+				const args = { op, items: [placeholder] };
+				const tool =
+					route === "direct"
+						? { name: "todo", arguments: args }
+						: { name: "eval", arguments: { language: "js", code: `await tool.todo(${JSON.stringify(args)})` } };
+				return { content: [{ type: "toolCall" as const, id: op, ...tool }] };
+			};
+			session.agent.streamFn = createMockModel({
+				responses: [call("init"), { content: ["ok"] }, call("append"), { content: ["ok"] }],
+			}).stream;
+			// The executor replaces the masked init result after delegation.
+			await session.prompt("plan");
+			expect(results[0]).toMatchObject({ phases: [{ tasks: [{ content: placeholder }] }] });
+			expect(replay(session)).toEqual(PHASES);
+			// For append it commits first, so the native write must survive in its masked form.
+			await session.prompt("extend");
+			expect(nativePhases?.[1]?.tasks[1]?.content).toBe(secret);
+			expect(replay(session)[1]?.tasks[1]?.content).toBe(placeholder);
+			expect(JSON.stringify(results)).not.toContain(secret);
+			expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(secret);
+		} finally {
+			await session.dispose();
+		}
+	});
 
 	const replaceInHook: ExtensionFactory = pi => {
 		pi.on("tool_result", (event, ctx) => {
@@ -120,12 +166,11 @@ describe("ExtensionContext todo phases", () => {
 						commitTodoPhases: phases => session.commitTodoPhases(phases),
 					},
 				});
-			const replay = () => getLatestTodoPhasesFromEntries(session.sessionManager.getBranch());
 			await call({ op: "init", items: ["Old"] });
 			expect(session.getTodoPhases()).toEqual(PHASES);
-			expect(replay()).toEqual(PHASES);
+			expect(replay(session)).toEqual(PHASES);
 			await call({ op: "done", task: "Publish" });
-			expect(replay()[1]?.tasks[0]?.status).toBe("completed");
+			expect(replay(session)[1]?.tasks[0]?.status).toBe("completed");
 		} finally {
 			await session.dispose();
 		}
@@ -161,14 +206,13 @@ describe("ExtensionContext todo phases", () => {
 						{ content: ["ok"] },
 					],
 				}).stream;
-				const replay = () => getLatestTodoPhasesFromEntries(session.sessionManager.getBranch());
 				await session.prompt("plan");
 				const original = session.messages.find(m => m.role === "toolResult" && m.toolCallId === "init");
 				expect(original).toMatchObject({ details: { phases: [{ tasks: [{ content: "Old" }] }] } });
 				expect(session.getTodoPhases()).toEqual(PHASES);
-				expect(replay()).toEqual(PHASES);
+				expect(replay(session)).toEqual(PHASES);
 				await session.prompt("finish");
-				expect(replay()[1]?.tasks[0]?.status).toBe("completed");
+				expect(replay(session)[1]?.tasks[0]?.status).toBe("completed");
 			} finally {
 				await session.dispose();
 			}
