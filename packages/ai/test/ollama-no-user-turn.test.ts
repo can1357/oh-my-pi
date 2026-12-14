@@ -1,88 +1,44 @@
-import { describe, expect, it } from "bun:test";
-import type { Context } from "@oh-my-pi/pi-ai";
+import { expect, it } from "bun:test";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { captureFetch, modelFixture, ndjson, userContext } from "./helpers/uai9";
 
-interface OllamaChatMessagePayload {
-	role?: unknown;
-	content?: unknown;
-}
+const model = modelFixture({
+	id: "deepseek-v4-flash",
+	api: "ollama-chat",
+	provider: "ollama-cloud",
+	baseUrl: "https://ollama.com",
+	reasoning: true,
+});
 
-interface OllamaChatRequestPayload {
-	messages?: OllamaChatMessagePayload[];
-}
-
-function isOllamaChatRequestPayload(value: unknown): value is OllamaChatRequestPayload {
-	if (value === null || typeof value !== "object") return false;
-	const payload = value as { messages?: unknown };
-	return payload.messages === undefined || Array.isArray(payload.messages);
-}
-
-function createOllamaModel() {
-	return buildModel({
-		id: "deepseek-v4-flash",
-		name: "DeepSeek V4 Flash",
-		api: "ollama-chat",
-		provider: "ollama-cloud",
-		baseUrl: "https://ollama.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1_000_000,
-		maxTokens: 8192,
-	});
-}
-
-describe("Ollama no-user-turn handling", () => {
-	it("demotes the trailing agent developer turn to user when no user turn survives", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) throw new Error("Expected Ollama payload object");
-			payload = parsed;
-			return new Response(
-				'{"message":{"content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":9,"eval_count":2}\n',
-				{
-					status: 200,
-				},
-			);
-		};
-		const context: Context = {
+it("demotes the trailing agent developer turn when no user turn survives", async () => {
+	const { fetch, requests } = captureFetch(() =>
+		ndjson({ message: { content: "ok" }, done: true, done_reason: "stop" }),
+	);
+	await streamOllama(
+		model,
+		{
 			systemPrompt: ["static system"],
 			messages: [
 				{
 					role: "developer",
-					content: [{ type: "text", text: "Plan approved. Read the plan and implement it now." }],
+					content: [{ type: "text", text: "Plan approved." }],
 					attribution: "agent",
-					timestamp: Date.now(),
+					timestamp: 0,
 				},
 			],
-		};
+		},
+		{ apiKey: "test-key", fetch },
+	).result();
+	const { messages } = requests[0].body as { messages: Array<{ role: string; content: string }> };
+	expect(messages[0].role).toBe("system");
+	expect(messages.at(-1)).toMatchObject({ role: "user", content: expect.stringContaining("Plan approved.") });
+});
 
-		await streamOllama(createOllamaModel(), context, { apiKey: "test-key", fetch: fetchMock }).result();
-
-		const roles = payload?.messages?.map(m => m.role);
-		expect(roles).toContain("user");
-		// The static system prefix stays on `system`.
-		expect(roles?.[0]).toBe("system");
-		expect(payload?.messages?.at(-1)?.role).toBe("user");
-		expect(payload?.messages?.at(-1)?.content).toContain("Plan approved.");
-	});
-
-	it('surfaces done_reason:"load" as an error instead of a clean empty stop', async () => {
-		const fetchMock = async (): Promise<Response> =>
-			new Response('{"message":{"content":""},"done":true,"done_reason":"load"}\n', { status: 200 });
-		const context: Context = {
-			messages: [{ role: "user", content: "hi", timestamp: 0 }],
-		};
-
-		const result = await streamOllama(createOllamaModel(), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage ?? "").toContain("load");
-	});
+it('surfaces done_reason:"load" as an error rather than an empty stop', async () => {
+	const result = await streamOllama(model, userContext("hi"), {
+		apiKey: "test-key",
+		fetch: async () => ndjson({ message: { content: "" }, done: true, done_reason: "load" }),
+		providerRetryWait: async () => {},
+	}).result();
+	expect(result).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("load") });
 });

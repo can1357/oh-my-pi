@@ -13,11 +13,17 @@
  * - state patches, coalesced per microtask and diffed field by field against
  *   the last published state, whenever an event, run-state transition, or
  *   command may have changed something (a forwarded event first flushes any
- *   pending patch so main never sees an event ahead of the state it implies);
+ *   pending patch so main never sees an event ahead of the state it implies).
+ *   Capturing it never reads main: what does (subagent tree credits, a
+ *   main-owned extension-root provider) main derives itself;
  * - message-list deltas (`append` for messages added after the last
  *   published one, `replace` when the list was rebuilt: compaction, branch
  *   switch, `replaceMessages`);
  * - every run-state transition, unconditionally (registry status sync);
+ * - every provider request's facts, unconditionally: its begin and milestones
+ *   at once, its counters once a second while live, so main's debug tools
+ *   (`/debug request`, report bundles, `omp debug`) see every agent's request
+ *   without focusing it;
  * - while main watches it (`watch(true)`): the full event stream, plus the
  *   view state and the entry list (a full `view` snapshot when the watch
  *   starts, then `entries` deltas and `viewPatch` diffs in the same flush as
@@ -52,8 +58,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
-import { deobfuscateAssistantContent } from "../secrets/message-transform";
-import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
@@ -62,27 +66,39 @@ import {
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
+import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
+import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
+import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
+	type PublishedSessionState,
 	SESSION_STATE_READERS as read,
 	type SessionBridgeClient,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
-	type SessionMirrorState,
 	type SessionQueuedEntry,
 	type SessionRunState,
 	type SessionSettingsSource,
 	type SessionViewState,
+	diffWireValue,
+	meteredDelta,
+	type TokenRateUpdate,
 	toWireData,
+	type WireStreamUpdate,
 } from "./session-mirror";
 
-/** Full state of a local session, as published to main. */
-export function captureSessionState(session: AgentSession): SessionMirrorState {
+/** Cadence of the mirrored request's counters; milestones push immediately. */
+const REQUEST_TICK_MS = 1_000;
+
+/** Full state of a local session, as published to main (see {@link PublishedSessionState}). */
+export function captureSessionState(session: AgentSession): PublishedSessionState {
+	const extensionRoots = session.extensionRootsProvider;
 	return {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		hasPendingWake: read.hasPendingWake(session),
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),
 		streamMessage: read.streamMessage(session),
@@ -95,11 +111,12 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
 		usageStatistics: read.usageStatistics(session),
-		sessionStats: read.sessionStats(session),
+		forkBaseline: read.forkBaseline(session),
+		ownSessionStats: toWireData(session.getSessionStatsWithoutAiu()),
 		advisorOverview: read.advisorOverview(session),
 		sessionAgents: read.sessionAgents(session),
 		hindsightActive: read.hindsightActive(session),
-		effectiveExtensionRoots: read.effectiveExtensionRoots(session),
+		extensionRoots: isRpcProxy(extensionRoots) ? extensionRoots : toWireData(extensionRoots()),
 	};
 }
 
@@ -168,38 +185,12 @@ function settingsSource(settings: Settings): SessionSettingsSource {
 	return { base: current ?? null, layers };
 }
 
-/** `entry` as the transcript shows it: model-authored text with secret placeholders restored. */
-function displayEntry(entry: SessionEntry, obfuscator: SecretObfuscator): SessionEntry {
-	if (entry.type === "message" && entry.message.role === "assistant") {
-		const content = deobfuscateAssistantContent(obfuscator, entry.message.content);
-		return content === entry.message.content ? entry : { ...entry, message: { ...entry.message, content } };
-	}
-	if (entry.type === "compaction") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		const shortSummary = entry.shortSummary === undefined ? undefined : obfuscator.deobfuscate(entry.shortSummary);
-		return summary === entry.summary && shortSummary === entry.shortSummary
-			? entry
-			: { ...entry, summary, shortSummary };
-	}
-	if (entry.type === "branch_summary") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		return summary === entry.summary ? entry : { ...entry, summary };
-	}
-	return entry;
-}
-
-/** Wire copies of `entries` in display form. */
-function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | undefined): SessionEntry[] {
-	if (!obfuscator?.hasSecrets()) return toWireData(entries);
-	return toWireData(entries.map(entry => displayEntry(entry, obfuscator)));
-}
-
 /** Publishes one worker-homed session to main; see the module doc. */
 export class SessionPublisher {
 	readonly session: AgentSession;
 	readonly #bridge: SessionBridgeClient;
 	readonly #key: string;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
 	/** Messages main holds, by identity, in order. */
 	#published: AgentMessage[];
 	/**
@@ -217,10 +208,21 @@ export class SessionPublisher {
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
+	/** Meter revision and open-bucket length main's tok/s mirror was last brought to (this watch). */
+	#rateRevision = -1;
+	#ratePending = 0;
+	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
+	#streamBase: AgentMessage | undefined;
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
-	readonly #unsubscribeIrcWakeHolds: () => void;
+	readonly #unsubscribeWakeState: () => void;
+	readonly #unsubscribeSpeculationState: () => void;
+	readonly #unsubscribeRequests: () => void;
+	/** The request whose facts main mirrors; undefined when no request is live. */
+	#requestTrace: RequestTrace | undefined;
+	#requestUnsubscribe: (() => void) | undefined;
+	#requestTimer: Timer | undefined;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -251,8 +253,10 @@ export class SessionPublisher {
 		session.agent.queuedMessageGate = this.#gate;
 		this.#unsubscribe = session.subscribe(event => this.#onEvent(event));
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
-		// `ircWakesPending` gates main's idle parking and changes without an event.
-		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
+		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
+		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
+		this.#unsubscribeRequests = session.requests.subscribe(trace => this.#onRequestBegin(trace));
 		session.addDisposer(() => this.close());
 	}
 
@@ -264,7 +268,7 @@ export class SessionPublisher {
 			this.#publishMessages();
 			if (this.#watched && this.#view) this.#publishEntries();
 			const next = captureSessionState(this.session);
-			const patch: Partial<SessionMirrorState> = {};
+			const patch: Partial<PublishedSessionState> = {};
 			let changed = false;
 			for (const field in next) {
 				if (!isStateField(field, next)) continue;
@@ -289,6 +293,73 @@ export class SessionPublisher {
 		}
 		this.#view = undefined;
 		this.#viewSources = undefined;
+		this.#streamBase = undefined;
+	}
+
+	/**
+	 * Forward a capture of the session's raw SSE records to `sink` until the
+	 * returned callable stops it. Records are batched per microtask, so a burst
+	 * of provider frames costs one message.
+	 */
+	watchRawSse(sink: (delta: RawSseDebugDelta) => void): () => void {
+		const buffer = this.session.rawSseDebugBuffer;
+		let sent = 0;
+		let scheduled = false;
+		const flush = (): void => {
+			scheduled = false;
+			const delta = buffer.since(sent);
+			const last = delta.records.at(-1);
+			if (last) sent = last.sequence;
+			sink(delta);
+		};
+		const unsubscribe = buffer.subscribe(() => {
+			if (scheduled) return;
+			scheduled = true;
+			queueMicrotask(flush);
+		});
+		flush();
+		return () => unsubscribe();
+	}
+
+	/** The session's captured raw SSE stream as text (report bundles). */
+	rawSseText(): string {
+		return this.session.rawSseDebugBuffer.toRawText();
+	}
+
+	/** Mirror the begun request's facts to main until it ends. */
+	#onRequestBegin(trace: RequestTrace): void {
+		this.#stopFollowingRequest();
+		this.#requestTrace = trace;
+		if (trace.endedAt === undefined) {
+			this.#requestUnsubscribe = trace.subscribe(() => this.#publishRequest(trace));
+			this.#requestTimer = setInterval(() => this.#publishRequest(trace), REQUEST_TICK_MS);
+			this.#requestTimer.unref?.();
+		}
+		this.#publishRequest(trace);
+	}
+
+	#publishRequest(trace: RequestTrace): void {
+		if (this.#closed) return;
+		const state: RequestTraceState = trace.capture();
+		try {
+			this.#bridge.remote.notify("request", this.#key, state);
+		} catch (error) {
+			logger.warn("SessionPublisher failed to forward a request trace", {
+				key: this.#key,
+				error: String(error),
+			});
+		}
+		if (state.endedAt !== undefined && this.#requestTrace === trace) this.#stopFollowingRequest();
+	}
+
+	#stopFollowingRequest(): void {
+		this.#requestUnsubscribe?.();
+		this.#requestUnsubscribe = undefined;
+		if (this.#requestTimer !== undefined) {
+			clearInterval(this.#requestTimer);
+			this.#requestTimer = undefined;
+		}
+		this.#requestTrace = undefined;
 	}
 
 	/** Post `closed` and stop observing the session. Idempotent. */
@@ -299,7 +370,10 @@ export class SessionPublisher {
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
-		this.#unsubscribeIrcWakeHolds();
+		this.#unsubscribeWakeState();
+		this.#unsubscribeSpeculationState();
+		this.#stopFollowingRequest();
+		this.#unsubscribeRequests();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -322,14 +396,41 @@ export class SessionPublisher {
 		}
 		if (!tick || this.#scheduled) this.flush();
 		try {
-			this.#bridge.remote.notify("event", this.#key, toWireData(event));
+			this.#bridge.remote.notify("event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
 		} catch (error) {
+			// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
+			this.#rateRevision = -1;
+			this.#streamBase = undefined;
 			logger.warn("SessionPublisher failed to forward an event", {
 				key: this.#key,
 				type: event.type,
 				error: String(error),
 			});
 		}
+	}
+
+	/** `event` as forwarded: a streamed update patches the message main received last. */
+	#wireEvent(event: AgentSessionEvent): AgentSessionEvent | WireStreamUpdate {
+		switch (event.type) {
+			case "message_start":
+				this.#streamBase = event.message.role === "assistant" ? event.message : undefined;
+				break;
+			case "message_update": {
+				const base = this.#streamBase;
+				this.#streamBase = event.message;
+				const { partial, ...delta } = event.assistantMessageEvent as { partial?: unknown };
+				if (!base || partial !== event.message) break;
+				return {
+					type: "message_update",
+					assistantMessageEvent: toWireData(delta),
+					patch: diffWireValue(base, event.message) ?? { o: {} },
+				};
+			}
+			case "message_end":
+				this.#streamBase = undefined;
+				break;
+		}
+		return toWireData(event);
 	}
 
 	/**
@@ -359,6 +460,27 @@ export class SessionPublisher {
 		return [...dropped];
 	}
 
+	/** The session meter's snapshot, recorded as main's mirror state. */
+	#tokenRateSnapshot(): TokenRateSnapshot {
+		const meter = this.session.tokenRate;
+		this.#rateRevision = meter.revision;
+		this.#ratePending = meter.pending.length;
+		return meter.snapshot();
+	}
+
+	/** What main's tok/s mirror lacks after `event`, recorded as sent; see {@link TokenRateUpdate}. */
+	#tokenRateUpdate(event: AgentSessionEvent): TokenRateUpdate | undefined {
+		const meter = this.session.tokenRate;
+		if (meter.revision !== this.#rateRevision) return this.#tokenRateSnapshot();
+		const pending = meter.pending;
+		const from = this.#ratePending;
+		if (pending.length === from) return undefined;
+		this.#ratePending = pending.length;
+		const delta = meteredDelta(event);
+		if (delta !== undefined && delta.length === pending.length - from && pending.startsWith(delta, from)) return true;
+		return pending.slice(from);
+	}
+
 	#onRunState(state: SessionRunState): void {
 		if (this.#closed) return;
 		this.flush();
@@ -377,7 +499,7 @@ export class SessionPublisher {
 		this.#publishedSource = current;
 		if (extends_) {
 			const added = current.slice(published.length);
-			this.#published = [...current];
+			for (const message of added) published.push(message);
 			this.#bridge.remote.notify("messages", this.#key, { kind: "append", messages: toWireData(added) });
 			return;
 		}
@@ -398,7 +520,7 @@ export class SessionPublisher {
 	 */
 	#entriesDelta(): SessionEntriesDelta | undefined {
 		const manager = this.session.sessionManager;
-		const current = manager.getEntries();
+		const current = manager.getEntriesView();
 		const revision = manager.bodyRevision;
 		const published = this.#entries;
 		const last = published.length - 1;
@@ -407,11 +529,14 @@ export class SessionPublisher {
 			current.length >= published.length &&
 			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
 		if (extends_ && current.length === published.length) return undefined;
-		this.#entries = current;
 		this.#entriesRevision = revision;
-		const obfuscator = this.session.obfuscator;
-		if (extends_) return { kind: "append", entries: displayEntries(current.slice(published.length), obfuscator) };
-		return { kind: "replace", entries: displayEntries(current, obfuscator) };
+		if (extends_) {
+			const added = current.slice(published.length);
+			for (const entry of added) published.push(entry);
+			return { kind: "append", entries: toWireData(added) };
+		}
+		this.#entries = [...current];
+		return { kind: "replace", entries: toWireData(this.#entries) };
 	}
 
 	#publishView(): void {
@@ -423,7 +548,7 @@ export class SessionPublisher {
 				...next,
 				activeToolExecutionUpdates: toWireData([...this.session.activeToolExecutionUpdates()]),
 			};
-			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta());
+			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta(), this.#tokenRateSnapshot());
 			return;
 		}
 		const patch: Partial<SessionViewState> = {};
@@ -472,7 +597,6 @@ export class SessionPublisher {
 		return {
 			providerSessionId: session.sessionId,
 			sessionName: manager.getSessionName(),
-			seanceSourceArtifactsDir: manager.getSeanceSourceArtifactsDir(),
 			leafId: manager.getLeafId(),
 			agentEffort: session.agent.state.thinkingLevel,
 			tools,
@@ -484,6 +608,7 @@ export class SessionPublisher {
 			pendingToolResults: toWireData([...session.agent.getPendingToolResults()]),
 			runToolCallIds: [...session.runToolCallIds],
 			systemPrompt: previous && reuse("systemPrompt") ? previous.systemPrompt : [...sources.systemPrompt],
+			activeRepoRoot: session.activeRepoRoot,
 			skills: previous && reuse("skills") ? previous.skills : toWireData([...session.skills]),
 			rules: previous && reuse("rules") ? previous.rules : sources.rules && toWireData(sources.rules),
 			// Mid-run its transcript fallback rebuilds the display context on every flush; main reads it only idle.
@@ -493,8 +618,8 @@ export class SessionPublisher {
 			compactionSpeculation: session.compactionSpeculation,
 			contextUsageRevision: session.contextUsageRevision,
 			contextUsage: toWireData(session.getContextUsage()),
-			isGeneratingHandoff: session.isGeneratingHandoff,
 			isRetrying: session.isRetrying,
+			isRetryRequestInFlight: session.isRetryRequestInFlight,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
 			hasInterruptibleInput: session.hasInterruptibleInput,
@@ -517,13 +642,13 @@ export class SessionPublisher {
 	}
 }
 
-function isStateField(field: string, state: SessionMirrorState): field is keyof SessionMirrorState {
+function isStateField(field: string, state: PublishedSessionState): field is keyof PublishedSessionState {
 	return Object.hasOwn(state, field);
 }
 
-function copyField<K extends keyof SessionMirrorState>(
-	patch: Partial<SessionMirrorState>,
-	state: SessionMirrorState,
+function copyField<K extends keyof PublishedSessionState>(
+	patch: Partial<PublishedSessionState>,
+	state: PublishedSessionState,
 	field: K,
 ): void {
 	patch[field] = state[field];
@@ -554,6 +679,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
@@ -588,7 +714,6 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	flushSession: async publisher => settle(publisher, publisher.session.sessionManager.flush()),
 	ensureOnDisk: async publisher => settle(publisher, publisher.session.sessionManager.ensureOnDisk()),
 	getArtifactPath: (publisher, id) => publisher.session.sessionManager.getArtifactPath(id),
-	getArtifactContent: (publisher, id) => publisher.session.sessionManager.getArtifactContent(id),
 	resume: async publisher => settle(publisher, publisher.session.resume()),
 	retry: async publisher => settle(publisher, publisher.session.retry()),
 	abortRetry: publisher => {
@@ -597,10 +722,6 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	},
 	abortCompaction: (publisher, reason) => {
 		publisher.session.abortCompaction(reason);
-		publisher.schedule();
-	},
-	abortHandoff: publisher => {
-		publisher.session.abortHandoff();
 		publisher.schedule();
 	},
 	setModelTemporary: async (publisher, model, thinkingLevel, options) =>
@@ -615,12 +736,18 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 			publisher,
 			publisher.session.applyRoleModel({ ...entry, model: localModel(publisher.session, entry.model) }),
 		),
-	fetchUsageReports: async (publisher, signal) => toWireData(await publisher.session.fetchUsageReports(signal)),
+	fetchUsageReports: async (publisher, signal, background) =>
+		toWireData(await publisher.session.fetchUsageReports(signal, background)),
 	runEphemeralTurn: async (publisher, args) => toWireData(await publisher.session.runEphemeralTurn(args)),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
+	restartRequest: publisher => {
+		publisher.session.requests.live?.restart();
+	},
+	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
+	rawSseText: publisher => publisher.rawSseText(),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

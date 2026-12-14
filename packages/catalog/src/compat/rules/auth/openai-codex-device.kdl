@@ -1,5 +1,6 @@
 auth "openai-codex-device" {
 	name "ChatGPT Plus/Pro (Codex, headless/device)"
+	logo "openai-codex"
 	login "custom" hook="openai-codex-device"
 	refresh {
 		token url="https://auth.openai.com/oauth/token" body="form" standard=#false timeout-ms=15000 {
@@ -7,6 +8,8 @@ auth "openai-codex-device" {
 				grant_type "refresh_token"
 				refresh_token "{refresh_token}"
 				client_id "app_EMoamEEZ73f0CkXaXp7hrann"
+				// AuthAPI refresh diagnostics, as codex-rs sends them (openai/codex#53991).
+				refresh_reason "{refresh_reason}"
 			}
 		}
 		credential {

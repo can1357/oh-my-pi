@@ -20,8 +20,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { $which, logger } from "@oh-my-pi/pi-utils";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
 import { obfuscateToolArguments } from "../secrets/message-transform";
@@ -29,7 +31,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
 
@@ -126,7 +128,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 		if (!isRecord(value)) return;
 		for (const item of Object.values(value)) addJsonStrings(item);
 	};
-	const addContent = (content: string | (TextContent | ImageContent)[]): void => {
+	const addContent = (content: string | UserContentBlock[]): void => {
 		if (typeof content === "string") {
 			add(content);
 			return;
@@ -150,7 +152,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			case "custom":
 			case "hookMessage":
 			case "toolResult":
-				addContent(message.content as string | (TextContent | ImageContent)[]);
+				addContent(message.content as string | UserContentBlock[]);
 				return;
 			case "assistant":
 				add(message.errorMessage);
@@ -318,7 +320,7 @@ function redactShareEntry(
 		case "custom_message":
 			return {
 				...entry,
-				content: redactShareContent(o, entry.content, sharedRegexSecretValues),
+				content: redactShareContent(o, entry.content, sharedRegexSecretValues) as typeof entry.content,
 				details: undefined,
 			};
 		case "custom":
@@ -359,9 +361,9 @@ function redactShareEntry(
 
 function redactShareContent(
 	o: SecretObfuscator,
-	content: string | (TextContent | ImageContent)[],
+	content: string | UserContentBlock[],
 	sharedRegexSecretValues: ReadonlySet<string>,
-): string | (TextContent | ImageContent)[] {
+): string | UserContentBlock[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
 	return content.map(block =>
 		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,
@@ -416,13 +418,15 @@ function redactShareMessage(
 			return {
 				...message,
 				details: undefined,
-				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
+				content: redactShareContent(o, message.content, sharedRegexSecretValues) as UserContentBlock[],
 			};
 		case "assistant":
 			// Drop opaque provider-replay state (encrypted reasoning / native history) the viewer
 			// never reads and we cannot redact field-by-field: `providerPayload`, any
-			// `redactedThinking` blocks, and native Anthropic server-tool blocks
-			// (`server_tool_use` input / `web_search_tool_result` encrypted_content).
+			// `redactedThinking` blocks, native Anthropic server-tool blocks
+			// (`server_tool_use` input / `web_search_tool_result` encrypted_content),
+			// chat-completions `reasoning_details` envelopes, which hold the raw reasoning text,
+			// and the encrypted entries tool calls keep from them.
 			return {
 				...message,
 				providerPayload: undefined,
@@ -430,28 +434,35 @@ function redactShareMessage(
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
-				content: message.content.flatMap((block): AssistantMessage["content"] => {
-					if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
-					if (block.type === "text") return [{ ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) }];
-					if (block.type === "thinking") {
-						return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
-					}
-					if (block.type === "toolCall") {
-						return [
-							{
-								...block,
-								arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
-								intent:
-									block.intent === undefined ? undefined : o.obfuscate(block.intent, sharedRegexSecretValues),
-								rawBlock:
-									block.rawBlock === undefined
-										? undefined
-										: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
-							},
-						];
-					}
-					return [block];
-				}),
+				content: dropReasoningDetailsEnvelopes(
+					message.content.flatMap((block): AssistantMessage["content"] => {
+						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
+						if (block.type === "text") {
+							return [{ ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) }];
+						}
+						if (block.type === "thinking") {
+							return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
+						}
+						if (block.type === "toolCall") {
+							return [
+								{
+									...block,
+									arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
+									thoughtSignature: dropToolCallReasoningDetail(block.thoughtSignature),
+									intent:
+										block.intent === undefined
+											? undefined
+											: o.obfuscate(block.intent, sharedRegexSecretValues),
+									rawBlock:
+										block.rawBlock === undefined
+											? undefined
+											: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
+								},
+							];
+						}
+						return [block];
+					}),
+				),
 			};
 		case "bashExecution":
 			return {
@@ -481,7 +492,7 @@ function redactShareMessage(
 				blocks:
 					message.blocks === undefined
 						? undefined
-						: (redactShareContent(o, message.blocks, sharedRegexSecretValues) as (TextContent | ImageContent)[]),
+						: (redactShareContent(o, message.blocks, sharedRegexSecretValues) as typeof message.blocks),
 			};
 		case "fileMention":
 			return {
@@ -573,10 +584,6 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	out.set(iv, 0);
 	out.set(ciphertext, IV_LENGTH);
 	return out;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */

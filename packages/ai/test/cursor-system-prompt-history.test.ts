@@ -5,18 +5,17 @@
 import { describe, expect, it } from "bun:test";
 import { buildGrpcRequest } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as proto from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { modelFixture } from "./helpers/uai9";
 
-const model: Model<"cursor-agent"> = buildModel({
+const model: Model<"cursor-agent"> = modelFixture({
 	id: "claude-haiku-5-5",
 	name: "Claude Haiku 5.5",
 	api: "cursor-agent",
 	provider: "cursor",
 	baseUrl: "https://api2.cursor.sh",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
 });
 
@@ -75,5 +74,38 @@ describe("cursor system prompt on history-bearing roots", () => {
 			{ role: "system", content: "omp base prompt" },
 			{ role: "system", content: "The project codeword is PERIWINKLE-4821." },
 		]);
+	});
+
+	it("clears stale history-derived fields from cached conversationState when rebuilding from context.messages", async () => {
+		const blobStore = new Map<string, Uint8Array>();
+		const initial = await buildGrpcRequest(model, { systemPrompt, messages: [firstUser] }, undefined, {
+			conversationId: `history-stale-${crypto.randomUUID()}`,
+			blobStore,
+		});
+		const staleState = create(proto.ConversationStateStructureSchema, {
+			...initial.conversationState,
+			pendingToolCalls: ["call-stale-1"],
+			tokenDetails: create(proto.ConversationTokenDetailsSchema, { usedTokens: 240_000 }),
+			summary: new Uint8Array([4, 5]),
+			summaryArchive: new Uint8Array([6, 7]),
+			summaryArchives: [new Uint8Array([8, 9])],
+			selfSummaryCount: 3,
+		});
+		const rebuilt = await buildGrpcRequest(
+			model,
+			{ systemPrompt, messages: [firstUser, firstAnswer, secondUser] },
+			undefined,
+			{
+				conversationId: `history-stale-${crypto.randomUUID()}`,
+				blobStore,
+				conversationState: staleState,
+			},
+		);
+		expect(rebuilt.conversationState.pendingToolCalls).toEqual([]);
+		expect(rebuilt.conversationState.tokenDetails).toBeUndefined();
+		expect(rebuilt.conversationState.summary).toBeUndefined();
+		expect(rebuilt.conversationState.summaryArchive).toBeUndefined();
+		expect(rebuilt.conversationState.summaryArchives).toEqual([]);
+		expect(rebuilt.conversationState.selfSummaryCount).toBe(0);
 	});
 });

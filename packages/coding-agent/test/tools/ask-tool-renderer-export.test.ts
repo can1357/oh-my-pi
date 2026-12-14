@@ -1,17 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as PiCodingAgent from "@oh-my-pi/pi-coding-agent";
-import { askToolRenderer } from "@oh-my-pi/pi-tui/tools/ask";
+import { askPresenter } from "../../src/ui/tools/ask";
 
-/**
- * Issue #12680: 0d6dbd32 moved the ask renderer into @oh-my-pi/pi-tui, so
- * extensions that shadow the built-in ask tool can no longer reach the native
- * renderer through the injected pi.pi namespace. Extensions receive the root
- * barrel of this package as pi.pi, so this pins the re-export there.
- */
-describe("askToolRenderer reachability from extensions (issue #12680)", () => {
-	const namespace = PiCodingAgent as Record<string, unknown>;
-
-	it("re-exports the ask renderer from the root barrel", () => {
-		expect(namespace.askToolRenderer).toBe(askToolRenderer);
-	});
+// #12680: extensions shadowing the built-in ask tool reach its presenter through pi.pi, the root barrel.
+it("re-exports askPresenter from the root barrel (#12680)", () => {
+	expect((PiCodingAgent as Record<string, unknown>).askPresenter).toBe(askPresenter);
 });

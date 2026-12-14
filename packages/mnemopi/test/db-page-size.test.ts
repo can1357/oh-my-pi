@@ -1,77 +1,31 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { closeQuietly, openDatabase } from "../src/db";
+import { expect, it } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { openDatabase } from "../src/db";
+import { closing } from "./helpers/Umnemopi2";
 
-const roots: string[] = [];
-
-function tempDb(): string {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "mnemopi-page-size-"));
-	roots.push(root);
-	return path.join(root, "test.db");
+function pageSize(db: Database): number | undefined {
+	return db.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size;
 }
 
-interface PageSizeRow {
-	page_size: number;
-}
-
-function pageSize(db: Database): number {
-	const row = db.query("PRAGMA page_size").get() as PageSizeRow;
-	return row.page_size;
-}
-
-afterEach(() => {
-	for (;;) {
-		const root = roots.pop();
-		if (root === undefined) break;
-		fs.rmSync(root, { recursive: true, force: true });
-	}
+it.each([
+	[16384, 16384],
+	[12345, 4096],
+] as const)("new database page size request %i resolves to %i", (requested, expected) => {
+	using root = TempDir.createSync();
+	using db = closing(openDatabase(root.join("test.db"), { pageSize: requested }));
+	expect(pageSize(db)).toBe(expected);
 });
 
-describe("db page size", () => {
-	it("uses an explicitly requested page size for a new file-backed database", () => {
-		const db = openDatabase(tempDb(), { pageSize: 16384 });
-		try {
-			expect(pageSize(db)).toBe(16384);
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("ignores invalid explicit page sizes", () => {
-		const db = openDatabase(tempDb(), { pageSize: 12345 });
-		try {
-			expect(pageSize(db)).toBe(4096);
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("keeps the existing page size when reopening a database with another request", () => {
-		const dbPath = tempDb();
-		const initial = openDatabase(dbPath, { pageSize: 4096 });
-		try {
-			initial.run("CREATE TABLE existing_data (value TEXT NOT NULL)");
-		} finally {
-			closeQuietly(initial);
-		}
-
-		const reopened = openDatabase(dbPath, { pageSize: 16384 });
-		try {
-			expect(pageSize(reopened)).toBe(4096);
-		} finally {
-			closeQuietly(reopened);
-		}
-	});
-
-	it("does not set page size on in-memory databases", () => {
-		const db = openDatabase(":memory:", { pageSize: 16384 });
-		try {
-			expect(pageSize(db)).toBe(4096);
-		} finally {
-			closeQuietly(db);
-		}
-	});
+it("preserves the existing file page size and ignores page size for in-memory databases", () => {
+	using root = TempDir.createSync();
+	const dbPath = root.join("test.db");
+	{
+		using initial = closing(openDatabase(dbPath, { pageSize: 4096 }));
+		initial.run("CREATE TABLE existing_data (value TEXT NOT NULL)");
+	}
+	using reopened = closing(openDatabase(dbPath, { pageSize: 16384 }));
+	using memory = closing(openDatabase(":memory:", { pageSize: 16384 }));
+	expect(pageSize(reopened)).toBe(4096);
+	expect(pageSize(memory)).toBe(4096);
 });

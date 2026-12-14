@@ -1,7 +1,9 @@
 import type { Message, ToolCall } from "../types";
-import { mintToolCallId, partialSuffixOverlap, partialSuffixOverlapAny } from "./coercion";
+import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
+import { mintToolCallId, scanToOpener } from "./coercion";
 import dialectPrompt from "./gemma.md" with { type: "text" };
 import { assistantTranscriptParts, collectToolResultRun, messageContentText } from "./rendering";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -38,7 +40,11 @@ interface ParsedCall {
 export class GemmaInbandScanner implements InbandScanner {
 	#buffer = "";
 	#state: State = "outside";
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
+	/** Resume offset into `#buffer` for the in-tool close scan; everything before it is known not to close the call. */
+	#closeScan = 0;
+	/** Whether `#closeScan` sits inside a `<|"|>` string span. */
+	#inString = false;
 	readonly #parseThinking: boolean;
 
 	constructor(options: InbandScannerOptions = {}) {
@@ -71,72 +77,42 @@ export class GemmaInbandScanner implements InbandScanner {
 			this.#consumeTool(final, events);
 			if (this.#state === "tool") break;
 		}
-		if (final && this.#state === "thinking") this.#endThinking(events);
+		if (final && this.#state === "thinking") {
+			this.#thinking.end(events);
+			this.#state = "outside";
+		}
 		return events;
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): void {
-		const call = this.#buffer.indexOf(CALL_OPEN);
-		const thought = this.#parseThinking ? this.#buffer.indexOf(THOUGHT_OPEN) : -1;
-		let start = call;
-		let isThought = false;
-		if (thought !== -1 && (start === -1 || thought < start)) {
-			start = thought;
-			isThought = true;
-		}
-		if (start === -1) {
-			const tags = this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS;
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, tags);
-			const emit = this.#buffer.slice(0, this.#buffer.length - hold);
-			if (emit.length > 0) events.push({ type: "text", text: emit });
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			return;
-		}
-		if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-		if (isThought) {
-			this.#buffer = this.#buffer.slice(start + THOUGHT_OPEN.length);
-			this.#thinking = "";
-			events.push({ type: "thinkingStart" });
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return;
+		if (opener === THOUGHT_OPEN) {
+			this.#thinking.start(events);
 			this.#state = "thinking";
 			return;
 		}
-		this.#buffer = this.#buffer.slice(start + CALL_OPEN.length);
 		this.#state = "tool";
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): void {
-		const close = this.#buffer.indexOf(THOUGHT_CLOSE);
-		if (close === -1) {
-			const hold = final ? 0 : partialSuffixOverlap(this.#buffer, THOUGHT_CLOSE);
-			this.#emitThinking(this.#buffer.slice(0, this.#buffer.length - hold), events);
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			if (final) this.#endThinking(events);
-			return;
-		}
-		this.#emitThinking(this.#buffer.slice(0, close), events);
-		this.#buffer = this.#buffer.slice(close + THOUGHT_CLOSE.length);
-		this.#endThinking(events);
-		this.#state = "outside";
-	}
-
-	#emitThinking(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
-	#endThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
-		this.#state = "outside";
+		this.#buffer = this.#thinking.consumeUntil(this.#buffer, THOUGHT_CLOSE, final, events);
+		if (!this.#thinking.open) this.#state = "outside";
 	}
 
 	#consumeTool(final: boolean, events: InbandScanEvent[]): void {
-		const close = findCallClose(this.#buffer);
+		const close = this.#findCallClose();
 		if (close === -1) {
 			if (final) {
 				this.#buffer = "";
 				this.#state = "outside";
+				this.#resetCloseScan();
 			}
 			return;
 		}
@@ -155,6 +131,47 @@ export class GemmaInbandScanner implements InbandScanner {
 		}
 		this.#buffer = this.#buffer.slice(close + CALL_CLOSE.length);
 		this.#state = "outside";
+		this.#resetCloseScan();
+	}
+
+	/**
+	 * Index of the `<tool_call|>` closing the open call, skipping `<|"|>` string
+	 * spans. Resumes from where the previous feed stopped so a long body is scanned
+	 * once overall; it stops short of any position where a token could still be
+	 * completed by the next chunk.
+	 */
+	#findCallClose(): number {
+		const text = this.#buffer;
+		const lastClose = text.length - CALL_CLOSE.length;
+		let i = this.#closeScan;
+		while (true) {
+			if (this.#inString) {
+				const end = text.indexOf(STRING, i);
+				if (end === -1) {
+					this.#closeScan = Math.max(i, text.length - STRING.length + 1);
+					return -1;
+				}
+				i = end + STRING.length;
+				this.#inString = false;
+			}
+			// Past `lastClose` no complete close token fits; resume here once more text arrives.
+			if (i > lastClose) {
+				this.#closeScan = i;
+				return -1;
+			}
+			if (text.startsWith(STRING, i)) {
+				this.#inString = true;
+				i += STRING.length;
+				continue;
+			}
+			if (text.startsWith(CALL_CLOSE, i)) return i;
+			i++;
+		}
+	}
+
+	#resetCloseScan(): void {
+		this.#closeScan = 0;
+		this.#inString = false;
 	}
 }
 
@@ -163,17 +180,17 @@ function parseGemmaCall(body: string): ParsedCall | undefined {
 	const head = CALL_HEAD.exec(trimmed);
 	if (!head) return undefined;
 	const braceStart = head[0].length - 1;
-	const end = matchDelim(trimmed, braceStart, "{", "}");
+	const end = matchClose(trimmed, braceStart, "{", "}", skipGemmaSpan);
 	const argsText = end === -1 ? trimmed.slice(braceStart + 1) : trimmed.slice(braceStart + 1, end);
 	return { name: head[1]!, arguments: parseGemmaArgs(argsText) };
 }
 
 function parseGemmaArgs(text: string): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
-	for (const segment of splitTopLevel(text, ",")) {
+	for (const segment of splitTopLevel(text, ",", skipGemmaSpan)) {
 		const trimmed = segment.trim();
 		if (trimmed.length === 0) continue;
-		const colon = topLevelIndexOf(trimmed, ":");
+		const colon = topLevelIndexOf(trimmed, ":", skipGemmaSpan);
 		if (colon === -1) continue;
 		const key = trimmed.slice(0, colon).trim();
 		if (!/^[A-Za-z_]\w*$/.test(key)) continue;
@@ -189,15 +206,15 @@ function parseGemmaValue(raw: string): unknown {
 		return close === -1 ? t.slice(STRING.length) : t.slice(STRING.length, close);
 	}
 	if (t.startsWith("[")) {
-		const end = matchDelim(t, 0, "[", "]");
+		const end = matchClose(t, 0, "[", "]", skipGemmaSpan);
 		const inner = end === -1 ? t.slice(1) : t.slice(1, end);
-		return splitTopLevel(inner, ",")
+		return splitTopLevel(inner, ",", skipGemmaSpan)
 			.map(part => part.trim())
 			.filter(part => part.length > 0)
 			.map(parseGemmaValue);
 	}
 	if (t.startsWith("{")) {
-		const end = matchDelim(t, 0, "{", "}");
+		const end = matchClose(t, 0, "{", "}", skipGemmaSpan);
 		return parseGemmaArgs(end === -1 ? t.slice(1) : t.slice(1, end));
 	}
 	if (t === "true") return true;
@@ -210,86 +227,11 @@ function parseGemmaValue(raw: string): unknown {
 	return t;
 }
 
-/** Index just past the `<|"|>`-delimited string starting at `i`. */
-function skipGemmaString(text: string, i: number): number {
+/** Span skipper over `<|"|>`-delimited strings: index just past the one opening at `i`, else -1. */
+function skipGemmaSpan(text: string, i: number): number {
+	if (!text.startsWith(STRING, i)) return -1;
 	const close = text.indexOf(STRING, i + STRING.length);
 	return close === -1 ? text.length : close + STRING.length;
-}
-
-function findCallClose(text: string): number {
-	let i = 0;
-	const n = text.length;
-	while (i < n) {
-		if (text.startsWith(STRING, i)) {
-			i = skipGemmaString(text, i);
-			continue;
-		}
-		if (text.startsWith(CALL_CLOSE, i)) return i;
-		i++;
-	}
-	return -1;
-}
-
-/** Index of the `close` delimiter matching `open` at `openIndex`, skipping strings. */
-function matchDelim(text: string, openIndex: number, open: string, close: string): number {
-	let depth = 0;
-	let i = openIndex;
-	const n = text.length;
-	while (i < n) {
-		if (text.startsWith(STRING, i)) {
-			i = skipGemmaString(text, i);
-			continue;
-		}
-		const ch = text[i]!;
-		if (ch === open) depth++;
-		else if (ch === close && --depth === 0) return i;
-		i++;
-	}
-	return -1;
-}
-
-/** Split on `sep` at bracket depth 0, skipping `<|"|>` string spans. */
-function splitTopLevel(text: string, sep: string): string[] {
-	const parts: string[] = [];
-	let depth = 0;
-	let start = 0;
-	let i = 0;
-	const n = text.length;
-	while (i < n) {
-		if (text.startsWith(STRING, i)) {
-			i = skipGemmaString(text, i);
-			continue;
-		}
-		const ch = text[i]!;
-		if (ch === "{" || ch === "[" || ch === "(") depth++;
-		else if (ch === "}" || ch === "]" || ch === ")") depth--;
-		else if (depth === 0 && ch === sep) {
-			parts.push(text.slice(start, i));
-			start = i + 1;
-		}
-		i++;
-	}
-	parts.push(text.slice(start));
-	return parts;
-}
-
-/** First index of `ch` at bracket depth 0, skipping `<|"|>` string spans. */
-function topLevelIndexOf(text: string, ch: string): number {
-	let depth = 0;
-	let i = 0;
-	const n = text.length;
-	while (i < n) {
-		if (text.startsWith(STRING, i)) {
-			i = skipGemmaString(text, i);
-			continue;
-		}
-		const c = text[i]!;
-		if (c === "{" || c === "[" || c === "(") depth++;
-		else if (c === "}" || c === "]" || c === ")") depth--;
-		else if (depth === 0 && c === ch) return i;
-		i++;
-	}
-	return -1;
 }
 
 function renderToolCall(call: ToolCall, _options: DialectRenderOptions = {}): string {

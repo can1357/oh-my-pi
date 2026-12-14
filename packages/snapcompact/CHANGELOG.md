@@ -2,6 +2,64 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Changed
+
+- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules in `snapcompact-image-reads`, allowing host-scoped `read` results to be rendered as images only for requests sent directly to the provider’s own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Foveated archives now honor each reader’s maximum frame size when rendering dense middle frames, keeping them legible at Gemini’s 2048 px limit ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added `setFallbackProviderImageBudget()`: overrides the 5-image budget for deployments no catalog rule names, or lifts it with `"off"` ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
+- Added `readerTakesArchiveText()`: whether a model reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`) ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `archiveInShape()`, which tells whether an archive's frames are drawn in a given shape ([#19620](https://github.com/can1357/oh-my-pi/pull/19620) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Snapcompact frame shapes now follow the catalog's classification of the reading model instead of matching its id: a custom model gets its lineage's (one classified as Gemini gets Gemini's 2048px frames), and OpenAI o-series models on Anthropic and Bedrock wires and Abliteration's GLM models now get their lineage's grid instead of their wire's ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- `scanRenderability()`, `resolveShapeAndScan()`, and `frames()` now return promises because installed-font lookup no longer blocks the event loop. Update callers to await the results ([#21366](https://github.com/can1357/oh-my-pi/issues/21366)).
+
+## [19.4.0] - 2026-11-30
+
+### Fixed
+
+- Fixed Nerd Font icons in terminal output and session titles forcing snapcompact to fall back to text compaction ([#20999](https://github.com/can1357/oh-my-pi/issues/20999)).
+- Fixed snapcompact rejecting an entire transcript when no single installed font covers every character, such as a mostly CJK transcript that also has a few Arabic, Hebrew, icon or symbol glyphs. Characters missing from the chosen font now show as `?`, starting with the rarest, if they make up no more than 5% of the visible characters ([#21004](https://github.com/can1357/oh-my-pi/pull/21004) by [@Shizuku-Yume](https://github.com/Shizuku-Yume)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Snapcompact now renders the entire transcript with a single installed font. If no installed font covers all characters, it returns plain text instead of an image. The `silver16-bw` shape has been renamed to `cjk16-bw`.
+
+### Changed
+
+- Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
+- Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- Fixed snapcompact archive summaries so they accurately report the grid layout of dense middle frames.
+
+## [19.0.1] - 2026-11-19
+
+### Added
+
+- `resolveShape()` uses a model's configured `snapcompactShape` in place of its model-line default; an explicit variant still wins and billing still follows the model ([#19591](https://github.com/can1357/oh-my-pi/pull/19591) by [@ryanskidmore](https://github.com/ryanskidmore))
+
 ## [18.20.0] - 2026-11-12
 
 ### Added

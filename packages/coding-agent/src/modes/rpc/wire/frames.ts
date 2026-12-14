@@ -128,7 +128,14 @@ export const frameDefs = {
 		"Text appended to the running side question's latest answer.",
 	),
 	BtwRecordEvent: doc(
-		{ type: "'btw_record'", record: "BtwHistoryRecord" },
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
@@ -176,6 +183,10 @@ export const frameDefs = {
 			"number.integer",
 			"Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.",
 		),
+		"approval?": doc(
+			"boolean",
+			"The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.",
+		),
 		"timeout?": "number.integer",
 	},
 	ConfirmUiRequest: {
@@ -206,6 +217,10 @@ export const frameDefs = {
 	AskUiRequest: doc(
 		{ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" },
 		"Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.",
+	),
+	FormUiRequest: doc(
+		{ type: UI, id: "string", method: "'form'", html: "string", "timeout?": "number.integer" },
+		"The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.",
 	),
 	CancelUiRequest: doc(
 		{ type: UI, id: "string", method: "'cancel'", targetId: "string" },
@@ -244,7 +259,7 @@ export const frameDefs = {
 		"instructions?": "string",
 	},
 	ExtensionUiRequest: doc(
-		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
+		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
 		"Extension UI request, discriminated by `method`.",
 	),
 	AskAnswer: doc(
@@ -261,14 +276,25 @@ export const frameDefs = {
 	),
 	CancelUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", cancelled: "true", "timedOut?": "boolean" },
-		"Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers).",
+		"Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers, a `form` its defaults).",
 	),
 	AnswersUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", answers: "AskAnswer[]" },
 		"Answers an `ask` request: one `AskAnswer` per question, in question order.",
 	),
+	DataUiResponse: doc(
+		{
+			type: "'extension_ui_response'",
+			id: "string",
+			data: doc(
+				JSON_OBJECT,
+				"Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).",
+			),
+		},
+		"Answers a `form` request with the submitted form data.",
+	),
 	ExtensionUiResponse: doc(
-		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse",
+		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse",
 		"Host reply to an extension UI request; variants share `type` and differ by their payload key.",
 	),
 
@@ -286,6 +312,7 @@ export const frameDefs = {
 			"details?": "unknown",
 			"isError?": "boolean",
 			"useless?": "boolean",
+			"noop?": "boolean",
 			"providerMetadata?": JSON_OBJECT,
 		},
 		"Tool output: content blocks plus optional details.",

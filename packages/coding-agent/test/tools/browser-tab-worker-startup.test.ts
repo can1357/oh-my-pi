@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 
 // Browser globals read inside page.evaluate callbacks; absent from bun-types.
 declare const devicePixelRatio: number;
@@ -26,15 +26,15 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
+setDefaultTimeout(45_000);
+
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-// Headful launches additionally need a display; `CHROMIUM_AVAILABLE` only
-// checks headless CDP on Linux, which does not require an X server.
-// Never open a desktop window during ordinary test runs; exercise this manual
-// viewport smoke test only with OMP_TEST_VISIBLE_BROWSER=1.
+// Headful launches additionally need a display, and must never open a desktop window during ordinary runs:
+// the manual viewport smoke test runs only with OMP_TEST_VISIBLE_BROWSER=1.
 const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" && (await visibleBrowserAvailable());
 
-// One headless Chromium for the file, held for its whole run: every test opens and closes its own tabs, and none
-// changes the browser in a way another test reads.
+// One headless Chromium for the file: every test opens and closes its own tabs, and none changes the browser in a
+// way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
 
 beforeAll(async () => {
@@ -52,6 +52,61 @@ afterAll(async () => {
 function headless(): PuppeteerBrowserHandle {
 	if (!sharedHeadless?.browser.connected) throw new Error("Expected the shared headless browser");
 	return sharedHeadless;
+}
+
+const session = {
+	cwd: process.cwd(),
+	hasUI: false,
+	settings: Settings.isolated(),
+	getSessionFile: () => null,
+} as unknown as ToolSession;
+
+const html = (body: string): string => `data:text/html,${encodeURIComponent(body)}`;
+
+/** Open a headless tab (default page: titled with the tab's name), run `body`, then kill the tab. */
+async function withTab(
+	options: { url?: string; ownerSessionId?: string },
+	body: (name: string, url: string) => Promise<void>,
+): Promise<void> {
+	const name = `tab-${crypto.randomUUID()}`;
+	const url = options.url ?? `data:text/html,<title>${name}</title>`;
+	try {
+		await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
+		await body(name, url);
+	} finally {
+		await releaseTab(name, { kill: true });
+	}
+}
+
+async function run(name: string, code: string, timeoutMs = 10_000): Promise<unknown> {
+	return (await runInTab(name, { code, timeoutMs, session })).returnValue;
+}
+
+/** The run's rejection as text. */
+async function failure(name: string, code: string): Promise<string> {
+	return String(await runInTab(name, { code, timeoutMs: 10_000, session }).catch((error: unknown) => error));
+}
+
+function workerTab(name: string) {
+	const tab = getTab(name);
+	if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
+	return tab;
+}
+
+/** Make `worker.terminate()` run `after` once the real terminate finished. */
+function afterTerminate(worker: { terminate(): Promise<void> }, after: () => Promise<void>) {
+	const terminate = worker.terminate.bind(worker);
+	return spyOn(worker, "terminate").mockImplementation(async () => {
+		await terminate();
+		await after();
+	});
+}
+
+async function liveTargetIds(): Promise<string[]> {
+	const watcher = await headless().browser.target().createCDPSession();
+	const { targetInfos } = await watcher.send("Target.getTargets");
+	await watcher.detach();
+	return targetInfos.map(info => info.targetId);
 }
 
 class FakeStartupWorker {
@@ -80,15 +135,8 @@ class FakeStartupWorker {
 
 	async terminate(): Promise<void> {}
 
-	emitReady(info: ReadyInfo): void {
-		for (const handler of this.#messageHandlers) handler({ type: "ready", info });
-	}
-	emitSetup(): void {
-		for (const handler of this.#messageHandlers) handler({ type: "setup" });
-	}
-
-	emitInitFailed(error: { name: string; message: string; isToolError: boolean; isAbort: boolean }): void {
-		for (const handler of this.#messageHandlers) handler({ type: "init-failed", error });
+	emit(msg: WorkerOutbound): void {
+		for (const handler of this.#messageHandlers) handler(msg);
 	}
 
 	emitError(error: Error): void {
@@ -107,376 +155,190 @@ describe("browser tab worker startup", () => {
 	it("surfaces worker startup errors instead of waiting for the generic init timeout", async () => {
 		const worker = new FakeStartupWorker();
 		const pending = initializeTabWorkerForTest(worker, initPayload, 1_000);
-
 		worker.emitError(new Error("Cannot find tab-worker-entry.ts"));
-
 		await expect(pending).rejects.toThrow("Tab worker failed during startup: Cannot find tab-worker-entry.ts");
 		expect(worker.sent).toEqual([{ type: "init", payload: initPayload }]);
 	});
 
+	// The inline transport delivers messages on microtasks, so what follows `setup` can land in the same tick; the
+	// single listener spanning both phases must handle it instead of dropping it or reporting the generic timeout.
 	it("resolves with ready info when the worker sends setup before ready", async () => {
 		const worker = new FakeStartupWorker();
 		const info: ReadyInfo = {
 			url: "about:blank",
 			title: "Test",
 			viewport: { width: 1280, height: 720 },
-			targetId: "target-1",
+			targetId: "t",
 		};
 		const pending = initializeTabWorkerForTest(worker, initPayload, 1_000);
-
-		worker.emitSetup();
-		// The inline transport delivers messages on microtasks, so `ready` can
-		// land in the same tick as `setup`; the single listener spanning both
-		// phases must resolve it instead of dropping it.
-		worker.emitReady(info);
-
+		worker.emit({ type: "setup" });
+		worker.emit({ type: "ready", info });
 		await expect(pending).resolves.toEqual(info);
 	});
 
-	it("surfaces a reported init failure that arrives after setup", async () => {
+	it("surfaces a reported init failure that arrives right after setup", async () => {
 		const worker = new FakeStartupWorker();
 		const pending = initializeTabWorkerForTest(worker, initPayload, 3_000);
-
-		worker.emitSetup();
-		// A fast `init-failed` that lands right behind `setup` — a `page.goto`
-		// rejection without a macrotask boundary — must surface the real
-		// failure instead of the generic init timeout.
-		worker.emitInitFailed({ name: "Error", message: "connect failed", isToolError: false, isAbort: false });
-
+		worker.emit({ type: "setup" });
+		const error = { name: "Error", message: "connect failed", isToolError: false, isAbort: false };
+		worker.emit({ type: "init-failed", error });
 		await expect(pending).rejects.toThrow("connect failed");
 	});
 });
 
-describe("OMP-owned browser evaluation", () => {
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"keeps delayed-caught frame selector timeouts inside the run",
-		async () => {
-			const name = `frame-delayed-catch-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, headless(), {
-					url: 'data:text/html,<iframe name="child" srcdoc="<button>frame</button>"></iframe>',
-					timeoutMs: 30_000,
-				});
-				const result = await runInTab(name, {
-					code: `
-					const frame = await tab.frame("child");
-					const pending = frame.waitForSelector("#missing", {timeout:50});
-					// This integration case requires the real Chromium timeout before attaching its catch.
-					await wait(150);
-					try { await pending; } catch (error) { return error.message.includes("timed out"); }
-					return false;
-				`,
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toBe(true);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
+	it("continues detached polling after a real document context replacement", async () => {
+		const page = await headless().browser.newPage();
+		const queried = Promise.withResolvers<void>();
+		const replaced = Promise.withResolvers<void>();
+		let first = true;
+		try {
+			await page.setContent('<button id="present">old document</button>');
+			const frame = page.mainFrame();
+			const pending = waitForDetached(async () => {
+				if (!first) return frame.$("#present");
+				first = false;
+				const stale = await frame.$("#present");
+				if (!stale) throw new Error("Expected an old-document handle");
+				queried.resolve();
+				await replaced.promise;
+				try {
+					return (await stale.evaluateHandle(element => element)).asElement();
+				} finally {
+					await stale.dispose().catch(() => undefined);
+				}
+			}, new AbortController().signal).then(
+				value => ({ value }),
+				error => ({ error }),
+			);
+			await queried.promise;
+			await page.goto("data:text/html,new-document");
+			replaced.resolve();
+			expect(await pending).toEqual({ value: null });
+		} finally {
+			replaced.resolve();
+			await page.close().catch(() => undefined);
+		}
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"completes public detached waits when navigation removes the element",
-		async () => {
-			const name = `selector-navigation-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, headless(), {
-					url: "data:text/html,<button id=present>old document</button>",
-					timeoutMs: 30_000,
-				});
-				const result = await runInTab(name, {
-					code: `
-					const pending = tab.waitForSelector("#present", {state:"detached", timeout:2000});
-					await tab.evaluate("document.querySelector('#present').isConnected");
-					await page.goto("data:text/html,replacement-document");
-					return (await pending) === null;
-				`,
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toBe(true);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"continues detached polling after a real document context replacement",
-		async () => {
-			const page = await headless().browser.newPage();
-			const queried = Promise.withResolvers<void>();
-			const replaced = Promise.withResolvers<void>();
-			let first = true;
-			try {
-				await page.setContent('<button id="present">old document</button>');
-				const frame = page.mainFrame();
-				const pending = waitForDetached(async () => {
-					if (!first) return frame.$("#present");
-					first = false;
-					const stale = await frame.$("#present");
-					if (!stale) throw new Error("Expected an old-document handle");
-					queried.resolve();
-					await replaced.promise;
-					try {
-						return (await stale.evaluateHandle(element => element)).asElement();
-					} finally {
-						await stale.dispose().catch(() => undefined);
-					}
-				}, new AbortController().signal).then(
-					value => ({ value }),
-					error => ({ error }),
+	it("accepts selector wait states on tabs and frames, rejects unknown options, and settles across navigation", async () => {
+		const fixture =
+			'<button id="visible">shown</button><div id="hidden" style="display:none">hidden</div><iframe name="child" srcdoc="<div id=hidden style=display:none>hidden</div><div id=visible>shown</div>"></iframe>';
+		await withTab({ url: html(fixture) }, async name => {
+			const code = `
+				const timesOut = wait => wait.then(() => false, e => e.message.includes("timed out"));
+				const refOf = async target => (await target.ariaSnapshot("#visible")).match(/ref=(e[0-9]+)/)[1];
+				const style = (target, js) => target.evaluate("document.querySelector('#visible')" + js);
+				const handles = [];
+				const kept = async wait => { const handle = await wait; handles.push(handle); return !!handle; };
+				const rejected = await Promise.all([{state:"gone"}, {visble:true}, {visible:"true"}, {hidden:1}, {timeout:"250"},
+					{visible:true, hidden:true}].map(opts => tab.waitForSelector("#visible", opts).then(() => "accepted", e => e.message)));
+				const frame = await tab.frame("child");
+				// A frame wait whose catch is attached only after the real Chromium timeout fired still settles in the run.
+				const delayedCatch = frame.waitForSelector("#missing", {timeout:50});
+				await wait(150);
+				const nulls = [
+					await tab.waitForSelector("#removed", {state:"hidden"}),
+					await tab.waitForSelector("#removed", {state:"detached"}),
+					await tab.waitForSelector("#removed", {hidden:true}),
+				];
+				const truthy = [
+					await kept(tab.waitForSelector("#hidden", {state:"hidden"})),
+					await kept(tab.waitForSelector("#hidden", {state:"attached"})),
+					await kept(tab.waitForSelector("#visible", {state:"visible", timeout:Infinity})),
+					await kept(tab.waitForSelector("#visible", {visible:true})),
+					await frame.waitForSelector("#removed", {state:"hidden"}),
+					await frame.waitForSelector("#removed", {state:"detached"}),
+					await frame.waitForSelector("#hidden", {state:"attached", timeout:Infinity}),
+					await timesOut(tab.waitForSelector("#hidden", {state:"detached", timeout:50})),
+				];
+				const frameRef = await refOf(frame);
+				truthy.push(
+					await timesOut(frame.waitForSelector(frameRef, {state:"detached", timeout:50})),
+					await frame.waitForSelector(frameRef, {state:"visible"}),
 				);
-				await queried.promise;
-				await page.goto("data:text/html,new-document");
-				replaced.resolve();
-				expect(await pending).toEqual({ value: null });
-			} finally {
-				replaced.resolve();
-				await page.close().catch(() => undefined);
-			}
-		},
-		30_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"accepts selector wait states on tabs and frames",
-		async () => {
-			const name = `selector-states-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				const html =
-					'<button id="visible">shown</button><div id="hidden" style="display:none">hidden</div><iframe name="child" srcdoc="<div id=hidden style=display:none>hidden</div><div id=visible>shown</div>"></iframe>';
-				await acquireTab(name, headless(), {
-					url: `data:text/html,${encodeURIComponent(html)}`,
-					timeoutMs: 30_000,
-				});
-				const result = await runInTab(name, {
-					code: `
-					const hidden = await tab.waitForSelector("#removed", {state:"hidden"});
-					const detached = await tab.waitForSelector("#removed", {state:"detached"});
-					const invisible = await tab.waitForSelector("#hidden", {state:"hidden"});
-					const attached = await tab.waitForSelector("#hidden", {state:"attached"});
-					const visible = await tab.waitForSelector("#visible", {state:"visible", timeout:Infinity});
-					const legacyHidden = await tab.waitForSelector("#removed", {hidden:true});
-					const legacyVisible = await tab.waitForSelector("#visible", {visible:true});
-					const frame = await tab.frame("child");
-					const frameHidden = await frame.waitForSelector("#removed", {state:"hidden"});
-					const frameDetached = await frame.waitForSelector("#removed", {state:"detached"});
-					const frameAttached = await frame.waitForSelector("#hidden", {state:"attached", timeout:Infinity});
-					const frameSnapshot = await frame.ariaSnapshot("#visible");
-					const frameRef = frameSnapshot.match(/ref=(e[0-9]+)/)?.[1];
-					if (!frameRef) throw new Error("Expected a frame element ref");
-					let frameRefAttached = "";
-					try { await frame.waitForSelector(frameRef, {state:"detached", timeout:50}); }
-					catch (e) { frameRefAttached = e.message; }
-					const frameRefVisible = await frame.waitForSelector(frameRef, {state:"visible"});
-					await frame.evaluate("document.querySelector('#visible').style.display = 'none'");
-					const frameRefHidden = await frame.waitForSelector(frameRef, {state:"hidden"});
-					let frameRefNotVisible = "";
-					try { await frame.waitForSelector(frameRef, {state:"visible", timeout:50}); }
-					catch (e) { frameRefNotVisible = e.message; }
-					await frame.evaluate("document.querySelector('#visible').remove()");
-					const frameRefDetached = await frame.waitForSelector(frameRef, {state:"detached"});
-					const frameRefRemovedHidden = await frame.waitForSelector(frameRef, {state:"hidden"});
-					let stillAttached = "";
-					try { await tab.waitForSelector("#hidden", {state:"detached", timeout:50}); }
-					catch (e) { stillAttached = e.message; }
-					const snapshot = await tab.ariaSnapshot("#visible");
-					const ref = snapshot.match(/ref=(e[0-9]+)/)?.[1];
-					if (!ref) throw new Error("Expected a visible element ref");
-					let attachedRef = "";
-					try { await tab.waitForSelector(ref, {state:"detached", timeout:50}); }
-					catch (e) { attachedRef = e.message; }
-					let visibleRefNotHidden = "";
-					try { await tab.waitForSelector(ref, {state:"hidden", timeout:50}); }
-					catch (e) { visibleRefNotHidden = e.message; }
-					await tab.evaluate("document.querySelector('#visible').style.display = 'none'");
-					let hiddenRefNotVisible = "";
-					try { await tab.waitForSelector(ref, {state:"visible", timeout:50}); }
-					catch (e) { hiddenRefNotVisible = e.message; }
-					const hiddenRef = await tab.waitForSelector(ref, {state:"hidden"});
-					const legacyHiddenRef = await tab.waitForSelector(ref, {hidden:true});
-					const pendingVisibleRef = tab.waitForSelector(ref, {state:"visible"});
-					await tab.evaluate("document.querySelector('#visible').style.display = ''");
-					const visibleRef = await pendingVisibleRef;
-					await Promise.all([hiddenRef.dispose(), legacyHiddenRef.dispose(), visibleRef.dispose()]);
-					await tab.evaluate("document.querySelector('#visible').remove()");
-					const detachedRef = await tab.waitForSelector(ref, {state:"detached"});
-					const removedHiddenRef = await tab.waitForSelector(ref, {state:"hidden"});
-					await Promise.all([attached.dispose(), invisible.dispose(), visible.dispose(), legacyVisible.dispose()]);
-					return { hidden, detached, invisible:!!invisible, attached:!!attached, visible:!!visible, legacyHidden,
-						legacyVisible:!!legacyVisible, frameHidden, frameDetached, frameAttached, stillAttached, attachedRef, detachedRef,
-						visibleRefNotHidden, hiddenRefNotVisible, hiddenRef:!!hiddenRef, visibleRef:!!visibleRef, removedHiddenRef,
-						frameRefAttached, frameRefVisible, frameRefHidden, frameRefNotVisible, frameRefDetached, frameRefRemovedHidden };
-				`,
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toMatchObject({
-					hidden: null,
-					detached: null,
-					invisible: true,
-					attached: true,
-					visible: true,
-					legacyHidden: null,
-					legacyVisible: true,
-					frameHidden: true,
-					frameDetached: true,
-					frameAttached: true,
-					stillAttached: expect.stringContaining("timed out"),
-					attachedRef: expect.stringContaining("timed out"),
-					detachedRef: null,
-					visibleRefNotHidden: expect.stringContaining("timed out"),
-					hiddenRefNotVisible: expect.stringContaining("timed out"),
-					hiddenRef: true,
-					visibleRef: true,
-					removedHiddenRef: null,
-					frameRefAttached: expect.stringContaining("timed out"),
-					frameRefVisible: true,
-					frameRefHidden: true,
-					frameRefNotVisible: expect.stringContaining("timed out"),
-					frameRefDetached: true,
-					frameRefRemovedHidden: true,
-				});
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"rejects unknown selector wait options instead of waiting",
-		async () => {
-			const name = `selector-options-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, headless(), {
-					url: "data:text/html,<div id=present>present</div>",
-					timeoutMs: 30_000,
-				});
-				const result = await runInTab(name, {
-					code: `
-					const errors = [];
-					for (const opts of [{state:"gone"}, {visble:true}, {visible:"true"}, {hidden:1}, {timeout:"250"}, {visible:true, hidden:true}]) {
-						try { await tab.waitForSelector("#present", opts); errors.push("accepted"); }
-						catch (e) { errors.push(e.message); }
-					}
-					return errors;
-				`,
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toEqual(
-					Array.from({ length: 6 }, () => expect.stringContaining("waitForSelector() accepts")),
+				await style(frame, ".style.display = 'none'");
+				truthy.push(
+					await frame.waitForSelector(frameRef, {state:"hidden"}),
+					await timesOut(frame.waitForSelector(frameRef, {state:"visible", timeout:50})),
 				);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"adopts isolated element arguments into the main world without consuming caller handles",
-		async () => {
-			const browser = headless();
-			const name = `handle-evaluate-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, browser, {
-					url: `data:text/html,${encodeURIComponent('<button id="first">First</button><button id="second">Second</button>')}`,
-					timeoutMs: 30_000,
+				await style(frame, ".remove()");
+				truthy.push(
+					await frame.waitForSelector(frameRef, {state:"detached"}),
+					await frame.waitForSelector(frameRef, {state:"hidden"}),
+				);
+				const ref = await refOf(tab);
+				truthy.push(
+					await timesOut(tab.waitForSelector(ref, {state:"detached", timeout:50})),
+					await timesOut(tab.waitForSelector(ref, {state:"hidden", timeout:50})),
+				);
+				await style(tab, ".style.display = 'none'");
+				truthy.push(
+					await timesOut(tab.waitForSelector(ref, {state:"visible", timeout:50})),
+					await kept(tab.waitForSelector(ref, {state:"hidden"})),
+					await kept(tab.waitForSelector(ref, {hidden:true})),
+				);
+				const pendingVisible = tab.waitForSelector(ref, {state:"visible"});
+				await style(tab, ".style.display = ''");
+				truthy.push(await kept(pendingVisible));
+				await Promise.all(handles.map(handle => handle.dispose()));
+				await style(tab, ".remove()");
+				nulls.push(await tab.waitForSelector(ref, {state:"detached"}), await tab.waitForSelector(ref, {state:"hidden"}));
+				truthy.push(await timesOut(delayedCatch));
+				// A public detached wait completes when navigation replaces the document.
+				const navigatedAway = tab.waitForSelector("#hidden", {state:"detached", timeout:2000});
+				await tab.evaluate("document.querySelector('#hidden').isConnected");
+				await page.goto("data:text/html,replacement-document");
+				nulls.push(await navigatedAway);
+				return { rejected, nulls, truthy };`;
+			expect(await run(name, code)).toEqual({
+				rejected: Array(6).fill(expect.stringContaining("waitForSelector() accepts")),
+				nulls: Array(6).fill(null),
+				truthy: Array(21).fill(true),
+			});
+		});
+	});
+
+	it("adopts isolated element arguments into the main world without consuming caller handles", async () => {
+		await withTab(
+			{ url: html('<button id="first">First</button><button id="second">Second</button>') },
+			async name => {
+				const code = `
+				await tab.evaluate("globalThis.__ompPageMarker = 'main-world'");
+				const first = await tab.waitForSelector("#first");
+				const second = await tab.waitForSelector("#second");
+				const mainElement = await page.evaluateHandle(() => {
+					//!world=main
+					return document.querySelector("#first");
 				});
-				const result = await runInTab(name, {
-					code: `
-						await tab.evaluate("globalThis.__ompPageMarker = 'main-world'");
-						const first = await tab.waitForSelector("#first");
-						const second = await tab.waitForSelector("#second");
-						if (!first || !second) throw new Error("Expected both buttons");
-
-						const mainElement = await page.evaluateHandle(() => {
-							//!world=main
-							return document.querySelector("#first");
-						});
-						const mainObject = await page.evaluateHandle(() => {
-							//!world=main
-							return { value: 9 };
-						});
-						const plain = { asElement: "ordinary-data", nested: { value: 4 } };
-
-						const evaluated = await tab.evaluate(
-							(firstElement, secondElement, existingMainElement, existingMainObject, data) => ({
-								marker: globalThis.__ompPageMarker,
-								texts: [firstElement.textContent, secondElement.textContent],
-								mainText: existingMainElement.textContent,
-								mainValue: existingMainObject.value,
-								plain: data,
-							}),
-							first,
-							second,
-							mainElement,
-							mainObject,
-							plain,
-						);
-
-						let callbackFailure = "";
-						try {
-							await tab.evaluate(() => {
-								throw new Error("expected callback failure");
-							}, first, second);
-						} catch (error) {
-							callbackFailure = error instanceof Error ? error.message : String(error);
-						}
-
-						const stringMarker = await tab.evaluate("globalThis.__ompPageMarker", first, second);
-						const handlesAfterward = [
-							await first.evaluate(element => element.textContent),
-							await second.evaluate(element => element.textContent),
-							await mainElement.evaluate(element => element.textContent),
-							await mainObject.evaluate(object => object.value),
-						];
-						await Promise.all([first.dispose(), second.dispose(), mainElement.dispose(), mainObject.dispose()]);
-						return { evaluated, callbackFailure, stringMarker, handlesAfterward };
-					`,
-					timeoutMs: 15_000,
-					session,
+				const mainObject = await page.evaluateHandle(() => {
+					//!world=main
+					return { value: 9 };
 				});
-				expect(result.returnValue).toEqual({
+				const evaluated = await tab.evaluate(
+					(a, b, existingElement, existingObject, plain) => ({
+						marker: globalThis.__ompPageMarker,
+						texts: [a.textContent, b.textContent, existingElement.textContent],
+						mainValue: existingObject.value,
+						plain,
+					}),
+					first, second, mainElement, mainObject, { asElement: "ordinary-data", nested: { value: 4 } },
+				);
+				const callbackFailure = await tab.evaluate(() => { throw new Error("expected callback failure"); }, first, second)
+					.then(() => "", error => error.message);
+				const stringMarker = await tab.evaluate("globalThis.__ompPageMarker", first, second);
+				const handlesAfterward = [
+					await first.evaluate(element => element.textContent),
+					await second.evaluate(element => element.textContent),
+					await mainElement.evaluate(element => element.textContent),
+					await mainObject.evaluate(object => object.value),
+				];
+				await Promise.all([first.dispose(), second.dispose(), mainElement.dispose(), mainObject.dispose()]);
+				return { evaluated, callbackFailure, stringMarker, handlesAfterward };`;
+				expect(await run(name, code, 15_000)).toEqual({
 					evaluated: {
 						marker: "main-world",
-						texts: ["First", "Second"],
-						mainText: "First",
+						texts: ["First", "Second", "First"],
 						mainValue: 9,
 						plain: { asElement: "ordinary-data", nested: { value: 4 } },
 					},
@@ -484,89 +346,54 @@ describe("OMP-owned browser evaluation", () => {
 					stringMarker: "main-world",
 					handlesAfterward: ["First", "Second", "First", 9],
 				});
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-	async function runPageContract(code: string): Promise<unknown> {
-		const name = `run-page-contract-${crypto.randomUUID()}`;
-		const session = {
-			cwd: process.cwd(),
-			hasUI: false,
-			settings: Settings.isolated(),
-			getSessionFile: () => null,
-		} as unknown as ToolSession;
-		const fixture = `<script>
-			globalThis.__ompPageMarker = 47;
-			customElements.define("x-answer", class extends HTMLElement { get answer() { return 42; } });
-		</script><x-answer id="first"></x-answer><x-answer></x-answer>`;
-		try {
-			await acquireTab(name, headless(), {
-				url: `data:text/html,${encodeURIComponent(fixture)}`,
-				timeoutMs: 30_000,
-			});
-			return (await runInTab(name, { code, session, timeoutMs: 15_000 })).returnValue;
-		} finally {
-			await releaseTab(name, { kill: true });
-		}
-	}
+			},
+		);
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)("runs page evaluation methods and chained calls in the main world", async () => {
-		expect(
-			await runPageContract(`
-			const first = await page.$("#first");
+	const pageContractFixture = `<script>
+		globalThis.__ompPageMarker = 47;
+		customElements.define("x-answer", class extends HTMLElement { get answer() { return 42; } });
+	</script><x-answer id="first"></x-answer><x-answer></x-answer>`;
+
+	it.each<[string, string, unknown]>([
+		[
+			"runs page evaluation methods and chained calls in the main world, and reports a missing $eval selector",
+			`const first = await page.$("#first");
 			const marker = await page.evaluateHandle(() => globalThis.__ompPageMarker);
 			try {
-				return {
-					evaluate: await page.evaluate(() => globalThis.__ompPageMarker),
-					evaluateString: await page.evaluate("globalThis.__ompPageMarker"),
-					evaluateHandle: await marker.jsonValue(),
-					elementArgument: await page.evaluate(element => element.answer, first),
-					$eval: await page.$eval("#first", (element, add) => element.answer + add, 1),
-					$$eval: await page.$$eval("x-answer", elements => elements.map(element => element.answer)),
-					chained: await page.on("console", () => {}).evaluate(() => globalThis.__ompPageMarker),
-					registry: await page.evaluate(() => String(customElements)),
-				};
-			} finally { await Promise.all([first.dispose(), marker.dispose()]); }
-		`),
-		).toEqual({
-			evaluate: 47,
-			evaluateString: 47,
-			evaluateHandle: 47,
-			elementArgument: 42,
-			$eval: 43,
-			$$eval: [42, 42],
-			chained: 47,
-			registry: "[object CustomElementRegistry]",
-		});
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("reports a missing $eval selector", async () => {
-		expect(
-			await runPageContract(`
-			return page.$eval("#absent", element => element.answer).catch(error => error.message);
-		`),
-		).toContain('failed to find element matching selector "#absent"');
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("bounds false and never-settling predicates by the wait deadline", async () => {
-		expect(
-			await runPageContract(`
-			const timedOut = await page.waitForFunction(() => false, { timeout: 200 })
-				.then(() => "resolved", error => error.name);
-			const stalled = await page.waitForFunction(() => Promise.withResolvers().promise, { timeout: 200 })
-				.then(() => "resolved", error => error.name);
-			return { timedOut, stalled };
-		`),
-		).toEqual({ timedOut: "TimeoutError", stalled: "TimeoutError" });
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("observes a transient DOM mutation without leaking query bindings", async () => {
-		expect(
-			await runPageContract(`
-			const pending = page.waitForFunction(() => {
+				return [
+					await page.evaluate(() => globalThis.__ompPageMarker),
+					await page.evaluate("globalThis.__ompPageMarker"),
+					await marker.jsonValue(),
+					await page.evaluate(element => element.answer, first),
+					await page.$eval("#first", (element, add) => element.answer + add, 1),
+					await page.$$eval("x-answer", elements => elements.map(element => element.answer)),
+					await page.on("console", () => {}).evaluate(() => globalThis.__ompPageMarker),
+					await page.evaluate(() => String(customElements)),
+					await page.$eval("#absent", element => element.answer).catch(error => error.message),
+				];
+			} finally { await Promise.all([first.dispose(), marker.dispose()]); }`,
+			[
+				47,
+				47,
+				47,
+				42,
+				43,
+				[42, 42],
+				47,
+				"[object CustomElementRegistry]",
+				expect.stringContaining('failed to find element matching selector "#absent"'),
+			],
+		],
+		[
+			"bounds false and never-settling predicates by the wait deadline",
+			`return Promise.all([() => false, () => Promise.withResolvers().promise].map(predicate =>
+				page.waitForFunction(predicate, { timeout: 200 }).then(() => "resolved", error => error.name)));`,
+			["TimeoutError", "TimeoutError"],
+		],
+		[
+			"observes a transient DOM mutation without leaking query bindings",
+			`const pending = page.waitForFunction(() => {
 				globalThis.__ompChecks = (globalThis.__ompChecks ?? 0) + 1;
 				return document.querySelector("#flash")?.id;
 			}, { polling: "mutation" });
@@ -579,67 +406,49 @@ describe("OMP-owned browser evaluation", () => {
 			});
 			const handle = await pending;
 			try {
-				return {
-					value: await handle.jsonValue(),
-					leaked: await page.evaluate(() => Object.keys(globalThis).filter(key => /puppeteer|QuerySelector/.test(key))),
-				};
-			} finally { await handle.dispose(); }
-		`),
-		).toEqual({ value: "flash", leaked: [] });
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("runs numeric polling on the page interval", async () => {
-		expect(
-			await runPageContract(`
-			const clock = await page.createCDPSession();
+				return [await handle.jsonValue(),
+					await page.evaluate(() => Object.keys(globalThis).filter(key => /puppeteer|QuerySelector/.test(key)))];
+			} finally { await handle.dispose(); }`,
+			["flash", []],
+		],
+		[
+			"runs numeric polling on the page interval",
+			`const clock = await page.createCDPSession();
 			await clock.send("Emulation.setVirtualTimePolicy", { policy: "pause" });
-			const advance = async budget => {
-				const elapsed = Promise.withResolvers();
-				clock.once("Emulation.virtualTimeBudgetExpired", elapsed.resolve);
-				await clock.send("Emulation.setVirtualTimePolicy", { policy: "advance", budget });
-				await elapsed.promise;
-			};
+			const count = () => page.evaluate(() => globalThis.__ompNumericChecks);
 			const pending = page.waitForFunction(() => {
 				globalThis.__ompNumericChecks = (globalThis.__ompNumericChecks ?? 0) + 1;
 				return globalThis.__ompNumericChecks === 3;
 			}, { polling: 17, timeout: 0 });
 			try {
-				const ready = await page.waitForFunction(() => globalThis.__ompNumericChecks >= 1, { polling: "mutation" });
-				await ready.dispose();
-				const checks = [await page.evaluate(() => globalThis.__ompNumericChecks)];
+				await (await page.waitForFunction(() => globalThis.__ompNumericChecks >= 1, { polling: "mutation" })).dispose();
+				const checks = [await count()];
 				for (const budget of [16, 1, 17]) {
-					await advance(budget);
-					checks.push(await page.evaluate(() => globalThis.__ompNumericChecks));
+					const elapsed = Promise.withResolvers();
+					clock.once("Emulation.virtualTimeBudgetExpired", elapsed.resolve);
+					await clock.send("Emulation.setVirtualTimePolicy", { policy: "advance", budget });
+					await elapsed.promise;
+					checks.push(await count());
 				}
-				const handle = await pending;
-				await handle.dispose();
+				await (await pending).dispose();
 				return checks;
-			} finally {
-				await clock.detach();
-			}
-		`),
-		).toEqual([1, 1, 2, 3]);
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("rejects unsupported polling values before evaluating the predicate", async () => {
-		expect(
-			await runPageContract(`
-			return Promise.all(["rafx", true].map(polling =>
+			} finally { await clock.detach(); }`,
+			[1, 1, 2, 3],
+		],
+		[
+			"rejects unsupported polling values before evaluating the predicate",
+			`return Promise.all(["rafx", true].map(polling =>
 				page.waitForFunction(() => { throw new Error("predicate ran"); }, { polling, timeout: 0 })
-					.then(() => "resolved", error => error.message)));
-		`),
-		).toEqual(["Unknown polling option: rafx", "Unknown polling option: true"]);
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("preserves abort reasons and stops the page poller", async () => {
-		expect(
-			await runPageContract(`
-			const reason = new Error("caller stopped waiting");
+					.then(() => "resolved", error => error.message)));`,
+			["Unknown polling option: rafx", "Unknown polling option: true"],
+		],
+		[
+			"preserves abort reasons and stops the page poller",
+			`const reason = new Error("caller stopped waiting");
 			const preAborted = new AbortController();
 			preAborted.abort(reason);
-			const pre = await page.waitForFunction(() => false, { signal: preAborted.signal })
-				.then(() => false, error => error === reason);
-			const cancelled = [];
+			const outcomes = [await page.waitForFunction(() => false, { signal: preAborted.signal }).then(() => false, error => error === reason)];
+			const frame = () => page.evaluate(() => new Promise(requestAnimationFrame));
 			for (const polling of ["raf", "mutation"]) {
 				await page.evaluate(() => { globalThis.__ompAbortChecks = 0; });
 				const controller = new AbortController();
@@ -649,36 +458,19 @@ describe("OMP-owned browser evaluation", () => {
 				}, { polling, timeout: 0, signal: controller.signal }).then(() => false, error => error === reason);
 				await page.waitForFunction(() => globalThis.__ompAbortChecks > 0);
 				controller.abort(reason);
-				const identity = await pending;
-				await page.evaluate(() => {
-					const { promise, resolve } = Promise.withResolvers();
-					requestAnimationFrame(resolve);
-					return promise;
-				});
+				outcomes.push(await pending);
+				await frame();
 				const before = await page.evaluate(() => globalThis.__ompAbortChecks);
 				await page.evaluate(() => { document.body.append(document.createElement("b")); });
-				await page.evaluate(() => {
-					const { promise, resolve } = Promise.withResolvers();
-					requestAnimationFrame(resolve);
-					return promise;
-				});
-				cancelled.push({ identity, stopped: before === await page.evaluate(() => globalThis.__ompAbortChecks) });
+				await frame();
+				outcomes.push(before === await page.evaluate(() => globalThis.__ompAbortChecks));
 			}
-			return { pre, cancelled };
-		`),
-		).toEqual({
-			pre: true,
-			cancelled: [
-				{ identity: true, stopped: true },
-				{ identity: true, stopped: true },
-			],
-		});
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("disposes the specific result returned after host cancellation", async () => {
-		expect(
-			await runPageContract(`
-			const realm = page.mainFrame().mainRealm();
+			return outcomes;`,
+			Array(5).fill(true),
+		],
+		[
+			"disposes the specific result returned after host cancellation",
+			`const realm = page.mainFrame().mainRealm();
 			const originalEvaluateHandle = realm.evaluateHandle;
 			const sample = await page.evaluateHandle(() => ({}));
 			const prototype = Object.getPrototypeOf(sample);
@@ -711,15 +503,12 @@ describe("OMP-owned browser evaluation", () => {
 				realm.evaluateHandle = originalEvaluateHandle;
 				prototype.dispose = originalDispose;
 				await sample.dispose();
-			}
-		`),
-		).toBe("AbortError");
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("cancels a wait whose poller cleanup never settles", async () => {
-		expect(
-			await runPageContract(`
-			const sample = await page.evaluateHandle(() => ({}));
+			}`,
+			"AbortError",
+		],
+		[
+			"cancels a wait whose poller cleanup never settles",
+			`const sample = await page.evaluateHandle(() => ({}));
 			const prototype = Object.getPrototypeOf(sample);
 			const originalDispose = prototype.dispose;
 			const controller = new AbortController();
@@ -733,15 +522,12 @@ describe("OMP-owned browser evaluation", () => {
 			} finally {
 				prototype.dispose = originalDispose;
 				await sample.dispose();
-			}
-		`),
-		).toBe("AbortError");
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("bounds the truthiness protocol call by timeout and cancellation", async () => {
-		expect(
-			await runPageContract(`
-			const outcomes = [];
+			}`,
+			"AbortError",
+		],
+		[
+			"bounds the truthiness protocol call by timeout and cancellation",
+			`const outcomes = [];
 			for (const cancellation of ["timeout", "signal"]) {
 				const realm = page.mainFrame().mainRealm();
 				const originalEvaluate = realm.evaluate;
@@ -764,15 +550,12 @@ describe("OMP-owned browser evaluation", () => {
 					await originalEvaluate.call(realm, () => globalThis.__ompTruthinessRelease?.());
 				}
 			}
-			return outcomes;
-		`),
-		).toEqual(["TimeoutError", "AbortError"]);
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("accepts concise predicates despite page Promise and Boolean shims", async () => {
-		expect(
-			await runPageContract(`
-			await page.evaluate(() => {
+			return outcomes;`,
+			["TimeoutError", "AbortError"],
+		],
+		[
+			"accepts concise predicates despite page Promise and Boolean shims",
+			`await page.evaluate(() => {
 				globalThis.__ompOriginalPromise = Promise;
 				globalThis.__ompOriginalBoolean = Boolean;
 				class LegacyPromise extends Promise {}
@@ -796,236 +579,162 @@ describe("OMP-owned browser evaluation", () => {
 					globalThis.Promise = globalThis.__ompOriginalPromise;
 					globalThis.Boolean = globalThis.__ompOriginalBoolean;
 				});
-			}
-		`),
-		).toEqual([47, 47, 47]);
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)("reports predicate rejection without a page unhandled rejection", async () => {
-		expect(
-			await runPageContract(`
-			await page.evaluate(() => {
+			}`,
+			[47, 47, 47],
+		],
+		[
+			"reports predicate rejection without a page unhandled rejection",
+			`await page.evaluate(() => {
 				globalThis.__ompUnhandledWaits = 0;
 				addEventListener("unhandledrejection", event => {
 					if (String(event.reason).includes("expected poller rejection")) globalThis.__ompUnhandledWaits++;
 				});
 			});
-			const thrown = [];
+			const outcomes = [];
 			for (const polling of ["raf", "mutation"]) {
-				thrown.push(await page.waitForFunction(() => { throw new Error("expected poller rejection"); }, { polling })
+				outcomes.push(await page.waitForFunction(() => { throw new Error("expected poller rejection"); }, { polling })
 					.then(() => "resolved", error => error.message));
 			}
-			return { thrown, unhandled: await page.evaluate(() => globalThis.__ompUnhandledWaits) };
-		`),
-		).toEqual({ thrown: ["expected poller rejection", "expected poller rejection"], unhandled: 0 });
-	});
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"retries a navigation context error without waiting for the polling interval",
-		async () => {
-			expect(
-				await runPageContract(`
-			const handle = await page.waitForFunction(() => {
+			return [...outcomes, await page.evaluate(() => globalThis.__ompUnhandledWaits)];`,
+			["expected poller rejection", "expected poller rejection", 0],
+		],
+		[
+			"retries a navigation context error without waiting for the polling interval",
+			`const handle = await page.waitForFunction(() => {
 				if (globalThis.__ompRetriedContext) return "retried";
 				globalThis.__ompRetriedContext = true;
 				throw new Error("Execution context was destroyed, most likely because of a navigation.");
 			}, { polling: 5_000, timeout: 2_000 });
-			try { return await handle.jsonValue(); } finally { await handle.dispose(); }
-		`),
-			).toBe("retried");
-		},
-	);
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"tells a caller running calls on one tab together to await each one or use one run",
-		async () => {
-			const browser = headless();
-			const name = `parallel-calls-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, browser, { url: `data:text/html,<title>${name}</title>`, timeoutMs: 30_000 });
-				const results = await Promise.allSettled([
-					runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session }),
-					runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session }),
-				]);
-				expect(results[0]?.status).toBe("fulfilled");
-				const refused = String(results[1]?.status === "rejected" ? results[1].reason : "");
-				expect(refused).toContain("is busy");
-				expect(refused).toContain("Await each call before starting the next");
-				expect(refused).toContain("tab.run(");
-			} finally {
-				await releaseTab(name, { kill: true });
+			try { return await handle.jsonValue(); } finally { await handle.dispose(); }`,
+			"retried",
+		],
+	])("%s", async (_title, code, expected) => {
+		await withTab({ url: html(pageContractFixture) }, async name => {
+			expect(await run(name, code, 15_000)).toEqual(expected);
+		});
+	});
+
+	it("tells a caller running calls on one tab together to await each one or use one run", async () => {
+		await withTab({}, async name => {
+			const [first, second] = await Promise.allSettled([
+				run(name, "return await page.title();"),
+				run(name, "return await page.title();"),
+			]);
+			expect(first?.status).toBe("fulfilled");
+			const refused = String(second?.status === "rejected" ? second.reason : "");
+			for (const part of ["is busy", "Await each call before starting the next", "tab.run("]) {
+				expect(refused).toContain(part);
 			}
-		},
-		45_000,
-	);
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"says where run code runs when it reaches for a page global, and not when the page throws",
-		async () => {
-			const browser = headless();
-			const name = `run-page-global-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			const failure = async (code: string): Promise<string> => {
-				try {
-					await runInTab(name, { code, timeoutMs: 10_000, session });
-				} catch (error) {
-					return error instanceof Error ? `${error.stack}` : String(error);
-				}
-				throw new Error(`Expected ${code} to fail`);
-			};
-			try {
-				// The page deletes its own `CSS`, so reading it in the page fails with the same name.
-				await acquireTab(name, browser, {
-					url: `data:text/html,${encodeURIComponent("<script>delete window.CSS</script>")}`,
-					timeoutMs: 30_000,
-				});
-				const reached = await failure("return document.title;");
-				expect(reached).toStartWith("ReferenceError: document is not defined: ");
-				expect(reached).toContain("tab.evaluate(");
-				expect(await failure("return await tab.evaluate(() => CSS.escape('a'));")).toStartWith(
-					"ReferenceError: CSS is not defined\n",
+		});
+	});
+
+	it("says where run code runs when it reaches for a page global, and not when the page throws", async () => {
+		// The page deletes its own `CSS`, so reading it in the page fails with the same name.
+		await withTab({ url: html("<script>delete window.CSS</script>") }, async name => {
+			const stack = (code: string): Promise<string> =>
+				runInTab(name, { code, timeoutMs: 10_000, session }).then(
+					() => `${code} succeeded`,
+					(error: unknown) => (error instanceof Error ? `${error.stack}` : String(error)),
 				);
-				expect(await failure("return cellVariable;")).toStartWith("ReferenceError: cellVariable is not defined\n");
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+			const reached = await stack("return document.title;");
+			expect(reached).toStartWith("ReferenceError: document is not defined: ");
+			expect(reached).toContain("tab.evaluate(");
+			expect(await stack("return await tab.evaluate(() => CSS.escape('a'));")).toStartWith(
+				"ReferenceError: CSS is not defined\n",
+			);
+			expect(await stack("return cellVariable;")).toStartWith("ReferenceError: cellVariable is not defined\n");
+		});
+	});
 });
 
-describe("OMP-owned browser input", () => {
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"clicks background tabs through selector, observed handle, and raw Puppeteer actions",
-		async () => {
-			const browser = headless();
-			const name = `background-input-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
+describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
+	it("clicks background tabs through selector, observed handle, and raw Puppeteer actions", async () => {
+		const fixture = `<button onclick="document.querySelector('output').textContent++">Increment</button><output>0</output>`;
+		await withTab({ url: html(fixture) }, async name => {
+			const foreground = await headless().browser.newPage();
 			try {
-				await acquireTab(name, browser, {
-					url: `data:text/html,${encodeURIComponent("<button onclick=\"document.querySelector('output').textContent++\">Increment</button><output>0</output>")}`,
-					timeoutMs: 30_000,
-				});
-				const foreground = await browser.browser.newPage();
-				try {
-					await foreground.bringToFront();
-					const result = await runInTab(name, {
-						code: `
-							await tab.click("button");
-							const observation = await tab.observe();
-							await (await tab.id(observation.elements[0].id)).click();
-							await page.click("button");
-							return await page.$eval("output", element => element.textContent);
-						`,
-						timeoutMs: 15_000,
-						session,
-					});
-					expect(result.returnValue).toBe("3");
-				} finally {
-					await foreground.close();
-				}
+				await foreground.bringToFront();
+				const code = `await tab.click("button");
+					const observation = await tab.observe();
+					await (await tab.id(observation.elements[0].id)).click();
+					await page.click("button");
+					return await page.$eval("output", element => element.textContent);`;
+				expect(await run(name, code, 15_000)).toBe("3");
 			} finally {
-				await releaseTab(name, { kill: true });
+				await foreground.close();
 			}
-		},
-		45_000,
-	);
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"waits for a hover target's layout box, then hovers it as Puppeteer does",
-		async () => {
-			const browser = headless();
-			const name = `hover-layout-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			const mark = `onmouseover="this.dataset.hovered = 'yes'"`;
-			// Responsive markup: the first `.menu` is the hidden desktop copy. A row's actions show only on hover.
-			const fixture = `<style>.del { opacity: 0 } .row:hover .del { opacity: 1 }
-				.edit { visibility: hidden } #edit-row:hover .edit { visibility: visible }
-				@keyframes drift { from { transform: translateX(0) } to { transform: translateX(200px) } }</style>
-				<a class="menu" href="#" style="display:none">Menu</a>
-				<a class="menu" id="mobile" href="#" ${mark}>Menu</a>
-				<div class="row">Row <button class="del" ${mark}>Delete</button></div>
-				<div id="edit-row">Row <button class="edit">Edit</button></div>
-				<span id="icon-host" ${mark}><svg id="icon" width="20" height="20" style="pointer-events:none"><rect width="20" height="20"/></svg></span>
-				<div><button id="drifting" style="animation: drift 1s linear infinite" ${mark}>Drifting</button></div>
-				<div style="margin-top:1500px"><button id="low" ${mark}>Low</button></div>
-				<div style="margin-top:2000px"><button id="far" ${mark}>Far</button></div>
-				<nav id="drawer" style="position:fixed;left:-300px;top:0;width:200px;height:100px">Drawer</nav>`;
-			try {
-				await acquireTab(name, browser, {
-					url: `data:text/html,${encodeURIComponent(fixture)}`,
-					timeoutMs: 30_000,
-				});
-				const run = async (code: string, timeoutMs = 10_000): Promise<unknown> =>
-					(
-						await runInTab(name, {
-							code: `try { ${code} } catch (error) { return error instanceof Error ? error.message : String(error); }`,
-							timeoutMs,
-							session,
-						})
-					).returnValue;
+		});
+	});
 
-				// A hidden match waits for a box, then says why it never got one, through a handle too.
-				expect(await run(`await tab.hover(".menu"); return "hovered";`, 3_000)).toContain(
-					"never became clickable (last check: display:none; selector matches 2 element(s))",
+	it("waits for a hover target's layout box, then hovers it as Puppeteer does", async () => {
+		const mark = `onmouseover="this.dataset.hovered = 'yes'"`;
+		// Responsive markup: the first `.menu` is the hidden desktop copy. A row's actions show only on hover.
+		const fixture = `<style>.del { opacity: 0 } .row:hover .del { opacity: 1 }
+			.edit { visibility: hidden } #edit-row:hover .edit { visibility: visible }
+			@keyframes drift { from { transform: translateX(0) } to { transform: translateX(200px) } }</style>
+			<a class="menu" href="#" style="display:none">Menu</a>
+			<a class="menu" id="mobile" href="#" ${mark}>Menu</a>
+			<div class="row">Row <button class="del" ${mark}>Delete</button></div>
+			<div id="edit-row">Row <button class="edit">Edit</button></div>
+			<span id="icon-host" ${mark}><svg id="icon" width="20" height="20" style="pointer-events:none"><rect width="20" height="20"/></svg></span>
+			<div><button id="drifting" style="animation: drift 1s linear infinite" ${mark}>Drifting</button></div>
+			<div style="margin-top:1500px"><button id="low" ${mark}>Low</button></div>
+			<div style="margin-top:2000px"><button id="far" ${mark}>Far</button></div>
+			<nav id="drawer" style="position:fixed;left:-300px;top:0;width:200px;height:100px">Drawer</nav>`;
+		await withTab({ url: html(fixture) }, async name => {
+			const attempt = (code: string, timeoutMs?: number): Promise<unknown> =>
+				run(
+					name,
+					`try { ${code} } catch (error) { return error instanceof Error ? error.message : String(error); }`,
+					timeoutMs,
 				);
-				const viaHandle = await run(`await (await tab.waitForSelector(".menu")).hover(); return "hovered";`, 3_000);
-				expect(viaHandle).toContain("handle.hover() timed out");
-				expect(viaHandle).toContain("never became clickable (last check: display:none)");
-				// So does a copy parked off-canvas, where no scroll can bring it into view.
-				expect(await run(`await tab.hover("#drawer"); return "hovered";`, 3_000)).toContain(
-					"never became clickable (last check: off-viewport; selector matches 1 element(s))",
-				);
-				// What hovering may reveal is hovered at once.
-				expect(await run(`await tab.hover("#mobile"); return await tab.attr("#mobile", "data-hovered");`)).toBe(
-					"yes",
-				);
-				expect(await run(`await tab.hover(".del"); return await tab.attr(".del", "data-hovered");`)).toBe("yes");
-				expect(await run(`await tab.hover(".edit"); return await tab.isVisible(".edit");`)).toBe(true);
-				expect(await run(`await tab.hover("#icon"); return await tab.attr("#icon-host", "data-hovered");`)).toBe(
-					"yes",
-				);
-				// A target that keeps moving is not held back until it stops.
-				expect(await run(`await tab.hover("#drifting"); return "hovered";`)).toBe("hovered");
-				// Puppeteer scrolls only a target that is not fully in view, through a handle too.
-				expect(
-					await run(`const before = await tab.evaluate(() => {
-						const low = document.querySelector("#low");
-						window.scrollTo(0, low.offsetTop + low.offsetHeight + 8 - innerHeight);
-						return scrollY;
-					});
-					await tab.hover("#low");
-					return (await tab.evaluate(() => scrollY)) === before && before > 0;`),
-				).toBe(true);
-				expect(
-					await run(`await tab.evaluate(() => window.scrollTo(0, 0));
-					await (await tab.waitForSelector("#far")).hover();
-					return [await tab.attr("#far", "data-hovered"), await tab.evaluate(() => scrollY > 0)];`),
-				).toEqual(["yes", true]);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+			const hovered = (selector: string, probe: string): Promise<unknown> =>
+				attempt(`await tab.hover("${selector}"); return ${probe};`);
+
+			// These independent targets cannot be hovered, so wait for their diagnostics concurrently.
+			const [viaSelector, viaHandle, offCanvas] = (await run(
+				name,
+				`const message = action => action().then(() => "hovered", error => error instanceof Error ? error.message : String(error));
+				return await Promise.all([
+					message(() => tab.hover(".menu")),
+					message(async () => (await tab.waitForSelector(".menu")).hover()),
+					message(() => tab.hover("#drawer")),
+				]);`,
+				3_000,
+			)) as string[];
+			expect(viaSelector).toContain(
+				"never became clickable (last check: display:none; selector matches 2 element(s))",
+			);
+			expect(viaHandle).toContain("handle.hover() timed out");
+			expect(viaHandle).toContain("never became clickable (last check: display:none)");
+			expect(offCanvas).toContain(
+				"never became clickable (last check: off-viewport; selector matches 1 element(s))",
+			);
+			// What hovering may reveal is hovered at once; a target that keeps moving is not held back until it stops.
+			expect([
+				await hovered("#mobile", `await tab.attr("#mobile", "data-hovered")`),
+				await hovered(".del", `await tab.attr(".del", "data-hovered")`),
+				await hovered(".edit", `await tab.isVisible(".edit")`),
+				await hovered("#icon", `await tab.attr("#icon-host", "data-hovered")`),
+				await hovered("#drifting", `"hovered"`),
+			]).toEqual(["yes", "yes", true, "yes", "hovered"]);
+			// Puppeteer scrolls only a target that is not fully in view, through a handle too.
+			expect(
+				await attempt(`const before = await tab.evaluate(() => {
+					const low = document.querySelector("#low");
+					window.scrollTo(0, low.offsetTop + low.offsetHeight + 8 - innerHeight);
+					return scrollY;
+				});
+				await tab.hover("#low");
+				return (await tab.evaluate(() => scrollY)) === before && before > 0;`),
+			).toBe(true);
+			expect(
+				await attempt(`await tab.evaluate(() => window.scrollTo(0, 0));
+				await (await tab.waitForSelector("#far")).hover();
+				return [await tab.attr("#far", "data-hovered"), await tab.evaluate(() => scrollY > 0)];`),
+			).toEqual(["yes", true]);
+		});
+	});
 });
 
 describe("visible OMP-owned browser tabs", () => {
@@ -1034,41 +743,39 @@ describe("visible OMP-owned browser tabs", () => {
 		async () => {
 			let browser: BrowserHandle | undefined;
 			const names: string[] = [];
+			const open = async (label: string) => {
+				if (!browser) throw new Error("Expected a browser");
+				const name = `visible-owned-${label}-${crypto.randomUUID()}`;
+				const url = `data:text/html,<title>${name}</title>`;
+				names.push(name);
+				return { url, opened: await acquireTab(name, browser, { url, timeoutMs: 30_000 }) };
+			};
 			try {
 				browser = await acquireBrowser({ kind: "headless", headless: false }, { cwd: process.cwd() });
 				if (!("browser" in browser)) throw new Error("Expected a Puppeteer browser");
-
-				const firstName = `visible-owned-a-${process.pid}-${Math.random().toString(36).slice(2)}`;
-				const firstUrl = `data:text/html,<title>${firstName}</title><main>first</main>`;
-				const first = await acquireTab(firstName, browser, { url: firstUrl, timeoutMs: 30_000 });
-				names.push(firstName);
-
-				// Shared broker launches use --no-startup-window. Mirror that
-				// OMP-owned-only target set, but only after the owned page exists:
-				// a headful Chromium quits when its last window closes, so closing
-				// every page first would kill the browser this test still needs.
+				const first = await open("a");
+				// Shared broker launches use --no-startup-window. Mirror that OMP-owned-only target set, but only after
+				// the owned page exists: a headful Chromium quits when its last window closes.
 				for (const page of await browser.browser.pages()) {
-					if (page.url() !== firstUrl) await page.close();
+					if (page.url() !== first.url) await page.close();
 				}
 				const remaining = await browser.browser.pages();
-				expect(remaining.map(page => page.url())).toEqual([firstUrl]);
+				expect(remaining.map(page => page.url())).toEqual([first.url]);
 				const firstPage = remaining[0];
 				if (!firstPage) throw new Error("Expected the first managed page");
 
-				const before = await firstPage.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+				const viewport = () => firstPage.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+				const before = await viewport();
 				const client = await firstPage.createCDPSession();
 				const { windowId } = await client.send("Browser.getWindowForTarget");
 				await client.send("Browser.setWindowBounds", { windowId, bounds: { width: 1700, height: 1000 } });
-				const after = await firstPage.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+				const after = await viewport();
 				expect(after.width).toBeGreaterThan(before.width + 100);
 				expect(after.height).toBeGreaterThan(before.height + 100);
 
-				const secondName = `visible-owned-b-${process.pid}-${Math.random().toString(36).slice(2)}`;
-				const secondUrl = `data:text/html,<title>${secondName}</title><main>second</main>`;
-				const second = await acquireTab(secondName, browser, { url: secondUrl, timeoutMs: 30_000 });
-				names.push(secondName);
-				expect(second.tab.targetId).not.toBe(first.tab.targetId);
-				expect(firstPage.url()).toBe(firstUrl);
+				const second = await open("b");
+				expect(second.opened.tab.targetId).not.toBe(first.opened.tab.targetId);
+				expect(firstPage.url()).toBe(first.url);
 			} finally {
 				for (const name of names.reverse()) await releaseTab(name, { kill: true });
 				if (browser && "browser" in browser && browser.browser.connected) {
@@ -1076,37 +783,20 @@ describe("visible OMP-owned browser tabs", () => {
 				}
 			}
 		},
-		45_000,
 	);
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"keeps deterministic viewport emulation for hidden launches",
-		async () => {
-			const browser = headless();
-			const name = `hidden-viewport-${process.pid}-${Math.random().toString(36).slice(2)}`;
-			try {
-				const url = `data:text/html,<title>${name}</title><main>hidden</main>`;
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const page = (await browser.browser.pages()).find(candidate => candidate.url() === url);
-				if (!page) throw new Error("Expected the managed hidden page");
-				expect(
-					await page.evaluate(() => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio })),
-				).toEqual({ width: 1365, height: 768, dpr: 1.25 });
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)("keeps deterministic viewport emulation for hidden launches", async () => {
+		await withTab({}, async (_name, url) => {
+			const page = (await headless().browser.pages()).find(candidate => candidate.url() === url);
+			if (!page) throw new Error("Expected the managed hidden page");
+			expect(await page.evaluate(() => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }))).toEqual(
+				{ width: 1365, height: 768, dpr: 1.25 },
+			);
+		});
+	});
 });
 
-describe("browser tabs whose renderer crashed", () => {
-	const session = {
-		cwd: process.cwd(),
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
-	} as unknown as ToolSession;
-
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () => {
 	/** Watch the page at `url` over a CDP session of the test's own; `crashed` resolves once Chromium reports its renderer died. */
 	async function watchRenderer(
 		browser: PuppeteerBrowserHandle,
@@ -1121,315 +811,183 @@ describe("browser tabs whose renderer crashed", () => {
 	}
 
 	/** Kill the page's renderer; resolves once Chromium reports the crash. */
-	async function crashRenderer(browser: PuppeteerBrowserHandle, url: string): Promise<void> {
+	async function crashRenderer(url: string, browser = headless()): Promise<void> {
 		const { client, crashed } = await watchRenderer(browser, url);
 		// Page.crash never answers: the renderer it would answer from is gone.
 		void client.send("Page.crash").catch(() => undefined);
 		await crashed;
 	}
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next",
-		async () => {
-			const browser = headless();
-			const name = `crashed-idle-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				await crashRenderer(browser, url);
-				const failure = await runInTab(name, {
-					code: "return await page.title();",
-					timeoutMs: 10_000,
-					session,
-				}).catch((error: unknown) => error);
-				expect(String(failure)).toContain("Browser tab's renderer");
-				expect(String(failure)).toContain("its page reloaded");
-				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
-				expect(next.returnValue).toBe(name);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+	const RELOADED = "its page reloaded";
+	const TITLE = "return await page.title();";
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"fails the call in flight when the renderer crashes under it",
-		async () => {
-			const browser = headless();
-			const name = `crashed-in-flight-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const stalled = runInTab(name, {
-					code: "return await page.evaluate(() => new Promise(() => {}));",
-					timeoutMs: 10_000,
-					session,
-				}).catch((error: unknown) => error);
-				await crashRenderer(browser, url);
-				const failure = String(await stalled);
-				expect(failure).toContain("Browser tab's renderer crashed during this run");
-				expect(failure).toContain("its page reloaded");
-				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
-				expect(next.returnValue).toBe(name);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+	it("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release", async () => {
+		await withTab({}, async (name, url) => {
+			const { targetId } = workerTab(name);
+			await crashRenderer(url);
+			const idle = await failure(name, TITLE);
+			expect(idle).toContain("Browser tab's renderer");
+			expect(idle).toContain(RELOADED);
+			expect(await run(name, TITLE)).toBe(name);
+			// Releasing the reattached headless tab closes its page.
+			await releaseTab(name, { kill: false });
+			expect(await liveTargetIds()).not.toContain(targetId);
+		});
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"keeps a crashed tab busy while the failing call reloads it",
-		async () => {
-			const browser = headless();
-			const name = `crashed-busy-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				await crashRenderer(browser, url);
-				const crashedWorker = tab.worker;
-				const terminate = crashedWorker.terminate.bind(crashedWorker);
-				const recycling = Promise.withResolvers<void>();
-				const resume = Promise.withResolvers<void>();
-				// The recycle terminates the crashed page's worker before starting a new one: hold it there.
-				const terminateSpy = spyOn(crashedWorker, "terminate").mockImplementation(async () => {
-					await terminate();
-					recycling.resolve();
-					await resume.promise;
-				});
-				try {
-					const failure = runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-						(error: unknown) => error,
-					);
-					await recycling.promise;
-					const sibling = await runInTab(name, { code: "return 2;", timeoutMs: 10_000, session }).catch(
-						(error: unknown) => error,
-					);
-					expect(String(sibling)).toContain("is busy");
-					resume.resolve();
-					expect(String(await failure)).toContain("its page reloaded");
-				} finally {
-					resume.resolve();
-					terminateSpy.mockRestore();
-				}
-				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
-				expect(next.returnValue).toBe(name);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+	it("fails the call in flight when the renderer crashes under it", async () => {
+		await withTab({}, async (name, url) => {
+			const stalled = failure(name, "return await page.evaluate(() => new Promise(() => {}));");
+			await crashRenderer(url);
+			const failed = await stalled;
+			expect(failed).toContain("Browser tab's renderer crashed during this run");
+			expect(failed).toContain(RELOADED);
+			expect(await run(name, TITLE)).toBe(name);
+		});
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"closes a tab whose page crashes again as it reloads",
-		async () => {
-			const browser = headless();
-			const name = `crashed-on-load-${process.pid}`;
-			try {
-				const url = `data:text/html,<title>${name}</title>`;
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const { client } = await watchRenderer(browser, url);
-				// chrome://crash kills the renderer on every load, so reattaching cannot bring the page back. The call
-				// fails the same way whether the crash lands under it or just before it.
-				const failure = runInTab(name, { code: "await wait(5_000);", timeoutMs: 10_000, session }).catch(
-					(error: unknown) => error,
-				);
-				void client.send("Page.navigate", { url: "chrome://crash" }).catch(() => undefined);
-				expect(String(await failure)).toContain("the tab could not be reattached and was closed");
-				expect(getTab(name)).toBeUndefined();
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"answers a run whose page crashes as its result is put together",
-		async () => {
-			const browser = headless();
-			const name = `crashed-late-${process.pid}`;
-			try {
-				await acquireTab(name, browser, { url: `data:text/html,<title>${name}</title>`, timeoutMs: 30_000 });
-				// The run returns while its navigation is still under way; the crash lands while the worker reads the
-				// page's title for the result, or after the result went out, when the next call meets it.
-				const first = await runInTab(name, {
-					code: 'void page.goto("chrome://crash").catch(() => undefined);',
-					timeoutMs: 10_000,
-					session,
-				}).catch((error: unknown) => error);
-				const outcome = getTab(name)
-					? await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-							(error: unknown) => error,
-						)
-					: first;
-				expect(String(outcome)).toContain("the tab could not be reattached and was closed");
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"brings back a settle-frozen tab whose renderer crashed",
-		async () => {
-			const browser = headless();
-			const name = `crashed-frozen-${process.pid}`;
-			const owner = `crashed-frozen-owner-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000, ownerSessionId: owner });
-				expect(await freezeTabsForOwner(owner)).toBe(1);
-				await crashRenderer(browser, url);
-				const failure = await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-					(error: unknown) => error,
-				);
-				expect(String(failure)).toContain("its page reloaded");
-				const result = await runInTab(name, {
-					code: "await page.evaluate(() => new Promise(requestAnimationFrame)); return await page.title();",
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toBe(name);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"reports the reload when an open navigates a tab whose renderer crashed",
-		async () => {
-			const browser = headless();
-			const name = `crashed-reopen-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				await crashRenderer(browser, url);
-				const reopened = await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				expect(reopened.created).toBe(false);
-				expect(reopened.note).toContain("This tab's renderer had crashed");
-				expect(reopened.tab.info.title).toBe(name);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"leaves a tab closed while its crashed page is being reattached closed",
-		async () => {
-			const launched = headless();
-			const name = `crashed-closed-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			const userPage = await launched.browser.newPage();
-			try {
-				await userPage.goto(url);
-				// A connected tab: closing it leaves the page there for a reattach to find.
-				const connected = await acquireBrowser(
-					{ kind: "connected", cdpUrl: `http://${new URL(launched.wsEndpoint).host}` },
-					{ cwd: process.cwd() },
-				);
-				await acquireTab(name, connected, { target: url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				await crashRenderer(launched, url);
-				const crashedWorker = tab.worker;
-				const terminate = crashedWorker.terminate.bind(crashedWorker);
-				let released: Promise<boolean> | undefined;
-				// The reattach terminates the crashed page's worker before starting a new one: close the tab right then.
-				const terminateSpy = spyOn(crashedWorker, "terminate").mockImplementation(async () => {
-					await terminate();
-					released ??= releaseTab(name, { kill: false });
-				});
-				try {
-					const outcome = await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-						(error: unknown) => error,
-					);
-					await released;
-					expect(String(outcome)).toContain("was closed");
-					expect(tab.state).toBe("dead");
-					expect(tab.worker).toBe(crashedWorker);
-				} finally {
-					terminateSpy.mockRestore();
-				}
-			} finally {
-				await releaseTab(name, { kill: false });
-				await userPage.close().catch(() => undefined);
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"leaves a tab reopened under the same name alone when the closed one's reattach fails",
-		async () => {
-			const browser = headless();
-			const name = `crashed-reopened-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				await crashRenderer(browser, url);
-				const crashedWorker = tab.worker;
-				const terminate = crashedWorker.terminate.bind(crashedWorker);
-				let reopening = false;
-				// The reattach terminates the crashed page's worker first: close the tab (its page goes with it) and open
-				// a new one under the same name right then, so the reattach finds no page. The close terminates it again.
-				const terminateSpy = spyOn(crashedWorker, "terminate").mockImplementation(async () => {
-					await terminate();
-					if (reopening) return;
-					reopening = true;
-					await releaseTab(name, { kill: true });
-					await acquireTab(name, browser, { url: `data:text/html,<title>${name}-new</title>`, timeoutMs: 30_000 });
-				});
-				try {
-					const outcome = await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-						(error: unknown) => error,
-					);
-					expect(String(outcome)).toContain("was closed");
-				} finally {
-					terminateSpy.mockRestore();
-				}
-				const replacement = getTab(name);
-				expect(replacement).not.toBe(tab);
-				expect(replacement?.state).toBe("alive");
-				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
-				expect(next.returnValue).toBe(`${name}-new`);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"reattaches to a page Puppeteer has not listed yet because its URL is still empty",
-		async () => {
-			const loadGate = Promise.withResolvers<void>();
-			const server = Bun.serve({
-				port: 0,
-				fetch: async () => {
-					await loadGate.promise;
-					return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
-				},
+	it("keeps a crashed tab busy while the failing call reloads it", async () => {
+		await withTab({}, async (name, url) => {
+			const tab = workerTab(name);
+			await crashRenderer(url);
+			const recycling = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			// The recycle terminates the crashed page's worker before starting a new one: hold it there.
+			const terminateSpy = afterTerminate(tab.worker, async () => {
+				recycling.resolve();
+				await resume.promise;
 			});
-			const browser = headless();
-			const name = `crashed-unlisted-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			const opener = await browser.browser.newPage();
 			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
+				const failed = failure(name, "return 1;");
+				await recycling.promise;
+				expect(await failure(name, "return 2;")).toContain("is busy");
+				resume.resolve();
+				expect(await failed).toContain(RELOADED);
+			} finally {
+				resume.resolve();
+				terminateSpy.mockRestore();
+			}
+			expect(await run(name, TITLE)).toBe(name);
+		});
+	});
+
+	it("closes a tab whose page crashes again as it reloads", async () => {
+		await withTab({}, async (name, url) => {
+			const { client } = await watchRenderer(headless(), url);
+			// chrome://crash kills the renderer on every load, so reattaching cannot bring the page back. The call
+			// fails the same way whether the crash lands under it or just before it.
+			const failed = failure(name, "await wait(5_000);");
+			void client.send("Page.navigate", { url: "chrome://crash" }).catch(() => undefined);
+			expect(await failed).toContain("the tab could not be reattached and was closed");
+			expect(getTab(name)).toBeUndefined();
+		});
+	});
+
+	it("answers a run whose page crashes as its result is put together", async () => {
+		await withTab({}, async name => {
+			// The run returns while its navigation is still under way; the crash lands while the worker reads the
+			// page's title for the result, or after the result went out, when the next call meets it.
+			const first = await failure(name, 'void page.goto("chrome://crash").catch(() => undefined);');
+			const outcome = getTab(name) ? await failure(name, "return 1;") : first;
+			expect(outcome).toContain("the tab could not be reattached and was closed");
+		});
+	});
+
+	it("brings back a settle-frozen tab whose renderer crashed", async () => {
+		const owner = `crashed-frozen-owner-${crypto.randomUUID()}`;
+		await withTab({ ownerSessionId: owner }, async (name, url) => {
+			expect(await freezeTabsForOwner(owner)).toBe(1);
+			await crashRenderer(url);
+			expect(await failure(name, "return 1;")).toContain(RELOADED);
+			expect(await run(name, `await page.evaluate(() => new Promise(requestAnimationFrame)); ${TITLE}`)).toBe(name);
+		});
+	});
+
+	it("reports the reload when an open navigates a tab whose renderer crashed", async () => {
+		await withTab({}, async (name, url) => {
+			await crashRenderer(url);
+			const reopened = await acquireTab(name, headless(), { url, timeoutMs: 30_000 });
+			expect(reopened.created).toBe(false);
+			expect(reopened.note).toContain("This tab's renderer had crashed");
+			expect(reopened.tab.info.title).toBe(name);
+		});
+	});
+
+	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
+		const launched = headless();
+		const name = `crashed-closed-${crypto.randomUUID()}`;
+		const url = `data:text/html,<title>${name}</title>`;
+		const userPage = await launched.browser.newPage();
+		try {
+			await userPage.goto(url);
+			// A connected tab: closing it leaves the page there for a reattach to find.
+			const connected = await acquireBrowser(
+				{ kind: "connected", cdpUrl: `http://${new URL(launched.wsEndpoint).host}` },
+				{ cwd: process.cwd() },
+			);
+			await acquireTab(name, connected, { target: url, timeoutMs: 30_000 });
+			const tab = workerTab(name);
+			await crashRenderer(url);
+			const crashedWorker = tab.worker;
+			let released: Promise<boolean> | undefined;
+			// The reattach terminates the crashed page's worker before starting a new one: close the tab right then.
+			const terminateSpy = afterTerminate(crashedWorker, async () => {
+				released ??= releaseTab(name, { kill: false });
+			});
+			try {
+				const outcome = await failure(name, "return 1;");
+				await released;
+				expect(outcome).toContain("was closed");
+				expect(tab.state).toBe("dead");
+				expect(tab.worker).toBe(crashedWorker);
+			} finally {
+				terminateSpy.mockRestore();
+			}
+		} finally {
+			await releaseTab(name, { kill: false });
+			await userPage.close().catch(() => undefined);
+		}
+	});
+
+	it("leaves a tab reopened under the same name alone when the closed one's reattach fails", async () => {
+		await withTab({}, async (name, url) => {
+			const tab = workerTab(name);
+			await crashRenderer(url);
+			let reopening = false;
+			// The reattach terminates the crashed page's worker first: close the tab (its page goes with it) and open
+			// a new one under the same name right then, so the reattach finds no page. The close terminates it again.
+			const terminateSpy = afterTerminate(tab.worker, async () => {
+				if (reopening) return;
+				reopening = true;
+				await releaseTab(name, { kill: true });
+				await acquireTab(name, headless(), { url: `data:text/html,<title>${name}-new</title>`, timeoutMs: 30_000 });
+			});
+			try {
+				expect(await failure(name, "return 1;")).toContain("was closed");
+			} finally {
+				terminateSpy.mockRestore();
+			}
+			const replacement = getTab(name);
+			expect(replacement).not.toBe(tab);
+			expect(replacement?.state).toBe("alive");
+			expect(await run(name, TITLE)).toBe(`${name}-new`);
+		});
+	});
+
+	it("reattaches to a page Puppeteer has not listed yet because its URL is still empty", async () => {
+		const loadGate = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			port: 0,
+			fetch: async () => {
+				await loadGate.promise;
+				return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+			},
+		});
+		const browser = headless();
+		const opener = await browser.browser.newPage();
+		try {
+			await withTab({}, async (name, url) => {
+				const tab = workerTab(name);
 				// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
 				// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
 				// so the reattach here is pointed at one.
@@ -1446,7 +1004,7 @@ describe("browser tabs whose renderer crashed", () => {
 				);
 				const popupId = await popupCreated.promise;
 				await watcher.detach();
-				await crashRenderer(browser, url);
+				await crashRenderer(url);
 				tab.targetId = popupId;
 				// Commit the popup's load only after the new worker has looked the target up. The worker lists
 				// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
@@ -1459,95 +1017,53 @@ describe("browser tabs whose renderer crashed", () => {
 						});
 					}
 				};
-				let failure: unknown;
+				let failed: string;
 				try {
-					failure = await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-						(error: unknown) => error,
-					);
+					failed = await failure(name, "return 1;");
 				} finally {
 					globalThis.Worker = RealWorker;
 				}
-				expect(String(failure)).toContain("its page reloaded");
+				expect(failed).toContain(RELOADED);
 				// The worker that looked the page up adopted it; an inline fallback would retry after the load committed.
 				expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
-				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
-				expect(next.returnValue).toBe("late-commit");
-			} finally {
-				await releaseTab(name, { kill: true });
-				await opener.close().catch(() => undefined);
-				server.stop(true);
-			}
-		},
-		45_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"closes a reattached headless tab's page when the tab is released",
-		async () => {
-			const browser = headless();
-			const name = `crashed-released-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				const targetId = tab.targetId;
-				await crashRenderer(browser, url);
-				const failure = await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch(
-					(error: unknown) => error,
-				);
-				expect(String(failure)).toContain("its page reloaded");
-				await releaseTab(name, { kill: false });
-				const watcher = await browser.browser.target().createCDPSession();
-				const { targetInfos } = await watcher.send("Target.getTargets");
-				await watcher.detach();
-				expect(targetInfos.map(info => info.targetId)).not.toContain(targetId);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+				expect(await run(name, TITLE)).toBe("late-commit");
+			});
+		} finally {
+			await opener.close().catch(() => undefined);
+			server.stop(true);
+		}
+	});
 });
 
-describe("closing an OMP-owned page", () => {
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"closes the page by id when its worker reports closed without closing it",
-		async () => {
-			const browser = headless();
-			const name = `unconfirmed-close-${process.pid}`;
-			try {
-				await acquireTab(name, browser, { timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				const targetId = tab.targetId;
-				// A worker whose page close failed (its CDP socket broke) still answers `closed`.
-				const handlers = new Set<(msg: WorkerOutbound) => void>();
-				const subscribe = tab.worker.onMessage.bind(tab.worker);
-				spyOn(tab.worker, "onMessage").mockImplementation(handler => {
-					handlers.add(handler);
-					const unsubscribe = subscribe(handler);
-					return () => {
-						handlers.delete(handler);
-						unsubscribe();
-					};
+describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
+	it("closes the page by id when its worker reports closed without closing it", async () => {
+		const name = `unconfirmed-close-${crypto.randomUUID()}`;
+		try {
+			await acquireTab(name, headless(), { timeoutMs: 30_000 });
+			const tab = workerTab(name);
+			const targetId = tab.targetId;
+			// A worker whose page close failed (its CDP socket broke) still answers `closed`.
+			const handlers = new Set<(msg: WorkerOutbound) => void>();
+			const subscribe = tab.worker.onMessage.bind(tab.worker);
+			spyOn(tab.worker, "onMessage").mockImplementation(handler => {
+				handlers.add(handler);
+				const unsubscribe = subscribe(handler);
+				return () => {
+					handlers.delete(handler);
+					unsubscribe();
+				};
+			});
+			const send = tab.worker.send.bind(tab.worker);
+			spyOn(tab.worker, "send").mockImplementation((msg, transfer) => {
+				if (msg.type !== "close") return send(msg, transfer);
+				queueMicrotask(() => {
+					for (const handler of handlers) handler({ type: "closed" });
 				});
-				const send = tab.worker.send.bind(tab.worker);
-				spyOn(tab.worker, "send").mockImplementation((msg, transfer) => {
-					if (msg.type !== "close") return send(msg, transfer);
-					queueMicrotask(() => {
-						for (const handler of handlers) handler({ type: "closed" });
-					});
-				});
-				await releaseTab(name, { kill: false });
-				const watcher = await browser.browser.target().createCDPSession();
-				const { targetInfos } = await watcher.send("Target.getTargets");
-				await watcher.detach();
-				expect(targetInfos.map(info => info.targetId)).not.toContain(targetId);
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+			});
+			await releaseTab(name, { kill: false });
+			expect(await liveTargetIds()).not.toContain(targetId);
+		} finally {
+			await releaseTab(name, { kill: true });
+		}
+	});
 });

@@ -1,6 +1,6 @@
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
-import type { SearchResponse, SearchSource } from "../types";
+import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery } from "../query";
 import { clampNumResults } from "../utils";
@@ -8,7 +8,7 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
-import { classifyProviderHttpError, normalizeSearchText, withHardTimeout } from "./utils";
+import { classifyProviderHttpError, normalizeSearchText, uniqueResultSources, withHardTimeout } from "./utils";
 
 /**
  * Ecosia serves a server-rendered Vue/Nuxt results page (no `__NUXT_DATA__`
@@ -150,18 +150,7 @@ async function callEcosiaHtml(params: SearchParams): Promise<string> {
 export async function searchEcosia(params: SearchParams): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const html = await callEcosiaHtml(params);
-	const parsed = parseHtmlResults(html);
-
-	const sources: SearchSource[] = [];
-	const seen = new Set<string>();
-	for (const result of parsed) {
-		if (seen.has(result.url)) continue;
-		seen.add(result.url);
-		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
-		if (sources.length >= numResults) break;
-	}
-
-	return { provider: "ecosia", sources };
+	return { provider: "ecosia", sources: uniqueResultSources(parseHtmlResults(html), numResults) };
 }
 
 /** Search provider for Ecosia (no API key required). */
@@ -174,6 +163,10 @@ export class EcosiaProvider extends SearchProvider {
 	}
 
 	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
+		return true;
+	}
+
+	override isKeyless(): boolean {
 		return true;
 	}
 

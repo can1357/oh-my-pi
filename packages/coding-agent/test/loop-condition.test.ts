@@ -12,7 +12,7 @@ describe("evaluateLoopCondition", () => {
 
 	beforeAll(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-loop-condition-");
+		tempDir = TempDir.createSync("pi-loop-condition-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	});
 
@@ -37,33 +37,24 @@ describe("evaluateLoopCondition", () => {
 		);
 	}
 
-	it("reads exit 0 as true and exit 1 as false for --while", async () => {
-		expect(await run("true", false)).toEqual({ kind: "continue" });
-		expect((await run("false", false)).kind).toBe("halt");
+	it.each([
+		["echo false", false, "continue"],
+		["false", false, "halt"],
+		["false", true, "continue"],
+		["true", true, "halt"],
+	] as const)("uses %s exit status, not stdout (until: %s)", async (command, until, kind) => {
+		expect((await run(command, until)).kind).toBe(kind);
 	});
 
-	it("inverts both outcomes for --until", async () => {
-		expect(await run("false", true)).toEqual({ kind: "continue" });
-		expect((await run("true", true)).kind).toBe("halt");
+	it.each([false, true])("reports a missing executable as broken (until: %s)", async until => {
+		expect(await run("definitely-not-a-real-binary-xyz", until)).toMatchObject({
+			kind: "error",
+			message: expect.stringContaining("127"),
+		});
 	});
 
-	// The whole point of the exit>1 branch: a condition that cannot run must not
-	// look like a condition that answered "stop". Both polarities agree here,
-	// because a broken command has no truth value to invert.
-	it("treats an unrunnable command as broken rather than false", async () => {
-		for (const until of [false, true]) {
-			const verdict = await run("definitely-not-a-real-binary-xyz", until);
-			expect(verdict.kind).toBe("error");
-			// The exit status is the actionable payload — without it the user
-			// cannot tell a typo from a genuine stop.
-			if (verdict.kind !== "error") throw new Error("expected an error verdict");
-			expect(verdict.message).toContain("127");
-		}
-	});
-
-	it("treats a shell syntax error as broken rather than false", async () => {
-		const verdict = await run("if [ ; then", false);
-		expect(verdict.kind).toBe("error");
+	it("reports a syntax error as broken", async () => {
+		expect((await run("if [ ; then", false)).kind).toBe("error");
 	});
 
 	// Deliberate real delay: the deadline is enforced by the native shell around
@@ -75,12 +66,7 @@ describe("evaluateLoopCondition", () => {
 		expect(verdict.message).toContain("timed out");
 	});
 
-	// Esc during a condition is not a broken condition: the caller has already
-	// paused the loop and must not also print a failure. Deliberate real delay
-	// (see the timeout test above): aborting a real spawned shell process can't
-	// be driven by fake timers, so this must wait for the process to actually
-	// start before aborting it mid-flight — a pre-aborted signal would only
-	// exercise the short-circuit before any process spawns.
+	// Abort an already-started shell, not just an already-aborted signal.
 	it("reports a user abort distinctly from a failure", async () => {
 		const controller = new AbortController();
 		const pending = run("sleep 30", false, { signal: controller.signal });
@@ -89,16 +75,6 @@ describe("evaluateLoopCondition", () => {
 		expect(await pending).toEqual({ kind: "aborted" });
 	});
 
-	it("ignores stdout when it contradicts the exit status", async () => {
-		// `echo false` exits 0. Reading stdout would halt a --while loop here.
-		expect(await run("echo false", false)).toEqual({ kind: "continue" });
-	});
-
-	// Regression: the persistent shell backing condition evaluation is keyed
-	// off the process-wide `LOOP_CONDITION_SESSION_KEY` constant. Without
-	// folding in the owning session id, one session's `export` is visible to
-	// every other session's condition, which can flip an unrelated loop's
-	// verdict.
 	it("scopes the persistent condition shell per owning session", async () => {
 		expect(await run("export LOOP_READY=1", false, { sessionId: "session-a" })).toEqual({ kind: "continue" });
 		expect(await run('test -n "$LOOP_READY"', false, { sessionId: "session-a" })).toEqual({ kind: "continue" });

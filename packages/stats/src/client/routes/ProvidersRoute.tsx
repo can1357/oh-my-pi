@@ -4,6 +4,7 @@ import { getProviderDashboardStats, getProviderWindowStats } from "../api";
 import { Chart, type ChartSeries, Legend, ShareBar, TimeChart, useHiddenSeries } from "../charts";
 import { buildColorLookup, OTHER_COLOR, SERIES_COLORS } from "../data/colors";
 import {
+	formatAiCredits,
 	formatCompact,
 	formatCost,
 	formatErrorRate,
@@ -15,7 +16,7 @@ import {
 } from "../data/formatters";
 import { type QueryResult, useQuery } from "../data/query";
 import { bucketAxis, formatBucket, formatTick, rangeMeta } from "../data/range";
-import { densify, pivotSeries } from "../data/series";
+import { bucketAt, densify, pivotSeries } from "../data/series";
 import type {
 	ProviderAggregate,
 	ProviderHourlyPoint,
@@ -413,6 +414,16 @@ function ProviderTotalsTable({
 					<span className={p.totalPremiumRequests > 0 ? "num" : "num dim"}>
 						{formatInteger(Math.round(p.totalPremiumRequests * 100) / 100)}
 					</span>
+				),
+			},
+			{
+				key: "aiu",
+				header: "AI credits",
+				title: "Server-reported GitHub Copilot AI credits; a dash when no request reported any",
+				align: "right",
+				sort: p => p.totalAiuNano ?? -1,
+				render: p => (
+					<span className={p.totalAiuNano === null ? "num dim" : "num"}>{formatAiCredits(p.totalAiuNano)}</span>
 				),
 			},
 		];
@@ -939,7 +950,6 @@ function buildUtilization(accounts: UsageWindowSeries[], names: ReadonlyMap<stri
 	const span = last - first;
 	const bucketMs = UTIL_STEPS.find(step => span / step < MAX_UTIL_SLOTS) ?? DAY_MS;
 	const buckets = bucketAxis("all", [first], bucketMs, last);
-	const index = (ts: number) => Math.floor((ts - buckets[0]) / bucketMs);
 	const exhausted = buckets.map((): string[] => []);
 	let max = 0;
 
@@ -950,8 +960,9 @@ function buildUtilization(accounts: UsageWindowSeries[], names: ReadonlyMap<stri
 		const values: (number | null)[] = buckets.map(() => null);
 		const readAt: number[] = buckets.map(() => 0);
 		for (const p of account.points) {
-			const i = index(p.timestamp);
-			if (i < 0 || i >= buckets.length) continue;
+			// Floor search: day buckets start at local midnight, so they are not uniform.
+			const i = bucketAt(buckets, p.timestamp);
+			if (i < 0) continue;
 			if (p.exhausted && !exhausted[i].includes(nameOf(account))) exhausted[i].push(nameOf(account));
 			if (p.usedFraction === null || p.timestamp < readAt[i]) continue;
 			values[i] = p.usedFraction;

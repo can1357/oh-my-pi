@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** Maximum number of request records retained per tab; the oldest are evicted first. */
 export const REQUEST_LOG_LIMIT = 200;
@@ -12,6 +12,8 @@ export const RESPONSE_BODY_LIMIT_BYTES = 1024 * 1024;
 const ROUTE_INTERCEPT_PRIORITY = 10;
 const PASS_THROUGH_INTERCEPT_PRIORITY = 0;
 const REQUEST_RECORD = Symbol("omp.browser.requestRecord");
+/** Request types a look waits for after an action; long-lived streams and subresources are excluded. */
+const SETTLE_RESOURCE_TYPES: Record<string, true> = { document: true, fetch: true, xhr: true };
 
 /** URL pattern accepted by persistent tab routes and request filters. */
 export type NetworkPattern = string | RegExp;
@@ -44,9 +46,12 @@ export interface NetworkRouteDescription {
 
 /** Byte counts associated with one browser request. */
 export interface NetworkRequestSizes {
-	/** Encoded request body bytes, when present. */
-	requestBody: number;
-	/** Encoded response body bytes, when known. */
+	/** Request body bytes (0 for none); left out where the backend cannot see request bodies (omp's WebKit host). */
+	requestBody?: number;
+	/**
+	 * The response body's declared `Content-Length` (its size on the wire); without one, the size of the body once
+	 * `tab.request()` loaded it, on backends that keep bodies. Left out while neither is known.
+	 */
 	responseBody?: number;
 }
 
@@ -62,7 +67,10 @@ export interface NetworkRequestRecord {
 	method: string;
 	/** Requested URL. */
 	url: string;
-	/** Puppeteer resource type. */
+	/**
+	 * Puppeteer resource type. omp's WebKit host names none and omp derives it from the request: there `fetch` stands
+	 * for `xhr` too, and `document`/`subdocument` only for a frame's navigation.
+	 */
 	resourceType: string;
 	/** HTTP response status, when a response arrived. */
 	status?: number;
@@ -161,6 +169,8 @@ export class BrowserNetworkManager {
 	readonly #routes: StoredRoute[] = [];
 	readonly #records: StoredRequest[] = [];
 	readonly #recordsById = new Map<string, StoredRequest>();
+	/** In-flight settle work is independent of readable log clearing and eviction. */
+	readonly #pendingRequests = new Map<HTTPRequest, number>();
 	#nextSeq = 1;
 	#interceptionEnabled = false;
 	#started = false;
@@ -170,6 +180,12 @@ export class BrowserNetworkManager {
 
 	readonly #onRequest = async (request: HTTPRequest): Promise<void> => {
 		const record = this.#rememberRequest(request);
+		if (
+			SETTLE_RESOURCE_TYPES[record.resourceType] === true &&
+			(record.resourceType !== "document" || request.frame() === this.#page.mainFrame())
+		) {
+			this.#pendingRequests.set(request, record.seq);
+		}
 		if (request.isNavigationRequest() && request.frame() === this.#page.mainFrame()) {
 			this.#pendingNavigations.add(request);
 		}
@@ -222,6 +238,7 @@ export class BrowserNetworkManager {
 
 	readonly #onRequestFinished = (request: HTTPRequest): void => {
 		this.#pendingNavigations.delete(request);
+		this.#pendingRequests.delete(request);
 		const record = (request as RequestWithRecord)[REQUEST_RECORD];
 		if (!record) return;
 		record.durationMs = Math.max(0, Date.now() - record.ts);
@@ -229,6 +246,7 @@ export class BrowserNetworkManager {
 
 	readonly #onRequestFailed = (request: HTTPRequest): void => {
 		this.#pendingNavigations.delete(request);
+		this.#pendingRequests.delete(request);
 		const record = (request as RequestWithRecord)[REQUEST_RECORD];
 		if (!record) return;
 		record.failureText ??= request.failure()?.errorText ?? "request failed";
@@ -260,6 +278,7 @@ export class BrowserNetworkManager {
 		this.#page.off("requestfinished", this.#onRequestFinished);
 		this.#page.off("requestfailed", this.#onRequestFailed);
 		this.#pendingNavigations.clear();
+		this.#pendingRequests.clear();
 		if (this.#interceptionEnabled && !this.#page.isClosed()) {
 			await this.#page.setRequestInterception(false).catch(() => undefined);
 		}
@@ -315,21 +334,12 @@ export class BrowserNetworkManager {
 
 	/** Return JSON-safe descriptions of every registered route. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Query the bounded request log. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(toPublicRecord);
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clearRequests();
 		return result;
 	}
@@ -354,12 +364,22 @@ export class BrowserNetworkManager {
 		this.#recordsById.clear();
 	}
 
+	/** Sequence assigned to the next request, for an action's request boundary. */
+	get nextRequestSeq(): number {
+		return this.#nextSeq;
+	}
+
+	/** Whether a main-frame document, fetch, or XHR request at or after `since` is still in flight. */
+	hasPendingRequests(since: number): boolean {
+		for (const seq of this.#pendingRequests.values()) {
+			if (seq >= since) return true;
+		}
+		return false;
+	}
+
 	/** Begin collecting subsequent request-log entries for a HAR file. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#harSession) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#harSession !== undefined);
 		this.#harSession = { content, startSeq: this.#nextSeq, startedAt: Date.now() };
 	}
 
@@ -490,7 +510,7 @@ export function buildHarEntry(
 			queryString: queryStringToHar(record.url),
 			cookies: [],
 			headersSize: -1,
-			bodySize: record.sizes.requestBody,
+			bodySize: record.sizes.requestBody ?? -1,
 		},
 		response: {
 			status: record.status ?? 0,
@@ -549,10 +569,24 @@ function domainMatches(hostname: string, pattern: string): boolean {
 	return hostname === suffix || hostname.endsWith(`.${suffix}`);
 }
 
+const ROUTE_OPTION_KEYS = "{ abort?, status?, headers?, contentType?, body?, delay?, resourceType? }";
+const ROUTE_OPTION_NAMES = new Set(["abort", "status", "headers", "contentType", "body", "delay", "resourceType"]);
+
 /** Validate `tab.route()` options and return a normalised copy (resource types stringified, headers copied). */
 export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
+	if (typeof options === "function") {
+		throw new ToolError(
+			`tab.route() takes no handler: its options say what matching requests get (${ROUTE_OPTION_KEYS}). To watch traffic, read tab.requests() and tab.request(id) for bodies; to wait for one response, tab.waitForResponse(pattern).`,
+		);
+	}
 	if (!options || typeof options !== "object" || Array.isArray(options)) {
-		throw new ToolError("tab.route() expects an options object");
+		throw new ToolError(`tab.route(pattern, options): options must be an object ${ROUTE_OPTION_KEYS}`);
+	}
+	// An unread key (`{action: "abort"}`, `method`) would register a route that lets every request through.
+	for (const key in options) {
+		if (!ROUTE_OPTION_NAMES.has(key)) {
+			throw new ToolError(`tab.route() has no ${JSON.stringify(key)} option; it takes ${ROUTE_OPTION_KEYS}`);
+		}
 	}
 	if (options.delay !== undefined && (!Number.isFinite(options.delay) || options.delay < 0)) {
 		throw new ToolError("tab.route() delay must be a non-negative number");
@@ -577,7 +611,7 @@ export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRout
 }
 
 /** Deep-enough copy of route options for JSON-safe reporting. */
-export function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
+function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
 	return {
 		...options,
 		headers: options.headers ? { ...options.headers } : undefined,
@@ -617,13 +651,37 @@ export function routeResponse(options: NetworkRouteOptions): {
 	};
 }
 
+/** JSON-safe description of a registered route, as `tab.routes()` lists it on every backend. */
+export function describeRoute(route: {
+	pattern: NetworkPattern;
+	options: NetworkRouteOptions;
+}): NetworkRouteDescription {
+	return {
+		pattern:
+			typeof route.pattern === "string"
+				? route.pattern
+				: { source: route.pattern.source, flags: route.pattern.flags },
+		options: cloneRouteOptions(route.options),
+	};
+}
+
+/** Throw unless `tab.harStart()` may begin: `content` is a known policy and no recording is `active`. */
+export function assertHarStartable(content: HarContentPolicy, active: boolean): void {
+	if (content !== "none" && content !== "text" && content !== "all") {
+		throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
+	}
+	if (active) throw new ToolError("A HAR recording is already active on this tab");
+}
+
 /** Reject empty glob strings and non-RegExp patterns, naming `label` (e.g. `tab.route`) in the error. */
 export function validatePattern(pattern: NetworkPattern, label: string): void {
 	if (typeof pattern === "string") {
 		if (!pattern) throw new ToolError(`${label}() pattern must not be empty`);
 		return;
 	}
-	if (!(pattern instanceof RegExp)) throw new ToolError(`${label}() pattern must be a glob string or RegExp`);
+	if (!(pattern instanceof RegExp)) {
+		throw new ToolError(`${label}() takes a URL glob string ("**/api/*") or RegExp as its first argument`);
+	}
 }
 
 /** Whether two route patterns are identical (string equality, or same RegExp source and flags). */
@@ -647,9 +705,29 @@ export function globToRegExp(glob: string): RegExp {
 	return new RegExp(`${source}$`);
 }
 
+/**
+ * A URL string pattern as URL waits and the request-log filter read it: with a `*` it is a glob, as `tab.route()`
+ * takes ({@link globToRegExp}); without one, a substring of the URL. A single `*` at either end spans `/` like `**`,
+ * so `*title=Redis*` matches anywhere in a full URL the way it reads. A RegExp passes through.
+ */
+export function urlPattern(pattern: NetworkPattern): NetworkPattern {
+	if (typeof pattern !== "string" || !pattern.includes("*")) return pattern;
+	return globToRegExp(pattern.replace(/^\*(?!\*)/, "**").replace(/(?<!\*)\*$/, "**"));
+}
+
+/** A test of URLs against `pattern` as {@link urlPattern} reads it, compiled once. */
+export function urlMatcher(pattern: NetworkPattern): (url: string) => boolean {
+	const resolved = urlPattern(pattern);
+	if (typeof resolved === "string") return url => url.includes(resolved);
+	return url => {
+		resolved.lastIndex = 0;
+		return resolved.test(url);
+	};
+}
+
 /** Whether a request record passes the `tab.requests()` filters (throws on an invalid status filter). */
 export function matchesRequest(record: NetworkRequestRecord, options: NetworkRequestsOptions): boolean {
-	if (options.filter !== undefined && !requestFilterMatches(options.filter, record.url)) return false;
+	if (options.filter !== undefined && !urlMatcher(options.filter)(record.url)) return false;
 	const types = normalizeStringList(options.type);
 	if (types && !types.includes(record.resourceType)) return false;
 	const methods = normalizeStringList(options.method)?.map(method => method.toUpperCase());
@@ -657,12 +735,6 @@ export function matchesRequest(record: NetworkRequestRecord, options: NetworkReq
 	if (options.status !== undefined && !statusMatches(record.status, options.status)) return false;
 	if (options.since !== undefined && record.ts < options.since) return false;
 	return true;
-}
-
-function requestFilterMatches(filter: NetworkPattern, url: string): boolean {
-	if (typeof filter === "string") return url.includes(filter);
-	filter.lastIndex = 0;
-	return filter.test(url);
 }
 
 function statusMatches(status: number | undefined, filter: number | string): boolean {
@@ -681,6 +753,17 @@ function normalizeStringList(value: string | string[] | undefined): string[] | u
 	return (Array.isArray(value) ? value : [value]).map(item => String(item));
 }
 
+/** The `tab.requests()` listing of `records`: filtered, the last `limit` kept, credential headers redacted. */
+export function listRequests(
+	records: readonly NetworkRequestRecord[],
+	options: NetworkRequestsOptions,
+): NetworkRequestRecord[] {
+	const limit = normalizeLimit(options.limit);
+	let matched = records.filter(record => matchesRequest(record, options));
+	if (limit !== undefined) matched = matched.slice(-limit);
+	return matched.map(record => toPublicRecord(record));
+}
+
 /** Validate the `tab.requests()` limit: `undefined` or a non-negative integer. */
 export function normalizeLimit(limit: number | undefined): number | undefined {
 	if (limit === undefined) return undefined;
@@ -689,7 +772,21 @@ export function normalizeLimit(limit: number | undefined): number | undefined {
 	return limit;
 }
 
-/** A detached copy of the public fields of `record` (backend bookkeeping dropped). */
+/** Headers whose values are credentials: `tab.requests()` and `tab.request(id)` both list them as `[redacted]`. */
+const CREDENTIAL_HEADERS = new Set(["cookie", "set-cookie", "authorization", "proxy-authorization"]);
+
+export function redactCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+	const redacted: Record<string, string> = {};
+	for (const name in headers) {
+		redacted[name] = CREDENTIAL_HEADERS.has(name.toLowerCase()) ? "[redacted]" : headers[name]!;
+	}
+	return redacted;
+}
+
+/**
+ * A detached copy of the public fields of `record` (backend bookkeeping dropped), with credential header values
+ * replaced by `[redacted]`.
+ */
 export function toPublicRecord(record: NetworkRequestRecord): NetworkRequestRecord {
 	return {
 		id: record.id,
@@ -702,8 +799,8 @@ export function toPublicRecord(record: NetworkRequestRecord): NetworkRequestReco
 		ok: record.ok,
 		failureText: record.failureText,
 		durationMs: record.durationMs,
-		requestHeaders: { ...record.requestHeaders },
-		responseHeaders: record.responseHeaders ? { ...record.responseHeaders } : undefined,
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: record.responseHeaders ? redactCredentialHeaders(record.responseHeaders) : undefined,
 		sizes: { ...record.sizes },
 	};
 }
@@ -729,7 +826,7 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 	};
 }
 
-/** Whether a Content-Type carries text (text/*, JSON, XML, JavaScript, form-encoded, SVG). */
+/** Whether a Content-Type carries text (text/*, JSON, NDJSON, GraphQL, XML, JavaScript, form-encoded, SVG). */
 export function isTextualContentType(contentType: string): boolean {
 	const type = contentType.split(";", 1)[0]!.trim().toLowerCase();
 	return (
@@ -737,6 +834,8 @@ export function isTextualContentType(contentType: string): boolean {
 		type.endsWith("+json") ||
 		type.endsWith("+xml") ||
 		type === "application/json" ||
+		type === "application/x-ndjson" ||
+		type === "application/graphql" ||
 		type === "application/javascript" ||
 		type === "application/xml" ||
 		type === "application/x-www-form-urlencoded" ||

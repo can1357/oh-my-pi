@@ -1,0 +1,10 @@
+{
+	"relevance": {
+		"instructions": "Apply state.guidance to the quoted data: is the complete preview in state.{{candidate}} useful background for state.task?",
+		"criteria": {
+			"relevant": null,
+			"irrelevant": null,
+			"uncertain": null
+		}
+	}
+}

@@ -3,26 +3,20 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import type { BrowserHandle } from "./browser/registry";
 import type { ScreenshotResult } from "./browser/tab-protocol";
-import { ToolAbortError } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolAbortError, ToolError } from "./tool-errors";
 
 const PDF_IMAGE_MEMBER_RE = /^(.*\.pdf):(.*)$/i;
 const PDF_PAGE_MEMBER_RE = /^(?:p|page[-_]?)(\d+)(?:[-_].*)?\.png$/i;
 const PDF_RENDER_TIMEOUT_MS = 30_000;
-// The viewer fits the page into the tab (`view=Fit`). A square viewport gives
-// portrait and landscape pages the same long side; in the default landscape
-// tab (returned at 1024x576) a letter page came back 441x568, too small to
-// read 8 pt print.
+// The viewer fits the page into the tab (`view=Fit`); a square viewport gives portrait and landscape pages
+// the same long side. In the default 1024x576 tab a letter page came back 441x568, too small for 8 pt print.
 const PDF_VIEWPORT = { width: 874, height: 874, deviceScaleFactor: 1 };
 
-// Chromium's PDF plugin paints in an out-of-process frame after navigation has
-// completed. Wait for document dimensions, then cross compositor boundaries
-// before capturing; otherwise the screenshot can contain only the viewer shell.
-// Capture the viewport: the viewer fits the page into it, and a full-page
-// capture (beyond the viewport) often comes back without the plugin's frame.
+// Chromium's PDF plugin paints in an out-of-process frame after navigation completes: wait for document
+// dimensions, then cross compositor boundaries, or the screenshot can hold only the viewer shell. Capture the
+// viewport: a full-page capture often comes back without the plugin's frame.
 const PDF_SCREENSHOT_CODE = `
-let viewerFrame;
-await wait(async () => {
+const viewerFrame = await wait(async () => {
 	for (const frame of page.frames()) {
 		try {
 			const loaded = await frame.evaluate(() => {
@@ -38,32 +32,21 @@ await wait(async () => {
 				const sizer = document.querySelector("#sizer");
 				return plugin !== null && sizer !== null && sizer.clientWidth > 0 && sizer.clientHeight > 0;
 			});
-			if (loaded) {
-				viewerFrame = frame;
-				return true;
-			}
+			if (loaded) return frame;
 		} catch {}
 	}
 	return false;
 });
 await page.screenshot({ type: "png" });
-await viewerFrame.evaluate(() => {
-	const { promise, resolve } = Promise.withResolvers();
-	requestAnimationFrame(() =>
-		requestAnimationFrame(() =>
-			requestAnimationFrame(() => requestAnimationFrame(resolve)),
-		),
-	);
-	return promise;
+await viewerFrame.evaluate(async () => {
+	for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame);
 });
 return await tab.screenshot({ silent: true });
 `;
 
 /** A legacy PDF image-member path interpreted as a page screenshot request. */
 export interface PdfImageReadTarget {
-	/** PDF path before the member delimiter. */
 	pdfPath: string;
-	/** Original member text after the delimiter. */
 	member: string;
 	/** One-indexed page inferred from names such as `p2-img0.png`; defaults to page 1. */
 	page: number;
@@ -83,13 +66,10 @@ export interface PdfPageReadOptions {
 /** Parse a former PDF image-member path as a Chromium page screenshot request. */
 export function splitPdfImageReadPath(readPath: string): PdfImageReadTarget | null {
 	const match = PDF_IMAGE_MEMBER_RE.exec(readPath);
-	const pdfPath = match?.[1];
-	const member = match?.[2];
-	if (!pdfPath || member === undefined) return null;
-	const pageText = PDF_PAGE_MEMBER_RE.exec(member)?.[1];
-	const parsedPage = pageText === undefined ? 1 : Number(pageText);
-	const page = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
-	return { pdfPath, member, page };
+	if (!match) return null;
+	const member = match[2]!;
+	const page = Number(PDF_PAGE_MEMBER_RE.exec(member)?.[1] ?? 1);
+	return { pdfPath: match[1]!, member, page: Number.isSafeInteger(page) && page > 0 ? page : 1 };
 }
 
 /** Render one PDF page through the browser capability's shared headless Chromium. */
@@ -103,9 +83,7 @@ export async function renderPdfPageScreenshot(
 		import("./browser/registry"),
 		import("./browser/tab-supervisor"),
 	]);
-	// Capture the render deadline start so `acquireTab` counts its
-	// worker-init time against this same budget (browser acquisition above
-	// already consumed part of it) instead of restarting the clock.
+	// `acquireTab` counts its worker-init time against this same budget instead of restarting the clock.
 	const deadlineStart = performance.now();
 	const timeoutSignal = AbortSignal.timeout(PDF_RENDER_TIMEOUT_MS);
 	const renderSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -113,17 +91,15 @@ export async function renderPdfPageScreenshot(
 	const url = pathToFileURL(absolutePdfPath);
 	url.hash = `page=${page}&toolbar=0&navpanes=0&view=Fit`;
 
-	let browserLease = false;
-	let browser: BrowserHandle | undefined;
+	let leased: BrowserHandle | undefined;
 	try {
-		const acquiredBrowser = await untilAborted(renderSignal, () =>
+		const browser = await untilAborted(renderSignal, () =>
 			acquireBrowser({ kind: "headless", headless: true }, { cwd: session.cwd, signal: renderSignal }),
 		);
-		browser = acquiredBrowser;
-		holdBrowser(acquiredBrowser);
-		browserLease = true;
+		holdBrowser(browser);
+		leased = browser;
 		await untilAborted(renderSignal, () =>
-			acquireTab(tabName, acquiredBrowser, {
+			acquireTab(tabName, browser, {
 				url: url.href,
 				viewport: PDF_VIEWPORT,
 				waitUntil: "load",
@@ -133,8 +109,8 @@ export async function renderPdfPageScreenshot(
 				ownerSessionId: session.getEvalKernelOwnerId?.() ?? undefined,
 			}),
 		);
-		await releaseBrowser(acquiredBrowser, { kill: false });
-		browserLease = false;
+		await releaseBrowser(browser, { kill: false });
+		leased = undefined;
 
 		const result = await runInTab(tabName, {
 			code: PDF_SCREENSHOT_CODE,
@@ -147,16 +123,14 @@ export async function renderPdfPageScreenshot(
 		return screenshot;
 	} catch (error) {
 		if (signal?.aborted) throw new ToolAbortError();
-		if (timeoutSignal.aborted) {
-			throw new ToolError(`Timed out rendering PDF page ${page} in Chromium.`);
-		}
+		if (timeoutSignal.aborted) throw new ToolError(`Timed out rendering PDF page ${page} in Chromium.`);
 		throw error;
 	} finally {
 		try {
 			// A timed-out navigation keeps the published tab, so release it by name.
 			await releaseTab(tabName, { kill: false });
 		} finally {
-			if (browserLease && browser) await releaseBrowser(browser, { kill: false });
+			if (leased) await releaseBrowser(leased, { kill: false });
 		}
 	}
 }

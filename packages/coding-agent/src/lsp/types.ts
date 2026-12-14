@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
+import type { LspIdentitySplit } from "./mux/protocol";
 import type { WatchedFilesForwarder } from "./watched-files";
 
 // =============================================================================
@@ -229,35 +230,6 @@ export type SymbolKind =
 	| 25 // Operator
 	| 26; // TypeParameter
 
-export const SYMBOL_KIND_NAMES: Record<SymbolKind, string> = {
-	1: "File",
-	2: "Module",
-	3: "Namespace",
-	4: "Package",
-	5: "Class",
-	6: "Method",
-	7: "Property",
-	8: "Field",
-	9: "Constructor",
-	10: "Enum",
-	11: "Interface",
-	12: "Function",
-	13: "Variable",
-	14: "Constant",
-	15: "String",
-	16: "Number",
-	17: "Boolean",
-	18: "Array",
-	19: "Object",
-	20: "Key",
-	21: "Null",
-	22: "EnumMember",
-	23: "Struct",
-	24: "Event",
-	25: "Operator",
-	26: "TypeParameter",
-};
-
 export interface DocumentSymbol {
 	name: string;
 	detail?: string;
@@ -387,8 +359,8 @@ export interface LspWriteSink {
 
 /**
  * Byte transport carrying one LSP JSON-RPC link. Structurally satisfied by
- * `ptree.ChildProcess<"pipe">` (local server spawn) and by the IPC link adapter
- * in `mux/daemon.ts` (broker-shared server). `exited` may reject (ptree kill).
+ * `ptree.ChildProcess<"pipe">` (local server spawn) and by the daemon `lsp` unit
+ * tunnel adapter in `client.ts` (daemon-shared server). `exited` may reject (ptree kill).
  */
 export interface LspTransport {
 	readonly stdin: LspWriteSink;
@@ -396,8 +368,10 @@ export interface LspTransport {
 	readonly exited: Promise<number>;
 	readonly exitCode: number | null;
 	readonly pid?: number;
-	/** Present and true on broker-shared mux links; `lsp reload` uses it to request a shared-server restart. */
+	/** Present and true on daemon-shared links; `lsp reload` uses it to request a shared-server restart. */
 	readonly sharedMux?: boolean;
+	/** Daemon-shared links only: why the daemon started a new identity next to a unit of the same command. */
+	readonly identitySplit?: LspIdentitySplit;
 	kill(): void;
 	peekStderr(): string;
 }
@@ -495,12 +469,19 @@ export interface LspClient {
 	startedAt?: number;
 	/** Serializes outbound JSON-RPC writes to the server process. */
 	writeQueue: Promise<void>;
-	/** Tracks active work-done progress tokens from the server */
-	activeProgressTokens: Set<string | number>;
+	/** Open work-done progress tasks from the server (`$/progress` begun, not yet ended), by token. */
+	activeProgressTokens: Map<string | number, LspWorkProgress>;
 	/** Resolves when the server's initial project loading completes (or after timeout) */
 	projectLoaded: Promise<void>;
 	/** Call to signal that project loading has completed */
 	resolveProjectLoaded: () => void;
+}
+
+/** A work-done progress task a server has begun and not yet ended (e.g. project import, indexing). */
+export interface LspWorkProgress {
+	title: string;
+	message?: string;
+	percentage?: number;
 }
 
 /** LSP `FileChangeType` values for workspace/didChangeWatchedFiles notifications. */

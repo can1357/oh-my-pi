@@ -60,6 +60,8 @@ const model = createMockModel({
 									agent: "task",
 									task: "Return initial child result.",
 									solutionSpace: "Report only.",
+									// Only a schema gives the child `yield`, whose wake-turn re-yield carries the correction.
+									outputSchema: {},
 								},
 							],
 						},
@@ -75,7 +77,6 @@ const find = registry.find.bind(registry);
 registry.find = (provider, id) => (provider === "mock" && id === model.id ? model : find(provider, id));
 registry.getAvailable = () => [model];
 const settings = Settings.isolated({
-	"async.enabled": true,
 	"task.batch": true,
 	// The correction reaches the parent through a wake-turn re-`yield`.
 	"task.structured": true,
@@ -117,7 +118,7 @@ const create = async (
 		enableLsp: false,
 		enableIrc: true,
 		skipPythonPreflight: true,
-		cacheWarming: false,
+		cacheWarming: "off",
 		toolNames: tools,
 		restrictToolNames: true,
 	});

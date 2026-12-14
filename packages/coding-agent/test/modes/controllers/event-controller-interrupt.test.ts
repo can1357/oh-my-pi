@@ -1,10 +1,10 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { AGENT_START, toolStart, useControllerEnv } from "../../helpers/ucodingagen14";
+
+useControllerEnv();
 
 function createContext() {
 	const setWorkingMessage = vi.fn();
@@ -17,41 +17,13 @@ function createContext() {
 			},
 		},
 	});
-	return { ctx, setWorkingMessage, sessionState };
-}
-
-const AGENT_START = { type: "agent_start" } as unknown as AgentSessionEvent;
-
-/** A `tool_execution_start` that drives the intent-to-working-message path. */
-function toolStartWithIntent(toolCallId: string, intent: string): AgentSessionEvent {
-	return {
-		type: "tool_execution_start",
-		toolCallId,
-		toolName: "grep",
-		args: {},
-		intent,
-	} as unknown as AgentSessionEvent;
+	return { controller: new EventController(ctx), setWorkingMessage, sessionState };
 }
 
 describe("EventController aborted-turn working messages", () => {
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-	});
-
 	it("preserves playback across internal continuations and clears it for a user message", async () => {
+		const { controller } = createContext();
 		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
-		const { ctx } = createContext();
-		const controller = new EventController(ctx);
 
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent({ type: "turn_start" });
@@ -59,38 +31,21 @@ describe("EventController aborted-turn working messages", () => {
 
 		await controller.handleEvent({
 			type: "message_start",
-			message: {
-				role: "user",
-				content: [{ type: "text", text: "new prompt" }],
-				attribution: "user",
-				timestamp: Date.now(),
-			},
+			message: { role: "user", content: [{ type: "text", text: "new prompt" }], attribution: "user", timestamp: 0 },
 		});
 		expect(clear).toHaveBeenCalledTimes(1);
 	});
 
-	it("suppresses late intent-driven working-message updates while aborting", async () => {
-		const { ctx, setWorkingMessage, sessionState } = createContext();
-		const controller = new EventController(ctx);
+	it("suppresses intent-driven working-message updates while aborting and resumes once it clears", async () => {
+		const { controller, setWorkingMessage, sessionState } = createContext();
 		await controller.handleEvent(AGENT_START);
 		setWorkingMessage.mockClear();
 		sessionState.isAborting = true;
-		await controller.handleEvent(toolStartWithIntent("late-call", "Reticulating splines"));
-
+		await controller.handleEvent(toolStart("late-call", "grep", {}, "Reticulating splines"));
 		expect(setWorkingMessage).not.toHaveBeenCalled();
-	});
 
-	it("resumes intent updates once aborting clears", async () => {
-		const { ctx, setWorkingMessage, sessionState } = createContext();
-		const controller = new EventController(ctx);
-		await controller.handleEvent(AGENT_START);
-		sessionState.isAborting = true;
-
-		await controller.handleEvent(toolStartWithIntent("late-call", "Reticulating splines"));
-		setWorkingMessage.mockClear();
 		sessionState.isAborting = false;
-		await controller.handleEvent(toolStartWithIntent("call-2", "Editing module"));
-
+		await controller.handleEvent(toolStart("call-2", "grep", {}, "Editing module"));
 		expect(setWorkingMessage).toHaveBeenCalledTimes(1);
 		expect(setWorkingMessage.mock.calls[0]?.[0]).toContain("Editing module");
 	});

@@ -9,7 +9,7 @@
  */
 
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
+import { ANTHROPIC_THINKING, mapAnthropicToolChoice, standardEffort } from "../stream";
 import type { Context, Model, ModelSpec, SimpleStreamOptions, ThinkingControlMode } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { createProviderErrorMessage } from "./error-message";
@@ -78,7 +78,7 @@ export function streamOpenAIAnthropicShim(
 					cost: model.cost,
 				} as ModelSpec<"anthropic-messages">);
 
-				const reasoningEffort = options?.reasoning;
+				const reasoningEffort = standardEffort(options?.reasoning);
 				const thinkingEnabled = !!reasoningEffort && model.reasoning && !options?.disableReasoning;
 				const thinkingBudget = reasoningEffort
 					? (options?.thinkingBudgets?.[reasoningEffort] ?? ANTHROPIC_THINKING[reasoningEffort])
@@ -92,6 +92,7 @@ export function streamOpenAIAnthropicShim(
 					minP: options?.minP,
 					presencePenalty: options?.presencePenalty,
 					repetitionPenalty: options?.repetitionPenalty,
+					stopSequences: options?.stopSequences,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					signal: options?.signal,
 					headers: mergedHeaders,
@@ -99,9 +100,11 @@ export function streamOpenAIAnthropicShim(
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
+					omitDemotedReasoning: options?.omitDemotedReasoning,
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
+					onProviderRetry: options?.onProviderRetry,
 					fetch: options?.fetch,
 					thinkingEnabled,
 					thinkingBudgetTokens: thinkingBudget,
@@ -124,7 +127,7 @@ export function streamOpenAIAnthropicShim(
 						} as ModelSpec<"openai-completions">)
 					: model;
 
-				const reasoningEffort = options?.reasoning;
+				const reasoningEffort = standardEffort(options?.reasoning);
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
 					apiKey,
 					temperature: options?.temperature,
@@ -133,6 +136,8 @@ export function streamOpenAIAnthropicShim(
 					minP: options?.minP,
 					presencePenalty: options?.presencePenalty,
 					repetitionPenalty: options?.repetitionPenalty,
+					stopSequences: options?.stopSequences,
+					frequencyPenalty: options?.frequencyPenalty,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					maxHttpAttempts: options?.maxHttpAttempts,
 					signal: options?.signal,
@@ -144,6 +149,7 @@ export function streamOpenAIAnthropicShim(
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
+					onProviderRetry: options?.onProviderRetry,
 					fetch: options?.fetch,
 					reasoning: reasoningEffort,
 					toolChoice: options?.toolChoice,

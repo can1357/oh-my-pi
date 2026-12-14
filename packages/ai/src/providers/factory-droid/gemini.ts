@@ -1,6 +1,7 @@
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import type { RequestPolicy } from "@oh-my-pi/pi-catalog/compat/types";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
@@ -22,6 +23,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
+import { rawSseEvent } from "../../utils/sse-debug";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
 import {
 	extractGoogleErrorMessage,
@@ -34,20 +36,28 @@ import {
 	SKIP_THOUGHT_SIGNATURE,
 } from "../google-shared";
 import type { Content, GenerateContentResponse, Part } from "../google-types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
+import { failStream } from "../assistant-stream";
 
 /** Factory's Gemini endpoint speaks native generateContent SSE at `/api/llm/g/v1/generate`. */
 
-/** OMP effort → Gemini thinkingLevel (low/minimal→LOW, medium→MEDIUM when supported, else HIGH). */
-function geminiThinkingLevel(effort: string | undefined, supportsMedium: boolean): "LOW" | "MEDIUM" | "HIGH" {
+/**
+ * OMP effort → Gemini thinkingLevel (low/minimal→LOW, medium→MEDIUM when
+ * supported, xhigh→the Gemini API's lowercase `xhigh`, else HIGH). `xhigh`
+ * arrives only for ladders that expose it.
+ */
+function geminiThinkingLevel(effort: Effort | undefined, supportsMedium: boolean): "LOW" | "MEDIUM" | "HIGH" | "xhigh" {
 	switch (effort) {
 		case "low":
 		case "minimal":
 			return "LOW";
 		case "medium":
 			return supportsMedium ? "MEDIUM" : "HIGH";
+		case "xhigh":
+			return "xhigh";
 		default:
 			return "HIGH";
 	}
@@ -93,7 +103,6 @@ function mapFactoryDroidFinishReason(reason: string): {
 const GOOGLE_APIS: Record<string, true> = {
 	"google-generative-ai": true,
 	"google-vertex": true,
-	"google-gemini-cli": true,
 };
 
 /** Whether Factory serves `model` on this Gemini generate wire rather than through an inner Anthropic or OpenAI model. */
@@ -255,7 +264,7 @@ function toGeminiContents(
 			if (typeof message.content === "string") {
 				if (message.content) parts.push({ text: message.content });
 			} else {
-				for (const block of message.content) {
+				for (const block of flattenFallbackMediaBlocks(message.content)) {
 					if (block.type === "text" && block.text) parts.push({ text: block.text });
 					else if (block.type === "image")
 						parts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
@@ -301,7 +310,7 @@ function toGeminiContents(
 		}
 		const textParts: string[] = [];
 		const binaryParts: Part[] = [];
-		for (const block of message.content) {
+		for (const block of flattenFallbackMediaBlocks(message.content)) {
 			if (block.type === "text" && block.text) textParts.push(block.text);
 			else if (block.type === "image")
 				binaryParts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
@@ -443,7 +452,7 @@ export function streamFactoryDroidGemini(
 							: {
 									includeThoughts: true,
 									thinkingLevel: geminiThinkingLevel(
-										options.reasoning,
+										clampThinkingLevelForModel(model, options.reasoning),
 										options.thinkingDialect === "level-medium",
 									),
 								},
@@ -502,7 +511,7 @@ export function streamFactoryDroidGemini(
 			clearTimeout(firstEventTimer);
 			const chunks = iterateWithIdleTimeout(
 				readSseJson<GenerateContentResponse>(response.body, tracker.requestSignal, event =>
-					options.onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, model),
+					options.onSseEvent?.(rawSseEvent(event), model),
 				),
 				{
 					idleTimeoutMs,
@@ -625,14 +634,7 @@ export function streamFactoryDroidGemini(
 				provider: model.provider,
 				abortTracker: tracker,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime !== undefined) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		} finally {
 			clearTimeout(firstEventTimer);
 		}

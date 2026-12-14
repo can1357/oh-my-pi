@@ -1,28 +1,44 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
-import type { AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
+import type { ToolSession } from "../tools/registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
 
 function coordinationErrorResult(text: string, details: CoordinationDetails): AgentToolResult<CoordinationDetails> {
 	return { content: [{ type: "text", text }], details, isError: true };
 }
 
-/** Messaging is available to subagents and to top-level sessions able to spawn peers. */
-export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
-	if (taskDepth > 0) return true;
+/**
+ * Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able
+ * to spawn peers. `subagent` marks a subagent at depth 0 (a `/tan` clone), which depth alone misses.
+ */
+export function isIrcEnabled(settings: Settings, taskDepth: number, subagent?: boolean): boolean {
+	if (taskDepth > 0 || subagent) return cfgTaskPeerMessaging.get(settings);
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
+}
+
+type SessionIdentity = Pick<ToolSession, "taskDepth" | "tanFork" | "advisor">;
+
+/** Whether a tool session acts as a subagent: nested, a `/tan` clone, or an advisor of the primary. */
+export function isSubagentToolSession(session: SessionIdentity): boolean {
+	return (session.taskDepth ?? 0) > 0 || session.tanFork === true || session.advisor === true;
+}
+
+/** {@link isIrcEnabled} for a tool session, recognizing every kind of subagent it may be. */
+export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession, "settings">): boolean {
+	return isIrcEnabled(session.settings, session.taskDepth ?? 0, isSubagentToolSession(session));
 }
 
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
 	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
-	params: { to: string; message: string; progress?: boolean },
+	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
 	const to = params.to.trim();
@@ -41,9 +57,12 @@ export async function executeSend(
 			{ op: "send", from: senderId, to },
 		);
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
-	if (!isBroadcast && sessionFileHint) {
+	if (!isBroadcast && sessionFileHint && !params.remote) {
 		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") await ensurePersistedRoster(registry, sessionFileHint);
+		if (!recipient || recipient.status === "parked") {
+			const sender = registry.get(senderId);
+			await ensurePersistedRoster(registry, sessionFileHint, sender && agentTranscriptStorage(sender));
+		}
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
@@ -54,6 +73,7 @@ export async function executeSend(
 				from: senderId,
 				to: target,
 				body: message,
+				localOnly: !params.remote,
 				...(isBroadcast ? { broadcast: true } : {}),
 				...(params.progress ? { progress: true } : {}),
 			}),
@@ -78,7 +98,8 @@ export async function executeSend(
 	} else {
 		const receipt = receipts[0]!;
 		const recipient = registry.get(to);
-		const unavailable = !recipient || recipient.status === "aborted" || !recipient.session;
+		const unavailable =
+			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
 		text =
 			receipt.outcome === "failed"
 				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()

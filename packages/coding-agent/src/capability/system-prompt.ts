@@ -1,7 +1,7 @@
 /**
  * System Prompt Capability
  *
- * Custom system prompt files (SYSTEM.md) and raw Handlebars template overrides
+ * Custom system prompt files (SYSTEM.md) and raw template overrides
  * (SYSTEM_TEMPLATE.md) that modify the agent's base system prompt.
  * Distinct from context-files which are user instructions shown in conversation.
  */
@@ -18,7 +18,7 @@ export interface SystemPrompt {
 	content: string;
 	/**
 	 * Literal text rendered through the bundled custom template, or raw
-	 * Handlebars source rendered with the default prompt's live context.
+	 * template source rendered with the default prompt's live context.
 	 * Defaults to `"text"` when unset.
 	 */
 	kind?: "text" | "template";

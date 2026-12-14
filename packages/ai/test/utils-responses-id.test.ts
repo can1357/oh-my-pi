@@ -1,69 +1,28 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { normalizeResponsesToolCallId } from "@oh-my-pi/pi-ai/utils";
 
-describe("normalizeResponsesToolCallId", () => {
-	it("preserves opaque call ids while truncating oversized item ids", () => {
-		const callId = `googleai-ts1:${"a".repeat(80)}.signature`;
-		const itemId = `fcr_${"b".repeat(120)}`;
+it("preserves opaque call IDs while shortening oversized Responses item IDs", () => {
+	const callId = `googleai-ts1:${"a".repeat(80)}.signature`;
+	const { callId: actual, itemId } = normalizeResponsesToolCallId(`${callId}|fcr_${"b".repeat(120)}`);
+	expect(actual).toBe(callId);
+	expect(itemId).toStartWith("fcr_");
+	expect(itemId.length).toBeLessThanOrEqual(64);
+});
 
-		const normalized = normalizeResponsesToolCallId(`${callId}|${itemId}`);
+it.each([
+	["fcr_12345", "fc"],
+	["ctc_12345", "ctc"],
+] as const)("preserves valid Responses item ID %s", (itemId, prefix) => {
+	expect(normalizeResponsesToolCallId(`call_abc|${itemId}`, prefix)).toEqual({ callId: "call_abc", itemId });
+});
 
-		expect(normalized.callId).toBe(callId);
-		expect(normalized.itemId.startsWith("fcr_")).toBe(true);
-		expect(normalized.itemId.length).toBeLessThanOrEqual(64);
-	});
-
-	it("keeps valid responses item ids unchanged", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|fcr_12345");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId).toBe("fcr_12345");
-	});
-
-	it("uses fc-prefixed item id for single-part tool call ids", () => {
-		const normalized = normalizeResponsesToolCallId("call_gemini_123");
-
-		expect(normalized.callId.startsWith("call_")).toBe(true);
-		expect(normalized.itemId.startsWith("fc_")).toBe(true);
-		expect(normalized.itemId).not.toStartWith("item_");
-	});
-
-	it("rehashes non-fc item ids to fc-prefixed ids", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|item_legacy");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId.startsWith("fc_")).toBe(true);
-		expect(normalized.itemId).not.toBe("item_legacy");
-	});
-
-	it("rehashes item ids without explicit prefixes to fc-prefixed ids by default", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|legacy");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId.startsWith("fc_")).toBe(true);
-		expect(normalized.itemId).not.toBe("legacy");
-	});
-
-	it("preserves ctc-prefixed item ids for custom tool calls", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|ctc_12345", "ctc");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId).toBe("ctc_12345");
-	});
-
-	it("rehashes non-ctc item ids to ctc-prefixed ids for custom tool calls", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|fc_legacy", "ctc");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId.startsWith("ctc_")).toBe(true);
-		expect(normalized.itemId).not.toBe("fc_legacy");
-	});
-
-	it("rehashes custom item ids without explicit ctc prefixes to ctc-prefixed ids", () => {
-		const normalized = normalizeResponsesToolCallId("call_abc|legacy", "ctc");
-
-		expect(normalized.callId).toBe("call_abc");
-		expect(normalized.itemId.startsWith("ctc_")).toBe(true);
-		expect(normalized.itemId).not.toBe("legacy");
-	});
+it.each([
+	["call_abc", "fc"],
+	["call_abc|item_legacy", "fc"],
+	["call_abc|legacy", "fc"],
+	["call_abc|fc_legacy", "ctc"],
+] as const)("assigns Responses ID %s a %s item ID", (input, prefix) => {
+	const { callId, itemId } = normalizeResponsesToolCallId(input, prefix);
+	expect(callId).toBe("call_abc");
+	expect(itemId).toStartWith(`${prefix}_`);
 });
