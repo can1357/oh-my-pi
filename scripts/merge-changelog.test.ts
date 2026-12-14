@@ -1236,4 +1236,26 @@ describe("git integration", () => {
 			await fs.rm(repo, { recursive: true, force: true });
 		}
 	});
+
+	test("merge-changelog.ts CLI handles --help, rejects unknown --install flags, and surfaces fatal fallback exit codes", async () => {
+		const helpProc = await $`bun ${MERGE_SCRIPT} --help`.quiet().nothrow();
+		expect(helpProc.exitCode).toBe(0);
+		expect(helpProc.stdout.toString()).toContain("Usage: bun scripts/merge-changelog.ts");
+
+		const badInstallProc = await $`bun ${MERGE_SCRIPT} --install --unknown-flag`.quiet().nothrow();
+		expect(badInstallProc.exitCode).toBe(2);
+		expect(badInstallProc.stderr.toString()).toContain("Unknown argument(s) for --install: --unknown-flag");
+
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-merge-changelog-missing-"));
+		try {
+			const missingProc =
+				await $`bun ${MERGE_SCRIPT} ${path.join(dir, "missing-base.md")} ${path.join(dir, "missing-ours.md")} ${path.join(dir, "missing-theirs.md")}`
+					.quiet()
+					.nothrow();
+			expect(missingProc.exitCode).toBeGreaterThanOrEqual(128);
+			expect(missingProc.stderr.toString().length).toBeGreaterThan(0);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

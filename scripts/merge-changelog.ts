@@ -320,15 +320,15 @@ function applyDeltaToUnreleased(
 		handledRemovedComposites.add(compositeKey(category, oldKey));
 		handledAddedComposites.add(compositeKey(newEntry.category, newEntry.key));
 
-		const alreadyExists = unreleasedHasKey(trunkUnreleased, newEntry.key) || trunkReleasedKeys.has(newEntry.key);
-		const replaced = replaceItemInCategory(
-			trunkUnreleased,
-			category,
-			oldKey,
-			alreadyExists ? undefined : newEntry.lines,
-		);
-		if (!replaced) {
-			if (trunkReleasedKeys.has(oldKey)) {
+		const alreadyExists = unreleasedKeys.has(newEntry.key) || releasedKeys.has(newEntry.key);
+		const replaced = replaceItemInCategory(unreleased, category, oldKey, alreadyExists ? undefined : newEntry.lines);
+		if (replaced) {
+			unreleasedKeys.delete(oldKey);
+			if (!alreadyExists) {
+				unreleasedKeys.add(newEntry.key);
+			}
+		} else if (mode === "release-trunk") {
+			if (releasedKeys.has(oldKey)) {
 				return { status: "fallback", reason: "incoming modifies or removes an already-released entry" };
 			}
 			return { status: "fallback", reason: "conflicting edit against rewritten unreleased section" };
