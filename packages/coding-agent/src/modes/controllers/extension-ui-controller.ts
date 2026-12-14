@@ -15,6 +15,7 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -35,6 +36,7 @@ import type {
 	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUISearchSource,
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
@@ -89,6 +91,7 @@ import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/ap
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
@@ -260,6 +263,7 @@ export class ExtensionUiController {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
+			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
@@ -433,7 +437,7 @@ export class ExtensionUiController {
 			reload: async () => {
 				await session.reload();
 				await this.#reloadTranscript();
-				this.ctx.showStatus("Reloaded session");
+				this.ctx.showStatus("Reloaded session", feedback.state);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -459,7 +463,7 @@ export class ExtensionUiController {
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
+				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
@@ -471,7 +475,7 @@ export class ExtensionUiController {
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}
-				this.ctx.showStatus("Navigated to selected point");
+				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
@@ -1004,6 +1008,7 @@ export class ExtensionUiController {
 								node: askNode,
 								attachImage: (image, dims) => void model.attachImage(image, dims),
 								setText: text => void model.setBoxText(text),
+								insertText: text => model.insertText(text),
 							};
 							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
@@ -1042,11 +1047,11 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1072,7 +1077,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, { data: model.data() });
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1122,7 +1127,7 @@ export class ExtensionUiController {
 			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
 			[ASK_SKIP_CARD_OPTION],
 		);
-		const choice = await this.#requestGuestUiString(
+		const choice = await this.#requestGuestAsk(
 			host,
 			{
 				kind: "select",
@@ -1184,7 +1189,7 @@ export class ExtensionUiController {
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (field.multi && choice.value === ASK_NEXT_OPTION) {
 				return { kind: "answered", value: choiceValue(field, checked, other) };
@@ -1195,7 +1200,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestUiString(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1229,7 +1234,7 @@ export class ExtensionUiController {
 		let text = field.value;
 		let error: string | undefined;
 		while (true) {
-			const input = await this.#requestGuestUiString(
+			const input = await this.#requestGuestAsk(
 				host,
 				{
 					kind: "editor",
@@ -1329,6 +1334,7 @@ export class ExtensionUiController {
 							if (marker) editor?.paste(marker);
 						},
 						setText: text => editor?.setText(text),
+						insertText: text => editor?.paste(text),
 					};
 				return promise;
 			};
@@ -1444,12 +1450,12 @@ export class ExtensionUiController {
 						markableCount,
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
 			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
 			if (choice.value === ASK_OTHER_OPTION) {
-				const input = await this.#requestGuestUiString(
+				const input = await this.#requestGuestAsk(
 					host,
 					{
 						kind: "editor",
@@ -1484,13 +1490,14 @@ export class ExtensionUiController {
 		};
 	}
 
-	async #requestGuestUiString(
+	async #requestGuestAsk(
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
 	): Promise<GuestResult<string>> {
 		const remote = host.requestGuestUi(request, signal, {
 			retainOnReconnect: true,
+			ask: true,
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
@@ -1533,6 +1540,34 @@ export class ExtensionUiController {
 						onRight: thenCancel("onRight"),
 						maxVisible,
 						slider: extra?.slider,
+					}),
+				focusKind("picker", "list"),
+			);
+			return () => this.hideHookSelector();
+		});
+	}
+
+	/**
+	 * Show a selector over options `source` fetches as the user types. Local only: a collab guest
+	 * cannot drive a live search, so it is not offered to one.
+	 */
+	showSearchSelector<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined> {
+		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
+			this.ctx.hookSelector = this.#showEditorAreaDialog(
+				() =>
+					SearchSelector({
+						title,
+						source,
+						onSelect: value => settle(value),
+						onCancel: () => settle(undefined),
+						maxVisible,
+						helpText: dialogOptions?.helpText,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
 			);

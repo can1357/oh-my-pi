@@ -159,7 +159,17 @@ export const stateDefs = {
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},
 
+	PublishedShellJob: {
+		id: "string",
+		token: "number.integer",
+		label: "string",
+		"pid?": "number.integer",
+		"deadlineAt?": "number",
+		observeOnly: "boolean",
+		streams: "boolean",
+	},
 	BashResult: {
+		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
@@ -289,7 +299,7 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]" },
+		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(

@@ -50,7 +50,7 @@ export interface LoginField {
 /** What the terminal transcript shows, in order. */
 export type LoginPiece =
 	| { readonly kind: "spacer" }
-	| { readonly kind: "url"; readonly url: string; readonly label?: string }
+	| { readonly kind: "url"; readonly url: string }
 	| { readonly kind: "text"; readonly text: string; readonly style: string; readonly href?: string }
 	| { readonly kind: "field"; readonly field: LoginField };
 
@@ -143,10 +143,9 @@ export class LoginDialogState {
 	}
 
 	showAuth(url: string, instructions?: string, launchUrl?: string): void {
-		const label = this.#namedMethod ? "Open sign-in page" : undefined;
 		const pieces: LoginPiece[] = [
 			{ kind: "spacer" },
-			{ kind: "url", url, ...(label ? { label } : {}) },
+			{ kind: "url", url },
 			{
 				kind: "text",
 				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
@@ -170,7 +169,9 @@ export class LoginDialogState {
 		const device = plain ? DEVICE_CODE_INSTRUCTIONS.exec(plain) : null;
 		this.auth.set({
 			url,
-			...(label ? { label } : {}),
+			// The native sheet shows a browser-handoff label for grouped methods; the
+			// terminal transcript always prints the URL itself.
+			...(this.#namedMethod ? { label: "Open sign-in page" } : {}),
 			...(launchUrl && launchUrl !== url ? { launchUrl } : {}),
 			...(plain ? { instructions: plain } : {}),
 			...(device ? { device: device[2]! } : {}),

@@ -33,14 +33,17 @@ export interface FormAnswer {
 	answer: string;
 }
 
-/** A note attached to one checked choice option, separate from submitted values. */
+/**
+ * A note attached to one checked choice option, or to a `<booldeck>` card under its verdict; separate from
+ * submitted values.
+ */
 export interface OptionNote {
 	name: string;
 	question: string;
-	/** The option's shown label. */
+	/** The option's shown label; a card's side label, or `Skip`. */
 	option: string;
-	/** The option's submitted value, as it appears in the form data. */
-	value: string;
+	/** The submitted value, as it appears in the form data; none for a card left out of it (skipped). */
+	value?: string | boolean;
 	/**
 	 * In a form-dialog result, `[Image #N, WxH]` markers are numbered 1..K in order of appearance within this
 	 * note; `images[N-1]` is marker N's image.

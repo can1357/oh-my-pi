@@ -197,7 +197,7 @@ Within a matching batch, each rule is attached to exactly one sibling tool call:
 - The tool's own `toolResult` content is preserved verbatim. Agent-core emits the rendered reminder in a separate developer message after every result in the batch has settled and before the next provider request.
 - Transcript readers looking for non-interrupting TTSR activity on tool-source rules must inspect developer messages that follow tool-result batches (and the persisted `ttsr_injection` entry list), not tool output or synthetic custom-message entries.
 - One developer message may carry reminders for several rules or tool calls, concatenated in assistant call order with a blank line between rendered templates.
-- If the assistant message ends with `stopReason === "aborted"` or `"error"` before the matched tools run, pending per-tool buckets are cleared and no `ttsr_injection` entry is persisted. The match-time in-memory injection record is **not** rolled back: in `once` mode it stays suppressed until session reload; in `after-gap` mode it becomes eligible after the configured number of completed turns. Because the undelivered match was not persisted, reload also makes it eligible again.
+- If the assistant message ends with `stopReason === "aborted"` or `"error"` before the matched tools run, pending per-tool buckets are cleared and no `ttsr_injection` entry is persisted. Repeat memory is recorded only when a reminder is delivered, so the retry of that turn (after a rate limit, for example) matches the rule again and delivers it.
 
 ## 5. Repeat policy and gap logic
 

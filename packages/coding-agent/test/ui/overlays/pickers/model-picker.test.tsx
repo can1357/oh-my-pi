@@ -71,8 +71,7 @@ pickerSuite({
 					registry={registry(models, spec.refresh ?? (async () => false))}
 					scopedModels={models.map(entry => ({ model: entry }))}
 					callbacks={{
-						onPick: (_m, selector, meta) =>
-							log.push(`pick:${selector}:${meta.overContext}:${meta.thinkingLevel ?? "-"}`),
+						onPick: (_m, selector, meta) => log.push(`pick:${selector}:${meta.thinkingLevel ?? "-"}`),
 						onPickRole: entry => log.push(`role:${entry.role}`),
 						onPickTask: (_m, selector) => log.push(`task:${selector}`),
 						onKeepThinking: level => log.push(`keep:${level}`),

@@ -11,203 +11,73 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import { formatChangesOmitted } from "../../../tools/details/bash";
 import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
-import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, shortenPath } from "../../../utils/render-utils";
+import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled } from "../../../utils/render-utils";
 import { expandKeyLabel } from "../../keys/hints";
 import { feedModel } from "../../tools/agent-common";
-import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage, mcpProgress } from "../../tools/eval";
+import { type EvalTerm, type EvalTermCell, highlightLanguage } from "../../tools/eval";
+import { type StatusInk, statusFace } from "../../tools/eval-status";
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
-import { bracketed, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
+import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Status lines a collapsed cell shows. */
 const COLLAPSED_STATUS = 3;
-/** Cells of a status value / agent detail. */
-const STATUS_VALUE_WIDTH = 200;
 const AGENT_DETAIL_WIDTH = 48;
+/** Names and preview lines an expanded status line lists. */
+const STATUS_ITEMS = 5;
+const STATUS_PREVIEW_ROWS = 3;
 
-/** Symbol of each helper op's status line. */
-const OP_ICONS: Readonly<Record<string, string>> = {
-	browser: "cmd.globe",
-	computer: "cmd.computer",
-	read: "icon.file",
-	write: "icon.file",
-	cat: "icon.file",
-	touch: "icon.file",
-	ls: "icon.folder",
-	cd: "icon.folder",
-	pwd: "icon.folder",
-	mkdir: "icon.folder",
-	git_status: "icon.git",
-	git_diff: "icon.git",
-	git_log: "icon.git",
-	git_show: "icon.git",
-	git_branch: "icon.git",
-	git_file_at: "icon.git",
-	git_has_changes: "icon.git",
-	run: "icon.package",
-	sh: "icon.package",
-	env: "icon.package",
-	batch: "icon.package",
-	completion: "icon.package",
-	tool_define: "icon.package",
-	workpool: "icon.package",
-	log: "icon.package",
-	phase: "icon.package",
+/** Theme color of each status ink: calls in the syntax colors. */
+const INK_COLOR: Readonly<Record<StatusInk, string>> = {
+	text: "toolOutput",
+	muted: "dim",
+	path: "toolOutput",
+	code: "toolOutput",
+	chip: "mdCode",
+	string: "syntaxString",
+	number: "syntaxNumber",
+	fn: "syntaxFunction",
+	punct: "syntaxPunctuation",
 };
 
-function plural(count: unknown, one: string, many: string): string {
-	return count !== 1 ? many : one;
-}
-
-/** One status event as a line: icon, muted op, dim summary. */
-function statusEventLine(theme: Theme, event: EvalStatusEvent): string {
-	const { op, ...data } = event;
-	const icon = theme.fg("muted", theme.symbols.symbol(OP_ICONS[op] ?? "icon.file"));
-	if (data.error) return `${icon} ${theme.fg("warning", op)}: ${theme.fg("dim", String(data.error))}`;
-	const parts: string[] = [];
-	switch (op) {
-		case "mcp_progress": {
-			if (data.tool)
-				parts.push(truncate(sanitizeText(String(data.tool)).replace(/\s+/g, " ").trim(), STATUS_VALUE_WIDTH));
-			const progress = mcpProgress(data);
-			if (progress) parts.push(formatMcpProgress(progress, STATUS_VALUE_WIDTH));
-			break;
-		}
-		case "read":
-			parts.push(`${data.chars ?? data.bytes ?? 0} chars`);
-			if (data.path) parts.push(`from ${shortenPath(String(data.path))}`);
-			break;
-		case "write":
-			parts.push(`${data.chars ?? data.bytes ?? 0} chars`);
-			if (data.path) parts.push(`to ${shortenPath(String(data.path))}`);
-			break;
-		case "cat":
-			parts.push(`${data.files} ${plural(data.files, "file", "files")}`, `${data.chars} chars`);
-			break;
-		case "ls":
-			parts.push(`${data.count} ${plural(data.count, "entry", "entries")}`);
-			break;
-		case "env":
-			if (data.action === "set") parts.push(`set ${data.key}=${truncate(String(data.value ?? ""), 30)}`);
-			else if (data.action === "get") parts.push(`${data.key}=${truncate(String(data.value ?? ""), 30)}`);
-			else parts.push(`${data.count} ${plural(data.count, "variable", "variables")}`);
-			break;
-		case "git_status":
-			if (data.clean) parts.push("clean");
-			else {
-				const status: string[] = [];
-				if (data.staged) status.push(`${data.staged} staged`);
-				if (data.modified) status.push(`${data.modified} modified`);
-				if (data.untracked) status.push(`${data.untracked} untracked`);
-				parts.push(status.join(", ") || "unknown");
-			}
-			if (data.branch) parts.push(`on ${data.branch}`);
-			break;
-		case "git_log":
-			parts.push(`${data.commits} ${plural(data.commits, "commit", "commits")}`);
-			break;
-		case "git_diff":
-			parts.push(`${data.lines} ${plural(data.lines, "line", "lines")}`);
-			if (data.staged) parts.push("(staged)");
-			break;
-		case "batch":
-			parts.push(`${data.files} ${plural(data.files, "file", "files")} processed`);
-			break;
-		case "completion":
-			if (data.model) parts.push(String(data.model));
-			if (data.tier && data.tier !== data.model) parts.push(`(${data.tier})`);
-			parts.push(`${data.chars ?? 0} chars`);
-			break;
-		case "tool_define":
-			parts.push(`${data.name}(${(Array.isArray(data.params) ? data.params : []).join(", ")})`);
-			break;
-		case "workpool":
-			parts.push(`${data.action} ${data.pool}`);
-			if (data.count !== undefined)
-				parts.push(data.action === "create" ? `${data.count} agent(s)` : `${data.count} item(s)`);
-			break;
-		case "judge_batch":
-			parts.push(`${data.action} ${data.id}`, `${data.done ?? 0}/${data.total ?? 0}`);
-			if (data.failed) parts.push(`${data.failed} failed`);
-			if (data.model) parts.push(String(data.model));
-			break;
-		case "wc":
-			parts.push(`${data.lines}L ${data.words}W ${data.chars}C`);
-			break;
-		case "cd":
-		case "pwd":
-		case "mkdir":
-		case "touch":
-			if (data.path) parts.push(shortenPath(String(data.path)));
-			break;
-		case "log":
-			parts.push(String(data.message ?? ""));
-			break;
-		case "phase":
-			parts.push(String(data.title ?? ""));
-			break;
-		default:
-			if (data.detail !== undefined) parts.push(truncate(replaceTabs(String(data.detail)), 80));
-			if (data.count !== undefined) parts.push(String(data.count));
-			if (data.path) parts.push(shortenPath(String(data.path)));
-	}
-	const desc = parts.length > 0 ? parts.join(" · ") : "";
-	return `${icon} ${theme.fg("muted", op)}${desc ? ` ${theme.fg("dim", desc)}` : ""}`;
-}
-
-/** A status event's line plus, expanded, its listed items or preview. */
-function statusEventLines(theme: Theme, event: EvalStatusEvent): string[] {
-	const lines = [statusEventLine(theme, event)];
-	const { op, ...data } = event;
-	const items = (value: unknown, format: (item: unknown) => string, max = 5): void => {
-		const list = Array.isArray(value) ? value : [];
-		for (let i = 0; i < Math.min(list.length, max); i++) lines.push(`   ${theme.fg("dim", format(list[i]))}`);
-		if (list.length > max) lines.push(`   ${theme.fg("dim", `… ${list.length - max} more`)}`);
-	};
-	const preview = (value: string, max = 3): void => {
-		const all = value.split("\n");
-		for (const line of all.slice(0, max)) lines.push(`   ${theme.fg("toolOutput", truncate(replaceTabs(line), 80))}`);
-		if (all.length > max) lines.push(`   ${theme.fg("dim", `… ${all.length - max} more lines`)}`);
-	};
-	switch (op) {
-		case "ls":
-			if (data.items) items(data.items, item => String(item));
-			break;
-		case "env":
-			if (data.keys) items(data.keys, key => String(key), 10);
-			break;
-		case "git_log":
-			if (data.entries)
-				items(data.entries, entry => {
-					const e = entry as { sha: string; subject: string };
-					return `${e.sha} ${truncate(e.subject, 50)}`;
-				});
-			break;
-		case "git_status":
-			if (data.files) items(data.files, file => String(file));
-			break;
-		case "git_branch":
-			if (data.branches) items(data.branches, branch => String(branch));
-			break;
-		case "read":
-		case "cat":
-		case "head":
-		case "tail":
-		case "git_diff":
-		case "sh":
-			if (data.preview) preview(String(data.preview));
-			break;
+/**
+ * A status event as its line (icon, verb, target, failure, ` · `-joined
+ * facts), plus, expanded, the names it listed and the start of the text it
+ * returned.
+ */
+function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolean): string[] {
+	const face = statusFace(event);
+	const glyph = theme.symbols.icon(face.icon) || theme.symbols.icon("icon.extensionTool");
+	let line = `${theme.fg(face.failed ? "error" : "muted", glyph)} ${theme.fg(face.heading ? "accent" : face.failed ? "warning" : "muted", face.verb)}`;
+	const target = face.target.map(run => theme.fg(INK_COLOR[run.ink], run.t)).join("");
+	if (target) line += ` ${target}`;
+	if (face.error) line += `${theme.fg("dim", ":")} ${theme.fg("error", face.error)}`;
+	const dot = theme.fg("dim", " · ");
+	if (face.facts.length > 0) line += `${dot}${face.facts.map(fact => theme.fg(fact.tone ?? "dim", fact.t)).join(dot)}`;
+	const lines = [line];
+	if (!expanded) return lines;
+	const items = face.items?.names ?? [];
+	for (const name of items.slice(0, STATUS_ITEMS)) lines.push(`   ${theme.fg("dim", replaceTabs(name))}`);
+	const more = (face.items?.more ?? 0) + Math.max(0, items.length - STATUS_ITEMS);
+	if (more > 0) lines.push(`   ${theme.fg("dim", `… ${more} more`)}`);
+	if (face.preview) {
+		const all = face.preview.text.trimEnd().split("\n");
+		for (const row of all.slice(0, STATUS_PREVIEW_ROWS))
+			lines.push(`   ${theme.fg("toolOutput", truncate(replaceTabs(sanitizeText(row)), 80))}`);
+		if (all.length > STATUS_PREVIEW_ROWS)
+			lines.push(`   ${theme.fg("dim", `… ${all.length - STATUS_PREVIEW_ROWS} more lines`)}`);
 	}
 	return lines;
 }
@@ -232,11 +102,7 @@ function statusRows(theme: Theme, events: readonly EvalStatusEvent[], expanded: 
 	visible.forEach((event, i) => {
 		const last = i === visible.length - 1;
 		const branch = theme.fg("dim", last ? tree.last : tree.branch);
-		if (!expanded) {
-			rows.push(`${branch} ${statusEventLine(theme, event)}`);
-			return;
-		}
-		const lines = statusEventLines(theme, event);
+		const lines = statusEventLines(theme, event, expanded);
 		rows.push(`${branch} ${lines[0]}`);
 		const cont = theme.fg("dim", last ? "   " : `${tree.vertical}  `);
 		for (const line of lines.slice(1)) rows.push(`${cont}${line}`);
@@ -284,9 +150,9 @@ function cellOutputRows(
 			}
 			const view = part.view;
 			if (view.kind === "json") {
-				const tree = jsonTreeRows(theme, view.value, expanded ? EXPANDED_TREE : COLLAPSED_TREE);
+				const tree = jsonRows(theme, view.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
 				lines.push(...tree.rows);
-				if (tree.truncated) lines.push(theme.fg("dim", "…"));
+				if (tree.cut) lines.push(theme.fg("dim", "…"));
 			} else if (view.kind === "markdown") lines.push(...renderMarkdown(view.text, inner, { theme }));
 		}
 	} else for (const line of output.split("\n")) lines.push(style(line));
@@ -402,11 +268,12 @@ function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 		.map(link => truncate(cx.theme.fg("toolOutput", link.text), cx.width));
 }
 
-/** Call-level notes: timeout, notice, background job, truncation warning. */
+/** Call-level notes: timeout, notice, files changed without a card, background job, truncation warning. */
 function callNotes(theme: Theme, term: EvalTerm): string[] {
 	const notes: string[] = [];
 	if (typeof term.timeout === "number") notes.push(theme.fg("dim", bracketed(theme, `Timeout: ${term.timeout}s`)));
 	if (term.notice) notes.push(theme.fg("dim", bracketed(theme, term.notice)));
+	if (term.changesOmitted) notes.push(theme.fg("dim", formatChangesOmitted(term.changesOmitted)));
 	if (term.jobId) notes.push(theme.fg("dim", bracketed(theme, `Backgrounded: ${term.jobId}`)));
 	const meta = term.meta;
 	if (meta?.truncation || meta?.artifactError) {

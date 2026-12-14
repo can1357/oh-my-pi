@@ -98,12 +98,6 @@ export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 			"Use the `write` tool instead of echo/cat redirection. It handles encoding and provides confirmation. `write` replaces the whole file; to append to an existing file, use `edit` to insert after its last line.",
 	},
 	{
-		pattern: "^\\s*nohup\\s+|(?<!&)\\&\\s*$",
-		tool: "bash",
-		message:
-			"Use `bash` with `name` instead of nohup or background shell syntax so the service stays observable and managed.",
-	},
-	{
 		pattern:
 			"^\\s*(?:(?:bun|npm|pnpm|yarn)\\s+(?:run\\s+)?(?:dev|start)(?:\\s|$)|(?:vite|next\\s+dev|nuxt\\s+dev|nodemon|lldb|gdb|tail\\s+-f)(?:\\s|$)|docker\\s+compose\\s+up(?!.*(?:\\s-d(?:\\s|$)|--detach))(?:\\s|$))",
 		tool: "bash",
@@ -144,32 +138,6 @@ export const cfgBashAllowCompoundCommands = register({
 		label: "Allow Compound Commands",
 		description:
 			"Evaluate literal && chains per command; unmatched commands use normal bash approval policy and mode",
-	},
-});
-
-export const cfgBashAutoBackgroundEnabled = register({
-	id: "bash.autoBackground.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "shell",
-		group: "Bash",
-		label: "Bash Auto-Background",
-		description: "Automatically background long-running bash commands and deliver the result later",
-	},
-});
-
-export const cfgBashReapBackground = register({
-	id: "bash.reapBackground",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "shell",
-		group: "Bash",
-		label: "Reap Background Processes",
-		description:
-			"Remind the agent about processes its bash calls left running (`cmd &`, `nohup`) when it stops, and kill the `&` ones at session end unless registered as services; off in non-interactive runs (print, RPC, ACP)",
 	},
 });
 
@@ -331,10 +299,3 @@ export const cfgShellMinimizer = combine({
 
 /** Shell output minimizer configuration ({@link cfgShellMinimizer}). */
 export type ShellMinimizerSettings = SettingValueOf<typeof cfgShellMinimizer>;
-
-export const cfgBashAutoBackgroundThresholdMs = register({
-	id: "bash.autoBackground.thresholdMs",
-	protocolDefault: ["rpc"],
-	type: "number",
-	default: 60_000,
-});

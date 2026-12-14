@@ -76,7 +76,6 @@ async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOption
 
 function settings(overrides: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		"task.enableLsp": true,
 		"task.perCallModel": "on",
@@ -413,6 +412,7 @@ describe("runEvalAgent", () => {
 				keepAlive: options.keepAlive !== false,
 				isolated: options.worktree !== undefined,
 				agentIdleTtlMs: 0,
+				maxIdleAgents: 0,
 				reviveSession: null,
 			});
 			return singleResult(options);
