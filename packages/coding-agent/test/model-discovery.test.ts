@@ -2292,6 +2292,7 @@ describe("ModelRegistry runtime discovery", () => {
 				id: "acme-object-persistent",
 				supported_reasoning_levels: [{ effort: "low" }, { effort: "persistent" }],
 			},
+			{ id: "acme-only-persistent", supported_reasoning_levels: ["persistent"] },
 			{ id: "acme-no-persistent", supported_reasoning_levels: ["low", "high"] },
 		]);
 		const find = (id: string) => models.find(model => model.id === id);
@@ -2309,6 +2310,14 @@ describe("ModelRegistry runtime discovery", () => {
 		for (const id of ["acme-string-persistent", "acme-object-persistent"]) {
 			expect(await sentReasoningEffort(find(id)!, { reasoning: Effort.Persistent }, true)).toBe("persistent");
 		}
+		// A ladder advertising only `persistent` has no default depth: the opt-in
+		// mode is selectable but never inferred.
+		const only = find("acme-only-persistent");
+		expect(only).toMatchObject({
+			supportsPersistentThinking: true,
+			thinking: { mode: "effort", efforts: [Effort.Persistent] },
+		});
+		expect(only?.thinking?.defaultLevel).toBeUndefined();
 
 		// A row that does not advertise `persistent` is unchanged: no flag, no tier.
 		const plain = find("acme-no-persistent");

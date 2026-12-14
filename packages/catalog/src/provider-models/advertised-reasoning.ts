@@ -54,24 +54,23 @@ export function withAdvertisedEfforts(
 	// model at its lowest effort and reset it on each model switch. Keep a
 	// default the ladder actually contains — the row's own, else whatever the
 	// catalog rule resolved — and only fall back when it falls outside the ladder.
-	// `resolveModelPolicy` already folds the catalog rule's default in, so an
 	// absent `advertised.defaultLevel` can still honor a rule default — but only
-	// when the ladder contains it. The value is always set, because an absent one
-	// would let `fillExplicitThinking` backfill the very level the ladder excludes.
+	// when the ladder contains it.
 	const inheritedDefault = resolveModelPolicy(spec).thinking?.defaultLevel;
 	const preferredDefault = advertised.defaultLevel ?? inheritedDefault;
-	// `persistent` is an opt-in mode, never the inferred default depth.
+	// `persistent` is an opt-in mode, never the inferred default depth: a ladder
+	// advertising only `persistent` gets no default rather than defaulting to it.
 	const defaultLevel =
 		preferredDefault !== undefined &&
 		preferredDefault !== Effort.Persistent &&
 		advertised.efforts.includes(preferredDefault)
 			? preferredDefault
-			: (advertised.efforts.find(effort => effort !== Effort.Persistent) ?? advertised.efforts[0]);
+			: advertised.efforts.find(effort => effort !== Effort.Persistent);
 	// The alias map and the thinking-off lock are wire facts of this row too.
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
-		defaultLevel,
+		...(defaultLevel !== undefined ? { defaultLevel } : {}),
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
 		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
 	};

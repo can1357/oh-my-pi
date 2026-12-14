@@ -1452,12 +1452,12 @@ export function standardEffort(effort: Effort | undefined): StandardEffort | und
 function resolveOpenAiReasoningEffort<TApi extends Api>(
 	model: Model<TApi>,
 	options?: SimpleStreamOptions,
-): StandardEffort | undefined {
+): StandardEffort | Effort.Persistent | undefined {
 	const mapped = resolveMappedReasoningEffort(model, options);
 	// An explicitly advertised `persistent` tier (in the ladder) is forwarded
 	// verbatim on OpenAI wires; effort-map-only hits keep the rejection below.
 	return mapped === Effort.Persistent && model.thinking?.efforts.includes(Effort.Persistent)
-		? (mapped as StandardEffort)
+		? mapped
 		: standardEffort(mapped);
 }
 
@@ -1879,7 +1879,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "azure-openai-responses":
 			return castApi<"azure-openai-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: standardEffort(resolveOpenAiReasoningEffort(model, options)),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				reasoningSummary,
@@ -2057,7 +2057,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "ollama-chat":
 			return castApi<"ollama-chat">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: standardEffort(resolveOpenAiReasoningEffort(model, options)),
 				disableReasoning: options?.disableReasoning,
 				toolChoice: options?.toolChoice,
 			});

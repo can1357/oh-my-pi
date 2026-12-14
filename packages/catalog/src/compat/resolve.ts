@@ -1292,8 +1292,13 @@ function resolveThinkingPolicy<TApi extends Api>(
 function resolvePersistentThinking(
 	spec: ModelSpec<Api>,
 	rule: RuleThinking,
-	thinking: ThinkingConfig,
+	input: ThinkingConfig,
 ): ThinkingConfig | undefined {
+	// `persistent` is an opt-in mode, never the inferred default depth.
+	const thinking =
+		input.defaultLevel === Effort.Persistent
+			? { ...input, defaultLevel: input.efforts.find(effort => effort !== Effort.Persistent) }
+			: input;
 	const offered = thinking.efforts.includes(Effort.Persistent);
 	if (!offered && !spec.supportsPersistentThinking) return thinking;
 	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;

@@ -320,6 +320,22 @@ describe("persisted thinking controls", () => {
 		expect(learned.compat.reasoningEffortMap).toEqual(model.compat.reasoningEffortMap);
 	});
 
+	it("keeps an advertised persistent tier when probe narrowing accepts only standard tiers", () => {
+		const model = buildModel(
+			deepseek({
+				supportsPersistentThinking: true,
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.Persistent],
+					defaultLevel: Effort.Low,
+				},
+			}),
+		);
+		expect(model.thinking?.efforts).toContain(Effort.Persistent);
+		const learned = applyThinkingCapability(model, { enable: capability({ efforts: [Effort.Low, Effort.High] }) });
+		expect(learned.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Persistent]);
+	});
+
 	it("learns binary toggles without inventing effort parameters and maps native modes", () => {
 		const model = buildModel(spec());
 		const binaryFormats: readonly ("zai" | "qwen")[] = ["zai", "qwen"];
