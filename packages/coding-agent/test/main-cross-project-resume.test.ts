@@ -222,27 +222,32 @@ describe.each(PIN_CASES)("after the --cwd pin a session that %s", (_name, source
 			(opened.expectedRoot
 				? path.join(opened.expectedRoot, path.basename(SessionManager.getDefaultSessionDir(pinnedProject)))
 				: SessionManager.getDefaultSessionDir(pinnedProject));
-		return { manager: opened.manager, expectedDir };
+		// A folder outside the default sessions root must be listed as session storage, so file-change journaling
+		// leaves the transcripts in it alone.
+		const storageDir = opened.expectedDir !== undefined || opened.expectedRoot !== undefined;
+		return { manager: opened.manager, expectedDir, storageDir };
 	}
 
 	it("files a fork where the pin's rules put it", async () => {
-		const { manager, expectedDir } = await pinned();
+		const { manager, expectedDir, storageDir } = await pinned();
 		try {
 			const forked = await manager.fork();
 			if (!forked) throw new Error("expected a forked session file");
 			expect(path.dirname(forked.newSessionFile)).toBe(expectedDir);
+			if (storageDir) expect(manager.getSessionStorageDirs()).toContain(expectedDir);
 		} finally {
 			await manager.close();
 		}
 	});
 
 	it("files /new where the pin's rules put it", async () => {
-		const { manager, expectedDir } = await pinned();
+		const { manager, expectedDir, storageDir } = await pinned();
 		try {
 			await manager.newSession();
 			const file = manager.getSessionFile();
 			if (!file) throw new Error("expected a session file path");
 			expect(path.dirname(file)).toBe(expectedDir);
+			if (storageDir) expect(manager.getSessionStorageDirs()).toContain(expectedDir);
 		} finally {
 			await manager.close();
 		}

@@ -4163,10 +4163,13 @@ export class SessionManager {
 				? (resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
 					(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined))
 				: undefined;
-			if (!designated || managedRoot) {
-				this.#sessionDir = managedRoot
-					? computeDefaultSessionDir(this.#cwd, this.#storage, managedRoot)
-					: computeDefaultSessionDir(this.#cwd, this.#storage);
+			if (managedRoot) {
+				// A bucket under a designated root is session storage too, as `moveTo` records it (file-change
+				// privacy excludes only designated folders and the default sessions root).
+				this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage, managedRoot);
+				this.#rememberSessionStorageDir(this.#sessionDir);
+			} else if (!designated) {
+				this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
 			}
 			this.#fallbackRuntimeOnly = false;
 		}
