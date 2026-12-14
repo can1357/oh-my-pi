@@ -10,6 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
@@ -1022,7 +1023,12 @@ describe("ModelRegistry", () => {
 				const options = override ? { cacheDbPath: dbPath } : undefined;
 				const initial = create(undefined, options);
 				expect(initial.find("custom-thinking", "unknown-local")?.thinking?.unverified).toBe(true);
-				const attempts = [{ format: "openai" as const, effort: Effort.Medium, accepted: true, observed: false }];
+				const attempts = STANDARD_EFFORTS.map(effort => ({
+					format: "openai" as const,
+					effort,
+					accepted: effort === Effort.Medium,
+					observed: false,
+				}));
 				for (const id of ids) {
 					const model = initial.find("custom-thinking", id);
 					if (!model) throw new Error(`Expected custom-thinking/${id}`);

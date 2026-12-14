@@ -314,7 +314,10 @@ async function probe<TApi extends Api>(
 			const accepted = rows.filter(attempt => attempt.accepted);
 			if (accepted.length > 0) {
 				const capability = capabilityFor(format, accepted, attempts);
-				if (!priorComplete || !complete) capability.partial = true;
+				if (!priorComplete || !complete) {
+					capability.partial = true;
+					capability.probedEfforts = ladder;
+				}
 				return { persist: capability, dispatch: capability };
 			}
 			if (!complete) priorComplete = false;
@@ -413,6 +416,7 @@ function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: s
 		model.api,
 		model.baseUrl,
 		model.requestModelId ?? model.id,
+		direction === "enable" ? model.thinking?.efforts : undefined,
 	]);
 }
 

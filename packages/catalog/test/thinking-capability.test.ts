@@ -38,6 +38,7 @@ function capability(overrides: Partial<ThinkingEnableCapability> = {}): Thinking
 			{ format: "openai", effort: Effort.Low, accepted: true, observed: false },
 			{ format: "openai", effort: Effort.Medium, accepted: false, observed: false },
 			{ format: "openai", effort: Effort.High, accepted: true, observed: false },
+			{ format: "openai", effort: Effort.Max, accepted: false, observed: false },
 		],
 		...overrides,
 	};
@@ -274,6 +275,36 @@ describe("persisted thinking controls", () => {
 		const relearned = capability({ efforts: [Effort.High] });
 		expect(writeThinkingCapability(model, { enable: relearned }, dbPath)).toEqual({ enable: relearned, disable });
 		expect(readThinkingCapability(model, dbPath)).toEqual({ enable: relearned, disable });
+	});
+
+	it("keeps the off switch but lets a new ladder replace old complete evidence with a partial probe", () => {
+		const model = buildModel(deepseek());
+		const disable = offSwitch();
+		const enable = capability({
+			attempts: [{ format: "openai", effort: Effort.Low, accepted: true, observed: false }],
+			efforts: [Effort.Low],
+		});
+		writeThinkingCapability(model, { enable, disable }, dbPath);
+		const projected = withThinkingCapability(model, dbPath);
+		expect(projected.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		expect(projected.compat.reasoningDisableMode).toBe("chat-template-thinking-false");
+
+		const partial = capability({ partial: true, attempts: enable.attempts, efforts: enable.efforts });
+		writeThinkingCapability(model, { enable: partial }, dbPath);
+		expect(readThinkingCapability(model, dbPath)).toEqual({ enable: partial, disable });
+	});
+
+	it("reuses a binary switch that never sends a tier on a declared ladder", () => {
+		const model = buildModel(deepseek());
+		const enable = capability({
+			format: "qwen",
+			efforts: [Effort.High],
+			attempts: [{ format: "qwen", accepted: true, observed: false }],
+		});
+		writeThinkingCapability(model, { enable }, dbPath);
+		const projected = withThinkingCapability(model, dbPath);
+		expect(projected.thinking?.efforts).toEqual(model.thinking?.efforts);
+		expect(projected.compat).toMatchObject({ thinkingFormat: "qwen", omitReasoningEffort: true });
 	});
 
 	it("loads rows saved before off-switch probing as enable controls with an unknown off switch", () => {

@@ -42,6 +42,8 @@ export interface ThinkingEnableCapability {
 	attempts: readonly ThinkingProbeAttempt[];
 	/** Some probes ahead of or within this format did not finish; cached only for {@link PARTIAL_RETRY_MS}. */
 	partial?: boolean;
+	/** Declared depths tried by a partial probe, including requests that never produced an attempt. */
+	probedEfforts?: readonly Effort[];
 }
 
 /** Learned chat-completions off switch; `"none"` when no probed encoding stopped reasoning. */
@@ -72,7 +74,7 @@ export interface ThinkingCapability {
 	disable?: ThinkingDisableCapability;
 }
 
-type ProbeModel = Pick<Model, "provider" | "api" | "baseUrl" | "id" | "requestModelId">;
+type ProbeModel = Pick<Model, "provider" | "api" | "baseUrl" | "id" | "requestModelId" | "thinking">;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Retry window for partial results: long enough to stop per-turn reprobing, short enough to catch recovered tiers. */
 const PARTIAL_RETRY_MS = 30 * 60 * 1000;
@@ -163,6 +165,8 @@ function isEnableCapability(value: unknown): value is ThinkingEnableCapability {
 	if (!("format" in value) || !isFormat(value.format)) return false;
 	if (!("observed" in value) || typeof value.observed !== "boolean") return false;
 	if (!("efforts" in value) || !Array.isArray(value.efforts) || !value.efforts.every(isEffort)) return false;
+	if ("probedEfforts" in value && (!Array.isArray(value.probedEfforts) || !value.probedEfforts.every(isEffort)))
+		return false;
 	let previous = -1;
 	for (const effort of value.efforts) {
 		const index = STANDARD_EFFORTS.indexOf(effort);
@@ -193,10 +197,36 @@ function isCapability(value: unknown): value is ThinkingCapability {
 	);
 }
 
+function isToggleOnly(enable: ThinkingEnableCapability): boolean {
+	const { format } = enable;
+	return (
+		(format === "zai" || format === "qwen" || format === "qwen-chat-template") &&
+		!enable.attempts.some(attempt => attempt.format === format && attempt.accepted && attempt.effort !== undefined)
+	);
+}
+
+/** A probe can rule out a declared depth only if it actually tried it. */
+function coversLadder(enable: ThinkingEnableCapability, thinking: ThinkingConfig | undefined): boolean {
+	if (!thinking || thinking.unverified || isToggleOnly(enable)) return true;
+	// Older partial rows cannot distinguish new tiers from timeouts. Keep their short retry window.
+	if (enable.partial && !enable.probedEfforts) return true;
+	return thinking.efforts.every(effort => {
+		if (!isEffort(effort)) return true;
+		if (enable.probedEfforts) return enable.probedEfforts.includes(effort);
+		return enable.attempts.some(
+			attempt => attempt.effort === effort && (enable.format === "none" || attempt.format === enable.format),
+		);
+	});
+}
+
 /** Only the fresh halves, or `undefined` when neither is. */
-function freshHalves(capability: ThinkingCapability): ThinkingCapability | undefined {
+function freshHalves(
+	capability: ThinkingCapability,
+	thinking: ThinkingConfig | undefined,
+): ThinkingCapability | undefined {
 	const { enable, disable } = capability;
-	const freshEnable = enable !== undefined && isFresh(enable, enable.format === "none");
+	const freshEnable =
+		enable !== undefined && isFresh(enable, enable.format === "none") && coversLadder(enable, thinking);
 	const freshDisable = disable !== undefined && isFresh(disable, disable.mode === "none");
 	if (freshEnable && (freshDisable || disable === undefined)) return capability;
 	if (!freshEnable && !freshDisable) return undefined;
@@ -224,12 +254,12 @@ function cacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
 	}
 }
 
-function freshCapability(serialized: string): ThinkingCapability | undefined {
+function freshCapability(serialized: string, thinking: ThinkingConfig | undefined): ThinkingCapability | undefined {
 	try {
 		const value: unknown = JSON.parse(serialized);
 		// Rows saved before off-switch probing hold the enable controls alone.
-		if (isEnableCapability(value)) return freshHalves({ enable: value });
-		return isCapability(value) ? freshHalves(value) : undefined;
+		if (isEnableCapability(value)) return freshHalves({ enable: value }, thinking);
+		return isCapability(value) ? freshHalves(value, thinking) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -252,7 +282,7 @@ export function readThinkingCapability(model: ProbeModel, dbPath?: string): Thin
 	const key = cacheKey(model);
 	if (!key) return undefined;
 	const serialized = readCachedThinkingCapability(key, dbPath);
-	return serialized === undefined ? undefined : freshCapability(serialized);
+	return serialized === undefined ? undefined : freshCapability(serialized, model.thinking);
 }
 
 /**
@@ -270,7 +300,7 @@ export function writeThinkingCapability(
 	let merged = capability;
 	for (let attempt = 0; attempt < MERGE_WRITE_ATTEMPTS; attempt++) {
 		const serialized = readCachedThinkingCapability(key, dbPath);
-		const stored = serialized === undefined ? undefined : freshCapability(serialized);
+		const stored = serialized === undefined ? undefined : freshCapability(serialized, model.thinking);
 		merged = merge(stored, capability);
 		if (merged.enable === stored?.enable && merged.disable === stored?.disable) return merged;
 		let raced = false;
@@ -327,10 +357,7 @@ function openAIOverrides(
 		format !== "chat-template"
 	)
 		return undefined;
-	const effortAccepted = enable.attempts.some(
-		attempt => attempt.format === format && attempt.accepted && attempt.effort !== undefined,
-	);
-	const toggleOnly = (format === "zai" || format === "qwen" || format === "qwen-chat-template") && !effortAccepted;
+	const toggleOnly = isToggleOnly(enable);
 	// A probed plain-`openai` format on an unknown ladder never learned an off switch: omit
 	// the fields instead of the catalog's lowest-effort fallback. A known ladder confirmed in
 	// its resolved dialect keeps that dialect's off switch; off-switch probing refines both.
@@ -348,8 +375,8 @@ function openAIOverrides(
 		supportsReasoningEffort: !toggleOnly,
 		omitReasoningEffort: toggleOnly,
 		...(reasoningEffortMap && { reasoningEffortMap }),
-		...(format === "qwen" || format === "qwen-chat-template" ? { qwenTemplateReasoningEffort: effortAccepted } : {}),
-		...(format === "zai" ? { zaiReasoningEffortDialect: effortAccepted } : {}),
+		...(format === "qwen" || format === "qwen-chat-template" ? { qwenTemplateReasoningEffort: !toggleOnly } : {}),
+		...(format === "zai" ? { zaiReasoningEffortDialect: !toggleOnly } : {}),
 	};
 }
 
