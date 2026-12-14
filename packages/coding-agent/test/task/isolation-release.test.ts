@@ -546,12 +546,14 @@ describe("isolated agent release", () => {
 	] as const)(
 		"hands a patch-mode run's patch, even an empty one, and no branch to the caller when its release started first (%s)",
 		async (id, releasePatch) => {
+			const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
 			const t = await setupKeptAlive(id, {
 				mergeMode: "patch",
 				releasePatch,
 				body: async (options, result) => {
 					await finishKeptAlive(options, lifecycleSession());
-					await AgentLifecycleManager.global().release(options.id);
+					// A kill keeps the agent's row, and with it the history its result records.
+					await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
 					return result;
 				},
 			});
@@ -560,10 +562,30 @@ describe("isolated agent release", () => {
 			expect(result.patchPath).toBe(path.join(t.artifactsDir, `${id}.patch`));
 			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(releasePatch);
 			expect(result.branchName).toBeUndefined();
-			expect(t.commitSpy).not.toHaveBeenCalled();
+			expect(branchCleanup).toHaveBeenCalledWith("/repo", [`omp/task/${id}`]);
 			expect(AgentRegistry.global().get(id)?.history?.branchName).toBeUndefined();
 		},
 	);
+
+	it("keeps the task branch of a failed patch-mode run whose release started during the run", async () => {
+		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const t = await setupKeptAlive("FailedPatchAfterKill", {
+			mergeMode: "patch",
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				// A kill keeps the agent's row, and with it the history its result records.
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		const result = await t.run();
+		expect(result.branchName).toBe("omp/task/FailedPatchAfterKill");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(AgentRegistry.global().get("FailedPatchAfterKill")?.history?.branchName).toBe(
+			"omp/task/FailedPatchAfterKill",
+		);
+		expect(branchCleanup).not.toHaveBeenCalled();
+	});
 
 	it("returns the release's branch for a successful run whose release started before its run-end capture", async () => {
 		const t = await setupKeptAlive("SucceededAfterKill", {

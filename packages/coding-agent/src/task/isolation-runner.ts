@@ -592,8 +592,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	};
 	/**
 	 * The release's capture: the patch, then the task branch; a failed patch write retains the workspace. A release
-	 * that starts while the run is still running is joined into the run's result; in patch mode that result hands
-	 * the patch to the caller to apply or keep, so a task branch would only duplicate it.
+	 * that starts while the run is still running is joined into the run's result, which records what it keeps
+	 * ({@link joinStartedRelease}); a later release records its capture in the agent's history itself.
 	 */
 	const captureForRelease = async (duringRun: boolean): Promise<void> => {
 		if (!workspace || !changes || retainWorkspace) return;
@@ -614,14 +614,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		const patchResult = capture.artifacts;
 		releaseArtifacts = { ...patchResult };
-		AgentRegistry.global().setHistory(opts.agentId, {
-			patchPath: patchResult.patchPath,
-			nestedPatchPaths: patchResult.nestedPatchPaths,
-		});
+		if (!duringRun) {
+			AgentRegistry.global().setHistory(opts.agentId, {
+				patchPath: patchResult.patchPath,
+				nestedPatchPaths: patchResult.nestedPatchPaths,
+			});
+		}
 		// Nothing changed since the run-end capture the caller already
 		// merged or applied: a branch now would only duplicate that work.
 		if (capture.fingerprint === handedOff) return;
-		if (duringRun && opts.mergeMode !== "branch") return;
 		// A failed commit leaves the patch on disk; a failed run's result carries its path, and a
 		// successful run's hook logs the failure and cleans up as before.
 		const commitResult = await commitToBranch(
@@ -637,11 +638,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			branchName: commitResult?.branchName,
 			branchBaseSha: commitResult?.baseSha,
 		};
-		AgentRegistry.global().setHistory(opts.agentId, {
-			patchPath: patchResult.patchPath,
-			branchName: commitResult?.branchName,
-			nestedPatchPaths: patchResult.nestedPatchPaths,
-		});
+		if (!duringRun) {
+			AgentRegistry.global().setHistory(opts.agentId, {
+				patchPath: patchResult.patchPath,
+				branchName: commitResult?.branchName,
+				nestedPatchPaths: patchResult.nestedPatchPaths,
+			});
+		}
 	};
 	let exitCovered = false;
 	/**
@@ -730,9 +733,18 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const hasChanges =
 			releaseArtifacts.hasRootChanges === true || (releaseArtifacts.nestedPatchPaths?.length ?? 0) > 0;
 		const succeeded = base.exitCode === 0 && !base.error && !base.aborted;
+		let artifacts: Partial<SingleResult> = hasChanges || succeeded ? releaseArtifacts : {};
+		// A successful run in patch mode hands its patch to the caller to apply, as its own run-end capture does. A
+		// release that began during the run committed a task branch, not knowing the run would succeed; it would only
+		// duplicate the patch, so it goes (best effort) and the result, which the agent's history records, omits it.
+		if (succeeded && opts.mergeMode !== "branch" && artifacts.branchName) {
+			const { branchName, branchBaseSha: _branchBaseSha, ...patchOnly } = artifacts;
+			artifacts = patchOnly;
+			await cleanupTaskBranches(opts.context.repoRoot, [branchName]);
+		}
 		return rememberAgentArtifacts({
 			...base,
-			...(hasChanges || succeeded ? releaseArtifacts : {}),
+			...artifacts,
 			...(captureError === undefined
 				? {}
 				: { error: base.error ? `${base.error}\n\n${captureError}` : captureError }),
