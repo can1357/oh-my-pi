@@ -1,95 +1,96 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import type { KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { GuestClient } from "../src/lib/client";
-import type { ComposerProps } from "../src/components/shell/Composer";
-import { Composer, shouldSubmitOnEnter } from "../src/components/shell/Composer";
-import { encodeBase64Url } from "../src/lib/link";
+import { Composer, type ComposerProps, shouldSubmitOnEnter } from "../src/components/shell/Composer";
+import { guestClient } from "./helpers/Ucollabweb1";
 
-const LINK = `roomroomroom1234#${encodeBase64Url(new Uint8Array(32))}`;
-const client = new GuestClient(LINK, "tester");
-
-function props(uiRequest: ComposerProps["uiRequest"]): ComposerProps {
-	return { client, phase: "live", readOnly: false, uiRequest, working: true, queuedMessageCount: 0 };
+function render(uiRequest: ComposerProps["uiRequest"]): string {
+	return renderToStaticMarkup(
+		<Composer
+			client={guestClient()}
+			phase="live"
+			readOnly={false}
+			uiRequest={uiRequest}
+			working
+			queuedMessageCount={0}
+		/>,
+	);
 }
 
-describe("Composer host UI requests", () => {
-	it("renders selectable ask responses for mobile guests", () => {
-		const html = renderToStaticMarkup(
-			<Composer
-				{...props({
-					reqId: 1,
-					kind: "select",
-					title: "Continue?",
-					options: ["Yes", { label: "No", description: "Stop here" }],
-					selectionMarker: "radio",
-				})}
-			/>,
-		);
-
-		expect(html).toContain("Continue?");
-		expect(html).toContain("Yes");
-		expect(html).toContain("Stop here");
+it("offers host choices and their descriptions to mobile guests", () => {
+	const html = render({
+		reqId: 1,
+		kind: "select",
+		title: "Continue?",
+		options: ["Yes", { label: "No", description: "Stop here" }],
 	});
-
-	it("renders a submit field for custom ask responses", () => {
-		const html = renderToStaticMarkup(
-			<Composer {...props({ reqId: 2, kind: "editor", title: "Other", prefill: "draft" })} />,
-		);
-
-		expect(html).toContain("Other");
-		expect(html).toContain("draft");
-		expect(html).toContain("Submit");
-	});
-
-	it("keeps the editor submit enabled for whitespace-only drafts", () => {
-		const html = renderToStaticMarkup(
-			<Composer {...props({ reqId: 3, kind: "editor", title: "Other", prefill: "   " })} />,
-		);
-
-		const submit = { found: false, disabled: false };
-		new HTMLRewriter()
-			.on('button[title="submit response"]', {
-				element(el) {
-					submit.found = true;
-					submit.disabled = el.hasAttribute("disabled");
-				},
-			})
-			.transform(html);
-
-		expect(submit.found).toBe(true);
-		expect(submit.disabled).toBe(false);
-	});
+	for (const label of ["Continue?", "Yes", "Stop here"]) expect(html).toContain(label);
 });
 
-type KeyEvt = KeyboardEvent<HTMLTextAreaElement>;
-
-function keydown(key: string, opts: { shiftKey?: boolean; isComposing?: boolean } = {}): KeyEvt {
-	return {
-		key,
-		shiftKey: opts.shiftKey ?? false,
-		nativeEvent: { isComposing: opts.isComposing ?? false },
-	} as KeyEvt;
+/** Each option row's marker, in order ("" for a row without one). */
+function markers(html: string): string[] {
+	return [...html.matchAll(/<span class="sh-ask-option-marker">([^<]*)<\/span>/g)].map(match => match[1]!);
 }
 
-describe("shouldSubmitOnEnter IME guard", () => {
-	it("submits on a plain Enter with no composition", () => {
-		expect(shouldSubmitOnEnter(keydown("Enter"), false)).toBe(true);
+it("fills the radio row the host preselected, as the terminal does", () => {
+	const html = render({
+		reqId: 3,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "C"],
+		initialIndex: 1,
+		selectionMarker: "radio",
 	});
+	expect(markers(html)).toEqual(["○", "◉", "○"]);
+	expect(html.match(/sh-ask-option-checked/g)?.length).toBe(1);
+});
 
-	it("does not submit while nativeEvent.isComposing is true", () => {
-		expect(shouldSubmitOnEnter(keydown("Enter", { isComposing: true }), false)).toBe(false);
+it("leaves action rows after markableCount without a marker", () => {
+	const radio = render({
+		reqId: 4,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "Other (type your own)", "Discuss in chat"],
+		initialIndex: 0,
+		selectionMarker: "radio",
+		markableCount: 2,
 	});
+	expect(markers(radio)).toEqual(["◉", "○", "", ""]);
+	const checkbox = render({
+		reqId: 5,
+		kind: "select",
+		title: "Pick some",
+		options: ["A", "B", "Next"],
+		selectionMarker: "checkbox",
+		checkedIndices: [1],
+		markableCount: 2,
+	});
+	expect(markers(checkbox)).toEqual(["☐", "☑", ""]);
+});
 
-	it("does not submit while the WebKit composing ref is still set", () => {
-		expect(shouldSubmitOnEnter(keydown("Enter"), true)).toBe(false);
-	});
+it("preserves a whitespace-only host editor draft and keeps submit enabled", () => {
+	const html = render({ reqId: 2, kind: "editor", title: "Other", prefill: "   " });
+	expect(html).toContain("Other");
+	expect(html).toContain(">   </textarea>");
+	expect(html).toContain("Submit");
+	let enabled = false;
+	new HTMLRewriter()
+		.on('button[title="submit response"]:not([disabled])', {
+			element() {
+				enabled = true;
+			},
+		})
+		.transform(html);
+	expect(enabled).toBe(true);
+});
 
-	it("does not submit on Shift+Enter (newline)", () => {
-		expect(shouldSubmitOnEnter(keydown("Enter", { shiftKey: true }), false)).toBe(false);
-	});
-
-	it("ignores non-Enter keys", () => {
-		expect(shouldSubmitOnEnter(keydown("a"), false)).toBe(false);
-	});
+it.each([
+	["Enter", false, false, false, true],
+	["Enter", true, false, false, false],
+	["Enter", false, true, false, false],
+	["Enter", false, false, true, false],
+	["a", false, false, false, false],
+])("submits %s with Shift=%s, native IME=%s, WebKit IME=%s: %s", (key, shiftKey, isComposing, webkit, submit) => {
+	const event = { key, shiftKey, nativeEvent: { isComposing } } as KeyboardEvent<HTMLTextAreaElement>;
+	expect(shouldSubmitOnEnter(event, webkit)).toBe(submit);
 });

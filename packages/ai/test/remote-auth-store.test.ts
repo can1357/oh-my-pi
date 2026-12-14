@@ -2,18 +2,29 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AuthStorage, REMOTE_REFRESH_SENTINEL, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import type { OAuthCredential, RemoteOAuthCredential } from "@oh-my-pi/pi-ai/auth/types";
 import {
 	AuthBrokerClient,
 	type AuthBrokerServerHandle,
 	type CredentialBlockResponse,
 	type FetchSnapshotResult,
 	RemoteAuthCredentialStore,
+	type RemoteAuthCredentialStoreOptions,
+	type SnapshotEntry,
 	type SnapshotResponse,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
+import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import type {
+	UsageAmount,
+	UsageLimit,
+	UsageProvider,
+	UsageReport,
+	UsageScope,
+	UsageWindow,
+} from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 
 function requireLimit(report: UsageReport, id: string): UsageLimit {
@@ -22,13 +33,101 @@ function requireLimit(report: UsageReport, id: string): UsageLimit {
 	return limit;
 }
 
+/** Percent limit for `provider:window[:tier]` ids; status follows `used`. */
+function limit(
+	id: string,
+	used: number,
+	extra: { scope?: Partial<UsageScope>; window?: Partial<UsageWindow>; amount?: Partial<UsageAmount> } = {},
+): UsageLimit {
+	const [provider, windowId, tier] = id.split(":");
+	return {
+		id,
+		label: id,
+		scope: { provider, windowId, ...(tier ? { tier } : {}), ...extra.scope },
+		window: { id: windowId, label: windowId, ...extra.window },
+		amount: { used, limit: 100, usedFraction: used / 100, unit: "percent", ...extra.amount },
+		status: used >= 100 ? "exhausted" : "ok",
+	};
+}
+
+function report(provider: string, metadata?: Record<string, unknown>, limits: UsageLimit[] = []): UsageReport {
+	return { provider, fetchedAt: Date.now(), limits, ...(metadata ? { metadata } : {}) };
+}
+
+/** Client-side (broker-redacted) OAuth credential. */
+function oauth(fields: Partial<Omit<RemoteOAuthCredential, "type" | "refresh">> = {}): RemoteOAuthCredential {
+	return {
+		type: "oauth",
+		access: "remote-access",
+		refresh: REMOTE_REFRESH_SENTINEL,
+		expires: Date.now() + 120_000,
+		...fields,
+	};
+}
+
+/** Broker-host OAuth credential with a real refresh token. */
+function serverOAuth(access: string, fields: Partial<OAuthCredential> = {}): OAuthCredential {
+	return {
+		type: "oauth",
+		access,
+		refresh: `${access}-refresh`,
+		expires: Date.now() + 120_000,
+		accountId: "account-1",
+		email: "a@example.com",
+		...fields,
+	};
+}
+
+function entry(id: number, credential: SnapshotEntry["credential"], extra: Partial<SnapshotEntry> = {}): SnapshotEntry {
+	const email = credential.type === "oauth" ? credential.email : undefined;
+	return {
+		id,
+		provider: "anthropic",
+		credential,
+		identityKey: email ? `email:${email}` : null,
+		rotatesInMs: null,
+		...extra,
+	};
+}
+
+function snapshot(credentials: SnapshotEntry[] = [], generation = 1): SnapshotResponse {
+	const now = Date.now();
+	return {
+		generation,
+		generatedAt: now,
+		serverNowMs: now,
+		refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+		credentials,
+	};
+}
+
+function offlineClient(): AuthBrokerClient {
+	return new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
+}
+
+/** A background snapshot fetch that never settles, like a broker long-poll with nothing newer. */
+function parkedSnapshotFetch(): Promise<FetchSnapshotResult> {
+	return Promise.withResolvers<FetchSnapshotResult>().promise;
+}
+
+function spyRefresh(access: string, ttlMs = 120_000) {
+	return vi
+		.spyOn(oauthUtils, "refreshOAuthToken")
+		.mockResolvedValue(serverOAuth(access, { expires: Date.now() + ttlMs }));
+}
+
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
 const savedEnv: Partial<Record<(typeof ANTHROPIC_ENV)[number], string | undefined>> = {};
+const disposables: { close(): void }[] = [];
+function track<T extends { close(): void }>(value: T): T {
+	disposables.push(value);
+	return value;
+}
 
 describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
-	let serverStore: SqliteAuthCredentialStore | undefined;
-	let serverStorage: AuthStorage | undefined;
-	let handle: AuthBrokerServerHandle | undefined;
+	let serverStore: SqliteAuthCredentialStore;
+	let serverStorage: AuthStorage;
+	let handle: AuthBrokerServerHandle;
 	const token = "remote-bearer";
 	let testUsageProviders: Map<string, UsageProvider> | undefined;
 
@@ -39,13 +138,8 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			delete process.env[key];
 		}
 		serverStore = new SqliteAuthCredentialStore(new Database(":memory:"));
-		await serverStore.saveOAuth("anthropic", {
-			access: "server-access-1",
-			refresh: "server-refresh-1",
-			expires: Date.now() - 60_000, // expired so refresh is forced
-			accountId: "account-1",
-			email: "a@example.com",
-		});
+		// Expired so refresh is forced.
+		await serverStore.saveOAuth("anthropic", serverOAuth("server-access-1", { expires: Date.now() - 60_000 }));
 		serverStorage = new AuthStorage(serverStore, {
 			usageProviderResolver: provider =>
 				testUsageProviders
@@ -64,295 +158,193 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 	});
 
 	afterEach(async () => {
-		testUsageProviders = undefined;
+		vi.useRealTimers();
 		vi.restoreAllMocks();
-		await handle?.close();
-		serverStorage?.close();
-		serverStore?.close();
+		for (const disposable of disposables.splice(0).reverse()) disposable.close();
+		await handle.close();
+		serverStorage.close();
+		serverStore.close();
 		for (const key of ANTHROPIC_ENV) {
 			if (savedEnv[key] === undefined) delete process.env[key];
 			else process.env[key] = savedEnv[key];
 		}
 	});
 
+	function brokerClient(timeoutMs?: number): AuthBrokerClient {
+		return new AuthBrokerClient({ url: handle.url, token, timeoutMs });
+	}
+
+	/** Remote store over the live test broker, seeded from its current snapshot. */
+	async function brokerStore(options: Partial<RemoteAuthCredentialStoreOptions> = {}) {
+		const client = options.client ?? brokerClient();
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected snapshot");
+		const store = track(new RemoteAuthCredentialStore({ initialSnapshot: initial.snapshot, ...options, client }));
+		return { client, store, snapshot: initial.snapshot };
+	}
+
+	async function brokerStorage(options: Partial<RemoteAuthCredentialStoreOptions> = {}) {
+		const { store } = await brokerStore(options);
+		const storage = track(new AuthStorage(store));
+		await storage.credentials.reload();
+		return { store, storage };
+	}
+
+	/** Remote store whose broker is unreachable; `fetchUsage` is spied (and mocked when `reports` is given). */
+	function offlineStore(options: Partial<RemoteAuthCredentialStoreOptions> & { reports?: UsageReport[] } = {}) {
+		const { reports, ...rest } = options;
+		const client = rest.client ?? offlineClient();
+		const fetchUsage = vi.spyOn(client, "fetchUsage");
+		if (reports) fetchUsage.mockResolvedValue({ generatedAt: Date.now(), reports });
+		const store = track(
+			new RemoteAuthCredentialStore({ streamSnapshots: false, initialSnapshot: snapshot(), ...rest, client }),
+		);
+		return { client, store, fetchUsage };
+	}
+
+	async function freshenServerCredential() {
+		const [row] = serverStore.listAuthCredentials("anthropic");
+		if (row?.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		const credential = { ...row.credential, expires: Date.now() + 3_600_000 };
+		serverStore.updateAuthCredential(row.id, credential);
+		await serverStorage.credentials.reload();
+		return { id: row.id, credential };
+	}
+
 	test("client-side AuthStorage refreshes via broker override, never via local OAuth path", async () => {
-		// Real refresh executed by the broker server; mock surfaces the rotated tokens.
-		const rotated = {
-			access: "server-access-rotated",
-			refresh: "server-refresh-rotated",
-			expires: Date.now() + 120_000,
-			accountId: "account-1",
-			email: "a@example.com",
-		};
-		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotated);
-
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const initialSnapshot = initialResult.snapshot;
-		expect(initialSnapshot.credentials).toHaveLength(1);
-
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot,
-		});
-
+		// Outside Anthropic's 5-minute renewal window.
+		const refreshSpy = spyRefresh("server-access-rotated", 3_600_000);
+		const { client, store, snapshot } = await brokerStore();
+		expect(snapshot.credentials).toHaveLength(1);
 		let overrideCalls = 0;
-		const clientStorage = new AuthStorage(remoteStore, {
-			refreshOAuthCredential: async (_provider, credentialId, _credential) => {
-				overrideCalls += 1;
-				const { entry } = await brokerClient.refreshCredential(credentialId);
-				if (entry.credential.type !== "oauth") throw new Error("unexpected");
-				return {
-					access: entry.credential.access,
-					refresh: REMOTE_REFRESH_SENTINEL,
-					expires: entry.credential.expires,
-					accountId: entry.credential.accountId,
-					email: entry.credential.email,
-				};
-			},
-		});
-		await clientStorage.credentials.reload();
+		const storage = track(
+			new AuthStorage(store, {
+				refreshOAuthCredential: async (_provider, credentialId) => {
+					overrideCalls += 1;
+					const { entry } = await client.refreshCredential(credentialId);
+					if (entry.credential.type !== "oauth") throw new Error("unexpected");
+					const { access, expires, accountId, email } = entry.credential;
+					return { access, refresh: REMOTE_REFRESH_SENTINEL, expires, accountId, email };
+				},
+			}),
+		);
+		await storage.credentials.reload();
 
-		const apiKey = await clientStorage.keys.get("anthropic");
-		expect(apiKey).toBe("server-access-rotated");
+		expect(await storage.keys.get("anthropic")).toBe("server-access-rotated");
 		expect(overrideCalls).toBe(1);
 		// The local oauth refresh helper was used exactly once — by the broker server.
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
-		clientStorage.close();
 	});
+
 	test("suspect credential refresh updates the client snapshot from the broker response", async () => {
-		const rotated = {
-			access: "server-access-after-401",
-			refresh: "server-refresh-after-401",
-			expires: Date.now() + 120_000,
-			accountId: "account-1",
-			email: "a@example.com",
-		};
-		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotated);
-
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const initialEntry = initialResult.snapshot.credentials[0];
-		if (!initialEntry) throw new Error("expected credential");
-
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-
-		await remoteStore.markCredentialSuspect(initialEntry.id);
-		const rows = remoteStore.listAuthCredentials("anthropic");
-
-		expect(rows).toHaveLength(1);
-		expect(rows[0]?.credential.type).toBe("oauth");
-		if (rows[0]?.credential.type === "oauth") {
-			expect(rows[0].credential.access).toBe("server-access-after-401");
-			expect(rows[0].credential.refresh).toBe(REMOTE_REFRESH_SENTINEL);
-		}
+		const refreshSpy = spyRefresh("server-access-after-401");
+		const { store, snapshot } = await brokerStore();
+		await store.markCredentialSuspect(snapshot.credentials[0]!.id);
+		expect(store.listAuthCredentials("anthropic").map(row => row.credential)).toEqual([
+			expect.objectContaining({
+				type: "oauth",
+				access: "server-access-after-401",
+				refresh: REMOTE_REFRESH_SENTINEL,
+			}),
+		]);
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
-		remoteStore.close();
 	});
 
 	test.each([
 		["logout", undefined],
 		["re-login", "server-access-relogin"],
 	] as const)("a refresh reply delayed past a broker %s cannot overwrite the newer state", async (_, relogin) => {
-		vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
-			access: "server-access-rotated",
-			refresh: "server-refresh-rotated",
-			expires: Date.now() + 120_000,
-			accountId: "account-1",
-			email: "a@example.com",
-		});
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const entry = initial.snapshot.credentials[0];
-		if (entry?.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		spyRefresh("server-access-rotated");
 		const streaming = Promise.withResolvers<void>();
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initial.snapshot,
-			onSnapshot: () => streaming.resolve(),
-		});
+		const { client, store, snapshot } = await brokerStore({ onSnapshot: () => streaming.resolve() });
+		const entry = snapshot.credentials[0];
+		if (entry?.credential.type !== "oauth") throw new Error("expected OAuth credential");
 		const replyParked = Promise.withResolvers<void>();
 		const releaseReply = Promise.withResolvers<void>();
-		const refresh = brokerClient.refreshCredential.bind(brokerClient);
-		vi.spyOn(brokerClient, "refreshCredential").mockImplementation(async (...args) => {
+		const refresh = client.refreshCredential.bind(client);
+		vi.spyOn(client, "refreshCredential").mockImplementation(async (...args) => {
 			const reply = await refresh(...args);
 			replyParked.resolve();
 			await releaseReply.promise;
 			return reply;
 		});
-		const otherClient = new AuthBrokerClient({ url: handle!.url, token });
 		const accessTokens = () =>
-			remoteStore
-				.listAuthCredentials("anthropic")
-				.map(row => row.credential.type === "oauth" && row.credential.access);
+			store.listAuthCredentials("anthropic").map(row => row.credential.type === "oauth" && row.credential.access);
 		const expected = relogin ? [relogin] : [];
-		try {
-			await streaming.promise;
-			const outcome = remoteStore.refreshOAuthCredential("anthropic", entry.id, entry.credential).then(
-				credential => credential.access,
-				() => "rejected",
-			);
-			await replyParked.promise;
-			if (relogin) {
-				await otherClient.uploadCredential("anthropic", {
-					type: "oauth",
-					access: relogin,
-					refresh: "server-refresh-relogin",
-					expires: Date.now() + 120_000,
-					accountId: "account-1",
-					email: "a@example.com",
-				});
-			} else {
-				await otherClient.disableCredential(entry.id, "logout");
-			}
-			await remoteStore.refreshSnapshot();
-			expect(accessTokens()).toEqual(expected);
+		await streaming.promise;
+		const outcome = store.refreshOAuthCredential("anthropic", entry.id, entry.credential).then(
+			credential => credential.access,
+			() => "rejected",
+		);
+		await replyParked.promise;
+		if (relogin) await brokerClient().uploadCredential("anthropic", serverOAuth(relogin));
+		else await brokerClient().disableCredential(entry.id, "logout");
+		await store.refreshSnapshot();
+		expect(accessTokens()).toEqual(expected);
 
-			releaseReply.resolve();
-			expect(await outcome).toBe(relogin ?? "rejected");
-			expect(accessTokens()).toEqual(expected);
-		} finally {
-			releaseReply.resolve();
-			remoteStore.close();
-		}
+		releaseReply.resolve();
+		expect(await outcome).toBe(relogin ?? "rejected");
+		expect(accessTokens()).toEqual(expected);
 	});
 
 	test("invalidated OAuth tokens disable the remote row and rotate to a sibling", async () => {
-		await serverStore!.upsertAuthCredential("anthropic", {
-			type: "oauth",
-			access: "server-access-2",
-			refresh: "server-refresh-2",
-			expires: Date.now() + 120_000,
-			accountId: "account-2",
-			email: "b@example.com",
-		});
-		await serverStorage!.credentials.reload();
-		const seededRows = serverStore!.listAuthCredentials("anthropic");
-		expect(seededRows).toHaveLength(2);
-		const failedRow = seededRows[0];
-		if (failedRow?.credential.type !== "oauth") throw new Error("expected failed OAuth row");
+		await serverStore.upsertAuthCredential(
+			"anthropic",
+			serverOAuth("server-access-2", { accountId: "account-2", email: "b@example.com" }),
+		);
+		await serverStorage.credentials.reload();
+		const [failed] = serverStore.listAuthCredentials("anthropic");
+		if (failed?.credential.type !== "oauth") throw new Error("expected failed OAuth row");
+		const { storage } = await brokerStorage();
 
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		const first = {
-			accessToken: failedRow.credential.access,
-			credentialId: failedRow.id,
-		};
-
-		const rotated = await clientStorage.limits.rotate("anthropic", "invalidated-session", {
+		const rotated = await storage.limits.rotate("anthropic", "invalidated-session", {
 			error: new Error("Encountered invalidated oauth token for user, failing request"),
-			apiKey: first.accessToken,
-			credentialId: first.credentialId,
+			apiKey: failed.credential.access,
+			credentialId: failed.id,
 		});
 
 		expect(rotated.switched).toBe(true);
-		expect(serverStore!.listAuthCredentials("anthropic").map(row => row.id)).not.toContain(first.credentialId);
-		const next = await clientStorage.oauth.access("anthropic", "invalidated-session");
-		expect(next?.credentialId).not.toBe(first.credentialId);
-		clientStorage.close();
-		remoteStore.close();
+		expect(serverStore.listAuthCredentials("anthropic").map(row => row.id)).not.toContain(failed.id);
+		const next = await storage.oauth.access("anthropic", "invalidated-session");
+		expect(next?.credentialId).not.toBe(failed.id);
 	});
 
 	test("getUsageReport coalesces parallel callers and matches by identity", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: {
-				generation: 0,
-				generatedAt: 0,
-				serverNowMs: 0,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
+		const { store, fetchUsage } = offlineStore({
+			reports: [report("anthropic", { email: "a@example.com" }), report("anthropic", { email: "b@example.com" })],
 		});
-
-		const reportForA = {
-			provider: "anthropic" as const,
-			fetchedAt: Date.now(),
-			limits: [],
-			metadata: { email: "a@example.com" },
-		};
-		const reportForB = {
-			provider: "anthropic" as const,
-			fetchedAt: Date.now(),
-			limits: [],
-			metadata: { email: "b@example.com" },
-		};
-		const fetchSpy = vi
-			.spyOn(brokerClient, "fetchUsage")
-			.mockResolvedValue({ generatedAt: Date.now(), reports: [reportForA, reportForB] });
-
-		const credA = {
-			type: "oauth" as const,
-			access: "ax",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: Date.now() + 60_000,
-			email: "a@example.com",
-		};
+		const credA = oauth({ access: "ax", email: "a@example.com" });
 		const credB = { ...credA, email: "b@example.com" };
 
-		const [resA, resB] = await Promise.all([
-			remoteStore.getUsageReport("anthropic", credA),
-			remoteStore.getUsageReport("anthropic", credB),
+		const results = await Promise.all([
+			store.getUsageReport("anthropic", credA),
+			store.getUsageReport("anthropic", credB),
 		]);
-		// Parallel callers share a single broker round-trip.
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(resA?.metadata?.email).toBe("a@example.com");
-		expect(resB?.metadata?.email).toBe("b@example.com");
-
-		// Cached on the second call — still one fetch total.
-		const cached = await remoteStore.getUsageReport("anthropic", credA);
-		expect(cached?.metadata?.email).toBe("a@example.com");
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(results.map(result => result?.metadata?.email)).toEqual(["a@example.com", "b@example.com"]);
+		// Cached on the second call — parallel and later callers share one broker round-trip.
+		expect((await store.getUsageReport("anthropic", credA))?.metadata?.email).toBe("a@example.com");
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
 
 		// One provider's cache says nothing about another provider.
-		const miss = await remoteStore.getUsageReport("openai-codex", credA);
-		expect(miss).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(2);
-		expect(fetchSpy).toHaveBeenNthCalledWith(1, { provider: "anthropic", maxAccountsPerProvider: 1 });
-		expect(fetchSpy).toHaveBeenNthCalledWith(2, { provider: "openai-codex", maxAccountsPerProvider: 1 });
-
-		remoteStore.close();
+		expect(await store.getUsageReport("openai-codex", credA)).toBeNull();
+		expect(fetchUsage).toHaveBeenCalledTimes(2);
+		expect(fetchUsage).toHaveBeenNthCalledWith(1, { provider: "anthropic", maxAccountsPerProvider: 1 });
+		expect(fetchUsage).toHaveBeenNthCalledWith(2, { provider: "openai-codex", maxAccountsPerProvider: 1 });
 	});
 
 	test("provider-scoped broker usage excludes unrelated probes without poisoning aggregate polls", async () => {
-		const entry = serverStore!.listAuthCredentials("anthropic")[0]!;
-		if (entry.credential.type !== "oauth") throw new Error("expected OAuth credential");
-		const credential = { ...entry.credential, expires: Date.now() + 3_600_000 };
-		serverStore!.updateAuthCredential(entry.id, credential);
-		await serverStore!.upsertAuthCredential("openai-codex", {
+		const { id: anthropicId, credential } = await freshenServerCredential();
+		await serverStore.upsertAuthCredential("openai-codex", {
 			...credential,
 			access: "codex-access",
 			refresh: "codex-refresh",
 			accountId: "codex-account",
 		});
-		await serverStorage!.credentials.reload();
+		await serverStorage.credentials.reload();
 		const slowStarted = Promise.withResolvers<void>();
 		const releaseSlow = Promise.withResolvers<void>();
-		const anthropicReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: Date.now(),
-			limits: [],
-			metadata: { accountId: credential.accountId },
-		};
-		const codexReport: UsageReport = {
-			provider: "openai-codex",
-			fetchedAt: Date.now(),
-			limits: [],
-			metadata: { accountId: "codex-account" },
-		};
+		const anthropicReport = report("anthropic", { accountId: credential.accountId });
+		const codexReport = report("openai-codex", { accountId: "codex-account" });
 		const fastFetch = vi.fn(async () => anthropicReport);
 		const slowFetch = vi.fn(async () => {
 			slowStarted.resolve();
@@ -363,1280 +355,590 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			["anthropic", { id: "anthropic", fetchUsage: fastFetch }],
 			["openai-codex", { id: "openai-codex", fetchUsage: slowFetch }],
 		]);
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const remote = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initial.snapshot,
-			streamSnapshots: false,
-		});
+		const { store } = await brokerStore({ streamSnapshots: false });
 		// Reports probed from a stored row carry that row's id (#19492).
-		const codexId = serverStore!.listAuthCredentials("openai-codex")[0]!.id;
+		const codexId = serverStore.listAuthCredentials("openai-codex")[0]!.id;
 		try {
-			expect(await remote.getUsageReport("anthropic", credential)).toEqual({
+			expect(await store.getUsageReport("anthropic", credential)).toEqual({
 				...anthropicReport,
-				metadata: { ...anthropicReport.metadata, credentialId: entry.id },
+				metadata: { ...anthropicReport.metadata, credentialId: anthropicId },
 			});
 			expect(fastFetch).toHaveBeenCalledTimes(1);
 			expect(slowFetch).not.toHaveBeenCalled();
 
-			const aggregate = remote.fetchUsageReports();
+			const aggregate = store.fetchUsageReports();
 			await slowStarted.promise;
 			releaseSlow.resolve();
 			expect((await aggregate)?.map(report => report.provider).sort()).toEqual(["anthropic", "openai-codex"]);
 			expect(fastFetch).toHaveBeenCalledTimes(1);
 			expect(slowFetch).toHaveBeenCalledTimes(1);
-			expect(await remote.getUsageReport("openai-codex", { ...credential, accountId: "codex-account" })).toEqual({
+			expect(await store.getUsageReport("openai-codex", { ...credential, accountId: "codex-account" })).toEqual({
 				...codexReport,
 				metadata: { ...codexReport.metadata, credentialId: codexId },
 			});
 		} finally {
 			releaseSlow.resolve();
-			remote.close();
 		}
 	});
 
 	test("cancelling one provider usage caller leaves its shared request available to peers", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const entry = initial.snapshot.credentials[0]!;
-		if (entry.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		const credential = oauth({ accountId: "account-1" });
+		const usage = report("anthropic", { accountId: "account-1" });
 		const release = Promise.withResolvers<void>();
-		const report: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: Date.now(),
-			limits: [],
-			metadata: { accountId: entry.credential.accountId },
-		};
-		const fetchSpy = vi.spyOn(brokerClient, "fetchUsage").mockImplementation(async () => {
+		const { store, fetchUsage } = offlineStore();
+		fetchUsage.mockImplementation(async () => {
 			await release.promise;
-			return { generatedAt: Date.now(), reports: [report] };
-		});
-		const remote = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initial.snapshot,
-			streamSnapshots: false,
+			return { generatedAt: Date.now(), reports: [usage] };
 		});
 		const controller = new AbortController();
-		try {
-			const cancelled = remote.getUsageReport("anthropic", entry.credential, controller.signal);
-			const peer = remote.getUsageReport("anthropic", entry.credential);
-			controller.abort();
-			await expect(cancelled).rejects.toThrow();
-			release.resolve();
-			expect(await peer).toEqual(report);
-			expect(await remote.getUsageReport("anthropic", entry.credential)).toEqual(report);
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		} finally {
-			release.resolve();
-			remote.close();
-		}
+		const cancelled = store.getUsageReport("anthropic", credential, controller.signal);
+		const peer = store.getUsageReport("anthropic", credential);
+		controller.abort();
+		await expect(cancelled).rejects.toThrow();
+		release.resolve();
+		expect(await peer).toEqual(usage);
+		expect(await store.getUsageReport("anthropic", credential)).toEqual(usage);
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
 	});
 
 	test.each(["provider", "aggregate"])(
 		"a failed usage scope does not hide a fresh successful %s report",
 		async successfulScope => {
-			const client = new AuthBrokerClient({ url: handle!.url, token });
-			const initial = await client.fetchSnapshot();
-			if (initial.status !== 200) throw new Error("expected snapshot");
-			const credential = initial.snapshot.credentials[0]!.credential;
-			if (credential.type !== "oauth") throw new Error("expected OAuth credential");
-			const report: UsageReport = {
-				provider: "anthropic",
-				fetchedAt: Date.now(),
-				limits: [],
-				metadata: { accountId: credential.accountId },
-			};
-			vi.spyOn(client, "fetchUsage").mockImplementation(async options => {
+			const credential = oauth({ accountId: "account-1" });
+			const usage = report("anthropic", { accountId: "account-1" });
+			const { store, fetchUsage } = offlineStore();
+			fetchUsage.mockImplementation(async options => {
 				const scope = options?.provider === undefined ? "aggregate" : "provider";
 				if (scope !== successfulScope) throw new Error("Usage scope unavailable");
-				return { generatedAt: Date.now(), reports: [report] };
+				return { generatedAt: Date.now(), reports: [usage] };
 			});
-			const remote = new RemoteAuthCredentialStore({
-				client,
-				initialSnapshot: initial.snapshot,
-				streamSnapshots: false,
-			});
-			try {
-				await remote.getUsageReport("anthropic", credential);
-				await remote.fetchUsageReports();
-				expect(await remote.getUsageReport("anthropic", credential)).toEqual(report);
-			} finally {
-				remote.close();
-			}
+			await store.getUsageReport("anthropic", credential);
+			await store.fetchUsageReports();
+			expect(await store.getUsageReport("anthropic", credential)).toEqual(usage);
 		},
 	);
 
 	test("broker block snapshots invalidate cached usage before the next fetchUsageReports", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const blockedUntilMs = now + 60_000;
-		const credentialEntry = {
-			id: 7,
-			provider: "anthropic" as const,
-			credential: {
-				type: "oauth" as const,
-				access: "remote-access",
-				refresh: REMOTE_REFRESH_SENTINEL,
-				expires: now + 120_000,
-				accountId: "remote-account",
-				email: "remote@example.com",
-			},
-			identityKey: "email:remote@example.com",
-			rotatesInMs: null,
-		};
-		const initialSnapshot: SnapshotResponse = {
-			generation: 1,
-			generatedAt: now,
-			serverNowMs: now,
-			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-			credentials: [credentialEntry],
-		};
-		const blockedSnapshot: SnapshotResponse = {
-			...initialSnapshot,
-			generation: 2,
-			generatedAt: now + 1,
-			serverNowMs: now + 1,
-			credentials: [
-				{
-					...credentialEntry,
-					blocks: [{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs }],
-				},
-			],
-		};
-		const healthyReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 10, limit: 100, usedFraction: 0.1, unit: "percent" },
-					status: "ok",
-				},
-			],
-			metadata: { accountId: "remote-account", email: "remote@example.com", brokerFetch: "before-block" },
-		};
-		const blockedReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now + 1,
-			limits: [
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 100, limit: 100, usedFraction: 1, unit: "percent" },
-					status: "exhausted",
-				},
-			],
-			metadata: { accountId: "remote-account", email: "remote@example.com", brokerFetch: "after-block" },
-		};
-		const fetchUsageSpy = vi
-			.spyOn(brokerClient, "fetchUsage")
-			.mockResolvedValueOnce({ generatedAt: now, reports: [healthyReport] })
-			.mockResolvedValueOnce({ generatedAt: now + 1, reports: [blockedReport] });
-		const backgroundSnapshotFetch = Promise.withResolvers<FetchSnapshotResult>();
-		vi.spyOn(brokerClient, "fetchSnapshot")
-			.mockReturnValueOnce(backgroundSnapshotFetch.promise)
-			.mockResolvedValueOnce({
-				status: 200,
-				generation: blockedSnapshot.generation,
-				snapshot: blockedSnapshot,
-			});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot,
+		const client = offlineClient();
+		const blockedUntilMs = Date.now() + 60_000;
+		const identity = { accountId: "remote-account", email: "remote@example.com" };
+		const row = entry(7, oauth(identity));
+		const blocked = snapshot(
+			[{ ...row, blocks: [{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs }] }],
+			2,
+		);
+		vi.spyOn(client, "fetchSnapshot")
+			.mockReturnValueOnce(parkedSnapshotFetch())
+			.mockResolvedValueOnce({ status: 200, generation: 2, snapshot: blocked });
+		const { store, fetchUsage } = offlineStore({ client, initialSnapshot: snapshot([row]) });
+		const fable = (used: number, brokerFetch: string) => ({
+			generatedAt: Date.now(),
+			reports: [report("anthropic", { ...identity, brokerFetch }, [limit("anthropic:7d:fable", used)])],
 		});
-		try {
-			const first = await remoteStore.fetchUsageReports();
-			expect(fetchUsageSpy).toHaveBeenCalledTimes(1);
-			expect(first).not.toBeNull();
-			expect(first?.[0]?.metadata?.brokerFetch).toBe("before-block");
-			expect(requireLimit(first![0]!, "anthropic:7d:fable").status).toBe("ok");
+		fetchUsage.mockResolvedValueOnce(fable(10, "before-block")).mockResolvedValueOnce(fable(100, "after-block"));
+		const summarize = (reports: UsageReport[] | null) =>
+			reports?.map(r => [r.metadata?.brokerFetch, requireLimit(r, "anthropic:7d:fable").status]);
 
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(blockedUntilMs);
-
-			const second = await remoteStore.fetchUsageReports();
-			expect(fetchUsageSpy).toHaveBeenCalledTimes(2);
-			expect(second).not.toBeNull();
-			expect(second?.[0]?.metadata?.brokerFetch).toBe("after-block");
-			const afterBlockLimit = requireLimit(second![0]!, "anthropic:7d:fable");
-			expect(afterBlockLimit.status).toBe("exhausted");
-			expect(afterBlockLimit.amount.usedFraction).toBe(1);
-		} finally {
-			remoteStore.close();
-		}
+		expect(summarize(await store.fetchUsageReports())).toEqual([["before-block", "ok"]]);
+		await store.refreshSnapshot();
+		expect(store.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(blockedUntilMs);
+		expect(summarize(await store.fetchUsageReports())).toEqual([["after-block", "exhausted"]]);
+		expect(fetchUsage).toHaveBeenCalledTimes(2);
 	});
 
 	test.each([undefined, "anthropic"])("usage failure keeps the 15s cache TTL (%s)", async provider => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: {
-				generation: 0,
-				generatedAt: 0,
-				serverNowMs: 0,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
+		const { store, fetchUsage } = offlineStore();
+		fetchUsage.mockRejectedValue(new Error("broker offline"));
+		const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
 
-		const fetchSpy = vi.spyOn(brokerClient, "fetchUsage").mockRejectedValue(new Error("broker offline"));
-
-		const nowSpy = vi.spyOn(Date, "now");
-		nowSpy.mockReturnValue(1_000_000);
-
-		// First sequential failure caches null.
-		const first = await remoteStore.fetchUsageReports(undefined, provider);
-		expect(first).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-		// Second call within 15s TTL is served from the cached null — no new fetch.
+		expect(await store.fetchUsageReports(undefined, provider)).toBeNull();
+		// Within the TTL the cached null serves fetchUsageReports and getUsageReport alike.
 		nowSpy.mockReturnValue(1_000_000 + 14_999);
-		const second = await remoteStore.fetchUsageReports(undefined, provider);
-		expect(second).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(await store.fetchUsageReports(undefined, provider)).toBeNull();
+		expect(await store.getUsageReport("anthropic", oauth({ email: "a@example.com" }))).toBeNull();
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
 
-		// getUsageReport shares the same negative cache.
-		const cred = {
-			type: "oauth" as const,
-			access: "ax",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: Date.now() + 60_000,
-			email: "a@example.com",
-		};
-		const perCred = await remoteStore.getUsageReport("anthropic", cred);
-		expect(perCred).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-		// After the documented 15s TTL expires, the client retries once and hits the broker again.
 		nowSpy.mockReturnValue(1_000_000 + 15_000 + 1);
-		const retried = await remoteStore.fetchUsageReports(undefined, provider);
-		expect(retried).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(2);
-
-		remoteStore.close();
+		expect(await store.fetchUsageReports(undefined, provider)).toBeNull();
+		expect(fetchUsage).toHaveBeenCalledTimes(2);
 	});
 
 	test("snapshot wire schema accepts entries with and without credential blocks", () => {
-		const futureBlock = Date.now() + 60_000;
-		const validated = snapshotResponseSchema({
-			generation: 1,
-			generatedAt: Date.now(),
-			serverNowMs: Date.now(),
-			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-			credentials: [
-				{
-					id: 1,
-					provider: "anthropic",
-					credential: {
-						type: "oauth",
-						access: "access-without-blocks",
-						refresh: REMOTE_REFRESH_SENTINEL,
-						expires: futureBlock,
-						accountId: "account-without-blocks",
-						email: "without-blocks@example.com",
-					},
-					identityKey: "email:without-blocks@example.com",
-					rotatesInMs: null,
-				},
-				{
-					id: 2,
-					provider: "anthropic",
-					credential: {
-						type: "oauth",
-						access: "access-with-blocks",
-						refresh: REMOTE_REFRESH_SENTINEL,
-						expires: futureBlock,
-						accountId: "account-with-blocks",
-						email: "with-blocks@example.com",
-					},
-					identityKey: "email:with-blocks@example.com",
-					rotatesInMs: null,
-					blocks: [{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs: futureBlock }],
-				},
-			],
-		});
-
-		expect(validated).not.toBeInstanceOf(type.errors);
-		if (validated instanceof type.errors) throw new Error("expected valid snapshot");
-		expect(validated.credentials[0]!.blocks).toBeUndefined();
-		expect(validated.credentials[1]!.blocks).toEqual([
-			{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs: futureBlock },
-		]);
+		const blocks = [
+			{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs: Date.now() + 60_000 },
+		];
+		const validated = snapshotResponseSchema(
+			snapshot([
+				entry(1, oauth({ accountId: "account-1", email: "without-blocks@example.com" })),
+				entry(2, oauth({ accountId: "account-2", email: "with-blocks@example.com" }), { blocks }),
+			]),
+		);
+		if (validated instanceof type.errors) throw new Error(validated.summary);
+		expect(validated.credentials.map(credential => credential.blocks)).toEqual([undefined, blocks]);
 	});
 
 	test("getUsageReport routes each org-scoped credential to its own org's report", async () => {
-		// Two subscriptions (orgs) on one account email: the broker aggregate
-		// carries both pools. Matching by shared email/account would hand the
-		// healthy Max credential the exhausted Team report (and vice versa).
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const makeCredential = (id: number, orgId?: string) => ({
-			type: "oauth" as const,
-			access: `remote-access-${id}`,
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "account-shared",
-			email: "shared@example.com",
-			orgId,
-		});
-		const makeOrgReport = (orgId: string, usedFraction: number, status: "ok" | "exhausted"): UsageReport => ({
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:5h",
-					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", windowId: "5h" },
-					window: { id: "5h", label: "5 Hour" },
-					amount: { used: usedFraction * 100, limit: 100, usedFraction, unit: "percent" },
-					status,
-				},
+		// Two subscriptions (orgs) on one account email: matching by shared
+		// email/account would hand the healthy Max credential the exhausted Team report.
+		const shared = { accountId: "account-shared", email: "shared@example.com" };
+		const cred = (id: number, orgId?: string) => oauth({ ...shared, access: `remote-access-${id}`, orgId });
+		const orgEntry = (id: number, orgId: string) =>
+			entry(id, cred(id, orgId), { identityKey: `email:shared@example.com|org:${orgId}` });
+		const { store } = offlineStore({
+			reports: [
+				report("anthropic", { ...shared, orgId: "org-team" }, [limit("anthropic:5h", 100)]),
+				report("anthropic", { ...shared, orgId: "org-max" }, [limit("anthropic:5h", 10)]),
 			],
-			metadata: { email: "shared@example.com", accountId: "account-shared", orgId },
+			initialSnapshot: snapshot([orgEntry(1, "org-team"), orgEntry(2, "org-max")]),
 		});
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({
-			generatedAt: now,
-			reports: [makeOrgReport("org-team", 1, "exhausted"), makeOrgReport("org-max", 0.1, "ok")],
-		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "anthropic",
-						credential: makeCredential(1, "org-team"),
-						identityKey: "email:shared@example.com|org:org-team",
-						rotatesInMs: null,
-					},
-					{
-						id: 2,
-						provider: "anthropic",
-						credential: makeCredential(2, "org-max"),
-						identityKey: "email:shared@example.com|org:org-max",
-						rotatesInMs: null,
-					},
-				],
-			},
-		});
-		try {
-			const teamReport = await remoteStore.getUsageReport("anthropic", makeCredential(1, "org-team"));
-			expect(teamReport?.metadata?.orgId).toBe("org-team");
-			expect(requireLimit(teamReport!, "anthropic:5h").status).toBe("exhausted");
-
-			const maxReport = await remoteStore.getUsageReport("anthropic", makeCredential(2, "org-max"));
-			expect(maxReport?.metadata?.orgId).toBe("org-max");
-			expect(requireLimit(maxReport!, "anthropic:5h").status).toBe("ok");
-
-			// An org-less (legacy) credential must not receive an org-attributed
-			// sibling's pool via the shared email/account — "no usage data" is
-			// the correct answer.
-			const legacyReport = await remoteStore.getUsageReport("anthropic", makeCredential(3));
-			expect(legacyReport).toBeNull();
-		} finally {
-			remoteStore.close();
+		for (const [id, orgId, status] of [
+			[1, "org-team", "exhausted"],
+			[2, "org-max", "ok"],
+		] as const) {
+			const result = await store.getUsageReport("anthropic", cred(id, orgId));
+			expect(result?.metadata?.orgId).toBe(orgId);
+			expect(requireLimit(result!, "anthropic:5h").status).toBe(status);
 		}
+		// An org-less (legacy) credential must not receive an org-attributed sibling's pool.
+		expect(await store.getUsageReport("anthropic", cred(3))).toBeNull();
+		// Nor may an org-scoped credential receive an org-less report.
+		const legacy = offlineStore({ reports: [report("anthropic", shared, [limit("anthropic:5h", 100)])] }).store;
+		expect(await legacy.getUsageReport("anthropic", cred(4, "org-team"))).toBeNull();
 	});
 
 	test("getUsageReport gates same-org siblings on the member's email when their account ID is shared", async () => {
-		// Two Team members share the org and account ids but draw on per-user
-		// pools: Bob must never receive Alice's report just because the shared
-		// workspace identifiers match first.
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const makeMemberCredential = (name: string, orgId?: string) => ({
-			type: "oauth" as const,
-			access: `remote-access-${name}`,
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			...(name === "org-only" ? {} : { accountId: "account-shared", email: `${name}@example.com` }),
-			orgId,
-		});
-		const makeMemberReport = (
-			name: string,
-			orgId: string,
-			usedFraction: number,
-			status: "ok" | "exhausted",
-		): UsageReport => ({
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:5h",
-					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", windowId: "5h" },
-					window: { id: "5h", label: "5 Hour" },
-					amount: { used: usedFraction * 100, limit: 100, usedFraction, unit: "percent" },
-					status,
-				},
-			],
-			metadata: { email: `${name}@example.com`, accountId: "account-shared", orgId },
-		});
-		// Bob's report deliberately precedes Alice's so a first-same-org match
-		// would hand his pool to Alice; org-duo holds only Dave's report.
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({
-			generatedAt: now,
+		// Two Team members share org and account ids but draw on per-user pools.
+		const member = (name: string, orgId: string) =>
+			oauth({ access: `remote-access-${name}`, accountId: "account-shared", email: `${name}@example.com`, orgId });
+		const orgOnly = (orgId: string) => oauth({ access: "remote-access-org-only", orgId });
+		const memberReport = (name: string, orgId: string, used: number) =>
+			report("anthropic", { email: `${name}@example.com`, accountId: "account-shared", orgId }, [
+				limit("anthropic:5h", used),
+			]);
+		// Bob's report precedes Alice's so a first-same-org match would hand his
+		// pool to Alice; org-duo holds only Dave's report.
+		const { store } = offlineStore({
 			reports: [
-				makeMemberReport("bob", "org-team", 0.1, "ok"),
-				makeMemberReport("alice", "org-team", 1, "exhausted"),
-				makeMemberReport("dave", "org-duo", 0.5, "ok"),
+				memberReport("bob", "org-team", 10),
+				memberReport("alice", "org-team", 100),
+				memberReport("dave", "org-duo", 50),
 			],
 		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
-		try {
-			// Each member routes to their OWN pool inside the shared org.
-			const aliceReport = await remoteStore.getUsageReport("anthropic", makeMemberCredential("alice", "org-team"));
-			expect(aliceReport?.metadata?.email).toBe("alice@example.com");
-			expect(requireLimit(aliceReport!, "anthropic:5h").status).toBe("exhausted");
-			const bobReport = await remoteStore.getUsageReport("anthropic", makeMemberCredential("bob", "org-team"));
-			expect(bobReport?.metadata?.email).toBe("bob@example.com");
-			expect(requireLimit(bobReport!, "anthropic:5h").status).toBe("ok");
-
-			// Erin's own report is missing: the lone same-org sibling report
-			// (Dave's) must not stand in for hers — "no usage data" is correct.
-			expect(await remoteStore.getUsageReport("anthropic", makeMemberCredential("erin", "org-duo"))).toBeNull();
-
-			// An org-only credential (no base identifiers) still matches on the
-			// org alone, but only when the same-org report is unambiguous.
-			const duoReport = await remoteStore.getUsageReport("anthropic", makeMemberCredential("org-only", "org-duo"));
-			expect(duoReport?.metadata?.email).toBe("dave@example.com");
-			expect(await remoteStore.getUsageReport("anthropic", makeMemberCredential("org-only", "org-team"))).toBeNull();
-
-			// Header-ingest overlays partition per member too: Alice's ingest
-			// must merge into HER aggregate row, not Bob's earlier same-org row.
-			const overlay: UsageReport = {
-				provider: "anthropic",
-				fetchedAt: now,
-				limits: [
-					{
-						id: "anthropic:5h",
-						label: "Claude 5 Hour",
-						scope: { provider: "anthropic", windowId: "5h" },
-						window: { id: "5h", label: "5 Hour" },
-						amount: { used: 90, limit: 100, usedFraction: 0.9, unit: "percent" },
-						status: "ok",
-					},
-				],
-				metadata: { email: "alice@example.com", accountId: "account-shared", orgId: "org-team" },
-			};
-			expect(remoteStore.ingestUsageReport("anthropic", makeMemberCredential("alice", "org-team"), overlay)).toBe(
-				true,
-			);
-			const merged = await remoteStore.fetchUsageReports();
-			const mergedAlice = merged?.find(report => report.metadata?.email === "alice@example.com");
-			const mergedBob = merged?.find(report => report.metadata?.email === "bob@example.com");
-			expect(requireLimit(mergedAlice!, "anthropic:5h").amount.used).toBe(90);
-			expect(requireLimit(mergedBob!, "anthropic:5h").amount.used).toBe(10);
-			const bobAfterIngest = await remoteStore.getUsageReport("anthropic", makeMemberCredential("bob", "org-team"));
-			expect(requireLimit(bobAfterIngest!, "anthropic:5h").amount.used).toBe(10);
-		} finally {
-			remoteStore.close();
-		}
-	});
-
-	test("getUsageReport never hands an org-less aggregate to an org-scoped credential", async () => {
-		// Presence mismatch is a non-match in BOTH directions: when every
-		// surviving report is org-less (e.g. a legacy sibling row supplied the
-		// sole report because the scoped row's own fetch failed), the scoped
-		// credential must get "no usage data" — not the legacy row's pool.
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const orgLessReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:5h",
-					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", windowId: "5h" },
-					window: { id: "5h", label: "5 Hour" },
-					amount: { used: 100, limit: 100, usedFraction: 1, unit: "percent" },
-					status: "exhausted",
-				},
-			],
-			metadata: { email: "shared@example.com", accountId: "account-shared" },
+		const usedFor = async (credential: OAuthCredential) => {
+			const result = await store.getUsageReport("anthropic", credential);
+			return result && [result.metadata?.email, requireLimit(result, "anthropic:5h").amount.used];
 		};
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({ generatedAt: now, reports: [orgLessReport] });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
-		try {
-			const scoped = await remoteStore.getUsageReport("anthropic", {
-				type: "oauth",
-				access: "remote-access-scoped",
-				refresh: REMOTE_REFRESH_SENTINEL,
-				expires: now + 120_000,
-				accountId: "account-shared",
-				email: "shared@example.com",
-				orgId: "org-team",
-			});
-			expect(scoped).toBeNull();
-		} finally {
-			remoteStore.close();
-		}
+		expect(await usedFor(member("alice", "org-team"))).toEqual(["alice@example.com", 100]);
+		expect(await usedFor(member("bob", "org-team"))).toEqual(["bob@example.com", 10]);
+		// The lone same-org sibling report (Dave's) must not stand in for Erin's missing one.
+		expect(await usedFor(member("erin", "org-duo"))).toBeNull();
+		// Org-only credentials match on the org alone, but only when unambiguous.
+		expect(await usedFor(orgOnly("org-duo"))).toEqual(["dave@example.com", 50]);
+		expect(await usedFor(orgOnly("org-team"))).toBeNull();
+
+		// Header-ingest overlays partition per member: Alice's merges into HER row.
+		const overlay = memberReport("alice", "org-team", 90);
+		expect(store.ingestUsageReport("anthropic", member("alice", "org-team"), overlay)).toBe(true);
+		const merged = await store.fetchUsageReports();
+		const usedByEmail = (email: string) =>
+			requireLimit(
+				merged!.find(r => r.metadata?.email === email)!,
+				"anthropic:5h",
+			).amount.used;
+		expect([usedByEmail("alice@example.com"), usedByEmail("bob@example.com")]).toEqual([90, 10]);
+		expect(await usedFor(member("bob", "org-team"))).toEqual(["bob@example.com", 10]);
 	});
 
 	test("does not trust a lone org-less candidate from a mixed aggregate without its base identity", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const orgReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [],
-			metadata: { email: "alice@example.com", accountId: "account-alice", orgId: "org-team" },
-		};
-		const legacyReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [],
-			metadata: { email: "carol@example.com", accountId: "account-carol" },
-		};
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({
-			generatedAt: now,
-			reports: [orgReport, legacyReport],
+		const { store } = offlineStore({
+			reports: [
+				report("anthropic", { email: "alice@example.com", accountId: "account-alice", orgId: "org-team" }),
+				report("anthropic", { email: "carol@example.com", accountId: "account-carol" }),
+			],
 		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
-		const bobCredential = {
-			type: "oauth" as const,
-			access: "remote-access-bob",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "account-bob",
-			email: "bob@example.com",
-		};
-		const bobOverlay: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [],
-			metadata: { email: "bob@example.com", accountId: "account-bob" },
-		};
-		try {
-			expect(await remoteStore.getUsageReport("anthropic", bobCredential)).toBeNull();
-			expect(remoteStore.ingestUsageReport("anthropic", bobCredential, bobOverlay)).toBe(true);
-			expect(await remoteStore.fetchUsageReports()).toHaveLength(3);
-		} finally {
-			remoteStore.close();
-		}
+		const bobIdentity = { email: "bob@example.com", accountId: "account-bob" };
+		const bob = oauth({ access: "remote-access-bob", ...bobIdentity });
+		expect(await store.getUsageReport("anthropic", bob)).toBeNull();
+		expect(store.ingestUsageReport("anthropic", bob, report("anthropic", bobIdentity))).toBe(true);
+		expect(await store.fetchUsageReports()).toHaveLength(3);
 	});
 
 	test("hands a provider's lone usage report only to a credential its identity cannot contradict", async () => {
-		// Bob's fetch succeeded and Alice's failed, so the aggregate holds one
-		// Antigravity report. The shared project must not give Alice Bob's
-		// exhausted pool, and her header overlay must not land on his row.
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
+		// Bob's fetch succeeded and Alice's failed: the shared project must not give
+		// Alice Bob's exhausted pool, and her header overlay must not land on his row.
 		const projectId = "shared-project";
-		const weeklyLimit = (usedFraction: number): UsageLimit => ({
-			id: "google-antigravity:weekly",
-			label: "Weekly",
-			scope: { provider: "google-antigravity", projectId, windowId: "weekly" },
-			window: { id: "weekly", label: "Weekly" },
-			amount: { usedFraction, unit: "percent" },
-			status: usedFraction >= 1 ? "exhausted" : "ok",
-		});
-		const bobReport: UsageReport = {
-			provider: "google-antigravity",
-			fetchedAt: now,
-			limits: [weeklyLimit(1)],
-			metadata: { email: "bob@example.com", projectId },
-		};
+		const weekly = (used: number) => limit("google-vertex:weekly", used, { scope: { projectId } });
 		// Lone reports stay usable when they share no identity field with the
 		// credential, or match one Gemini copied verbatim into a limit scope.
-		const cursorReport: UsageReport = {
-			provider: "cursor",
-			fetchedAt: now,
-			limits: [],
-			metadata: { email: "carol@example.com" },
-		};
-		const geminiReport: UsageReport = {
-			provider: "google-gemini-cli",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "google-gemini-cli:pro",
-					label: "Pro",
-					scope: { provider: "google-gemini-cli", accountId: " account-dave " },
-					amount: { usedFraction: 0.2, unit: "percent" },
-				},
+		const { store } = offlineStore({
+			reports: [
+				report("google-vertex", { email: "bob@example.com", projectId }, [weekly(100)]),
+				report("cursor", { email: "carol@example.com" }),
+				report("zai", { currentTierId: "standard-tier" }, [
+					limit("zai:pro", 20, { scope: { accountId: " account-dave " } }),
+				]),
 			],
-			metadata: { currentTierId: "standard-tier" },
-		};
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({
-			generatedAt: now,
-			reports: [bobReport, cursorReport, geminiReport],
 		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
-		const credential = (identity: { email?: string; accountId?: string; projectId?: string }) => ({
-			type: "oauth" as const,
-			access: `remote-access-${identity.email ?? "anonymous"}`,
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			...identity,
-		});
+		const credential = (identity: { email?: string; accountId?: string; projectId?: string }) =>
+			oauth({ access: `remote-access-${identity.email ?? "anonymous"}`, ...identity });
 		const alice = credential({ email: "alice@example.com", projectId });
-		try {
-			expect(await remoteStore.getUsageReport("google-antigravity", alice)).toBeNull();
-			const bob = await remoteStore.getUsageReport(
-				"google-antigravity",
-				credential({ email: "bob@example.com", projectId }),
-			);
-			expect(bob?.metadata?.email).toBe("bob@example.com");
-			const cursor = await remoteStore.getUsageReport("cursor", credential({}));
-			expect(cursor?.metadata?.email).toBe("carol@example.com");
-			for (const dave of [
-				{ email: "dave@example.com" },
-				{ email: "dave@example.com", accountId: " account-dave " },
-			]) {
-				const gemini = await remoteStore.getUsageReport("google-gemini-cli", credential(dave));
-				expect(gemini?.metadata?.currentTierId).toBe("standard-tier");
-			}
-
-			const aliceOverlay: UsageReport = {
-				provider: "google-antigravity",
-				fetchedAt: now,
-				limits: [weeklyLimit(0.1)],
-				metadata: { email: "alice@example.com", projectId },
-			};
-			expect(remoteStore.ingestUsageReport("google-antigravity", alice, aliceOverlay)).toBe(true);
-			const antigravityRows = (await remoteStore.fetchUsageReports())
-				?.filter(report => report.provider === "google-antigravity")
-				.map(report => [report.metadata?.email, requireLimit(report, "google-antigravity:weekly").status])
-				.toSorted();
-			expect(antigravityRows).toEqual([
-				["alice@example.com", "ok"],
-				["bob@example.com", "exhausted"],
-			]);
-		} finally {
-			remoteStore.close();
+		expect(await store.getUsageReport("google-vertex", alice)).toBeNull();
+		const bob = await store.getUsageReport("google-vertex", credential({ email: "bob@example.com", projectId }));
+		expect(bob?.metadata?.email).toBe("bob@example.com");
+		expect((await store.getUsageReport("cursor", credential({})))?.metadata?.email).toBe("carol@example.com");
+		for (const dave of [{ email: "dave@example.com" }, { email: "dave@example.com", accountId: " account-dave " }]) {
+			const gemini = await store.getUsageReport("zai", credential(dave));
+			expect(gemini?.metadata?.currentTierId).toBe("standard-tier");
 		}
+
+		const aliceOverlay = report("google-vertex", { email: "alice@example.com", projectId }, [weekly(10)]);
+		expect(store.ingestUsageReport("google-vertex", alice, aliceOverlay)).toBe(true);
+		const sharedProjectRows = (await store.fetchUsageReports())
+			?.filter(r => r.provider === "google-vertex")
+			.map(r => [r.metadata?.email, requireLimit(r, "google-vertex:weekly").status])
+			.toSorted();
+		expect(sharedProjectRows).toEqual([
+			["alice@example.com", "ok"],
+			["bob@example.com", "exhausted"],
+		]);
 	});
 
 	test("applies block upserts before broker acknowledgement and retains them when persistence is rejected", async () => {
 		const futureBlock = Date.now() + 60_000;
 		const laterBlock = futureBlock + 60_000;
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const fetchSnapshotPending = Promise.withResolvers<FetchSnapshotResult>();
-		vi.spyOn(brokerClient, "fetchSnapshot").mockReturnValue(fetchSnapshotPending.promise);
+		const client = offlineClient();
+		vi.spyOn(client, "fetchSnapshot").mockReturnValue(parkedSnapshotFetch());
 		const upsertPending = Promise.withResolvers<CredentialBlockResponse>();
-		vi.spyOn(brokerClient, "upsertCredentialBlock").mockReturnValue(upsertPending.promise);
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: Date.now(),
-				serverNowMs: Date.now(),
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 7,
-						provider: "anthropic",
-						credential: {
-							type: "oauth",
-							access: "remote-access",
-							refresh: REMOTE_REFRESH_SENTINEL,
-							expires: futureBlock,
-							accountId: "remote-account",
-							email: "remote@example.com",
-						},
-						identityKey: "email:remote@example.com",
-						rotatesInMs: null,
-						blocks: [
-							{ providerKey: "anthropic:oauth", blockScope: "tier:fable", blockedUntilMs: futureBlock },
-							{ providerKey: "anthropic:oauth", blockScope: "shared", blockedUntilMs: futureBlock },
-						],
-					},
-				],
-			},
+		vi.spyOn(client, "upsertCredentialBlock").mockReturnValue(upsertPending.promise);
+		const blocks = ["tier:fable", "shared"].map(blockScope => ({
+			providerKey: "anthropic:oauth",
+			blockScope,
+			blockedUntilMs: futureBlock,
+		}));
+		const { store } = offlineStore({ client, initialSnapshot: snapshot([entry(7, oauth(), { blocks })]) });
+		expect(store.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(futureBlock);
+
+		store.upsertCredentialBlock({
+			credentialId: 7,
+			providerKey: "anthropic:oauth",
+			blockScope: "tier:fable",
+			blockedUntilMs: laterBlock,
 		});
-		try {
-			expect(remoteStore.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(futureBlock);
-
-			remoteStore.upsertCredentialBlock({
-				credentialId: 7,
-				providerKey: "anthropic:oauth",
-				blockScope: "tier:fable",
-				blockedUntilMs: laterBlock,
-			});
-
-			expect(remoteStore.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(laterBlock);
-			expect(remoteStore.getCredentialBlock(7, "anthropic:oauth", "shared")).toBe(futureBlock);
-			upsertPending.reject(new Error("500 persistent credential block store unavailable"));
-			await upsertPending.promise.catch(() => {});
-			await Promise.resolve();
-			expect(remoteStore.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(laterBlock);
-		} finally {
-			remoteStore.close();
-		}
+		expect(store.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(laterBlock);
+		expect(store.getCredentialBlock(7, "anthropic:oauth", "shared")).toBe(futureBlock);
+		upsertPending.reject(new Error("500 persistent credential block store unavailable"));
+		await upsertPending.promise.catch(() => {});
+		await Promise.resolve();
+		expect(store.getCredentialBlock(7, "anthropic:oauth", "tier:fable")).toBe(laterBlock);
 	});
+
 	test("keeps an unacknowledged block across broker snapshots until the broker reports it", async () => {
 		const blockedUntilMs = Date.now() + 60_000;
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const entry = {
-			id: 7,
-			provider: "anthropic",
-			credential: {
-				type: "oauth" as const,
-				access: "remote-access",
-				refresh: REMOTE_REFRESH_SENTINEL,
-				expires: blockedUntilMs,
-				accountId: "remote-account",
-				email: "remote@example.com",
-			},
-			identityKey: "email:remote@example.com",
-			rotatesInMs: null,
-		};
+		const client = offlineClient();
+		const row = entry(7, oauth());
 		const block = { providerKey: "anthropic:oauth", blockScope: "", blockedUntilMs, updatedAtMs: Date.now() };
-		let incoming: SnapshotResponse = {
-			generation: 1,
-			generatedAt: Date.now(),
-			serverNowMs: Date.now(),
-			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-			credentials: [entry],
-		};
-		// The constructor's background long-poll parks like a broker with nothing
-		// newer; answering it immediately would spin the sync loop until it idles.
-		const backgroundSnapshotFetch = Promise.withResolvers<FetchSnapshotResult>();
-		vi.spyOn(brokerClient, "fetchSnapshot")
-			.mockReturnValueOnce(backgroundSnapshotFetch.promise)
-			.mockImplementation(async () => ({
-				status: 200,
-				generation: incoming.generation,
-				snapshot: incoming,
-			}));
-		vi.spyOn(brokerClient, "upsertCredentialBlock").mockRejectedValue(new Error("broker write unavailable"));
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			initialSnapshot: incoming,
-		});
-		try {
-			remoteStore.upsertCredentialBlock({ credentialId: 7, ...block });
-			await new Promise<void>(resolve => setImmediate(resolve));
-			// The failed write never reached the broker, whose snapshot lacks the row.
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(7, block.providerKey, "")).toBe(blockedUntilMs);
+		let incoming = snapshot([row]);
+		vi.spyOn(client, "fetchSnapshot")
+			.mockReturnValueOnce(parkedSnapshotFetch())
+			.mockImplementation(async () => ({ status: 200, generation: incoming.generation, snapshot: incoming }));
+		vi.spyOn(client, "upsertCredentialBlock").mockRejectedValue(new Error("broker write unavailable"));
+		const { store } = offlineStore({ client, initialSnapshot: incoming });
 
-			// Once the broker reports the row it is authoritative, including a later
-			// deletion by a sibling that redeemed a reset.
-			incoming = { ...incoming, generation: 2, credentials: [{ ...entry, blocks: [block] }] };
-			await remoteStore.refreshSnapshot();
-			incoming = { ...incoming, generation: 3, credentials: [entry] };
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(7, block.providerKey, "")).toBeUndefined();
-		} finally {
-			remoteStore.close();
-		}
+		store.upsertCredentialBlock({ credentialId: 7, ...block });
+		await new Promise<void>(resolve => setImmediate(resolve));
+		// The failed write never reached the broker, whose snapshot lacks the row.
+		await store.refreshSnapshot();
+		expect(store.getCredentialBlock(7, block.providerKey, "")).toBe(blockedUntilMs);
+
+		// Once the broker reports the row it is authoritative, including a later
+		// deletion by a sibling that redeemed a reset.
+		incoming = snapshot([{ ...row, blocks: [block] }], 2);
+		await store.refreshSnapshot();
+		incoming = snapshot([row], 3);
+		await store.refreshSnapshot();
+		expect(store.getCredentialBlock(7, block.providerKey, "")).toBeUndefined();
 	});
+
 	test("retains the legacy Codex shared block from an older broker snapshot", () => {
 		const blockedUntilMs = Date.now() + 60_000;
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" }),
-			streamSnapshots: false,
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: Date.now(),
-				serverNowMs: Date.now(),
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 7,
-						provider: "openai-codex",
-						credential: {
-							type: "oauth",
-							access: "remote-codex-access",
-							refresh: REMOTE_REFRESH_SENTINEL,
-							expires: blockedUntilMs,
-							accountId: "remote-codex-account",
-							email: "remote-codex@example.com",
-						},
-						identityKey: "email:remote-codex@example.com",
-						rotatesInMs: null,
-						blocks: [
-							{
-								providerKey: "openai-codex:oauth",
-								blockScope: "shared",
-								blockedUntilMs,
-							},
-						],
-					},
-				],
-			},
+		const blocks = [{ providerKey: "openai-codex:oauth", blockScope: "shared", blockedUntilMs }];
+		const { store } = offlineStore({
+			initialSnapshot: snapshot([
+				entry(7, oauth({ email: "codex@example.com" }), { provider: "openai-codex", blocks }),
+			]),
 		});
-		try {
-			expect(remoteStore.getCredentialBlock(7, "openai-codex:oauth", "shared")).toBe(blockedUntilMs);
-		} finally {
-			remoteStore.close();
-		}
+		expect(store.getCredentialBlock(7, "openai-codex:oauth", "shared")).toBe(blockedUntilMs);
 	});
 
 	test("ingestUsageReport overlays only the matching Anthropic report and getUsageReport returns the overlaid Fable row", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: {
-				generation: 0,
-				generatedAt: 0,
-				serverNowMs: 0,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
+		const identityA = { accountId: "account-a", email: "a@example.com" };
+		const identityB = { accountId: "account-b", email: "b@example.com" };
+		const { store, fetchUsage } = offlineStore({
+			reports: [
+				report("anthropic", identityA, [
+					limit("anthropic:5h", 42, { scope: { shared: true } }),
+					limit("anthropic:7d", 84, { scope: { shared: true } }),
+					limit("anthropic:7d:fable", 11),
+					limit("anthropic:7d:opus", 12),
+				]),
+				report("anthropic", identityB, [limit("anthropic:7d:fable", 13)]),
+			],
 		});
-		const now = Date.now();
+		const credA = oauth({ access: "ax", ...identityA });
+		const credB = oauth({ access: "bx", ...identityB });
+		const overlay = report("anthropic", { ...identityA, headersUpdatedAt: 1_780_000_000_000 }, [
+			limit("anthropic:7d:fable", 61, {
+				window: { resetsAt: 1_780_617_600_000 },
+				amount: { remainingFraction: 0.39 },
+			}),
+		]);
+		expect(store.ingestUsageReport("anthropic", credA, overlay)).toBe(true);
 
-		const reportForA: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now - 20_000,
-			limits: [
-				{
-					id: "anthropic:5h",
-					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", windowId: "5h", shared: true },
-					window: { id: "5h", label: "5 Hour" },
-					amount: { used: 42, limit: 100, usedFraction: 0.42, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d",
-					label: "Claude 7 Day",
-					scope: { provider: "anthropic", windowId: "7d", shared: true },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 84, limit: 100, usedFraction: 0.84, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 11, limit: 100, usedFraction: 0.11, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d:opus",
-					label: "Claude 7 Day (Opus)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "opus" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 12, limit: 100, usedFraction: 0.12, unit: "percent" },
-					status: "ok",
-				},
-			],
-			metadata: { accountId: "account-a", email: "a@example.com" },
-		};
-		const reportForB: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now - 10_000,
-			limits: [
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 13, limit: 100, usedFraction: 0.13, unit: "percent" },
-					status: "ok",
-				},
-			],
-			metadata: { accountId: "account-b", email: "b@example.com" },
-		};
-		const fetchSpy = vi
-			.spyOn(brokerClient, "fetchUsage")
-			.mockResolvedValue({ generatedAt: now, reports: [reportForA, reportForB] });
-
-		const credA = {
-			type: "oauth" as const,
-			access: "ax",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 60_000,
-			accountId: "account-a",
-			email: "a@example.com",
-		};
-		const credB = { ...credA, access: "bx", accountId: "account-b", email: "b@example.com" };
-		const overlay: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day", resetsAt: 1_780_617_600_000 },
-					amount: {
-						used: 61,
-						limit: 100,
-						usedFraction: 0.61,
-						remainingFraction: 0.39,
-						unit: "percent",
-					},
-					status: "ok",
-				},
-			],
-			metadata: { accountId: "account-a", email: "a@example.com", headersUpdatedAt: 1_780_000_000_000 },
-		};
-
-		expect(remoteStore.ingestUsageReport("anthropic", credA, overlay)).toBe(true);
-
-		const reports = await remoteStore.fetchUsageReports();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(reports).not.toBeNull();
-		const reportA = reports?.find(report => report.metadata?.accountId === "account-a");
-		const reportB = reports?.find(report => report.metadata?.accountId === "account-b");
+		const reports = await store.fetchUsageReports();
+		const reportA = reports?.find(r => r.metadata?.accountId === "account-a");
+		const reportB = reports?.find(r => r.metadata?.accountId === "account-b");
 		if (!reportA || !reportB) throw new Error("expected anthropic reports for both broker accounts");
-
-		expect(reportA.metadata?.email).toBe("a@example.com");
-		expect(reportA.metadata?.headersUpdatedAt).toBe(1_780_000_000_000);
-		expect(reportA.limits.filter(limit => limit.id === "anthropic:7d:fable")).toHaveLength(1);
-		expect(requireLimit(reportA, "anthropic:5h").amount.used).toBe(42);
-		expect(requireLimit(reportA, "anthropic:7d").amount.used).toBe(84);
-		expect(requireLimit(reportA, "anthropic:7d:opus").amount.used).toBe(12);
-		const overlaidFable = requireLimit(reportA, "anthropic:7d:fable");
-		expect(overlaidFable.amount.used).toBe(61);
-		expect(overlaidFable.amount.usedFraction).toBeCloseTo(0.61);
-		expect(overlaidFable.window?.resetsAt).toBe(1_780_617_600_000);
-
-		expect(reportB.metadata?.email).toBe("b@example.com");
+		expect(reportA.metadata).toMatchObject({ email: "a@example.com", headersUpdatedAt: 1_780_000_000_000 });
+		expect(reportA.limits.map(l => [l.id, l.amount.used])).toEqual(
+			expect.arrayContaining([
+				["anthropic:5h", 42],
+				["anthropic:7d", 84],
+				["anthropic:7d:opus", 12],
+				["anthropic:7d:fable", 61],
+			]),
+		);
+		expect(reportA.limits.filter(l => l.id === "anthropic:7d:fable")).toHaveLength(1);
+		expect(requireLimit(reportA, "anthropic:7d:fable").window?.resetsAt).toBe(1_780_617_600_000);
 		expect(reportB.metadata?.headersUpdatedAt).toBeUndefined();
 		expect(requireLimit(reportB, "anthropic:7d:fable").amount.used).toBe(13);
 
-		const perCredA = await remoteStore.getUsageReport("anthropic", credA);
-		const perCredB = await remoteStore.getUsageReport("anthropic", credB);
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(perCredA).not.toBeNull();
-		expect(perCredB).not.toBeNull();
-		expect(requireLimit(perCredA!, "anthropic:7d:fable").amount.used).toBe(61);
-		expect(requireLimit(perCredB!, "anthropic:7d:fable").amount.used).toBe(13);
-
-		remoteStore.close();
+		expect(requireLimit((await store.getUsageReport("anthropic", credA))!, "anthropic:7d:fable").amount.used).toBe(
+			61,
+		);
+		expect(requireLimit((await store.getUsageReport("anthropic", credB))!, "anthropic:7d:fable").amount.used).toBe(
+			13,
+		);
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
 	});
 
 	test("fetchUsageReports keeps a broker failure null even when a client overlay exists", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: {
-				generation: 0,
-				generatedAt: 0,
-				serverNowMs: 0,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [],
-			},
-		});
-		const fetchSpy = vi.spyOn(brokerClient, "fetchUsage").mockRejectedValue(new Error("broker offline"));
-		const now = Date.now();
-		const cred = {
-			type: "oauth" as const,
-			access: "ax",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 60_000,
-			accountId: "account-a",
-			email: "a@example.com",
-		};
-		const overlay: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 61, limit: 100, usedFraction: 0.61, remainingFraction: 0.39, unit: "percent" },
-					status: "ok",
+		const { store, fetchUsage } = offlineStore();
+		fetchUsage.mockRejectedValue(new Error("broker offline"));
+		const identity = { accountId: "account-a", email: "a@example.com" };
+		const cred = oauth({ access: "ax", ...identity });
+		const overlay = report("anthropic", { ...identity, headersUpdatedAt: 1_780_000_000_000 }, [
+			limit("anthropic:7d:fable", 61),
+		]);
+		expect(store.ingestUsageReport("anthropic", cred, overlay)).toBe(true);
+
+		expect(await store.fetchUsageReports()).toBeNull();
+		expect(requireLimit((await store.getUsageReport("anthropic", cred))!, "anthropic:7d:fable").amount.used).toBe(61);
+		expect(await store.fetchUsageReports()).toBeNull();
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
+	});
+
+	/** Remote store that never syncs in the background, so broker-side rotations stay unseen. */
+	async function unsyncedBrokerStore(client = brokerClient()) {
+		const { store } = await brokerStore({ client, streamSnapshots: false, backgroundIdleMs: 0 });
+		const [row] = store.listAuthCredentials("anthropic");
+		if (!row) throw new Error("expected mirrored credential");
+		const expectedData = serializeCredential("anthropic", row.credential)!.data;
+		const disableIfMatches = vi.spyOn(client, "disableCredentialIfMatches");
+		const disable = vi.spyOn(client, "disableCredential");
+		const refreshSnapshot = vi.spyOn(store, "refreshSnapshot");
+		return { store, id: row.id, expectedData, disableIfMatches, disable, refreshSnapshot };
+	}
+
+	test.each([
+		["after the broker reloaded it", true],
+		["underneath the broker's cached row", false],
+	] as const)("the broker refuses to disable a row a peer rotated %s", async (_, reloadBroker) => {
+		const { store, id, expectedData, disableIfMatches, disable, refreshSnapshot } = await unsyncedBrokerStore();
+		const [row] = serverStore.listAuthCredentials("anthropic");
+		if (row?.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		const rotated = { ...row.credential, access: "server-access-rotated", expires: Date.now() + 3_600_000 };
+		serverStore.updateAuthCredential(row.id, rotated);
+		if (reloadBroker) await serverStorage.credentials.reload();
+
+		// The client never saw the rotation, so its snapshot check passes.
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("mismatch");
+		await refreshSnapshot.mock.results[0]!.value;
+
+		expect(disable).not.toHaveBeenCalled();
+		expect(serverStore.listAuthCredentials("anthropic").map(entry => entry.credential)).toEqual([
+			expect.objectContaining({ access: "server-access-rotated" }),
+		]);
+		expect(store.listAuthCredentials("anthropic").map(entry => entry.credential)).toEqual([
+			expect.objectContaining({ access: "server-access-rotated", refresh: REMOTE_REFRESH_SENTINEL }),
+		]);
+	});
+
+	test("the broker disables a row still matching the client's snapshot", async () => {
+		const { store, id, expectedData, disableIfMatches, disable, refreshSnapshot } = await unsyncedBrokerStore();
+
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("disabled");
+
+		expect(disable).not.toHaveBeenCalled();
+		expect(refreshSnapshot).not.toHaveBeenCalled();
+		expect(serverStore.listAuthCredentials("anthropic")).toEqual([]);
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
+	});
+
+	test("a broker without disable-if-matches falls back to the unconditional disable", async () => {
+		const client = new AuthBrokerClient({
+			url: handle.url,
+			token,
+			fetchImpl: Object.assign(
+				(input: string | URL | Request, init?: RequestInit) => {
+					const { pathname } = new URL(input instanceof Request ? input.url : input);
+					if (!pathname.endsWith("/disable-if-matches")) return fetch(input, init);
+					return Promise.resolve(Response.json({ error: `No route: POST ${pathname}` }, { status: 404 }));
 				},
-			],
-			metadata: { accountId: "account-a", email: "a@example.com", headersUpdatedAt: 1_780_000_000_000 },
-		};
+				{ preconnect: fetch.preconnect },
+			),
+		});
+		const { store, id, expectedData, disableIfMatches, disable } = await unsyncedBrokerStore(client);
 
-		expect(remoteStore.ingestUsageReport("anthropic", cred, overlay)).toBe(true);
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("disabled");
 
-		const first = await remoteStore.fetchUsageReports();
-		expect(first).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		const perCred = await remoteStore.getUsageReport("anthropic", cred);
-		expect(perCred).not.toBeNull();
-		expect(requireLimit(perCred!, "anthropic:7d:fable").amount.used).toBe(61);
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-		const second = await remoteStore.fetchUsageReports();
-		expect(second).toBeNull();
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-		remoteStore.close();
+		expect(disable).toHaveBeenCalledWith(id, "refresh failed", undefined);
+		expect(serverStore.listAuthCredentials("anthropic")).toEqual([]);
 	});
 
 	test("client AuthStorage.set forwards api_key login to the broker (replace semantics)", async () => {
-		// Pre-existing api_key for the same provider on the server side — a fresh
-		// login should disable it and replace it with the new key.
-		await serverStore!.saveApiKey("kagi", "old-key");
-		await serverStorage!.credentials.reload();
+		// A fresh login disables the pre-existing server-side key and replaces it.
+		await serverStore.saveApiKey("kagi", "old-key");
+		await serverStorage.credentials.reload();
+		const { storage } = await brokerStorage();
 
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
+		await storage.credentials.set("kagi", { type: "api_key", key: "new-key" });
 
-		await clientStorage.credentials.set("kagi", { type: "api_key", key: "new-key" });
-
-		// Server is the source of truth — only the new key should be active.
-		const activeOnServer = serverStore!.listAuthCredentials("kagi");
-		expect(activeOnServer).toHaveLength(1);
-		expect(activeOnServer[0].credential).toEqual({ type: "api_key", key: "new-key" });
-
-		// Client reflects the new key through the broker's `POST /v1/credential`
-		// response without waiting for the long-poll snapshot tick.
-		expect(clientStorage.credentials.get("kagi")).toEqual({ type: "api_key", key: "new-key" });
-		clientStorage.close();
+		expect(serverStore.listAuthCredentials("kagi").map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "new-key" },
+		]);
+		// The client reflects the POST /v1/credential response without waiting for a snapshot tick.
+		expect(storage.credentials.get("kagi")).toEqual({ type: "api_key", key: "new-key" });
 	});
-	test("snapshot with a login-sourced api_key passes client wire validation", async () => {
-		// Regression: keys stored via the /login flow carry `source: "login"`.
-		// exportSnapshot() forwards them verbatim; the client wire schema used
-		// to reject the field ("credentials[0].credential.source must be removed").
-		await serverStorage!.credentials.set("custom-host", { type: "api_key", key: "sk-custom", source: "login" });
 
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const result = await brokerClient.fetchSnapshot();
+	test("snapshot with a login-sourced api_key passes client wire validation", async () => {
+		// Regression: keys stored via /login carry `source: "login"`, which the client wire schema used to reject.
+		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "sk-custom", source: "login" });
+		const result = await brokerClient().fetchSnapshot();
 		if (result.status !== 200) throw new Error("expected snapshot");
 		const entry = result.snapshot.credentials.find(candidate => candidate.provider === "custom-host");
 		expect(entry?.credential).toEqual({ type: "api_key", key: "sk-custom", source: "login" });
 	});
 
 	test("client credentials.remove disables every broker-side credential for the provider (logout)", async () => {
-		await serverStore!.saveApiKey("kagi", "k1");
-		await serverStore!.saveOAuth("kagi", {
-			access: "oauth-access",
-			refresh: "oauth-refresh",
-			expires: Date.now() + 120_000,
-			accountId: "acct-kagi",
-			email: "user@example.com",
-		});
-		await serverStorage!.credentials.reload();
+		await serverStore.saveApiKey("kagi", "k1");
+		await serverStore.saveOAuth("kagi", serverOAuth("oauth-access", { accountId: "acct-kagi" }));
+		await serverStorage.credentials.reload();
+		const { storage } = await brokerStorage();
 
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
+		await storage.credentials.remove("kagi");
 
-		await clientStorage.credentials.remove("kagi");
-
-		expect(serverStore!.listAuthCredentials("kagi")).toEqual([]);
-		expect(clientStorage.credentials.get("kagi")).toBeUndefined();
-		clientStorage.close();
+		expect(serverStore.listAuthCredentials("kagi")).toEqual([]);
+		expect(storage.credentials.get("kagi")).toBeUndefined();
 	});
 
 	test.each(["", "tier:fable"])("scoped block deletion removes only the exact broker row (%s)", async blockScope => {
-		const credential = serverStore!.listAuthCredentials("anthropic")[0];
-		if (!credential) throw new Error("expected credential");
+		const credentialId = serverStore.listAuthCredentials("anthropic")[0]!.id;
 		const providerKey = "anthropic:oauth";
 		const scopes = ["", "tier:fable", "model-account-policy:claude-test"];
+		const kept = scopes.filter(scope => scope !== blockScope);
 		const blockedUntilMs = Date.now() + 60_000;
 		for (const scope of scopes) {
-			serverStorage!.blocks.upsert({
-				credentialId: credential.id,
-				providerKey,
-				blockScope: scope,
-				blockedUntilMs,
-			});
+			serverStorage.blocks.upsert({ credentialId, providerKey, blockScope: scope, blockedUntilMs });
 		}
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initial.snapshot,
-			streamSnapshots: false,
-		});
+		const { client, store } = await brokerStore({ streamSnapshots: false });
 		const propagated = Promise.withResolvers<void>();
-		const removeBlock = brokerClient.deleteCredentialBlock.bind(brokerClient);
-		vi.spyOn(brokerClient, "deleteCredentialBlock").mockImplementation(async (...args) => {
+		const removeBlock = client.deleteCredentialBlock.bind(client);
+		vi.spyOn(client, "deleteCredentialBlock").mockImplementation(async (...args) => {
 			try {
 				return await removeBlock(...args);
 			} finally {
 				propagated.resolve();
 			}
 		});
-		try {
-			remoteStore.deleteCredentialBlock(credential.id, providerKey, blockScope);
-			expect(remoteStore.getCredentialBlock(credential.id, providerKey, blockScope)).toBeUndefined();
-			for (const scope of scopes.filter(scope => scope !== blockScope)) {
-				expect(remoteStore.getCredentialBlock(credential.id, providerKey, scope)).toBe(blockedUntilMs);
-			}
-			await propagated.promise;
-			expect(serverStore!.getCredentialBlock(credential.id, providerKey, blockScope)).toBeUndefined();
-			for (const scope of scopes.filter(scope => scope !== blockScope)) {
-				expect(serverStore!.getCredentialBlock(credential.id, providerKey, scope)).toBe(blockedUntilMs);
-			}
+		const expectServerKeeps = () => {
+			for (const scope of kept)
+				expect(serverStore.getCredentialBlock(credentialId, providerKey, scope)).toBe(blockedUntilMs);
+		};
 
-			const observer = new AuthBrokerClient({ url: handle!.url, token });
-			const updated = await observer.fetchSnapshot();
-			if (updated.status !== 200) throw new Error("expected snapshot");
-			expect(
-				updated.snapshot.credentials
-					.find(entry => entry.id === credential.id)
-					?.blocks?.map(block => block.blockScope)
-					.sort(),
-			).toEqual(scopes.filter(scope => scope !== blockScope).sort());
+		store.deleteCredentialBlock(credentialId, providerKey, blockScope);
+		expect(store.getCredentialBlock(credentialId, providerKey, blockScope)).toBeUndefined();
+		for (const scope of kept) expect(store.getCredentialBlock(credentialId, providerKey, scope)).toBe(blockedUntilMs);
+		await propagated.promise;
+		expect(serverStore.getCredentialBlock(credentialId, providerKey, blockScope)).toBeUndefined();
+		expectServerKeeps();
 
-			const malformed = await fetch(`${handle!.url}/v1/credential/${credential.id}/block`, {
-				method: "DELETE",
-				headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-				body: JSON.stringify({ providerKey }),
-			});
-			expect(malformed.status).toBe(400);
-			for (const scope of scopes.filter(scope => scope !== blockScope)) {
-				expect(serverStore!.getCredentialBlock(credential.id, providerKey, scope)).toBe(blockedUntilMs);
-			}
-		} finally {
-			remoteStore.close();
-		}
+		const updated = await brokerClient().fetchSnapshot();
+		if (updated.status !== 200) throw new Error("expected snapshot");
+		const remaining = updated.snapshot.credentials.find(e => e.id === credentialId)?.blocks?.map(b => b.blockScope);
+		expect(remaining?.sort()).toEqual(kept.toSorted());
+
+		const malformed = await fetch(`${handle.url}/v1/credential/${credentialId}/block`, {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+			body: JSON.stringify({ providerKey }),
+		});
+		expect(malformed.status).toBe(400);
+		expectServerKeeps();
 	});
 
 	test("scoped deletion masks racing old snapshots without hiding newer blocks or failed deletes", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const entry = initial.snapshot.credentials[0];
-		if (!entry) throw new Error("expected credential");
 		const now = Date.now();
-		const globalBlock = {
-			providerKey: "anthropic:oauth",
-			blockScope: "",
-			blockedUntilMs: now + 60_000,
-			updatedAtMs: now,
-		};
+		const key = "anthropic:oauth";
+		const globalBlock = { providerKey: key, blockScope: "", blockedUntilMs: now + 60_000, updatedAtMs: now };
 		const scopedBlock = { ...globalBlock, blockScope: "tier:fable" };
-		let incoming: SnapshotResponse = {
-			...initial.snapshot,
-			credentials: [{ ...entry, blocks: [globalBlock, scopedBlock] }],
-		};
-		const backgroundSnapshot = Promise.withResolvers<FetchSnapshotResult>();
-		vi.spyOn(brokerClient, "fetchSnapshot")
-			.mockReturnValueOnce(backgroundSnapshot.promise)
-			.mockImplementation(async () => ({
-				status: 200,
-				generation: incoming.generation,
-				snapshot: incoming,
-			}));
+		const row = entry(1, oauth());
+		let incoming = snapshot([{ ...row, blocks: [globalBlock, scopedBlock] }]);
+		const client = offlineClient();
+		vi.spyOn(client, "fetchSnapshot")
+			.mockReturnValueOnce(parkedSnapshotFetch())
+			.mockImplementation(async () => ({ status: 200, generation: incoming.generation, snapshot: incoming }));
 		const deletion = Promise.withResolvers<CredentialBlockResponse>();
-		const deleteSpy = vi.spyOn(brokerClient, "deleteCredentialBlock").mockReturnValue(deletion.promise);
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: incoming,
-			streamSnapshots: false,
-		});
+		const deleteSpy = vi.spyOn(client, "deleteCredentialBlock").mockReturnValue(deletion.promise);
+		const { store } = offlineStore({ client, initialSnapshot: incoming });
+		const blockOf = (scope: string) => store.getCredentialBlock(1, key, scope);
 		try {
-			remoteStore.deleteCredentialBlock(entry.id, globalBlock.providerKey, "");
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "")).toBeUndefined();
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "tier:fable")).toBe(
-				globalBlock.blockedUntilMs,
-			);
+			store.deleteCredentialBlock(1, key, "");
+			await store.refreshSnapshot();
+			expect([blockOf(""), blockOf("tier:fable")]).toEqual([undefined, globalBlock.blockedUntilMs]);
 
 			deletion.resolve({ ok: true });
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "")).toBeUndefined();
+			await store.refreshSnapshot();
+			expect(blockOf("")).toBeUndefined();
 
-			incoming = {
-				...incoming,
-				generation: incoming.generation + 1,
-				credentials: [{ ...entry, blocks: [{ ...globalBlock, updatedAtMs: now + 1 }, scopedBlock] }],
-			};
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "")).toBe(globalBlock.blockedUntilMs);
+			incoming = snapshot([{ ...row, blocks: [{ ...globalBlock, updatedAtMs: now + 1 }, scopedBlock] }], 2);
+			await store.refreshSnapshot();
+			expect(blockOf("")).toBe(globalBlock.blockedUntilMs);
 
 			deleteSpy.mockRejectedValueOnce(new Error("broker write unavailable"));
-			remoteStore.deleteCredentialBlock(entry.id, globalBlock.providerKey, "");
+			store.deleteCredentialBlock(1, key, "");
 			await new Promise<void>(resolve => setImmediate(resolve));
-			await remoteStore.refreshSnapshot();
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "")).toBe(globalBlock.blockedUntilMs);
-			expect(remoteStore.getCredentialBlock(entry.id, globalBlock.providerKey, "tier:fable")).toBe(
-				globalBlock.blockedUntilMs,
-			);
+			await store.refreshSnapshot();
+			expect([blockOf(""), blockOf("tier:fable")]).toEqual([globalBlock.blockedUntilMs, globalBlock.blockedUntilMs]);
 		} finally {
 			deletion.resolve({ ok: true });
-			remoteStore.close();
 		}
 	});
 
 	test.each([undefined, "anthropic"])(
 		"invalidated broker usage flights serialize one fresh successor (%s)",
 		async provider => {
-			const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-			const initialSnapshot = await brokerClient.fetchSnapshot();
-			if (initialSnapshot.status !== 200) throw new Error("expected snapshot");
 			const release = Promise.withResolvers<void>();
 			const started = Promise.withResolvers<void>();
-			const stale: UsageReport = {
-				provider: "anthropic",
-				fetchedAt: 1,
-				limits: [],
-				metadata: { accountId: "account-1" },
-			};
-			const fresh: UsageReport = { ...stale, fetchedAt: 2 };
+			const stale = { ...report("anthropic", { accountId: "account-1" }), fetchedAt: 1 };
+			const fresh = { ...stale, fetchedAt: 2 };
 			let calls = 0;
 			let active = 0;
 			let peak = 0;
-			vi.spyOn(brokerClient, "fetchUsage").mockImplementation(async () => {
+			const { client, store, fetchUsage } = offlineStore();
+			fetchUsage.mockImplementation(async () => {
 				calls += 1;
 				active += 1;
 				peak = Math.max(peak, active);
@@ -1649,299 +951,138 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 					active -= 1;
 				}
 			});
-			vi.spyOn(brokerClient, "notifyUsageStale").mockResolvedValue({ ok: true });
-			const remoteStore = new RemoteAuthCredentialStore({
-				client: brokerClient,
-				initialSnapshot: initialSnapshot.snapshot,
-				streamSnapshots: false,
-			});
-			try {
-				const initial = remoteStore.fetchUsageReports(undefined, provider);
-				await started.promise;
-				await remoteStore.invalidateUsageCache();
-				const refreshed = remoteStore.fetchUsageReports(undefined, provider);
-				await remoteStore.invalidateUsageCache();
-				const peer = remoteStore.fetchUsageReports(undefined, provider);
-				release.resolve();
-				expect(await Promise.all([initial, refreshed, peer])).toEqual([[fresh], [fresh], [fresh]]);
-				expect(calls).toBe(2);
-				expect(peak).toBe(1);
-			} finally {
-				release.resolve();
-				remoteStore.close();
-			}
+			vi.spyOn(client, "notifyUsageStale").mockResolvedValue({ ok: true });
+
+			const initial = store.fetchUsageReports(undefined, provider);
+			await started.promise;
+			await store.invalidateUsageCache();
+			const refreshed = store.fetchUsageReports(undefined, provider);
+			await store.invalidateUsageCache();
+			const peer = store.fetchUsageReports(undefined, provider);
+			release.resolve();
+			expect(await Promise.all([initial, refreshed, peer])).toEqual([[fresh], [fresh], [fresh]]);
+			expect(calls).toBe(2);
+			expect(peak).toBe(1);
 		},
 	);
 
 	test("broker connection failure cooldown survives repeated usage invalidations", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initial = await brokerClient.fetchSnapshot();
-		if (initial.status !== 200) throw new Error("expected snapshot");
-		const fetchSpy = vi.spyOn(brokerClient, "fetchUsage").mockRejectedValue(new Error("broker unavailable"));
-		vi.spyOn(brokerClient, "notifyUsageStale").mockResolvedValue({ ok: true });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initial.snapshot,
-			streamSnapshots: false,
-		});
-		try {
-			expect(await remoteStore.fetchUsageReports()).toBeNull();
-			await remoteStore.invalidateUsageCache();
-			expect(await remoteStore.fetchUsageReports()).toBeNull();
-			await remoteStore.invalidateUsageCache();
-			expect(await remoteStore.fetchUsageReports()).toBeNull();
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		} finally {
-			remoteStore.close();
+		const { client, store, fetchUsage } = offlineStore();
+		fetchUsage.mockRejectedValue(new Error("broker unavailable"));
+		vi.spyOn(client, "notifyUsageStale").mockResolvedValue({ ok: true });
+		expect(await store.fetchUsageReports()).toBeNull();
+		for (let i = 0; i < 2; i++) {
+			await store.invalidateUsageCache();
+			expect(await store.fetchUsageReports()).toBeNull();
 		}
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
 	});
 
 	test("remote store cache invalidation notifies broker to invalidate server-side cache", async () => {
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
-
-		const serverInvalidateSpy = vi.spyOn(serverStorage!.usage, "invalidate");
-
-		await remoteStore.invalidateUsageCache();
-
+		const { store } = await brokerStore();
+		const serverInvalidateSpy = vi.spyOn(serverStorage.usage, "invalidate");
+		await store.invalidateUsageCache();
 		expect(serverInvalidateSpy).toHaveBeenCalled();
-		clientStorage.close();
 	});
 
-	test("broker invalidation drops server-side last-good usage reports", async () => {
-		const credential = serverStore!.listAuthCredentials("anthropic")[0];
-		if (credential?.credential.type !== "oauth") throw new Error("expected OAuth credential");
-		serverStore!.updateAuthCredential(credential.id, {
-			...credential.credential,
-			expires: Date.now() + 3_600_000,
-		});
-		await serverStorage!.credentials.reload();
+	test.each([undefined, "anthropic"])(
+		"broker invalidation (%s) drops last-good usage while other providers' invalidation keeps it",
+		async provider => {
+			await freshenServerCredential();
+			let calls = 0;
+			const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
+				calls += 1;
+				if (calls > 1) return null;
+				return report("anthropic", { accountId: "account-1", email: "a@example.com" }, [limit("anthropic:5h", 80)]);
+			});
+			const { storage } = await brokerStorage();
+			const providers = async () => (await storage.usage.reports())?.map(r => r.provider);
 
-		let calls = 0;
-		const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			if (calls > 1) return null;
-			return {
-				provider: "anthropic",
-				fetchedAt: Date.now(),
-				limits: [
-					{
-						id: "anthropic:5h",
-						label: "Claude 5 Hour",
-						scope: { provider: "anthropic", windowId: "5h" },
-						amount: { used: 80, limit: 100, unit: "percent" },
-						status: "ok",
-					},
-				],
-				metadata: { accountId: "account-1", email: "a@example.com" },
-			};
-		});
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
-		try {
-			expect(await clientStorage.usage.reports()).toHaveLength(1);
-			await clientStorage.usage.invalidate();
-			expect(await clientStorage.usage.reports()).toEqual([]);
-			expect(fetchSpy).toHaveBeenCalledTimes(2);
-		} finally {
-			clientStorage.close();
-		}
-	});
-
-	test("a client's single-provider usage refresh leaves the broker's other providers cached", async () => {
-		const credential = serverStore!.listAuthCredentials("anthropic")[0];
-		if (credential?.credential.type !== "oauth") throw new Error("expected OAuth credential");
-		serverStore!.updateAuthCredential(credential.id, {
-			...credential.credential,
-			expires: Date.now() + 3_600_000,
-		});
-		await serverStorage!.credentials.reload();
-
-		let calls = 0;
-		const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			if (calls > 1) return null;
-			return {
-				provider: "anthropic",
-				fetchedAt: Date.now(),
-				limits: [
-					{
-						id: "anthropic:5h",
-						label: "Claude 5 Hour",
-						scope: { provider: "anthropic", windowId: "5h" },
-						amount: { used: 80, limit: 100, unit: "percent" },
-						status: "ok",
-					},
-				],
-				metadata: { accountId: "account-1", email: "a@example.com" },
-			};
-		});
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
-		try {
-			expect(await clientStorage.usage.reports()).toHaveLength(1);
-			await clientStorage.usage.invalidate("openai-codex");
-			const reports = await clientStorage.usage.reports();
-			expect(reports?.map(report => report.provider)).toEqual(["anthropic"]);
+			expect(await providers()).toEqual(["anthropic"]);
+			await storage.usage.invalidate("openai-codex");
+			expect(await providers()).toEqual(["anthropic"]);
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-			await clientStorage.usage.invalidate("anthropic");
-			expect(await clientStorage.usage.reports()).toEqual([]);
+			await storage.usage.invalidate(provider);
+			expect(await storage.usage.reports()).toEqual([]);
 			expect(fetchSpy).toHaveBeenCalledTimes(2);
-		} finally {
-			clientStorage.close();
-		}
-	});
+		},
+	);
 
 	test("broker returns an upgraded plan through a delayed serialized Codex refresh", async () => {
 		const accountIds = ["account-free", "account-upgraded", "account-other"];
-		const refreshStarted = new Map<string, PromiseWithResolvers<void>>();
-		const refreshReleases = new Map<string, PromiseWithResolvers<void>>();
-		for (const accountId of accountIds) {
-			refreshStarted.set(accountId, Promise.withResolvers<void>());
-			refreshReleases.set(accountId, Promise.withResolvers<void>());
-		}
+		const gates = new Map(
+			accountIds.map(id => [id, { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }]),
+		);
 		const startedAccounts: string[] = [];
-		const usageProvider: UsageProvider = {
-			id: "openai-codex",
-			supports: params => params.provider === "openai-codex" && params.credential.type === "oauth",
-			async fetchUsage(params) {
-				const accountId = params.credential.accountId;
-				if (!accountId) return null;
-				const started = refreshStarted.get(accountId);
-				const release = refreshReleases.get(accountId);
-				if (!started || !release) throw new Error(`unexpected account ${accountId}`);
-				startedAccounts.push(accountId);
-				started.resolve();
-				await release.promise;
-				return {
-					provider: "openai-codex",
-					fetchedAt: Date.now(),
-					limits: [
-						{
-							id: "openai-codex:7d",
-							label: "7 days",
-							scope: { provider: "openai-codex", windowId: "7d" },
-							amount: { used: 0, limit: 100, unit: "percent" },
-							status: "ok",
-						},
-					],
-					metadata: {
-						accountId,
-						email: `${accountId.slice("account-".length)}@example.com`,
-						planType: accountId === "account-upgraded" ? "pro" : "free",
+		const emailOf = (accountId: string) => `${accountId.slice("account-".length)}@example.com`;
+		testUsageProviders = new Map([
+			[
+				"openai-codex",
+				{
+					id: "openai-codex",
+					supports: params => params.provider === "openai-codex" && params.credential.type === "oauth",
+					async fetchUsage(params) {
+						const accountId = params.credential.accountId;
+						if (!accountId) return null;
+						const gate = gates.get(accountId);
+						if (!gate) throw new Error(`unexpected account ${accountId}`);
+						startedAccounts.push(accountId);
+						gate.started.resolve();
+						await gate.release.promise;
+						return report(
+							"openai-codex",
+							{
+								accountId,
+								email: emailOf(accountId),
+								planType: accountId === "account-upgraded" ? "pro" : "free",
+							},
+							[limit("openai-codex:7d", 0)],
+						);
 					},
-				};
-			},
-		};
-		testUsageProviders = new Map([["openai-codex", usageProvider]]);
+				},
+			],
+		]);
 		for (const accountId of accountIds) {
-			await serverStore!.upsertAuthCredential("openai-codex", {
-				type: "oauth",
-				access: `access-${accountId}`,
-				refresh: `refresh-${accountId}`,
-				expires: Date.now() + 3_600_000,
-				accountId,
-				email: `${accountId.slice("account-".length)}@example.com`,
-			});
+			await serverStore.upsertAuthCredential(
+				"openai-codex",
+				serverOAuth(`access-${accountId}`, {
+					accountId,
+					email: emailOf(accountId),
+					expires: Date.now() + 3_600_000,
+				}),
+			);
 		}
-		await serverStorage!.credentials.reload();
-
-		const brokerClient = new AuthBrokerClient({ url: handle!.url, token, timeoutMs: 10_000 });
-		const initialResult = await brokerClient.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("expected snapshot");
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			initialSnapshot: initialResult.snapshot,
-		});
-		const clientStorage = new AuthStorage(remoteStore);
-		await clientStorage.credentials.reload();
+		await serverStorage.credentials.reload();
+		const { storage } = await brokerStorage({ client: brokerClient(10_000) });
 		try {
-			await clientStorage.usage.invalidate();
-			const refresh = clientStorage.usage.reports();
-			const freeStarted = refreshStarted.get("account-free");
-			const freeRelease = refreshReleases.get("account-free");
-			if (!freeStarted || !freeRelease) throw new Error("missing free-account refresh gates");
-			await freeStarted.promise;
-			expect(startedAccounts).toEqual(["account-free"]);
-			freeRelease.resolve();
-
-			const upgradedStarted = refreshStarted.get("account-upgraded");
-			const upgradedRelease = refreshReleases.get("account-upgraded");
-			if (!upgradedStarted || !upgradedRelease) throw new Error("missing upgraded-account refresh gates");
-			await upgradedStarted.promise;
-			expect(startedAccounts).toEqual(["account-free", "account-upgraded"]);
-			upgradedRelease.resolve();
-
-			const otherStarted = refreshStarted.get("account-other");
-			const otherRelease = refreshReleases.get("account-other");
-			if (!otherStarted || !otherRelease) throw new Error("missing other-account refresh gates");
-			await otherStarted.promise;
-			expect(startedAccounts).toEqual(["account-free", "account-upgraded", "account-other"]);
-			otherRelease.resolve();
-
+			await storage.usage.invalidate();
+			const refresh = storage.usage.reports();
+			for (const [index, accountId] of accountIds.entries()) {
+				const gate = gates.get(accountId)!;
+				await gate.started.promise;
+				expect(startedAccounts).toEqual(accountIds.slice(0, index + 1));
+				gate.release.resolve();
+			}
 			const reports = await refresh;
 			expect(reports).toHaveLength(3);
-			expect(reports?.find(report => report.metadata?.accountId === "account-upgraded")?.metadata?.planType).toBe(
-				"pro",
-			);
+			expect(reports?.find(r => r.metadata?.accountId === "account-upgraded")?.metadata?.planType).toBe("pro");
 		} finally {
-			for (const release of refreshReleases.values()) release.resolve();
-			clientStorage.close();
+			for (const gate of gates.values()) gate.release.resolve();
 		}
 	});
 
 	test.each([undefined, "openai-codex"])("sizes usage timeout before account-pool filtering (%s)", async provider => {
 		vi.useFakeTimers();
-		const now = Date.now();
-		const credentials: SnapshotResponse["credentials"] = [];
-		for (let index = 0; index < 6; index += 1) {
-			const accountId = `account-${index}`;
-			credentials.push({
-				id: index + 1,
-				provider: "openai-codex",
-				credential: {
-					type: "oauth",
-					access: `access-${index}`,
-					refresh: REMOTE_REFRESH_SENTINEL,
-					expires: now + 120_000,
-					accountId,
-					email: `${index}@example.com`,
+		const credentials = Array.from({ length: 6 }, (_, index) =>
+			entry(
+				index + 1,
+				oauth({ access: `access-${index}`, accountId: `account-${index}`, email: `${index}@example.com` }),
+				{
+					provider: "openai-codex",
 				},
-				identityKey: `email:${index}@example.com`,
-				rotatesInMs: null,
-			});
-		}
-		const visible = credentials[0];
-		if (!visible?.identityKey) throw new Error("expected visible account identity");
-		const initialSnapshot: SnapshotResponse = {
-			generation: 1,
-			generatedAt: now,
-			serverNowMs: now,
-			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-			credentials,
-		};
+			),
+		);
 		const response = Promise.withResolvers<Response>();
 		const snapshotResponse = Promise.withResolvers<Response>();
 		let usageSignal: AbortSignal | undefined;
@@ -1950,27 +1091,28 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 				const pathname = new URL(String(input)).pathname;
 				if (pathname === "/v1/snapshot") return snapshotResponse.promise;
 				if (pathname !== "/v1/usage") throw new Error(`unexpected path ${pathname}`);
-				const signal = init?.signal;
-				if (signal) usageSignal = signal;
+				if (init?.signal) usageSignal = init.signal;
 				return response.promise;
 			},
 			{ preconnect: fetch.preconnect },
 		);
-		const brokerClient = new AuthBrokerClient({
+		const client = new AuthBrokerClient({
 			url: "http://broker.invalid",
 			token: "unused",
 			timeoutMs: 10_000,
 			maxRetries: 0,
 			fetchImpl,
 		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			accountPool: new Map([["openai-codex", new Set([visible.identityKey])]]),
-			initialSnapshot,
-		});
+		const store = track(
+			new RemoteAuthCredentialStore({
+				client,
+				streamSnapshots: false,
+				accountPool: new Map([["openai-codex", new Set([credentials[0]!.identityKey!])]]),
+				initialSnapshot: snapshot(credentials),
+			}),
+		);
 		try {
-			const usage = remoteStore.fetchUsageReports(undefined, provider);
+			const usage = store.fetchUsageReports(undefined, provider);
 			await Promise.resolve();
 			const oneAccountBudget = AbortSignal.timeout(20_000);
 			vi.advanceTimersByTime(20_001);
@@ -1978,296 +1120,119 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			expect(oneAccountBudget.aborted).toBe(true);
 			expect(usageSignal?.aborted).toBe(false);
 
-			response.resolve(
-				Response.json({
-					generatedAt: Date.now(),
-					reports: [
-						{
-							provider: "openai-codex",
-							fetchedAt: Date.now(),
-							limits: [],
-							metadata: { accountId: "account-0", email: "0@example.com" },
-						},
-					],
-				}),
-			);
+			const usageReport = report("openai-codex", { accountId: "account-0", email: "0@example.com" });
+			response.resolve(Response.json({ generatedAt: Date.now(), reports: [usageReport] }));
 			expect(await usage).toHaveLength(1);
 		} finally {
-			remoteStore.close();
+			store.close();
 			snapshotResponse.resolve(new Response(null, { status: 304, headers: { ETag: '"1"' } }));
-			vi.useRealTimers();
 		}
 	});
+
 	test("account pool exposes only qualified usage reports for visible OAuth identities", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const makeCredential = (orgId: string) => ({
-			type: "oauth" as const,
-			access: `access-${orgId}`,
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "account-shared",
-			email: "shared@example.com",
-			orgId,
+		const shared = { accountId: "account-shared", email: "shared@example.com" };
+		const cred = (orgId: string) => oauth({ access: `access-${orgId}`, ...shared, orgId });
+		const identity = (orgId: string) => `email:shared@example.com|org:${orgId}`;
+		const { store } = offlineStore({
+			reports: [
+				report("anthropic", { ...shared, orgId: "org-team" }),
+				report("anthropic", { ...shared, orgId: "org-max" }),
+				report("anthropic"),
+			],
+			accountPool: new Map([["anthropic", new Set([identity("org-team")])]]),
+			initialSnapshot: snapshot(
+				["org-team", "org-max"].map((orgId, i) => entry(i + 1, cred(orgId), { identityKey: identity(orgId) })),
+			),
 		});
-		const reports: UsageReport[] = [
-			{
-				provider: "anthropic",
-				fetchedAt: now,
-				limits: [],
-				metadata: { accountId: "account-shared", email: "shared@example.com", orgId: "org-team" },
-			},
-			{
-				provider: "anthropic",
-				fetchedAt: now,
-				limits: [],
-				metadata: { accountId: "account-shared", email: "shared@example.com", orgId: "org-max" },
-			},
-			{ provider: "anthropic", fetchedAt: now, limits: [] },
-		];
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
-		const teamIdentity = "email:shared@example.com|org:org-team";
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			accountPool: new Map([["anthropic", new Set([teamIdentity])]]),
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "anthropic",
-						credential: makeCredential("org-team"),
-						identityKey: teamIdentity,
-						rotatesInMs: null,
-					},
-					{
-						id: 2,
-						provider: "anthropic",
-						credential: makeCredential("org-max"),
-						identityKey: "email:shared@example.com|org:org-max",
-						rotatesInMs: null,
-					},
-				],
-			},
-		});
-		try {
-			expect(remoteStore.snapshot.credentials.map(entry => entry.identityKey)).toEqual([teamIdentity]);
-			const visibleReports = await remoteStore.fetchUsageReports();
-			expect(visibleReports?.map(report => report.metadata?.orgId)).toEqual(["org-team"]);
-			expect(await remoteStore.getUsageReport("anthropic", makeCredential("org-max"))).toBeNull();
-		} finally {
-			remoteStore.close();
-		}
+		expect(store.snapshot.credentials.map(e => e.identityKey)).toEqual([identity("org-team")]);
+		expect((await store.fetchUsageReports())?.map(r => r.metadata?.orgId)).toEqual(["org-team"]);
+		expect(await store.getUsageReport("anthropic", cred("org-max"))).toBeNull();
 	});
 
 	test("account pool hides unattributable usage even with a visible API key", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const oauthCredential = {
-			type: "oauth" as const,
-			access: "oauth-access",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "oauth-account",
-			email: "oauth@example.com",
-		};
-		const reports: UsageReport[] = [
-			{
-				provider: "anthropic",
-				fetchedAt: now,
-				limits: [],
-				metadata: { accountId: "oauth-account", email: "oauth@example.com" },
-			},
-			{
-				provider: "anthropic",
-				fetchedAt: now,
-				limits: [],
-				metadata: { accountId: "api-key-account" },
-			},
-		];
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
-		const oauthIdentity = "email:oauth@example.com";
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			accountPool: new Map([["anthropic", new Set([oauthIdentity])]]),
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "anthropic",
-						credential: oauthCredential,
-						identityKey: oauthIdentity,
-						rotatesInMs: null,
-					},
-					{
-						id: 2,
-						provider: "anthropic",
-						credential: { type: "api_key", key: "visible-api-key" },
-						identityKey: null,
-						rotatesInMs: null,
-					},
-				],
-			},
+		const oauthReport = report("anthropic", { accountId: "oauth-account", email: "oauth@example.com" });
+		const { store } = offlineStore({
+			reports: [oauthReport, report("anthropic", { accountId: "api-key-account" })],
+			accountPool: new Map([["anthropic", new Set(["email:oauth@example.com"])]]),
+			initialSnapshot: snapshot([
+				entry(1, oauth({ accountId: "oauth-account", email: "oauth@example.com" })),
+				entry(2, { type: "api_key", key: "visible-api-key" }),
+			]),
 		});
-		try {
-			expect(await remoteStore.fetchUsageReports()).toEqual([reports[0]]);
-		} finally {
-			remoteStore.close();
-		}
+		expect(await store.fetchUsageReports()).toEqual([oauthReport]);
 	});
 
 	test("allow-list pool drops usage for unlisted providers and keeps fully allowed ones", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const reports: UsageReport[] = [
-			{ provider: "openai-codex", fetchedAt: now, limits: [], metadata: { accountId: "codex-account" } },
-			{ provider: "openrouter", fetchedAt: now, limits: [], metadata: {} },
-		];
-		vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
+		const openrouterReport = report("openrouter", {});
+		const { store } = offlineStore({
+			reports: [report("openai-codex", { accountId: "codex-account" }), openrouterReport],
 			accountPool: new Map([
 				["*", { accounts: new Set<string>(), apiKeys: false }],
 				["openrouter", {}],
 			]),
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "openai-codex",
-						credential: {
-							type: "oauth",
-							access: "codex-access",
-							refresh: REMOTE_REFRESH_SENTINEL,
-							expires: now + 120_000,
-							accountId: "codex-account",
-						},
-						identityKey: "account:codex-account",
-						rotatesInMs: null,
-					},
-					{
-						id: 2,
-						provider: "openrouter",
-						credential: { type: "api_key", key: "visible-api-key" },
-						identityKey: null,
-						rotatesInMs: null,
-					},
-				],
-			},
+			initialSnapshot: snapshot([
+				entry(1, oauth({ accountId: "codex-account" }), {
+					provider: "openai-codex",
+					identityKey: "account:codex-account",
+				}),
+				entry(2, { type: "api_key", key: "visible-api-key" }, { provider: "openrouter" }),
+			]),
 		});
-		try {
-			expect(remoteStore.listAuthCredentials().map(entry => entry.provider)).toEqual(["openrouter"]);
-			expect(await remoteStore.fetchUsageReports()).toEqual([reports[1]]);
-		} finally {
-			remoteStore.close();
-		}
+		expect(store.listAuthCredentials().map(e => e.provider)).toEqual(["openrouter"]);
+		expect(await store.fetchUsageReports()).toEqual([openrouterReport]);
 	});
 
 	test("usage report filter memoizes per (reports, snapshot) and invalidates when the snapshot changes", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const oauthCredential = {
-			type: "oauth" as const,
-			access: "oauth-access",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "oauth-account",
-			email: "oauth@example.com",
-		};
-		const matchingReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [],
-			metadata: { accountId: "oauth-account", email: "oauth@example.com" },
-		};
-		const strangerReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: now,
-			limits: [],
-			metadata: { accountId: "stranger-account", email: "stranger@example.com" },
-		};
-		const nonPooledReport: UsageReport = {
-			provider: "openai-codex",
-			fetchedAt: now,
-			limits: [],
-			metadata: { accountId: "codex-account" },
-		};
-		const reports: UsageReport[] = [matchingReport, strangerReport, nonPooledReport];
-		const fetchSpy = vi.spyOn(brokerClient, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
-		vi.spyOn(brokerClient, "disableCredential").mockResolvedValue({ ok: true });
-		const oauthIdentity = "email:oauth@example.com";
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			accountPool: new Map([["anthropic", new Set([oauthIdentity])]]),
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "anthropic",
-						credential: oauthCredential,
-						identityKey: oauthIdentity,
-						rotatesInMs: null,
-					},
-				],
-			},
+		const matching = report("anthropic", { accountId: "oauth-account", email: "oauth@example.com" });
+		const nonPooled = report("openai-codex", { accountId: "codex-account" });
+		const { client, store, fetchUsage } = offlineStore({
+			reports: [
+				matching,
+				report("anthropic", { accountId: "stranger-account", email: "stranger@example.com" }),
+				nonPooled,
+			],
+			accountPool: new Map([["anthropic", new Set(["email:oauth@example.com"])]]),
+			initialSnapshot: snapshot([entry(1, oauth({ accountId: "oauth-account", email: "oauth@example.com" }))]),
 		});
-		try {
-			// Semantics: matching oauth report kept, pooled report without a
-			// matching credential dropped, non-pooled provider passed through.
-			const first = await remoteStore.fetchUsageReports();
-			expect(first).toEqual([matchingReport, nonPooledReport]);
-			// Same cached reports array + same snapshot → memoized output, same identity.
-			const second = await remoteStore.fetchUsageReports();
-			expect(second).toBe(first!);
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-			// Snapshot replacement (credential removal) invalidates the memo: the
-			// previously matching report is no longer attributable and disappears.
-			await remoteStore.deleteAuthCredential(1, "test");
-			const third = await remoteStore.fetchUsageReports();
-			expect(third).not.toBe(first!);
-			expect(third).toEqual([nonPooledReport]);
-		} finally {
-			remoteStore.close();
-		}
+		vi.spyOn(client, "disableCredential").mockResolvedValue({ ok: true });
+		// Matching oauth report kept, unmatched pooled report dropped, non-pooled provider passed through.
+		const first = await store.fetchUsageReports();
+		expect(first).toEqual([matching, nonPooled]);
+		// Same cached reports + same snapshot → same memoized array.
+		expect(await store.fetchUsageReports()).toBe(first!);
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
+		// Removing the credential replaces the snapshot; the matching report is no longer attributable.
+		await store.deleteAuthCredential(1, "test");
+		const third = await store.fetchUsageReports();
+		expect(third).not.toBe(first!);
+		expect(third).toEqual([nonPooled]);
+	});
+
+	test("tryDisableAuthCredentialIfMatches leaves a rotated row and disables a matching one", () => {
+		const stale = oauth({ access: "stale-access", email: "a@example.com" });
+		const rotated = { ...stale, access: "rotated-access" };
+		const { client, store } = offlineStore({ initialSnapshot: snapshot([entry(1, rotated)]) });
+		const disable = vi.spyOn(client, "disableCredentialIfMatches").mockResolvedValue("disabled");
+		const expectedData = (credential: RemoteOAuthCredential) => serializeCredential("anthropic", credential)!.data;
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(stale), "refresh failed")).toBe(false);
+		expect(disable).not.toHaveBeenCalled();
+		expect(store.listAuthCredentials("anthropic").map(row => row.id)).toEqual([1]);
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(rotated), "refresh failed")).toBe(true);
+		expect(disable).toHaveBeenCalledWith(1, expectedData(rotated), "refresh failed");
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
 	});
 
 	test("rejects a refreshed credential whose identity leaves the account pool", async () => {
-		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
-		const now = Date.now();
-		const allowedCredential = {
-			type: "oauth" as const,
-			access: "allowed-access",
-			refresh: REMOTE_REFRESH_SENTINEL,
-			expires: now + 120_000,
-			accountId: "account-allowed",
-			email: "allowed@example.com",
-		};
-		const allowedIdentity = "email:allowed@example.com";
-		vi.spyOn(brokerClient, "refreshCredential").mockResolvedValue({
+		const allowed = oauth({ access: "allowed-access", accountId: "account-allowed", email: "allowed@example.com" });
+		const client = offlineClient();
+		vi.spyOn(client, "refreshCredential").mockResolvedValue({
 			entry: {
 				id: 1,
 				provider: "anthropic",
 				credential: {
-					...allowedCredential,
+					...allowed,
 					access: "excluded-access",
 					accountId: "account-excluded",
 					email: "excluded@example.com",
@@ -2275,33 +1240,14 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 				identityKey: "email:excluded@example.com",
 			},
 		});
-		const remoteStore = new RemoteAuthCredentialStore({
-			client: brokerClient,
-			streamSnapshots: false,
-			accountPool: new Map([["anthropic", new Set([allowedIdentity])]]),
-			initialSnapshot: {
-				generation: 1,
-				generatedAt: now,
-				serverNowMs: now,
-				refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
-				credentials: [
-					{
-						id: 1,
-						provider: "anthropic",
-						credential: allowedCredential,
-						identityKey: allowedIdentity,
-						rotatesInMs: null,
-					},
-				],
-			},
+		const { store } = offlineStore({
+			client,
+			accountPool: new Map([["anthropic", new Set(["email:allowed@example.com"])]]),
+			initialSnapshot: snapshot([entry(1, allowed)]),
 		});
-		try {
-			await expect(remoteStore.refreshOAuthCredential("anthropic", 1, allowedCredential)).rejects.toThrow(
-				"outside the configured account pool",
-			);
-			expect(remoteStore.snapshot.credentials).toEqual([]);
-		} finally {
-			remoteStore.close();
-		}
+		await expect(store.refreshOAuthCredential("anthropic", 1, allowed)).rejects.toThrow(
+			"outside the configured account pool",
+		);
+		expect(store.snapshot.credentials).toEqual([]);
 	});
 });

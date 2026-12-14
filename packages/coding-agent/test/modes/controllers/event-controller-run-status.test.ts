@@ -1,55 +1,53 @@
-/**
- * The run status `EventController` publishes (title separator + OSC 7501
- * record): what a settled turn leaves behind.
- */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+/** The run status `EventController` publishes (title separator + OSC 7501): the main session's run, what a settled turn leaves behind. */
+import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
+import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { AGENT_START, agentEnd, assistantMessage, sessionEvents, useControllerEnv } from "../../helpers/ucodingagen14";
 
-beforeAll(() => {
-	initTheme();
+useControllerEnv();
+beforeEach(() => {
+	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 });
 
-beforeEach(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-	vi.spyOn(TERMINAL, "sendNotification").mockImplementation(() => {});
-});
+const assistant = (stopReason: "stop" | "error" | "aborted", errorMessage?: string) =>
+	assistantMessage(undefined, { stopReason, errorMessage });
 
-afterEach(() => {
-	vi.restoreAllMocks();
-	resetSettingsForTest();
-});
-
-const AGENT_START = { type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>;
-
-function assistant(stopReason: "stop" | "error" | "aborted", errorMessage?: string): AssistantMessage {
+/** A controller subscribed to a main session whose events `emit` delivers; `runActive` is the session's open run. */
+function subscribedController(options: { focused?: boolean } = {}) {
+	const events = sessionEvents();
+	const state = { runActive: false };
+	const ctx = createInteractiveModeContext({
+		session: {
+			subscribe: events.subscribe,
+			subscribeRunState: events.subscribeRunState,
+			get isRunActive() {
+				return state.runActive;
+			},
+		},
+		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
+	});
+	const controller = new EventController(ctx);
+	controller.subscribeToAgent();
 	return {
-		role: "assistant",
-		content: [{ type: "text", text: "hello" }],
-		stopReason,
-		errorMessage,
-		usage: { inputTokens: 0, outputTokens: 0 },
-		timestamp: Date.now(),
-	} as unknown as AssistantMessage;
-}
-
-function agentEnd(messages: AssistantMessage[]): Extract<AgentSessionEvent, { type: "agent_end" }> {
-	return { type: "agent_end", messages } as Extract<AgentSessionEvent, { type: "agent_end" }>;
+		ctx,
+		state,
+		controller,
+		emit: events.emit,
+		emitRunState: events.emitRunState,
+		settled: () => controller.runSerialized(async () => {}),
+	};
 }
 
 describe("EventController run status at turn end", () => {
 	it.each([
 		["a finished turn leaves its result as done", [assistant("stop")], { state: "done" }],
 		[
-			"a failed turn reports error with the failure",
+			"a failed turn reports error",
 			[assistant("error", "429 overloaded")],
 			{ state: "error", msg: "429 overloaded" },
 		],
@@ -57,33 +55,106 @@ describe("EventController run status at turn end", () => {
 		["a turn without a reply goes back to idle", [], { state: "idle" }],
 	])("%s", async (_name, messages, expected) => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
-		const controller = new EventController(createInteractiveModeContext());
-
-		await controller.handleEvent(AGENT_START);
-		await controller.handleEvent(agentEnd(messages));
-
+		const { emit, settled } = subscribedController();
+		emit(AGENT_START);
+		emit(agentEnd(messages));
+		await settled();
 		expect(report).toHaveBeenLastCalledWith(expected);
 	});
 
 	it("reports idle, not error, for a failure an auto-retry is about to start over", async () => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
-		const controller = new EventController(createInteractiveModeContext());
-
-		await controller.handleEvent({
+		const { emit, settled } = subscribedController();
+		emit({
 			type: "auto_retry_start",
 			attempt: 1,
 			maxAttempts: 3,
 			delayMs: 100,
 			errorMessage: "overloaded",
-		} as Extract<AgentSessionEvent, { type: "auto_retry_start" }>);
-		await controller.handleEvent(agentEnd([assistant("error", "overloaded")]));
+		});
+		emit(agentEnd([assistant("error", "overloaded")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
 
+	it("does not report an ended run as done when the next run opened before its end was handled (#17307)", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { emit, state, settled } = subscribedController();
+		state.runActive = true;
+		emit(AGENT_START);
+		// The run closes and emits its end; queued input starts the next run right after.
+		state.runActive = false;
+		emit(agentEnd([assistant("stop")]));
+		state.runActive = true;
+		emit(AGENT_START);
+		await settled();
+		expect(report).not.toHaveBeenCalledWith({ state: "done" });
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+	});
+
+	it("goes idle when a transition abandons the run without an agent_end", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { emit, emitRunState, settled } = subscribedController();
+		emit(AGENT_START);
+		emitRunState("idle");
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("follows the main session while a focused subagent's runs start and end in the view", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, state, settled } = subscribedController({ focused: true });
+		// Focus swaps the view's subscription off main; the run-status one stays.
+		ctx.unsubscribe?.();
+
+		state.runActive = true;
+		emit(AGENT_START);
+		await controller.handleEvent(AGENT_START);
+		await controller.handleEvent(agentEnd([assistant("stop")]));
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		state.runActive = false;
+		emit(agentEnd([assistant("error", "429 overloaded")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "error", msg: "429 overloaded" });
+	});
+
+	it("holds main's settled status while a focused subagent's run is shown, and publishes it when focus leaves", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, settled } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+
+		emit(AGENT_START);
+		await controller.handleEvent(AGENT_START);
+		emit(agentEnd([assistant("error", "boom")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		controller.retargetView(ctx.session, false);
+		expect(report).toHaveBeenLastCalledWith({ state: "error", msg: "boom" });
+	});
+
+	it("reports a focused subagent's own run while main is idle, and leaving it mid-run goes idle", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+
+		await controller.handleEvent(AGENT_START);
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+		await controller.handleEvent(agentEnd([assistant("stop")]));
+		expect(report).toHaveBeenLastCalledWith({ state: "done" });
+
+		await controller.handleEvent(AGENT_START);
+		controller.retargetView(ctx.session, false);
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
 	});
 });
 
 describe("EventController settle with a queued compaction", () => {
-	function queuedCompactionContext() {
+	it.each([
+		["runs it when the run yields", assistant("stop"), true],
+		["hands it back when the user stopped the run", assistant("aborted", USER_INTERRUPT_LABEL), false],
+	])("%s", async (_name, last, runs) => {
 		const ctx = createInteractiveModeContext();
 		const runYieldCompaction = vi.fn();
 		const restoreCompactionQueueToEditor = vi.fn();
@@ -92,28 +163,138 @@ describe("EventController settle with a queued compaction", () => {
 			runYieldCompaction,
 			restoreCompactionQueueToEditor,
 		});
-		return { ctx, runYieldCompaction, restoreCompactionQueueToEditor };
-	}
-
-	it("runs it when the run yields", async () => {
-		const { ctx, runYieldCompaction, restoreCompactionQueueToEditor } = queuedCompactionContext();
 		const controller = new EventController(ctx);
-
 		await controller.handleEvent(AGENT_START);
-		await controller.handleEvent(agentEnd([assistant("stop")]));
+		await controller.handleEvent(agentEnd([last]));
+		expect(runYieldCompaction).toHaveBeenCalledTimes(runs ? 1 : 0);
+		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(runs ? 0 : 1);
+	});
+});
 
-		expect(runYieldCompaction).toHaveBeenCalledTimes(1);
-		expect(restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+describe("EventController reconcileMainRun and resetMainRun", () => {
+	const compactionStart = {
+		type: "auto_compaction_start",
+		reason: "threshold",
+		action: "context-full",
+	} as AgentSessionEvent;
+
+	it("preserves terminal progress during active auto-compaction when settling or already idle, and clears it on isCompacting: false", () => {
+		const { ctx, controller, emit } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		emit(AGENT_START);
+		emit(compactionStart);
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		// Settling an open run with isCompacting: true keeps terminal progress active.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).not.toHaveBeenLastCalledWith(false);
+
+		// Reconciling again while already idle with isCompacting: true still preserves progress.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).not.toHaveBeenLastCalledWith(false);
+
+		// Explicitly reporting isCompacting: false turns terminal progress off.
+		controller.reconcileMainRun(false, { isCompacting: false });
+		expect(progress).toHaveBeenLastCalledWith(false);
 	});
 
-	it("hands it back when the user stopped the run (loop-mode Esc aborts without restoring the queue)", async () => {
-		const { ctx, runYieldCompaction, restoreCompactionQueueToEditor } = queuedCompactionContext();
-		const controller = new EventController(ctx);
+	it("leaves #mainCompacting untouched when reconcileMainRun(false) omits isCompacting while main is idle", () => {
+		const { ctx, controller, emit } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
 
+		emit(compactionStart);
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		// Simulates a failed /join rollback before replica activation or an older host omitting flags.
+		controller.reconcileMainRun(false);
+		expect(progress).toHaveBeenCalledTimes(1);
+		expect(progress).toHaveBeenLastCalledWith(true);
+	});
+
+	it("resetMainRun clears compaction progress, resets status to idle, and fences out queued agent_end", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, settled } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		emit(AGENT_START);
+		emit(compactionStart);
+		emit(agentEnd([assistant("error", "boom")]));
+		// Leave room before the queued agent_end settlement runs on the dispatch chain.
+		controller.resetMainRun();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+		expect(progress).toHaveBeenLastCalledWith(false);
+
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("resetMainRun preserves a focused running subagent's working status and clears held main status", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, settled } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
 		await controller.handleEvent(AGENT_START);
-		await controller.handleEvent(agentEnd([assistant("aborted", USER_INTERRUPT_LABEL)]));
 
-		expect(runYieldCompaction).not.toHaveBeenCalled();
-		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(1);
+		// Main finishes with an error while a focused subagent is running: heldMainStatus captures error.
+		emit(AGENT_START);
+		emit(agentEnd([assistant("error", "boom")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		report.mockClear();
+		controller.resetMainRun();
+		expect(report).not.toHaveBeenCalled();
+
+		// Leaving the focused subagent must publish idle, not the cleared stale heldMainStatus.
+		controller.retargetView(ctx.session, false);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("turns progress on for a snapshot reporting compaction the guest never saw start", () => {
+		const { ctx, controller } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		// Joined during the host's idle auto-compaction: no auto_compaction_start was mirrored.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		controller.reconcileMainRun(false, { isCompacting: false });
+		expect(progress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("keeps a settled snapshot's row cleanup behind an older retry start still queued", async () => {
+		const { ctx, controller, emit, settled } = subscribedController();
+		const blocker = Promise.withResolvers<void>();
+		const blocked = controller.runSerialized(() => blocker.promise);
+
+		emit(AGENT_START);
+		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		// The host's settled snapshot arrives while the mirrored start still waits its turn.
+		const reconciled = controller.reconcileHostViewActivity(true, { isRetrying: false, isCompacting: false });
+		blocker.resolve();
+		await blocked;
+		await reconciled;
+		await settled();
+
+		expect(ctx.working).not.toBe("retry");
+	});
+
+	it("reconcileMainRun(false, { isRetrying: false }) clears #mainRetryPending after a missed auto_retry_end", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, emit, settled } = subscribedController();
+
+		emit(AGENT_START);
+		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		controller.reconcileMainRun(false, { isRetrying: false });
+		await settled();
+
+		emit(AGENT_START);
+		emit(agentEnd([assistant("error", "boom")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "error", msg: "boom" });
 	});
 });

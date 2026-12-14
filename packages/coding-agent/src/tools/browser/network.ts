@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** Maximum number of request records retained per tab; the oldest are evicted first. */
 export const REQUEST_LOG_LIMIT = 200;
@@ -334,21 +334,12 @@ export class BrowserNetworkManager {
 
 	/** Return JSON-safe descriptions of every registered route. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Query the bounded request log. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(toPublicRecord);
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clearRequests();
 		return result;
 	}
@@ -388,10 +379,7 @@ export class BrowserNetworkManager {
 
 	/** Begin collecting subsequent request-log entries for a HAR file. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#harSession) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#harSession !== undefined);
 		this.#harSession = { content, startSeq: this.#nextSeq, startedAt: Date.now() };
 	}
 
@@ -582,6 +570,7 @@ function domainMatches(hostname: string, pattern: string): boolean {
 }
 
 const ROUTE_OPTION_KEYS = "{ abort?, status?, headers?, contentType?, body?, delay?, resourceType? }";
+const ROUTE_OPTION_NAMES = new Set(["abort", "status", "headers", "contentType", "body", "delay", "resourceType"]);
 
 /** Validate `tab.route()` options and return a normalised copy (resource types stringified, headers copied). */
 export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
@@ -592,6 +581,12 @@ export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRout
 	}
 	if (!options || typeof options !== "object" || Array.isArray(options)) {
 		throw new ToolError(`tab.route(pattern, options): options must be an object ${ROUTE_OPTION_KEYS}`);
+	}
+	// An unread key (`{action: "abort"}`, `method`) would register a route that lets every request through.
+	for (const key in options) {
+		if (!ROUTE_OPTION_NAMES.has(key)) {
+			throw new ToolError(`tab.route() has no ${JSON.stringify(key)} option; it takes ${ROUTE_OPTION_KEYS}`);
+		}
 	}
 	if (options.delay !== undefined && (!Number.isFinite(options.delay) || options.delay < 0)) {
 		throw new ToolError("tab.route() delay must be a non-negative number");
@@ -616,7 +611,7 @@ export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRout
 }
 
 /** Deep-enough copy of route options for JSON-safe reporting. */
-export function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
+function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
 	return {
 		...options,
 		headers: options.headers ? { ...options.headers } : undefined,
@@ -656,6 +651,28 @@ export function routeResponse(options: NetworkRouteOptions): {
 	};
 }
 
+/** JSON-safe description of a registered route, as `tab.routes()` lists it on every backend. */
+export function describeRoute(route: {
+	pattern: NetworkPattern;
+	options: NetworkRouteOptions;
+}): NetworkRouteDescription {
+	return {
+		pattern:
+			typeof route.pattern === "string"
+				? route.pattern
+				: { source: route.pattern.source, flags: route.pattern.flags },
+		options: cloneRouteOptions(route.options),
+	};
+}
+
+/** Throw unless `tab.harStart()` may begin: `content` is a known policy and no recording is `active`. */
+export function assertHarStartable(content: HarContentPolicy, active: boolean): void {
+	if (content !== "none" && content !== "text" && content !== "all") {
+		throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
+	}
+	if (active) throw new ToolError("A HAR recording is already active on this tab");
+}
+
 /** Reject empty glob strings and non-RegExp patterns, naming `label` (e.g. `tab.route`) in the error. */
 export function validatePattern(pattern: NetworkPattern, label: string): void {
 	if (typeof pattern === "string") {
@@ -690,10 +707,12 @@ export function globToRegExp(glob: string): RegExp {
 
 /**
  * A URL string pattern as URL waits and the request-log filter read it: with a `*` it is a glob, as `tab.route()`
- * takes ({@link globToRegExp}); without one, a substring of the URL. A RegExp passes through.
+ * takes ({@link globToRegExp}); without one, a substring of the URL. A single `*` at either end spans `/` like `**`,
+ * so `*title=Redis*` matches anywhere in a full URL the way it reads. A RegExp passes through.
  */
 export function urlPattern(pattern: NetworkPattern): NetworkPattern {
-	return typeof pattern === "string" && pattern.includes("*") ? globToRegExp(pattern) : pattern;
+	if (typeof pattern !== "string" || !pattern.includes("*")) return pattern;
+	return globToRegExp(pattern.replace(/^\*(?!\*)/, "**").replace(/(?<!\*)\*$/, "**"));
 }
 
 /** A test of URLs against `pattern` as {@link urlPattern} reads it, compiled once. */
@@ -734,6 +753,17 @@ function normalizeStringList(value: string | string[] | undefined): string[] | u
 	return (Array.isArray(value) ? value : [value]).map(item => String(item));
 }
 
+/** The `tab.requests()` listing of `records`: filtered, the last `limit` kept, credential headers redacted. */
+export function listRequests(
+	records: readonly NetworkRequestRecord[],
+	options: NetworkRequestsOptions,
+): NetworkRequestRecord[] {
+	const limit = normalizeLimit(options.limit);
+	let matched = records.filter(record => matchesRequest(record, options));
+	if (limit !== undefined) matched = matched.slice(-limit);
+	return matched.map(record => toPublicRecord(record));
+}
+
 /** Validate the `tab.requests()` limit: `undefined` or a non-negative integer. */
 export function normalizeLimit(limit: number | undefined): number | undefined {
 	if (limit === undefined) return undefined;
@@ -742,7 +772,21 @@ export function normalizeLimit(limit: number | undefined): number | undefined {
 	return limit;
 }
 
-/** A detached copy of the public fields of `record` (backend bookkeeping dropped). */
+/** Headers whose values are credentials: `tab.requests()` and `tab.request(id)` both list them as `[redacted]`. */
+const CREDENTIAL_HEADERS = new Set(["cookie", "set-cookie", "authorization", "proxy-authorization"]);
+
+export function redactCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+	const redacted: Record<string, string> = {};
+	for (const name in headers) {
+		redacted[name] = CREDENTIAL_HEADERS.has(name.toLowerCase()) ? "[redacted]" : headers[name]!;
+	}
+	return redacted;
+}
+
+/**
+ * A detached copy of the public fields of `record` (backend bookkeeping dropped), with credential header values
+ * replaced by `[redacted]`.
+ */
 export function toPublicRecord(record: NetworkRequestRecord): NetworkRequestRecord {
 	return {
 		id: record.id,
@@ -755,8 +799,8 @@ export function toPublicRecord(record: NetworkRequestRecord): NetworkRequestReco
 		ok: record.ok,
 		failureText: record.failureText,
 		durationMs: record.durationMs,
-		requestHeaders: { ...record.requestHeaders },
-		responseHeaders: record.responseHeaders ? { ...record.responseHeaders } : undefined,
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: record.responseHeaders ? redactCredentialHeaders(record.responseHeaders) : undefined,
 		sizes: { ...record.sizes },
 	};
 }
@@ -782,7 +826,7 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 	};
 }
 
-/** Whether a Content-Type carries text (text/*, JSON, XML, JavaScript, form-encoded, SVG). */
+/** Whether a Content-Type carries text (text/*, JSON, NDJSON, GraphQL, XML, JavaScript, form-encoded, SVG). */
 export function isTextualContentType(contentType: string): boolean {
 	const type = contentType.split(";", 1)[0]!.trim().toLowerCase();
 	return (
@@ -790,6 +834,8 @@ export function isTextualContentType(contentType: string): boolean {
 		type.endsWith("+json") ||
 		type.endsWith("+xml") ||
 		type === "application/json" ||
+		type === "application/x-ndjson" ||
+		type === "application/graphql" ||
 		type === "application/javascript" ||
 		type === "application/xml" ||
 		type === "application/x-www-form-urlencoded" ||

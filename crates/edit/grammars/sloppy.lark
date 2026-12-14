@@ -1,0 +1,20 @@
+// Every anchor and insertion owns at least one row. A final unterminated
+// nonempty row is valid; a blank row needs its newline. No replacement rows deletes.
+start: begin_patch? (file complete+)* file complete* final
+begin_patch: BEGIN_PATCH LF
+file: EDIT_HEADER LF
+find: FIND_HEADER LF row+
+row: TEXT? LF
+complete: find (REPLACE_HEADER LF row* | INSERT_HEADER LF row+)
+final: find (REPLACE_HEADER (LF row* TEXT?)? | INSERT_HEADER LF (row+ TEXT? | TEXT))
+    | complete END_PATCH LF?
+
+BEGIN_PATCH: "@@:begin"
+EDIT_HEADER: /@@:open [^\r\n]+/
+REPLACE_HEADER: "@@:rep" | "@@:repn"
+FIND_HEADER: "@@:find"
+INSERT_HEADER: "@@:before" | "@@:after"
+END_PATCH: "@@:end"
+RESERVED: "@@:open"
+TEXT: /[^\r\n]+/ & ~(EDIT_HEADER | REPLACE_HEADER | FIND_HEADER | INSERT_HEADER | RESERVED | BEGIN_PATCH | END_PATCH)
+%import common.LF

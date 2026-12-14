@@ -1,41 +1,55 @@
+import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
-import { Spacer } from "@oh-my-pi/pi-tui";
-import { APP_NAME, formatAge } from "@oh-my-pi/pi-utils";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
+import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
+import { formatKeyHint } from "../ui/keys/hints";
 import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../modes/types";
-import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "@oh-my-pi/pi-tui/overlays/copy-targets";
+import { feedback } from "../modes/view-model/chrome/status-notice";
+import type { AgentSession } from "../session/agent-session";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "../modes/view-model/overlays/copy-targets";
 import { applyBrowserModeChange } from "../tools/browser";
-import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { sanitizeDisplayWarnings, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { truncateToWidth } from "../utils/text-width";
 import { openPath } from "../utils/open";
 import { copyToClipboard } from "../utils/clipboard";
-import { refreshStatusLine } from "./builtin-modes";
-import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
-import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
+import { CollabQrCode } from "../ui/transcript/figures/collab";
+import { parseSubcommand, usage } from "./helpers/parse";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
 import type { SlashCommandSpec } from "./types";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-/** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
-function collabLinkHint(host: CollabHost, heading: string, view = false): string {
-	const bullet = theme.fg("accent", theme.format.bullet);
+/** Scheme-less display form of a collab browser deep link, OSC 8 linked to it. */
+function collabBrowserLink(webLink: string, label?: string): string {
+	const display = currentTheme().fg("accent", `\x1b[4m${label ?? webLink.replace(/^https?:\/\//, "")}\x1b[24m`);
+	if (/[\x00-\x1f\x7f]/.test(webLink)) return display;
+	return `\x1b]8;;${webLink}\x07${display}\x1b]8;;\x07`;
+}
+
+function bullet(): string {
+	return currentTheme().fg("accent", currentTheme().symbols.symbol("format.bullet"));
+}
+
+/** Show the join hint printed by /collab (compact terminal link + clickable browser deep link) and its QR code. */
+function showCollabLink(ctx: InteractiveModeContext, host: CollabHost, heading: string, view: boolean): void {
+	const theme = currentTheme();
 	const link = view ? host.viewLink : host.link;
 	const webLink = view ? host.webViewLink : host.webLink;
-	return [
+	const hint = [
 		// Keep the URL on the first row: under transcript pressure the status
 		// block is clipped to rendered[0], which used to drop the join link.
 		`${collabBrowserLink(webLink, "Join in browser")}  ${theme.fg("success", heading)}`,
-		` ${bullet} ${theme.fg("muted", view ? "Watch from another terminal:" : "Join from another terminal:")} ${APP_NAME} join "${link}"`,
-		` ${bullet} ${theme.fg("muted", "or any web browser:")} ${collabBrowserLink(webLink)}`,
+		` ${bullet()} ${theme.fg("muted", view ? "Watch from another terminal:" : "Join from another terminal:")} ${APP_NAME} join "${link}"`,
+		` ${bullet()} ${theme.fg("muted", "or any web browser:")} ${collabBrowserLink(webLink)}`,
 		theme.fg(
 			"dim",
 			view
@@ -43,35 +57,117 @@ function collabLinkHint(host: CollabHost, heading: string, view = false): string
 				: "Anyone with the link can read the session and prompt the agent. Read-only link: /collab view",
 		),
 	].join("\n");
-}
-
-function showCollabQrCode(ctx: InteractiveModeContext, webLink: string): void {
+	ctx.showStatus(hint, { dim: false });
 	try {
-		ctx.present([new Spacer(1), new CollabQrCodeComponent(webLink)]);
+		ctx.present(() => CollabQrCode({ url: webLink }));
 	} catch (err) {
 		ctx.showError(`Failed to render collab QR code: ${errorMessage(err)}`);
 	}
 }
 
-function showCollabLink(ctx: InteractiveModeContext, host: CollabHost, heading: string, view = false): void {
-	ctx.showStatus(collabLinkHint(host, heading, view), { dim: false });
-	showCollabQrCode(ctx, view ? host.webViewLink : host.webLink);
+/** `/collab list` rows: registry strings come from other processes, so each is sanitized and width-bounded. */
+function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
+	const theme = currentTheme();
+	const lines = [theme.fg("success", `${hosts.length} active local Collab host${hosts.length === 1 ? "" : "s"}`)];
+	for (const host of hosts) {
+		const name = host.sessionName ? sanitizeDisplayLine(host.sessionName) : "";
+		const sessionId = sanitizeDisplayLine(host.sessionId);
+		const session = truncateToWidth(name ? `${name} (${sessionId})` : sessionId, TRUNCATE_LENGTHS.LONG);
+		const guests = host.participants - 1;
+		const room = [
+			`gen ${host.generation}`,
+			host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : "no model",
+			`started ${formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || "just now"}`,
+		].join(", ");
+		const detail = [
+			`pid ${host.pid}`,
+			`${guests} guest${guests === 1 ? "" : "s"}`,
+			host.access,
+			host.relayConnected ? "relay connected" : "relay reconnecting",
+			...(host.inputRequired ? ["input required"] : []),
+			...(host.busy === null ? [] : [host.busy ? "working" : "idle"]),
+			truncateToWidth(sanitizeDisplayLine(shortenPath(host.cwd)), TRUNCATE_LENGTHS.TITLE),
+		].join(", ");
+		lines.push(
+			truncateToWidth(` ${bullet()} ${session} ${theme.fg("muted", `— ${room}`)}`, TRUNCATE_LENGTHS.LINE),
+			truncateToWidth(`   ${theme.fg("muted", detail)}`, TRUNCATE_LENGTHS.LINE),
+			`   ${theme.fg("dim", `${APP_NAME} collab link ${host.instanceId}${host.access === "view" ? " --view" : ""}`)}`,
+		);
+	}
+	return lines.join("\n");
+}
+
+/** `/advisor`, bare/`toggle`/`on`/`off`: apply the switch and return the reply; `warn` receives config warnings. */
+async function toggleAdvisor(
+	verb: string,
+	session: AgentSession,
+	warn: (text: string) => Promise<void> | void,
+): Promise<string> {
+	if (verb === "off" || (verb !== "on" && session.isAdvisorEnabled())) {
+		session.setAdvisorEnabled(false);
+		return "Advisor disabled.";
+	}
+	let active: boolean;
+	if (session.isAdvisorEnabled()) {
+		active = session.setAdvisorEnabled(true);
+	} else {
+		const { warnings } = await session.reloadAdvisorConfigs();
+		active = session.setAdvisorEnabled(true);
+		if (warnings.length > 0) await warn(`WATCHDOG.yml: ${sanitizeDisplayWarnings(warnings).join("; ")}`);
+	}
+	return active ? "Advisor enabled." : "Advisor setting enabled, but no model is assigned to the 'advisor' role.";
+}
+
+const ADVISOR_TOGGLES = ["", "toggle", "on", "off"];
+const ADVISOR_USAGE = "Usage: /advisor [on|off|status|dump [raw]|configure]";
+
+/** Next `browser.headless` value for a `/browser` argument, or `undefined` for an unknown one. */
+function nextBrowserHeadless(arg: string, current: boolean): boolean | undefined {
+	if (!arg) return !current;
+	if (arg === "headless" || arg === "hidden") return true;
+	if (arg === "visible" || arg === "show" || arg === "headful") return false;
+}
+
+/** What `/copy <arg>` copies from the conversation, a "nothing to copy" message, or `undefined` for an unknown target. */
+function copyTarget(arg: string, ctx: InteractiveModeContext): { text: string; status: string } | string | undefined {
+	const messages = ctx.viewSession.messages;
+	switch (arg) {
+		case "code": {
+			const block = extractLastCodeBlock(messages);
+			return block ? { text: block.code, status: "Copied code block to clipboard" } : "No code block to copy.";
+		}
+		case "cmd":
+		case "command": {
+			const command = extractLastCommand(messages);
+			if (!command) return "No command to copy.";
+			return {
+				text: command.code,
+				status: `Copied ${command.kind === "bash" ? "bash command" : "eval code"} to clipboard`,
+			};
+		}
+		case "link":
+		case "url": {
+			const link = extractLastLink(messages);
+			return link ? { text: link.href, status: "Copied link to clipboard" } : "No link to copy.";
+		}
+	}
 }
 
 export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "advisor",
+		inline: true,
 		icon: "advisor",
 		description: "Toggle the advisor (a second model that reviews each turn and injects notes)",
 		acpDescription: "Toggle advisor",
 		acpInputHint: "[on|off|status|dump [raw]|configure]",
-		subcommands: [
-			{ name: "on", description: "Enable the advisor" },
-			{ name: "off", description: "Disable the advisor" },
-			{ name: "status", description: "Show advisor status" },
-			{ name: "dump", description: "Copy the advisor's transcript to clipboard", usage: "[raw]" },
-			{ name: "configure", description: "Open the advisor configuration editor (TUI)" },
-		],
+		subcommands: subcommands({
+			on: inlineChoice("Enable the advisor"),
+			off: inlineChoice("Disable the advisor"),
+			status: inlineChoice("Show advisor status"),
+			dump: inlineChoice("Copy the advisor's transcript to clipboard", "[raw]"),
+			configure: inlineChoice("Open the advisor configuration editor (TUI)"),
+		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const stats = runtime.ctx.session.getAdvisorStats();
@@ -81,100 +177,30 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			return "Advisor: off";
 		},
 		handle: async (command, runtime) => {
+			const { session } = runtime;
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || verb === "toggle") {
-				const active = runtime.session.toggleAdvisorEnabled();
-				const configured = runtime.session.isAdvisorEnabled();
-				if (active) {
-					await runtime.output("Advisor enabled.");
-				} else if (configured) {
-					await runtime.output("Advisor setting enabled, but no model is assigned to the 'advisor' role.");
-				} else {
-					await runtime.output("Advisor disabled.");
-				}
-				return commandConsumed();
-			}
-			if (verb === "on") {
-				const active = runtime.session.setAdvisorEnabled(true);
-				await runtime.output(
-					active ? "Advisor enabled." : "Advisor setting enabled, but no model is assigned to the 'advisor' role.",
-				);
-				return commandConsumed();
-			}
-			if (verb === "off") {
-				runtime.session.setAdvisorEnabled(false);
-				await runtime.output("Advisor disabled.");
-				return commandConsumed();
-			}
-			if (verb === "status") {
-				await runtime.output(runtime.session.formatAdvisorStatus());
-				return commandConsumed();
-			}
-			if (verb === "dump") {
-				const isRaw = rest.toLowerCase() === "raw";
-				const text = runtime.session.formatAdvisorHistoryAsText({ compact: !isRaw });
+			if (ADVISOR_TOGGLES.includes(verb)) {
+				await runtime.output(await toggleAdvisor(verb, session, text => runtime.output(text)));
+			} else if (verb === "status") await runtime.output(session.formatAdvisorStatus());
+			else if (verb === "dump") {
+				const text = session.formatAdvisorHistoryAsText({ compact: rest.toLowerCase() !== "raw" });
 				await runtime.output(text ?? "Advisor is not active for this session.");
-				return commandConsumed();
-			}
-			if (verb === "configure") {
+			} else if (verb === "configure") {
 				await runtime.output(
 					"/advisor configure opens an interactive editor and is only available in the interactive TUI.",
 				);
-				return commandConsumed();
-			}
-			return usage("Usage: /advisor [on|off|status|dump [raw]|configure]", runtime);
+			} else return usage(ADVISOR_USAGE, runtime);
 		},
-		handleTui: async (command, runtime) => {
+		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || verb === "toggle") {
-				const active = runtime.ctx.session.toggleAdvisorEnabled();
-				const configured = runtime.ctx.session.isAdvisorEnabled();
-				if (active) {
-					runtime.ctx.showStatus("Advisor enabled.");
-				} else if (configured) {
-					runtime.ctx.showStatus("Advisor setting enabled, but no model is assigned to the 'advisor' role.");
-				} else {
-					runtime.ctx.showStatus("Advisor disabled.");
-				}
-				refreshStatusLine(runtime.ctx);
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "on") {
-				const active = runtime.ctx.session.setAdvisorEnabled(true);
-				runtime.ctx.showStatus(
-					active ? "Advisor enabled." : "Advisor setting enabled, but no model is assigned to the 'advisor' role.",
-				);
-				refreshStatusLine(runtime.ctx);
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "off") {
-				runtime.ctx.session.setAdvisorEnabled(false);
-				runtime.ctx.showStatus("Advisor disabled.");
-				refreshStatusLine(runtime.ctx);
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "status") {
-				await runtime.ctx.handleAdvisorStatusCommand();
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "dump") {
-				const isRaw = rest.toLowerCase() === "raw";
-				runtime.ctx.handleAdvisorDumpCommand(isRaw);
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "configure") {
-				runtime.ctx.showAdvisorConfigure();
-				clearSubmittedText(runtime);
-				return;
-			}
-			runtime.ctx.showStatus("Usage: /advisor [on|off|status|dump [raw]|configure]");
-			clearSubmittedText(runtime);
-		},
+			if (ADVISOR_TOGGLES.includes(verb)) {
+				ctx.showStatus(await toggleAdvisor(verb, ctx.session, text => ctx.showWarning(text)));
+				ctx.statusLine.refresh();
+			} else if (verb === "status") await ctx.handleAdvisorStatusCommand();
+			else if (verb === "dump") await ctx.handleAdvisorDumpCommand(rest.toLowerCase() === "raw");
+			else if (verb === "configure") ctx.showAdvisorConfigure();
+			else ctx.showStatus(ADVISOR_USAGE);
+		}),
 	},
 	{
 		name: "export",
@@ -190,15 +216,11 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				}
 				const filePath = await runtime.session.exportToHtml(outputPath, useUserThemes);
 				await runtime.output(`Session exported to: ${filePath}`);
-				return commandConsumed();
 			} catch (err) {
 				return usage(`Failed to export session: ${errorMessage(err)}`, runtime);
 			}
 		},
-		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleExportCommand(command.text);
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear((ctx, command) => ctx.handleExportCommand(command.text)),
 	},
 	{
 		name: "trace",
@@ -208,24 +230,21 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const sessionFile = runtime.session.sessionFile;
 			if (!sessionFile) {
 				await runtime.output("No session file yet — send a message first.");
-				return commandConsumed();
+				return;
 			}
 			try {
 				// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
 				const { hostname, port } = await startServer();
-				const url = `${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`;
-				await runtime.output(url);
-				return commandConsumed();
+				await runtime.output(
+					`${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`,
+				);
 			} catch (err) {
 				return usage(`Failed to open trace: ${errorMessage(err)}`, runtime);
 			}
 		},
-		handleTui: async (_command, runtime) => {
-			await runtime.ctx.handleTraceCommand();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.handleTraceCommand()),
 	},
 	{
 		name: "dump",
@@ -233,61 +252,47 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		description: "Copy session transcript to clipboard (and write LLM request JSON to tmp)",
 		acpDescription: "Return full transcript as plain text, with LLM request JSON path",
 		acpInputHint: "[all|anon]",
-		subcommands: [
-			{
-				name: "all",
-				description: "Write a zip with the main transcript, LLM request JSON, and one file per subagent",
-			},
-			{
-				name: "anon",
-				description: "Write a zip of anonymized session JSONL (contents redacted, metadata kept) plus subagents",
-			},
-		],
+		subcommands: subcommands({
+			all: "Write a zip with the main transcript, LLM request JSON, and one file per subagent",
+			anon: "Write a zip of anonymized session JSONL (contents redacted, metadata kept) plus subagents",
+		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
+			const { session } = runtime;
 			const { verb } = parseSubcommand(command.args);
 			if (verb === "all" || verb === "anon") {
 				const archive =
 					verb === "all"
-						? await runtime.session.dumpSessionArchiveToTmpDir()
-						: await runtime.session.dumpAnonymizedArchiveToTmpDir();
-				if (!archive) {
-					await runtime.output("No messages to dump yet.");
-					return commandConsumed();
-				}
-				await runtime.output(formatDumpArchiveReport(archive).join("\n"));
-				return commandConsumed();
+						? await session.dumpSessionArchiveToTmpDir()
+						: await session.dumpAnonymizedArchiveToTmpDir();
+				await runtime.output(archive ? formatDumpArchiveReport(archive).join("\n") : "No messages to dump yet.");
+				return;
 			}
 			if (verb) return usage("Usage: /dump [all|anon]", runtime);
-			const text = runtime.session.formatSessionAsText();
+			const text = session.formatSessionAsText();
 			if (!text) {
 				await runtime.output("No messages to dump yet.");
-				return commandConsumed();
+				return;
 			}
-			let sidecarPath: string | undefined;
-			try {
-				sidecarPath = await runtime.session.dumpLlmRequestToTmpDir();
-			} catch {
-				// Sidecar is best-effort; the transcript is still output below.
-			}
+			// The sidecar is best-effort; the transcript is output regardless.
+			const sidecarPath = await session.dumpLlmRequestToTmpDir().catch(() => undefined);
 			const lines = [text];
-			if (sidecarPath)
+			if (sidecarPath) {
 				lines.push(
 					"",
 					`LLM request JSON: ${sidecarPath}`,
 					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
 				);
+			}
 			await runtime.output(lines.join("\n"));
-			return commandConsumed();
 		},
-		handleTui: async (command, runtime) => {
+		handleTui: thenClear(async (ctx, command) => {
 			const { verb } = parseSubcommand(command.args);
-			if (verb === "all") await runtime.ctx.handleDumpAllCommand();
-			else if (verb === "anon") await runtime.ctx.handleDumpAnonCommand();
-			else if (verb) runtime.ctx.showStatus("Usage: /dump [all|anon]");
-			else await runtime.ctx.handleDumpCommand();
-			clearSubmittedText(runtime);
-		},
+			if (verb === "all") await ctx.handleDumpAllCommand();
+			else if (verb === "anon") await ctx.handleDumpAnonCommand();
+			else if (verb) ctx.showStatus("Usage: /dump [all|anon]");
+			else await ctx.handleDumpCommand();
+		}),
 	},
 	{
 		name: "share",
@@ -305,40 +310,32 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
 				if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
 				await runtime.output(lines.join("\n"));
-				return commandConsumed();
 			} catch (err) {
 				return usage(`Failed to share session: ${errorMessage(err)}`, runtime);
 			}
 		},
-		handleTui: async (_command, runtime) => {
-			await runtime.ctx.handleShareCommand();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.handleShareCommand()),
 	},
 	{
 		name: "collab",
 		icon: "broadcast",
 		description: "Share this session live via a relay",
 		inlineHint: "[start|view|list|stop|status] [relayUrl]",
-		subcommands: [
-			{ name: "view", description: "Share a read-only link (guests can watch, not prompt)" },
-			{ name: "list", description: "List active local Collab hosts (no links; use `omp collab link`)" },
-			{ name: "status", description: "Show link + participants" },
-			{ name: "stop", description: "Stop sharing" },
-		],
+		subcommands: subcommands({
+			view: "Share a read-only link (guests can watch, not prompt)",
+			list: "List active local Collab hosts (no links; use `omp collab link`)",
+			status: "Show link + participants",
+			stop: "Stop sharing",
+		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const host = runtime.ctx.collabController.host;
-			if (host) {
-				return `Collab: hosting (${Math.max(0, host.participants.length - 1)} guests)`;
-			}
+			if (host) return `Collab: hosting (${Math.max(0, host.participants.length - 1)} guests)`;
 			if (runtime.ctx.collabGuest?.readOnly) return "Collab: read-only guest";
 			if (runtime.ctx.collabGuest) return "Collab: guest";
 			return "Collab: off";
 		},
-		handleTui: async (command, runtime) => {
-			const ctx = runtime.ctx;
-			clearSubmittedText(runtime);
+		handleTui: clearThen(async (ctx, command) => {
 			const args = command.args.trim();
 			const { verb, rest } = parseSubcommand(args);
 			if (verb === "stop") {
@@ -356,9 +353,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					ctx.showStatus(`Collab: ${names.join(", ")} — ${collabBrowserLink(link)}`);
 				} else if (ctx.collabGuest) {
 					ctx.showStatus(
-						ctx.collabGuest.readOnly
-							? "In a collab session as a read-only guest (/leave to exit)"
-							: "In a collab session as a guest (/leave to exit)",
+						`In a collab session as a ${ctx.collabGuest.readOnly ? "read-only " : ""}guest (/leave to exit)`,
 					);
 				} else {
 					ctx.showStatus("Not in a collab session");
@@ -377,64 +372,26 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				try {
 					hosts = await listCollabHosts();
 				} catch (err) {
-					ctx.showError(
-						truncateToWidth(
-							sanitizeDisplayLine(`Failed to list collab hosts: ${errorMessage(err)}`),
-							TRUNCATE_LENGTHS.LINE,
-						),
-					);
+					const message = sanitizeDisplayLine(`Failed to list collab hosts: ${errorMessage(err)}`);
+					ctx.showError(truncateToWidth(message, TRUNCATE_LENGTHS.LINE));
 					return;
 				}
-				if (hosts.length === 0) {
-					ctx.showStatus("No active Collab hosts");
-					return;
-				}
-				const bullet = theme.fg("accent", theme.format.bullet);
-				const plural = hosts.length === 1 ? "" : "s";
-				const lines = [theme.fg("success", `${hosts.length} active local Collab host${plural}`)];
-				for (const host of hosts) {
-					// Registry strings come from other processes: strip controls,
-					// collapse newlines, and bound the width before they hit the TUI.
-					const name = host.sessionName ? sanitizeDisplayLine(host.sessionName) : "";
-					const sessionId = sanitizeDisplayLine(host.sessionId);
-					const session = truncateToWidth(name ? `${name} (${sessionId})` : sessionId, TRUNCATE_LENGTHS.LONG);
-					const guests = host.participants - 1;
-					const room = [
-						`gen ${host.generation}`,
-						host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : "no model",
-						`started ${formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || "just now"}`,
-					].join(", ");
-					const detail = [
-						`pid ${host.pid}`,
-						`${guests} guest${guests === 1 ? "" : "s"}`,
-						host.access,
-						host.relayConnected ? "relay connected" : "relay reconnecting",
-						...(host.inputRequired ? ["input required"] : []),
-						...(host.busy === null ? [] : [host.busy ? "working" : "idle"]),
-						truncateToWidth(sanitizeDisplayLine(shortenPath(host.cwd)), TRUNCATE_LENGTHS.TITLE),
-					].join(", ");
-					lines.push(
-						// Fields are bounded above; each composed row is bounded too so the
-						// fixed details can never push it past one transcript line.
-						truncateToWidth(` ${bullet} ${session} ${theme.fg("muted", `— ${room}`)}`, TRUNCATE_LENGTHS.LINE),
-						truncateToWidth(`   ${theme.fg("muted", detail)}`, TRUNCATE_LENGTHS.LINE),
-						`   ${theme.fg("dim", `${APP_NAME} collab link ${host.instanceId}${host.access === "view" ? " --view" : ""}`)}`,
-					);
-				}
-				ctx.showStatus(lines.join("\n"), { dim: false });
+				if (hosts.length === 0) ctx.showStatus("No active Collab hosts");
+				else ctx.showStatus(formatCollabHosts(hosts), { dim: false });
 				return;
 			}
 			if (ctx.collabGuest) {
 				ctx.showError("Already in a collab session as a guest (/leave first)");
 				return;
 			}
-			const knownStartVerb = verb === "start" || verb === "view";
 			const view = verb === "view";
-			const access = view ? "view" : "control";
 			const existing = ctx.collabController.host;
 			let host: CollabHost;
 			try {
-				host = await ctx.collabController.start({ access, relay: knownStartVerb ? rest : args });
+				host = await ctx.collabController.start({
+					access: view ? "view" : "control",
+					relay: verb === "start" || view ? rest : args,
+				});
 			} catch (err) {
 				ctx.showError(`Failed to start collab session: ${errorMessage(err)}`);
 				return;
@@ -442,7 +399,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			let heading = existing ? "Collab session restarted with control access" : "Collab session started!";
 			if (host === existing) heading = view ? "Read-only collab session active" : "Collab session active";
 			showCollabLink(ctx, host, heading, view);
-		},
+		}),
 	},
 	{
 		name: "join",
@@ -450,9 +407,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		description: "Join a shared collab session",
 		inlineHint: "<link>",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			const ctx = runtime.ctx;
-			clearSubmittedText(runtime);
+		handleTui: clearThen(async (ctx, command) => {
 			const link = command.args.trim();
 			if (!link) {
 				ctx.showError("Usage: /join <link>");
@@ -474,7 +429,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			} catch (err) {
 				ctx.showError(`Failed to join collab session: ${errorMessage(err)}`);
 			}
-		},
+		}),
 	},
 	{
 		name: "leave",
@@ -485,46 +440,36 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			if (runtime.ctx.collabGuest) return "Leave collab: guest";
 			return "Leave collab: not in collab";
 		},
-		handleTui: async (_command, runtime) => {
-			const ctx = runtime.ctx;
-			clearSubmittedText(runtime);
+		handleTui: clearThen(async ctx => {
 			if (ctx.collabGuest) {
 				await ctx.collabGuest.leave("left");
 				return;
 			}
 			const wasHosting = ctx.collabHost !== undefined;
 			await ctx.collabController.stop("host stopped");
-			if (wasHosting) {
-				ctx.showStatus("Collab stopped");
-				return;
-			}
-			ctx.showStatus("Not in a collab session");
-		},
+			ctx.showStatus(wasHosting ? "Collab stopped" : "Not in a collab session");
+		}),
 	},
 	{
 		name: "browser",
 		icon: "globe",
 		description: "Toggle browser eval-prelude headless vs visible mode",
 		acpInputHint: "[headless|visible]",
-		subcommands: [
-			{ name: "headless", description: "Switch to headless mode" },
-			{ name: "visible", description: "Switch to visible mode" },
-		],
+		subcommands: subcommands({
+			headless: "Switch to headless mode",
+			visible: "Switch to visible mode",
+		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgBrowserEnabled.get(runtime.ctx.settings)) return "Browser: disabled";
 			return cfgBrowserHeadless.get(runtime.ctx.settings) ? "Browser: headless" : "Browser: visible";
 		},
 		handle: async (command, runtime) => {
-			const arg = command.args.toLowerCase();
-			const enabled = cfgBrowserEnabled.get(runtime.settings);
-			if (!enabled) return usage("Browser capability is disabled (enable in settings).", runtime);
-			const current = cfgBrowserHeadless.get(runtime.settings);
-			let next = current;
-			if (!arg) next = !current;
-			else if (arg === "headless" || arg === "hidden") next = true;
-			else if (arg === "visible" || arg === "show" || arg === "headful") next = false;
-			else return usage("Usage: /browser [headless|visible]", runtime);
+			if (!cfgBrowserEnabled.get(runtime.settings)) {
+				return usage("Browser capability is disabled (enable in settings).", runtime);
+			}
+			const next = nextBrowserHeadless(command.args.toLowerCase(), cfgBrowserHeadless.get(runtime.settings));
+			if (next === undefined) return usage("Usage: /browser [headless|visible]", runtime);
 			cfgBrowserHeadless.set(runtime.settings, next);
 			try {
 				await applyBrowserModeChange(next);
@@ -534,42 +479,29 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				await runtime.output(
 					`Browser mode set to ${next ? "headless" : "visible"}, but applying it failed: ${errorMessage(err)}`,
 				);
-				return commandConsumed();
-			}
-			await runtime.output(`Browser mode: ${next ? "headless" : "visible"}`);
-			return commandConsumed();
-		},
-		handleTui: async (command, runtime) => {
-			const arg = command.args.toLowerCase();
-			const current = cfgBrowserHeadless.get(settings);
-			let next = current;
-			if (!cfgBrowserEnabled.get(settings)) {
-				runtime.ctx.showWarning("Browser capability is disabled (enable in settings)");
-				clearSubmittedText(runtime);
 				return;
 			}
-			if (!arg) {
-				next = !current;
-			} else if (arg === "headless" || arg === "hidden") {
-				next = true;
-			} else if (arg === "visible" || arg === "show" || arg === "headful") {
-				next = false;
-			} else {
-				runtime.ctx.showStatus("Usage: /browser [headless|visible]");
-				clearSubmittedText(runtime);
+			await runtime.output(`Browser mode: ${next ? "headless" : "visible"}`);
+		},
+		handleTui: thenClear(async (ctx, command) => {
+			if (!cfgBrowserEnabled.get(settings)) {
+				ctx.showWarning("Browser capability is disabled (enable in settings)");
+				return;
+			}
+			const next = nextBrowserHeadless(command.args.toLowerCase(), cfgBrowserHeadless.get(settings));
+			if (next === undefined) {
+				ctx.showStatus("Usage: /browser [headless|visible]");
 				return;
 			}
 			cfgBrowserHeadless.set(settings, next);
 			try {
 				await applyBrowserModeChange(next);
 			} catch (error) {
-				runtime.ctx.showWarning(`Failed to apply the browser mode: ${errorMessage(error)}`);
-				clearSubmittedText(runtime);
+				ctx.showWarning(`Failed to apply the browser mode: ${errorMessage(error)}`);
 				return;
 			}
-			runtime.ctx.showStatus(`Browser mode: ${next ? "headless" : "visible"}`);
-			clearSubmittedText(runtime);
-		},
+			ctx.showStatus(`Browser mode: ${next ? "headless" : "visible"}`);
+		}),
 	},
 	{
 		name: "copy",
@@ -577,49 +509,26 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		description: "Pick text or code from the conversation to copy",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
+			const { ctx } = runtime;
 			const arg = command.args.trim().toLowerCase();
 			if (!arg) {
-				runtime.ctx.showCopySelector();
 				clearSubmittedText(runtime);
+				await ctx.showCopySelector();
 				return;
 			}
-			if (arg === "code") {
-				const block = extractLastCodeBlock(runtime.ctx.viewSession.messages);
-				if (!block) {
-					runtime.ctx.showStatus("No code block to copy.");
-					clearSubmittedText(runtime);
-					return;
-				}
-				await copyToClipboard(block.code);
-				runtime.ctx.showStatus("Copied code block to clipboard");
-				clearSubmittedText(runtime);
-				return;
+			if (arg === "local") {
+				// Created first, so the copied path is one to cd into or drop files in.
+				const localRoot = ctx.session.localRoot;
+				await fs.mkdir(localRoot, { recursive: true });
+				await copyToClipboard(localRoot);
+				ctx.showStatus(`Copied ${shortenPath(localRoot)} to clipboard`, feedback.receipt);
+			} else {
+				const target = copyTarget(arg, ctx);
+				if (typeof target === "object") {
+					await copyToClipboard(target.text);
+					ctx.showStatus(target.status, feedback.receipt);
+				} else ctx.showStatus(target ?? "Usage: /copy [code|cmd|link|local]");
 			}
-			if (arg === "cmd" || arg === "command") {
-				const lastCommand = extractLastCommand(runtime.ctx.viewSession.messages);
-				if (!lastCommand) {
-					runtime.ctx.showStatus("No command to copy.");
-					clearSubmittedText(runtime);
-					return;
-				}
-				await copyToClipboard(lastCommand.code);
-				runtime.ctx.showStatus(`Copied ${lastCommand.kind === "bash" ? "bash command" : "eval code"} to clipboard`);
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (arg === "link" || arg === "url") {
-				const link = extractLastLink(runtime.ctx.viewSession.messages);
-				if (!link) {
-					runtime.ctx.showStatus("No link to copy.");
-					clearSubmittedText(runtime);
-					return;
-				}
-				await copyToClipboard(link.href);
-				runtime.ctx.showStatus("Copied link to clipboard");
-				clearSubmittedText(runtime);
-				return;
-			}
-			runtime.ctx.showStatus("Usage: /copy [code|cmd|link]");
 			clearSubmittedText(runtime);
 		},
 	},
@@ -628,24 +537,21 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		icon: "globe",
 		description: "Open the last link from the conversation in your browser (or pick one with /copy)",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
+		handleTui: thenClear((ctx, command) => {
 			const arg = command.args.trim().toLowerCase();
 			if (arg && arg !== "link" && arg !== "url") {
-				runtime.ctx.showStatus(
+				ctx.showStatus(
 					`Usage: /open [link]  (pick a specific link: /copy, ${formatKeyHint("right")} blocks, ${formatKeyHint("o")})`,
 				);
-				clearSubmittedText(runtime);
 				return;
 			}
-			const link = extractLastLink(runtime.ctx.session.messages);
+			const link = extractLastLink(ctx.session.messages);
 			if (!link) {
-				runtime.ctx.showStatus("No link to open.");
-				clearSubmittedText(runtime);
+				ctx.showStatus("No link to open.");
 				return;
 			}
 			openPath(link.href);
-			runtime.ctx.showStatus(`Opening ${link.href}`);
-			clearSubmittedText(runtime);
-		},
+			ctx.showStatus(`Opening ${link.href}`);
+		}),
 	},
 ];

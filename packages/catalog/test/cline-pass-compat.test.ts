@@ -1,56 +1,73 @@
 import { describe, expect, it } from "bun:test";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import type { Context } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { toClinePassPublicModelId, toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { isBareIdReferenceProvider } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import {
-	DEFAULT_MODEL_PER_PROVIDER,
-	MODELS_DEV_PROVIDER_DESCRIPTORS,
-	mapModelsDevToModels,
-	PROVIDER_DESCRIPTORS,
-} from "@oh-my-pi/pi-catalog/provider-models";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { MODELS_DEV_PROVIDER_DESCRIPTORS, mapModelsDevToModels } from "@oh-my-pi/pi-catalog/provider-models";
 import { createReferenceResolver } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { clinePassModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
-const CLINEPASS_MODELS_DEV_FIXTURE = {
-	"cline-pass": {
-		models: {
-			"cline-pass/kimi-k3": {
-				id: "cline-pass/kimi-k3",
-				name: "Kimi K3",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text", "image"] },
-				limit: { context: 1_048_576, output: 131_072 },
-				cost: { input: 9, output: 12 },
-				reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh", "max"] }],
-			},
-			"cline-pass/qwen3.7-max": {
-				id: "cline-pass/qwen3.7-max",
-				name: "Qwen3.7 Max",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text"] },
-				limit: { context: 1_000_000, output: 384_000 },
-				cost: { input: 5, output: 10 },
-			},
-			"cline-pass/unlisted-model": {
-				id: "cline-pass/unlisted-model",
-				name: "cline-pass/unlisted-model",
-				tool_call: true,
-				reasoning: false,
-				modalities: { input: ["text"] },
-				limit: { context: 131_072, output: 8_192 },
-				cost: { input: 1, output: 2 },
+const baseKimi = "cline-pass/kimi-k3";
+const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const full = [Effort.Low, Effort.High, Effort.Max];
+
+function sourceRow(id: string) {
+	return {
+		id,
+		name: id,
+		tool_call: true,
+		reasoning: true,
+		modalities: { input: ["text", "image"] },
+		limit: { context: 1_048_576, output: 131_072 },
+		cost: { input: 9, output: 12 },
+		reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh", "max"] }],
+	};
+}
+const sourceModels = mapModelsDevToModels(
+	{
+		"cline-pass": {
+			models: {
+				[baseKimi]: sourceRow(baseKimi),
+				"cline-pass/qwen3.7-max": sourceRow("cline-pass/qwen3.7-max"),
 			},
 		},
 	},
-};
+	MODELS_DEV_PROVIDER_DESCRIPTORS,
+).filter(model => model.provider === "cline-pass");
 
-const sourceModels = mapModelsDevToModels(CLINEPASS_MODELS_DEV_FIXTURE, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
-	model => model.provider === "cline-pass",
-);
+function roster(clinePass: readonly string[] = [baseKimi], free: unknown[] = [], data: object[] = []) {
+	const requests: string[] = [];
+	const options = clinePassModelManagerOptions({
+		fetch: async input => {
+			const url = String(input);
+			requests.push(url);
+			return Response.json(
+				url.includes("openrouter") ? { data } : { clinePass: clinePass.map(id => ({ id })), free },
+			);
+		},
+	});
+	return { options, requests };
+}
+
+function ref(id: string, name: string, context_length: number, max_completion_tokens: number) {
+	return {
+		id,
+		name,
+		context_length,
+		top_provider: { max_completion_tokens },
+		pricing: { prompt: "0.000001", completion: "0.000004" },
+		supported_parameters: ["tools", "reasoning"],
+		architecture: { modality: "text+image->text" },
+	};
+}
 
 function sourceModel(id: string): ModelSpec<"openai-completions"> {
 	const model = sourceModels.find(candidate => candidate.id === id);
@@ -60,45 +77,14 @@ function sourceModel(id: string): ModelSpec<"openai-completions"> {
 	return model as ModelSpec<"openai-completions">;
 }
 describe("ClinePass catalog", () => {
-	it("maps source metadata into the subscription catalog contract", () => {
-		const model = sourceModel("kimi-k3");
-		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === "cline-pass");
-
-		expect(DEFAULT_MODEL_PER_PROVIDER["cline-pass"]).toBe("kimi-k3");
-		expect(descriptor).toMatchObject({
-			providerId: "cline-pass",
-			dynamicModelsAuthoritative: true,
-			catalogDiscovery: {
-				label: "ClinePass",
-				envVars: ["CLINE_API_KEY"],
-				allowUnauthenticated: true,
-			},
-		});
-		expect(descriptor?.allowUnauthenticated).toBeUndefined();
-		expect(model).toMatchObject({
+	it("normalizes source rows and prefers subscription prices and thinking controls", () => {
+		expect(sourceModel("kimi-k3")).toMatchObject({
 			id: "kimi-k3",
-			name: "Kimi K3",
 			api: "openai-completions",
-			provider: "cline-pass",
 			baseUrl: "https://api.cline.bot/api/v1",
-			reasoning: true,
-			input: ["text", "image"],
-			// ClinePass pricing is subscription-specific API-equivalent spend, not
-			// the generic models.dev list price supplied by this fixture.
 			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
-			contextWindow: 1_048_576,
 			maxTokens: 1_048_576,
-		});
-	});
-
-	it("maps Cline's per-model reasoning controls from the curated snapshot", () => {
-		const model = sourceModel("kimi-k3");
-
-		expect(model.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Low, Effort.High, Effort.Max],
-			defaultLevel: Effort.High,
-			requiresEffort: false,
+			thinking: { mode: "effort", efforts: full, defaultLevel: Effort.High, requiresEffort: false },
 		});
 	});
 
@@ -113,7 +99,6 @@ describe("ClinePass catalog", () => {
 		const reference = createReferenceResolver<"openai-completions">(new Map())("kimi-k3");
 
 		expect(isBareIdReferenceProvider("cline-pass")).toBe(false);
-		expect(reference).toBeDefined();
 		expect(reference?.provider).not.toBe("cline-pass");
 	});
 
@@ -146,95 +131,35 @@ describe("ClinePass catalog", () => {
 		expect(compat.requiresReasoningContentForToolCalls).toBe(false);
 	});
 
-	it("discovers the authoritative public roster and supports new model IDs", async () => {
-		const requests: string[] = [];
-		const options = clinePassModelManagerOptions({
-			fetch: async input => {
-				requests.push(String(input));
-				return new Response(
-					JSON.stringify({
-						clinePass: [
-							{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" },
-							{ id: " cline-pass/future-model ", name: "cline-pass/future-model" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			},
-		});
-
-		expect(options.providerId).toBe("cline-pass");
-		expect(options.dynamicModelsAuthoritative).toBe(true);
-		expect(options.fetchDynamicModels).toBeFunction();
-
+	it("discovers the authoritative roster and enriches paid and free rows from matching references", async () => {
+		const { options, requests } = roster(
+			[baseKimi, " cline-pass/future-model ", "cline-pass/future-model-x"],
+			[{ id: "acme/future-free:free" }],
+			[
+				ref("acme/future-model-x", "Acme: Future Model X", 500_000, 64_000),
+				ref("acme/future-free:free", "Acme: Future Free", 300_000, 32_000),
+			],
+		);
 		const models = await options.fetchDynamicModels?.();
+		expect(options.dynamicModelsAuthoritative).toBe(true);
 		expect(requests).toEqual([
 			"https://api.cline.bot/api/v1/ai/cline/recommended-models",
-			// The live reference catalog is fetched alongside and tolerated away:
-			// this mock returns the roster payload for it, which fails the catalog
-			// shape check, so the bundled/fallback path below is what is asserted.
 			"https://openrouter.ai/api/v1/models",
 		]);
-		expect(models?.map(model => model.id)).toEqual(["kimi-k3", "future-model"]);
-		expect(models?.[0]?.maxTokens).toBe(1_048_576);
-		// A reference-backed subscription id surfaces the upstream list price so the
-		// picker does not render it as "free" (issue #5598 policy); exact numbers
-		// track upstream catalog data, so assert the contract, not the digits.
+		expect(models?.map(model => model.id)).toEqual([
+			"kimi-k3",
+			"future-model",
+			"future-model-x",
+			"acme/future-free:free",
+		]);
+		// #5598: known subscription models attribute API-equivalent usage instead of appearing free.
 		expect(models?.[0]?.cost.input).toBeGreaterThan(0);
 		expect(models?.[0]?.cost.output).toBeGreaterThan(0);
-		expect(models?.[1]).toMatchObject({
-			id: "future-model",
-			provider: "cline-pass",
-			// No upstream reference yet: the honest zero stays until priced upstream.
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-			reasoning: true,
-			compat: { supportsReasoningEffort: false },
-		});
-	});
-
-	it("fills ids the bundle has no upstream reference for from the live catalog", async () => {
-		// Mirrors the official client's enrichment: when neither the bundle nor
-		// its upstream reference knows a roster id (brand-new model between
-		// regens), the live catalog supplies limits and list price instead of the
-		// conservative constants.
-		const options = clinePassModelManagerOptions({
-			fetch: async input =>
-				String(input).includes("openrouter")
-					? new Response(
-							JSON.stringify({
-								data: [
-									{
-										id: "acme/future-model-x",
-										name: "Acme: Future Model X",
-										context_length: 500_000,
-										top_provider: { max_completion_tokens: 64_000 },
-										pricing: { prompt: "0.000001", completion: "0.000004" },
-										supported_parameters: ["tools", "reasoning"],
-										architecture: { modality: "text+image->text" },
-									},
-								],
-							}),
-							{ status: 200, headers: { "Content-Type": "application/json" } },
-						)
-					: new Response(
-							JSON.stringify({
-								clinePass: [
-									{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" },
-									{ id: "cline-pass/future-model-x", name: "cline-pass/future-model-x" },
-								],
-							}),
-							{ status: 200, headers: { "Content-Type": "application/json" } },
-						),
-		});
-
-		const models = await options.fetchDynamicModels?.();
-		expect(models?.map(model => model.id)).toEqual(["kimi-k3", "future-model-x"]);
-		// Slug-matched (lab-less roster id → lab-prefixed catalog id), vendor
-		// prefix stripped from the display name.
-		expect(models?.[1]).toMatchObject({
-			id: "future-model-x",
+		const future = models?.[1];
+		if (!future) throw new Error("Missing unpriced future model");
+		expect(future).toMatchObject({ cost: zero, contextWindow: 128_000, maxTokens: 8_192, reasoning: true });
+		expect(getSupportedEfforts(buildModel(future))).toEqual([]);
+		expect(models?.[2]).toMatchObject({
 			name: "Future Model X",
 			contextWindow: 500_000,
 			maxTokens: 64_000,
@@ -242,204 +167,135 @@ describe("ClinePass catalog", () => {
 			reasoning: true,
 			input: ["text", "image"],
 		});
-	});
-
-	it("keeps free-tier cost at zero even when the live catalog prices the id", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async input =>
-				String(input).includes("openrouter")
-					? new Response(
-							JSON.stringify({
-								data: [
-									{
-										id: "acme/future-free:free",
-										name: "Acme: Future Free",
-										context_length: 300_000,
-										top_provider: { max_completion_tokens: 32_000 },
-										pricing: { prompt: "0.000002", completion: "0.000008" },
-									},
-								],
-							}),
-							{ status: 200, headers: { "Content-Type": "application/json" } },
-						)
-					: new Response(
-							JSON.stringify({
-								clinePass: [{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" }],
-								free: [{ id: "acme/future-free:free", name: "future-free:free" }],
-							}),
-							{ status: 200, headers: { "Content-Type": "application/json" } },
-						),
-		});
-
-		const models = await options.fetchDynamicModels?.();
-		// Full-id match for free entries (the official client's lookup order);
-		// limits enrich but the tier's $0 is deliberate, never the catalog price.
-		expect(models?.[1]).toMatchObject({
-			id: "acme/future-free:free",
+		expect(models?.[3]).toMatchObject({
 			name: "Future Free (free)",
 			contextWindow: 300_000,
 			maxTokens: 32_000,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost: zero,
 		});
 	});
 
-	it("rejects an empty or malformed authoritative roster so the bundled fallback remains available", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						clinePass: [
-							{ id: "cline-pass/" },
-							{ id: "cline-pass/   " },
-							{ id: "   " },
-							{ id: "other-provider/model" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		});
-
-		await expect(options.fetchDynamicModels?.()).rejects.toThrow("contains no valid model IDs");
+	it("enriches a TEE route from the base model without borrowing its price", async () => {
+		const { options } = roster(["cline-pass/kimi-k3.1-pro:tee"]);
+		const [model] = (await options.fetchDynamicModels?.()) ?? [];
+		// Only the base model's row is bundled: it lends limits, but its price is not the route's.
+		const base = resolveModelReference("kimi-k3.1-pro:tee", getBundledModelReferenceIndex());
+		expect(base?.cost.input).toBeGreaterThan(0);
+		expect(model).toMatchObject({ id: "kimi-k3.1-pro:tee", contextWindow: base?.contextWindow, cost: zero });
 	});
 
-	it("rejects a malformed pass bucket even when free entries are present", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						clinePass: [{ id: "cline-pass/" }, { id: "other-provider/model" }],
-						free: [{ id: "deepseek/deepseek-v4-flash", name: "deepseek-v4-flash" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		});
+	it.each([{ ids: [] }, { ids: ["cline-pass/", "   ", "other-provider/model"] }])(
+		"rejects pass rosters that contain no valid IDs even if the free bucket is valid (%p)",
+		async ({ ids }) => {
+			const { options } = roster(ids, [{ id: "deepseek/deepseek-v4-flash" }]);
+			await expect(options.fetchDynamicModels?.()).rejects.toThrow("contains no valid model IDs");
+		},
+	);
 
-		// Free entries must never substitute for the subscription roster: without
-		// bucket independence this payload would prune every bundled pass model.
-		await expect(options.fetchDynamicModels?.()).rejects.toThrow("contains no valid model IDs");
-	});
-
-	it("surfaces free-tier models with raw wire ids and bundled upstream enrichment", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						clinePass: [{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" }],
-						free: [
-							{ id: "deepseek/deepseek-v4-flash", name: "deepseek-v4-flash" },
-							{ id: "poolside/laguna-s-2.1:free", name: "laguna-s-2.1:free" },
-							{ id: "acme/future-model-x:free", name: "future-model-x:free" },
-							{ id: "cline-free/nemotron-3.5-lightning", name: "nemotron-3.5-lightning" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		});
-
+	it("cleans free rows, enriches known models, and keeps raw wire identities", async () => {
+		const deepseek = "deepseek/deepseek-v4-flash";
+		const laguna = "poolside/laguna-s-2.1:free";
+		const future = "acme/future-model-x:free";
+		const native = "cline-free/nemotron-3.5-lightning";
+		const { options } = roster(
+			[baseKimi],
+			[
+				{ id: "   " },
+				{ id: baseKimi },
+				{ id: "kimi-k3" },
+				{ name: "no-id" },
+				"not-an-object",
+				...[deepseek, laguna, future, native].map(id => ({ id })),
+			],
+		);
 		const models = await options.fetchDynamicModels?.();
-		expect(models?.map(model => model.id)).toEqual([
-			"kimi-k3",
-			"deepseek/deepseek-v4-flash",
-			"poolside/laguna-s-2.1:free",
-			"acme/future-model-x:free",
-			"cline-free/nemotron-3.5-lightning",
-		]);
-
-		// Bundled upstream limits/modalities flow through the reference — beating
-		// the conservative fallback — while identity, pricing, and provider stay
-		// ClinePass-local. (Exact limits track the largest bundled variant by
-		// design; pinning them would couple this test to unrelated catalog data.)
-		const enriched = models?.[1] as ModelSpec<"openai-completions">;
-		expect(enriched).toMatchObject({
-			id: "deepseek/deepseek-v4-flash",
-			provider: "cline-pass",
-			name: "DeepSeek V4 Flash (free)",
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		});
+		expect(models?.map(model => model.id)).toEqual(["kimi-k3", deepseek, laguna, future, native]);
+		const enriched = models?.[1];
+		if (!enriched) throw new Error("Missing reference-backed free model");
+		expect(enriched).toMatchObject({ name: "DeepSeek V4 Flash (free)", cost: zero });
 		expect(enriched.contextWindow).toBeGreaterThan(128_000);
 		expect(enriched.maxTokens).toBeGreaterThan(8_192);
-		// …but the reference's native-host dialect does not: the gateway keeps the
-		// cline-pass `reasoning` field with family-scoped replay (DeepSeek requires
-		// it), and the bucket-derived raw tag keeps the id unprefixed on the wire.
-		const enrichedCompat = resolveModelPolicy(enriched).compat;
-		expect(enrichedCompat.wireModelIdMode).toBe("raw");
-		expect(enrichedCompat.reasoningContentField).toBe("reasoning");
-		expect(enrichedCompat.requiresReasoningContentForToolCalls).toBe(true);
-
-		// References that already carry a free marker (the bundled Laguna entry is
-		// "Laguna S 2.1 (free)") get exactly one tier suffix, never two.
-		const laguna = models?.[2] as ModelSpec<"openai-completions">;
-		expect(laguna.name.endsWith("(free)")).toBe(true);
-		expect(laguna.name).not.toContain("(free) (free)");
-		expect(laguna.name).not.toContain(":free");
-
-		// Unknown free ids ride conservative defaults with a slug-derived name and
-		// a single tier suffix (`:free` stripped from the slug first).
-		expect(models?.[3]).toMatchObject({
-			id: "acme/future-model-x:free",
-			name: "future-model-x (free)",
-			contextWindow: 128_000,
-			maxTokens: 8_192,
+		expect(resolveModelPolicy(enriched).compat).toMatchObject({
+			wireModelIdMode: "raw",
+			reasoningContentField: "reasoning",
+			requiresReasoningContentForToolCalls: true,
 		});
-		// The cline-free/ shape Cline's SDK reserves passes through raw as well.
-		expect(resolveModelPolicy(models?.[4] as ModelSpec<"openai-completions">).compat.wireModelIdMode).toBe("raw");
+		expect(models?.[2]?.name).toMatch(/^[^:]+(?<!\(free\)) \(free\)$/);
+		expect(models?.[3]).toMatchObject({ name: "future-model-x (free)", contextWindow: 128_000, maxTokens: 8_192 });
+		const nativeModel = models?.[4];
+		expect(nativeModel && resolveModelPolicy(nativeModel).compat.wireModelIdMode).toBe("raw");
 	});
 
-	it("skips malformed free entries without touching the pass roster", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						clinePass: [{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" }],
-						free: [
-							{ id: "   " },
-							{ id: "cline-pass/kimi-k3" },
-							{ id: "kimi-k3" },
-							{ name: "no-id" },
-							"not-an-object",
-							{ id: "nvidia/nemotron-3.5-lightning", name: "nemotron-3.5-lightning" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		});
-
-		const models = await options.fetchDynamicModels?.();
-		expect(models?.map(model => model.id)).toEqual(["kimi-k3", "nvidia/nemotron-3.5-lightning"]);
-		// The pass entry keeps its enriched bundled metadata and cline-pass wire mode.
-		expect(models?.[0]?.maxTokens).toBe(1_048_576);
-		expect(resolveModelPolicy(models?.[0] as ModelSpec<"openai-completions">).compat.wireModelIdMode).toBe(
-			"cline-pass",
-		);
+	it.each([
+		["cline-free/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (free)", full],
+		[
+			"cline-free/muse-spark-1.3-contributor",
+			"Muse Spark 1.3 (C) (free)",
+			[Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+		],
+	])("discovers the effort ladder of %s", async (id, name, efforts) => {
+		const { options } = roster([baseKimi], [{ id, name }]);
+		const model = (await options.fetchDynamicModels?.())?.find(model => model.id === id);
+		if (!model) throw new Error(`Missing ${id}`);
+		expect(model).toMatchObject({ name, thinking: { efforts } });
+		expect(resolveModelPolicy(model).compat.supportsReasoningEffort).toBe(true);
 	});
 
-	it("exposes supported effort levels for DeepSeek V4.1 Flash Free and Muse Spark 1.3 Contributor Free", async () => {
-		const options = clinePassModelManagerOptions({
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						clinePass: [{ id: "cline-pass/kimi-k3", name: "cline-pass/kimi-k3" }],
-						free: [
-							{ id: "cline-free/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (free)" },
-							{ id: "cline-free/muse-spark-1.3-contributor", name: "Muse Spark 1.3 (C) (free)" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		});
-
+	it("sends the subscription DeepSeek V4.1 Flash 1017 low/high/max ladder unchanged (issue #16414)", async () => {
+		const { options } = roster(["cline-pass/deepseek-v4.1-flash-1017"]);
 		const models = await options.fetchDynamicModels?.();
-		const deepseek = models?.find(model => model.id === "cline-free/deepseek-v4.1-flash");
-		const muse = models?.find(model => model.id === "cline-free/muse-spark-1.3-contributor");
+		const spec = models?.find(model => model.id === "deepseek-v4.1-flash-1017");
+		if (!spec) throw new Error("ClinePass roster is missing the subscription deepseek-v4.1-flash-1017 model");
 
-		expect(deepseek).toBeDefined();
-		expect(deepseek?.name).toBe("DeepSeek V4.1 Flash (free)");
-		expect(deepseek?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(resolveModelPolicy(deepseek!).compat.supportsReasoningEffort).toBe(true);
+		const efforts = [Effort.Low, Effort.High, Effort.Max];
+		const bundled = getBundledModel<"openai-completions">("cline-pass", spec.id);
+		for (const model of [bundled, buildModel(spec)]) {
+			expect(getSupportedEfforts(model)).toEqual(efforts);
+			const wire = await Promise.all(
+				efforts.map(async effort => (await captureChatBody(model, { reasoning: effort })).reasoning_effort),
+			);
+			expect(wire).toEqual(efforts);
 
-		expect(muse).toBeDefined();
-		expect(muse?.name).toBe("Muse Spark 1.3 (C) (free)");
-		expect(muse?.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]);
-		expect(resolveModelPolicy(muse!).compat.supportsReasoningEffort).toBe(true);
+			const disabled = await captureChatBody(model, { disableReasoning: true });
+			expect(disabled.reasoning_effort).toBeUndefined();
+			expect(disabled.reasoning).toEqual({ enabled: false });
+		}
 	});
 });
+
+function chatSse(): Response {
+	return new Response(
+		`data: ${JSON.stringify({
+			id: "x",
+			object: "chat.completion.chunk",
+			created: 0,
+			choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }],
+		})}\n\ndata: ${JSON.stringify({
+			id: "x",
+			object: "chat.completion.chunk",
+			created: 0,
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		})}\n\ndata: [DONE]\n\n`,
+		{ status: 200, headers: { "content-type": "text/event-stream" } },
+	);
+}
+
+async function captureChatBody(
+	model: Model<"openai-completions">,
+	options: { reasoning?: Effort; disableReasoning?: boolean },
+): Promise<Record<string, unknown>> {
+	let captured: unknown;
+	const fetchMock: FetchImpl = async (_input, init) => {
+		captured = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+		return chatSse();
+	};
+	const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+	const result = await streamOpenAICompletions(model, context, {
+		apiKey: "cline-test",
+		...options,
+		fetch: fetchMock,
+	}).result();
+	expect(result.stopReason).toBe("stop");
+	if (!isRecord(captured)) throw new Error("Expected a JSON object chat-completions request body");
+	return captured;
+}

@@ -159,36 +159,6 @@ function buildReverseMap(): ReadonlyMap<string, Canonical> {
 	return reverse;
 }
 
-export function normalizeQuery(query: string): string {
-	const canonicalWords = new Set<string>();
-	for (const rawWord of query.toLowerCase().split(/\s+/)) {
-		if (rawWord.length === 0 || STOP_WORDS.has(rawWord)) continue;
-		canonicalWords.add(WORD_TO_CANONICAL.get(rawWord) ?? rawWord);
-	}
-	return Array.from(canonicalWords).sort().join(" ");
-}
-export function expandQuery(query: string): string {
-	const words = query.toLowerCase().split(/\s+/);
-	const expandedParts: string[] = [];
-	for (const word of words) {
-		if (word.length === 0) continue;
-		if (STOP_WORDS.has(word)) {
-			expandedParts.push(word);
-			continue;
-		}
-		const canonical = WORD_TO_CANONICAL.get(word);
-		if (canonical !== undefined) {
-			const group = SYNONYM_GROUPS[canonical];
-			let expanded = `(${canonical}`;
-			for (const synonym of group) expanded += `|${synonym}`;
-			expanded += ")";
-			expandedParts.push(expanded);
-		} else {
-			expandedParts.push(word);
-		}
-	}
-	return expandedParts.join(" ");
-}
 export function getSynonyms(word: string): string[] {
 	const lowered = word.toLowerCase();
 	const canonical = WORD_TO_CANONICAL.get(lowered);

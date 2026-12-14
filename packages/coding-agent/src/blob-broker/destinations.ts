@@ -54,6 +54,25 @@ export interface BlobDestinationMetadata<Id extends string = string> {
 
 const noFields = [] as const;
 
+/** Access key credentials every S3-compatible destination takes. */
+const s3Credentials: readonly BlobDestinationCredentialDescriptor[] = [
+	{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
+	{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
+	{ key: "sessionToken", label: "Session token", secret: true },
+];
+
+/** Object placement and publication options shared by the S3-compatible stores; `pathStyle` is its default. */
+function s3ObjectOptions(pathStyle: boolean): BlobDestinationOptionDescriptor[] {
+	return [
+		{ key: "keyPrefix", label: "Object key prefix", type: "string" },
+		{ key: "prefix", label: "Object prefix", type: "string" },
+		{ key: "path", label: "Object path", type: "string" },
+		{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: pathStyle },
+		{ key: "publicBaseUrl", label: "Public base URL", type: "string" },
+		{ key: "cacheControl", label: "Cache-Control", type: "string" },
+	];
+}
+
 /** Complete static registry of built-in blob publication destinations. */
 export const BUILTIN_BLOB_DESTINATIONS = {
 	imgur: {
@@ -257,11 +276,7 @@ export const BUILTIN_BLOB_DESTINATIONS = {
 			{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: false },
 			{ key: "cacheControl", label: "Cache-Control", type: "string" },
 		],
-		credentials: [
-			{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
-			{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
-			{ key: "sessionToken", label: "Session token", secret: true },
-		],
+		credentials: s3Credentials,
 	},
 	"google-cloud-storage": {
 		id: "google-cloud-storage",
@@ -757,18 +772,9 @@ export const BUILTIN_BLOB_DESTINATIONS = {
 			{ key: "accountId", label: "Account ID", type: "string" },
 			{ key: "region", label: "Region", type: "string", default: "auto" },
 			{ key: "bucket", label: "Bucket", type: "string", required: true },
-			{ key: "keyPrefix", label: "Object key prefix", type: "string" },
-			{ key: "prefix", label: "Object prefix", type: "string" },
-			{ key: "path", label: "Object path", type: "string" },
-			{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: true },
-			{ key: "publicBaseUrl", label: "Public base URL", type: "string" },
-			{ key: "cacheControl", label: "Cache-Control", type: "string" },
+			...s3ObjectOptions(true),
 		],
-		credentials: [
-			{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
-			{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
-			{ key: "sessionToken", label: "Session token", secret: true },
-		],
+		credentials: s3Credentials,
 	},
 	tigris: {
 		id: "tigris",
@@ -780,18 +786,9 @@ export const BUILTIN_BLOB_DESTINATIONS = {
 			{ key: "endpoint", label: "Endpoint", type: "string" },
 			{ key: "bucket", label: "Bucket", type: "string", required: true },
 			{ key: "region", label: "Region", type: "string", default: "auto" },
-			{ key: "keyPrefix", label: "Object key prefix", type: "string" },
-			{ key: "prefix", label: "Object prefix", type: "string" },
-			{ key: "path", label: "Object path", type: "string" },
-			{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: false },
-			{ key: "publicBaseUrl", label: "Public base URL", type: "string" },
-			{ key: "cacheControl", label: "Cache-Control", type: "string" },
+			...s3ObjectOptions(false),
 		],
-		credentials: [
-			{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
-			{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
-			{ key: "sessionToken", label: "Session token", secret: true },
-		],
+		credentials: s3Credentials,
 	},
 	minio: {
 		id: "minio",
@@ -803,18 +800,9 @@ export const BUILTIN_BLOB_DESTINATIONS = {
 			{ key: "endpoint", label: "Endpoint", type: "string", required: true },
 			{ key: "bucket", label: "Bucket", type: "string", required: true },
 			{ key: "region", label: "Region", type: "string", default: "us-east-1" },
-			{ key: "keyPrefix", label: "Object key prefix", type: "string" },
-			{ key: "prefix", label: "Object prefix", type: "string" },
-			{ key: "path", label: "Object path", type: "string" },
-			{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: true },
-			{ key: "publicBaseUrl", label: "Public base URL", type: "string" },
-			{ key: "cacheControl", label: "Cache-Control", type: "string" },
+			...s3ObjectOptions(true),
 		],
-		credentials: [
-			{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
-			{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
-			{ key: "sessionToken", label: "Session token", secret: true },
-		],
+		credentials: s3Credentials,
 	},
 	garage: {
 		id: "garage",
@@ -826,65 +814,23 @@ export const BUILTIN_BLOB_DESTINATIONS = {
 			{ key: "endpoint", label: "Endpoint", type: "string", required: true },
 			{ key: "bucket", label: "Bucket", type: "string", required: true },
 			{ key: "region", label: "Region", type: "string", default: "garage" },
-			{ key: "keyPrefix", label: "Object key prefix", type: "string" },
-			{ key: "prefix", label: "Object prefix", type: "string" },
-			{ key: "path", label: "Object path", type: "string" },
-			{ key: "pathStyle", label: "Path-style requests", type: "boolean", default: true },
-			{ key: "publicBaseUrl", label: "Public base URL", type: "string" },
-			{ key: "cacheControl", label: "Cache-Control", type: "string" },
+			...s3ObjectOptions(true),
 		],
-		credentials: [
-			{ key: "accessKeyId", label: "Access key ID", required: true, secret: false },
-			{ key: "secretAccessKey", label: "Secret access key", required: true, secret: true },
-			{ key: "sessionToken", label: "Session token", secret: true },
-		],
+		credentials: s3Credentials,
 	},
 } as const satisfies Record<string, BlobDestinationMetadata>;
 
 /** Identifier of any built-in blob destination, derived from registry keys. */
 export type BlobDestinationId = keyof typeof BUILTIN_BLOB_DESTINATIONS;
 
-/** Exhaustive mapping of ShareX `ImageDestination` members to registry entries. */
-export const SHAREX_IMAGE_DESTINATIONS = {
-	Imgur: "imgur",
-	ImageShack: "imageshack",
-	Flickr: "flickr",
-	Photobucket: "photobucket",
-	Chevereto: "chevereto",
-	Vgyme: "vgyme",
-	CustomImageUploader: "custom-image-uploader",
-	FileUploader: "file-uploader",
-} as const satisfies Record<string, BlobDestinationId>;
+/** Destinations that make the local blob server reachable instead of uploading its bytes. */
+export type ExposureKind = Extract<
+	(typeof BUILTIN_BLOB_DESTINATIONS)[BlobDestinationId],
+	{ family: "tunnel" | "local-serving" }
+>["id"];
 
-/** Exhaustive mapping of ShareX `FileDestination` members to registry entries. */
-export const SHAREX_FILE_DESTINATIONS = {
-	Dropbox: "dropbox",
-	FTP: "ftp",
-	OneDrive: "onedrive",
-	GoogleDrive: "google-drive",
-	Puush: "puush",
-	Box: "box",
-	AmazonS3: "amazon-s3",
-	GoogleCloudStorage: "google-cloud-storage",
-	AzureStorage: "azure-storage",
-	BackblazeB2: "backblaze-b2",
-	OwnCloud: "owncloud",
-	MediaFire: "mediafire",
-	Pushbullet: "pushbullet",
-	SendSpace: "sendspace",
-	Localhostr: "localhostr",
-	Lambda: "lambda",
-	Pomf: "pomf",
-	Uguu: "uguu",
-	Seafile: "seafile",
-	Streamable: "streamable",
-	Sul: "s-ul",
-	Lithiio: "lobfile",
-	Transfersh: "transfer-sh",
-	Plik: "plik",
-	YouTube: "youtube",
-	Vault_ooo: "vault",
-	SharedFolder: "shared-folder",
-	Email: "email",
-	CustomFileUploader: "custom-file-uploader",
-} as const satisfies Record<string, BlobDestinationId>;
+/** Test the serving mode without loading the local server or its upload clients. */
+export function isServeKind(kind: BlobDestinationId): kind is ExposureKind {
+	const family = BUILTIN_BLOB_DESTINATIONS[kind]?.family;
+	return family === "tunnel" || family === "local-serving";
+}

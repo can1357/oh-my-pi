@@ -7,13 +7,10 @@
  * wording, and add-flow logic stay in the per-controller files because they
  * diverge in workflow.
  */
-import { Text } from "@oh-my-pi/pi-tui";
 import type { SourceMeta } from "../../capability/types";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
-import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { parseCommandArgs } from "../../utils/command-args";
+import { shortenPath } from "../../utils/render-utils";
 import type { InteractiveModeContext } from "../types";
+import { ruledTextView } from "./command-views";
 
 export type ScopeValue = "project" | "user";
 
@@ -27,44 +24,6 @@ export function readScopeFlag(value: string | undefined): ScopeFlagResult {
 		return { ok: false, error: "Invalid --scope value. Use project or user." };
 	}
 	return { ok: true, scope: value };
-}
-
-export type RemoveArgs = { name: string | undefined; scope: ScopeValue };
-
-export type ParseRemoveResult = { ok: true; value: RemoveArgs } | { ok: false; error: string };
-
-/**
- * Parse the argument tail of `/<cmd> remove <name> [--scope project|user]`.
- *
- * `rest` is the text after the subcommand keyword. The caller is responsible
- * for emitting the command-specific "<entity> name required" usage hint when
- * `value.name` is undefined.
- */
-export function parseRemoveArgs(rest: string): ParseRemoveResult {
-	const tokens = parseCommandArgs(rest);
-
-	let name: string | undefined;
-	let scope: ScopeValue = "project";
-	let i = 0;
-
-	if (tokens.length > 0 && !tokens[0].startsWith("-")) {
-		name = tokens[0];
-		i = 1;
-	}
-
-	while (i < tokens.length) {
-		const token = tokens[i];
-		if (token === "--scope") {
-			const r = readScopeFlag(tokens[i + 1]);
-			if (!r.ok) return { ok: false, error: r.error };
-			scope = r.scope;
-			i += 2;
-			continue;
-		}
-		return { ok: false, error: `Unknown option: ${token}` };
-	}
-
-	return { ok: true, value: { name, scope } };
 }
 
 /**
@@ -96,14 +55,7 @@ export function* groupBySource<T>(
 	}
 }
 
-/**
- * Render a message block (DynamicBorder / Text / DynamicBorder) into the chat
- * container and request a render.
- */
+/** Show command output between two rules (deferred while a turn streams). */
 export function showCommandMessage(ctx: InteractiveModeContext, text: string): void {
-	const block = new TranscriptBlock();
-	block.addChild(new DynamicBorder());
-	block.addChild(new Text(text, 1, 1));
-	block.addChild(new DynamicBorder());
-	ctx.presentCommandOutput(block);
+	ctx.presentCommandOutput(() => ruledTextView(text));
 }

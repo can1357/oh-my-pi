@@ -1,8 +1,15 @@
 // Provider-wire compat for "openrouter"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openrouter" {
+	endpoint-type "gateway" {
+		// OpenRouter-schema listings; relays copying the schema serve its wire.
+		detect entry-has="architecture pricing top_provider"
+	}
 	default-model "openai/gpt-5.5"
 	env "OPENROUTER_API_KEY"
+	on-api "openrouter" "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
 	// A keyed `/models` call is filtered by workspace guardrails (model and
 	// provider allow-lists); an anonymous call returns the public roster. A
 	// successful fetch therefore replaces bundled chat rows.
@@ -61,6 +68,7 @@ provider "openrouter" {
 			limits context=128000 max-tokens=115200
 			supports-tools #false
 		}
+		// OpenRouter lists MAI-Transcribe 1.5 with `expiration_date` 2026-12-22.
 		model "microsoft/mai-transcribe-1.5" name="Microsoft AI: MAI-Transcribe 1.5" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
 			reasoning #false
 			input "text"
@@ -69,6 +77,62 @@ provider "openrouter" {
 			supports-tools #false
 		}
 		model "microsoft/mai-transcribe-2" name="Microsoft AI: MAI-Transcribe 2" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "openai/gpt-transcribe" name="OpenAI: GPT Transcribe" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "openai/whisper-large-v3-turbo" name="OpenAI: Whisper Large V3 Turbo" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "nvidia/nemotron-3.5-transcribe" name="NVIDIA: Nemotron 3.5 Transcribe" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "elevenlabs/scribe-v2" name="ElevenLabs: Scribe v2" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "assemblyai/universal-3-6-pro" name="AssemblyAI: Universal-3.6 Pro" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "deepgram/nova-3" name="Deepgram: Nova-3" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "qwen/qwen3-asr-1.7b" name="Qwen: Qwen3 ASR 1.7B" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "x-ai/grok-stt-2.0" name="xAI: Grok STT 2.0" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
 			reasoning #false
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
@@ -130,6 +194,10 @@ provider "openrouter" {
 	models "~typesafe/*" "typesafe/*" {
 		kind "judge"
 	}
+	// Jev Router is a chat/completions router, not a Decisions model.
+	models "typesafe/jev-router" {
+		kind "chat"
+	}
 	models "~typesafe/jev-latest" "typesafe/jev-1.13" "typesafe/jev-1.14" {
 		input-modalities "text" "image"
 		judgment-image-input {
@@ -151,7 +219,9 @@ provider "openrouter" {
 		kind "video"
 	}
 	models "openai/whisper-1" "openai/whisper-large-v3" "openai/gpt-4o-transcribe" \
-		"microsoft/mai-transcribe-1.5" "microsoft/mai-transcribe-2" {
+		"microsoft/mai-transcribe-1.5" "microsoft/mai-transcribe-2" "openai/gpt-transcribe" \
+		"openai/whisper-large-v3-turbo" "nvidia/nemotron-3.5-transcribe" "elevenlabs/scribe-v2" \
+		"assemblyai/universal-3-6-pro" "deepgram/nova-3" "qwen/qwen3-asr-1.7b" "x-ai/grok-stt-2.0" {
 		kind "stt"
 	}
 
@@ -166,6 +236,22 @@ provider "openrouter" {
 		// grammars; retry the turn without strict tools. Replaces the
 		// isOpenRouterAnthropicModel checks in the OpenAI request builders.
 		retry-without-strict-on-grammar-error #true
+		// Claude on OpenRouter does not require synthetic reasoning items on
+		// tool-call turns; injecting "reasoning unavailable" placeholders or
+		// duplicating demoted foreign reasoning as both `reasoning_text` and
+		// `output_text` trips Anthropic's `reasoning_extraction` classifier.
+		// Same-model Claude reasoning replays via native providerPayload /
+		// `reasoning_details` independently of this flag.
+		requires-reasoning-content-for-tool-calls #false
+	}
+	class "gemini" {
+		// OpenRouter translates raw string tool outputs (`function_call_output.output`
+		// and Chat Completions `tool.content`) into Gemini's `functionResponse.response`
+		// Struct using a loose parser that extracts `{…}`, `}…{`, JSONL, and `k: "v"`
+		// fragments and silently drops surrounding text. Pre-wrapping as a valid JSON
+		// object string (`{"output":…}` / `{"error":…}`) lets `JSON.parse` succeed
+		// directly with no double-escaping.
+		wrap-tool-result-json #true
 	}
 	class "meta" {
 		family "muse-spark" {
@@ -179,6 +265,17 @@ provider "openrouter" {
 	models "meta/muse-spark-1.1" "meta/muse-spark-1.2" "meta/muse-spark-1.2-contributor" \
 		"meta/muse-spark-1.3" "meta/muse-spark-1.3-contributor" "meta/muse-wonder" {
 		supports-tool-choice #false
+	}
+	// OpenRouter also routes these Muse SKUs to Google Vertex (endpoints listing,
+	// 2026-12-03), whose 30 MB request cap rejects an image-heavy history with 400
+	// "The message size (N bytes) exceeds 30.000MB limit". Inline images keep
+	// 24 MB; the body limit lets the newest user message's and tool result's
+	// images use the rest. Applied only on openrouter.ai; a custom baseUrl keeps
+	// its own limit.
+	models "meta/muse-ember" "meta/muse-spark-1.3" "meta/muse-wonder" {
+		catalog-endpoint-budgets #true
+		inline-image-byte-budget 24000000
+		request-body-byte-limit 30000000
 	}
 	class "minimax" {
 		family "m3" {

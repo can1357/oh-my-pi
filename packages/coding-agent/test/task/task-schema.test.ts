@@ -2,34 +2,28 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 
 let taskSchemaSessionIndex = 0;
 
-function createSession(
-	options: {
-		settings?: Record<string, unknown>;
-	} = {},
-): ToolSession {
-	return {
-		cwd: `/tmp/task-schema-${taskSchemaSessionIndex++}`,
-		hasUI: false,
-		settings: Settings.isolated({
-			"task.isolation.enabled": false,
-			"task.batch": false,
-			...options.settings,
-		}),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-	} as unknown as ToolSession;
+function createSession(settings?: Record<string, unknown>) {
+	return taskSession(
+		{ "task.isolation.enabled": false, "task.batch": false, ...settings },
+		{
+			cwd: `/tmp/task-schema-${taskSchemaSessionIndex++}`,
+		},
+	);
+}
+
+function toolFor(settings?: Record<string, unknown>) {
+	mockDiscovery([]);
+	return TaskTool.create(createSession(settings));
 }
 
 // Contract: the single-spawn schema (`task.batch: false`; the exported
@@ -121,8 +115,7 @@ describe("task schema per-call model field", () => {
 		["eval", false],
 		["on", true],
 	] as const)("advertises model only when task.perCallModel allows task calls (%s)", async (mode, advertised) => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
-		const tool = await TaskTool.create(createSession({ settings: { "task.perCallModel": mode } }));
+		const tool = await toolFor({ "task.perCallModel": mode });
 		expect(JSON.stringify(tool.parameters.toJsonSchema()).includes('"model"')).toBe(advertised);
 	});
 
@@ -135,7 +128,7 @@ describe("task spawn validation", () => {
 	});
 
 	async function executeText(params: unknown, agents: AgentDefinition[] = []): Promise<string> {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
+		mockDiscovery(agents);
 		const tool = await TaskTool.create(createSession());
 		const result = await tool.execute("tool-call", params);
 		return result.content.find(part => part.type === "text")?.text ?? "";
@@ -182,20 +175,14 @@ describe("task spawn validation", () => {
 	});
 
 	it("advertises approved selectors only while task.perCallModel is on", async () => {
-		const description = async (mode: string) => {
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
-			return (
-				await TaskTool.create(
-					createSession({
-						settings: {
-							"task.perCallModel": mode,
-							modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
-							"task.perCallModelAllow": ["openai/gpt-5.5"],
-						},
-					}),
-				)
+		const description = async (mode: string) =>
+			(
+				await toolFor({
+					"task.perCallModel": mode,
+					modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
+					"task.perCallModelAllow": ["openai/gpt-5.5"],
+				})
 			).description;
-		};
 		for (const mode of ["off", "eval"]) {
 			const text = await description(mode);
 			for (const guidance of ["`model`: one exact", "anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) {
@@ -210,25 +197,20 @@ describe("task spawn validation", () => {
 	});
 
 	it("omits kind roles, role aliases, and default/inherit selectors from approved models", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
-		const tool = await TaskTool.create(
-			createSession({
-				settings: {
-					"task.perCallModel": "on",
-					modelRoles: {
-						smol: "anthropic/claude-haiku-4-5",
-						image: "hidden/image",
-						judge: "hidden/judge",
-						alias: "@smol",
-						legacyAlias: "pi/slow",
-						wildcardAlias: "*",
-						useDefault: "default",
-						inherited: "inherit",
-						slow: "openai/gpt-5.5",
-					},
-				},
-			}),
-		);
+		const tool = await toolFor({
+			"task.perCallModel": "on",
+			modelRoles: {
+				smol: "anthropic/claude-haiku-4-5",
+				image: "hidden/image",
+				judge: "hidden/judge",
+				alias: "@smol",
+				legacyAlias: "pi/slow",
+				wildcardAlias: "*",
+				useDefault: "default",
+				inherited: "inherit",
+				slow: "openai/gpt-5.5",
+			},
+		});
 		const text = tool.description;
 		for (const advertised of ["anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) expect(text).toContain(advertised);
 		for (const omitted of ["hidden/image", "hidden/judge", "`@smol`", "`pi/slow`", "`*`", "`default`", "`inherit`"]) {
@@ -237,12 +219,10 @@ describe("task spawn validation", () => {
 	});
 
 	it("advertises provider-qualified role values as written and omits globs, without consulting the model registry", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		mockDiscovery([]);
 		const session = createSession({
-			settings: {
-				"task.perCallModel": "on",
-				modelRoles: { review: " mock/second:high, mock/*, mock/first, mock/* " },
-			},
+			"task.perCallModel": "on",
+			modelRoles: { review: " mock/second:high, mock/*, mock/first, mock/* " },
 		});
 		const catalogLookup = vi.fn(() => [{ provider: "mock", id: "registry-expanded" }]);
 		Object.assign(session, { modelRegistry: { getAll: catalogLookup, getAvailable: catalogLookup } });
@@ -253,11 +233,9 @@ describe("task spawn validation", () => {
 	});
 
 	it("advertises a bare role's resolved exact model selector", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		mockDiscovery([]);
 		const model = createMockModel({ id: "target" });
-		const session = createSession({
-			settings: { "task.perCallModel": "on", modelRoles: { review: "target" } },
-		});
+		const session = createSession({ "task.perCallModel": "on", modelRoles: { review: "target" } });
 		Object.assign(session, { modelRegistry: { getAll: () => [model], getAvailable: () => [model] } });
 		const text = (await TaskTool.create(session)).description;
 		expect(text).toContain("`mock/target` (review)");
@@ -265,7 +243,7 @@ describe("task spawn validation", () => {
 	});
 
 	it("offers the caller's own model only when one selector can name it", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		mockDiscovery([]);
 		const ownModel = createMockModel({ id: "own" });
 		// Several `only` upstreams: no single selector names this route.
 		const multiRouteModel = {
@@ -275,7 +253,9 @@ describe("task spawn validation", () => {
 		const description = async (activeModel: Model) => {
 			// No roles grant a model; the allowlist entry shows the advertisement still renders when the clause is withheld.
 			const session = createSession({
-				settings: { "task.perCallModel": "on", modelRoles: {}, "task.perCallModelAllow": ["mock/own"] },
+				"task.perCallModel": "on",
+				modelRoles: {},
+				"task.perCallModelAllow": ["mock/own"],
 			});
 			Object.assign(session, { getActiveModel: () => activeModel });
 			return (await TaskTool.create(session)).description;
@@ -289,14 +269,12 @@ describe("task spawn validation", () => {
 	});
 
 	it("refreshes approved selectors and their allowlist from current settings", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		mockDiscovery([]);
 		// Distinct role and allowlist text, so each check proves its own refresh.
 		const session = createSession({
-			settings: {
-				"task.perCallModel": "on",
-				modelRoles: { smol: "mock/original-role" },
-				"task.perCallModelAllow": ["mock/original-role", "mock/original-allowed"],
-			},
+			"task.perCallModel": "on",
+			modelRoles: { smol: "mock/original-role" },
+			"task.perCallModelAllow": ["mock/original-role", "mock/original-allowed"],
 		});
 		const tool = await TaskTool.create(session);
 		expect(tool.description).toContain("`mock/original-role` (smol)");
@@ -311,5 +289,15 @@ describe("task spawn validation", () => {
 
 		cfgTaskPerCallModel.override(session.settings, "off");
 		expect(tool.description).not.toContain("mock/replacement");
+	});
+
+	it.each([
+		["permissive (default)", undefined, "default permissive"],
+		["strict", "strict", "default strict"],
+	] as const)("tells the model that subagents of a %s session inherit its schemaMode", async (_label, mode, line) => {
+		mockDiscovery([]);
+		const session = createSession({ "task.structured": true });
+		session.outputSchemaMode = mode;
+		expect((await TaskTool.create(session)).description).toContain(line);
 	});
 });

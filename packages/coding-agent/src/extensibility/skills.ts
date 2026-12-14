@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import {
 	getProjectDir,
 	isEnoent,
@@ -8,6 +9,8 @@ import {
 	prompt,
 	relativePathWithinNormalizedRoot,
 } from "@oh-my-pi/pi-utils";
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { richTextToPlainCopy } from "../atoms/format";
 import {
 	isValidManagedSkillName,
 	MANAGED_SKILLS_PROVIDER_ID,
@@ -18,12 +21,7 @@ import { skillCapability } from "../capability/skill";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { Settings } from "../config/settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "./settings";
-import {
-	type Skill as CapabilitySkill,
-	isUserSourceEnabled,
-	loadCapability,
-	type SkillFrontmatter,
-} from "../discovery";
+import { type Skill as CapabilitySkill, loadCapability, type SkillFrontmatter } from "../discovery";
 import {
 	clearPluginRootsAndCaches,
 	compareSkillOrder,
@@ -31,10 +29,11 @@ import {
 	registeredPluginRootOf,
 	scanSkillsFromDir,
 } from "../discovery/helpers";
-import { allowsSkillTokens, SKILL_TOKEN_RE } from "@oh-my-pi/pi-tui/prompt/skill-tokens";
+import { allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-tokens";
 import autoloadTemplate from "../prompts/skills/autoload.md" with { type: "text" };
 import userInvocationTemplate from "../prompts/skills/user-invocation.md" with { type: "text" };
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
+import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import type { SkillPromptDetails } from "../session/messages";
 import { expandTilde } from "../tools/path-utils";
 
@@ -60,8 +59,46 @@ export interface Skill {
 	 * every `skill://` resource access must realpath-resolve within it.
 	 */
 	containRoot?: string;
+	/**
+	 * Plugin install path supplying this skill (Claude marketplace plugins).
+	 * `${CLAUDE_PLUGIN_ROOT}` / `${OMP_PLUGIN_ROOT}` in the skill's Markdown
+	 * body are substituted with it when the body is read (#20165).
+	 */
+	pluginRoot?: string;
 	/** Source metadata for display */
 	_source?: SourceMeta;
+}
+
+/**
+ * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
+ * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).
+ * Hidden skills stay reachable through `skill://<name>` and `/skill:<name>`.
+ */
+export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefined): boolean {
+	return skill.hide !== true && hidden?.has(skill.name) !== true;
+}
+
+/**
+ * Filters `skills` by an agent definition's `skills` allowlist. Undefined keeps every skill; otherwise a skill is
+ * kept when its name matches any entry as a `Bun.Glob` pattern (the `skills.includeSkills` rule, so an exact name
+ * matches itself). An empty allowlist keeps none.
+ */
+export function filterSkillsByAllowlist<T extends readonly Skill[]>(
+	skills: T,
+	allowlist: readonly string[] | undefined,
+): T | Skill[] {
+	if (allowlist === undefined) return skills;
+	const patterns = allowlist.map(pattern => new Bun.Glob(pattern));
+	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
+}
+
+/**
+ * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
+ * but never edit the records `skill://` and the provenance checks resolve.
+ */
+export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
+	const source = skill._source && Object.freeze({ ...skill._source });
+	return Object.freeze({ ...skill, _source: source });
 }
 
 export interface SkillWarning {
@@ -84,7 +121,7 @@ export interface LoadSkillsResult {
  * Otherwise derived from the path so every other provider gets one without
  * plumbing: the directory owning `skills/` (a plugin or package root), else
  * the directory holding the skill (a custom skills root), else the provider.
- * Dotted homes (`~/.claude/skills`) are not meaningful names.
+ * Dotted homes (`.claude/skills`, `~/.agents/skills`) are not meaningful names.
  */
 function skillNamespace(skill: Pick<CapabilitySkill, "path" | "_source">): string {
 	let root = skill._source.pluginName;
@@ -248,11 +285,36 @@ export function isNameClaimedByAuthoredSkill(name: string): boolean {
 	);
 }
 
+/**
+ * Loads the skill an explicit `--skill <path>` names: a skill directory holding `SKILL.md`,
+ * a `SKILL.md` file (its directory is loaded), or a skills root, resolved against `cwd`.
+ * A missing path is a warning.
+ */
+export async function loadSkillPath(skillPath: string, cwd: string): Promise<LoadSkillsResult> {
+	const resolved = path.resolve(cwd, skillPath);
+	const stat = await fs.stat(resolved).catch(() => undefined);
+	if (!stat) return { skills: [], warnings: [{ skillPath: resolved, message: "Skill path does not exist" }] };
+	if (!stat.isDirectory() && path.basename(resolved) !== "SKILL.md") {
+		return { skills: [], warnings: [{ skillPath: resolved, message: "Skill file must be named SKILL.md" }] };
+	}
+	const dir = stat.isDirectory() ? resolved : path.dirname(resolved);
+	return loadSkillsFromDir({ dir, source: "custom:user", includeSelf: true });
+}
+
+/** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
+export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]): Skill[] {
+	if (explicit.length === 0) return skills;
+	const names = new Set(explicit.map(skill => skill.name));
+	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];
+}
+
 export interface LoadSkillsFromDirOptions {
 	/** Directory to scan for skills */
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
+	/** Also load `<dir>/SKILL.md` when `dir` is itself a skill directory. */
+	includeSelf?: boolean;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -266,6 +328,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			providerId,
 			level,
 			requireDescription: true,
+			includeSelf: options.includeSelf,
 		},
 	);
 
@@ -277,6 +340,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: options.source,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
+			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		})),
@@ -305,8 +369,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	const {
 		cwd = getProjectDir(),
 		enabled = true,
-		enableCodexUser = false,
-		enableClaudeUser = false,
 		enableClaudeProject = true,
 		enablePiUser = true,
 		enablePiProject = true,
@@ -330,21 +392,11 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		// — third-party CLI toggles must never silently hide them (cf. #2401). The
 		// master `enabled` flag above still gates them.
 		if (provider === MANAGED_SKILLS_PROVIDER_ID) return true;
-		if (provider === "codex" && level === "user") return enableCodexUser || isUserSourceEnabled("codex");
-		if (provider === "claude" && level === "user") return enableClaudeUser || isUserSourceEnabled("claude");
 		if (provider === "claude" && level === "project") return enableClaudeProject;
 		if (provider === "native" && level === "user") return enablePiUser;
 		if (provider === "native" && level === "project") return enablePiProject;
 		if (provider === "agents" && level === "user") return enableAgentsUser;
 		if (provider === "agents" && level === "project") return enableAgentsProject;
-		// User-scope claude-plugins skills carry the root's origin (#10743). omp's
-		// own installs (`omp` registry, `--plugin-dir`) are not the foreign
-		// ~/.claude/plugins tree, so the foreign opt-in gate applies only to
-		// claude-origin roots — parity with allowedRoots() in
-		// discovery/claude-plugins.ts. Without this, #10666's root-level fix is
-		// re-dropped here for every user-level claude-plugins skill.
-		if (provider === "claude-plugins" && source.origin !== undefined && source.origin !== "claude") return true;
-		if (level === "user") return isUserSourceEnabled(provider);
 		return true;
 	}
 
@@ -476,6 +528,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
+			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		};
@@ -519,6 +572,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 					source: "custom:user",
 					...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
+					...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 					hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 					_source: { ...capSkill._source, providerName: "Custom" },
 				},
@@ -602,6 +656,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
+			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		});
@@ -663,9 +718,9 @@ export interface SkillRediscoverySource {
  * and the discovery file cache still name the old directory, so both are dropped first. A holder
  * that rediscovers its own skills refreshes in place, so its list, its prompt and the process
  * snapshot follow. A fixed list (a subagent given its parent's) keeps every entry whose file still
- * exists; an entry whose file is gone is re-pointed, under the name it already has, at a fresh
- * discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when there
- * is none. The holder stores the result, so the next lookup needs no new pass.
+ * exists; an entry whose file is gone is re-pointed, under the name and listing it already has, at a
+ * fresh discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when
+ * there is none. The holder stores the result, so the next lookup needs no new pass.
  */
 export function rediscoverSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
 	const rediscover = () => rediscoverHostSkills(host);
@@ -700,8 +755,16 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 			continue;
 		}
 		const fresh = findStaleSkillStandIn(skill, discovered.skills);
-		// Under the name this list (and the prompt built from it) already gives it, if a collision renamed it.
-		if (fresh) repointed.push(fresh.name === skill.name ? fresh : { ...fresh, name: skill.name });
+		// Under the name and listing this list (and the prompt built from it) already give it: a collision can rename
+		// the skill, and the list's creator can hide a skill discovery lists (a skill its parent hid, an autoloaded
+		// skill an agent's `skills` allowlist leaves out).
+		if (fresh) {
+			repointed.push(
+				fresh.name === skill.name && fresh.hide === skill.hide
+					? fresh
+					: { ...fresh, name: skill.name, hide: skill.hide },
+			);
+		}
 	}
 	await host.replaceSkills?.(repointed);
 	return repointed;
@@ -810,6 +873,97 @@ export interface ParsedSkillInvocation {
 	prompt: string;
 }
 
+interface SkillToken {
+	name: string;
+	from: number;
+	to: number;
+}
+
+function locateSkillToken(text: string): SkillToken | undefined {
+	const trimmedStart = text.trimStart();
+	if (trimmedStart.startsWith("/skill:")) {
+		const spaceIndex = trimmedStart.search(/\s/);
+		const end = spaceIndex === -1 ? trimmedStart.length : spaceIndex;
+		const name = trimmedStart.slice("/skill:".length, end);
+		if (!name) return undefined;
+		const from = text.length - trimmedStart.length;
+		return { name, from, to: from + end };
+	}
+	if (!allowsSkillTokens(trimmedStart)) return undefined;
+	SKILL_TOKEN_RE.lastIndex = 0;
+	const match = SKILL_TOKEN_RE.exec(text);
+	if (!match) return undefined;
+	return { name: match[2]!, from: match.index + match[1]!.length, to: match.index + match[0].length };
+}
+
+/** Route on explicit draft text and skill atoms, never the contents of other atoms. */
+function skillRoutingPart(part: RichTextPart): string {
+	if (typeof part === "string") return part;
+	return part.type === "skill" ? ` /skill:${part.name} ` : " \ufffc ";
+}
+
+function trimSkillParts(parts: RichTextPart[]): void {
+	const first = parts[0];
+	if (typeof first === "string") {
+		parts[0] = first.trimStart();
+		if (!parts[0]) parts.shift();
+	}
+	const last = parts.at(-1);
+	if (typeof last === "string") {
+		parts[parts.length - 1] = last.trimEnd();
+		if (!parts.at(-1)) parts.pop();
+	}
+}
+
+/** Separate the selected token from the user arguments without expanding atoms. */
+export function splitSkillDraft(
+	draft: RichText,
+	name?: string,
+	path?: string,
+): { name: string; richText: readonly RichTextPart[]; argsRichText: readonly RichTextPart[] } | undefined {
+	const parts = flattenRichText(draft);
+	const index =
+		name === undefined
+			? -1
+			: parts.findIndex(part => typeof part !== "string" && part.type === "skill" && part.name === name);
+	let before: RichTextPart[];
+	let after: RichTextPart[];
+	if (index >= 0) {
+		const selected = parts[index]!;
+		if (typeof selected !== "string" && selected.type === "skill") path ??= selected.path;
+		before = parts.slice(0, index);
+		after = parts.slice(index + 1);
+	} else {
+		const token = locateSkillToken(parts.map(skillRoutingPart).join(""));
+		if (!token || (name !== undefined && token.name !== name)) return undefined;
+		name = token.name;
+		before = [];
+		after = [];
+		let offset = 0;
+		for (const part of parts) {
+			const end = offset + skillRoutingPart(part).length;
+			if (end <= token.from) before.push(part);
+			else if (offset >= token.to) after.push(part);
+			else if (typeof part === "string") {
+				if (offset < token.from) before.push(part.slice(0, token.from - offset));
+				if (end > token.to) after.push(part.slice(token.to - offset));
+			} else if (part.type === "skill" && part.name === name) {
+				path ??= part.path;
+			} else {
+				return undefined;
+			}
+			offset = end;
+		}
+	}
+	const skillName = name!;
+	const richText: RichTextPart[] = [...before, { type: "skill", name: skillName, path }, ...after];
+	trimSkillParts(before);
+	trimSkillParts(after);
+	const argsRichText =
+		before.length && after.length ? flattenRichText([before, " ", after]) : before.length ? before : after;
+	return { name: skillName, richText, argsRichText };
+}
+
 /**
  * Detect a `/skill:<name>` invocation in a user draft.
  *
@@ -821,44 +975,46 @@ export interface ParsedSkillInvocation {
  *
  * Mid-prompt detection is gated by {@link allowsSkillTokens}.
  */
-export function parseSkillInvocation(text: string): ParsedSkillInvocation | undefined {
-	const trimmedStart = text.trimStart();
-	const prompt = trimmedStart.trimEnd();
-	if (trimmedStart.startsWith("/skill:")) {
-		const spaceIndex = trimmedStart.search(/\s/);
-		const name =
-			spaceIndex === -1 ? trimmedStart.slice("/skill:".length) : trimmedStart.slice("/skill:".length, spaceIndex);
-		if (!name) return undefined;
-		const args = spaceIndex === -1 ? "" : trimmedStart.slice(spaceIndex + 1).trim();
-		return { name, args, prompt };
+export function parseSkillInvocation(
+	text: string,
+	richText?: readonly RichTextPart[],
+): (ParsedSkillInvocation & Pick<SkillPromptInput, "richText" | "argsRichText">) | undefined {
+	if (richText !== undefined) {
+		const split = splitSkillDraft(richText);
+		return (
+			split && {
+				...split,
+				args: richTextToPlainCopy(split.argsRichText).trim(),
+				prompt: richTextToPlainCopy(split.richText).trim(),
+			}
+		);
 	}
-	if (!allowsSkillTokens(trimmedStart)) return undefined;
-	SKILL_TOKEN_RE.lastIndex = 0;
-	const match = SKILL_TOKEN_RE.exec(text);
-	if (!match) return undefined;
-	const tokenStart = match.index + match[1].length;
-	const tokenEnd = match.index + match[0].length;
-	const name = match[2];
-	const before = text.slice(0, tokenStart).trimEnd();
-	const after = text.slice(tokenEnd).trimStart();
-	const args = [before, after]
-		.filter(part => part.length > 0)
-		.join(" ")
-		.trim();
-	return { name, args, prompt };
+	const token = locateSkillToken(text);
+	if (!token) return undefined;
+	const before = text.slice(0, token.from).trim();
+	const after = text.slice(token.to).trim();
+	return { name: token.name, args: before && after ? `${before} ${after}` : before || after, prompt: text.trim() };
 }
 
 export type SkillInvocationKind = "user" | "autoload";
 
-/** What the user typed around a skill token: `args` feed the template, `prompt` only the transcript. */
-export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> & Partial<Pick<ParsedSkillInvocation, "prompt">>;
+/** The draft drives the transcript; only its arguments feed the model template. */
+export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
+	Partial<Pick<ParsedSkillInvocation, "prompt">> & {
+		richText?: readonly RichTextPart[];
+		argsRichText?: readonly RichTextPart[];
+	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
-export async function loadSkillPromptBody(skill: Pick<Skill, "filePath">): Promise<string> {
+export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
 	const content = await Bun.file(skill.filePath).text();
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
 	// diagnostics to the loader, which already parsed this frontmatter.
-	return parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
+	let body = parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
+	// Claude Code parity (#20165): plugin skills resolve ${CLAUDE_PLUGIN_ROOT} /
+	// ${OMP_PLUGIN_ROOT} in the Markdown body when the content is loaded.
+	if (skill.pluginRoot !== undefined) body = substitutePluginRoot(body, skill.pluginRoot);
+	return body;
 }
 
 /** A skill's instruction body and the skill it was read from. */
@@ -903,44 +1059,64 @@ export function renderSkillPromptMessage(
 	input: SkillPromptInput,
 	body: string,
 	invocation: SkillInvocationKind = "user",
-	options?: { expandUserArgs?: (args: string) => string },
+	options?: { maskRichText?: (rich: RichText) => readonly RichTextPart[] },
 ): BuiltSkillPromptMessage {
 	const trimmedArgs = input.args.trim();
-	const renderedArgs =
-		invocation === "user" && trimmedArgs ? (options?.expandUserArgs?.(trimmedArgs) ?? trimmedArgs) : trimmedArgs;
-	let message: string;
-	if (invocation === "user") {
-		// User-invoked skills announce themselves and expose their skill directory
-		// so the model resolves the skill's own relative paths (scripts/, templates/).
-		message = prompt
-			.render(userInvocationTemplate, {
-				name: skill.name,
-				body,
-				baseDir: skill.baseDir,
-				userArgs: renderedArgs || undefined,
-			})
-			.trim();
-	} else {
-		// Autoload skills are hidden, non-user context — they MUST NOT claim the
-		// user invoked them; this keeps the minimal provenance-only format.
-		message = prompt
+	const mask = options?.maskRichText;
+	const details: SkillPromptDetails = {
+		name: skill.name,
+		path: skill.filePath,
+		lineCount: body ? body.split("\n").length : 0,
+	};
+	if (invocation === "autoload") {
+		// Hidden context must not claim that the user invoked this skill.
+		const message = prompt
 			.render(autoloadTemplate, {
 				body,
 				filePath: skill.filePath,
 				userArgs: trimmedArgs || undefined,
 			})
 			.trim();
+		return { message, details: { ...details, args: trimmedArgs || undefined, prompt: input.prompt } };
 	}
-	return {
-		message,
-		details: {
+
+	const draft =
+		input.richText ?? input.prompt ?? (trimmedArgs ? `/skill:${skill.name} ${trimmedArgs}` : `/skill:${skill.name}`);
+	const split = splitSkillDraft(draft, skill.name, skill.filePath);
+	const draftSource = split?.richText ?? draft;
+	details.richText = mask?.(draftSource) ?? split?.richText ?? flattenRichText(draft);
+	if (input.richText !== undefined || input.prompt !== undefined) {
+		details.prompt = richTextToPlainCopy(details.richText).trim();
+	}
+	if (mask) {
+		details.name = richTextToPlainCopy(mask(skill.name));
+		// A masked path is no longer a valid navigation target.
+		if (richTextToPlainCopy(mask(skill.filePath)) !== skill.filePath) details.path = "";
+	}
+	const authoredArgs = input.argsRichText ?? (input.richText === undefined ? undefined : split?.argsRichText);
+	const args = mask?.(authoredArgs ?? trimmedArgs) ?? authoredArgs;
+	const plainArgs = args ? richTextToPlainCopy(args).trim() : trimmedArgs;
+	details.args = plainArgs || undefined;
+	const structuredArgs = args?.some(part => typeof part !== "string") === true;
+	const hasArgs = structuredArgs || plainArgs.length > 0;
+	// The argument slot is the last text in the template. Render the prefix once
+	// with that branch enabled, then discard the sentinel, not the slot's space.
+	const slot = "\u0000";
+	const rendered = prompt
+		.render(userInvocationTemplate, {
 			name: skill.name,
-			path: skill.filePath,
-			args: trimmedArgs || undefined,
-			prompt: input.prompt,
-			lineCount: body ? body.split("\n").length : 0,
-		},
-	};
+			body,
+			baseDir: skill.baseDir,
+			userArgs: hasArgs ? slot : undefined,
+		})
+		.trim();
+	const prefix = hasArgs ? rendered.slice(0, -slot.length) : rendered;
+	const safePrefix = mask?.(prefix);
+	const structuredBody = safePrefix?.some(part => typeof part !== "string") === true;
+	if (structuredBody) details.bodyRichText = safePrefix;
+	if (structuredArgs || (structuredBody && hasArgs)) details.argsRichText = args ?? [plainArgs];
+	const text = structuredBody ? "" : (safePrefix?.join("") ?? prefix);
+	return { message: details.argsRichText === undefined ? text + plainArgs : text, details };
 }
 
 /**

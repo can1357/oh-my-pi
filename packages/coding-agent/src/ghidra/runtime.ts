@@ -1,8 +1,9 @@
 import * as path from "node:path";
 import { $ } from "bun";
-import { Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
 import { DisasmUnavailableError, type WorkerRuntime } from "../disasm/backend";
-import { filterEnv, resolveExplicitPythonRuntime } from "../eval/py/runtime";
+import { memoizeWorkerRuntime } from "../disasm/python-runtime";
+import { envPassthroughKey, resolveExplicitPythonRuntime, settingsPythonEnv } from "../eval/py/runtime";
 import type { ToolSession } from "../tools";
 import { ensureGhidraInstall, ensureJdk, ensurePyGhidraVenv } from "./install";
 import { cfgGhidraInstallDir, cfgGhidraPython } from "./settings";
@@ -18,7 +19,6 @@ interface PendingInstallation {
 	promise: Promise<GhidraInstallation>;
 }
 
-const runtimes = new Map<string, Promise<WorkerRuntime>>();
 let installation: PendingInstallation | undefined;
 
 /**
@@ -29,15 +29,9 @@ let installation: PendingInstallation | undefined;
 export function resolveGhidraRuntime(session: ToolSession): Promise<WorkerRuntime> {
 	const python = cfgGhidraPython.get(session.settings)?.trim() || undefined;
 	const configured = cfgGhidraInstallDir.get(session.settings)?.trim() || undefined;
-	const key = `${python ?? ""}\0${configured ?? ""}\0${session.cwd}`;
-	const cached = runtimes.get(key);
-	if (cached) return cached;
-	const promise = resolveRuntime(python, configured, session.cwd);
-	runtimes.set(key, promise);
-	promise.catch(() => {
-		if (runtimes.get(key) === promise) runtimes.delete(key);
-	});
-	return promise;
+	return memoizeWorkerRuntime("ghidra", [python, configured, session.cwd, envPassthroughKey(session.settings)], () =>
+		resolveRuntime(python, configured, session.cwd, session.settings),
+	);
 }
 
 /** Share identical installation requests, but serialize different overrides without reusing their results. */
@@ -72,9 +66,10 @@ async function resolveRuntime(
 	python: string | undefined,
 	configured: string | undefined,
 	cwd: string,
+	settings: Settings,
 ): Promise<WorkerRuntime> {
 	try {
-		const baseEnv = filterEnv((await Settings.init()).getShellConfig().env);
+		const baseEnv = settingsPythonEnv(settings);
 		const installed = await resolveInstallation(
 			configured ? path.resolve(cwd, configured) : undefined,
 			python === undefined,

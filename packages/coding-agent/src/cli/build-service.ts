@@ -1,32 +1,20 @@
 /**
  * Client for Stencil's build service, the source of omp's standalone binaries
- * ({@link OMP_BUILD}) and of the engine its WebKit browser downloads (ABKit).
+ * ({@link OMP_BUILD}) and of the WebKit browser engine (ABKit).
  *
- * `omp update` on a standalone binary install, the binary takeover of a
- * package-manager install, and the startup update check of a compiled binary
- * all ask the service which build to install ({@link fetchBuild}), as does the
- * browser's engine install:
- *
- * - `GET {origin}/api/products/{product}/latest/{target}?channel=stable|canary`
- *   for the newest build on a channel;
- * - `GET {origin}/api/products/{product}/versions/{version}/{target}` for one
- *   exact version.
+ * - `GET {origin}/api/products/{product}/latest/{target}?channel=stable|canary`: newest build on a channel;
+ * - `GET {origin}/api/products/{product}/versions/{version}/{target}`: one exact version.
  *
  * Both products are public, so no token is sent. The origin is `PI_BUILD_URL`
- * ({@link DEFAULT_BUILD_URL} when unset). `{target}` is
- * `{macos|linux|linux-musl|windows}-{arm64|x86_64}` ({@link resolveBuildHost}).
- * Requests carry `User-Agent: omp/<version>`, which the service counts in its
- * update-check statistics.
+ * ({@link DEFAULT_BUILD_URL} when unset); `{target}` comes from {@link resolveBuildHost}.
+ * `User-Agent: omp/<version>` feeds the service's update-check statistics.
+ * `from_version=<installed>` makes the answer carry an HDiffPatch patch from that
+ * version when the service has it (else it starts making it, `patch_pending`).
+ * `404 {"error":"no_build"}` means nothing is published for the target.
  *
- * Adding `from_version=<installed version>` makes the answer carry an
- * HDiffPatch patch from that version's file to the answered one when the
- * service has it; when it does not yet, the service starts making it
- * (`patch_pending`) so a later check finds it.
- *
- * An answer is checked before anything in it is used ({@link parseBuildAnswer}):
- * a malformed answer is an error, a malformed `patch` is dropped so the whole
- * file still installs. `404 {"error":"no_build"}` means nothing is published
- * for the target (on the channel, or at the version).
+ * The service is not trusted with what a build is: for a product with
+ * `trustedKeys`, the version, file size and SHA-256 come only from the build's
+ * signed manifest ({@link verifyBuildManifest}), fetched from the same origin.
  */
 import * as fs from "node:fs";
 import { Transform } from "node:stream";
@@ -39,6 +27,14 @@ import {
 	unsupportedProxyMessage,
 	withTimeoutSignal,
 } from "../utils/fetch-timeout";
+import {
+	type BuildManifest,
+	buildManifestFileNames,
+	MAX_BUILD_MANIFEST_BYTES,
+	MAX_BUILD_MANIFEST_SIGNATURE_BYTES,
+	STENCIL_RELEASE_KEYS,
+	verifyBuildManifest,
+} from "./build-manifest";
 
 export type UpdateChannel = "stable" | "canary";
 
@@ -54,8 +50,7 @@ export const BUILD_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 
 /** Build service origin: `PI_BUILD_URL` without trailing slashes, else {@link DEFAULT_BUILD_URL}. */
 export function buildServiceUrl(): string {
-	const configured = ($env.PI_BUILD_URL ?? "").trim().replace(/\/+$/, "");
-	return configured || DEFAULT_BUILD_URL;
+	return ($env.PI_BUILD_URL ?? "").trim().replace(/\/+$/, "") || DEFAULT_BUILD_URL;
 }
 
 /** Where this host's builds live on the build service. */
@@ -74,69 +69,55 @@ export interface BuildProduct {
 	id: string;
 	/** The file name a build of `version` has for `host`; an answer naming another file is refused. */
 	fileName(host: BuildHost, version: string): string;
+	/**
+	 * Public keys (SPKI PEM) a build's signed manifest must verify under; every
+	 * answer without one is refused. Unset only for products whose publisher does
+	 * not sign yet.
+	 */
+	trustedKeys?: readonly string[];
 }
 
 /** omp's standalone binary, named like its GitHub release asset: `omp-darwin-arm64`, `omp-windows-x64.exe`. */
 export const OMP_BUILD: BuildProduct = {
 	id: "omp",
 	fileName: host => `${APP_NAME}-${host.asset}${host.windows ? ".exe" : ""}`,
+	trustedKeys: STENCIL_RELEASE_KEYS,
 };
+
+/** Service target OS and release file OS per platform (Linux depends on libc). */
+const HOST_OS: Partial<Record<NodeJS.Platform, readonly [target: string, file: string]>> = {
+	darwin: ["macos", "darwin"],
+	win32: ["windows", "windows"],
+};
+const TARGET_ARCH: Partial<Record<string, string>> = { x64: "x86_64", arm64: "arm64" };
 
 /** The build service target and release file platform for a platform, architecture, and libc. */
 export function resolveBuildHost(platform: NodeJS.Platform, arch: string, musl: boolean): BuildHost {
-	let targetOs: string;
-	let fileOs: string;
-	switch (platform) {
-		case "darwin":
-			targetOs = "macos";
-			fileOs = "darwin";
-			break;
-		case "linux":
-			targetOs = musl ? "linux-musl" : "linux";
-			fileOs = targetOs;
-			break;
-		case "win32":
-			targetOs = "windows";
-			fileOs = "windows";
-			break;
-		default:
-			throw new Error(`Unsupported platform: ${platform}`);
-	}
-	let targetArch: string;
-	switch (arch) {
-		case "x64":
-			targetArch = "x86_64";
-			break;
-		case "arm64":
-			targetArch = "arm64";
-			break;
-		default:
-			throw new Error(`Unsupported architecture: ${arch}`);
-	}
-	return { target: `${targetOs}-${targetArch}`, asset: `${fileOs}-${arch}`, windows: platform === "win32" };
+	const linux = musl ? "linux-musl" : "linux";
+	const hostOs = platform === "linux" ? [linux, linux] : HOST_OS[platform];
+	if (!hostOs) throw new Error(`Unsupported platform: ${platform}`);
+	if (!Object.hasOwn(TARGET_ARCH, arch)) throw new Error(`Unsupported architecture: ${arch}`);
+	const targetArch = TARGET_ARCH[arch];
+	return { target: `${hostOs[0]}-${targetArch}`, asset: `${hostOs[1]}-${arch}`, windows: platform === "win32" };
 }
 
-/**
- * Detect a musl-libc Linux host (Alpine, Void-musl) so self-update replaces a
- * musl binary with the musl build instead of the glibc one, which would fail
- * to start on the next run. The loader file alone is not sufficient: glibc
- * hosts may have musl installed for cross-compilation.
- */
 interface MuslDetectionOptions {
 	platform: NodeJS.Platform;
 	alpineRelease: boolean;
 	lddOutput: string;
 }
 
+/**
+ * Detect a musl-libc Linux host so self-update installs the musl build, not a glibc
+ * one that would fail to start. The loader file alone is not sufficient: glibc
+ * hosts may have musl installed for cross-compilation.
+ */
 function isMuslLinux(options: MuslDetectionOptions): boolean {
-	if (options.platform !== "linux") return false;
-	return options.alpineRelease || /\bmusl\b/i.test(options.lddOutput);
+	return options.platform === "linux" && (options.alpineRelease || /\bmusl\b/i.test(options.lddOutput));
 }
 
 /** Test seam for libc detection. */
-export function isMuslLinuxForTest(options: MuslDetectionOptions): boolean {
-	return isMuslLinux(options);
-}
+export { isMuslLinux as isMuslLinuxForTest };
 
 async function detectLddOutput(): Promise<string> {
 	try {
@@ -202,42 +183,25 @@ export function isBuildVersion(version: string): boolean {
 	return SEMVER.test(version);
 }
 
-const SHA256_HEX = /^[0-9a-f]{64}$/;
-
 function isSize(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isSha256(value: unknown): value is string {
-	return typeof value === "string" && SHA256_HEX.test(value);
+	return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
 function isHttpsUrl(value: unknown): value is string {
-	if (typeof value !== "string") return false;
-	try {
-		return new URL(value).protocol === "https:";
-	} catch {
-		return false;
-	}
-}
-
-/** The answer's patch when it is a complete `file` patch; anything else installs the whole file. */
-function parseBuildPatch(patch: unknown, fromVersion: string | undefined): BuildPatch | undefined {
-	if (!isRecord(patch) || patch.format !== "file") return undefined;
-	if (!isSha256(patch.from_sha256) || !isSize(patch.size) || !isSha256(patch.sha256) || !isHttpsUrl(patch.url)) {
-		return undefined;
-	}
-	return { fromSha256: patch.from_sha256, fromVersion, size: patch.size, sha256: patch.sha256, url: patch.url };
+	return typeof value === "string" && URL.parse(value)?.protocol === "https:";
 }
 
 /**
  * Check a build service answer for `product`'s file for `host`.
  *
- * Throws when the answer cannot be installed safely: a version that is not
- * semver, a file other than the product's for that version, a size or SHA-256
- * that is not exact, or a download that is not HTTPS. A `patch` is kept only
- * when it is a complete `format: "file"` patch; any other patch is dropped,
- * not an error. `fromVersion` is the `from_version` the check sent.
+ * Throws when it cannot be installed safely: a non-semver version, a file other
+ * than the product's for that version, an inexact size or SHA-256, or a non-HTTPS
+ * download. A `patch` is kept only when it is a complete `format: "file"` patch;
+ * any other is dropped so the whole file installs. `fromVersion` is the `from_version` sent.
  */
 export function parseBuildAnswer(
 	body: unknown,
@@ -249,7 +213,7 @@ export function parseBuildAnswer(
 	const version = body.build.version;
 	if (typeof version !== "string" || !isBuildVersion(version)) throw new Error("build has no valid version");
 	const fileName = product.fileName(host, version);
-	const file = body.file;
+	const { file } = body;
 	if (!isRecord(file)) throw new Error("answer has no file");
 	if (file.name !== fileName) throw new Error(`answered file ${String(file.name)} is not ${fileName}`);
 	if (!isSize(file.size)) throw new Error(`${fileName} has an invalid size`);
@@ -261,6 +225,14 @@ export function parseBuildAnswer(
 		download: body.download,
 		patch: parseBuildPatch(body.patch, fromVersion),
 	};
+}
+
+function parseBuildPatch(patch: unknown, fromVersion: string | undefined): BuildPatch | undefined {
+	if (!isRecord(patch) || patch.format !== "file") return undefined;
+	if (!isSha256(patch.from_sha256) || !isSize(patch.size) || !isSha256(patch.sha256) || !isHttpsUrl(patch.url)) {
+		return undefined;
+	}
+	return { fromSha256: patch.from_sha256, fromVersion, size: patch.size, sha256: patch.sha256, url: patch.url };
 }
 
 /** Which build to ask for: the newest on a channel, or one exact version. */
@@ -277,30 +249,28 @@ export interface FetchBuildOptions {
 	host?: BuildHost;
 }
 
+/** Translate fetch timeouts and unsupported-proxy failures into user-facing errors. */
+function mapFetchError(err: unknown, timeoutMessage: string): unknown {
+	if (isTimeoutError(err)) return new Error(timeoutMessage, { cause: err });
+	if (isUnsupportedProxyError(err)) return new Error(unsupportedProxyMessage(), { cause: err });
+	return err;
+}
+
 /** Ask the build service for a build of this host's target ({@link BuildSelector}). */
 export async function fetchBuild(selector: BuildSelector, options: FetchBuildOptions = {}): Promise<BuildAnswer> {
 	const product = options.product ?? OMP_BUILD;
 	const host = options.host ?? (await currentBuildHost());
 	const origin = buildServiceUrl();
 	const timeoutMs = options.timeoutMs ?? BUILD_CHECK_TIMEOUT_MS;
+	const channel = "channel" in selector ? selector.channel : undefined;
 	const route =
 		"channel" in selector
 			? `latest/${host.target}`
 			: `versions/${encodeURIComponent(selector.version)}/${host.target}`;
 	const url = new URL(`${origin}/api/products/${product.id}/${route}`);
-	if ("channel" in selector) url.searchParams.set("channel", selector.channel);
+	if (channel !== undefined) url.searchParams.set("channel", channel);
 	if (options.fromVersion) url.searchParams.set("from_version", options.fromVersion);
 	const what = `${product.id} ${"channel" in selector ? `${selector.channel} build` : `build ${selector.version}`} for ${host.target}`;
-
-	const mapError = (err: unknown): unknown => {
-		if (isTimeoutError(err)) {
-			return new Error(`Timed out asking ${origin} for the ${what} after ${Math.round(timeoutMs / 1000)}s`, {
-				cause: err,
-			});
-		}
-		if (isUnsupportedProxyError(err)) return new Error(unsupportedProxyMessage(), { cause: err });
-		return err;
-	};
 
 	let response: Response;
 	let body: unknown;
@@ -316,24 +286,92 @@ export async function fetchBuild(selector: BuildSelector, options: FetchBuildOpt
 			if (!(err instanceof SyntaxError)) throw err;
 		}
 	} catch (err) {
-		throw mapError(err);
+		throw mapFetchError(err, `Timed out asking ${origin} for the ${what} after ${Math.round(timeoutMs / 1000)}s`);
 	}
 
 	if (response.status === 404 && isRecord(body) && body.error === "no_build") {
-		const hint =
-			product === OMP_BUILD && "channel" in selector && selector.channel === "canary"
-				? ` Try \`${APP_NAME} update --stable\`.`
-				: "";
+		const hint = product === OMP_BUILD && channel === "canary" ? ` Try \`${APP_NAME} update --stable\`.` : "";
 		throw new Error(`No ${what} is published on ${origin} yet.${hint}`);
 	}
-	if (!response.ok) {
-		throw new Error(`${origin} answered ${response.status} ${response.statusText} for the ${what}`);
-	}
+	if (!response.ok) throw new Error(`${origin} answered ${response.status} ${response.statusText} for the ${what}`);
+	let answer: BuildAnswer;
 	try {
-		return parseBuildAnswer(body, product, host, options.fromVersion);
+		answer = parseBuildAnswer(body, product, host, options.fromVersion);
 	} catch (err) {
 		throw new Error(`Invalid answer from ${origin} for the ${what}: ${err instanceof Error ? err.message : err}`);
 	}
+	if (!product.trustedKeys) return answer;
+
+	const names = buildManifestFileNames(product.id);
+	const base = `${origin}/web/${product.id}/${encodeURIComponent(answer.version)}/`;
+	const fetchSigned = (name: string, maxBytes: number) =>
+		fetchSmallFile(`${base}${name}`, maxBytes, options.fetchImpl ?? fetch, timeoutMs).catch((err: unknown) => {
+			throw mapFetchError(
+				err,
+				`Timed out fetching the signed manifest of ${product.id} ${answer.version} after ${Math.round(timeoutMs / 1000)}s`,
+			);
+		});
+	const [manifestBytes, signature] = await Promise.all([
+		fetchSigned(names.manifest, MAX_BUILD_MANIFEST_BYTES),
+		fetchSigned(names.signature, MAX_BUILD_MANIFEST_SIGNATURE_BYTES),
+	]);
+	try {
+		const manifest = verifyBuildManifest(manifestBytes, signature, product.trustedKeys);
+		return applyBuildManifest(answer, manifest, product, host, selector);
+	} catch (err) {
+		throw new Error(
+			`Refusing ${product.id} ${answer.version} from ${origin}: ${err instanceof Error ? err.message : err}`,
+		);
+	}
+}
+
+/** GET `url` into memory, refusing a missing file or a body over `maxBytes`. */
+async function fetchSmallFile(url: string, maxBytes: number, fetchImpl: Fetch, timeoutMs: number): Promise<Uint8Array> {
+	const response = await fetchImpl(url, { redirect: "follow", signal: withTimeoutSignal(timeoutMs) });
+	if (!response.ok || !response.body) {
+		await response.body?.cancel();
+		throw new Error(`${url} answered ${response.status} ${response.statusText}; the build has no signed manifest`);
+	}
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (const chunk of response.body) {
+		size += chunk.byteLength;
+		if (size > maxBytes) throw new Error(`${url} is larger than ${maxBytes} bytes`);
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks, size);
+}
+
+/**
+ * Bind an unsigned `answer` to its verified `manifest`: same product and version,
+ * the channel or exact version asked for, and this host's file. The returned
+ * answer's file size and SHA-256 are the manifest's; only the download and patch
+ * locations still come from the service, and both are checked against them.
+ */
+export function applyBuildManifest(
+	answer: BuildAnswer,
+	manifest: BuildManifest,
+	product: BuildProduct,
+	host: BuildHost,
+	selector: BuildSelector,
+): BuildAnswer {
+	if (manifest.product !== product.id) throw new Error(`manifest is for ${manifest.product}, not ${product.id}`);
+	if (manifest.version !== answer.version) {
+		throw new Error(`manifest is for version ${manifest.version}, not the answered ${answer.version}`);
+	}
+	if ("version" in selector && manifest.version !== selector.version) {
+		throw new Error(`manifest is for version ${manifest.version}, not the requested ${selector.version}`);
+	}
+	// A canary request may be answered with a newer stable build; never the reverse.
+	if ("channel" in selector && selector.channel === "stable" && manifest.channel !== "stable") {
+		throw new Error(`manifest is for the ${manifest.channel} channel, not stable`);
+	}
+	const fileName = product.fileName(host, manifest.version);
+	const file = manifest.files.find(entry => entry.name === fileName && entry.target === host.target);
+	if (!file) throw new Error(`manifest lists no ${fileName} for ${host.target}`);
+	// A patch at least as large as the file saves nothing and only feeds the patcher more untrusted input.
+	const patch = answer.patch && answer.patch.size < file.size ? answer.patch : undefined;
+	return { ...answer, file: { name: file.name, size: file.size, sha256: file.sha256 }, patch };
 }
 
 export interface BuildFileDownloadOptions {
@@ -358,34 +396,24 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 
 /**
  * Download a build service file (a build, or a patch to one) to `targetPath`,
- * checked against its answered size and SHA-256 while it streams.
- *
- * Throws on an HTTP error, a body larger than `size` (the stream is cancelled
- * at once), a final size or digest that differs, or no completion within
- * {@link BUILD_DOWNLOAD_TIMEOUT_MS}; nothing is left at `targetPath` then.
+ * checked against its answered size and SHA-256 while it streams. Throws on an
+ * HTTP error, an oversized body (cancelled at once), a final size or digest
+ * mismatch, or a timeout; nothing is left at `targetPath` then.
  */
 export async function downloadBuildFile(options: BuildFileDownloadOptions): Promise<void> {
-	const fetchImpl = options.fetchImpl ?? fetch;
 	await unlinkIfExists(options.targetPath);
-	const timeoutError = (err: unknown) =>
-		new Error(`Timed out downloading ${options.url} after ${BUILD_DOWNLOAD_TIMEOUT_MS / 60_000} minutes`, {
-			cause: err,
-		});
+	const timeoutMessage = `Timed out downloading ${options.url} after ${BUILD_DOWNLOAD_TIMEOUT_MS / 60_000} minutes`;
 
 	let response: Response;
 	try {
-		response = await fetchImpl(options.url, {
+		response = await (options.fetchImpl ?? fetch)(options.url, {
 			redirect: "follow",
 			signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
 		});
 	} catch (err) {
-		if (isTimeoutError(err)) throw timeoutError(err);
-		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });
-		throw err;
+		throw mapFetchError(err, timeoutMessage);
 	}
-	if (!response.ok || !response.body) {
-		throw new Error(`Download failed: ${response.status} ${response.statusText}`);
-	}
+	if (!response.ok || !response.body) throw new Error(`Download failed: ${response.status} ${response.statusText}`);
 
 	const hash = new Bun.SHA256();
 	let size = 0;
@@ -413,8 +441,6 @@ export async function downloadBuildFile(options: BuildFileDownloadOptions): Prom
 		}
 	} catch (err) {
 		await unlinkIfExists(options.targetPath);
-		if (isTimeoutError(err)) throw timeoutError(err);
-		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });
-		throw err;
+		throw mapFetchError(err, timeoutMessage);
 	}
 }

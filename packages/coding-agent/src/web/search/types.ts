@@ -1,7 +1,7 @@
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
-import type { SearchProviderId, SearchResponse } from "@oh-my-pi/pi-tui/tools/web-search-types";
+import type { SearchProviderId, SearchResponse } from "./provider-types";
 
-export * from "@oh-my-pi/pi-tui/tools/web-search-types";
+export * from "./provider-types";
 
 /** One provider that failed before another answered, or before the search gave up. */
 export interface SearchFailureDetail {
@@ -174,14 +174,6 @@ export interface PerplexityReasoningStepInput {
 	execute_python?: PerplexityExecutePythonStepDetails | null;
 }
 
-export interface PerplexityReasoningStepOutput {
-	thought: string;
-	type?: string | null;
-	web_search?: PerplexitySearchStepDetails | null;
-	fetch_url_content?: PerplexityFetchUrlContentStepDetails | null;
-	execute_python?: PerplexityExecutePythonStepDetails | null;
-}
-
 export interface PerplexityToolCallFunction {
 	name?: string | null;
 	arguments?: string | null;
@@ -200,16 +192,6 @@ export interface PerplexityMessageInput {
 	tool_calls?: PerplexityToolCall[] | null;
 	tool_call_id?: string | null;
 }
-
-export interface PerplexityMessageOutput {
-	role: PerplexityChatMessageRole;
-	content: string | PerplexityContentChunk[] | null;
-	reasoning_steps?: PerplexityReasoningStepOutput[] | null;
-	tool_calls?: PerplexityToolCall[] | null;
-	tool_call_id?: string | null;
-}
-
-export type PerplexityMessage = PerplexityMessageInput;
 
 export interface PerplexityResponseFormatText {
 	type: "text";
@@ -343,50 +325,4 @@ export interface PerplexitySearchResult {
 	last_updated?: string | null;
 	snippet?: string;
 	source?: "web" | "attachment";
-}
-
-export interface PerplexityCost {
-	input_tokens_cost: number;
-	output_tokens_cost: number;
-	reasoning_tokens_cost?: number | null;
-	request_cost?: number | null;
-	citation_tokens_cost?: number | null;
-	search_queries_cost?: number | null;
-	total_cost: number;
-}
-
-export interface PerplexityUsageInfo {
-	prompt_tokens: number;
-	completion_tokens: number;
-	total_tokens: number;
-	search_context_size?: string | null;
-	citation_tokens?: number | null;
-	num_search_queries?: number | null;
-	reasoning_tokens?: number | null;
-	cost: PerplexityCost;
-}
-
-export type PerplexityCompletionResponseType = "message" | "info" | "end_of_stream";
-
-export type PerplexityCompletionResponseStatus = "PENDING" | "COMPLETED";
-
-export interface PerplexityChoice {
-	index: number;
-	finish_reason?: "stop" | "length" | null;
-	message: PerplexityMessageOutput;
-	delta: PerplexityMessageOutput;
-}
-
-export interface PerplexityResponse {
-	id: string;
-	model: string;
-	created: number;
-	usage?: PerplexityUsageInfo | null;
-	object?: string;
-	choices: PerplexityChoice[];
-	citations?: string[] | null;
-	search_results?: PerplexitySearchResult[] | null;
-	related_questions?: string[] | null;
-	type?: PerplexityCompletionResponseType | null;
-	status?: PerplexityCompletionResponseStatus | null;
 }

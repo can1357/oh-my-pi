@@ -1,262 +1,198 @@
 import { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
-import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
+import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveRoleChain, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgCompactionModelThresholds, cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
-import { cfgCompactionModelThresholds, cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+const PROXY = "https://my-proxy.example.com/v1";
+const GATEWAY = "http://localhost:4000";
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const SONNET = "anthropic/claude-sonnet-4.6";
+const OPUS = "anthropic/claude-opus-4.6";
+const PROFILE_ARN = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/company-opus-48";
+
+type Providers = Record<string, unknown>;
+type RegistryOptions = { fetch?: FetchImpl; settings?: Settings; cacheDbPath?: string };
+
+/** Clears `keys` from the environment and returns a function restoring their previous values. */
+function clearEnv(keys: readonly string[]): () => void {
+	const saved = keys.map(key => [key, Bun.env[key]] as const);
+	for (const key of keys) delete Bun.env[key];
+	return () => {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
+	};
+}
+
+/** Built catalog row with neutral defaults for the fields a test does not care about. */
+function row<TApi extends Api>(
+	provider: string,
+	id: string,
+	api: TApi,
+	baseUrl: string,
+	extra: Partial<ModelSpec<TApi>> = {},
+): Model<TApi> {
+	return buildModel<TApi>({
+		id,
+		name: id,
+		provider,
+		api,
+		baseUrl,
+		input: ["text"],
+		cost: ZERO_COST,
+		contextWindow: 128_000,
+		maxTokens: 16_384,
+		...extra,
+	});
+}
+
+/** models.yml provider block; string models are bare ids. */
+function customProvider(api: string | undefined, baseUrl: string, ...models: Array<string | Record<string, unknown>>) {
+	const ids = models.map(model => (typeof model === "string" ? { id: model } : model));
+	return { baseUrl, apiKey: "TEST_KEY", ...(api && { api }), models: ids };
+}
+
+/** Provider that lists its models through `type` discovery. */
+function discoveryProvider(type: string, baseUrl: string, api = "openai-completions") {
+	return { ...customProvider(api, baseUrl), discovery: { type } };
+}
+
+/** OpenAI-compatible `/models` listing body. */
+function listing(...ids: string[]) {
+	return { data: ids.map(id => ({ id })) };
+}
+
+/** Fetch mock answering `table[url]` as JSON and 404 otherwise; records every request. */
+function routes(table: Record<string, unknown>) {
+	const requests: Request[] = [];
+	const fetch: FetchImpl = async (input, init) => {
+		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+		requests.push(request);
+		const body = table[request.url];
+		return body === undefined ? new Response("Not Found", { status: 404 }) : Response.json(body);
+	};
+	return { fetch, requests, urls: () => requests.map(request => request.url) };
+}
+
+function oauth(access: string, extra: { enterpriseUrl?: string; apiEndpoint?: string; region?: string } = {}) {
+	return { type: "oauth" as const, access, refresh: access, expires: Date.now() + 60_000, ...extra };
+}
+
+function providerModels(registry: ModelRegistry, provider: string) {
+	return registry.getAll().filter(model => model.provider === provider);
+}
+
+/** Sparse configured compat; every custom-model override flows through the OpenAI compat schema. */
+function compatConfig(model: Model | undefined): OpenAICompat | undefined {
+	return model?.compatConfig as OpenAICompat | undefined;
+}
+
+function resolvedCompat(model: Model | undefined): OpenAICompat | undefined {
+	return model?.compat as OpenAICompat | undefined;
+}
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
 	let modelsJsonPath: string;
+	let cacheDb: string;
 	let authStorage: AuthStorage;
-	let originalOllamaBaseUrl: string | undefined;
-	let originalOllamaHost: string | undefined;
-	let originalOllamaContextLength: string | undefined;
-
-	// Shared, read-only fixtures: each registry's heavy bundled-catalog
-	// construction runs once in a `beforeAll` hook (hooks are excluded from a
-	// test's measured body time) and is then queried read-only from test bodies.
-	// Mutation/refresh tests keep the per-test `authStorage`/`modelsJsonPath`
-	// created in `beforeEach`.
-	let sharedAuth: AuthStorage;
-	let sharedDir: string;
-	let sharedBuiltin: ModelRegistry;
-	let bootOllamaBaseUrl: string | undefined;
-	let bootOllamaHost: string | undefined;
-	let bootOllamaContextLength: string | undefined;
+	let restoreEnv: () => void;
 	const spies: Array<{ mockRestore: () => void }> = [];
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		originalOllamaBaseUrl = Bun.env.OLLAMA_BASE_URL;
-		originalOllamaHost = Bun.env.OLLAMA_HOST;
-		originalOllamaContextLength = Bun.env.OLLAMA_CONTEXT_LENGTH;
-		delete Bun.env.OLLAMA_BASE_URL;
-		delete Bun.env.OLLAMA_HOST;
-		delete Bun.env.OLLAMA_CONTEXT_LENGTH;
+		restoreEnv = clearEnv(["OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"]);
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
-		// In-memory auth DB: tests need a fresh, isolated credential store per case but
-		// never reopen it from disk, so :memory: avoids the WAL/chmod disk-open cost
-		// (~3ms/test) while preserving per-test isolation.
-		authStorage = await AuthStorage.create(":memory:");
+		cacheDb = path.join(tempDir, "models.db");
+		// Fake Copilot tokens must not reach github.com through the background billing probe.
+		authStorage = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
 	});
 
 	afterEach(() => {
 		resetSettingsForTest();
 		for (const spy of spies.splice(0)) spy.mockRestore();
-		if (originalOllamaBaseUrl === undefined) {
-			delete Bun.env.OLLAMA_BASE_URL;
-		} else {
-			Bun.env.OLLAMA_BASE_URL = originalOllamaBaseUrl;
-		}
-		if (originalOllamaHost === undefined) {
-			delete Bun.env.OLLAMA_HOST;
-		} else {
-			Bun.env.OLLAMA_HOST = originalOllamaHost;
-		}
-		if (originalOllamaContextLength === undefined) {
-			delete Bun.env.OLLAMA_CONTEXT_LENGTH;
-		} else {
-			Bun.env.OLLAMA_CONTEXT_LENGTH = originalOllamaContextLength;
-		}
+		restoreEnv();
 		authStorage.close();
-		if (tempDir && fs.existsSync(tempDir)) {
-			removeSyncWithRetries(tempDir);
-		}
+		removeSyncWithRetries(tempDir);
 	});
 
-	beforeAll(async () => {
-		// Build shared registries in a discovery-free, default-settings env so
-		// their results match what `beforeEach` guarantees for in-body tests.
-		resetSettingsForTest();
-		bootOllamaBaseUrl = Bun.env.OLLAMA_BASE_URL;
-		bootOllamaHost = Bun.env.OLLAMA_HOST;
-		bootOllamaContextLength = Bun.env.OLLAMA_CONTEXT_LENGTH;
-		delete Bun.env.OLLAMA_BASE_URL;
-		delete Bun.env.OLLAMA_HOST;
-		delete Bun.env.OLLAMA_CONTEXT_LENGTH;
-		sharedAuth = await AuthStorage.create(":memory:");
-		sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-test-mr-shared-"));
-		// Unmodified bundled catalog (no custom config); reused by built-in-only
-		// read-only assertions across describe blocks. Exercising the read paths
-		// here pays one-time lazy query/grammar init off every test's body clock.
-		sharedBuiltin = readonlyRegistry({ providers: {} });
-		sharedBuiltin.getAll();
-		sharedBuiltin.getAvailable();
-	});
+	function writeConfig(providers: Providers) {
+		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
+	}
 
-	afterAll(() => {
-		sharedAuth.close();
-		removeSyncWithRetries(sharedDir);
-		if (bootOllamaBaseUrl === undefined) delete Bun.env.OLLAMA_BASE_URL;
-		else Bun.env.OLLAMA_BASE_URL = bootOllamaBaseUrl;
-		if (bootOllamaHost === undefined) delete Bun.env.OLLAMA_HOST;
-		else Bun.env.OLLAMA_HOST = bootOllamaHost;
-		if (bootOllamaContextLength === undefined) delete Bun.env.OLLAMA_CONTEXT_LENGTH;
-		else Bun.env.OLLAMA_CONTEXT_LENGTH = bootOllamaContextLength;
-		resetSettingsForTest();
-	});
+	/** Registry over the per-test auth; `providers`, when given, becomes models.json first. */
+	function create(providers?: Providers, options?: RegistryOptions): ModelRegistry {
+		if (providers) writeConfig(providers);
+		return new ModelRegistry(authStorage, modelsJsonPath, options);
+	}
 
-	type ProviderConfig = {
-		baseUrl: string;
-		apiKey: string;
-		api: string;
-		models: Array<{
-			id: string;
-			name: string;
-			reasoning: boolean;
-			thinking?: ThinkingConfig;
-			input: string[];
-			cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-			contextWindow: number;
-			maxTokens: number;
-		}>;
-	};
+	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
+		const modelsPath = path.join(tempDir, "models.yml");
+		await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));
+		return new ModelRegistry(authStorage, modelsPath);
+	}
 
-	/** Create minimal provider config  */
-	function providerConfig(
-		baseUrl: string,
-		models: Array<{
-			id: string;
-			name?: string;
-			reasoning?: boolean;
-			thinking?: ThinkingConfig;
-			contextWindow?: number;
-		}>,
-		api: string = "anthropic-messages",
+	/** Checks `provider/id`'s window, then flips extended context before each further expected window. */
+	async function expectWindows(
+		registry: ModelRegistry,
+		testSettings: Settings,
+		provider: string,
+		id: string,
+		windows: number[],
 	) {
-		return {
-			baseUrl,
-			apiKey: "TEST_KEY",
-			api,
-			models: models.map(m => ({
-				id: m.id,
-				name: m.name ?? m.id,
-				reasoning: m.reasoning ?? false,
-				thinking: m.thinking,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: m.contextWindow ?? 100000,
-				maxTokens: 8000,
-			})),
-		};
-	}
-
-	function writeModelsJson(providers: Record<string, ProviderConfig>) {
-		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
-	}
-
-	function getModelsForProvider(registry: ModelRegistry, provider: string) {
-		return registry.getAll().filter(m => m.provider === provider);
-	}
-
-	function getOpenAICompat(model: Model | undefined): OpenAICompat | undefined {
-		// All custom-model compat overrides flow through OpenAICompatSchema regardless of
-		// the underlying api ("openai-completions" vs "openai-responses"), so we can read
-		// the configured (sparse) compat for any model in this fixture.
-		return model?.compatConfig as OpenAICompat | undefined;
-	}
-
-	function getReplayUnsignedThinking(model: Model | undefined): boolean | undefined {
-		const compat = model?.compat;
-		return compat && "replayUnsignedThinking" in compat ? compat.replayUnsignedThinking : undefined;
-	}
-
-	/** The resolved Responses view the driver gates `configuration_update` emission on. */
-	function getSupportsConfigurationUpdate(model: Model | undefined): boolean | undefined {
-		const compat = model?.compat;
-		return compat && "supportsConfigurationUpdate" in compat ? compat.supportsConfigurationUpdate : undefined;
-	}
-
-	/** Create a baseUrl-only override (no custom models) */
-	function overrideConfig(baseUrl: string, headers?: Record<string, string>) {
-		return { baseUrl, ...(headers && { headers }) };
-	}
-
-	/** Write raw providers config (for mixed override/replacement scenarios) */
-	function writeRawModelsJson(providers: Record<string, unknown>) {
-		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
-	}
-
-	function mockOpenAiCompatibleModels(url: string, modelIds: string[]): FetchImpl {
-		return async input => {
-			const requestUrl = String(input);
-			if (requestUrl === url) {
-				return new Response(JSON.stringify({ data: modelIds.map(id => ({ id })) }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
+		for (const [index, window] of windows.entries()) {
+			if (index > 0) {
+				cfgExtendedContext.set(testSettings, !cfgExtendedContext.get(testSettings));
+				await registry.reapplyModelPolicies();
 			}
-			throw new Error(`Unexpected URL: ${requestUrl}`);
-		};
+			expect(registry.find(provider, id)?.contextWindow).toBe(window);
+		}
 	}
 
-	/**
-	 * Write a models.json document under a fresh isolated dir and return its path.
-	 * `seedCache` may pre-populate that dir's `models.db` before the registry
-	 * reads it. Used by `beforeAll` builders so the heavy bundled-catalog
-	 * construction lands off each test's measured body time.
-	 */
-	function sharedConfigPath(config: Record<string, unknown>, seedCache?: (cacheDbPath: string) => void): string {
-		const dir = fs.mkdtempSync(path.join(sharedDir, "r-"));
-		const mp = path.join(dir, "models.json");
-		fs.writeFileSync(mp, JSON.stringify(config));
-		seedCache?.(path.join(dir, "models.db"));
-		return mp;
-	}
-
-	/**
-	 * Build a read-only registry on `sharedAuth` whose construction is paid in a
-	 * `beforeAll` hook. `config` is the full models.json document. Callers MUST
-	 * treat the result — and `sharedAuth` — as immutable (no `refresh()`, no auth
-	 * writes); use the per-test `beforeEach` state for those. Blocks needing a
-	 * dedicated `AuthStorage` build via `new ModelRegistry(auth, sharedConfigPath(...))`.
-	 */
-	function readonlyRegistry(
-		config: Record<string, unknown>,
-		opts?: { fetch?: FetchImpl; seedCache?: (cacheDbPath: string) => void },
-	): ModelRegistry {
-		return new ModelRegistry(
-			sharedAuth,
-			sharedConfigPath(config, opts?.seedCache),
-			opts?.fetch ? { fetch: opts.fetch } : undefined,
-		);
+	function extendedSettings(enabled: boolean): Settings {
+		const testSettings = Settings.isolated();
+		cfgExtendedContext.set(testSettings, enabled);
+		return testSettings;
 	}
 
 	describe("model kind pools", () => {
-		test("zero-argument pools remain chat-only while find remains kind-agnostic", () => {
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const isRunner = (model: Model) => ["local", "web", "typesafe"].includes(model.provider);
+		const typesafeJudge = expect.objectContaining({ provider: "typesafe", id: "jev-latest" });
 
-			expect(registry.getAll().every(model => modelKind(model) === "chat")).toBe(true);
-			expect(registry.getAvailable().every(model => modelKind(model) === "chat")).toBe(true);
-			expect(registry.getAll().some(model => ["local", "web", "typesafe"].includes(model.provider))).toBe(false);
-			expect(registry.getAvailable().some(model => ["local", "web", "typesafe"].includes(model.provider))).toBe(
-				false,
-			);
+		test("zero-argument pools remain chat-only while find remains kind-agnostic", () => {
+			const registry = create();
+			for (const pool of [registry.getAll(), registry.getAvailable()]) {
+				expect(pool.every(model => modelKind(model) === "chat")).toBe(true);
+				expect(pool.some(isRunner)).toBe(false);
+			}
 			expect(registry.find("local", "falcon-h1-90m")).toMatchObject({ kind: "tiny" });
 			expect(registry.find("web", "duckduckgo")).toMatchObject({ kind: "search" });
 			expect(registry.find("typesafe", "jev-latest")).toMatchObject({ kind: "judge" });
@@ -270,1658 +206,837 @@ describe("ModelRegistry", () => {
 					provider === "typesafe" && !allowTypeSafeAuth ? undefined : source(provider, options),
 				),
 			);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const registry = create();
+			const runners = [
+				["local", "falcon-h1-90m", "tiny"],
+				["local", "phonon-31m", "tts"],
+				["local", "whisper-base", "stt"],
+				["web", "duckduckgo", "search"],
+			] as const;
+			const judge = expect.objectContaining({ provider: "typesafe", id: "jev-latest", kind: "judge" });
 
 			expect(registry.getAll("all")).toEqual(
 				expect.arrayContaining([
-					expect.objectContaining({ provider: "local", id: "falcon-h1-90m", kind: "tiny" }),
-					expect.objectContaining({ provider: "local", id: "phonon-31m", kind: "tts" }),
-					expect.objectContaining({ provider: "local", id: "whisper-base", kind: "stt" }),
-					expect.objectContaining({ provider: "web", id: "duckduckgo", kind: "search" }),
-					expect.objectContaining({ provider: "typesafe", id: "jev-latest", kind: "judge" }),
+					...runners.map(([provider, id, kind]) => expect.objectContaining({ provider, id, kind })),
+					judge,
 				]),
 			);
-			expect(registry.getAvailable("tiny")).toContainEqual(
-				expect.objectContaining({ provider: "local", id: "falcon-h1-90m" }),
-			);
-			expect(registry.getAvailable("tts")).toContainEqual(
-				expect.objectContaining({ provider: "local", id: "phonon-31m" }),
-			);
-			expect(registry.getAvailable("stt")).toContainEqual(
-				expect.objectContaining({ provider: "local", id: "whisper-base" }),
-			);
-			expect(registry.getAvailable("search")).toContainEqual(
-				expect.objectContaining({ provider: "web", id: "duckduckgo" }),
-			);
-			expect(registry.getAvailable("judge").some(model => model.provider === "typesafe")).toBe(false);
-			expect(registry.getAvailable("all").some(model => model.provider === "typesafe")).toBe(false);
+			for (const [provider, id, kind] of runners) {
+				expect(registry.getAvailable(kind)).toContainEqual(expect.objectContaining({ provider, id }));
+			}
+			for (const kind of ["judge", "all"] as const) {
+				expect(registry.getAvailable(kind)).not.toContainEqual(expect.objectContaining({ provider: "typesafe" }));
+			}
 
 			authStorage.keys.setRuntime("typesafe", "typesafe-test-key");
 			allowTypeSafeAuth = true;
-			expect(registry.getAvailable("judge")).toContainEqual(
-				expect.objectContaining({ provider: "typesafe", id: "jev-latest" }),
-			);
+			expect(registry.getAvailable("judge")).toContainEqual(typesafeJudge);
 			expect(registry.getAvailable("all")).toEqual(
 				expect.arrayContaining([
 					expect.objectContaining({ provider: "local", id: "falcon-h1-90m" }),
 					expect.objectContaining({ provider: "web", id: "duckduckgo" }),
-					expect.objectContaining({ provider: "typesafe", id: "jev-latest" }),
+					typesafeJudge,
 				]),
 			);
 		});
 
 		test("keeps image and speech fallback runners across authoritative chat cache and refresh", async () => {
 			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
-			const settings = Settings.isolated({
+			const image = "deepinfra/black-forest-labs/FLUX-2-pro";
+			const speech = "deepinfra/hexgrad/Kokoro-82M";
+			const roleSettings = Settings.isolated({
 				modelRoles: { image: "deepinfra/missing-image", speech: "deepinfra/missing-speech" },
-				"retry.fallbackChains": {
-					image: ["deepinfra/black-forest-labs/FLUX-2-pro"],
-					speech: ["deepinfra/hexgrad/Kokoro-82M"],
-				},
+				"retry.fallbackChains": { image: [image], speech: [speech] },
 			});
-			const cachedChat = buildModel({
-				id: "cached-chat",
-				name: "Cached Chat",
-				provider: "deepinfra",
-				api: "openai-completions",
-				baseUrl: "https://api.deepinfra.com/v1/openai",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 32_000,
-				maxTokens: 4096,
-			});
-			writeModelCache(
+			const cachedChat = row(
 				"deepinfra",
-				Date.now(),
-				[cachedChat],
-				true,
-				fingerprintStaticModels(getBundledModels("deepinfra"), { authoritative: true }),
-				path.join(tempDir, "models.db"),
+				"cached-chat",
+				"openai-completions",
+				"https://api.deepinfra.com/v1/openai",
 			);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-				settings,
-				fetch: async () => Response.json({ data: [] }),
-			});
+			const fingerprint = fingerprintStaticModels(getBundledModels("deepinfra"), { authoritative: true });
+			writeModelCache("deepinfra", Date.now(), [cachedChat], true, fingerprint, cacheDb);
+			const registry = create(undefined, { settings: roleSettings, fetch: async () => Response.json({ data: [] }) });
 			const runnerRoutes = () =>
 				["image", "speech"].flatMap(role =>
-					resolveRoleChain(role, settings, roleCandidatePool(role, settings, registry)).map(
+					resolveRoleChain(role, roleSettings, roleCandidatePool(role, roleSettings, registry)).map(
 						({ model }) => `${model.provider}/${model.id}`,
 					),
 				);
-			const expectedRoutes = ["deepinfra/black-forest-labs/FLUX-2-pro", "deepinfra/hexgrad/Kokoro-82M"];
+			const deepinfraIds = () => providerModels(registry, "deepinfra").map(model => model.id);
 
-			expect(runnerRoutes()).toEqual(expectedRoutes);
-			expect(
-				registry
-					.getAll()
-					.filter(model => model.provider === "deepinfra")
-					.map(model => model.id),
-			).toEqual([cachedChat.id]);
-			expect(runnerRoutes()).toEqual(expectedRoutes);
+			expect(runnerRoutes()).toEqual([image, speech]);
+			expect(deepinfraIds()).toEqual([cachedChat.id]);
+			expect(runnerRoutes()).toEqual([image, speech]);
 
 			await registry.refreshProvider("deepinfra", "online");
 
-			expect(runnerRoutes()).toEqual(expectedRoutes);
-			expect(registry.getAll().filter(model => model.provider === "deepinfra")).toEqual([]);
+			expect(runnerRoutes()).toEqual([image, speech]);
+			expect(deepinfraIds()).toEqual([]);
 		});
 
 		test("disabled runner providers remain excluded from available kind and all pools", () => {
 			authStorage.keys.setRuntime("typesafe", "typesafe-test-key");
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-				settings: Settings.isolated({ disabledProviders: ["local", "web", "typesafe"] }),
-			});
-
+			const disabledProviders = ["local", "web", "typesafe"];
+			const registry = create(undefined, { settings: Settings.isolated({ disabledProviders }) });
 			for (const kind of ["tiny", "tts", "stt", "search", "judge", "all"] as const) {
-				expect(
-					registry.getAvailable(kind).some(model => ["local", "web", "typesafe"].includes(model.provider)),
-				).toBe(false);
+				expect(registry.getAvailable(kind).some(isRunner)).toBe(false);
 			}
 		});
 	});
 
-	describe("Bedrock inference profile ARN fallback", () => {
-		let registry: ModelRegistry;
-		beforeAll(() => {
-			registry = readonlyRegistry({
-				providers: {
-					"amazon-bedrock": providerConfig(
-						"https://bedrock-runtime.us-east-1.amazonaws.com",
-						[{ id: "us.anthropic.claude-opus-4-8", reasoning: true }],
-						"bedrock-converse-stream",
-					),
-				},
-			});
-		});
-
-		test("find restores synthetic inference profile ARN models", () => {
-			const profileArn = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/company-opus-48";
-			const model = registry.find("amazon-bedrock", profileArn);
-
-			expect(model?.provider).toBe("amazon-bedrock");
-			expect(model?.id).toBe(profileArn);
-			expect(model?.api).toBe("bedrock-converse-stream");
-			expect(model?.reasoning).toBe(false);
-			expect(model?.thinking).toBeUndefined();
-		});
-	});
-
-	describe("baseUrl override (no custom models)", () => {
-		// Identical fixtures collapse to one registry; distinct override shapes get
-		// their own. All read-only — built in beforeAll, queried from bodies.
-		let anthropicProxy: ModelRegistry;
-		let anthropicProxyHeaders: ModelRegistry;
-		let anthropicHeadersOnly: ModelRegistry;
-		let anthropicAuthHeader: ModelRegistry;
-		let mixGoogleCustom: ModelRegistry;
-		let openaiProxy: ModelRegistry;
-		let xaiModelScopedHeaders: ModelRegistry;
-		let otherXaiModelId: string;
-		beforeAll(() => {
-			anthropicProxy = readonlyRegistry({
-				providers: { anthropic: overrideConfig("https://my-proxy.example.com/v1") },
-			});
-			anthropicProxyHeaders = readonlyRegistry({
-				providers: {
-					anthropic: overrideConfig("https://my-proxy.example.com/v1", { "X-Custom-Header": "custom-value" }),
-				},
-			});
-			anthropicHeadersOnly = readonlyRegistry({
-				providers: { anthropic: { headers: { "X-Custom-Header": "custom-only" } } },
-			});
-			anthropicAuthHeader = readonlyRegistry({
-				providers: {
-					anthropic: {
-						baseUrl: "https://anthropic-proxy.example.com/v1",
-						apiKey: "issue-929-key",
-						authHeader: true,
-					},
-				},
-			});
-			mixGoogleCustom = readonlyRegistry({
-				providers: {
-					anthropic: overrideConfig("https://anthropic-proxy.example.com/v1"),
-					google: providerConfig(
-						"https://google-proxy.example.com/v1",
-						[{ id: "gemini-custom" }],
-						"google-generative-ai",
-					),
-				},
-			});
-			openaiProxy = readonlyRegistry({
-				providers: { openai: overrideConfig("https://openai-proxy.example.com/v1") },
-			});
-			const otherXaiModel = sharedBuiltin
-				.getAll()
-				.find(model => model.provider === "xai" && model.id !== "grok-4.3");
-			if (!otherXaiModel) throw new Error("Expected another bundled xAI model");
-			otherXaiModelId = otherXaiModel.id;
-			xaiModelScopedHeaders = readonlyRegistry({
-				providers: {
-					xai: {
-						headers: { "X-Provider-Tenant": "search-tenant" },
-						modelOverrides: {
-							[otherXaiModelId]: { headers: { "X-Model-Tenant": "other-model-tenant" } },
-						},
-					},
-				},
-			});
-		});
-
-		test("overriding baseUrl changes URL on all built-in models", () => {
-			const anthropicModels = getModelsForProvider(anthropicProxy, "anthropic");
-			// All models should have the new baseUrl
-			for (const model of anthropicModels) {
-				expect(model.baseUrl).toBe("https://my-proxy.example.com/v1");
-			}
-		});
-
-		test("overriding headers merges with model headers", async () => {
-			const anthropicModels = getModelsForProvider(anthropicProxyHeaders, "anthropic");
-			for (const model of anthropicModels) {
-				expect((await anthropicProxyHeaders.resolveModelHeaders(model))?.["X-Custom-Header"]).toBe("custom-value");
-			}
-		});
-
-		test("headers-only override applies to built-in models", async () => {
-			const anthropicModels = getModelsForProvider(anthropicHeadersOnly, "anthropic");
-			expect(anthropicModels.length).toBeGreaterThan(1);
-			for (const model of anthropicModels) {
-				expect((await anthropicHeadersOnly.resolveModelHeaders(model))?.["X-Custom-Header"]).toBe("custom-only");
-			}
-		});
+	describe("provider overrides without custom models", () => {
+		test.each([
+			[
+				"baseUrl + headers",
+				{ baseUrl: PROXY, headers: { "X-Custom-Header": "custom-value" } },
+				{ "X-Custom-Header": "custom-value" },
+			],
+			["headers-only", { headers: { "X-Custom-Header": "custom-only" } }, { "X-Custom-Header": "custom-only" }],
+			[
+				"authHeader (#929)",
+				{ baseUrl: PROXY, apiKey: "issue-929-key", authHeader: true },
+				{ Authorization: "Bearer issue-929-key" },
+			],
+		] as const)(
+			"%s override applies to every built-in model of that provider only",
+			async (_name, override, expected) => {
+				const registry = create({ anthropic: override });
+				const models = providerModels(registry, "anthropic");
+				expect(models.length).toBeGreaterThan(1);
+				for (const model of models) {
+					expect(await registry.resolveModelHeaders(model)).toMatchObject(expected);
+					if ("baseUrl" in override) expect(model.baseUrl).toBe(override.baseUrl);
+				}
+				expect(providerModels(registry, "google").some(model => model.baseUrl !== PROXY)).toBe(true);
+			},
+		);
 
 		test("rerouted bundled OpenAI models recompute inferred computer capability", () => {
-			const model = openaiProxy.find("openai", "gpt-5.4");
-
-			expect(model?.baseUrl).toBe("https://openai-proxy.example.com/v1");
-			expect(model?.supportsComputerUse).toBe(false);
+			const registry = create({ openai: { baseUrl: PROXY } });
+			expect(registry.find("openai", "gpt-5.4")).toMatchObject({ baseUrl: PROXY, supportsComputerUse: false });
 		});
 
 		test("provider header lookup excludes unrelated model overrides", async () => {
-			const model = xaiModelScopedHeaders.find("xai", otherXaiModelId);
-			expect(model && (await xaiModelScopedHeaders.resolveModelHeaders(model))?.["X-Model-Tenant"]).toBe(
-				"other-model-tenant",
-			);
-			expect({ ...(await xaiModelScopedHeaders.getProviderHeaders("xai")) }).toEqual({
-				"X-Provider-Tenant": "search-tenant",
+			const otherId = getBundledModels("xai").find(
+				model => model.id !== "grok-4.3" && modelKind(model) === "chat",
+			)?.id;
+			if (!otherId) throw new Error("Expected another bundled xAI model");
+			const registry = create({
+				xai: {
+					headers: { "X-Provider-Tenant": "search-tenant" },
+					modelOverrides: { [otherId]: { headers: { "X-Model-Tenant": "other-model-tenant" } } },
+				},
 			});
-		});
-
-		test("authHeader override applies bearer auth to built-in models without custom models", async () => {
-			const anthropicModels = getModelsForProvider(anthropicAuthHeader, "anthropic");
-			expect(anthropicModels.length).toBeGreaterThan(1);
-			for (const model of anthropicModels) {
-				expect((await anthropicAuthHeader.resolveModelHeaders(model))?.Authorization).toBe("Bearer issue-929-key");
-			}
+			const model = registry.find("xai", otherId);
+			expect(model && (await registry.resolveModelHeaders(model))?.["X-Model-Tenant"]).toBe("other-model-tenant");
+			expect({ ...(await registry.getProviderHeaders("xai")) }).toEqual({ "X-Provider-Tenant": "search-tenant" });
 		});
 
 		test("apiKey-only override supplies fallback auth for built-in models", async () => {
-			const originalOpenAiKey = Bun.env.OPENAI_API_KEY;
-			delete Bun.env.OPENAI_API_KEY;
+			const restoreOpenAiKey = clearEnv(["OPENAI_API_KEY"]);
 			try {
-				writeRawModelsJson({
-					openai: {
-						apiKey: "issue-typed-key",
-					},
-				});
-
-				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				const openaiModels = getModelsForProvider(registry, "openai");
-
-				expect(openaiModels.length).toBeGreaterThan(0);
-				await expect(registry.getApiKey(openaiModels[0])).resolves.toBe("issue-typed-key");
+				const registry = create({ openai: { apiKey: "issue-typed-key" } });
+				const [model] = providerModels(registry, "openai");
+				if (!model) throw new Error("Expected bundled OpenAI models");
+				await expect(registry.getApiKey(model)).resolves.toBe("issue-typed-key");
 			} finally {
-				if (originalOpenAiKey === undefined) delete Bun.env.OPENAI_API_KEY;
-				else Bun.env.OPENAI_API_KEY = originalOpenAiKey;
+				restoreOpenAiKey();
 			}
 		});
+
 		test("zhipu-coding-plan glm-5.2 chat resolves the zhipu credential with model-scoped hints", async () => {
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const registry = create();
 			const model = registry.find("zhipu-coding-plan", "glm-5.2");
 			if (!model) throw new Error("expected bundled zhipu-coding-plan/glm-5.2 model");
 			await authStorage.credentials.set("zhipu-coding-plan", { type: "api_key", key: "zhipu-domestic-key" });
 			await authStorage.credentials.set("zai", { type: "api_key", key: "zai-international-key" });
-
-			const calls: Array<{
-				provider: string;
-				sessionId: string | undefined;
-				options: { baseUrl?: string; modelId?: string; forceRefresh?: boolean; signal?: AbortSignal } | undefined;
-			}> = [];
-			const originalGetWithCredential = authStorage.keys.getWithCredential.bind(authStorage.keys);
-			authStorage.keys.getWithCredential = async (provider, sessionId, options) => {
-				calls.push({ provider, sessionId, options });
-				return originalGetWithCredential(provider, sessionId, options);
-			};
-			const originalGetApiKey = authStorage.keys.get.bind(authStorage.keys);
-			authStorage.keys.get = async (
-				provider: string,
-				sessionId?: string,
-				options?: { baseUrl?: string; modelId?: string; forceRefresh?: boolean; signal?: AbortSignal },
-			): Promise<string | undefined> => {
-				calls.push({ provider, sessionId, options });
-				return originalGetApiKey(provider, sessionId, options);
-			};
-
+			const get = spyOn(authStorage.keys, "get");
+			const getWithCredential = spyOn(authStorage.keys, "getWithCredential");
+			spies.push(get, getWithCredential);
 			const sessionId = "session-zhipu-auth-path";
+			const hints = { baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4", modelId: "glm-5.2" };
+
 			await expect(registry.getApiKey(model, sessionId)).resolves.toBe("zhipu-domestic-key");
-			expect(calls.at(-1)).toEqual({
-				provider: "zhipu-coding-plan",
-				sessionId,
-				options: {
-					baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-					modelId: "glm-5.2",
-				},
-			});
+			expect(get.mock.calls.at(-1)).toEqual(["zhipu-coding-plan", sessionId, hints]);
 
-			authStorage.keys.get = originalGetApiKey;
-			const resolved = await registry.resolver(
-				model,
-				sessionId,
-			)({
-				lastChance: false,
-				error: undefined,
-				signal: undefined,
-			});
+			const resolve = registry.resolver(model, sessionId);
+			const resolved = await resolve({ lastChance: false, error: undefined, signal: undefined });
 			expect(resolved).toMatchObject({ apiKey: "zhipu-domestic-key", credentialId: expect.any(Number) });
-			expect(calls.at(-1)).toEqual({
-				provider: "zhipu-coding-plan",
-				sessionId,
-				options: {
-					baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-					modelId: "glm-5.2",
-					forceRefresh: undefined,
-					signal: undefined,
+			expect(getWithCredential.mock.calls.at(-1)).toEqual(["zhipu-coding-plan", sessionId, hints]);
+		});
+
+		test("pi-native providers take their roster from the gateway and keep the bundled one without it (#2555)", async () => {
+			// Background discovery once re-fetched openrouter's own catalog and dropped
+			// `transport: pi-native`, so `/model` switches 404'd on `${baseUrl}/chat/completions`.
+			const [kept, pruned] = getBundledModels("openai-codex").filter(model => modelKind(model) === "chat");
+			const gatewayOnly = row(
+				"openai-codex",
+				"gpt-gateway-only",
+				"openai-codex-responses",
+				"https://chatgpt.com/backend-api",
+				{
+					reasoning: true,
+					input: ["text", "image"],
+					contextWindow: 500_000,
+					maxTokens: 128_000,
 				},
+			);
+			const otherProvider = getBundledModels("anthropic")[0];
+			const rosterGateway = "http://localhost:4001";
+			const { fetch, requests } = routes({
+				[`${rosterGateway}/v1/pi/models`]: { models: [kept, gatewayOnly, otherProvider].map(toPiNativeModelSpec) },
 			});
-		});
-
-		test("baseUrl-only override does not affect other providers", () => {
-			const googleModels = getModelsForProvider(anthropicProxy, "google");
-			// Google models should still have their original baseUrl
-			expect(googleModels.length).toBeGreaterThan(0);
-			expect(googleModels[0].baseUrl).not.toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("can mix baseUrl override and models merge", () => {
-			// Anthropic: multiple built-in models with new baseUrl
-			const anthropicModels = getModelsForProvider(mixGoogleCustom, "anthropic");
-			expect(anthropicModels.length).toBeGreaterThan(1);
-			expect(anthropicModels[0].baseUrl).toBe("https://anthropic-proxy.example.com/v1");
-
-			// Google: built-ins plus custom model
-			const googleModels = getModelsForProvider(mixGoogleCustom, "google");
-			expect(googleModels.length).toBeGreaterThan(1);
-			expect(googleModels.some(m => m.id === "gemini-custom")).toBe(true);
-		});
-
-		test("refresh() picks up baseUrl override changes", async () => {
-			writeRawModelsJson({
-				anthropic: overrideConfig("https://first-proxy.example.com/v1"),
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-
-			expect(getModelsForProvider(registry, "anthropic")[0].baseUrl).toBe("https://first-proxy.example.com/v1");
-
-			// Update and refresh
-			writeRawModelsJson({
-				anthropic: overrideConfig("https://second-proxy.example.com/v1"),
-			});
-			await registry.refresh("offline");
-
-			expect(getModelsForProvider(registry, "anthropic")[0].baseUrl).toBe("https://second-proxy.example.com/v1");
-		});
-
-		test("refresh keeps transport override on built-in provider (#2555 openrouter gateway)", async () => {
-			// Reporter ran `omp` with the auth-gateway broker proxying OpenRouter.
-			// Default model worked; switching via `/model` produced
-			// `404 No route: POST /chat/completions` until restart. Root cause:
-			// background discovery refresh re-fetched the openrouter catalog and
-			// `mergeDiscoveredModel` dropped `transport: pi-native` (raw catalog
-			// rows carry no transport), so the next stream went out as plain
-			// openai-completions to `${baseUrl}/chat/completions` instead of the
-			// gateway's `/v1/pi/stream`.
-			writeRawModelsJson({
-				openrouter: {
-					baseUrl: "http://localhost:4000",
-					apiKey: "gateway-token",
-					transport: "pi-native",
+			const registry = create(
+				{
+					openrouter: { baseUrl: GATEWAY, apiKey: "gateway-token", transport: "pi-native" },
+					"openai-codex": { baseUrl: rosterGateway, apiKey: "gateway-token", transport: "pi-native" },
 				},
-			});
-
-			const requestedUrls: string[] = [];
-			const fetchMock: FetchImpl = async input => {
-				const url = input instanceof Request ? input.url : String(input);
-				requestedUrls.push(url);
-				if (url === "http://localhost:4000/models") {
-					return new Response(
-						JSON.stringify({
-							data: [
-								{ id: "openai/gpt-5.4", name: "GPT-5.4", supported_parameters: ["tools"] },
-								{ id: "anthropic/claude-opus-4.6", name: "Claude Opus 4.6", supported_parameters: ["tools"] },
-							],
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				throw new Error(`Unexpected URL: ${url}`);
+				{ fetch },
+			);
+			const expectOpenRouterOnGateway = () => {
+				const models = providerModels(registry, "openrouter");
+				expect(models.length).toBeGreaterThan(0);
+				for (const model of models) expect(model).toMatchObject({ transport: "pi-native", baseUrl: GATEWAY });
 			};
 
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-			// Pre-refresh: every bundled openrouter model already carries the override.
-			const preRefresh = getModelsForProvider(registry, "openrouter");
-			expect(preRefresh.length).toBeGreaterThan(0);
-			expect(preRefresh.every(m => m.transport === "pi-native")).toBe(true);
-			expect(preRefresh.every(m => m.baseUrl === "http://localhost:4000")).toBe(true);
-
+			expectOpenRouterOnGateway();
 			await registry.refreshProvider("openrouter", "online");
-			expect(requestedUrls).toContain("http://localhost:4000/models");
+			await registry.refreshProvider("openai-codex", "online");
 
-			// Post-refresh: every openrouter model — bundled or freshly
-			// discovered — must still route through the pi-native transport.
-			const postRefresh = getModelsForProvider(registry, "openrouter");
-			expect(postRefresh.length).toBeGreaterThan(0);
-			for (const model of postRefresh) {
-				expect(model.transport).toBe("pi-native");
-				expect(model.baseUrl).toBe("http://localhost:4000");
-			}
+			expect(requests.map(request => request.url)).toEqual([
+				`${GATEWAY}/v1/pi/models`,
+				`${rosterGateway}/v1/pi/models`,
+			]);
+			expect(requests[1].headers.get("Authorization")).toBe("Bearer gateway-token");
+			expectOpenRouterOnGateway();
+			expect(registry.find("openai-codex", "gpt-gateway-only")).toMatchObject({
+				transport: "pi-native",
+				baseUrl: rosterGateway,
+				contextWindow: 500_000,
+				thinking: { efforts: gatewayOnly.thinking?.efforts },
+			});
+			expect(registry.find("openai-codex", kept.id)?.transport).toBe("pi-native");
+			expect(registry.find("openai-codex", pruned.id)).toBeUndefined();
+			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
+		});
+
+		test("provider base URL ignores a judge row's own endpoint after discovery (#20581)", async () => {
+			// OpenCode Go lists its Jev judge (on the Console System One endpoint) ahead of
+			// chat rows; the usage probe must still read the chat base URL.
+			authStorage.keys.setRuntime("opencode-go", "go-key");
+			const { fetch } = routes({
+				"https://opencode.ai/inference/go/v1/models": {
+					object: "list",
+					data: [{ id: "kimi-k2.7-code", object: "model" }],
+				},
+			});
+			const registry = create(undefined, { fetch });
+
+			await registry.refreshProvider("opencode-go", "online");
+
+			expect(registry.find("opencode-go", "jev-1.13-free")?.baseUrl).toBe("https://opencode.ai/inference/systemone");
+			expect(registry.getProviderBaseUrl("opencode-go")).toBe("https://opencode.ai/inference/go/v1");
 		});
 	});
 
 	describe("provider compat overrides", () => {
+		const wsIds = ["default", "explicit-http", "explicit-ws"];
+		const wsPrefs = (registry: ModelRegistry, provider: string) =>
+			wsIds.map(id => registry.find(provider, id)?.preferWebsockets);
+
 		test("discovered model WebSocket overrides survive refresh and cache restoration", async () => {
-			const config = {
-				api: "openai-responses",
-				baseUrl: "https://discovery.example.com/v1",
-				apiKey: "TEST_KEY",
-				authHeader: true,
-				discovery: { type: "openai-models-list" },
-				modelOverrides: {
-					"explicit-http": { preferWebsockets: false },
-					"explicit-ws": { preferWebsockets: true },
+			const { fetch } = routes({ "https://discovery.example.com/v1/models": listing(...wsIds) });
+			const registry = create(
+				{
+					"discovery-provider": {
+						...discoveryProvider("openai-models-list", "https://discovery.example.com/v1", "openai-responses"),
+						authHeader: true,
+						modelOverrides: {
+							"explicit-http": { preferWebsockets: false },
+							"explicit-ws": { preferWebsockets: true },
+						},
+					},
 				},
-			};
-			const fetch = mockOpenAiCompatibleModels("https://discovery.example.com/v1/models", [
-				"discovered",
-				"explicit-http",
-				"explicit-ws",
-			]);
-			writeRawModelsJson({ "discovery-provider": config });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+				{ fetch },
+			);
 			await registry.refresh("offline");
 			await registry.refreshProvider("discovery-provider", "online");
-			const reopened = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
-			for (const current of [registry, reopened]) {
-				const discovered = current.find("discovery-provider", "discovered");
-				expect(discovered).toMatchObject({ id: "discovered", api: "openai-responses" });
-				expect(discovered?.preferWebsockets).toBeUndefined();
-				expect(current.find("discovery-provider", "explicit-http")?.preferWebsockets).toBe(false);
-				expect(current.find("discovery-provider", "explicit-ws")?.preferWebsockets).toBe(true);
+			for (const current of [registry, create(undefined, { fetch })]) {
+				expect(current.find("discovery-provider", "default")).toMatchObject({ api: "openai-responses" });
+				expect(wsPrefs(current, "discovery-provider")).toEqual([undefined, false, true]);
 			}
 		});
 
 		test("runtime models preserve explicit WebSocket preferences before and after materialization", () => {
 			for (const materialized of [false, true]) {
-				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const registry = create();
 				const base = registry.find("openai", "gpt-5-mini");
 				if (!base) throw new Error("Expected bundled Responses model");
 				if (materialized) registry.getAll();
+				const preferences = [undefined, false, true];
 				registry.registerProvider("runtime-ws", {
 					api: "openai-responses",
 					baseUrl: "https://runtime.example.com/v1",
 					apiKey: "test-key",
-					models: [
-						{ ...base, id: "default", contextWindow: 32000, maxTokens: 1024, preferWebsockets: undefined },
-						{ ...base, id: "explicit-http", contextWindow: 32000, maxTokens: 1024, preferWebsockets: false },
-						{ ...base, id: "explicit-ws", contextWindow: 32000, maxTokens: 1024, preferWebsockets: true },
-					],
+					models: wsIds.map((id, index) => ({
+						...base,
+						id,
+						contextWindow: 32000,
+						maxTokens: 1024,
+						preferWebsockets: preferences[index],
+					})),
 				});
-				expect(registry.find("runtime-ws", "default")?.preferWebsockets).toBeUndefined();
-				expect(registry.find("runtime-ws", "explicit-http")?.preferWebsockets).toBe(false);
-				expect(registry.find("runtime-ws", "explicit-ws")?.preferWebsockets).toBe(true);
+				expect(wsPrefs(registry, "runtime-ws")).toEqual(preferences);
 				registry.unregisterProvider("runtime-ws");
 				expect(registry.find("runtime-ws", "default")).toBeUndefined();
 			}
 		});
 
-		test("models.yml preserves standard Responses WebSocket preferences and explicit HTTP overrides", async () => {
-			const modelsPath = path.join(tempDir, "models.yml");
-			await Bun.write(
-				modelsPath,
-				`providers:
-  responses-proxy:
-    api: openai-responses
-    baseUrl: https://proxy.example.com/v1
-    apiKey: test-key
-    models:
-      - id: websocket-model
-      - id: http-model
-        preferWebsockets: true
-      - id: default-model
-    modelOverrides:
-      websocket-model:
-        preferWebsockets: true
-      http-model:
-        preferWebsockets: false
-`,
-			);
-			const registry = new ModelRegistry(authStorage, modelsPath);
-			const websocketModel = registry.find("responses-proxy", "websocket-model");
-			const httpModel = registry.find("responses-proxy", "http-model");
-			const defaultModel = registry.find("responses-proxy", "default-model");
-			expect(websocketModel?.api).toBe("openai-responses");
-			expect(websocketModel?.preferWebsockets).toBe(true);
-			expect(httpModel?.preferWebsockets).toBe(false);
-			expect(defaultModel?.preferWebsockets).toBeUndefined();
-		});
-
-		test("models.yml can opt a Responses provider in while opting one model out of stored chaining", async () => {
-			const modelsPath = path.join(tempDir, "models.yml");
-			await Bun.write(
-				modelsPath,
-				`providers:
-  stateful-proxy:
-    api: openai-responses
-    baseUrl: https://proxy.example.com/v1
-    apiKey: test-key
-    compat:
-      statefulResponses: true
-    models:
-      - id: chained-model
-      - id: stateless-model
-        compat:
-          statefulResponses: false
-`,
-			);
-			const registry = new ModelRegistry(authStorage, modelsPath);
-			expect(registry.find("stateful-proxy", "chained-model")?.compat).toMatchObject({
-				statefulResponses: true,
-				officialEndpoint: false,
-			});
-			expect(registry.find("stateful-proxy", "stateless-model")?.compat).toMatchObject({
-				statefulResponses: false,
-				officialEndpoint: false,
-			});
-		});
-
-		let providerCompat: ModelRegistry;
-		let customCompat: ModelRegistry;
-		let customModelCompat: ModelRegistry;
-		let customResponsesCompat: ModelRegistry;
-		let customAstraProxyCompat: ModelRegistry;
-		beforeAll(() => {
-			providerCompat = readonlyRegistry({
-				providers: {
-					openrouter: {
-						compat: {
-							supportsUsageInStreaming: false,
-							supportsStrictMode: false,
-							supportsMultipleSystemMessages: false,
-							disableReasoningOnToolChoice: true,
-							allowsSyntheticReasoningContentForToolCalls: false,
-						},
+		test("models.yml model-level WebSocket and stateful-chaining settings beat provider defaults", async () => {
+			const registry = await createFromYaml({
+				"responses-proxy": {
+					...customProvider(
+						"openai-responses",
+						"https://proxy.example.com/v1",
+						"websocket-model",
+						{ id: "http-model", preferWebsockets: true, compat: { statefulResponses: false } },
+						"default-model",
+					),
+					compat: { statefulResponses: true },
+					modelOverrides: {
+						"websocket-model": { preferWebsockets: true },
+						"http-model": { preferWebsockets: false },
 					},
 				},
 			});
-			customCompat = readonlyRegistry({
-				providers: {
-					demo: {
-						baseUrl: "https://example.com/v1",
-						apiKey: "DEMO_KEY",
-						api: "openai-completions",
-						compat: {
-							supportsUsageInStreaming: false,
-							maxTokensField: "max_tokens",
-							cacheControlFormat: "anthropic",
-						},
-						models: [
-							{
-								id: "demo-model",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 1000,
-								maxTokens: 100,
-							},
-						],
-					},
-				},
+			expect(registry.find("responses-proxy", "websocket-model")).toMatchObject({
+				api: "openai-responses",
+				preferWebsockets: true,
+				compat: { statefulResponses: true, officialEndpoint: false },
 			});
-			customResponsesCompat = readonlyRegistry({
-				providers: {
-					"cc-switch": {
-						baseUrl: "http://127.0.0.1:8080/v1",
-						apiKey: "CC_SWITCH_KEY",
-						api: "openai-codex-responses",
-						compat: {
-							supportsImageDetailOriginal: false,
-						},
-						remoteCompaction: {
-							enabled: true,
-							api: "openai-responses",
-							endpoint: "http://127.0.0.1:8080/v1/responses/provider-compact",
-							v2StreamingEnabled: true,
-							streamingEndpoint: "http://127.0.0.1:8080/v1/responses",
-							model: "provider-compact",
-						},
-						models: [
-							{
-								id: "gpt-5.5",
-								reasoning: true,
-								input: ["text", "image"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 200_000,
-								maxTokens: 100_000,
-								compactionModel: "cc-switch/gpt-5.4",
-								remoteCompaction: {
-									endpoint: "http://127.0.0.1:8080/v1/responses/model-compact",
-									v2Endpoint: "http://127.0.0.1:8080/v1/responses/model-stream",
-									model: "gpt-5.5-compact",
-								},
-							},
-						],
-					},
-				},
+			expect(registry.find("responses-proxy", "http-model")).toMatchObject({
+				preferWebsockets: false,
+				compat: { statefulResponses: false, officialEndpoint: false },
 			});
-			customAstraProxyCompat = readonlyRegistry({
-				providers: {
-					"astra-proxy": {
-						baseUrl: "https://proxy.example.com/v1",
-						apiKey: "PROXY_KEY",
-						api: "openai-responses",
-						compat: {
-							supportsConfigurationUpdate: false,
-						},
-						models: [
-							{
-								id: "gpt-6-astra",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 400_000,
-								maxTokens: 128_000,
-							},
-						],
-					},
-				},
-			});
-			customModelCompat = readonlyRegistry({
-				providers: {
-					demo: {
-						baseUrl: "https://example.com/v1",
-						apiKey: "DEMO_KEY",
-						api: "openai-completions",
-						compat: {
-							supportsUsageInStreaming: false,
-							maxTokensField: "max_tokens",
-						},
-						models: [
-							{
-								id: "demo-model",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 1000,
-								maxTokens: 100,
-								compat: {
-									supportsUsageInStreaming: true,
-									maxTokensField: "max_completion_tokens",
-								},
-							},
-						],
-					},
-				},
-			});
+			expect(registry.find("responses-proxy", "default-model")?.preferWebsockets).toBeUndefined();
 		});
 
 		test("provider-level compat applies to built-in models", () => {
-			const models = getModelsForProvider(providerCompat, "openrouter");
+			const compat = {
+				supportsUsageInStreaming: false,
+				supportsStrictMode: false,
+				supportsMultipleSystemMessages: false,
+				disableReasoningOnToolChoice: true,
+				allowsSyntheticReasoningContentForToolCalls: false,
+			};
+			const models = providerModels(create({ openrouter: { compat } }), "openrouter");
 			expect(models.length).toBeGreaterThan(0);
-			for (const model of models) {
-				expect(getOpenAICompat(model)?.supportsUsageInStreaming).toBe(false);
-				expect(getOpenAICompat(model)?.supportsStrictMode).toBe(false);
-				expect(getOpenAICompat(model)?.supportsMultipleSystemMessages).toBe(false);
-				expect(getOpenAICompat(model)?.disableReasoningOnToolChoice).toBe(true);
-				expect(getOpenAICompat(model)?.allowsSyntheticReasoningContentForToolCalls).toBe(false);
-			}
+			for (const model of models) expect(compatConfig(model)).toMatchObject(compat);
 		});
 
-		test("provider-level compat applies to custom models", () => {
-			const model = customCompat.find("demo", "demo-model");
-			const compat = getOpenAICompat(model);
-			expect(compat?.supportsUsageInStreaming).toBe(false);
-			expect(compat?.maxTokensField).toBe("max_tokens");
-			expect(compat?.cacheControlFormat).toBe("anthropic");
+		test("custom models inherit provider-level compat unless model-level compat overrides it", () => {
+			const providerCompat = {
+				supportsUsageInStreaming: false,
+				maxTokensField: "max_tokens",
+				cacheControlFormat: "anthropic",
+			};
+			const modelCompat = { supportsUsageInStreaming: true, maxTokensField: "max_completion_tokens" };
+			const registry = create({
+				demo: {
+					...customProvider("openai-completions", "https://example.com/v1", "inherits", {
+						id: "overrides",
+						compat: modelCompat,
+					}),
+					compat: providerCompat,
+				},
+			});
+			expect(compatConfig(registry.find("demo", "inherits"))).toMatchObject(providerCompat);
+			expect(compatConfig(registry.find("demo", "overrides"))).toMatchObject(modelCompat);
 		});
 
 		test("provider-level Anthropic compat survives dynamic discovery refresh", async () => {
-			writeRawModelsJson({
-				anthropic: {
-					baseUrl: "https://proxy.example/v1",
-					apiKey: "TEST_KEY",
-					compat: { replayUnsignedThinking: false },
-				},
+			const { fetch } = routes({
+				"https://proxy.example/v1/models": { data: [{ id: "claude-sonnet-5", display_name: "Claude Sonnet 5" }] },
 			});
-			const fetchMock: FetchImpl = async input => {
-				const url = String(input);
-				if (url === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
-				if (url === "https://proxy.example/v1/models") {
-					return Response.json({
-						data: [{ id: "claude-sonnet-5", display_name: "Claude Sonnet 5" }],
-					});
-				}
-				throw new Error(`Unexpected URL: ${url}`);
+			const anthropic = {
+				baseUrl: "https://proxy.example/v1",
+				apiKey: "TEST_KEY",
+				compat: { replayUnsignedThinking: false },
 			};
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(getReplayUnsignedThinking(registry.find("anthropic", "claude-sonnet-5"))).toBe(false);
+			const registry = create({ anthropic }, { fetch });
+			const replayUnsignedThinking = () => {
+				const compat = registry.find("anthropic", "claude-sonnet-5")?.compat;
+				return compat && "replayUnsignedThinking" in compat ? compat.replayUnsignedThinking : undefined;
+			};
+			expect(replayUnsignedThinking()).toBe(false);
 
 			await registry.refreshProvider("anthropic", "online");
 
-			expect(getReplayUnsignedThinking(registry.find("anthropic", "claude-sonnet-5"))).toBe(false);
+			expect(replayUnsignedThinking()).toBe(false);
 		});
 
 		test("catalog metrics enrich models discovered through a custom provider", async () => {
 			// Metrics only fill unscored models, so the id must be absent from the
 			// bundled catalog — otherwise a regen that scores it silently wins here.
-			writeRawModelsJson({
-				cliproxy: {
-					baseUrl: "https://proxy.example/v1",
-					apiKey: "TEST_KEY",
-					api: "openai-responses",
-					discovery: { type: "openai-models-list" },
-					models: [],
+			const sol = { id: "gpt-5.7-sol", name: "GPT-5.7 Sol", tool_call: true, int: 60.9, tps: 70.4 };
+			const { fetch } = routes({
+				"https://catalog.stencil.so/models.json.zstd": {
+					openai: { id: "openai", name: "OpenAI", models: { [sol.id]: sol } },
 				},
+				"https://proxy.example/v1/models": listing(sol.id),
 			});
-			const fetchMock: FetchImpl = async input => {
-				const url = String(input);
-				if (url === "https://catalog.stencil.so/models.json.zstd") {
-					return Response.json({
-						openai: {
-							id: "openai",
-							name: "OpenAI",
-							models: {
-								"gpt-5.7-sol": {
-									id: "gpt-5.7-sol",
-									name: "GPT-5.7 Sol",
-									tool_call: true,
-									int: 60.9,
-									tps: 70.4,
-								},
-							},
-						},
-					});
-				}
-				if (url === "https://proxy.example/v1/models") {
-					return Response.json({ data: [{ id: "gpt-5.7-sol" }] });
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			};
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			const cliproxy = discoveryProvider("openai-models-list", "https://proxy.example/v1", "openai-responses");
+			const registry = create({ cliproxy }, { fetch });
 
 			await registry.refresh("online");
 
-			const model = registry.find("cliproxy", "gpt-5.7-sol");
-			expect(model?.int).toBe(60.9);
-			expect(model?.tps).toBe(70.4);
+			expect(registry.find("cliproxy", sol.id)).toMatchObject({ int: 60.9, tps: 70.4 });
 		});
 
-		test("custom Responses providers can disable original image detail", () => {
-			const model = customResponsesCompat.find("cc-switch", "gpt-5.5");
-			const compat = getOpenAICompat(model);
-			expect(compat?.supportsImageDetailOriginal).toBe(false);
-		});
-
-		test("custom Responses providers can disable configuration_update items for gpt-6-astra", () => {
-			const model = customAstraProxyCompat.find("astra-proxy", "gpt-6-astra");
-			// The sparse override survives models.yml validation…
-			expect(getOpenAICompat(model)?.supportsConfigurationUpdate).toBe(false);
-			// …and beats the gpt-6-astra class rule on the resolved view the driver reads.
-			expect(getSupportsConfigurationUpdate(model)).toBe(false);
-		});
-
-		test("custom Responses providers preserve compaction config", () => {
-			const model = customResponsesCompat.find("cc-switch", "gpt-5.5");
-			expect(model?.compactionModel).toBe("cc-switch/gpt-5.4");
-			expect(model?.remoteCompaction).toEqual({
+		test("custom Codex Responses providers keep compat and merge remote compaction config", () => {
+			const base = "http://127.0.0.1:8080/v1";
+			const providerCompaction = {
 				enabled: true,
 				api: "openai-responses",
-				endpoint: "http://127.0.0.1:8080/v1/responses/model-compact",
+				endpoint: `${base}/responses/provider-compact`,
 				v2StreamingEnabled: true,
-				streamingEndpoint: "http://127.0.0.1:8080/v1/responses",
-				v2Endpoint: "http://127.0.0.1:8080/v1/responses/model-stream",
+				streamingEndpoint: `${base}/responses`,
+				model: "provider-compact",
+			};
+			const modelCompaction = {
+				endpoint: `${base}/responses/model-compact`,
+				v2Endpoint: `${base}/responses/model-stream`,
 				model: "gpt-5.5-compact",
+			};
+			const model = { id: "gpt-5.5", compactionModel: "cc-switch/gpt-5.4", remoteCompaction: modelCompaction };
+			const registry = create({
+				"cc-switch": {
+					...customProvider("openai-codex-responses", base, model),
+					compat: { supportsImageDetailOriginal: false },
+					remoteCompaction: providerCompaction,
+				},
 			});
+			const resolved = registry.find("cc-switch", "gpt-5.5");
+			expect(compatConfig(resolved)?.supportsImageDetailOriginal).toBe(false);
+			expect(resolved?.compactionModel).toBe("cc-switch/gpt-5.4");
+			// Model-level fields win; the rest come from the provider block.
+			expect(resolved?.remoteCompaction).toEqual({ ...providerCompaction, ...modelCompaction });
 		});
 
-		test("model-level compat overrides provider-level compat for custom models", () => {
-			const model = customModelCompat.find("demo", "demo-model");
-			const compat = getOpenAICompat(model);
-			expect(compat?.supportsUsageInStreaming).toBe(true);
-			expect(compat?.maxTokensField).toBe("max_completion_tokens");
+		test("custom Responses providers can disable configuration_update and declare prompt-cache breakpoints", () => {
+			const compat = { supportsConfigurationUpdate: false, supportsPromptCacheBreakpoints: true };
+			const registry = create({
+				"astra-proxy": {
+					...customProvider("openai-responses", "https://proxy.example.com/v1", {
+						id: "gpt-6-astra",
+						reasoning: true,
+					}),
+					compat,
+				},
+			});
+			const model = registry.find("astra-proxy", "gpt-6-astra");
+			// The sparse override survives validation and beats the gpt-6-astra class
+			// rule on the resolved view the driver reads.
+			expect(compatConfig(model)).toMatchObject(compat);
+			expect(resolvedCompat(model)?.supportsConfigurationUpdate).toBe(false);
 		});
 	});
 
 	describe("mixed provider routes", () => {
-		let registry: ModelRegistry;
-
-		beforeAll(() => {
-			registry = readonlyRegistry({
-				providers: {
-					zai: {
-						baseUrl: "https://api.z.ai/api/anthropic",
-						apiKey: "TEST_KEY",
-						models: [
-							{
-								id: "glm-5.3",
-								api: "anthropic-messages",
-								name: "GLM-5.3",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 },
-								contextWindow: 1_000_000,
-								maxTokens: 131_072,
-							},
-						],
-					},
-				},
-			});
-		});
-
-		test("preserves Z.AI streamed content through the final assistant message", async () => {
-			const flash = registry.find("zai", "glm-5.3-flash");
-			if (!flash || flash.api !== "openai-completions") {
-				throw new Error("expected the bundled Z.AI flash model to use OpenAI Completions");
-			}
-			const openAIFlash = flash as Model<"openai-completions">;
-			expect(openAIFlash.baseUrl).toBe("https://api.z.ai/api/coding/paas/v4");
-			let requestUrl: string | undefined;
-			const fetchMock: FetchImpl = input => {
-				requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-				if (requestUrl !== "https://api.z.ai/api/coding/paas/v4/chat/completions") {
-					return Promise.resolve(
-						new Response(JSON.stringify({ code: 500, msg: "404_NOT_FOUND", success: false }), {
-							status: 200,
-							headers: { "content-type": "application/json" },
-						}),
-					);
-				}
-				const events = [
-					{
-						id: "chatcmpl-zai-fixture",
-						choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "thinking..." } }],
-					},
-					{
-						id: "chatcmpl-zai-fixture",
-						choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }],
-					},
-					{
-						id: "chatcmpl-zai-fixture",
-						choices: [{ index: 0, finish_reason: "stop", delta: { role: "assistant", content: "" } }],
-						usage: { prompt_tokens: 1, completion_tokens: 3, total_tokens: 4 },
-					},
-				];
-				const payload = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
-				return Promise.resolve(
-					new Response(payload, {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					}),
-				);
-			};
-
-			const result = await streamOpenAICompletions(
-				openAIFlash,
-				{
-					messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }],
-				},
-				{ apiKey: "TEST_KEY", fetch: fetchMock },
-			).result();
-
-			expect(requestUrl).toBe("https://api.z.ai/api/coding/paas/v4/chat/completions");
-			expect(result.content).toEqual(expect.arrayContaining([{ type: "text", text: "OK" }]));
-			expect(result.stopReason).toBe("stop");
-			expect(registry.find("zai", "glm-5.3")).toMatchObject({
-				api: "anthropic-messages",
-				baseUrl: "https://api.z.ai/api/anthropic",
-			});
-		});
+		const ZAI_ANTHROPIC = "https://api.z.ai/api/anthropic";
+		const ZAI_CODING = "https://api.z.ai/api/coding/paas/v4";
 
 		test("keeps a discovered model route when the provider override uses another API", () => {
-			const model = buildModel({
-				id: "glm-5.3-flash",
-				name: "GLM-5.3 Flash",
-				api: "openai-completions",
-				provider: "zai",
-				baseUrl: "https://api.z.ai/api/coding/paas/v4",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 1_000_000,
-				maxTokens: 131_072,
-			});
+			const model = row("zai", "glm-5.3-flash", "openai-completions", ZAI_CODING);
 			const merged = mergeDiscoveredModel(model, model, {
 				baseUrlApis: ["anthropic-messages"],
-				baseUrl: "https://api.z.ai/api/anthropic",
+				baseUrl: ZAI_ANTHROPIC,
 			});
-			expect(merged).toMatchObject({
-				api: "openai-completions",
-				baseUrl: "https://api.z.ai/api/coding/paas/v4",
-			});
+			expect(merged).toMatchObject({ api: "openai-completions", baseUrl: ZAI_CODING });
 		});
 
-		test("scopes multiple custom APIs sharing the provider baseUrl", () => {
-			const multiApiRegistry = readonlyRegistry({
-				providers: {
-					zai: {
-						baseUrl: "https://api.z.ai/api/anthropic",
-						apiKey: "TEST_KEY",
-						models: [
-							{
-								id: "glm-anthropic",
-								api: "anthropic-messages",
-								name: "GLM Anthropic",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 1_000_000,
-								maxTokens: 131_072,
-							},
-							{
-								id: "glm-openai",
-								api: "openai-completions",
-								name: "GLM OpenAI",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 1_000_000,
-								maxTokens: 131_072,
-							},
-						],
-					},
+		const direct = "https://direct.example.com";
+		test.each<[string, Providers, Record<string, string>, string]>([
+			[
+				"one custom API scopes the provider baseUrl to that API",
+				{ models: [{ id: "glm-5.3", api: "anthropic-messages" }] },
+				{ "glm-5.3": ZAI_ANTHROPIC },
+				ZAI_CODING,
+			],
+			[
+				"several custom APIs share the provider baseUrl",
+				{
+					models: [
+						{ id: "glm-anthropic", api: "anthropic-messages" },
+						{ id: "glm-openai", api: "openai-completions" },
+					],
 				},
-			});
-			const flash = multiApiRegistry.find("zai", "glm-5.3-flash");
-			const glmAnthropic = multiApiRegistry.find("zai", "glm-anthropic");
-			const glmOpenai = multiApiRegistry.find("zai", "glm-openai");
-			expect(flash).toMatchObject({ api: "openai-completions", baseUrl: "https://api.z.ai/api/anthropic" });
-			expect(glmAnthropic).toMatchObject({ baseUrl: "https://api.z.ai/api/anthropic" });
-			expect(glmOpenai).toMatchObject({ baseUrl: "https://api.z.ai/api/anthropic" });
-		});
-
-		test("override-only provider api keeps a bundled model on its catalog route", () => {
-			const apiOnlyRegistry = readonlyRegistry({
-				providers: {
-					zai: {
-						baseUrl: "https://api.z.ai/api/anthropic",
-						apiKey: "TEST_KEY",
-						api: "anthropic-messages",
-					},
-				},
-			});
-			const flash = apiOnlyRegistry.find("zai", "glm-5.3-flash");
-			expect(flash).toMatchObject({
-				api: "openai-completions",
-				baseUrl: "https://api.z.ai/api/coding/paas/v4",
-			});
+				{ "glm-anthropic": ZAI_ANTHROPIC, "glm-openai": ZAI_ANTHROPIC },
+				ZAI_ANTHROPIC,
+			],
+			[
+				"a custom model baseUrl keeps its own host and does not scope the provider",
+				{ models: [{ id: "glm-direct", api: "anthropic-messages", baseUrl: direct }] },
+				{ "glm-direct": direct },
+				ZAI_ANTHROPIC,
+			],
+			[
+				"an override-only provider api keeps bundled models on their catalog route",
+				{ api: "anthropic-messages" },
+				{},
+				ZAI_CODING,
+			],
+		])("%s", (_name, config, customBaseUrls, flashUrl) => {
+			const registry = create({ zai: { baseUrl: ZAI_ANTHROPIC, apiKey: "TEST_KEY", ...config } });
+			expect(registry.find("zai", "glm-5.3-flash")).toMatchObject({ api: "openai-completions", baseUrl: flashUrl });
+			for (const id in customBaseUrls) expect(registry.find("zai", id)?.baseUrl).toBe(customBaseUrls[id]);
 		});
 
 		test("unscoped OpenRouter relay override keeps Decisions judges on the relay /api/alpha root", () => {
-			const relayRegistry = readonlyRegistry({
-				providers: {
-					openrouter: {
-						baseUrl: "http://127.0.0.1:7700/agents/openrouter/api/v1",
-						auth: "none",
-					},
-				},
-			});
-			expect(relayRegistry.find("openrouter", "~typesafe/jev-latest")).toMatchObject({
+			const relay = "http://127.0.0.1:7700/agents/openrouter/api";
+			const registry = create({ openrouter: { baseUrl: `${relay}/v1`, auth: "none" } });
+			expect(registry.find("openrouter", "~typesafe/jev-latest")).toMatchObject({
 				api: "openrouter-decisions",
-				baseUrl: "http://127.0.0.1:7700/agents/openrouter/api/alpha",
+				baseUrl: `${relay}/alpha`,
 			});
-			expect(relayRegistry.find("openrouter", "openai/gpt-5.5")).toMatchObject({
+			expect(registry.find("openrouter", "openai/gpt-5.5")).toMatchObject({
 				api: "openrouter",
-				baseUrl: "http://127.0.0.1:7700/agents/openrouter/api/v1",
+				baseUrl: `${relay}/v1`,
 			});
-		});
-
-		test("a custom model baseUrl keeps its own host and does not scope the provider", () => {
-			const directHostRegistry = readonlyRegistry({
-				providers: {
-					zai: {
-						baseUrl: "https://api.z.ai/api/anthropic",
-						apiKey: "TEST_KEY",
-						models: [
-							{
-								id: "glm-direct",
-								api: "anthropic-messages",
-								name: "GLM Direct",
-								baseUrl: "https://direct.example.com",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 1_000_000,
-								maxTokens: 131_072,
-							},
-						],
-					},
-				},
-			});
-			const direct = directHostRegistry.find("zai", "glm-direct");
-			const flash = directHostRegistry.find("zai", "glm-5.3-flash");
-			expect(direct).toMatchObject({ baseUrl: "https://direct.example.com" });
-			expect(flash).toMatchObject({ baseUrl: "https://api.z.ai/api/anthropic" });
 		});
 
 		test("refresh keeps pi-native gateway baseUrl across APIs", async () => {
-			writeRawModelsJson({
-				zai: {
-					baseUrl: "http://localhost:4000",
-					apiKey: "gateway-token",
-					api: "anthropic-messages",
-					transport: "pi-native",
-					models: [
-						{
-							id: "glm-anthropic",
-							api: "anthropic-messages",
-							name: "GLM Anthropic",
-							reasoning: true,
-							input: ["text"],
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 1_000_000,
-							maxTokens: 131_072,
-						},
-					],
-				},
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const zai = customProvider("anthropic-messages", GATEWAY, { id: "glm-anthropic", api: "anthropic-messages" });
+			const registry = create({ zai: { ...zai, transport: "pi-native" } });
 			await registry.refreshProvider("zai", "offline");
 
-			const flash = registry.find("zai", "glm-5.3-flash");
-			expect(flash).toMatchObject({
+			expect(registry.find("zai", "glm-5.3-flash")).toMatchObject({
 				api: "openai-completions",
-				baseUrl: "http://localhost:4000",
+				baseUrl: GATEWAY,
 				transport: "pi-native",
 			});
-			const glmAnthropic = registry.find("zai", "glm-anthropic");
-			expect(glmAnthropic).toMatchObject({
-				api: "anthropic-messages",
-				baseUrl: "http://localhost:4000",
-			});
+			expect(registry.find("zai", "glm-anthropic")).toMatchObject({ api: "anthropic-messages", baseUrl: GATEWAY });
 		});
 	});
 
 	describe("custom models merge behavior", () => {
-		let anthropicCustom: ModelRegistry;
-		let openrouterReplace: ModelRegistry;
-		let copilotReplace: ModelRegistry;
-		let anthropicMergedProxy: ModelRegistry;
-		let opencodeGo: ModelRegistry;
-		let openrouterWithModels: ModelRegistry;
-		let openaiGpt54Replace: ModelRegistry;
-		let myProxyGpt54: ModelRegistry;
-		let minimaxReplace: ModelRegistry;
-		beforeAll(() => {
-			anthropicCustom = readonlyRegistry({
-				providers: { anthropic: providerConfig("https://my-proxy.example.com/v1", [{ id: "claude-custom" }]) },
-			});
-			openrouterReplace = readonlyRegistry({
-				providers: {
-					openrouter: providerConfig(
-						"https://my-proxy.example.com/v1",
-						[{ id: "anthropic/claude-sonnet-4" }],
-						"openai-completions",
-					),
-				},
-			});
-			copilotReplace = readonlyRegistry({
-				providers: {
-					"github-copilot": {
-						baseUrl: "https://proxy.example.com/v1",
-						headers: { "X-Proxy": "proxy" },
-						apiKey: "TEST_KEY",
-						api: "openai-completions",
-						models: [{ id: "gpt-4o" }],
-					},
-				},
-			});
-			anthropicMergedProxy = readonlyRegistry({
-				providers: { anthropic: providerConfig("https://merged-proxy.example.com/v1", [{ id: "claude-custom" }]) },
-			});
-			opencodeGo = readonlyRegistry({
-				providers: {
-					"opencode-go": {
-						baseUrl: "https://opencode.ai/zen/go/v1",
-						apiKey: "TEST_KEY",
-						models: [
-							{
-								id: "minimax-m2.5",
-								api: "anthropic-messages",
-								baseUrl: "https://opencode.ai/zen/go",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0.3, output: 1.2, cacheRead: 0.03, cacheWrite: 0 },
-								contextWindow: 204800,
-								maxTokens: 131072,
-							},
-							{
-								id: "glm-5",
-								api: "openai-completions",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 1, output: 3.2, cacheRead: 0.2, cacheWrite: 0 },
-								contextWindow: 204800,
-								maxTokens: 131072,
-							},
-						],
-					},
-				},
-			});
-			openrouterWithModels = readonlyRegistry({
-				providers: {
-					openrouter: {
-						baseUrl: "https://my-proxy.example.com/v1",
-						apiKey: "OPENROUTER_API_KEY",
-						api: "openai-completions",
-						models: [
-							{
-								id: "custom/openrouter-model",
-								name: "Custom OpenRouter Model",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 128000,
-								maxTokens: 16384,
-							},
-						],
-						modelOverrides: {
-							"anthropic/claude-sonnet-4": {
-								name: "Overridden Built-in Sonnet",
-							},
-						},
-					},
-				},
-			});
-			openaiGpt54Replace = readonlyRegistry({
-				providers: {
-					openai: {
-						baseUrl: "https://my-proxy.example.com/v1",
-						apiKey: "TEST_KEY",
-						api: "openai-responses",
-						models: [{ id: "gpt-5.4" }],
-					},
-				},
-			});
-			myProxyGpt54 = readonlyRegistry({
-				providers: {
-					"my-proxy": {
-						baseUrl: "https://my-proxy.example.com/v1",
-						apiKey: "TEST_KEY",
-						api: "openai-responses",
-						models: [{ id: "gpt-5.4" }],
-					},
-				},
-			});
-			minimaxReplace = readonlyRegistry({
-				providers: {
-					"minimax-code": {
-						baseUrl: "https://proxy.example.com/v1",
-						apiKey: "TEST_KEY",
-						api: "openai-completions",
-						compat: {
-							extraBody: { source: "proxy" },
-						},
-						models: [{ id: "MiniMax-M2.5" }],
-					},
-				},
-			});
-		});
-
 		describe("provider transport on custom models", () => {
-			const customModel = {
-				id: "transport-fixture",
-				name: "Transport Fixture",
-				api: "openai-completions" as const,
-				reasoning: false,
-				input: ["text" as const],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 32000,
-				maxTokens: 4000,
-				headers: { "X-Route": "model" },
+			const id = "transport-fixture";
+			const customModel = { id, api: "openai-completions", headers: { "X-Route": "model" } };
+			const usage = {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { ...ZERO_COST, total: 0 },
 			};
+			const message = {
+				role: "assistant",
+				api: "openai-completions",
+				provider: "openai",
+				model: id,
+				usage,
+				timestamp: 0,
+			};
+			const nativeEvents = [
+				{
+					type: "done",
+					reason: "stop",
+					message: { ...message, content: [{ type: "text", text: "OK" }], stopReason: "stop" },
+				},
+			];
+			const completionEvents = [
+				{ id: "chatcmpl-transport-fixture", choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }] },
+				{
+					id: "chatcmpl-transport-fixture",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+				},
+			];
+			const gatewayStream = "https://gateway.example/v1/pi/stream";
+			const modelBase = "https://model.example/v1";
 
-			async function loadRegistry(transport?: "pi-native", modelBaseUrl?: string): Promise<ModelRegistry> {
-				const modelsPath = path.join(tempDir, "models.yml");
-				await Bun.write(
-					modelsPath,
-					Bun.YAML.stringify({
-						providers: {
-							openai: {
-								baseUrl: "https://gateway.example",
-								apiKey: "gateway-bearer",
-								api: "openai-completions",
-								...(transport && { transport }),
-								headers: { "X-Route": "provider" },
-								models: [{ ...customModel, ...(modelBaseUrl && { baseUrl: modelBaseUrl }) }],
-							},
+			test.each([
+				["a new custom model on lazy find", "pi-native", undefined, false, gatewayStream],
+				["a same-ID replacement with its own model baseUrl", "pi-native", modelBase, true, gatewayStream],
+				["a custom model without provider transport", undefined, modelBase, false, `${modelBase}/chat/completions`],
+			] as const)(
+				"%s streams through the expected route",
+				async (_name, transport, modelBaseUrl, replacesBundled, url) => {
+					if (replacesBundled) {
+						const bundledModel = row("openai", id, "openai-completions", "https://bundled.example/v1", {
+							headers: customModel.headers,
+						});
+						const getBundledModels = catalogModels.getBundledModels;
+						spies.push(
+							spyOn(catalogModels, "getBundledModels").mockImplementation(provider =>
+								provider === "openai" ? [bundledModel] : getBundledModels(provider),
+							),
+						);
+					}
+					const registry = await createFromYaml({
+						openai: {
+							...customProvider("openai-completions", "https://gateway.example", {
+								...customModel,
+								...(modelBaseUrl && { baseUrl: modelBaseUrl }),
+							}),
+							apiKey: "gateway-bearer",
+							headers: { "X-Route": "provider" },
+							...(transport && { transport }),
 						},
-					}),
-				);
-				return new ModelRegistry(authStorage, modelsPath);
-			}
+					});
+					// A fresh full snapshot must not reuse a model already composed by find().
+					const model = replacesBundled
+						? providerModels(registry, "openai").find(model => model.id === id)
+						: registry.find("openai", id);
+					if (!model) throw new Error("custom transport fixture was not loaded");
+					let request: Request | undefined;
+					const fetch: FetchImpl = async (input, init) => {
+						request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+						const events = transport ? nativeEvents : completionEvents;
+						const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+						return new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+					};
+					const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
+					const result = await streamSimple(model, context, {
+						apiKey: await registry.getApiKey(model),
+						fetch,
+					}).result();
+					if (!request) throw new Error("custom transport fixture did not make a request");
 
-			async function requestModel(registry: ModelRegistry, model: Model | undefined, native: boolean) {
-				if (!model) throw new Error("custom transport fixture was not loaded");
-				let request: Request | undefined;
-				const fetch: FetchImpl = async (input, init) => {
-					request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-					const events = native
-						? [
-								{
-									type: "done",
-									reason: "stop",
-									message: {
-										role: "assistant",
-										api: "openai-completions",
-										provider: "openai",
-										model: customModel.id,
-										content: [{ type: "text", text: "OK" }],
-										usage: {
-											input: 1,
-											output: 1,
-											cacheRead: 0,
-											cacheWrite: 0,
-											totalTokens: 2,
-											cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-										},
-										stopReason: "stop",
-										timestamp: 0,
-									},
-								},
-							]
-						: [
-								{
-									id: "chatcmpl-transport-fixture",
-									choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }],
-								},
-								{
-									id: "chatcmpl-transport-fixture",
-									choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-									usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-								},
-							];
-					return new Response(
-						`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
-						{ headers: { "Content-Type": "text/event-stream" } },
-					);
-				};
-				const result = await streamSimple(
-					model,
-					{ messages: [{ role: "user", content: "Reply OK.", timestamp: 0 }] },
-					{ apiKey: await registry.getApiKey(model), fetch },
-				).result();
-				if (!request) throw new Error("custom transport fixture did not make a request");
-				const body = (await request.json()) as Record<string, unknown>;
-				return { request, body, result };
-			}
-
-			test("new custom model uses native gateway routing instead of /chat/completions on lazy find", async () => {
-				const registry = await loadRegistry("pi-native");
-				const { request, body, result } = await requestModel(
-					registry,
-					registry.find("openai", customModel.id),
-					true,
-				);
-
-				expect(request.url).toBe("https://gateway.example/v1/pi/stream");
-				expect(request.method).toBe("POST");
-				expect(body.modelId).toBe(`openai/${customModel.id}`);
-				expect(body.stream).toBe(true);
-				expect(request.headers.get("Authorization")).toBe("Bearer gateway-bearer");
-				expect(request.headers.get("X-Route")).toBe("model");
-				expect(result.content).toEqual([{ type: "text", text: "OK" }]);
-				expect(result.stopReason).toBe("stop");
-			});
-
-			test("same-ID custom replacement sends native requests to the provider gateway, not its model baseUrl", async () => {
-				const bundledModel = buildModel({
-					...customModel,
-					provider: "openai",
-					baseUrl: "https://bundled.example/v1",
-				});
-				const originalGetBundledModels = catalogModels.getBundledModels;
-				spies.push(
-					spyOn(catalogModels, "getBundledModels").mockImplementation(provider =>
-						provider === "openai" ? [bundledModel] : originalGetBundledModels(provider),
-					),
-				);
-				const registry = await loadRegistry("pi-native", "https://model.example/v1");
-				// A fresh full snapshot must not reuse a model already composed by find().
-				const model = registry.getAll().find(model => model.provider === "openai" && model.id === customModel.id);
-				const { request, body, result } = await requestModel(registry, model, true);
-
-				expect(request.url).toBe("https://gateway.example/v1/pi/stream");
-				expect(body.modelId).toBe(`openai/${customModel.id}`);
-				expect(request.headers.get("Authorization")).toBe("Bearer gateway-bearer");
-				expect(request.headers.get("X-Route")).toBe("model");
-				expect(result.content).toEqual([{ type: "text", text: "OK" }]);
-				expect(result.stopReason).toBe("stop");
-			});
-
-			test("without provider transport, custom model keeps /chat/completions at its explicit model baseUrl", async () => {
-				const registry = await loadRegistry(undefined, "https://model.example/v1");
-				const { request, body, result } = await requestModel(
-					registry,
-					registry.find("openai", customModel.id),
-					false,
-				);
-
-				expect(request.url).toBe("https://model.example/v1/chat/completions");
-				expect(body.model).toBe(customModel.id);
-				expect(body.modelId).toBeUndefined();
-				expect(request.headers.get("X-Route")).toBe("model");
-				expect(result.content).toEqual(expect.arrayContaining([{ type: "text", text: "OK" }]));
-				expect(result.stopReason).toBe("stop");
-			});
-		});
-
-		test("custom provider with same name as built-in merges with built-in models", () => {
-			const anthropicModels = getModelsForProvider(anthropicCustom, "anthropic");
-			// Built-in models still present, custom model merged in
-			expect(anthropicModels.length).toBeGreaterThan(1);
-			const custom = anthropicModels.find(m => m.id === "claude-custom");
-			expect(custom).toBeDefined();
-			expect(custom!.baseUrl).toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("custom model with same id replaces built-in model by id", () => {
-			const models = getModelsForProvider(openrouterReplace, "openrouter");
-			const sonnetModels = models.filter(m => m.id === "anthropic/claude-sonnet-4");
-			expect(sonnetModels).toHaveLength(1);
-			expect(sonnetModels[0].baseUrl).toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("custom same-id replacement does not keep bundled headers", async () => {
-			const model = copilotReplace.find("github-copilot", "gpt-4o");
-			const headers = model ? await copilotReplace.resolveModelHeaders(model) : undefined;
-			expect(headers).toEqual({ "X-Proxy": "proxy" });
-			expect(headers?.["User-Agent"]).toBeUndefined();
-			expect(headers?.["Editor-Version"]).toBeUndefined();
-		});
-
-		test("custom provider with same name as built-in does not affect other built-in providers", () => {
-			expect(getModelsForProvider(anthropicCustom, "google").length).toBeGreaterThan(0);
-			expect(getModelsForProvider(anthropicCustom, "openai").length).toBeGreaterThan(0);
-		});
-
-		test("provider-level baseUrl applies to both built-in and custom models", () => {
-			const anthropicModels = getModelsForProvider(anthropicMergedProxy, "anthropic");
-			for (const model of anthropicModels) {
-				expect(model.baseUrl).toBe("https://merged-proxy.example.com/v1");
-			}
-		});
-
-		test("model-level baseUrl overrides provider-level baseUrl for custom models", () => {
-			const m25 = opencodeGo.find("opencode-go", "minimax-m2.5");
-			const glm5 = opencodeGo.find("opencode-go", "glm-5");
-			expect(m25?.baseUrl).toBe("https://opencode.ai/zen/go");
-			expect(glm5?.baseUrl).toBe("https://opencode.ai/zen/go/v1");
-		});
-
-		test("modelOverrides still apply when provider also defines models", () => {
-			const models = getModelsForProvider(openrouterWithModels, "openrouter");
-			expect(models.some(m => m.id === "custom/openrouter-model")).toBe(true);
-			expect(models.some(m => m.id === "anthropic/claude-sonnet-4" && m.name === "Overridden Built-in Sonnet")).toBe(
-				true,
+					expect(result.content).toEqual(expect.arrayContaining([{ type: "text", text: "OK" }]));
+					expect(result.stopReason).toBe("stop");
+					expect(request.url).toBe(url);
+					expect(request.headers.get("X-Route")).toBe("model");
+					const body = (await request.json()) as Record<string, unknown>;
+					if (transport) {
+						expect(request.method).toBe("POST");
+						expect(body).toMatchObject({ modelId: `openai/${id}`, stream: true });
+						expect(request.headers.get("Authorization")).toBe("Bearer gateway-bearer");
+					} else {
+						expect(body.model).toBe(id);
+						expect(body.modelId).toBeUndefined();
+					}
+				},
 			);
 		});
 
-		test("refresh() reloads merged custom models from disk", async () => {
-			writeModelsJson({
-				anthropic: providerConfig("https://first-proxy.example.com/v1", [{ id: "claude-custom" }]),
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			expect(getModelsForProvider(registry, "anthropic").some(m => m.id === "claude-custom")).toBe(true);
-
-			// Update and refresh
-			writeModelsJson({
-				anthropic: providerConfig("https://second-proxy.example.com/v1", [{ id: "claude-custom-2" }]),
-			});
-			await registry.refresh("offline");
-
-			const anthropicModels = getModelsForProvider(registry, "anthropic");
-			expect(anthropicModels.some(m => m.id === "claude-custom")).toBe(false);
-			expect(anthropicModels.some(m => m.id === "claude-custom-2")).toBe(true);
-			expect(anthropicModels.some(m => m.id.includes("claude"))).toBe(true);
+		test("same-name custom provider merges its models into the built-ins and reroutes them all", () => {
+			const registry = create({ anthropic: customProvider("anthropic-messages", PROXY, "claude-custom") });
+			const anthropic = providerModels(registry, "anthropic");
+			expect(anthropic.length).toBeGreaterThan(1);
+			expect(anthropic.map(model => model.id)).toContain("claude-custom");
+			expect(anthropic.every(model => model.baseUrl === PROXY)).toBe(true);
+			expect(providerModels(registry, "google").some(model => model.baseUrl !== PROXY)).toBe(true);
+			expect(providerModels(registry, "openai").length).toBeGreaterThan(0);
 		});
 
-		test("custom gpt-5.4 replacement keeps the hardcoded context window when contextWindow is omitted", () => {
-			const model = openaiGpt54Replace.find("openai", "gpt-5.4");
-			expect(model?.contextWindow).toBe(1_000_000);
-			expect(model?.baseUrl).toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("custom-only gpt-5.4 provider keeps the hardcoded context window when contextWindow is omitted", () => {
-			const model = myProxyGpt54.find("my-proxy", "gpt-5.4");
-			expect(model?.contextWindow).toBe(1_000_000);
-			expect(model?.baseUrl).toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("discoverable bundled replacement survives refresh", async () => {
-			writeModelsJson({
-				openai: providerConfig(
-					"https://my-proxy.example.com/v1",
-					[{ id: "gpt-5.4", name: "Proxy GPT-5.4", contextWindow: 256000 }],
-					"openai-responses",
-				),
-			});
-			const fetchMock = mockOpenAiCompatibleModels("https://my-proxy.example.com/v1/models", ["gpt-5.4"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(registry.find("openai", "gpt-5.4")?.name).toBe("Proxy GPT-5.4");
-			expect(registry.find("openai", "gpt-5.4")?.contextWindow).toBe(256000);
-
-			await registry.refreshProvider("openai", "online");
-
-			const model = registry.find("openai", "gpt-5.4");
-			expect(model?.name).toBe("Proxy GPT-5.4");
-			expect(model?.contextWindow).toBe(256000);
-			expect(model?.baseUrl).toBe("https://my-proxy.example.com/v1");
-		});
-
-		test("discoverable custom-only gpt-5.4 survives refresh", async () => {
-			writeRawModelsJson({
-				"custom-local": {
-					baseUrl: "http://127.0.0.1:8080",
-					apiKey: "TEST_KEY",
-					api: "openai-responses",
-					discovery: { type: "llama.cpp" },
-					models: [{ id: "gpt-5.4" }],
+		test("same-id custom definitions replace bundled rows without leaking bundled headers or compat", async () => {
+			const proxy = "https://proxy.example.com/v1";
+			const registry = create({
+				openrouter: customProvider("openai-completions", PROXY, SONNET),
+				openai: customProvider("openai-responses", PROXY, "gpt-5.4"),
+				"github-copilot": {
+					...customProvider("openai-completions", proxy, "gpt-4o"),
+					headers: { "X-Proxy": "proxy" },
+				},
+				"minimax-code": {
+					...customProvider("openai-completions", proxy, "MiniMax-M2.5"),
+					compat: { extraBody: { source: "proxy" } },
 				},
 			});
-			const fetchMock = mockOpenAiCompatibleModels("http://127.0.0.1:8080/models", ["gpt-5.4"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(registry.find("custom-local", "gpt-5.4")?.contextWindow).toBe(1_000_000);
-
-			await registry.refreshProvider("custom-local", "online");
-
-			const model = registry.find("custom-local", "gpt-5.4");
-			expect(model?.contextWindow).toBe(1_000_000);
-			// llama.cpp discovery probes the bare root (`/models`, `/props`); chat
-			// traffic must go to the OpenAI-compatible `/v1` prefix.
-			expect(model?.baseUrl).toBe("http://127.0.0.1:8080/v1");
+			const sonnets = providerModels(registry, "openrouter").filter(model => model.id === SONNET);
+			expect(sonnets.map(model => model.baseUrl)).toEqual([PROXY]);
+			// An omitted contextWindow keeps gpt-5.4's hardcoded window.
+			expect(registry.find("openai", "gpt-5.4")).toMatchObject({ contextWindow: 1_000_000, baseUrl: PROXY });
+			const copilot = registry.find("github-copilot", "gpt-4o");
+			expect(copilot && (await registry.resolveModelHeaders(copilot))).toEqual({ "X-Proxy": "proxy" });
+			const compat = compatConfig(registry.find("minimax-code", "MiniMax-M2.5"));
+			expect(compat?.extraBody).toEqual({ source: "proxy" });
+			expect(compat?.thinkingFormat).toBeUndefined();
+			expect(compat?.reasoningContentField).toBeUndefined();
 		});
 
-		test("discoverable custom compat survives refresh", async () => {
-			writeRawModelsJson({
-				openai: {
-					baseUrl: "https://my-proxy.example.com/v1",
-					apiKey: "TEST_KEY",
-					api: "openai-responses",
-					models: [
-						{
-							id: "gpt-5.4",
-							compat: {
-								extraBody: { source: "proxy" },
-							},
-						},
-					],
-				},
+		test("refresh() reloads baseUrl overrides, custom models, model overrides and their removal", async () => {
+			const proxyUrl = (name: string) => `https://${name}-proxy.example.com/v1`;
+			const registry = create({
+				anthropic: customProvider("anthropic-messages", proxyUrl("first"), "claude-custom"),
+				openrouter: { modelOverrides: { [SONNET]: { name: "First Name" } } },
 			});
-			const fetchMock = mockOpenAiCompatibleModels("https://my-proxy.example.com/v1/models", ["gpt-5.4"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(getOpenAICompat(registry.find("openai", "gpt-5.4"))?.extraBody).toEqual({ source: "proxy" });
+			const expectAnthropic = (baseUrl: string | undefined, customIds: string[]) => {
+				const models = providerModels(registry, "anthropic");
+				const ids = models.map(model => model.id);
+				expect(ids.filter(id => id.startsWith("claude-custom"))).toEqual(customIds);
+				// Built-in Claude models stay throughout.
+				expect(models.length).toBeGreaterThan(customIds.length + 1);
+				const proxied = models.filter(model => model.baseUrl.includes("proxy.example.com"));
+				expect(proxied.map(model => model.baseUrl)).toEqual(baseUrl ? models.map(() => baseUrl) : []);
+			};
+			const sonnetName = () => registry.find("openrouter", SONNET)?.name;
+			const reload = async (providers: Providers) => {
+				writeConfig(providers);
+				await registry.refresh("offline");
+			};
 
-			await registry.refreshProvider("openai", "online");
+			expectAnthropic(proxyUrl("first"), ["claude-custom"]);
+			expect(sonnetName()).toBe("First Name");
 
-			expect(getOpenAICompat(registry.find("openai", "gpt-5.4"))?.extraBody).toEqual({ source: "proxy" });
+			await reload({
+				anthropic: { baseUrl: proxyUrl("second") },
+				openrouter: { modelOverrides: { [SONNET]: { name: "Second Name" } } },
+			});
+			expectAnthropic(proxyUrl("second"), []);
+			expect(sonnetName()).toBe("Second Name");
+
+			await reload({ anthropic: customProvider("anthropic-messages", proxyUrl("third"), "claude-custom-2") });
+			expectAnthropic(proxyUrl("third"), ["claude-custom-2"]);
+
+			await reload({});
+			expectAnthropic(undefined, []);
+			expect(sonnetName()).not.toBe("Second Name");
 		});
 
-		test("modelOverrides still apply after discoverable refresh", async () => {
-			writeRawModelsJson({
-				openai: {
-					baseUrl: "https://my-proxy.example.com/v1",
-					apiKey: "TEST_KEY",
-					api: "openai-responses",
-					models: [
-						{
-							id: "gpt-5.4",
-							contextWindow: 256000,
-						},
-					],
-					modelOverrides: {
-						"gpt-5.4": {
-							contextWindow: 512000,
-							preferWebsockets: true,
-						},
-						"gpt-5.5": { preferWebsockets: false },
-					},
+		test("discovery refresh keeps custom replacements and overrides; new ids inherit only provider fields", async () => {
+			const special = "https://special.example.com/v1";
+			const { fetch } = routes({ "https://provider.example.com/v1/models": listing("gpt-5.4", "gpt-5.5") });
+			const replacement = {
+				id: "gpt-5.4",
+				name: "Proxy GPT-5.4",
+				contextWindow: 256000,
+				baseUrl: special,
+				headers: { "X-Model": "special" },
+				compat: { extraBody: { source: "proxy" } },
+			};
+			const openai = {
+				...customProvider("openai-responses", "https://provider.example.com/v1", replacement),
+				headers: { "X-Provider": "provider" },
+				modelOverrides: {
+					"gpt-5.4": { contextWindow: 512000, preferWebsockets: true },
+					"gpt-5.5": { preferWebsockets: false },
 				},
-			});
-			const fetchMock = mockOpenAiCompatibleModels("https://my-proxy.example.com/v1/models", ["gpt-5.4", "gpt-5.5"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(registry.find("openai", "gpt-5.4")?.contextWindow).toBe(512000);
-			expect(registry.find("openai", "gpt-5.4")?.preferWebsockets).toBe(true);
+			};
+			const registry = create({ openai }, { fetch });
+			const expectReplacement = () => {
+				const model = registry.find("openai", "gpt-5.4");
+				expect(model).toMatchObject({
+					name: "Proxy GPT-5.4",
+					contextWindow: 512000,
+					preferWebsockets: true,
+					baseUrl: special,
+				});
+				expect(compatConfig(model)?.extraBody).toEqual({ source: "proxy" });
+			};
 
+			expectReplacement();
 			await registry.refreshProvider("openai", "online");
-
-			expect(registry.find("openai", "gpt-5.4")?.contextWindow).toBe(512000);
-			expect(registry.find("openai", "gpt-5.4")?.preferWebsockets).toBe(true);
-			expect(registry.find("openai", "gpt-5.5")?.preferWebsockets).toBe(false);
-		});
-
-		test("newly discovered ids inherit provider fields, not another model's custom fields", async () => {
-			writeRawModelsJson({
-				openai: {
-					baseUrl: "https://provider.example.com/v1",
-					headers: { "X-Provider": "provider" },
-					apiKey: "TEST_KEY",
-					api: "openai-responses",
-					models: [
-						{
-							id: "gpt-5.4",
-							baseUrl: "https://special.example.com/v1",
-							headers: { "X-Model": "special" },
-						},
-					],
-				},
-			});
-			const fetchMock = mockOpenAiCompatibleModels("https://provider.example.com/v1/models", ["gpt-5.4", "gpt-5.5"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			expect(registry.find("openai", "gpt-5.4")?.baseUrl).toBe("https://special.example.com/v1");
-
-			await registry.refreshProvider("openai", "online");
+			expectReplacement();
 
 			const discovered = registry.find("openai", "gpt-5.5");
-			expect(discovered?.baseUrl).toBe("https://provider.example.com/v1");
+			expect(discovered).toMatchObject({ baseUrl: "https://provider.example.com/v1", preferWebsockets: false });
 			const headers = discovered ? await registry.resolveModelHeaders(discovered) : undefined;
 			expect(headers?.["X-Provider"]).toBe("provider");
 			expect(headers?.["X-Model"]).toBeUndefined();
 		});
 
-		test.each([
-			["provider headers", "provider", true, { "X-Shared": "provider" }],
-			["model override headers", "modelOverride", true, { "X-Shared": "model", "X-Model": "model" }],
-			["runtime provider headers", "runtimeProvider", true, { "X-Shared": "runtime", "X-Runtime": "runtime" }],
-			["provider headers (lazy catalog)", "provider", false, { "X-Shared": "provider" }],
-			["model override headers (lazy catalog)", "modelOverride", false, { "X-Shared": "model", "X-Model": "model" }],
-			[
-				"runtime provider headers (lazy catalog)",
-				"runtimeProvider",
-				false,
-				{ "X-Shared": "runtime", "X-Runtime": "runtime" },
-			],
-		] as const)("refreshes keep discovered %s one resolver deep", async (_name, scenario, materialized, expected) => {
-			writeRawModelsJson({
-				proxy: {
-					baseUrl: "https://proxy.example/v1",
-					apiKey: "TEST_KEY",
-					api: "openai-completions",
+		test("discoverable custom-only gpt-5.4 survives refresh", async () => {
+			const { fetch } = routes({ "http://127.0.0.1:8080/models": listing("gpt-5.4") });
+			const local = customProvider("openai-responses", "http://127.0.0.1:8080", "gpt-5.4");
+			const registry = create({ "custom-local": { ...local, discovery: { type: "llama.cpp" } } }, { fetch });
+			expect(registry.find("custom-local", "gpt-5.4")?.contextWindow).toBe(1_000_000);
+
+			await registry.refreshProvider("custom-local", "online");
+
+			// llama.cpp discovery probes the bare root (`/models`, `/props`); chat
+			// traffic must go to the OpenAI-compatible `/v1` prefix.
+			expect(registry.find("custom-local", "gpt-5.4")).toMatchObject({
+				contextWindow: 1_000_000,
+				baseUrl: "http://127.0.0.1:8080/v1",
+			});
+		});
+
+		const headerScenarios = [
+			["provider", { "X-Shared": "provider" }],
+			["modelOverride", { "X-Shared": "model", "X-Model": "model" }],
+			["runtimeProvider", { "X-Shared": "runtime", "X-Runtime": "runtime" }],
+		] as const;
+		test.each(
+			headerScenarios.flatMap(([scenario, expected]) =>
+				[true, false].map(eager => [scenario, eager, expected] as const),
+			),
+		)(
+			"refreshes keep discovered %s headers one resolver deep (materialized=%p)",
+			async (scenario, materialized, expected) => {
+				const { fetch } = routes({ "https://proxy.example/v1/models": listing("gpt-5") });
+				const proxy = {
+					...discoveryProvider("openai-models-list", "https://proxy.example/v1"),
 					headers: { "X-Shared": "provider", "X-Provider": "provider" },
-					discovery: { type: "openai-models-list" },
-					models: [],
-					...(scenario === "modelOverride"
-						? { modelOverrides: { "gpt-5": { headers: { "X-Shared": "model", "X-Model": "model" } } } }
-						: {}),
-				},
-			});
-			const fetchMock = mockOpenAiCompatibleModels("https://proxy.example/v1/models", ["gpt-5"]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			if (materialized) registry.getAll();
-			if (scenario === "runtimeProvider") {
-				registry.registerProvider("proxy", { headers: { "X-Shared": "runtime", "X-Runtime": "runtime" } });
-			}
-			// Every nested resolver layer re-resolves its sources, each behind one
-			// abort listener; the count is the resolver's depth.
-			const resolveCountingListeners = async () => {
-				const model = registry.find("proxy", "gpt-5");
-				const controller = new AbortController();
-				const addEventListener = spyOn(controller.signal, "addEventListener");
-				const headers = await model?.resolveHeaders?.(controller.signal);
-				return { headers, listeners: addEventListener.mock.calls.length };
-			};
+					...(scenario === "modelOverride" && { modelOverrides: { "gpt-5": { headers: expected } } }),
+				};
+				const registry = create({ proxy }, { fetch });
+				if (materialized) registry.getAll();
+				if (scenario === "runtimeProvider") registry.registerProvider("proxy", { headers: expected });
+				// Every nested resolver layer re-resolves its sources, each behind one
+				// abort listener; the count is the resolver's depth.
+				const resolveCountingListeners = async () => {
+					const controller = new AbortController();
+					const addEventListener = spyOn(controller.signal, "addEventListener");
+					const headers = await registry.find("proxy", "gpt-5")?.resolveHeaders?.(controller.signal);
+					return { headers, listeners: addEventListener.mock.calls.length };
+				};
 
-			await registry.refreshProvider("proxy", "online");
-			const first = await resolveCountingListeners();
-			for (let refresh = 0; refresh < 5; refresh++) {
 				await registry.refreshProvider("proxy", "online");
-			}
-			const sixth = await resolveCountingListeners();
+				const first = await resolveCountingListeners();
+				for (let refresh = 0; refresh < 5; refresh++) await registry.refreshProvider("proxy", "online");
+				const sixth = await resolveCountingListeners();
 
-			expect(first.headers).toMatchObject({ ...expected, "X-Provider": "provider" });
-			expect(sixth.headers).toEqual(first.headers);
-			expect(sixth.listeners).toBe(first.listeners);
-		});
-
-		test("same-id replacement uses configured compat without bundled compat leak", () => {
-			const model = minimaxReplace.find("minimax-code", "MiniMax-M2.5");
-			const compat = getOpenAICompat(model);
-			expect(compat?.thinkingFormat).toBeUndefined();
-			expect(compat?.reasoningContentField).toBeUndefined();
-			expect(compat?.extraBody).toEqual({ source: "proxy" });
-		});
-
-		test("removing custom models from models.json keeps built-in provider models", async () => {
-			writeModelsJson({
-				anthropic: providerConfig("https://proxy.example.com/v1", [{ id: "claude-custom" }]),
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-
-			expect(getModelsForProvider(registry, "anthropic").some(m => m.id === "claude-custom")).toBe(true);
-
-			// Remove custom models and refresh
-			writeModelsJson({});
-			await registry.refresh("offline");
-
-			const anthropicModels = getModelsForProvider(registry, "anthropic");
-			expect(anthropicModels.length).toBeGreaterThan(1);
-			expect(anthropicModels.some(m => m.id === "claude-custom")).toBe(false);
-			expect(anthropicModels.some(m => m.id.includes("claude"))).toBe(true);
-		});
+				expect(first.headers).toMatchObject({ ...expected, "X-Provider": "provider" });
+				expect(sixth.headers).toEqual(first.headers);
+				expect(sixth.listeners).toBe(first.listeners);
+			},
+		);
 	});
 
-	describe("learned thinking capabilities", () => {
+	describe("thinking metadata", () => {
 		test.each([false, true])(
-			"loads saved capabilities from the registry's scoped database (override=%s)",
+			"loads learned capabilities from the registry's scoped database (override=%s)",
 			override => {
-				writeRawModelsJson({
-					"custom-thinking": {
-						api: "openai-completions",
-						baseUrl: "https://custom.example/v1",
-						apiKey: "test-key",
-						models: [
-							{ id: "unknown-local" },
-							{ id: "authored-plain", reasoning: false },
-							{
-								id: "authored-ladder",
-								reasoning: true,
-								thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
-							},
-							{ id: "gpt-5" },
-						],
-					},
+				const ladder = {
+					id: "authored-ladder",
+					reasoning: true,
+					thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+				};
+				const ids = ["unknown-local", "authored-plain", "authored-ladder", "gpt-5"];
+				writeConfig({
+					"custom-thinking": customProvider(
+						"openai-completions",
+						"https://custom.example/v1",
+						"unknown-local",
+						{ id: "authored-plain", reasoning: false },
+						ladder,
+						"gpt-5",
+					),
 				});
-				const dbPath = path.join(tempDir, override ? "capabilities.db" : "models.db");
+				const dbPath = override ? path.join(tempDir, "capabilities.db") : cacheDb;
 				const options = override ? { cacheDbPath: dbPath } : undefined;
-				const initial = new ModelRegistry(authStorage, modelsJsonPath, options);
-				const unknown = initial.find("custom-thinking", "unknown-local");
-				expect(unknown?.thinking?.unverified).toBe(true);
-				for (const id of ["unknown-local", "authored-plain", "authored-ladder", "gpt-5"]) {
+				const initial = create(undefined, options);
+				expect(initial.find("custom-thinking", "unknown-local")?.thinking?.unverified).toBe(true);
+				const attempts = [{ format: "openai" as const, effort: Effort.Medium, accepted: true, observed: false }];
+				for (const id of ids) {
 					const model = initial.find("custom-thinking", id);
 					if (!model) throw new Error(`Expected custom-thinking/${id}`);
-					writeThinkingCapability(
-						model,
-						{
-							checkedAt: Date.now(),
-							format: "openai",
-							efforts: [Effort.Medium],
-							observed: false,
-							attempts: [{ format: "openai", effort: Effort.Medium, accepted: true, observed: false }],
-						},
-						dbPath,
-					);
+					const enable = {
+						checkedAt: Date.now(),
+						format: "openai" as const,
+						efforts: [Effort.Medium],
+						observed: false,
+						attempts,
+					};
+					writeThinkingCapability(model, { enable }, dbPath);
 				}
 
-				const restored = new ModelRegistry(authStorage, modelsJsonPath, options);
+				const restored = create(undefined, options);
 				const learned = restored.find("custom-thinking", "unknown-local");
 				expect(learned?.reasoning).toBe(true);
 				expect(learned?.thinking?.unverified).not.toBe(true);
@@ -1929,341 +1044,240 @@ describe("ModelRegistry", () => {
 				const plain = restored.find("custom-thinking", "authored-plain");
 				expect(plain?.reasoning).toBe(false);
 				expect(plain?.thinking).toBeUndefined();
-				expect(restored.find("custom-thinking", "authored-ladder")?.thinking?.efforts).toEqual([
-					Effort.Low,
-					Effort.High,
-				]);
-				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual(
-					initial.find("custom-thinking", "gpt-5")?.thinking,
+				// Known ladders on this unknown host keep their tiers, narrowed to the ones the host accepted.
+				expect(restored.find("custom-thinking", "authored-ladder")?.thinking?.efforts).toEqual(
+					ladder.thinking.efforts,
 				);
+				const gpt5 = initial.find("custom-thinking", "gpt-5")?.thinking;
+				if (!gpt5) throw new Error("Expected the catalog gpt-5 ladder");
+				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual({ ...gpt5, efforts: [Effort.Medium] });
 			},
 		);
-	});
 
-	describe("thinking metadata normalization", () => {
-		const customThinking: ThinkingConfig = {
-			mode: "anthropic-adaptive",
-			efforts: [Effort.Minimal, Effort.High],
-		};
-		let thinkingCustom: ModelRegistry;
-		let thinkingOverride: ModelRegistry;
-		let deepseekOverride: ModelRegistry;
-		let prefixBoundOverride: ModelRegistry;
-		beforeAll(() => {
-			thinkingCustom = readonlyRegistry({
-				providers: {
-					anthropic: providerConfig("https://my-proxy.example.com/v1", [
-						{ id: "claude-custom", reasoning: true, thinking: customThinking },
-					]),
+		test("probes thinking controls only for untyped custom hosts and projects a learned off switch", () => {
+			const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";
+			writeConfig({
+				"hosted-deepseek": customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+				"hosted-typed": {
+					...customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+					type: "sglang",
 				},
+				"hosted-configured": customProvider("openai-completions", "https://hosted-app.example/v1", {
+					id: deepseek,
+					compat: { reasoningDisableMode: "none-effort" },
+				}),
 			});
-			thinkingOverride = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: {
-							"anthropic/claude-sonnet-4": {
-								thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium] },
-							},
-						},
+			const initial = create();
+			const unknown = initial.find("hosted-deepseek", deepseek);
+			if (!unknown) throw new Error(`Expected hosted-deepseek/${deepseek}`);
+			expect(unknown.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.High, Effort.Max],
+				dialectUnverified: true,
+			});
+			expect(resolvedCompat(unknown)?.reasoningDisableMode).toBe("lowest-effort");
+			expect(initial.find("hosted-typed", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+			expect(initial.find("hosted-configured", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+
+			writeThinkingCapability(
+				unknown,
+				{
+					disable: {
+						checkedAt: Date.now(),
+						mode: "chat-template-thinking-false",
+						attempts: [{ mode: "chat-template-thinking-false", accepted: true, observed: false }],
 					},
 				},
-			});
-			deepseekOverride = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: {
-							"deepseek/deepseek-v4-flash-0731": {
-								thinking: {
-									mode: "effort",
-									efforts: [Effort.Max, Effort.High, Effort.Low],
-									defaultLevel: Effort.High,
-								},
-							},
-						},
-					},
-				},
-			});
-			prefixBoundOverride = readonlyRegistry({
-				providers: {
-					anthropic: {
-						modelOverrides: {
-							"claude-opus-5-5": {
-								thinking: {
-									mode: "anthropic-adaptive",
-									supportsDisplay: true,
-									efforts: [Effort.Low, Effort.High],
-								},
-							},
-						},
-					},
-				},
-			});
-		});
-
-		test("custom models preserve explicit thinking verbatim", () => {
-			const model = getModelsForProvider(thinkingCustom, "anthropic").find(m => m.id === "claude-custom");
-			// Adaptive effort ladders are wire-exact — explicit thinking passes
-			// through without a backfilled effortMap.
-			expect(model?.thinking).toEqual(customThinking);
-		});
-
-		test("model overrides can replace canonical thinking metadata", () => {
-			const model = getModelsForProvider(thinkingOverride, "openrouter").find(
-				m => m.id === "anthropic/claude-sonnet-4",
+				cacheDb,
 			);
-			expect(model?.thinking).toEqual({
-				mode: "budget",
-				efforts: [Effort.Low, Effort.Medium],
-			});
+			const learned = create().find("hosted-deepseek", deepseek);
+			expect(resolvedCompat(learned)?.reasoningDisableMode).toBe("chat-template-thinking-false");
+			expect(learned?.thinking).toEqual(unknown.thinking);
 		});
 
-		test("model overrides preserve explicit OpenRouter DeepSeek thinking metadata", () => {
-			const model = getModelsForProvider(deepseekOverride, "openrouter").find(
-				m => m.id === "deepseek/deepseek-v4-flash-0731",
-			);
-			expect(model?.thinking).toEqual({
+		test("thinking overrides keep persistent's Codex mapping but cannot enable it on another transport", () => {
+			const thinking = { mode: "effort", efforts: [Effort.Low, Effort.Persistent] };
+			const registry = create({
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } },
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking } } },
+			});
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
+		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
+			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
+			const budget: ThinkingConfig = { mode: "budget", efforts: [Effort.Low, Effort.Medium] };
+			const deepseek: ThinkingConfig = {
 				mode: "effort",
 				efforts: [Effort.Max, Effort.High, Effort.Low],
 				defaultLevel: Effort.High,
-			});
-		});
-
-		test("model overrides keep catalog prefix binding the override does not set", () => {
-			const model = getModelsForProvider(prefixBoundOverride, "anthropic").find(m => m.id === "claude-opus-5-5");
-			// Without prefixBinding, pruning/compaction stop preserving the bound prefix
-			// and prefix-mismatch 400s are not retried (#17276).
-			expect(model?.thinking).toEqual({
+			};
+			const opus: ThinkingConfig = {
 				mode: "anthropic-adaptive",
 				supportsDisplay: true,
 				efforts: [Effort.Low, Effort.High],
-				prefixBinding: true,
+			};
+			const registry = create({
+				anthropic: {
+					...customProvider("anthropic-messages", PROXY, {
+						id: "claude-custom",
+						reasoning: true,
+						thinking: customThinking,
+					}),
+					modelOverrides: { "claude-opus-5-5": { thinking: opus } },
+				},
+				openrouter: {
+					modelOverrides: {
+						[SONNET]: { thinking: budget },
+						"deepseek/deepseek-v4-flash-0731": { thinking: deepseek },
+					},
+				},
 			});
+			const thinkingOf = (provider: string, id: string) =>
+				providerModels(registry, provider).find(model => model.id === id)?.thinking;
+
+			// Adaptive effort ladders are wire-exact: no backfilled effortMap.
+			expect(thinkingOf("anthropic", "claude-custom")).toEqual(customThinking);
+			expect(thinkingOf("openrouter", SONNET)).toEqual(budget);
+			expect(thinkingOf("openrouter", "deepseek/deepseek-v4-flash-0731")).toEqual(deepseek);
+			// Without prefixBinding, pruning/compaction stop preserving the bound prefix
+			// and prefix-mismatch 400s are not retried (#17276).
+			expect(thinkingOf("anthropic", "claude-opus-5-5")).toEqual({ ...opus, prefixBinding: true });
+		});
+
+		test("collapses X/X-thinking twins from custom providers", () => {
+			const base = "[Kiro] claude-opus-4-7";
+			const registry = create({
+				newapi: customProvider(
+					"anthropic-messages",
+					"https://newapi.example.com/v1",
+					{ id: base, reasoning: false },
+					{ id: `${base}-thinking`, reasoning: false },
+				),
+			});
+			const models = providerModels(registry, "newapi");
+			expect(models.map(model => model.id)).toEqual([base]);
+			// Effort routing to the consumed twin forces reasoning even though the config never marked it.
+			expect(models[0]?.reasoning).toBe(true);
+			expect(models[0]?.thinking?.effortRouting?.[Effort.High]).toBe(`${base}-thinking`);
+			expect(models[0]?.thinking?.effortRouting?.off).toBe(base);
+			// Saved selectors for the consumed twin resolve via the grammar alias.
+			expect(registry.find("newapi", `${base}-thinking`)?.id).toBe(base);
+		});
+
+		test("a gateway model id with an @upstream prefix keeps its full wire id at every effort", async () => {
+			const id = "@modal/GLM-5-2-FP8";
+			const reasoningEffortMap = { minimal: "none", low: "low", medium: "medium", high: "high", xhigh: "max" };
+			const registry = await createFromYaml({
+				gateway: {
+					...customProvider("openai-completions", "https://gateway.example.com/v1", {
+						id,
+						name: "glm-5p2 (modal)",
+						reasoning: true,
+						contextWindow: 1048576,
+						maxTokens: 131072,
+						compat: { thinkingFormat: "openai", supportsReasoningEffort: true, reasoningEffortMap },
+					}),
+					authHeader: true,
+					headers: { "x-portkey-api-key": "test" },
+				},
+			});
+			const model = registry.find("gateway", id);
+			if (!model) throw new Error("Expected the gateway model");
+			expect(resolveWireModelId(model, Effort.High)).toBe(id);
+			expect(resolveWireModelId(model, undefined)).toBe(id);
 		});
 	});
 
 	describe("modelOverrides (per-model customization)", () => {
-		let routingOrder: ModelRegistry;
-		let extraBodyMerge: ModelRegistry;
-		let multiple: ModelRegistry;
-		let withBaseUrl: ModelRegistry;
-		let nonexistent: ModelRegistry;
-		let costPartial: ModelRegistry;
-		let addHeaders: ModelRegistry;
-		let omitOnBuiltin: ModelRegistry;
-		let omitOnCustom: ModelRegistry;
-		let scheduledPrices: ModelRegistry;
-		beforeAll(() => {
-			routingOrder = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: {
-							"anthropic/claude-sonnet-4": {
-								compat: { openRouterRouting: { order: ["anthropic", "together"] } },
+		test("overrides merge compat, headers and names onto the targeted built-ins and ignore unknown ids", async () => {
+			const registry = create({
+				openrouter: {
+					baseUrl: PROXY,
+					compat: { extraBody: { gateway: "default", controller: "provider" } },
+					modelOverrides: {
+						[SONNET]: {
+							name: "Proxied Sonnet",
+							headers: { "X-Custom-Model-Header": "value" },
+							compat: {
+								openRouterRouting: { order: ["anthropic", "together"] },
+								extraBody: { controller: "model" },
 							},
 						},
+						[OPUS]: { compat: { openRouterRouting: { only: ["anthropic"] } } },
+						"nonexistent/model-id": { name: "This should not appear" },
 					},
 				},
 			});
-			extraBodyMerge = readonlyRegistry({
-				providers: {
-					openrouter: {
-						compat: { extraBody: { gateway: "default-gateway", controller: "provider-controller" } },
-						modelOverrides: {
-							"anthropic/claude-sonnet-4": { compat: { extraBody: { controller: "model-controller" } } },
-						},
-					},
-				},
-			});
-			multiple = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: {
-							"anthropic/claude-sonnet-4": { compat: { openRouterRouting: { only: ["amazon-bedrock"] } } },
-							"anthropic/claude-opus-4": { compat: { openRouterRouting: { only: ["anthropic"] } } },
-						},
-					},
-				},
-			});
-			withBaseUrl = readonlyRegistry({
-				providers: {
-					openrouter: {
-						baseUrl: "https://my-proxy.example.com/v1",
-						modelOverrides: { "anthropic/claude-sonnet-4": { name: "Proxied Sonnet" } },
-					},
-				},
-			});
-			nonexistent = readonlyRegistry({
-				providers: {
-					openrouter: { modelOverrides: { "nonexistent/model-id": { name: "This should not appear" } } },
-				},
-			});
-			costPartial = readonlyRegistry({
-				providers: { openai: { modelOverrides: { "gpt-5.6": { cost: { input: 99 } } } } },
-			});
-			scheduledPrices = readonlyRegistry({
-				providers: {
-					deepseek: {
-						api: "openai-completions",
-						baseUrl: "https://api.deepseek.com",
-						auth: "none",
-						modelOverrides: {
-							"deepseek-v4-flash": { name: "Renamed Flash" },
-							"deepseek-v4-pro": { cost: { input: 8, output: 16, cacheRead: 2, cacheWrite: 0 } },
-						},
-						models: [
-							{
-								id: "deepseek-v4-flash-vision-exp",
-								cost: { input: 4, output: 8, cacheRead: 1, cacheWrite: 0 },
-							},
-						],
-					},
-				},
-			});
-			addHeaders = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: { "anthropic/claude-sonnet-4": { headers: { "X-Custom-Model-Header": "value" } } },
-					},
-				},
-			});
-			omitOnBuiltin = readonlyRegistry({
-				providers: { openai: { modelOverrides: { "gpt-5.4": { omitMaxOutputTokens: true } } } },
-			});
-			omitOnCustom = readonlyRegistry({
-				providers: {
-					ollama: {
-						baseUrl: "http://localhost:11434/v1",
-						api: "openai-responses",
-						auth: "none",
-						models: [
-							{
-								id: "glm-5.1:cloud",
-								name: "GLM 5.1 Cloud (Ollama)",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 202752,
-								maxTokens: 202752,
-								omitMaxOutputTokens: true,
-							},
-						],
-					},
-				},
-			});
-		});
+			expect(registry.getError()).toBeUndefined();
+			const models = providerModels(registry, "openrouter");
+			const sonnet = models.find(model => model.id === SONNET);
+			const opus = models.find(model => model.id === OPUS);
+			expect(models.find(model => model.id === "nonexistent/model-id")).toBeUndefined();
 
-		test("model override deep merges compat settings", () => {
-			const sonnet = getModelsForProvider(routingOrder, "openrouter").find(
-				m => m.id === "anthropic/claude-sonnet-4",
-			);
-			const compat = sonnet?.compat as OpenAICompat | undefined;
-			expect(compat?.openRouterRouting).toEqual({ order: ["anthropic", "together"] });
-		});
+			expect(sonnet).toMatchObject({ name: "Proxied Sonnet", baseUrl: PROXY });
+			expect(resolvedCompat(sonnet)?.openRouterRouting).toEqual({ order: ["anthropic", "together"] });
+			expect(resolvedCompat(sonnet)?.extraBody).toEqual({ gateway: "default", controller: "model" });
+			expect(sonnet && (await registry.resolveModelHeaders(sonnet))?.["X-Custom-Model-Header"]).toBe("value");
 
-		test("model override merges compat.extraBody across provider+model", () => {
-			const sonnet = getModelsForProvider(extraBodyMerge, "openrouter").find(
-				m => m.id === "anthropic/claude-sonnet-4",
-			);
-			const compat = sonnet?.compat as OpenAICompat | undefined;
-			expect(compat?.extraBody).toEqual({ gateway: "default-gateway", controller: "model-controller" });
-		});
-
-		test("multiple model overrides on same provider", () => {
-			const models = getModelsForProvider(multiple, "openrouter");
-			const sonnet = models.find(m => m.id === "anthropic/claude-sonnet-4");
-			const opus = models.find(m => m.id === "anthropic/claude-opus-4");
-			const sonnetCompat = sonnet?.compat as OpenAICompat | undefined;
-			const opusCompat = opus?.compat as OpenAICompat | undefined;
-			expect(sonnetCompat?.openRouterRouting).toEqual({ only: ["amazon-bedrock"] });
-			expect(opusCompat?.openRouterRouting).toEqual({ only: ["anthropic"] });
-		});
-
-		test("model override combined with baseUrl override", () => {
-			const models = getModelsForProvider(withBaseUrl, "openrouter");
-			const sonnet = models.find(m => m.id === "anthropic/claude-sonnet-4");
-			// Both overrides should apply
-			expect(sonnet?.baseUrl).toBe("https://my-proxy.example.com/v1");
-			expect(sonnet?.name).toBe("Proxied Sonnet");
-			// Other models should have the baseUrl but not the name override
-			const opus = models.find(m => m.id === "anthropic/claude-opus-4");
-			expect(opus?.baseUrl).toBe("https://my-proxy.example.com/v1");
+			expect(opus?.baseUrl).toBe(PROXY);
 			expect(opus?.name).not.toBe("Proxied Sonnet");
-		});
-
-		test("model override for non-existent model ID is ignored", () => {
-			const models = getModelsForProvider(nonexistent, "openrouter");
-			// Should not create a new model
-			expect(models.find(m => m.id === "nonexistent/model-id")).toBeUndefined();
-			// Should not crash or show error
-			expect(nonexistent.getError()).toBeUndefined();
+			expect(resolvedCompat(opus)?.openRouterRouting).toEqual({ only: ["anthropic"] });
 		});
 
 		test("invalid models config exposes schema errors instead of silently dropping providers", () => {
-			writeRawModelsJson({
-				myprovider: {
-					baseUrl: "http://localhost:8000/v1",
-					api: "openai-completions",
-					auth: "none",
-					compat: { thinkingFormat: "deepseek" },
-					models: [
-						{
-							id: "my-model",
-							name: "My Model",
-							reasoning: false,
-							input: ["text"],
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 8192,
-							maxTokens: 4096,
-						},
-					],
-				},
+			const myprovider = { ...customProvider("openai-completions", "http://localhost:8000/v1", "my-model") };
+			const invalid = create({
+				myprovider: { ...myprovider, auth: "none", compat: { thinkingFormat: "deepseek" } },
 			});
+			const message = invalid.getError()?.message;
 
-			const invalid = new ModelRegistry(authStorage, modelsJsonPath);
-			const error = invalid.getError();
-
-			expect(error?.message).toContain("Failed to load config file models, Schema error");
-			expect(error?.message).toContain("providers.myprovider.compat.thinkingFormat");
-			expect(error?.message).toContain("deepseek");
+			expect(message).toContain("Failed to load config file models, Schema error");
+			expect(message).toContain("providers.myprovider.compat.thinkingFormat");
+			expect(message).toContain("deepseek");
 			expect(invalid.find("myprovider", "my-model")).toBeUndefined();
 		});
 
 		test("model override can change cost fields partially without dropping long-context pricing", () => {
-			const gpt56 = getModelsForProvider(costPartial, "openai").find(m => m.id === "gpt-5.6");
+			const registry = create({ openai: { modelOverrides: { "gpt-5.6": { cost: { input: 99 } } } } });
+			const gpt56 = providerModels(registry, "openai").find(model => model.id === "gpt-5.6");
 			expect(gpt56?.cost.input).toBe(99);
 			expect(gpt56?.cost.output).toBeGreaterThan(0);
-			expect(gpt56?.cost.longContext).toMatchObject({
-				inputThreshold: 272_000,
-				input: 8,
-				output: 30,
-			});
+			expect(gpt56?.cost.longContext).toMatchObject({ inputThreshold: 272_000, input: 8, output: 30 });
 		});
 
 		test("non-price overrides keep scheduled rates while user prices stay fixed across tariff changes", () => {
-			expect(scheduledPrices.getError()).toBeUndefined();
-			const renamed = scheduledPrices.find("deepseek", "deepseek-v4-flash");
-			const overridden = scheduledPrices.find("deepseek", "deepseek-v4-pro");
-			const custom = scheduledPrices.find("deepseek", "deepseek-v4-flash-vision-exp");
-			if (!renamed || !overridden || !custom) throw new Error("Expected configured DeepSeek models");
-			const standalone = finalizeCustomModel(
-				{
-					id: "deepseek-v4-pro",
-					provider: "deepseek",
-					api: overridden.api,
-					baseUrl: overridden.baseUrl,
-					cost: { input: 3, output: 6, cacheRead: 1, cacheWrite: 0 },
+			const registry = create({
+				deepseek: {
+					api: "openai-completions",
+					baseUrl: "https://api.deepseek.com",
+					auth: "none",
+					modelOverrides: {
+						"deepseek-v4-flash": { name: "Renamed Flash" },
+						"deepseek-v4-pro": { cost: { input: 8, output: 16, cacheRead: 2, cacheWrite: 0 } },
+					},
+					models: [
+						{ id: "deepseek-v4-flash-vision-exp", cost: { input: 4, output: 8, cacheRead: 1, cacheWrite: 0 } },
+					],
 				},
+			});
+			expect(registry.getError()).toBeUndefined();
+			const renamed = registry.find("deepseek", "deepseek-v4-flash");
+			const overridden = registry.find("deepseek", "deepseek-v4-pro");
+			const custom = registry.find("deepseek", "deepseek-v4-flash-vision-exp");
+			if (!renamed || !overridden || !custom) throw new Error("Expected configured DeepSeek models");
+			const { api, baseUrl } = overridden;
+			const cost = { input: 3, output: 6, cacheRead: 1, cacheWrite: 0 };
+			const standalone = finalizeCustomModel(
+				{ id: "deepseek-v4-pro", provider: "deepseek", api, baseUrl, cost },
 				{ useDefaults: true },
 			);
 			const repatched = applyModelPatch(overridden, { contextWindow: 250_000 }, "merge");
-			const usage = {
-				input: 1_000_000,
-				output: 1_000_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2_000_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			};
+			const tokens = { input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0, totalTokens: 2_000_000 };
+			const usage = { ...tokens, cost: { ...ZERO_COST, total: 0 } };
 			const peak = Date.parse("2026-09-10T03:00:00Z");
 			const offPeak = Date.parse("2026-09-10T04:00:00Z");
 			const afterRateChange = Date.parse("2026-09-14T04:00:00Z");
@@ -2277,159 +1291,110 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("model override can add headers", async () => {
-			const sonnet = getModelsForProvider(addHeaders, "openrouter").find(m => m.id === "anthropic/claude-sonnet-4");
-			expect(sonnet && (await addHeaders.resolveModelHeaders(sonnet))?.["X-Custom-Model-Header"]).toBe("value");
+		test("omitMaxOutputTokens applies via modelOverrides and custom definitions without clearing maxTokens", () => {
+			const glm = { id: "glm-5.1:cloud", contextWindow: 202752, maxTokens: 202752, omitMaxOutputTokens: true };
+			const registry = create({
+				openai: { modelOverrides: { "gpt-5.4": { omitMaxOutputTokens: true } } },
+				ollama: { ...customProvider("openai-responses", "http://localhost:11434/v1", glm), auth: "none" },
+			});
+			// maxTokens stays populated locally — only the wire emission is suppressed.
+			const builtin = registry.find("openai", "gpt-5.4");
+			expect(builtin?.omitMaxOutputTokens).toBe(true);
+			expect(builtin?.maxTokens).toBeGreaterThan(0);
+			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
-		test("refresh() picks up model override changes", async () => {
-			writeRawModelsJson({
-				openrouter: {
+		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
+			const id = "kimi-k2.7-code";
+			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+			expect(reference?.provider).toBe("fireworks");
+			expect(reference?.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+			const custom = (provider: string) =>
+				finalizeCustomModel(
+					{
+						id,
+						provider,
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						reasoning: true,
+						compat: { thinkingFormat: "openai" },
+					},
+					{ useDefaults: true },
+				).compatConfig;
+			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
+			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
+			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
+		});
+
+		test("custom-model cost fallback never borrows a price across a TEE or MaaS route", () => {
+			const cost = (id: string) =>
+				finalizeCustomModel(
+					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
+					{ useDefaults: true },
+				).cost;
+			// Only the base model's row matches: its price is not the route's.
+			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
+			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// A bundled row on the same route still prices it.
+			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
+		});
+
+		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
+			const registry = create({
+				gateway: {
+					...customProvider(
+						"openai-responses",
+						"https://gateway.example.com/v1",
+						"gpt-image-9",
+						"gpt-chat-9",
+						{ id: "embed-9", api: "openai-embeddings" },
+						{ id: "small-9", api: "openai-completions", kind: "tiny" },
+						{ id: "img-9", kind: "image" },
+						{ id: "flux-9", api: "openai-images" },
+					),
 					modelOverrides: {
-						"anthropic/claude-sonnet-4": {
-							name: "First Name",
-						},
+						"gpt-image-9": { api: "openai-images" },
+						"small-9": { api: "openai-responses" },
+						"img-9": { api: "openai-codex-responses" },
+						"flux-9": { api: "openai-completions" },
 					},
 				},
 			});
-
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			expect(
-				getModelsForProvider(registry, "openrouter").find(m => m.id === "anthropic/claude-sonnet-4")?.name,
-			).toBe("First Name");
-
-			// Update and refresh
-			writeRawModelsJson({
-				openrouter: {
-					modelOverrides: {
-						"anthropic/claude-sonnet-4": {
-							name: "Second Name",
-						},
-					},
-				},
-			});
-			await registry.refresh("offline");
-
-			expect(
-				getModelsForProvider(registry, "openrouter").find(m => m.id === "anthropic/claude-sonnet-4")?.name,
-			).toBe("Second Name");
-		});
-
-		test("removing model override restores built-in values", async () => {
-			writeRawModelsJson({
-				openrouter: {
-					modelOverrides: {
-						"anthropic/claude-sonnet-4": {
-							name: "Custom Name",
-						},
-					},
-				},
-			});
-
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			const customName = getModelsForProvider(registry, "openrouter").find(
-				m => m.id === "anthropic/claude-sonnet-4",
-			)?.name;
-			expect(customName).toBe("Custom Name");
-
-			// Remove override and refresh
-			writeRawModelsJson({});
-			await registry.refresh("offline");
-
-			const restoredName = getModelsForProvider(registry, "openrouter").find(
-				m => m.id === "anthropic/claude-sonnet-4",
-			)?.name;
-			expect(restoredName).not.toBe("Custom Name");
-		});
-
-		test("modelOverrides can set omitMaxOutputTokens on a built-in model", () => {
-			const model = omitOnBuiltin.find("openai", "gpt-5.4");
-			expect(model?.omitMaxOutputTokens).toBe(true);
-			// maxTokens is still populated locally — only the wire emission is suppressed.
-			expect(model?.maxTokens).toBeGreaterThan(0);
-		});
-
-		test("custom model definitions accept omitMaxOutputTokens", () => {
-			const model = omitOnCustom.find("ollama", "glm-5.1:cloud");
-			expect(model?.omitMaxOutputTokens).toBe(true);
-			expect(model?.maxTokens).toBe(202752);
-		});
-
-		test("a runner api moves a custom model to that api's kind", () => {
-			const registry = readonlyRegistry({
-				providers: {
-					gateway: {
-						baseUrl: "https://gateway.example.com/v1",
-						apiKey: "gateway-key",
-						api: "openai-responses",
-						models: [{ id: "gpt-image-9" }, { id: "gpt-chat-9" }, { id: "embed-9", api: "openai-embeddings" }],
-						modelOverrides: { "gpt-image-9": { api: "openai-images" } },
-					},
-				},
-			});
-			expect(registry.find("gateway", "gpt-image-9")).toMatchObject({ kind: "image", api: "openai-images" });
-			expect(registry.find("gateway", "embed-9")).toMatchObject({ kind: "embedding", api: "openai-embeddings" });
-			const chat = registry.find("gateway", "gpt-chat-9");
-			expect(chat?.kind ?? "chat").toBe("chat");
-			expect(chat?.api).toBe("openai-responses");
+			const expected: Record<string, { kind: string; api: string }> = {
+				"gpt-image-9": { kind: "image", api: "openai-images" },
+				"embed-9": { kind: "embedding", api: "openai-embeddings" },
+				"small-9": { kind: "tiny", api: "openai-responses" },
+				"img-9": { kind: "image", api: "openai-codex-responses" },
+			};
+			for (const id in expected) expect(registry.find("gateway", id)).toMatchObject(expected[id]);
+			// Chat apis do not serve image, so a runner model moved onto one becomes chat.
+			const chatApis: Record<string, string> = { "gpt-chat-9": "openai-responses", "flux-9": "openai-completions" };
+			for (const id in chatApis) {
+				const model = registry.find("gateway", id);
+				expect(model?.kind ?? "chat").toBe("chat");
+				expect(model?.api).toBe(chatApis[id]);
+			}
 		});
 
 		test("a configured kind outranks the catalog's classification across override rebuilds", () => {
 			// The bundled catalog classifies `local/falcon-h1-90m` as `tiny`.
-			const registry = readonlyRegistry({
-				providers: {
-					local: {
-						baseUrl: "https://gateway.example.com/v1",
-						apiKey: "gateway-key",
-						models: [{ id: "falcon-h1-90m", api: "openai-images" }],
-						modelOverrides: { "falcon-h1-90m": { name: "Renamed" } },
-					},
-				},
+			const local = customProvider(undefined, "https://gateway.example.com/v1", {
+				id: "falcon-h1-90m",
+				api: "openai-images",
 			});
+			const registry = create({ local: { ...local, modelOverrides: { "falcon-h1-90m": { name: "Renamed" } } } });
 			expect(registry.find("local", "falcon-h1-90m")).toMatchObject({ kind: "image", name: "Renamed" });
 		});
 
-		test("an api override keeps a kind the new api still serves", () => {
-			const registry = readonlyRegistry({
-				providers: {
-					gateway: {
-						baseUrl: "https://gateway.example.com/v1",
-						apiKey: "gateway-key",
-						api: "openai-completions",
-						models: [
-							{ id: "small-9", kind: "tiny" },
-							{ id: "img-9", api: "openai-responses", kind: "image" },
-							{ id: "flux-9", api: "openai-images" },
-						],
-						modelOverrides: {
-							"small-9": { api: "openai-responses" },
-							"img-9": { api: "openai-codex-responses" },
-							"flux-9": { api: "openai-completions" },
-						},
-					},
-				},
-			});
-			expect(registry.find("gateway", "small-9")).toMatchObject({ kind: "tiny", api: "openai-responses" });
-			expect(registry.find("gateway", "img-9")).toMatchObject({ kind: "image", api: "openai-codex-responses" });
-			// A chat transport does not serve image, so the moved runner model becomes chat.
-			const flux = registry.find("gateway", "flux-9");
-			expect(flux?.kind ?? "chat").toBe("chat");
-			expect(flux?.api).toBe("openai-completions");
-		});
-
 		test("a same-id definition on a chat api drops a built-in runner kind that api cannot serve", () => {
-			const registry = readonlyRegistry({
-				providers: {
-					openrouter: {
-						baseUrl: "https://openrouter.ai/api/v1",
-						apiKey: "openrouter-key",
-						models: [
-							{ id: "black-forest-labs/flux.2-flex", api: "openai-completions" },
-							{ id: "openai/text-embedding-3-small", api: "openai-completions" },
-							{ id: "google/gemini-3-pro-image-preview", api: "openai-responses" },
-						],
-					},
-				},
+			const registry = create({
+				openrouter: customProvider(
+					undefined,
+					"https://openrouter.ai/api/v1",
+					{ id: "black-forest-labs/flux.2-flex", api: "openai-completions" },
+					{ id: "openai/text-embedding-3-small", api: "openai-completions" },
+					{ id: "google/gemini-3-pro-image-preview", api: "openai-responses" },
+				),
 			});
 			const flux = registry.find("openrouter", "black-forest-labs/flux.2-flex");
 			expect(flux).toMatchObject({ api: "openai-completions" });
@@ -2442,168 +1407,156 @@ describe("ModelRegistry", () => {
 
 		test("an override kind on a built-in model is checked against the model's own api", () => {
 			// openrouter names no api in models.yml; each row resolves its own.
-			const registry = readonlyRegistry({
-				providers: {
-					openrouter: {
-						modelOverrides: {
-							"qwen/qwen3-8b": { kind: "tiny" },
-							"black-forest-labs/flux.2-flex": { kind: "chat" },
-							"openai/text-embedding-3-small": { kind: "embedding", name: "Small embeddings" },
-						},
+			const registry = create({
+				openrouter: {
+					modelOverrides: {
+						"qwen/qwen3-14b": { kind: "tiny" },
+						"black-forest-labs/flux.2-flex": { kind: "chat" },
+						"openai/text-embedding-3-small": { kind: "embedding", name: "Small embeddings" },
 					},
 				},
 			});
 			expect(registry.getError()).toBeUndefined();
-			expect(registry.find("openrouter", "qwen/qwen3-8b")).toMatchObject({ kind: "tiny", api: "openrouter" });
-			// `openrouter-images` serves only image, so the chat kind is ignored.
-			expect(registry.find("openrouter", "black-forest-labs/flux.2-flex")).toMatchObject({
-				kind: "image",
-				api: "openrouter-images",
-			});
-			expect(registry.find("openrouter", "openai/text-embedding-3-small")).toMatchObject({
-				kind: "embedding",
-				name: "Small embeddings",
-			});
+			const expected: Record<string, Record<string, string>> = {
+				"qwen/qwen3-14b": { kind: "tiny", api: "openrouter" },
+				// `openrouter-images` serves only image, so the chat kind is ignored.
+				"black-forest-labs/flux.2-flex": { kind: "image", api: "openrouter-images" },
+				"openai/text-embedding-3-small": { kind: "embedding", name: "Small embeddings" },
+			};
+			for (const id in expected) expect(registry.find("openrouter", id)).toMatchObject(expected[id]);
 		});
 	});
 
-	describe("github-copilot oauth endpoint alignment", () => {
-		test("getApiKey does not mutate bundled github-copilot baseUrl", async () => {
+	describe("account-scoped providers", () => {
+		const BUSINESS_MODELS = "https://api.business.githubcopilot.com/models";
+		const businessAccount = () =>
+			oauth("ghu_business_token", { apiEndpoint: "https://api.business.githubcopilot.com" });
+
+		test("getApiKey rotates Copilot accounts without mutating the bundled github-copilot baseUrl", async () => {
 			await authStorage.credentials.set("github-copilot", [
-				{
-					type: "oauth",
-					access: "ghu_individual_token_123",
-					refresh: "ghu_individual_token_123",
-					expires: Date.now() + 60_000,
-				},
-				{
-					type: "oauth",
-					access: "ghu_enterprise_token_456",
-					refresh: "ghu_enterprise_token_456",
-					expires: Date.now() + 60_000,
-					enterpriseUrl: "ghe.example.com",
-				},
+				oauth("ghu_individual_token_123"),
+				oauth("ghu_enterprise_token_456", { enterpriseUrl: "ghe.example.com" }),
 			]);
-
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const registry = create();
 			const model = registry.find("github-copilot", "gpt-4o");
-			expect(model).toBeDefined();
 			if (!model) throw new Error("Expected github-copilot/gpt-4o model");
-
 			const initialBaseUrl = model.baseUrl;
-			const firstApiKey = await registry.getApiKey(model);
-			expect(firstApiKey).toBeDefined();
-			const firstParsed = JSON.parse(firstApiKey!) as { token?: string; enterpriseUrl?: string };
-			expect(firstParsed.token).toBe("ghu_individual_token_123");
-			expect(firstParsed.enterpriseUrl).toBeUndefined();
-			const secondApiKey = await registry.getApiKey(model);
-			expect(secondApiKey).toBeDefined();
-			const secondParsed = JSON.parse(secondApiKey!) as { token?: string; enterpriseUrl?: string };
-			expect(secondParsed.token).toBe("ghu_enterprise_token_456");
-			expect(secondParsed.enterpriseUrl).toBe("ghe.example.com");
+			const nextKey = async () =>
+				JSON.parse((await registry.getApiKey(model)) ?? "{}") as { token?: string; enterpriseUrl?: string };
+
+			const first = await nextKey();
+			expect(first.token).toBe("ghu_individual_token_123");
+			expect(first.enterpriseUrl).toBeUndefined();
+			expect(await nextKey()).toMatchObject({ token: "ghu_enterprise_token_456", enterpriseUrl: "ghe.example.com" });
 			expect(model.baseUrl).toBe(initialBaseUrl);
 		});
 
 		test("refreshProvider uses enterprise Copilot discovery host for peeked credentials", async () => {
 			await authStorage.credentials.set("github-copilot", [
-				{
-					type: "oauth",
-					access: "ghu_enterprise_token_456",
-					refresh: "ghu_enterprise_token_456",
-					expires: Date.now() + 60_000,
-					enterpriseUrl: "ghe.example.com",
-				},
+				oauth("ghu_enterprise_token_456", { enterpriseUrl: "ghe.example.com" }),
 			]);
+			const enterpriseModels = "https://copilot-api.ghe.example.com/models";
+			const { fetch, requests, urls } = routes({
+				[enterpriseModels]: { data: [{ id: "gpt-5-mini", name: "GPT-5 mini" }] },
+			});
 
-			const requestedUrls: string[] = [];
-			const fetchMock: FetchImpl = async (input, init) => {
-				const url = input instanceof Request ? input.url : String(input);
-				requestedUrls.push(url);
-				if (url === "https://copilot-api.ghe.example.com/models") {
-					const authHeader =
-						input instanceof Request
-							? input.headers.get("Authorization")
-							: new Headers(init?.headers).get("Authorization");
-					expect(authHeader).toBe("Bearer ghu_enterprise_token_456");
-					return new Response(
-						JSON.stringify({
-							data: [
-								{
-									id: "gpt-5-mini",
-									name: "GPT-5 mini",
-								},
-							],
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			};
+			await create(undefined, { fetch }).refreshProvider("github-copilot", "online");
 
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			await registry.refreshProvider("github-copilot", "online");
-			expect(requestedUrls).toContain("https://copilot-api.ghe.example.com/models");
-			expect(requestedUrls).not.toContain("https://api.githubcopilot.com/models");
+			expect(urls()).toContain(enterpriseModels);
+			expect(urls()).not.toContain("https://api.githubcopilot.com/models");
+			expect(requests.find(request => request.url === enterpriseModels)?.headers.get("Authorization")).toBe(
+				"Bearer ghu_enterprise_token_456",
+			);
 		});
-	});
 
-	describe("Factory Droid account residency", () => {
-		test("uses the selected token's region instead of a sibling account's region", async () => {
+		test("lists only the Copilot models the account can select, before and after a restart", async () => {
+			await authStorage.credentials.set("github-copilot", [businessAccount()]);
+			const chat = { type: "chat" };
+			const { fetch } = routes({
+				[BUSINESS_MODELS]: {
+					data: [
+						{ id: "gpt-4o", capabilities: chat, policy: { state: "enabled" } },
+						{ id: "claude-haiku-5.5", capabilities: chat, policy: { state: "disabled" } },
+						{ id: "claude-sonnet-4.5", capabilities: chat, policy: { state: "unconfigured" } },
+						{ id: "gpt-4o-mini", capabilities: chat, model_picker_enabled: false },
+					],
+				},
+			});
+			const cacheDbPath = path.join(tempDir, "copilot-models.db");
+			const copilotIds = (registry: ModelRegistry) =>
+				providerModels(registry, "github-copilot").map(model => model.id);
+			const registry = create(undefined, { fetch, cacheDbPath });
+			await registry.refreshProvider("github-copilot", "online");
+			expect(copilotIds(registry)).toEqual(["claude-sonnet-4.5", "gpt-4o", "gpt-4o-mini"]);
+
+			const restarted = create(undefined, { cacheDbPath });
+			await restarted.refreshProvider("github-copilot", "online-if-uncached");
+			expect(copilotIds(restarted)).toEqual(["claude-sonnet-4.5", "gpt-4o", "gpt-4o-mini"]);
+		});
+
+		test("keeps a discovered Copilot 1M model restorable during background refresh without models.yml", async () => {
+			const provider = "github-copilot";
+			const baseId = "claude-opus-5.5";
+			const variantId = `${baseId}-1m`;
+			await authStorage.credentials.set(provider, businessAccount());
+			const limits = { max_context_window_tokens: 1_000_000, max_output_tokens: 64_000 };
+			const tokenPrices = { default: { context_max: 200_000 }, long_context: { context_max: 936_000 } };
+			const { fetch } = routes({
+				[BUSINESS_MODELS]: {
+					data: [{ id: baseId, capabilities: { type: "chat", limits }, billing: { token_prices: tokenPrices } }],
+				},
+			});
+			const registry = create(undefined, { fetch });
+			await registry.refreshDiscoverableProviders([provider], "online");
+			expect(registry.getAvailableForProviders(new Set([provider])).some(model => model.id === variantId)).toBe(
+				true,
+			);
+
+			registry.refreshInBackground();
+			try {
+				// The refresh has started, but its async discovery cannot have published a new catalog yet.
+				await Promise.resolve();
+				expect(resolveSessionModelSelector(registry, `${provider}/${variantId}`)?.model).toMatchObject({
+					id: variantId,
+					requestModelId: baseId,
+					contextWindow: 1_000_000,
+				});
+			} finally {
+				await registry.awaitBackgroundRefresh();
+			}
+		});
+
+		test("Factory Droid uses the selected token's region instead of a sibling account's region", async () => {
 			await authStorage.credentials.set("factory-droid", [
-				{
-					type: "oauth",
-					access: "factory-global-token",
-					refresh: "factory-global-refresh",
-					expires: Date.now() + 60_000,
-					region: "global",
-				},
-				{
-					type: "oauth",
-					access: "factory-eu-token",
-					refresh: "factory-eu-refresh",
-					expires: Date.now() + 60_000,
-					region: "eu",
-				},
+				oauth("factory-global-token", { region: "global" }),
+				oauth("factory-eu-token", { region: "eu" }),
 			]);
 			authStorage.keys.setRuntime("factory-droid", "factory-eu-token");
-			const requestedUrls: string[] = [];
-			const fetchMock: FetchImpl = async (input, init) => {
-				const url = input instanceof Request ? input.url : String(input);
-				requestedUrls.push(url);
-				const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
-				expect(headers.get("Authorization")).toBe("Bearer factory-eu-token");
-				if (url.endsWith("/api/feature-flags")) return Response.json({ flags: {} });
-				if (url.endsWith("/api/organization/managed-settings")) {
-					return Response.json({ settings: { modelPolicy: { allowAllFactoryModels: true } } });
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			};
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			const eu = "https://api.eu.factory.ai/api";
+			const { fetch, requests, urls } = routes({
+				[`${eu}/feature-flags`]: { flags: {} },
+				[`${eu}/organization/managed-settings`]: { settings: { modelPolicy: { allowAllFactoryModels: true } } },
+			});
+			const registry = create(undefined, { fetch });
 			await registry.refreshProvider("factory-droid", "online");
 
-			expect(requestedUrls).toContain("https://api.eu.factory.ai/api/feature-flags");
-			expect(requestedUrls).toContain("https://api.eu.factory.ai/api/organization/managed-settings");
-			expect(registry.find("factory-droid", "gpt-5.4")?.baseUrl).toBe("https://api.eu.factory.ai/api/llm/o/v1");
+			expect(urls()).toEqual(expect.arrayContaining([`${eu}/feature-flags`, `${eu}/organization/managed-settings`]));
+			for (const request of requests) expect(request.headers.get("Authorization")).toBe("Bearer factory-eu-token");
+			expect(registry.find("factory-droid", "gpt-5.4")?.baseUrl).toBe(`${eu}/llm/o/v1`);
 			expect(registry.find("factory-droid", "kimi-k3")).toBeUndefined();
 		});
 
-		test("preserves native capacity despite reference-price and direct-host heuristics", async () => {
-			const testSettings = Settings.isolated();
-			cfgExtendedContext.set(testSettings, false);
+		test("Factory Droid preserves native capacity despite reference-price and direct-host heuristics", async () => {
 			authStorage.keys.setRuntime("factory-droid", "factory-token");
 			const flags = Object.fromEntries(
 				factoryDroidRegistry().flatMap(({ policy }) =>
 					policy.entitlement.featureFlag ? [[policy.entitlement.featureFlag, true]] : [],
 				),
 			);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-				settings: testSettings,
-				fetch: async input =>
-					Response.json(
-						String(input).endsWith("/api/feature-flags")
-							? { flags }
-							: { settings: { modelPolicy: { allowAllFactoryModels: true } } },
-					),
+			const managed = { settings: { modelPolicy: { allowAllFactoryModels: true } } };
+			const registry = create(undefined, {
+				settings: extendedSettings(false),
+				fetch: async input => Response.json(String(input).endsWith("/api/feature-flags") ? { flags } : managed),
 			});
 			await registry.refreshProvider("factory-droid", "online");
 			// Reference-price tiers cannot shrink subscription capacity, and
@@ -2617,323 +1570,192 @@ describe("ModelRegistry", () => {
 	});
 
 	describe("disabled provider filtering", () => {
-		test("getAvailable and getDiscoverableProviders exclude disabled providers from settings", async () => {
-			writeRawModelsJson({
-				ollama: {
-					baseUrl: "http://127.0.0.1:11434/v1",
-					api: "openai-completions",
-					auth: "none",
-					discovery: { type: "ollama" },
-				},
+		test("a disabled provider is hidden from pools, discovery, find and key lookup", async () => {
+			// Every `resolved.model ?? find(...)` fallback (retry fallback candidates, advisors,
+			// restored and CLI models) and every request path goes through find() and getApiKey():
+			// a disabled provider reached through either would answer despite disabledProviders.
+			writeConfig({ ollama: { ...discoveryProvider("ollama", "http://127.0.0.1:11434/v1"), auth: "none" } });
+			await authStorage.credentials.set("github-copilot", [oauth("ghu_test_token_for_disabled")]);
+			const registry = create(undefined, {
+				settings: Settings.isolated({ disabledProviders: ["github-copilot", "ollama"] }),
 			});
-			await authStorage.credentials.set("github-copilot", [
-				{
-					type: "oauth",
-					access: "ghu_test_token_for_disabled",
-					refresh: "ghu_test_token_for_disabled",
-					expires: Date.now() + 60_000,
-				},
-			]);
-			await Settings.init({
-				inMemory: true,
-				overrides: {
-					disabledProviders: ["github-copilot", "ollama"],
-				},
-			});
-
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const bundled = getBundledModels("github-copilot")[0];
+			if (!bundled) throw new Error("the bundled catalog has no github-copilot model");
 
 			expect(registry.getAvailable().some(model => model.provider === "github-copilot")).toBe(false);
 			expect(registry.getDiscoverableProviders()).not.toContain("ollama");
+			expect(registry.find("github-copilot", bundled.id)).toBeUndefined();
+			expect(await registry.getApiKey(bundled)).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("github-copilot")).toBeUndefined();
+
+			const enabled = create(undefined, { settings: Settings.isolated({}) });
+			expect(enabled.find("github-copilot", bundled.id)?.id).toBe(bundled.id);
+			expect(await enabled.getApiKey(bundled)).toBeDefined();
+			expect(await enabled.getApiKeyForProvider("github-copilot")).toBeDefined();
+			expect(enabled.getDiscoverableProviders()).toContain("ollama");
 		});
 
 		test("refresh skips discovery probes for disabled local providers", async () => {
 			await Settings.init({
 				inMemory: true,
-				overrides: {
-					disabledProviders: ["llama.cpp", "lm-studio", "ollama"],
-				},
+				overrides: { disabledProviders: ["llama.cpp", "lm-studio", "ollama"] },
 			});
-			const requestedUrls: string[] = [];
-			const fetchMock: FetchImpl = input => {
-				requestedUrls.push(String(input));
-				throw new Error(`Unexpected URL: ${String(input)}`);
-			};
+			const { fetch, urls } = routes({});
 
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			await registry.refresh("online");
+			await create(undefined, { fetch }).refresh("online");
 
-			const disabledProbeUrls = requestedUrls.filter(
-				url =>
-					url.includes("127.0.0.1:11434") ||
-					url.includes("127.0.0.1:8080") ||
-					url.includes("127.0.0.1:9931") ||
-					url.includes("127.0.0.1:1234"),
-			);
-			expect(disabledProbeUrls).toEqual([]);
-		});
-
-		test("a disabled provider's model neither resolves by name nor gets a key", async () => {
-			// Every `resolved.model ?? find(...)` fallback (retry fallback candidates, advisors,
-			// restored and CLI models) and every request path goes through find() and getApiKey():
-			// a disabled provider reached through either would answer despite disabledProviders.
-			await authStorage.credentials.set("github-copilot", [
-				{
-					type: "oauth",
-					access: "ghu_test_token_for_disabled",
-					refresh: "ghu_test_token_for_disabled",
-					expires: Date.now() + 60_000,
-				},
-			]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-				settings: Settings.isolated({ disabledProviders: ["github-copilot"] }),
-			});
-			const bundled = getBundledModels("github-copilot")[0];
-			if (!bundled) throw new Error("the bundled catalog has no github-copilot model");
-
-			expect(registry.find("github-copilot", bundled.id)).toBeUndefined();
-			expect(await registry.getApiKey(bundled)).toBeUndefined();
-			expect(await registry.getApiKeyForProvider("github-copilot")).toBeUndefined();
-
-			const enabled = new ModelRegistry(authStorage, modelsJsonPath, { settings: Settings.isolated({}) });
-			expect(enabled.find("github-copilot", bundled.id)?.id).toBe(bundled.id);
-			expect(await enabled.getApiKey(bundled)).toBeDefined();
-			expect(await enabled.getApiKeyForProvider("github-copilot")).toBeDefined();
+			const localPorts = ["11434", "8080", "9931", "1234"];
+			expect(urls().filter(url => localPorts.some(port => url.includes(`127.0.0.1:${port}`)))).toEqual([]);
 		});
 	});
+
 	describe("extended context", () => {
 		const thinking: ThinkingConfig = {
 			mode: "effort",
 			efforts: [Effort.Low, Effort.Medium],
 			defaultLevel: Effort.Low,
 		};
+		const ASTRA = ["openai-codex", "gpt-6-astra"] as const;
+		const astraOverride = (override: Record<string, unknown>) => ({
+			"openai-codex": { modelOverrides: { "gpt-6-astra": override } },
+		});
 
+		const bedrockOpus = ["", "au.", "eu.", "global.", "us-gov.", "us."].map(
+			prefix => `${prefix}anthropic.claude-opus-5`,
+		);
 		test.each(
 			[
 				["openai-codex", "gpt-6-astra"],
 				["openai-codex", "gpt-5.6-luna"],
 				["anthropic", "claude-opus-5"],
 				["anthropic", "claude-mythos-5"],
-				["amazon-bedrock", "anthropic.claude-opus-5"],
-				["amazon-bedrock", "au.anthropic.claude-opus-5"],
-				["amazon-bedrock", "eu.anthropic.claude-opus-5"],
-				["amazon-bedrock", "global.anthropic.claude-opus-5"],
-				["amazon-bedrock", "us-gov.anthropic.claude-opus-5"],
-				["amazon-bedrock", "us.anthropic.claude-opus-5"],
+				...bedrockOpus.map(id => ["amazon-bedrock", id]),
 				["amazon-bedrock", "global.openai.gpt-5.6-luna"],
 				["bedrock-mantle", "openai.gpt-5.6-luna"],
 			].flatMap(([provider, id]) => [false, true].map(extendedContext => [provider, id, extendedContext] as const)),
 		)("%s/%s extendedContext=%j preserves capacity across effort restrictions", (provider, id, extendedContext) => {
 			const testSettings = Settings.isolated({ extendedContext });
-			const baselineRegistry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			const baseline = baselineRegistry.find(provider, id);
-			expect(baseline).toBeDefined();
+			const baseline = create(undefined, { settings: testSettings }).find(provider, id);
 			if (!baseline?.thinking) throw new Error(`Missing thinking-capable model: ${provider}/${id}`);
-			const overrideThinking: ThinkingConfig = {
+			const overrideThinking = {
 				...baseline.thinking,
 				efforts: [Effort.Low, Effort.Medium],
 				defaultLevel: Effort.Low,
 			};
-			writeRawModelsJson({
-				[provider]: { modelOverrides: { [id]: { thinking: overrideThinking } } },
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
+			const registry = create(
+				{ [provider]: { modelOverrides: { [id]: { thinking: overrideThinking } } } },
+				{ settings: testSettings },
+			);
 			const actual = registry.find(provider, id);
 			expect(actual?.thinking).toEqual(overrideThinking);
-			expect(actual?.contextWindow).toBe(baseline.contextWindow);
-			expect(actual?.maxTokens).toBe(baseline.maxTokens);
+			expect(actual).toMatchObject({ contextWindow: baseline.contextWindow, maxTokens: baseline.maxTokens });
 		});
 
 		test("preserves Astra capacity with a thinking-only override across policy toggles", async () => {
-			writeRawModelsJson({
-				"openai-codex": { modelOverrides: { "gpt-6-astra": { thinking } } },
-			});
-			const testSettings = Settings.isolated();
-			cfgExtendedContext.set(testSettings, true);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("openai-codex", "gpt-6-astra")?.thinking).toEqual(thinking);
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(922_000);
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(272_000);
-
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(922_000);
-			expect(registry.find("openai-codex", "gpt-6-astra")?.thinking).toEqual(thinking);
+			const testSettings = extendedSettings(true);
+			const registry = create(astraOverride({ thinking }), { settings: testSettings });
+			expect(registry.find(...ASTRA)?.thinking).toEqual(thinking);
+			await expectWindows(registry, testSettings, ...ASTRA, [922_000, 272_000, 922_000]);
+			expect(registry.find(...ASTRA)?.thinking).toEqual(thinking);
 		});
 
-		test("keeps Copilot premium-tier flagships on the default pricing window until extended context is enabled", async () => {
-			// Copilot's long tier is the opt-in `-1m` sibling; the base rows carry
-			// its 1.05M ceiling and no `cost.longContext`, so before the KDL
-			// window rules nothing capped them and every session billed premium.
-			const testSettings = Settings.isolated();
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("github-copilot", "gpt-5.6-sol")?.contextWindow).toBe(272_000);
-			expect(registry.find("github-copilot", "gpt-6-astra")?.contextWindow).toBe(272_000);
+		const sonnetWindows = {
+			openrouter: { modelOverrides: { [SONNET]: { contextWindow: 128_000, maxContextWindow: 512_000 } } },
+		};
+		test.each<[string, string, boolean, number[], Providers | undefined]>([
+			// Copilot's long tier is the opt-in `-1m` sibling; the base rows carry its
+			// 1.05M ceiling and no `cost.longContext`, so nothing else caps them.
+			["github-copilot", "gpt-5.6-sol", false, [272_000, 1_050_000], undefined],
+			// modelOverrides supply standard and extended windows to a non-Codex provider.
+			["openrouter", SONNET, false, [128_000, 512_000, 128_000], sonnetWindows],
+			["openai-codex", "gpt-6-astra", false, [272_000, 922_000, 272_000], undefined],
+			// An explicit context override wins over the toggle…
+			[
+				"openai-codex",
+				"gpt-6-astra",
+				false,
+				[400_000, 400_000, 400_000],
+				astraOverride({ contextWindow: 400_000, thinking }),
+			],
+			// …but never past the curated 922K input cap.
+			["openai-codex", "gpt-6-astra", true, [922_000], astraOverride({ contextWindow: 2_000_000, thinking })],
+		])("%s/%s starting extended=%p walks windows %j", async (provider, id, extended, windows, providers) => {
+			const testSettings = extendedSettings(extended);
+			await expectWindows(create(providers, { settings: testSettings }), testSettings, provider, id, windows);
+		});
 
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("github-copilot", "gpt-5.6-sol")?.contextWindow).toBe(1_050_000);
+		test("Astra's curated 922K stays Astra's: a sibling widens only to its reported maximum", () => {
+			const registry = create(undefined, { settings: extendedSettings(true) });
+			expect(registry.find("openai-codex", "gpt-6-sol")?.contextWindow).toBe(872_000);
+		});
+
+		test("keeps bundled Astra at its default window without a settings source", () => {
+			// `beforeEach` leaves global settings uninitialized: the no-settings
+			// fallback must match the schema default (off).
+			expect(create().find(...ASTRA)?.contextWindow).toBe(272_000);
+		});
+
+		test("keeps Cursor's explicit 500K Grok 4.7 lane at its served window with extended context off", () => {
+			// The KDL `long-context-window-uncapped` rule matches by provider and id,
+			// so the served window survives the registry's premium-tier cap.
+			const longContext = { inputThreshold: 256_000, input: 4, output: 12, cacheRead: 1, cacheWrite: 0 };
+			const cost = { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0, longContext };
+			const lane = { id: "grok-4.7-500k", reasoning: true, contextWindow: 500_000, maxTokens: 64_000, cost };
+			const cursor = { ...customProvider("openai-completions", "https://example.com/v1", lane), auth: "none" };
+			const registry = create({ cursor }, { settings: extendedSettings(false) });
+			expect(registry.find("cursor", lane.id)?.contextWindow).toBe(500_000);
 		});
 
 		test("custom provider models follow the extended-context toggle without retaining an earlier window", async () => {
-			writeRawModelsJson({
-				"proxy-window": {
-					baseUrl: "https://example.com/v1",
-					auth: "none",
-					api: "openai-responses",
-					models: [{ id: "gpt-6-astra", contextWindow: 272_000, maxContextWindow: 922_000, maxTokens: 128_000 }],
-				},
-			});
-			const testSettings = Settings.isolated();
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("proxy-window", "gpt-6-astra")?.contextWindow).toBe(272_000);
+			const astra = { id: "gpt-6-astra", contextWindow: 272_000, maxContextWindow: 922_000, maxTokens: 128_000 };
+			const proxyWindow = { ...customProvider("openai-responses", "https://example.com/v1", astra), auth: "none" };
+			const testSettings = extendedSettings(false);
+			const registry = create({ "proxy-window": proxyWindow }, { settings: testSettings });
+			await expectWindows(registry, testSettings, "proxy-window", astra.id, [272_000, 922_000, 272_000]);
 
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("proxy-window", "gpt-6-astra")?.contextWindow).toBe(922_000);
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("proxy-window", "gpt-6-astra")?.contextWindow).toBe(272_000);
-
-			writeRawModelsJson({
-				"proxy-window": {
-					baseUrl: "https://example.com/v1",
-					auth: "none",
-					api: "openai-responses",
-					models: [{ id: "gpt-6-astra", contextWindow: 272_000, maxContextWindow: 922_000, maxTokens: 128_000 }],
-					modelOverrides: { "gpt-6-astra": { maxContextWindow: 512_000 } },
-				},
+			writeConfig({
+				"proxy-window": { ...proxyWindow, modelOverrides: { [astra.id]: { maxContextWindow: 512_000 } } },
 			});
 			cfgExtendedContext.set(testSettings, true);
 			await registry.reapplyModelPolicies();
-			expect(registry.find("proxy-window", "gpt-6-astra")?.contextWindow).toBe(512_000);
+			expect(registry.find("proxy-window", astra.id)?.contextWindow).toBe(512_000);
 		});
 
 		test("a custom maximum replacing a bundled row reports and runs the window an opt-in actually gets", async () => {
-			writeRawModelsJson({
-				openai: {
-					baseUrl: "https://example.com/v1",
-					auth: "none",
-					api: "openai-responses",
-					models: [{ id: "gpt-5.6-terra", contextWindow: 128_000, maxContextWindow: 512_000, maxTokens: 64_000 }],
-				},
-			});
-			const testSettings = Settings.isolated({ extendedContext: false });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
+			const terra = { id: "gpt-5.6-terra", contextWindow: 128_000, maxContextWindow: 512_000, maxTokens: 64_000 };
+			const testSettings = extendedSettings(false);
+			const openai = { ...customProvider("openai-responses", "https://example.com/v1", terra), auth: "none" };
+			const registry = create({ openai }, { settings: testSettings });
 			// The overlay's own pair, not the bundled 272K/1.05M tiers it replaced.
-			expect(registry.contextWindowTiers({ provider: "openai", id: "gpt-5.6-terra" })).toEqual({
-				standard: 128_000,
-				extended: 512_000,
-			});
+			const tiers = registry.contextWindowTiers({ provider: "openai", id: terra.id });
+			expect(tiers).toEqual({ standard: 128_000, extended: 512_000 });
 
 			cfgCompactionModelThresholds.set(testSettings, { "openai/gpt-5.6-terra": 200_000 });
 			await registry.reapplyModelPolicies();
-			const row = registry.find("openai", "gpt-5.6-terra");
-			expect(row?.contextWindow).toBe(512_000);
+			const row = registry.find("openai", terra.id);
+			if (!row) throw new Error("Expected the custom gpt-5.6-terra row");
+			expect(row.contextWindow).toBe(512_000);
 			// A scope with model entries off (an overridden subagent) refits the row to the standard tier.
 			const subagentScope = Settings.isolated({
 				extendedContext: false,
 				"compaction.modelThresholdsEnabled": false,
 			});
-			if (!row) throw new Error("Expected the custom gpt-5.6-terra row");
 			expect(registry.fitContextWindow(row, subagentScope).contextWindow).toBe(128_000);
 		});
 
-		test("an overlay that authors no window keeps the bundled row's tiers", async () => {
-			writeRawModelsJson({
-				openai: {
-					baseUrl: "https://example.com/v1",
-					auth: "none",
-					api: "openai-responses",
-					models: [{ id: "gpt-5.6-terra" }],
-				},
-			});
+		test("an overlay that authors no window keeps the bundled row's tiers", () => {
 			const testSettings = Settings.isolated();
 			cfgCompactionModelThresholds.set(testSettings, { "openai/gpt-5.6-terra": 400_000 });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			const row = registry.find("openai", "gpt-5.6-terra");
-			if (!row) throw new Error("Expected the overlaid gpt-5.6-terra row");
-			expect(row.baseUrl).toBe("https://example.com/v1");
-			expect(row.contextWindow).toBe(1_050_000);
+			const openai = {
+				...customProvider("openai-responses", "https://example.com/v1", "gpt-5.6-terra"),
+				auth: "none",
+			};
+			const registry = create({ openai }, { settings: testSettings });
+			const terra = registry.find("openai", "gpt-5.6-terra");
+			if (!terra) throw new Error("Expected the overlaid gpt-5.6-terra row");
+			expect(terra).toMatchObject({ baseUrl: "https://example.com/v1", contextWindow: 1_050_000 });
 			const subagentScope = Settings.isolated({ "compaction.modelThresholdsEnabled": false });
-			expect(registry.fitContextWindow(row, subagentScope).contextWindow).toBe(272_000);
-		});
-
-		test("modelOverrides supply standard and extended windows to a non-Codex provider", async () => {
-			writeRawModelsJson({
-				openrouter: {
-					modelOverrides: {
-						"anthropic/claude-sonnet-4": { contextWindow: 128_000, maxContextWindow: 512_000 },
-					},
-				},
-			});
-			const testSettings = Settings.isolated();
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("openrouter", "anthropic/claude-sonnet-4")?.contextWindow).toBe(128_000);
-
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openrouter", "anthropic/claude-sonnet-4")?.contextWindow).toBe(512_000);
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openrouter", "anthropic/claude-sonnet-4")?.contextWindow).toBe(128_000);
-		});
-
-		test("toggles bundled Astra between its standard and documented extended windows", async () => {
-			const testSettings = Settings.isolated();
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(272_000);
-
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(922_000);
-			// Astra's curated 922K stays Astra's: a sibling without one widens only to its reported maximum.
-			expect(registry.find("openai-codex", "gpt-6-sol")?.contextWindow).toBe(872_000);
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(272_000);
-		});
-
-		test("keeps bundled Astra at its default window without a settings source", () => {
-			// `beforeEach` leaves global settings uninitialized, so this
-			// reaches the no-settings fallback: it must match the schema
-			// default (off), never silently elevated windows.
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(272_000);
-		});
-
-		test("preserves an explicit Astra context override across extended context toggles", async () => {
-			writeRawModelsJson({
-				"openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 400_000, thinking } } },
-			});
-			const testSettings = Settings.isolated();
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(400_000);
-
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(400_000);
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(400_000);
-		});
-
-		test("clamps an explicit Astra override to the Codex ceiling", async () => {
-			writeRawModelsJson({
-				"openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 2_000_000, thinking } } },
-			});
-			const testSettings = Settings.isolated({ extendedContext: true });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			// Explicit intent wins over the toggle, but upstream never honors
-			// more than the server ceiling (curated 922K input cap here).
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(922_000);
+			expect(registry.fitContextWindow(terra, subagentScope).contextWindow).toBe(272_000);
 		});
 
 		test.each([
@@ -2943,29 +1765,22 @@ describe("ModelRegistry", () => {
 			["paired custom model", "models", 400_000, 400_000],
 		] as const)(
 			"clamps Astra %s across repeated toggles and offline refresh",
-			async (_name, source, contextWindow, standardWindow) => {
-				const configuredWindow = {
-					...(contextWindow === undefined ? {} : { contextWindow }),
-					maxContextWindow: 2_000_000,
+			async (_name, source, contextWindow, standard) => {
+				const configured = { ...(contextWindow && { contextWindow }), maxContextWindow: 2_000_000 };
+				const codexModel = {
+					...customProvider("openai-codex-responses", "https://chatgpt.com/backend-api", {
+						id: "gpt-6-astra",
+						...configured,
+					}),
+					auth: "none",
 				};
-				writeRawModelsJson({
-					"openai-codex":
-						source === "modelOverrides"
-							? { modelOverrides: { "gpt-6-astra": configuredWindow } }
-							: {
-									baseUrl: "https://chatgpt.com/backend-api",
-									api: "openai-codex-responses",
-									auth: "none",
-									models: [{ id: "gpt-6-astra", ...configuredWindow }],
-								},
-				});
-				const testSettings = Settings.isolated();
-				cfgExtendedContext.set(testSettings, true);
-				const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-				expect(registry.getError()).toBeUndefined();
-				const expectWindow = (contextWindow: number) => {
-					const model = registry.find("openai-codex", "gpt-6-astra");
-					expect(model?.contextWindow).toBe(contextWindow);
+				const testSettings = extendedSettings(true);
+				const providers = source === "modelOverrides" ? astraOverride(configured) : { "openai-codex": codexModel };
+				const registry = create(providers, { settings: testSettings });
+				const expectWindow = (window: number) => {
+					expect(registry.getError()).toBeUndefined();
+					const model = registry.find(...ASTRA);
+					expect(model?.contextWindow).toBe(window);
 					expect(model && resolveMaxContextWindow(model)).toBe(922_000);
 				};
 				expectWindow(922_000);
@@ -2973,983 +1788,475 @@ describe("ModelRegistry", () => {
 				for (const extendedContext of [false, true, false, true]) {
 					cfgExtendedContext.set(testSettings, extendedContext);
 					await registry.reapplyModelPolicies();
-					const expectedWindow = extendedContext ? 922_000 : standardWindow;
-					expectWindow(expectedWindow);
-
+					expectWindow(extendedContext ? 922_000 : standard);
 					await registry.refresh("offline");
-					expect(registry.getError()).toBeUndefined();
-					expectWindow(expectedWindow);
+					expectWindow(extendedContext ? 922_000 : standard);
 				}
 			},
 		);
 
 		test("clamps a cached Astra row already carrying the applied override", async () => {
-			writeRawModelsJson({
-				"openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 2_000_000 } } },
-			});
-			const testSettings = Settings.isolated({ extendedContext: true });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			const astra = registry.find("openai-codex", "gpt-6-astra");
+			const registry = create(astraOverride({ contextWindow: 2_000_000 }), { settings: extendedSettings(true) });
+			const astra = registry.find(...ASTRA);
 			if (!astra) throw new Error("Expected bundled Astra model");
-			// Wire-value row, as discovery persists it; the cache loader
-			// applies the models.yml override before composition sees it, so
-			// the clamp must hold on every override pass, not just the last.
+			// Wire-value row, as discovery persists it; the cache loader applies the
+			// override before composition, so the clamp must hold on every pass.
 			writeModelCache(
 				"openai-codex",
 				Date.now(),
 				[{ ...astra, contextWindow: 272_000, maxContextWindow: 872_000 }],
 				true,
 				"",
-				path.join(tempDir, "models.db"),
+				cacheDb,
 			);
 			await registry.reapplyModelPolicies();
-			expect(registry.find("openai-codex", "gpt-6-astra")?.contextWindow).toBe(922_000);
+			expect(registry.find(...ASTRA)?.contextWindow).toBe(922_000);
 		});
 
 		test("off caps billable premium models without shrinking subscription estimates", async () => {
 			await Settings.init({ inMemory: true, overrides: { extendedContext: false } });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const registry = create();
 
 			// GPT-5.6 bills 2x input above 272K on both the API and Codex.
 			expect(registry.find("openai", "gpt-5.6-sol")?.contextWindow).toBe(272_000);
 			expect(registry.find("openai-codex", "gpt-5.6-sol")?.contextWindow).toBe(272_000);
 			// Standard-priced 1M models (no long-context tier) keep their window.
 			expect(registry.find("anthropic", "claude-opus-4-8")?.contextWindow).toBe(1_000_000);
-			// SuperGrok carries public xAI tiers (200K threshold) for stats estimates,
-			// not billing, so it keeps its full 1M window.
+			// SuperGrok carries public xAI tiers for stats estimates, not billing.
 			expect(registry.find("xai-oauth", "grok-4.20-0309-reasoning")?.contextWindow).toBe(1_000_000);
 		});
 
 		test("reapplyModelPolicies re-clamps and restores premium windows on toggle", async () => {
 			await Settings.init({ inMemory: true });
 			cfgExtendedContext.set(settings, true);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(1_050_000);
-
-			cfgExtendedContext.set(settings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(272_000);
-
-			cfgExtendedContext.set(settings, true);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(1_050_000);
+			const registry = create();
+			await expectWindows(registry, settings, "openai", "gpt-5.6-terra", [1_050_000, 272_000, 1_050_000]);
 			expect(registry.find("openai-codex", "gpt-5.6-terra")?.contextWindow).toBe(1_000_000);
 		});
 
 		test("a compaction point past the standard window opts only that model into its extended window", async () => {
 			await Settings.init({ inMemory: true, overrides: { extendedContext: false } });
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(272_000);
-			expect(registry.contextWindowTiers({ provider: "openai", id: "gpt-5.6-terra" })).toEqual({
-				standard: 272_000,
-				extended: 1_050_000,
-			});
+			const registry = create();
+			const windowOf = (provider: string, id: string) => registry.find(provider, id)?.contextWindow;
+			expect(windowOf("openai", "gpt-5.6-terra")).toBe(272_000);
+			const tiers = registry.contextWindowTiers({ provider: "openai", id: "gpt-5.6-terra" });
+			expect(tiers).toEqual({ standard: 272_000, extended: 1_050_000 });
 
 			cfgCompactionModelThresholds.set(settings, { "openai/gpt-5.6-terra": 400_000 });
 			await registry.reapplyModelPolicies();
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(1_050_000);
-			expect(registry.find("openai", "gpt-5.6-sol")?.contextWindow).toBe(272_000);
-			expect(registry.find("openai-codex", "gpt-5.6-terra")?.contextWindow).toBe(272_000);
+			expect(windowOf("openai", "gpt-5.6-terra")).toBe(1_050_000);
+			expect(windowOf("openai", "gpt-5.6-sol")).toBe(272_000);
+			expect(windowOf("openai-codex", "gpt-5.6-terra")).toBe(272_000);
 
 			// A point inside the standard window, or a percentage, leaves the cap in place.
 			cfgCompactionModelThresholds.set(settings, { "openai/gpt-5.6-terra": "90%" });
 			await registry.reapplyModelPolicies();
-			expect(registry.find("openai", "gpt-5.6-terra")?.contextWindow).toBe(272_000);
+			expect(windowOf("openai", "gpt-5.6-terra")).toBe(272_000);
 		});
 	});
-	describe("bundled Anthropic catalog availability", () => {
-		let anthropicAuth: AuthStorage;
-		let registry: ModelRegistry;
-		beforeAll(async () => {
-			anthropicAuth = await AuthStorage.create(":memory:");
-			await anthropicAuth.credentials.set("anthropic", [{ type: "api_key", key: "sk-ant-api-test" }]);
-			registry = new ModelRegistry(anthropicAuth, sharedConfigPath({ providers: {} }));
+
+	describe("provider-wide request settings", () => {
+		const GUARDRAIL = {
+			guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
+			guardrailVersion: "1",
+			guardrailTrace: "enabled",
+			requestMetadata: { team: "growth", environment: "prod" },
+		};
+		const BEDROCK = "https://bedrock-runtime.us-east-1.amazonaws.com";
+		const strictToolsOff = (compat: unknown) =>
+			(compat as { disableStrictTools?: boolean } | undefined)?.disableStrictTools;
+
+		test("disableStrictTools merges into compat for custom and override-only providers", () => {
+			const custom = customProvider("anthropic-messages", `${BEDROCK}/anthropic`, "claude-sonnet-4-20250514");
+			const registry = create({
+				"bedrock-anthropic": { ...custom, disableStrictTools: true },
+				anthropic: { disableStrictTools: true },
+			});
+			expect(strictToolsOff(registry.find("bedrock-anthropic", "claude-sonnet-4-20250514")?.compat)).toBe(true);
+			const builtins = providerModels(registry, "anthropic");
+			expect(builtins.length).toBeGreaterThan(0);
+			for (const model of builtins) expect(strictToolsOff(model.compat)).toBe(true);
+		});
+
+		test("guardrails, transport and headers apply to built-in, custom and synthesized ARN Bedrock models", async () => {
+			const registry = create({
+				"amazon-bedrock": { ...GUARDRAIL, transport: "pi-native", headers: { "X-Custom-Header": "custom-value" } },
+				"custom-bedrock": {
+					...customProvider("bedrock-converse-stream", BEDROCK, "custom-bedrock-model"),
+					...GUARDRAIL,
+				},
+			});
+			const builtins = providerModels(registry, "amazon-bedrock");
+			expect(builtins.length).toBeGreaterThan(0);
+			for (const model of builtins) expect(model).toMatchObject(GUARDRAIL);
+			expect(registry.find("custom-bedrock", "custom-bedrock-model")).toMatchObject(GUARDRAIL);
+
+			const { requestMetadata: _, ...arnGuardrail } = GUARDRAIL;
+			const arnModel = registry.find("amazon-bedrock", PROFILE_ARN);
+			expect(arnModel).toMatchObject({
+				id: PROFILE_ARN,
+				api: "bedrock-converse-stream",
+				transport: "pi-native",
+				...arnGuardrail,
+			});
+			const arnHeaders = arnModel && (await registry.resolveModelHeaders(arnModel));
+			expect(arnHeaders).toEqual({ "X-Custom-Header": "custom-value" });
+		});
+
+		test("without overrides, built-in and synthesized ARN models carry no strict-tool or guardrail settings", () => {
+			const registry = create();
+			const anthropic = providerModels(registry, "anthropic");
+			expect(anthropic.length).toBeGreaterThan(0);
+			for (const model of anthropic) expect(strictToolsOff(model.compatConfig)).toBeUndefined();
+			const arnModel = registry.find("amazon-bedrock", PROFILE_ARN);
+			expect(arnModel).toMatchObject({
+				provider: "amazon-bedrock",
+				id: PROFILE_ARN,
+				api: "bedrock-converse-stream",
+				reasoning: false,
+			});
+			expect(arnModel?.thinking).toBeUndefined();
+			const bedrock = providerModels(registry, "amazon-bedrock");
+			expect(bedrock.length).toBeGreaterThan(0);
+			for (const model of [...bedrock, arnModel]) {
+				for (const field in GUARDRAIL) expect(model?.[field as keyof typeof GUARDRAIL]).toBeUndefined();
+			}
+		});
+
+		test("anthropic-messages providers default to OAuth unless auth: apiKey opts out", async () => {
+			const proxy = (api: string, auth?: string) => ({
+				...customProvider(api, "https://proxy.example.com", "claude-sonnet-4-5"),
+				...(auth && { auth }),
+			});
+			const registry = create({
+				explicit: proxy("anthropic-messages", "oauth"),
+				implicit: proxy("anthropic-messages"),
+				"api-key": proxy("anthropic-messages", "apiKey"),
+				openai: proxy("openai-completions"),
+			});
 			await registry.refresh("offline");
-		});
-		afterAll(() => anthropicAuth.close());
-
-		test("includes native Opus 4.7 in available models when Anthropic auth exists", () => {
-			expect(
-				registry.getAvailable().some(model => model.provider === "anthropic" && model.id === "claude-opus-4-7"),
-			).toBe(true);
-		});
-	});
-	describe("disableStrictTools", () => {
-		let bedrockCustom: ModelRegistry;
-		let anthropicOverride: ModelRegistry;
-		beforeAll(() => {
-			bedrockCustom = readonlyRegistry({
-				providers: {
-					"bedrock-anthropic": {
-						baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
-						apiKey: "TEST_KEY",
-						api: "anthropic-messages",
-						disableStrictTools: true,
-						models: [
-							{
-								id: "claude-sonnet-4-20250514",
-								name: "Claude Sonnet 4",
-								reasoning: false,
-								input: ["text", "image"],
-								cost: { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 },
-								contextWindow: 200000,
-								maxTokens: 16384,
-							},
-						],
-					},
-				},
-			});
-			anthropicOverride = readonlyRegistry({ providers: { anthropic: { disableStrictTools: true } } });
-		});
-
-		test("custom provider with models gets disableStrictTools merged into compat", () => {
-			const model = bedrockCustom.find("bedrock-anthropic", "claude-sonnet-4-20250514");
-			expect(model).toBeDefined();
-			expect((model?.compat as { disableStrictTools?: boolean } | undefined)?.disableStrictTools).toBe(true);
-		});
-
-		test("disableStrictTools on override-only provider applies to built-in models", () => {
-			const models = getModelsForProvider(anthropicOverride, "anthropic");
-			expect(models.length).toBeGreaterThan(0);
-			for (const model of models) {
-				expect((model.compat as { disableStrictTools?: boolean } | undefined)?.disableStrictTools).toBe(true);
-			}
-		});
-
-		test("disableStrictTools is absent on built-in models without override", () => {
-			const models = getModelsForProvider(sharedBuiltin, "anthropic");
-			expect(models.length).toBeGreaterThan(0);
-			for (const model of models) {
-				expect(
-					(model.compatConfig as { disableStrictTools?: boolean } | undefined)?.disableStrictTools,
-				).toBeUndefined();
-			}
-		});
-	});
-
-	describe("amazon-bedrock guardrails", () => {
-		let guardrailOverride: ModelRegistry;
-		beforeAll(() => {
-			guardrailOverride = readonlyRegistry({
-				providers: {
-					"amazon-bedrock": {
-						guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
-						guardrailVersion: "1",
-						guardrailTrace: "enabled",
-						requestMetadata: { team: "growth", environment: "prod" },
-					},
-					"custom-bedrock": {
-						baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-						apiKey: "TEST_KEY",
-						api: "bedrock-converse-stream",
-						guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
-						guardrailVersion: "1",
-						guardrailTrace: "enabled",
-						requestMetadata: { team: "growth", environment: "prod" },
-						models: [
-							{
-								id: "custom-bedrock-model",
-								name: "Custom Bedrock Model",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 128000,
-								maxTokens: 4096,
-							},
-						],
-					},
-				},
-			});
-		});
-
-		test("guardrail provider config applies to built-in bedrock models", () => {
-			const models = getModelsForProvider(guardrailOverride, "amazon-bedrock");
-			expect(models.length).toBeGreaterThan(0);
-			for (const model of models) {
-				expect(model.guardrailIdentifier).toBe("arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234");
-				expect(model.guardrailVersion).toBe("1");
-				expect(model.guardrailTrace).toBe("enabled");
-				expect(model.requestMetadata).toEqual({ team: "growth", environment: "prod" });
-			}
-		});
-
-		test("guardrail provider config applies to a non-bundled Bedrock model", () => {
-			const model = guardrailOverride.find("custom-bedrock", "custom-bedrock-model");
-			expect(model).toBeDefined();
-			expect(model?.guardrailIdentifier).toBe("arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234");
-			expect(model?.guardrailVersion).toBe("1");
-			expect(model?.guardrailTrace).toBe("enabled");
-			expect(model?.requestMetadata).toEqual({ team: "growth", environment: "prod" });
-		});
-
-		test("guardrail fields are absent on built-in bedrock models without override", () => {
-			const models = getModelsForProvider(sharedBuiltin, "amazon-bedrock");
-			expect(models.length).toBeGreaterThan(0);
-			for (const model of models) {
-				expect(model.guardrailIdentifier).toBeUndefined();
-				expect(model.guardrailVersion).toBeUndefined();
-				expect(model.guardrailTrace).toBeUndefined();
-				expect(model.requestMetadata).toBeUndefined();
-			}
-		});
-
-		test("guardrail provider config applies to a synthesized inference-profile ARN model", () => {
-			const profileArn = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/company-opus-48";
-			const model = guardrailOverride.find("amazon-bedrock", profileArn);
-			expect(model).toBeDefined();
-			expect(model?.id).toBe(profileArn);
-			expect(model?.api).toBe("bedrock-converse-stream");
-			expect(model?.guardrailIdentifier).toBe("arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234");
-			expect(model?.guardrailVersion).toBe("1");
-			expect(model?.guardrailTrace).toBe("enabled");
-		});
-
-		test("guardrail fields are absent on a synthesized ARN model without override", () => {
-			const profileArn = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/company-opus-48";
-			const model = sharedBuiltin.find("amazon-bedrock", profileArn);
-			expect(model).toBeDefined();
-			expect(model?.guardrailIdentifier).toBeUndefined();
-			expect(model?.guardrailVersion).toBeUndefined();
-			expect(model?.guardrailTrace).toBeUndefined();
-		});
-
-		test("transport and header overrides apply to a synthesized ARN model", async () => {
-			const transportOverride = readonlyRegistry({
-				providers: {
-					"amazon-bedrock": {
-						transport: "pi-native",
-						headers: { "X-Custom-Header": "custom-value" },
-						guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
-					},
-				},
-			});
-			const profileArn = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/company-opus-48";
-			const model = transportOverride.find("amazon-bedrock", profileArn);
-			expect(model).toBeDefined();
-			expect(model?.transport).toBe("pi-native");
-			expect(model && (await transportOverride.resolveModelHeaders(model))).toEqual({
-				"X-Custom-Header": "custom-value",
-			});
-			expect(model?.guardrailIdentifier).toBe("arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234");
-		});
-	});
-
-	describe("provider auth: oauth", () => {
-		// isOAuth is baked onto each model at construction/refresh, so building the
-		// fixtures (and their offline refresh) in beforeAll on one dedicated auth
-		// keeps every assertion read-only.
-		let oauthAuth: AuthStorage;
-		let explicitOAuth: ModelRegistry;
-		let defaultOAuth: ModelRegistry;
-		let apiKeyOptOut: ModelRegistry;
-		let nonAnthropic: ModelRegistry;
-		const proxyAnthropicModels = [
-			{
-				id: "claude-sonnet-4-5",
-				name: "Claude Sonnet 4.5",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 200000,
-				maxTokens: 8000,
-			},
-		];
-		beforeAll(async () => {
-			oauthAuth = await AuthStorage.create(":memory:");
-			oauthAuth.keys.setRuntime("proxy-anthropic", "literal-key");
-			oauthAuth.keys.setRuntime("proxy-openai", "literal-key");
-			const build = async (config: Record<string, unknown>) => {
-				const registry = new ModelRegistry(oauthAuth, sharedConfigPath(config));
-				await registry.refresh("offline");
-				return registry;
+			const isOAuth = (provider: string) => {
+				const model = registry.find(provider, "claude-sonnet-4-5");
+				if (!model) throw new Error(`Expected ${provider} model`);
+				return model.isOAuth;
 			};
-			explicitOAuth = await build({
-				providers: {
-					"proxy-anthropic": {
-						baseUrl: "https://proxy.example.com",
-						apiKey: "literal-key",
-						api: "anthropic-messages",
-						auth: "oauth",
-						models: proxyAnthropicModels,
-					},
-				},
-			});
-			defaultOAuth = await build({
-				providers: {
-					"proxy-anthropic": {
-						baseUrl: "https://proxy.example.com",
-						apiKey: "literal-key",
-						api: "anthropic-messages",
-						models: proxyAnthropicModels,
-					},
-				},
-			});
-			apiKeyOptOut = await build({
-				providers: {
-					"proxy-anthropic": {
-						baseUrl: "https://proxy.example.com",
-						apiKey: "literal-key",
-						api: "anthropic-messages",
-						auth: "apiKey",
-						models: proxyAnthropicModels,
-					},
-				},
-			});
-			nonAnthropic = await build({
-				providers: {
-					"proxy-openai": {
-						baseUrl: "https://proxy.example.com/v1",
-						apiKey: "literal-key",
-						api: "openai-completions",
-						models: [
-							{
-								id: "gpt-5",
-								name: "GPT-5",
-								reasoning: true,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 200000,
-								maxTokens: 8000,
-							},
-						],
-					},
-				},
-			});
-		});
-		afterAll(() => oauthAuth.close());
-
-		test("models from a provider with auth: oauth are marked isOAuth=true", () => {
-			const model = explicitOAuth.find("proxy-anthropic", "claude-sonnet-4-5");
-			expect(model).toBeDefined();
-			expect(model?.isOAuth).toBe(true);
-		});
-
-		test("anthropic-messages providers default to isOAuth=true even without explicit auth", () => {
-			const model = defaultOAuth.find("proxy-anthropic", "claude-sonnet-4-5");
-			expect(model).toBeDefined();
-			expect(model?.isOAuth).toBe(true);
-		});
-
-		test("auth: apiKey opts out of the anthropic-messages default", () => {
-			const model = apiKeyOptOut.find("proxy-anthropic", "claude-sonnet-4-5");
-			expect(model).toBeDefined();
-			expect(model?.isOAuth).toBeUndefined();
-		});
-
-		test("non-anthropic apis do not get the OAuth default", () => {
-			const model = nonAnthropic.find("proxy-openai", "gpt-5");
-			expect(model).toBeDefined();
-			expect(model?.isOAuth).toBeUndefined();
+			expect(["explicit", "implicit", "api-key", "openai"].map(isOAuth)).toEqual([true, true, undefined, undefined]);
 		});
 	});
 
 	describe("cached discovery on startup", () => {
-		let legacySentinels: ModelRegistry;
-		let standardCache: ModelRegistry;
-		let vertexAuthoritative: ModelRegistry;
-		let syntheticCacheLoad: ModelRegistry;
-		let cachedDiscoverableRemoteCompaction: ModelRegistry;
-		let vertexNonAuthoritative: ModelRegistry;
-		let vertexStale: ModelRegistry;
-		let litellmStaleNamespaceCache: ModelRegistry;
-		let sharedCatalogCache: ModelRegistry;
-		let staticOnlySharedCatalogCache: ModelRegistry;
-		let litellmCurrentNamespaceCache: ModelRegistry;
-		let openaiModelsListStaleNamespaceCache: ModelRegistry;
 		const vertexProjectModel = () =>
-			buildModel({
-				id: "zai-org/glm-4.7-maas",
-				name: "GLM-4.7",
-				api: "openai-completions",
-				provider: "google-vertex",
-				baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/endpoints/openapi",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			row(
+				"google-vertex",
+				"zai-org/glm-4.7-maas",
+				"openai-completions",
+				"https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/endpoints/openapi",
+				{ reasoning: true, contextWindow: 222_222, maxTokens: 8_888 },
+			);
+
+		test("legacy cached discovery sentinels are ignored after nullable limit cutover", () => {
+			// Legacy v5 row with retired sentinel limits; the schema bump must ignore
+			// it rather than treat 222222/8888 as real limits.
+			const legacy = row("openai", "gpt-4o", "openai-completions", PROXY, {
 				contextWindow: 222_222,
 				maxTokens: 8_888,
 			});
-		beforeAll(() => {
-			sharedCatalogCache = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath => {
-						const bundledModels = getBundledModels("zai");
-						const bundledModel = bundledModels[0];
-						if (!bundledModel) throw new Error("ZAI bundled catalog is empty");
-						writeModelCache(
-							"zai",
-							Date.now(),
-							[
-								{
-									...bundledModel,
-									name: "Stale cached name",
-									contextWindow: bundledModel.contextWindow === 1 ? 2 : 1,
-									maxTokens: bundledModel.maxTokens === 1 ? 2 : 1,
-								},
-								...bundledModels.slice(1),
-								buildModel({
-									id: "glm-experimental-probe",
-									name: "GLM Experimental Probe",
-									api: "anthropic-messages",
-									provider: "zai",
-									baseUrl: "https://api.z.ai/api/anthropic",
-									reasoning: true,
-									input: ["text", "image"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 1_000_000,
-									maxTokens: 131_072,
-								}),
-							],
-							true,
-							"merge-v3:stale-bundle",
-							dbPath,
-						);
-					},
-				},
-			);
-			staticOnlySharedCatalogCache = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath => {
-						for (const [providerId, policy] of [
-							["zai", { additive: true }],
-							["anthropic", { authoritative: true, additive: true }],
-						] as const) {
-							const bundledModels = getBundledModels(providerId);
-							writeModelCache(
-								providerId,
-								Date.now(),
-								bundledModels,
-								false,
-								fingerprintStaticModels(bundledModels, policy),
-								dbPath,
-							);
-						}
-					},
-				},
-			);
-			legacySentinels = readonlyRegistry(
-				{
-					providers: {
-						openai: {
-							baseUrl: "https://my-proxy.example.com/v1",
-							apiKey: "TEST_KEY",
-							api: "openai-completions",
-							discovery: { type: "openai-models-list" },
-							models: [],
-						},
-					},
-				},
-				{
-					seedCache: dbPath => {
-						// Legacy v5 cache row with retired sentinel limits; the schema bump
-						// must ignore it rather than treat 222222/8888 as real limits.
-						writeModelCache<"openai-completions">(
-							"openai",
-							Date.now(),
-							[
-								buildModel({
-									id: "gpt-4o",
-									name: "GPT-4o",
-									api: "openai-completions",
-									provider: "openai",
-									baseUrl: "https://my-proxy.example.com/v1",
-									reasoning: false,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 222_222,
-									maxTokens: 8_888,
-								}),
-							],
-							true,
-							"",
-							dbPath,
-						);
-						const db = new Database(dbPath);
-						try {
-							db.run("UPDATE model_cache SET version = 5 WHERE provider_id = ?", ["openai"]);
-						} finally {
-							db.close();
-						}
-					},
-				},
-			);
-			standardCache = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath => {
-						writeModelCache(
-							"ollama-cloud",
-							Date.now(),
-							[
-								buildModel({
-									id: "deepseek-v4-pro",
-									name: "DeepSeek V4 Pro",
-									api: "ollama-chat",
-									provider: "ollama-cloud",
-									baseUrl: "https://ollama.com",
-									reasoning: true,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 1_000_000,
-									maxTokens: 384_000,
-								}),
-								buildModel({
-									id: "future-cloud-only:999b",
-									name: "Future Cloud Only 999B",
-									api: "ollama-chat",
-									provider: "ollama-cloud",
-									baseUrl: "https://ollama.com",
-									reasoning: true,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 128_000,
-									maxTokens: 64_000,
-								}),
-							],
-							true,
-							fingerprintStaticModels(getBundledModels("ollama-cloud"), { additive: true }),
-							dbPath,
-						);
-					},
-				},
-			);
-			vertexAuthoritative = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath =>
-						writeModelCache("google-vertex", Date.now(), [vertexProjectModel()], true, "", dbPath),
-				},
-			);
-			syntheticCacheLoad = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath =>
-						writeModelCache(
-							"synthetic",
-							Date.now(),
-							[
-								buildModel({
-									id: "hf:zai-org/GLM-5.1",
-									name: "GLM 5.1",
-									api: "openai-completions",
-									provider: "synthetic",
-									baseUrl: "https://api.synthetic.new/openai/v1",
-									reasoning: true,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 128_000,
-									maxTokens: 8_192,
-								}),
-							],
-							true,
-							"authoritative:test",
-							dbPath,
-						),
-				},
-			);
-			vertexNonAuthoritative = readonlyRegistry(
-				{ providers: {} },
-				{
-					seedCache: dbPath =>
-						writeModelCache("google-vertex", Date.now(), [vertexProjectModel()], false, "", dbPath),
-				},
-			);
-			vertexStale = readonlyRegistry(
-				{ providers: {} },
-				{
-					// 25h old > 24h TTL → cache.fresh === false even though authoritative === true.
-					seedCache: dbPath =>
-						writeModelCache(
-							"google-vertex",
-							Date.now() - 25 * 60 * 60 * 1000,
-							[vertexProjectModel()],
-							true,
-							"",
-							dbPath,
-						),
-				},
-			);
-			cachedDiscoverableRemoteCompaction = readonlyRegistry(
-				{
-					providers: {
-						"cached-compact-proxy": {
-							baseUrl: "https://compact-proxy.example.com/v1",
-							apiKey: "TEST_KEY",
-							api: "openai-responses",
-							discovery: { type: "openai-models-list" },
-							remoteCompaction: {
-								enabled: true,
-								api: "openai-responses",
-								endpoint: "https://compact-proxy.example.com/v1/responses/provider-compact",
-								model: "provider-compact",
-							},
-							models: [],
-						},
-					},
-				},
-				{
-					seedCache: dbPath =>
-						writeModelCache(
-							"cached-compact-proxy:openai-models-list-context-v6",
-							Date.now(),
-							[
-								buildModel({
-									id: "cached-compact-model",
-									name: "Cached Compact Model",
-									api: "openai-responses",
-									provider: "cached-compact-proxy",
-									baseUrl: "https://compact-proxy.example.com/v1",
-									reasoning: true,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 128_000,
-									maxTokens: 16_384,
-								}),
-							],
-							true,
-							"",
-							dbPath,
-						),
-				},
-			);
-			const litellmProxyConfig = () => ({
-				providers: {
-					"litellm-proxy": {
-						baseUrl: "http://litellm-proxy.example:4000/v1",
-						apiKey: "TEST_KEY",
-						api: "openai-completions",
-						discovery: { type: "litellm" },
-						models: [],
-					},
-				},
-			});
-			const litellmCachedModel = (name: string) =>
-				buildModel({
-					id: "minimax/minimax-m3",
-					name,
-					api: "openai-responses",
-					provider: "litellm-proxy",
-					baseUrl: "http://litellm-proxy.example:4000/v1",
-					reasoning: true,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 128_000,
-					maxTokens: 16_384,
-				});
-			litellmStaleNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
-				// Rows from rich-v6 may contain only the first /v2/model/info page;
-				// decisions-mode routing was already corrected in that namespace.
-				seedCache: dbPath =>
-					writeModelCache(
-						"litellm-proxy:litellm-rich-v6",
-						Date.now(),
-						[litellmCachedModel("MiniMax-M3 (3x usage)")],
-						true,
-						"",
-						dbPath,
-					),
-			});
-			litellmCurrentNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
-				seedCache: dbPath =>
-					writeModelCache(
-						"litellm-proxy:litellm-rich-v7",
-						Date.now(),
-						[litellmCachedModel("MiniMax-M3")],
-						true,
-						"",
-						dbPath,
-					),
-			});
-			openaiModelsListStaleNamespaceCache = readonlyRegistry(
-				{
-					providers: {
-						"stale-openai-proxy": {
-							baseUrl: "https://stale-proxy.example.com/v1",
-							apiKey: "TEST_KEY",
-							api: "openai-completions",
-							discovery: { type: "openai-models-list" },
-							models: [],
-						},
-					},
-				},
-				{
-					// Row under the retired pre-`top_provider` namespace; the context-v4
-					// bump must orphan it instead of serving the stale output limit.
-					seedCache: dbPath =>
-						writeModelCache(
-							"stale-openai-proxy:openai-models-list-context-v3",
-							Date.now(),
-							[
-								buildModel({
-									id: "stale-vlm",
-									name: "Stale VLM",
-									api: "openai-completions",
-									provider: "stale-openai-proxy",
-									baseUrl: "https://stale-proxy.example.com/v1",
-									reasoning: false,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 128_000,
-									maxTokens: 65_536,
-								}),
-							],
-							true,
-							"",
-							dbPath,
-						),
-				},
-			);
-		});
-
-		test("legacy cached discovery sentinels are ignored after nullable limit cutover", () => {
-			const model = legacySentinels.find("openai", "gpt-4o");
-			expect(model).toBeDefined();
-			// The bundled gpt-4o has correct limits, not the retired sentinels.
-			expect(model!.contextWindow).not.toBe(222_222);
-			expect(model!.contextWindow).toBeGreaterThan(100_000);
-			expect(model!.maxTokens).not.toBe(8_888);
-			expect(model!.maxTokens).toBeGreaterThan(10_000);
+			writeModelCache("openai", Date.now(), [legacy], true, "", cacheDb);
+			const db = new Database(cacheDb);
+			try {
+				db.run("UPDATE model_cache SET version = 5 WHERE provider_id = ?", ["openai"]);
+			} finally {
+				db.close();
+			}
+			const model = create({ openai: discoveryProvider("openai-models-list", PROXY) }).find("openai", "gpt-4o");
+			expect(model?.contextWindow).not.toBe(222_222);
+			expect(model?.contextWindow).toBeGreaterThan(100_000);
+			expect(model?.maxTokens).not.toBe(8_888);
+			expect(model?.maxTokens).toBeGreaterThan(10_000);
 		});
 
 		test("loads cached standard provider discovery models on startup", () => {
-			const model = standardCache.find("ollama-cloud", "deepseek-v4-pro");
-			expect(model?.maxTokens).toBe(384_000);
-			expect(model?.omitMaxOutputTokens).toBe(true);
-			const cacheOnlyModel = standardCache.find("ollama-cloud", "future-cloud-only:999b");
-			expect(cacheOnlyModel).toBeDefined();
-			expect(cacheOnlyModel?.maxTokens).toBe(64_000);
-			expect(cacheOnlyModel?.omitMaxOutputTokens).toBe(true);
+			const ollamaRow = (id: string, contextWindow: number, maxTokens: number) =>
+				row("ollama-cloud", id, "ollama-chat", "https://ollama.com", { reasoning: true, contextWindow, maxTokens });
+			const rows = [
+				ollamaRow("deepseek-v4-pro", 1_000_000, 384_000),
+				ollamaRow("future-cloud-only:999b", 128_000, 64_000),
+			];
+			const fingerprint = fingerprintStaticModels(getBundledModels("ollama-cloud"), { additive: true });
+			writeModelCache("ollama-cloud", Date.now(), rows, true, fingerprint, cacheDb);
+			const registry = create();
+			const expected = { omitMaxOutputTokens: true };
+			expect(registry.find("ollama-cloud", "deepseek-v4-pro")).toMatchObject({ ...expected, maxTokens: 384_000 });
+			expect(registry.find("ollama-cloud", "future-cloud-only:999b")).toMatchObject({
+				...expected,
+				maxTokens: 64_000,
+			});
 		});
 
 		test("applies provider remoteCompaction to cached configured discovery models", () => {
-			expect(
-				cachedDiscoverableRemoteCompaction.find("cached-compact-proxy", "cached-compact-model")?.remoteCompaction,
-			).toEqual({
+			const base = "https://compact-proxy.example.com/v1";
+			const remoteCompaction = {
 				enabled: true,
 				api: "openai-responses",
-				endpoint: "https://compact-proxy.example.com/v1/responses/provider-compact",
+				endpoint: `${base}/responses/provider-compact`,
 				model: "provider-compact",
-			});
-		});
-
-		test("ignores litellm discovery rows cached under the retired rich-v6 namespace", () => {
-			expect(litellmStaleNamespaceCache.find("litellm-proxy", "minimax/minimax-m3")).toBeUndefined();
-			expect(getModelsForProvider(litellmStaleNamespaceCache, "litellm-proxy")).toHaveLength(0);
-		});
-
-		test("restores LiteLLM backend session policy from rich-v7 alias rows without changing their API", () => {
-			const model = litellmCurrentNamespaceCache.find("litellm-proxy", "minimax/minimax-m3");
-			expect(model?.name).toBe("MiniMax-M3");
-			expect(model?.provider).toBe("litellm-proxy");
-			if (!model) throw new Error("Missing cached LiteLLM model");
-			expect(model.api).toBe("openai-responses");
-			expect(model.providerType).toBe("litellm");
-			if (model.api !== "openai-responses") throw new Error("Expected cached Responses API");
-			expect(
-				resolveOpenAIRequestSetup(model as Model<"openai-responses">, {
-					apiKey: "test",
-					messages: [],
-					sessionId: "cached-alias-session",
-				}).requestHeaders["x-litellm-session-id"],
-			).toBe("cached-alias-session");
-		});
-
-		test("ignores openai-models-list rows cached under the retired context-v3 namespace", () => {
-			// PR #15652 reads `top_provider.max_completion_tokens`; warm v3 rows
-			// kept the bundled reference's larger output limit and must not load.
-			expect(openaiModelsListStaleNamespaceCache.find("stale-openai-proxy", "stale-vlm")).toBeUndefined();
-			expect(getModelsForProvider(openaiModelsListStaleNamespaceCache, "stale-openai-proxy")).toHaveLength(0);
-		});
-
-		test("replaces bundled google-vertex models with authoritative Vertex project discovery", () => {
-			const vertexModels = getModelsForProvider(vertexAuthoritative, "google-vertex");
-			expect(vertexModels.map(model => model.id)).toEqual(["zai-org/glm-4.7-maas"]);
-			expect(vertexAuthoritative.find("google-vertex", "gemini-1.5-pro")).toBeUndefined();
-		});
-
-		test("does not offer bundled Antigravity chat ids absent from a fresh account roster after restart", () => {
-			const served = getBundledModels("google-antigravity").find(model => model.id === "claude-sonnet-4-6");
-			if (!served) throw new Error("Missing bundled Antigravity control model");
+			};
+			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
 			writeModelCache(
-				"google-antigravity",
+				"cached-compact-proxy:openai-models-list-context-v10",
 				Date.now(),
-				[served],
+				[cached],
 				true,
-				fingerprintStaticModels(getBundledModels("google-antigravity"), { authoritative: true }),
-				path.join(tempDir, "models.db"),
+				"",
+				cacheDb,
 			);
-			const restarted = new ModelRegistry(authStorage, modelsJsonPath);
-
-			expect(restarted.find("google-antigravity", "claude-sonnet-4-6")).toBeDefined();
-			expect(restarted.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
-			expect(restarted.find("google-antigravity", "gemini-3-pro-image")).toBeDefined();
+			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
+			const registry = create({ "cached-compact-proxy": provider });
+			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
 		});
 
-		test("does not re-add bundled synthetic models after authoritative cache load", () => {
-			const syntheticModels = getModelsForProvider(syntheticCacheLoad, "synthetic");
-			expect(syntheticModels.map(model => model.id)).toEqual(["hf:zai-org/GLM-5.1"]);
-			expect(syntheticCacheLoad.find("synthetic", "hf:moonshotai/Kimi-K2.5")).toBeUndefined();
+		test.each([
+			// rich-v6 rows may hold only the first /v2/model/info page.
+			["litellm rich-v6", "litellm-proxy", "litellm", "litellm-rich-v6", "minimax/minimax-m3"],
+			// PR #15652 reads `top_provider.max_completion_tokens`; v3 rows kept a larger output limit.
+			[
+				"openai-models-list context-v3",
+				"stale-openai-proxy",
+				"openai-models-list",
+				"openai-models-list-context-v3",
+				"stale-vlm",
+			],
+		])("ignores discovery rows cached under the retired %s namespace", (_name, provider, type, namespace, id) => {
+			const baseUrl = "https://stale-proxy.example.com/v1";
+			writeModelCache(
+				`${provider}:${namespace}`,
+				Date.now(),
+				[row(provider, id, "openai-completions", baseUrl)],
+				true,
+				"",
+				cacheDb,
+			);
+			const registry = create({ [provider]: discoveryProvider(type, baseUrl) });
+			expect(registry.find(provider, id)).toBeUndefined();
+			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("does not re-add bundled synthetic models after authoritative refresh", async () => {
-			authStorage.keys.setRuntime("synthetic", "synthetic-test-key");
-			const fetchMock = mockOpenAiCompatibleModels("https://api.synthetic.new/openai/v1/models", [
-				"hf:zai-org/GLM-5.1",
-			]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-			await registry.refresh("online");
-			const syntheticModels = getModelsForProvider(registry, "synthetic");
-
-			expect(syntheticModels.map(model => model.id)).toEqual(["hf:zai-org/GLM-5.1"]);
-			expect(registry.find("synthetic", "hf:moonshotai/Kimi-K2.5")).toBeUndefined();
+		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
+			const baseUrl = "http://litellm-proxy.example:4000/v1";
+			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
+			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
+			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
+			const model = registry.find("litellm-proxy", cached.id);
+			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });
+			if (model?.api !== "openai-responses") throw new Error("Expected cached Responses API");
+			const request = { apiKey: "test", messages: [], sessionId: "cached-alias-session" };
+			const setup = resolveOpenAIRequestSetup(model as Model<"openai-responses">, request);
+			expect(setup.requestHeaders["x-litellm-session-id"]).toBe("cached-alias-session");
 		});
 
-		test("does not re-add bundled Zhipu Coding Plan models after account discovery", async () => {
-			authStorage.keys.setRuntime("zhipu-coding-plan", "zhipu-test-key");
-			const fetchMock = mockOpenAiCompatibleModels("https://open.bigmodel.cn/api/coding/paas/v4/models", [
-				"glm-5.1",
-			]);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		test.each([
+			["google-vertex", vertexProjectModel, "", "gemini-1.5-pro"],
+			[
+				"synthetic",
+				() => row("synthetic", "hf:zai-org/GLM-5.1", "openai-completions", "https://api.synthetic.new/openai/v1"),
+				"authoritative:test",
+				"hf:moonshotai/Kimi-K2.5",
+			],
+		] as const)(
+			"an authoritative %s cache replaces the bundled models",
+			(provider, cachedRow, fingerprint, bundledId) => {
+				const cached = cachedRow();
+				writeModelCache(provider, Date.now(), [cached], true, fingerprint, cacheDb);
+				const registry = create();
+				expect(providerModels(registry, provider).map(model => model.id)).toEqual([cached.id]);
+				expect(registry.find(provider, bundledId)).toBeUndefined();
+			},
+		);
 
-			await registry.refreshProvider("zhipu-coding-plan", "online");
-			const zhipuModels = getModelsForProvider(registry, "zhipu-coding-plan");
+		test.each([
+			["synthetic", "https://api.synthetic.new/openai/v1/models", "hf:zai-org/GLM-5.1", "hf:moonshotai/Kimi-K2.5"],
+			["zhipu-coding-plan", "https://open.bigmodel.cn/api/coding/paas/v4/models", "glm-5.1", "glm-5.2"],
+		])(
+			"does not re-add bundled %s models after authoritative discovery",
+			async (provider, url, discoveredId, bundledId) => {
+				authStorage.keys.setRuntime(provider, `${provider}-test-key`);
+				const registry = create(undefined, { fetch: routes({ [url]: listing(discoveredId) }).fetch });
 
-			expect(zhipuModels.map(model => model.id)).toEqual(["glm-5.1"]);
-			expect(registry.find("zhipu-coding-plan", "glm-5.2")).toBeUndefined();
-		});
+				await registry.refreshProvider(provider, "online");
 
-		test("keeps bundled google-vertex fallback when cached project catalog is non-authoritative", () => {
-			const vertexModels = getModelsForProvider(vertexNonAuthoritative, "google-vertex");
-			expect(vertexModels.some(model => model.id === "zai-org/glm-4.7-maas")).toBe(true);
-			expect(vertexModels.some(model => model.id.startsWith("gemini-"))).toBe(true);
-		});
+				expect(providerModels(registry, provider).map(model => model.id)).toEqual([discoveredId]);
+				expect(registry.find(provider, bundledId)).toBeUndefined();
+			},
+		);
 
-		test("keeps bundled google-vertex fallback when cached project catalog is stale", () => {
-			const vertexModels = getModelsForProvider(vertexStale, "google-vertex");
-			expect(vertexModels.some(model => model.id === "zai-org/glm-4.7-maas")).toBe(true);
-			expect(vertexModels.some(model => model.id.startsWith("gemini-"))).toBe(true);
+		test.each([
+			["non-authoritative", 0, false],
+			// 25h old > 24h TTL → stale even though authoritative.
+			["stale", 25 * 60 * 60 * 1000, true],
+		])("keeps bundled google-vertex fallback when the cached project catalog is %s", (_name, age, authoritative) => {
+			writeModelCache("google-vertex", Date.now() - age, [vertexProjectModel()], authoritative, "", cacheDb);
+			const ids = providerModels(create(), "google-vertex").map(model => model.id);
+			expect(ids).toContain("zai-org/glm-4.7-maas");
+			expect(ids.some(id => id.startsWith("gemini-"))).toBe(true);
 		});
 
 		test("hydrates only shared-catalog additions from cache", () => {
-			const bundledModel = getBundledModels("zai")[0];
-			if (!bundledModel) throw new Error("ZAI bundled catalog is empty");
-			expect(sharedCatalogCache.find("zai", bundledModel.id)).toMatchObject({
-				name: bundledModel.name,
-				contextWindow: bundledModel.contextWindow,
-				maxTokens: bundledModel.maxTokens,
-			});
-			expect(sharedCatalogCache.find("zai", "glm-experimental-probe")).toMatchObject({
+			const [bundled, ...rest] = getBundledModels("zai");
+			if (!bundled) throw new Error("ZAI bundled catalog is empty");
+			const staleBundled = {
+				...bundled,
+				name: "Stale cached name",
+				contextWindow: bundled.contextWindow === 1 ? 2 : 1,
+				maxTokens: bundled.maxTokens === 1 ? 2 : 1,
+			};
+			const probe = row("zai", "glm-experimental-probe", "anthropic-messages", "https://api.z.ai/api/anthropic", {
+				reasoning: true,
+				input: ["text", "image"],
 				contextWindow: 1_000_000,
 				maxTokens: 131_072,
 			});
-			expect(sharedCatalogCache.getProviderDiscoveryState("zai")).toMatchObject({
-				provider: "zai",
-				status: "cached",
-				optional: false,
-				stale: false,
-				source: "cache",
-			});
+			writeModelCache("zai", Date.now(), [staleBundled, ...rest, probe], true, "merge-v3:stale-bundle", cacheDb);
+			const registry = create();
+			const { name, contextWindow, maxTokens } = bundled;
+			expect(registry.find("zai", bundled.id)).toMatchObject({ name, contextWindow, maxTokens });
+			expect(registry.find("zai", probe.id)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 131_072 });
+			const state = registry.getProviderDiscoveryState("zai");
+			expect(state).toMatchObject({ status: "cached", optional: false, stale: false, source: "cache" });
 		});
 
 		test("reports static-only shared-catalog startup caches as bundled", () => {
-			for (const providerId of ["zai", "anthropic"] as const) {
+			const policies = [
+				["zai", { additive: true }],
+				["anthropic", { authoritative: true, additive: true }],
+			] as const;
+			for (const [providerId, policy] of policies) {
+				const bundledModels = getBundledModels(providerId);
+				writeModelCache(
+					providerId,
+					Date.now(),
+					bundledModels,
+					false,
+					fingerprintStaticModels(bundledModels, policy),
+					cacheDb,
+				);
+			}
+			const registry = create();
+			for (const [providerId] of policies) {
 				const bundledModel = getBundledModels(providerId)[0];
 				if (!bundledModel) throw new Error(`${providerId} bundled catalog is empty`);
-				expect(staticOnlySharedCatalogCache.find(providerId, bundledModel.id)).toBeDefined();
-				const discovery = staticOnlySharedCatalogCache.getProviderDiscoveryState(providerId);
-				expect(discovery).toMatchObject({
-					provider: providerId,
-					status: "unavailable",
-					optional: false,
-					stale: true,
-					source: "bundled",
-				});
+				expect(registry.find(providerId, bundledModel.id)).toBeDefined();
+				const discovery = registry.getProviderDiscoveryState(providerId);
+				expect(discovery).toMatchObject({ status: "unavailable", optional: false, stale: true, source: "bundled" });
 				expect(discovery?.fetchedAt).toBeUndefined();
 			}
 		});
 	});
 
-	describe("effort-tier variant collapsing", () => {
-		let kiroTwins: ModelRegistry;
-		let antigravityOverride: ModelRegistry;
-		let suppressible: ModelRegistry;
-		beforeAll(() => {
-			kiroTwins = readonlyRegistry({
-				providers: {
-					newapi: providerConfig("https://newapi.example.com/v1", [
-						{ id: "[Kiro] claude-opus-4-7" },
-						{ id: "[Kiro] claude-opus-4-7-thinking" },
-					]),
+	describe("a models.yml entry that fails validation", () => {
+		const gateway = "https://gateway.example/v1";
+		const onVendorHost = (model: Model<Api>) => new URL(model.baseUrl).host !== new URL(gateway).host;
+		const listing: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			return Response.json({ data: [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-4-5" }] });
+		};
+		// Neither the provider nor these declared models name an api, so each model fails validation.
+		const withInvalidModels = () =>
+			customProvider(undefined, gateway, "claude-opus-5-5", { id: "claude-gateway-only", name: "Gateway Only" });
+
+		test("skips the invalid declared models alone; the provider keeps its gateway and key for every row", async () => {
+			// The reference roster comes from its own auth store and directory, so no key it
+			// installs can stand in for the key the registry under test must load.
+			const referenceDir = path.join(tempDir, "reference");
+			fs.mkdirSync(referenceDir);
+			const referencePath = path.join(referenceDir, "models.json");
+			const reference = { providers: { anthropic: customProvider(undefined, gateway) } };
+			fs.writeFileSync(referencePath, JSON.stringify(reference));
+			const referenceAuth = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
+			const expectedIds = providerModels(new ModelRegistry(referenceAuth, referencePath), "anthropic")
+				.map(model => model.id)
+				.sort();
+			referenceAuth.close();
+			expect(expectedIds.length).toBeGreaterThan(1);
+
+			const registry = create({ anthropic: withInvalidModels() }, { fetch: listing });
+			const expectRoster = async () => {
+				const rows = providerModels(registry, "anthropic");
+				expect(rows.map(model => model.id).sort()).toEqual(expectedIds);
+				for (const row of rows) {
+					expect(row.baseUrl).toBe(gateway);
+					expect(await registry.getApiKey(row)).toBe("TEST_KEY");
+				}
+				expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			};
+
+			await expectRoster();
+			await registry.refreshProvider("anthropic", "online");
+			await expectRoster();
+			const message = registry.getError()?.message;
+			expect(message).toContain('Provider anthropic, model claude-opus-5-5: no "api" specified.');
+			expect(message).toContain('Provider anthropic, model claude-gateway-only: no "api" specified.');
+		});
+
+		test("keeps a valid declared model next to an invalid one", () => {
+			const valid = { id: "claude-gateway-extra", name: "Gateway Extra", api: "anthropic-messages" };
+			const registry = create({ anthropic: customProvider(undefined, gateway, valid, "claude-gateway-only") });
+			expect(registry.find("anthropic", "claude-gateway-extra")?.baseUrl).toBe(gateway);
+			expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			for (const row of providerModels(registry, "anthropic")) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
+		});
+
+		test("skips a provider whose own fields are invalid; another provider keeps its redirect", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, gateway),
+				"broken-gateway": {
+					...customProvider(undefined, "https://broken.example/v1"),
+					discovery: { type: "openai-models-list" },
 				},
 			});
-			antigravityOverride = readonlyRegistry({
-				providers: {
-					"google-antigravity": { modelOverrides: { "gemini-3-pro-high": { contextWindow: 222_222 } } },
-				},
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain(
+				'Provider broken-gateway: "api" or "type" is required when discovery is enabled at provider level.',
+			);
+			expect(registry.getDiscoverableProviders()).not.toContain("broken-gateway");
+		});
+
+		test("never puts a key an extension registers after a file error on a vendor-host row", async () => {
+			const extensionKey = "EXTENSION_KEY";
+			const registry = create({ anthropic: withInvalidModels() });
+			registry.registerProvider("anthropic", {
+				api: "anthropic-messages",
+				baseUrl: gateway,
+				apiKey: extensionKey,
+				models: [
+					{
+						id: "claude-extension-1",
+						name: "Claude Extension 1",
+						input: ["text"],
+						cost: ZERO_COST,
+						contextWindow: 200_000,
+						maxTokens: 8_192,
+					},
+				],
 			});
-			// Dedicated instance: the suppression test mutates it via suppressSelector.
-			suppressible = readonlyRegistry({ providers: {} });
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.some(row => !onVendorHost(row))).toBe(true);
+			for (const row of rows) {
+				if (onVendorHost(row)) expect(await registry.getApiKey(row)).not.toBe(extensionKey);
+			}
 		});
 
-		test("collapses X/X-thinking twins from custom providers", () => {
-			const models = getModelsForProvider(kiroTwins, "newapi");
-			expect(models.map(m => m.id)).toEqual(["[Kiro] claude-opus-4-7"]);
-			// Effort routing to the consumed twin forces reasoning even though
-			// the config never marked it.
-			expect(models[0]?.reasoning).toBe(true);
-			expect(models[0]?.thinking?.effortRouting?.[Effort.High]).toBe("[Kiro] claude-opus-4-7-thinking");
-			expect(models[0]?.thinking?.effortRouting?.off).toBe("[Kiro] claude-opus-4-7");
-			// Saved selectors for the consumed twin resolve via the grammar alias.
-			expect(kiroTwins.find("newapi", "[Kiro] claude-opus-4-7-thinking")?.id).toBe("[Kiro] claude-opus-4-7");
-		});
-
-		test("modelOverrides keyed by retired variant ids re-key onto the collapsed model", () => {
-			const collapsed = antigravityOverride.find("google-antigravity", "gemini-3-pro");
-			expect(collapsed?.contextWindow).toBe(222_222);
-			// The retired selector resolves to the same collapsed model.
-			expect(antigravityOverride.find("google-antigravity", "gemini-3-pro-high")?.id).toBe("gemini-3-pro");
-		});
-
-		test("retired variant maximum override wins over a larger custom maximum", async () => {
-			writeRawModelsJson({
-				"google-antigravity": {
-					baseUrl: "https://example.com/v1",
-					api: "google-gemini-cli",
-					auth: "none",
-					models: [{ id: "gemini-3-pro", contextWindow: 128_000, maxContextWindow: 800_000 }],
-					modelOverrides: { "gemini-3-pro-high": { maxContextWindow: 512_000 } },
-				},
+		test("control: a provider at its own endpoint keeps it when a declared model is invalid", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, "https://api.anthropic.com", "claude-gateway-only"),
 			});
-			const testSettings = Settings.isolated();
-			cfgExtendedContext.set(testSettings, true);
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { settings: testSettings });
-			expect(registry.getError()).toBeUndefined();
-			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(512_000);
-			expect(registry.find("google-antigravity", "gemini-3-pro-high")).toMatchObject({
-				id: "gemini-3-pro",
-				contextWindow: 512_000,
-			});
-
-			cfgExtendedContext.set(testSettings, false);
-			await registry.reapplyModelPolicies();
-			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(128_000);
-
-			cfgExtendedContext.set(testSettings, true);
-			await registry.reapplyModelPolicies();
-			await registry.refresh("offline");
-			expect(registry.getError()).toBeUndefined();
-			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(512_000);
-			expect(registry.find("google-antigravity", "gemini-3-pro-high")?.contextWindow).toBe(512_000);
-		});
-
-		test("suppressed selectors keyed by retired variant ids bind to the collapsed id", () => {
-			suppressible.suppressSelector("google-antigravity/gemini-3-pro-high", Date.now() + 60_000);
-			expect(suppressible.isSelectorSuppressed("google-antigravity/gemini-3-pro")).toBe(true);
-			expect(suppressible.isSelectorSuppressed("google-antigravity/gemini-3-pro-low")).toBe(true);
-			expect(suppressible.isSelectorSuppressed("google-antigravity/gemini-2.5-pro")).toBe(false);
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(new URL(row.baseUrl).host).toBe("api.anthropic.com");
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
 		});
 	});
 });

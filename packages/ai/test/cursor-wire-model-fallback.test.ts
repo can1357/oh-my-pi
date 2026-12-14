@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
-import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -17,7 +17,7 @@ import {
 	TextDeltaUpdateSchema,
 	TurnEndedUpdateSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create, fromBinary, type InferMessage, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 const CONNECT_END_STREAM_FLAG = 0b00000010;
@@ -48,66 +48,31 @@ function frameConnectMessage(data: Uint8Array, flags = 0): Buffer {
 	return frame;
 }
 
-function textDeltaFrame(text: string): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "interactionUpdate",
-			value: create(InteractionUpdateSchema, {
-				message: {
-					case: "textDelta",
-					value: create(TextDeltaUpdateSchema, { text }),
-				},
-			}),
-		},
-	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
+function serverFrame(message: InferMessage<typeof AgentServerMessageSchema>["message"]): Buffer {
+	return frameConnectMessage(toBinary(AgentServerMessageSchema, create(AgentServerMessageSchema, { message })));
 }
 
-function turnEndedFrame(): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "interactionUpdate",
-			value: create(InteractionUpdateSchema, {
-				message: {
-					case: "turnEnded",
-					value: create(TurnEndedUpdateSchema, {}),
-				},
-			}),
-		},
-	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
+function interactionFrame(message: InferMessage<typeof InteractionUpdateSchema>["message"]): Buffer {
+	return serverFrame({ case: "interactionUpdate", value: create(InteractionUpdateSchema, { message }) });
 }
 
-function heartbeatFrame(): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "interactionUpdate",
-			value: create(InteractionUpdateSchema, {
-				message: {
-					case: "heartbeat",
-					value: create(HeartbeatUpdateSchema, {}),
-				},
-			}),
-		},
-	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
-}
+const textDeltaFrame = (text: string) =>
+	interactionFrame({ case: "textDelta", value: create(TextDeltaUpdateSchema, { text }) });
+const turnEndedFrame = () => interactionFrame({ case: "turnEnded", value: create(TurnEndedUpdateSchema) });
+const heartbeatFrame = () => interactionFrame({ case: "heartbeat", value: create(HeartbeatUpdateSchema) });
 
 function execReadRequestFrame(): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "execServerMessage",
-			value: create(ExecServerMessageSchema, {
-				id: 1,
-				execId: "exec-fallback",
-				message: {
-					case: "readArgs",
-					value: create(ReadArgsSchema, { path: "/tmp/fallback", toolCallId: "call-fallback" }),
-				},
-			}),
-		},
+	return serverFrame({
+		case: "execServerMessage",
+		value: create(ExecServerMessageSchema, {
+			id: 1,
+			execId: "exec-fallback",
+			message: {
+				case: "readArgs",
+				value: create(ReadArgsSchema, { path: "/tmp/fallback", toolCallId: "call-fallback" }),
+			},
+		}),
 	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
 }
 
 function connectErrorFrame(code: string, message: string, details?: unknown): Buffer {
@@ -227,15 +192,27 @@ const context: Context = {
 	messages: [{ role: "user", content: "Reply only: OK", timestamp: 1 }],
 };
 
-async function runStream(baseUrl: string): Promise<{ events: string[]; result: AssistantMessage }> {
-	const stream = streamCursor(makeModel(baseUrl), context, {
+function fixtureStream(
+	baseUrl: string,
+	options: Partial<CursorOptions> = {},
+	overrides: Partial<Model<"cursor-agent">> = {},
+) {
+	return streamCursor({ ...makeModel(baseUrl), ...overrides }, context, {
 		apiKey: "test-token",
 		sessionId: crypto.randomUUID(),
 		wireModelId: "gpt-5.6-sol-medium",
+		...options,
 	});
+}
+
+async function drain(stream: AsyncIterable<{ type: string }> & { result(): Promise<AssistantMessage> }) {
 	const events: string[] = [];
 	for await (const event of stream) events.push(event.type);
 	return { events, result: await stream.result() };
+}
+
+async function runStream() {
+	return drain(fixtureStream(await startServer()));
 }
 
 async function stopServer(): Promise<void> {
@@ -259,54 +236,31 @@ afterEach(async () => {
 });
 
 describe("Cursor discovered effort wire fallback", () => {
-	it("retries not_found once with the exact discovered sibling id", async () => {
-		responses = [
-			{ kind: "error", code: "not_found", message: "Error" },
-			{ kind: "success", text: "OK" },
-		];
-		const baseUrl = await startServer();
-		const { events, result } = await runStream(baseUrl);
-
-		expect(events.filter(event => event === "start")).toHaveLength(1);
-		expect(result.stopReason).toBe("stop");
-		expect(requests).toHaveLength(2);
-		expect(requests[0].requestedModel?.modelId).toBe("gpt-5.6-sol");
-		expect(requests[0].requestedModel?.parameters).toEqual([
-			expect.objectContaining({ id: "reasoning", value: "medium" }),
-		]);
-		expect(requests[1].requestedModel?.modelId).toBe("gpt-5.6-sol-medium");
-		expect(requests[1].requestedModel?.parameters).toEqual([]);
-		expect(requests[1].modelDetails?.modelId).toBe("gpt-5.6-sol-medium");
-	});
-	it("retries a structured BAD_MODEL_NAME with the exact discovered sibling id", async () => {
-		responses = [
+	it.each([
+		["not_found", { kind: "error", code: "not_found", message: "Error" }],
+		[
+			"BAD_MODEL_NAME",
 			{
 				kind: "error",
 				code: "invalid_argument",
 				message: "Error",
 				structuredError: CursorError.ERROR_BAD_MODEL_NAME,
 			},
-			{ kind: "success", text: "OK" },
-		];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
-
+		],
+		["not_found after a heartbeat", { kind: "error", code: "not_found", message: "Error", heartbeat: true }],
+	] as const)("retries %s once with the exact discovered sibling id", async (_label, error) => {
+		responses = [error, { kind: "success", text: "OK" }];
+		const { events, result } = await runStream();
+		expect(events.filter(event => event === "start")).toHaveLength(1);
 		expect(result.stopReason).toBe("stop");
-		expect(requests).toHaveLength(2);
-		expect(requests[1]?.requestedModel?.modelId).toBe("gpt-5.6-sol-medium");
-	});
-
-	it("still retries when a heartbeat precedes the not_found", async () => {
-		responses = [
-			{ kind: "error", code: "not_found", message: "Error", heartbeat: true },
-			{ kind: "success", text: "OK" },
-		];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
-
-		expect(result.stopReason).toBe("stop");
-		expect(requests).toHaveLength(2);
-		expect(requests[1].requestedModel?.modelId).toBe("gpt-5.6-sol-medium");
+		expect(requests.map(r => r.requestedModel)).toEqual([
+			expect.objectContaining({
+				modelId: "gpt-5.6-sol",
+				parameters: [expect.objectContaining({ id: "reasoning", value: "medium" })],
+			}),
+			expect.objectContaining({ modelId: "gpt-5.6-sol-medium", parameters: [] }),
+		]);
+		expect(requests[1].modelDetails?.modelId).toBe("gpt-5.6-sol-medium");
 	});
 
 	it("does not start the fallback after the request is canceled", async () => {
@@ -323,16 +277,7 @@ describe("Cursor discovered effort wire fallback", () => {
 			configurable: true,
 			get: () => requests.length > 0,
 		});
-		const stream = streamCursor(makeModel(baseUrl), context, {
-			apiKey: "test-token",
-			sessionId: crypto.randomUUID(),
-			wireModelId: "gpt-5.6-sol-medium",
-			signal: controller.signal,
-		});
-		for await (const _event of stream) {
-			// drain to completion
-		}
-		const result = await stream.result();
+		const { result } = await drain(fixtureStream(baseUrl, { signal: controller.signal }));
 
 		expect(result.stopReason).toBe("aborted");
 		expect(requests).toHaveLength(1);
@@ -343,8 +288,7 @@ describe("Cursor discovered effort wire fallback", () => {
 			{ kind: "error", code: "not_found", message: "Error", delayMs: 40 },
 			{ kind: "success", text: "OK", delayMs: 20 },
 		];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
+		const { result } = await runStream();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.duration).toBeGreaterThanOrEqual(50);
@@ -358,8 +302,7 @@ describe("Cursor discovered effort wire fallback", () => {
 		["unavailable", "network"],
 	])("does not retry %s %s errors", async code => {
 		responses = [{ kind: "error", code, message: "Error" }];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
+		const { result } = await runStream();
 
 		expect(result.stopReason).toBe("error");
 		expect(requests).toHaveLength(1);
@@ -369,28 +312,23 @@ describe("Cursor discovered effort wire fallback", () => {
 		responses = [{ kind: "error", code: "not_found", message: "hook model unavailable" }];
 		const baseUrl = await startServer();
 		let hookCalls = 0;
-		const stream = streamCursor(makeModel(baseUrl), context, {
-			apiKey: "test-token",
-			sessionId: crypto.randomUUID(),
-			wireModelId: "gpt-5.6-sol-medium",
-			onPayload: payload => {
-				hookCalls++;
-				if (!isAgentRunRequest(payload)) throw new Error("expected Cursor AgentRunRequest payload");
-				return {
-					...payload,
-					requestedModel: payload.requestedModel
-						? { ...payload.requestedModel, modelId: "hook-selected-model" }
-						: undefined,
-					modelDetails: payload.modelDetails
-						? { ...payload.modelDetails, modelId: "hook-selected-model" }
-						: undefined,
-				};
-			},
-		});
-		for await (const _event of stream) {
-			// drain to completion
-		}
-		const result = await stream.result();
+		const { result } = await drain(
+			fixtureStream(baseUrl, {
+				onPayload: payload => {
+					hookCalls++;
+					if (!isAgentRunRequest(payload)) throw new Error("expected Cursor AgentRunRequest payload");
+					return {
+						...payload,
+						requestedModel: payload.requestedModel
+							? { ...payload.requestedModel, modelId: "hook-selected-model" }
+							: undefined,
+						modelDetails: payload.modelDetails
+							? { ...payload.modelDetails, modelId: "hook-selected-model" }
+							: undefined,
+					};
+				},
+			}),
+		);
 
 		expect(result.stopReason).toBe("error");
 		expect(hookCalls).toBe(1);
@@ -404,8 +342,7 @@ describe("Cursor discovered effort wire fallback", () => {
 			{ kind: "error", code: "not_found", message: "normalized unavailable" },
 			{ kind: "error", code: "not_found", message: "sibling unavailable" },
 		];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
+		const { result } = await runStream();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("sibling unavailable");
@@ -418,19 +355,17 @@ describe("Cursor discovered effort wire fallback", () => {
 			{ kind: "success", text: "must not be requested" },
 		];
 		const baseUrl = await startServer();
-		const model = makeModel(baseUrl);
-		model.cursorModelRoutes = {
-			"gpt-5.6-sol-medium": { modelId: "gpt-5.6-sol", parameters: [{ id: "reasoning", value: "medium" }] },
-		};
-		const stream = streamCursor(model, context, {
-			apiKey: "test-token",
-			sessionId: crypto.randomUUID(),
-			wireModelId: "gpt-5.6-sol-medium",
-		});
-		for await (const _event of stream) {
-			// drain to completion
-		}
-		const result = await stream.result();
+		const { result } = await drain(
+			fixtureStream(
+				baseUrl,
+				{},
+				{
+					cursorModelRoutes: {
+						"gpt-5.6-sol-medium": { modelId: "gpt-5.6-sol", parameters: [{ id: "reasoning", value: "medium" }] },
+					},
+				},
+			),
+		);
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("route unavailable");
@@ -441,8 +376,7 @@ describe("Cursor discovered effort wire fallback", () => {
 
 	it("does not retry after the server emits partial output", async () => {
 		responses = [{ kind: "error", code: "not_found", message: "late failure", partialText: "partial" }];
-		const baseUrl = await startServer();
-		const { result } = await runStream(baseUrl);
+		const { result } = await runStream();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "partial" })]);
@@ -454,10 +388,7 @@ describe("Cursor discovered effort wire fallback", () => {
 		const baseUrl = await startServer();
 		const execStarted = Promise.withResolvers<void>();
 		const releaseExec = Promise.withResolvers<void>();
-		const stream = streamCursor(makeModel(baseUrl), context, {
-			apiKey: "test-token",
-			sessionId: crypto.randomUUID(),
-			wireModelId: "gpt-5.6-sol-medium",
+		const stream = fixtureStream(baseUrl, {
 			execHandlers: {
 				async read() {
 					execStarted.resolve();
@@ -473,12 +404,7 @@ describe("Cursor discovered effort wire fallback", () => {
 				},
 			},
 		});
-		const drain = (async () => {
-			for await (const _event of stream) {
-				// drain to completion
-			}
-			return stream.result();
-		})();
+		const finished = drain(stream);
 
 		await execStarted.promise;
 		// The watchdog reads the outer stream; the exec bridge marked the inner
@@ -487,7 +413,7 @@ describe("Cursor discovered effort wire fallback", () => {
 		expect(stream.hasPendingLocalWork).toBe(true);
 		releaseExec.resolve();
 
-		const result = await drain;
+		const { result } = await finished;
 		expect(result.stopReason).toBe("stop");
 		expect(stream.hasPendingLocalWork).toBe(false);
 		expect(requests).toHaveLength(2);

@@ -1,7 +1,3 @@
-/**
- * `tools.approvalMode: always-ask-cached` — resolver semantics, the grant store, the prompt's
- * grant choices, and the wrapper's approve-then-remember cycle.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -11,7 +7,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ExtensionActions,
+	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
+	ExtensionContextActions,
 	ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
@@ -20,6 +19,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	APPROVAL_CACHE_FILENAME,
+	type ApprovalGrants,
 	approvalDirectoryKey,
 	approvalGrantKey,
 	clearApprovalGrants,
@@ -27,9 +27,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 
-/** Tool that keys `args.path` like read/write/edit do. */
+/** Tool that keys and names `args.path` like read/write/edit do. */
 function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
 	return {
 		name,
@@ -39,17 +42,21 @@ function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
 		approval: tier,
 		approvalCacheTargets: (args: unknown) =>
 			isRecord(args) && typeof args.path === "string" ? [approvalTargetKey(cwd, args.path)!] : undefined,
+		formatApprovalDetails: (args: unknown) => [`Path: ${isRecord(args) ? args.path : ""}`],
 		execute: async () => ({ content: [{ type: "text" as const, text: "executed" }] }),
 	};
 }
 
 let root: TempDir;
 beforeAll(() => {
-	root = TempDir.createSync("@pi-approval-cached-");
+	root = TempDir.createSync("pi-approval-cached-");
 });
 afterAll(() => {
 	root.removeSync();
 });
+
+const cached = (tool: AgentTool, args: Record<string, unknown>, grants?: ApprovalGrants) =>
+	resolveApproval(tool, args, "always-ask-cached", {}, grants);
 
 /** A fresh agent directory per case, so grants never leak between cases. */
 function freshAgentDir(): string {
@@ -65,18 +72,18 @@ describe("always-ask-cached resolution", () => {
 		const grants = getApprovalGrants(agentDir, "s1");
 		const notes = approvalTargetKey(cwd, "notes.txt")!;
 
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}, grants)).toMatchObject({
+		expect(cached(read, { path: "notes.txt" }, grants)).toMatchObject({
 			policy: "prompt",
 			reason: "target not yet approved",
 		});
 		grants.record(approvalGrantKey("read", notes), "read", "session");
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}, grants).policy).toBe("allow");
+		expect(cached(read, { path: "notes.txt" }, grants).policy).toBe("allow");
 		// A read grant never lets a write through; a write grant covers reads.
-		expect(resolveApproval(write, { path: "notes.txt" }, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(write, { path: "notes.txt" }, grants).policy).toBe("prompt");
 		grants.record(approvalGrantKey("write", approvalTargetKey(cwd, "other.txt")!), "write", "session");
-		expect(resolveApproval(read, { path: "other.txt" }, "always-ask-cached", {}, grants).policy).toBe("allow");
+		expect(cached(read, { path: "other.txt" }, grants).policy).toBe("allow");
 		// Without a store nothing counts as remembered.
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}).policy).toBe("prompt");
+		expect(cached(read, { path: "notes.txt" }).policy).toBe("prompt");
 	});
 
 	it("covers a folder grant's own files, never a subfolder or what lies below it", () => {
@@ -87,13 +94,13 @@ describe("always-ask-cached resolution", () => {
 		const grants = getApprovalGrants(agentDir, "s1");
 		grants.record(approvalGrantKey("read", approvalDirectoryKey(path.join(cwd, "dir"))), "read", "session");
 
-		expect(resolveApproval(read, { path: "dir/a.ts" }, "always-ask-cached", {}, grants).policy).toBe("allow");
-		expect(resolveApproval(read, { path: "dir/sub/a.ts" }, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(read, { path: "dir/a.ts" }, grants).policy).toBe("allow");
+		expect(cached(read, { path: "dir/sub/a.ts" }, grants).policy).toBe("prompt");
 		const subDir: AgentTool = {
 			...read,
 			approvalCacheTargets: () => [approvalDirectoryKey(path.join(cwd, "dir", "sub"))],
 		};
-		expect(resolveApproval(subDir, {}, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(subDir, {}, grants).policy).toBe("prompt");
 	});
 
 	it("keys a new file under a symlinked folder by where it will land", () => {
@@ -114,8 +121,8 @@ describe("always-ask-cached resolution", () => {
 	it("leaves read-tier calls without targets auto-approved and prompts write/exec ones", () => {
 		const glob = { name: "lsp", approval: "read" as const } as AgentTool;
 		const evalTool = { name: "eval", approval: "exec" as const } as AgentTool;
-		expect(resolveApproval(glob, {}, "always-ask-cached", {}).policy).toBe("allow");
-		expect(resolveApproval(evalTool, {}, "always-ask-cached", {})).toMatchObject({
+		expect(cached(glob, {}).policy).toBe("allow");
+		expect(cached(evalTool, {})).toMatchObject({
 			policy: "prompt",
 			source: "mode",
 		});
@@ -130,7 +137,7 @@ describe("always-ask-cached resolution", () => {
 			resolveApproval(write, { path: "notes.txt" }, "always-ask-cached", { write: "prompt" }, grants),
 		).toMatchObject({ policy: "prompt", source: "user" });
 		const guarded: AgentTool = { ...write, approval: () => ({ tier: "write", override: true, reason: "guarded" }) };
-		expect(resolveApproval(guarded, { path: "notes.txt" }, "always-ask-cached", {}, grants)).toMatchObject({
+		expect(cached(guarded, { path: "notes.txt" }, grants)).toMatchObject({
 			policy: "prompt",
 			source: "tool",
 		});
@@ -138,41 +145,28 @@ describe("always-ask-cached resolution", () => {
 });
 
 describe("approval grant store", () => {
-	it("keeps session grants to their conversation and global grants for every session", () => {
-		const agentDir = freshAgentDir();
-		const key = approvalGrantKey("read", "/x");
-		getApprovalGrants(agentDir, "one").record(key, "read", "session");
-		expect(getApprovalGrants(agentDir, "one").present([key]).has(key)).toBe(true);
-		expect(getApprovalGrants(agentDir, "two").present([key]).has(key)).toBe(false);
-		// A caller that cannot name its conversation sees global grants only.
-		expect(getApprovalGrants(agentDir).present([key]).has(key)).toBe(false);
-
-		getApprovalGrants(agentDir, "one").record(key, "read", "global");
-		expect(getApprovalGrants(agentDir, "two").present([key]).has(key)).toBe(true);
-		expect(getApprovalGrants(agentDir).present([key]).has(key)).toBe(true);
-	});
-
-	it("creates no database until a grant is persisted, and honors deleting it", () => {
+	it("scopes session and global grants, persists lazily, honors deletion, and clears both tiers", () => {
 		const agentDir = freshAgentDir();
 		const file = path.join(agentDir, APPROVAL_CACHE_FILENAME);
 		const key = approvalGrantKey("read", "/x");
-		expect(getApprovalGrants(agentDir).present([key]).size).toBe(0);
+		const has = (session?: string) => getApprovalGrants(agentDir, session).present([key]).has(key);
+		expect(has()).toBe(false);
 		expect(fs.existsSync(file)).toBe(false);
+		getApprovalGrants(agentDir, "one").record(key, "read", "session");
+		expect([has("one"), has("two"), has()]).toEqual([true, false, false]);
 		getApprovalGrants(agentDir, "one").record(key, "read", "global");
-		expect(fs.existsSync(file)).toBe(true);
+		expect([has("two"), has()]).toEqual([true, true]);
 		fs.rmSync(file);
-		expect(getApprovalGrants(agentDir, "one").present([key]).size).toBe(0);
-	});
+		expect(has("three")).toBe(false);
 
-	it("forgets both tiers for every conversation when cleared", () => {
-		const agentDir = freshAgentDir();
 		const sessionKey = approvalGrantKey("read", "/session");
 		const globalKey = approvalGrantKey("read", "/global");
 		getApprovalGrants(agentDir, "one").record(sessionKey, "read", "session");
 		getApprovalGrants(agentDir, "two").record(globalKey, "read", "global");
 		clearApprovalGrants(agentDir);
-		expect(getApprovalGrants(agentDir, "one").present([sessionKey, globalKey]).size).toBe(0);
-		expect(getApprovalGrants(agentDir, "two").present([sessionKey, globalKey]).size).toBe(0);
+		for (const session of ["one", "two"]) {
+			expect(getApprovalGrants(agentDir, session).present([sessionKey, globalKey]).size).toBe(0);
+		}
 	});
 });
 
@@ -189,23 +183,27 @@ describe("grant choices in the prompt", () => {
 		return { ui, prompts };
 	}
 
-	it.each([
+	it.each<[string, (dir: string) => string[], ExtensionApprovalGrant["scope"][]]>([
 		[
 			"a directory and a file in another directory",
 			(dir: string) => [approvalDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
+			["target"],
 		],
 		[
 			"a file and a recursive search of its directory",
 			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(approvalDirectoryKey(dir))],
+			["target"],
 		],
-		["a file and an internal URL", (dir: string) => [approvalTargetKey(dir, "a.md")!, "local://a.md"]],
-	])("offers no directory grant for %s, since it would not cover every target", async (_, targets) => {
+		["a file and an internal URL", (dir: string) => [approvalTargetKey(dir, "a.md")!, "local://a.md"], ["target"]],
+		// A call naming just a directory gets only the directory answer.
+		["only that directory", (dir: string) => [approvalDirectoryKey(dir)], ["folder"]],
+	])("offers grant scopes for %s that cover every target", async (_, targets, scopes) => {
 		const dir = path.join(freshAgentDir(), "work");
 		fs.mkdirSync(dir);
 		const tool: AgentTool = { ...pathTool("read", "read", dir), approvalCacheTargets: () => targets(dir) };
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, tool, {}, { grants: true });
-		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(["target"]);
+		await requestApproval(ui, tool, {}, { grants: true, broker: null });
+		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(scopes);
 	});
 
 	it("offers the folder and the file, and names and lists the folder a grant would cover", async () => {
@@ -215,7 +213,12 @@ describe("grant choices in the prompt", () => {
 		fs.writeFileSync(path.join(desktop, "notes.txt"), "x");
 		fs.writeFileSync(path.join(desktop, "alpha.txt"), "x");
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, pathTool("read", "read", desktop), { path: "notes.txt" }, { grants: true });
+		await requestApproval(
+			ui,
+			pathTool("read", "read", desktop),
+			{ path: "notes.txt" },
+			{ grants: true, broker: null },
+		);
 		const label = shortenPath(approvalDirectoryKey(desktop).replace(/[\\/]+$/, ""));
 		expect(prompts[0]!.grants).toEqual([
 			{ scope: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
@@ -223,6 +226,7 @@ describe("grant choices in the prompt", () => {
 		]);
 		expect(prompts[0]!.full.split("\n")).toEqual([
 			"Allow tool: read",
+			"Path: notes.txt",
 			`Folder: ${label} — 3 entries (1 folder, 2 files)`,
 			"  - TestFolder/",
 			"  - alpha.txt",
@@ -234,33 +238,69 @@ describe("grant choices in the prompt", () => {
 		const agentDir = freshAgentDir();
 		const huge = path.join(agentDir, "Huge");
 		fs.mkdirSync(huge);
+		const names: string[] = [];
 		for (let index = 0; index < 205; index += 1) {
-			fs.writeFileSync(path.join(huge, `entry-${String(index).padStart(3, "0")}.txt`), "x");
+			const name = `entry-${String(index).padStart(3, "0")}.txt`;
+			fs.writeFileSync(path.join(huge, name), "x");
+			names.push(name);
 		}
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, pathTool("write", "write", huge), { path: "entry-000.txt" }, { grants: true });
+		await requestApproval(
+			ui,
+			pathTool("write", "write", huge),
+			{ path: "entry-000.txt" },
+			{ grants: true, broker: null },
+		);
 		const compact = prompts[0]!.compact.split("\n");
-		expect(compact[1]).toContain("200+ entries");
-		expect(compact.slice(2)).toEqual([
-			"  - entry-000.txt",
-			"  - entry-001.txt",
-			"  - entry-002.txt",
-			"  - entry-003.txt",
-			"  … 196 more",
+		expect(compact[1]).toBe("Path: entry-000.txt");
+		expect(compact[2]).toContain("200+ entries");
+		expect(compact.at(-1)).toBe("  … 196 more");
+		// The scan stops after 200 of the 205 entries, in the order the directory returns them:
+		// creation order on some filesystems, name-hash order on others (ext4), so which five go
+		// unread depends on the machine. The prompt names the first four in sort order of those it
+		// read; with five unread at most, the i-th of them lies between the i-th and the (i+5)-th name.
+		const listed = compact.slice(3, -1);
+		expect(listed).toHaveLength(4);
+		const listedNames = listed.map(line => line.replace(/^ {2}- /, ""));
+		expect(listed).toEqual(listedNames.map(name => `  - ${name}`));
+		expect(listedNames).toEqual([...new Set(listedNames)].sort());
+		for (const [i, name] of listedNames.entries()) {
+			expect(names.indexOf(name)).toBeGreaterThanOrEqual(i);
+			expect(names.indexOf(name)).toBeLessThanOrEqual(i + 5);
+		}
+	});
+
+	it("names the pattern and the searched folder for a grep, whose tree target has no folder answer", async () => {
+		const cwd = path.join(freshAgentDir(), "work");
+		fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+		const grep = new GrepTool({ cwd } as ToolSession);
+		const { ui, prompts } = recordingUi();
+		for (const args of [{ pattern: "secret", path: "src" }, { pattern: "token" }]) {
+			const { reason } = resolveApproval(grep, args, "always-ask-cached");
+			await requestApproval(ui, grep, args, { reason, grants: true, broker: null });
+		}
+		expect(prompts.map(prompt => prompt.compact)).toEqual([
+			"Allow tool: grep\nReason: target not yet approved\nPattern: secret · Path: src",
+			`Allow tool: grep\nReason: target not yet approved\nPattern: token · Path: ${shortenPath(cwd)}`,
 		]);
 	});
 
-	it("offers only the directory answer for a call that names just that directory", async () => {
-		const agentDir = freshAgentDir();
-		const dir = path.join(agentDir, "Listed");
-		fs.mkdirSync(dir);
+	it("shows the arguments of a tool without its own approval details, collapsed onto the compact row", async () => {
 		const { ui, prompts } = recordingUi();
-		const listing: AgentTool = {
-			...pathTool("read", "read", agentDir),
-			approvalCacheTargets: () => [approvalDirectoryKey(dir)],
-		};
-		await requestApproval(ui, listing, {}, { grants: true });
-		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(["folder"]);
+		const tool = { ...pathTool("probe", "write", freshAgentDir()), formatApprovalDetails: undefined };
+		await requestApproval(ui, tool, { repo: "acme/app" }, { broker: null });
+		await requestApproval(ui, tool, { body: "x".repeat(300) }, { broker: null });
+		expect(prompts[0]!.full).toBe('Allow tool: probe\nArguments:\n{\n  "repo": "acme/app"\n}');
+		expect(prompts[0]!.compact).toBe('Allow tool: probe\nArguments: { "repo": "acme/app" }');
+		// A long payload keeps its opening values and marks the cut.
+		expect(prompts[1]!.compact).toMatch(/^Allow tool: probe\nArguments: \{ "body": "x{140,} …$/);
+	});
+
+	it("names the query of a web_search", async () => {
+		const { ui, prompts } = recordingUi();
+		const search = new WebSearchTool({ cwd: freshAgentDir() } as ToolSession);
+		await requestApproval(ui, search, { query: "bun 1.4 release notes" }, { broker: null });
+		expect(prompts[0]!.compact).toBe("Allow tool: web_search\nQuery: bun 1.4 release notes");
 	});
 
 	it("keeps plain Approve/Deny without grants, and denies a grant the prompt never offered", async () => {
@@ -268,13 +308,14 @@ describe("grant choices in the prompt", () => {
 		const write = pathTool("write", "write", agentDir);
 		const options: string[][] = [];
 		const select = { select: async (_title: string, choices: string[]) => (options.push(choices), choices[0]) };
-		expect(await requestApproval(select, write, { path: "a.txt" })).toBe("once");
+		expect((await requestApproval(select, write, { path: "a.txt" }, { broker: null })).answer).toBe("once");
 		expect(options[0]).toEqual(["Approve", "Deny"]);
 
-		const answer = await requestApproval(
+		const { answer } = await requestApproval(
 			{ select: async () => undefined, approve: async () => ({ grant: "folder", always: true }) as const },
 			write,
 			{ path: "a.txt" },
+			{ broker: null },
 		);
 		expect(answer).toBe("deny");
 	});
@@ -285,15 +326,11 @@ describe("grant choices in the prompt", () => {
 		const pick = (label: string) => ({
 			select: async (_title: string, choices: string[]) => choices.find(c => c.startsWith(label)),
 		});
-		expect(await requestApproval(pick("Always Approve File"), write, { path: "a.txt" }, { grants: true })).toEqual({
-			grant: "target",
-			always: true,
-		});
-		expect(await requestApproval(pick("Approve Directory"), write, { path: "a.txt" }, { grants: true })).toEqual({
-			grant: "folder",
-			always: false,
-		});
-		expect(await requestApproval(pick("Approve Once"), write, { path: "a.txt" }, { grants: true })).toBe("once");
+		const pickAnswer = async (label: string) =>
+			(await requestApproval(pick(label), write, { path: "a.txt" }, { grants: true, broker: null })).answer;
+		expect(await pickAnswer("Always Approve File")).toEqual({ grant: "target", always: true });
+		expect(await pickAnswer("Approve Directory")).toEqual({ grant: "folder", always: false });
+		expect(await pickAnswer("Approve Once")).toBe("once");
 	});
 });
 
@@ -321,66 +358,8 @@ describe("always-ask-cached wrapper cycle", () => {
 
 	function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["select"]): ExtensionRunner {
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), agentDir, sessionManager, modelRegistry);
-		runner.initialize(
-			{
-				sendMessage: () => {},
-				sendUserMessage: async () => {},
-				appendEntry: () => {},
-				setLabel: () => {},
-				getActiveTools: () => [],
-				getAllTools: () => [],
-				setActiveTools: async () => {},
-				getCommands: () => [],
-				setModel: async () => false,
-				getThinkingLevel: () => undefined,
-				setThinkingLevel: () => {},
-				getSessionName: () => undefined,
-				setSessionName: async () => {},
-			},
-			{
-				getModel: () => undefined,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => undefined,
-				compact: async () => {},
-				getSystemPrompt: () => [],
-			},
-			undefined,
-			{
-				select,
-				confirm: async () => false,
-				input: async () => undefined,
-				notify: () => {},
-				onTerminalInput: () => () => {},
-				rerenderMessage: () => {},
-				refreshTranscript: () => {},
-				getLinkClicksAvailable: () => false,
-				setStatus: () => {},
-				setWorkingMessage: () => {},
-				setWidget: () => {},
-				setFooter: () => {},
-				setHeader: () => {},
-				setTitle: () => {},
-				custom: async <T>() => undefined as T,
-				pasteToEditor: () => {},
-				setEditorText: () => {},
-				getEditorText: () => "",
-				editor: async () => undefined,
-				addAutocompleteProvider: () => {},
-				setEditorComponent: () => {},
-				getEditorComponent: () => undefined,
-				get theme() {
-					return {} as never;
-				},
-				getAllThemes: async () => [],
-				getTheme: async () => undefined,
-				setTheme: async () => ({ success: false, error: "not implemented" }),
-				getToolsExpanded: () => false,
-				setToolsExpanded: () => {},
-			} satisfies ExtensionUIContext,
-		);
+		const contextActions = { isIdle: () => true, getModel: () => undefined } as unknown as ExtensionContextActions;
+		runner.initialize({} as ExtensionActions, contextActions, undefined, { select } as unknown as ExtensionUIContext);
 		return runner;
 	}
 
@@ -396,38 +375,32 @@ describe("always-ask-cached wrapper cycle", () => {
 		} as AgentToolContext;
 	}
 
+	function run(sessionManager: SessionManager, select: ExtensionUIContext["select"], tool: AgentTool, args = {}) {
+		return new ExtensionToolWrapper(tool, runnerWith(sessionManager, select)).execute(
+			"call",
+			args,
+			undefined,
+			undefined,
+			context(sessionManager),
+		);
+	}
+	const picking = (label: string) =>
+		vi.fn(async (_title: string, options: string[]) => options.find(o => o === label));
+
 	it("remembers a session grant for its conversation only, and an Always grant for every one", async () => {
 		const cwd = path.join(agentDir, "work");
 		const tool = pathTool("write", "write", cwd);
 		const first = SessionManager.inMemory(cwd);
-		const select = vi.fn(async (_title: string, options: string[]) =>
-			options.find(option => option === "Approve File"),
-		);
-		const wrapper = new ExtensionToolWrapper(tool, runnerWith(first, select));
-
-		await wrapper.execute("w1", { path: "a.txt" }, undefined, undefined, context(first));
-		await wrapper.execute("w2", { path: "a.txt" }, undefined, undefined, context(first));
+		const select = picking("Approve File");
+		await run(first, select, tool, { path: "a.txt" });
+		await run(first, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(1);
-
-		// Another conversation in the same process asks again.
-		const second = SessionManager.inMemory(cwd);
-		const always = vi.fn(async (_title: string, options: string[]) =>
-			options.find(option => option === "Always Approve File"),
-		);
-		const secondWrapper = new ExtensionToolWrapper(tool, runnerWith(second, always));
-		await secondWrapper.execute("w3", { path: "a.txt" }, undefined, undefined, context(second));
+		// Another conversation in the same process asks again; its Always grant reaches a third without a prompt.
+		const always = picking("Always Approve File");
+		await run(SessionManager.inMemory(cwd), always, tool, { path: "a.txt" });
 		expect(always).toHaveBeenCalledTimes(1);
-
-		// The Always grant reaches a third conversation without a prompt.
-		const third = SessionManager.inMemory(cwd);
 		const never = vi.fn(async () => "Deny");
-		await new ExtensionToolWrapper(tool, runnerWith(third, never)).execute(
-			"w4",
-			{ path: "a.txt" },
-			undefined,
-			undefined,
-			context(third),
-		);
+		await run(SessionManager.inMemory(cwd), never, tool, { path: "a.txt" });
 		expect(never).not.toHaveBeenCalled();
 	});
 
@@ -437,20 +410,15 @@ describe("always-ask-cached wrapper cycle", () => {
 		const session = SessionManager.inMemory(cwd);
 		const answers = ["Approve Once", "Deny", "Approve Once"];
 		const select = vi.fn(async () => answers.shift());
-		const wrapper = new ExtensionToolWrapper(tool, runnerWith(session, select));
-		await wrapper.execute("o1", { path: "a.txt" }, undefined, undefined, context(session));
-		await expect(wrapper.execute("o2", { path: "a.txt" }, undefined, undefined, context(session))).rejects.toThrow(
-			"denied by user",
-		);
-		await wrapper.execute("o3", { path: "a.txt" }, undefined, undefined, context(session));
+		await run(session, select, tool, { path: "a.txt" });
+		await expect(run(session, select, tool, { path: "a.txt" })).rejects.toThrow("denied by user");
+		await run(session, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(3);
 	});
 
 	it("offers an exec call without targets the session answer, not grants", async () => {
 		const session = SessionManager.inMemory(path.join(agentDir, "work"));
-		const select = vi.fn(async (_title: string, options: string[]) =>
-			options.find(option => option.endsWith("for this session")),
-		);
+		const select = picking("Approve probe_exec for this session");
 		const tool: AgentTool = { ...pathTool("probe_exec", "exec", agentDir), approvalCacheTargets: undefined };
 		const wrapper = new ExtensionToolWrapper(tool, runnerWith(session, select));
 		await wrapper.execute("e1", {}, undefined, undefined, context(session));

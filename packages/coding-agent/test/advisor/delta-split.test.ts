@@ -1,116 +1,72 @@
-// Direct unit tests for the multi-message-split pure renderer (src/advisor/delta-split.ts).
-// Verifies:
-//  1. Multi-message split is byte-equivalent to the old single-block render
-//     for mixed user/assistant/toolResult history.
-//  2. WIP marker lands on the LAST chunk only.
-//  3. Obfuscation fixture: secrets in tool-call arguments / toolResult
-//     details.diff are obfuscated BEFORE chunk rendering (message-level pass),
-//     matching the old security contract.
+// The multi-message delta renderer (src/advisor/delta-split.ts) must stay byte-equivalent to the
+// single-block render, mark only its last chunk in progress, and redact what it actually renders.
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-
-import { renderAdvisorDeltaChunks } from "../../src/advisor/delta-split";
+import { type AdvisorObfuscator, renderAdvisorDeltaChunks } from "../../src/advisor/delta-split";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
+import { assistant, custom, toolCall, toolResult, user } from "../helpers/tcodingagen25";
 
-function user(text: string, ts: number): AgentMessage {
-	return { role: "user", content: [{ type: "text", text }], timestamp: ts } as AgentMessage;
-}
-function agent(text: string, ts: number): AgentMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		timestamp: ts,
-		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
-		stopReason: "stop",
-	} as unknown as AgentMessage;
-}
-function toolCall(id: string, ts: number): AgentMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "toolCall", id, name: "read", arguments: { path: "a.ts" } }],
-		timestamp: ts,
-		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
-		stopReason: "tool_use",
-	} as unknown as AgentMessage;
-}
-function toolResult(id: string, ts: number): AgentMessage {
-	return { role: "toolResult", toolCallId: id, content: "file content", timestamp: ts } as unknown as AgentMessage;
-}
+const render = (messages: AgentMessage[], options: { wip?: boolean; obfuscator?: AdvisorObfuscator } = {}) =>
+	renderAdvisorDeltaChunks(messages, {
+		wip: false,
+		includeThinking: true,
+		advisorRegexSecretValues: new Set(),
+		...options,
+	});
 
-const OPTS = {
-	includeToolIntent: true,
-	watchedRoles: true,
-	expandPrimaryContext: true,
-	expandEditDiffs: true,
-	expandToolIO: true,
-	includeThinking: true,
-} as const;
+const chunkTexts = (chunks: AgentMessage[] | null) =>
+	chunks?.map(c => ((c as { content: unknown }).content as { text: string }[])[0].text) ?? [];
 
-function chunksToText(chunks: AgentMessage[] | null): string | null {
-	if (!chunks) return null;
-	return chunks.map(c => ((c as { content: unknown }).content as { text: string }[])[0].text).join("\n");
-}
+const redactSecret: AdvisorObfuscator = { obfuscate: text => text.replace(/SECRETVALUE123/g, "[REDACTED]") };
 
-describe("renderAdvisorDeltaChunks (delta-split)", () => {
-	it("complex mixed history byte-identical", () => {
-		const msgs = [
+describe("renderAdvisorDeltaChunks", () => {
+	it("renders a mixed history byte-identically to the single-block render", () => {
+		const messages = [
 			user("question", 1),
-			agent("thinking", 2),
-			toolCall("c2", 3),
-			toolResult("c2", 4),
-			agent("answer", 5),
+			assistant("thinking", { timestamp: 2 }),
+			toolCall("c2", "read", { path: "a.ts" }, { timestamp: 3 }),
+			toolResult("c2", "read", "file content", { timestamp: 4 }),
+			assistant("answer", { timestamp: 5 }),
 			user("follow-up", 6),
 			user("steering", 7),
-			agent("final", 8),
+			assistant("final", { timestamp: 8 }),
 		];
-		const old = `### Session update\n\n${formatSessionHistoryMarkdown(msgs, OPTS)}`;
-		const chunks = renderAdvisorDeltaChunks(msgs, {
-			wip: false,
+		const single = formatSessionHistoryMarkdown(messages, {
+			includeToolIntent: true,
+			watchedRoles: true,
+			expandPrimaryContext: true,
+			expandEditDiffs: true,
+			expandToolIO: true,
 			includeThinking: true,
-			advisorRegexSecretValues: new Set(),
 		});
-		expect(chunksToText(chunks)).toBe(old);
+		expect(chunkTexts(render(messages)).join("\n")).toBe(`### Session update\n\n${single}`);
 	});
 
-	it("wip marker lands on LAST chunk only", () => {
-		const msgs = [user("u1", 1), agent("a1", 2), user("u2", 3)];
-		const chunks = renderAdvisorDeltaChunks(msgs, {
-			wip: true,
-			includeThinking: true,
-			advisorRegexSecretValues: new Set(),
-		});
-		expect(chunks).not.toBeNull();
-		const texts = chunks!.map(c => ((c as { content: unknown }).content as { text: string }[])[0].text);
-		// Marker only in the final chunk; earlier chunks unchanged.
-		for (let i = 0; i < texts.length - 1; i++) {
-			expect(texts[i]).not.toContain("[in progress");
-		}
-		expect(texts[texts.length - 1]).toContain("[in progress — more steps follow]");
-	});
-
-	it("splits into multiple user messages for multi-message history", () => {
-		const msgs = [user("u1", 1), agent("a1", 2), user("u2", 3), agent("a2", 4)];
-		const chunks = renderAdvisorDeltaChunks(msgs, {
-			wip: false,
-			includeThinking: true,
-			advisorRegexSecretValues: new Set(),
-		});
-		expect(chunks!.length).toBeGreaterThan(1);
+	it("splits multi-message history and marks only the last chunk in progress", () => {
+		const texts = chunkTexts(
+			render([user("u1", 1), assistant("a1", { timestamp: 2 }), user("u2", 3)], { wip: true }),
+		);
+		expect(texts.length).toBeGreaterThan(1);
+		for (const text of texts.slice(0, -1)) expect(text).not.toContain("[in progress");
+		expect(texts.at(-1)).toContain("[in progress — more steps follow]");
 	});
 
 	it("puts the heading on the first emitted chunk when earlier messages render empty", () => {
-		const empty = {
-			role: "custom",
-			customType: "advisor",
-			content: "internal advice",
-			display: false,
-			timestamp: 1,
-		} as AgentMessage;
-		const chunks = renderAdvisorDeltaChunks([empty, user("visible", 2)], {
-			wip: false,
-			includeThinking: true,
-			advisorRegexSecretValues: new Set(),
-		});
-		expect(chunksToText(chunks)).toStartWith("### Session update\n\n");
+		const texts = chunkTexts(render([custom("advisor", "internal advice"), user("visible", 2)]));
+		expect(texts.join("\n")).toStartWith("### Session update\n\n");
+	});
+
+	it.each([
+		["toolResult details.diff", toolResult("c1", "edit", "ok", { details: { diff: "-SECRETVALUE123\n+new" } })],
+		["user message text", user("prefix SECRETVALUE123 suffix")],
+	])("redacts secrets in %s", (_label, message) => {
+		const text = chunkTexts(render([message], { obfuscator: redactSecret })).join("\n");
+		expect(text).not.toContain("SECRETVALUE123");
+		expect(text).toContain("[REDACTED]");
+	});
+
+	it("falls back when full-delta redaction spans source chunks", () => {
+		const crossChunk: AdvisorObfuscator = { obfuscate: text => text.replace(/first[\s\S]*second/g, "[REDACTED]") };
+		expect(render([user("first", 1), user("second", 2)], { obfuscator: crossChunk })).toBeNull();
 	});
 });

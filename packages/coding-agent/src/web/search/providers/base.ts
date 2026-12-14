@@ -1,5 +1,5 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
 import type { SearchProviderId, SearchResponse } from "../types";
@@ -26,9 +26,9 @@ export interface SearchParams {
 	 * (domain/date filters) or engine query syntax (`formatQuery`) where the
 	 * upstream supports them, and lean lenient otherwise: the pipeline
 	 * post-filters every response with `applyQueryConstraints`, which
-	 * relaxes any constraint that would eliminate all results — so a
-	 * best-effort search always beats an empty one. When absent (direct
-	 * provider calls), parse with `parseSearchQuery(params.query)`.
+	 * always enforces scope directives (`site:`, `inurl:`, exclusions) and
+	 * relaxes any other constraint that would eliminate all results. When
+	 * absent (direct provider calls), parse with `parseSearchQuery(params.query)`.
 	 */
 	parsedQuery?: StructuredQuery;
 	limit?: number;
@@ -79,7 +79,6 @@ export interface SearchParams {
 	 * caller's agent session when available; otherwise omit.
 	 */
 	sessionId?: string;
-	antigravityEndpointMode?: "auto" | "production" | "sandbox";
 }
 
 /** Base class for web search providers. */
