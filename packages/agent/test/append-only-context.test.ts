@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AppendOnlyContextManager, AppendOnlyLog, StablePrefix } from "@oh-my-pi/pi-agent-core/append-only-context";
-import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type { AgentContext, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, Tool, ToolExample } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -31,7 +30,7 @@ function makeTool(
 
 const OPTS = { intentTracing: false } as const;
 
-/** Partial message literal: syncMessages digests structural fields only. */
+/** Minimal provider message for exercising history rewrites. */
 const msg = (role: string, content: unknown, extra: Record<string, unknown> = {}) =>
 	({ role, content, ...extra }) as unknown as Message;
 
@@ -135,6 +134,25 @@ describe("StablePrefix", () => {
 		const second = { ...makeTool("read"), parameters, strict: true, customWireName: "read_custom" } as never;
 		expect(p.build(makeContext({ tools: [second] }), OPTS)).toBe(true);
 		expect(p.toContext().tools[0]!.customWireName).toBe("read_custom");
+		const deferred = {
+			...makeTool("read"),
+			parameters,
+			strict: true,
+			customWireName: "read_custom",
+			deferLoading: true,
+		} as never;
+		expect(p.build(makeContext({ tools: [deferred] }), OPTS)).toBe(true);
+		expect(p.toContext().tools[0]!.deferLoading).toBe(true);
+		const native = {
+			...makeTool("read"),
+			parameters,
+			strict: true,
+			customWireName: "read_custom",
+			deferLoading: true,
+			native: { type: "computer" },
+		} as never;
+		expect(p.build(makeContext({ tools: [native] }), OPTS)).toBe(true);
+		expect(p.toContext().tools[0]!.native).toEqual({ type: "computer" });
 	});
 
 	it("detects in-place system-prompt mutation, including NUL-joined collisions", () => {
@@ -151,6 +169,13 @@ describe("StablePrefix", () => {
 		prompt.splice(0, 2, "Stable\u0000 appended in place");
 		expect(p.build(ctx, OPTS)).toBe(true);
 		expect(p.toContext().systemPrompt).toEqual(["Stable\u0000 appended in place"]);
+	});
+
+	it("replaces a system prompt even when its fingerprint collides", () => {
+		const prefix = new StablePrefix();
+		prefix.build(makeContext({ systemPrompt: ["Aa"] }), OPTS);
+		expect(prefix.build(makeContext({ systemPrompt: ["BB"] }), OPTS)).toBe(true);
+		expect(prefix.toContext().systemPrompt).toEqual(["BB"]);
 	});
 });
 
@@ -307,6 +332,7 @@ describe("message sync", () => {
 			1,
 		],
 		["a rewritten first message", [msg("user", "hello")], [msg("user", "world")], 0],
+		["a colliding replacement request", [msg("user", "read Aa.png")], [msg("user", "read BB.png")], 0],
 	])("keeps the byte-stable prefix across %s", (_name, original, rewritten, stable) => {
 		const mgr = syncedManager();
 		mgr.syncMessages(original);
@@ -359,21 +385,20 @@ describe("message sync", () => {
 		expect(mgr.build(makeContext(), OPTS).messages).toEqual(reverted);
 	});
 
-	it("re-syncs an in-place rewritten message once invalidation bumps its version", () => {
+	it("serves an in-place rewritten message without cache invalidation", () => {
 		const mgr = syncedManager();
 		const raw = { role: "assistant", content: [{ type: "text", text: "original" }] };
 		const message = raw as unknown as Message;
 		mgr.syncMessages([message]);
 
 		// Owner-side in-place rewrite under stable identity (prune/shake/strip-images seam):
-		// the log aliases the mutated object, so the memo must not keep serving pre-mutation bytes.
+		// the log aliases the mutated object, so the new bytes reach the wire as-is.
 		raw.content = [{ type: "text", text: "[redacted]" }];
-		invalidateMessageCache(message);
 		mgr.syncMessages([message]);
 		expect(mgr.log.entries()[0]).toBe(message);
 
 		// A later replay restores the ORIGINAL bytes as a fresh object; it must reach the wire,
-		// not the stale aliased object whose digest matched the old bytes.
+		// not the aliased object that now holds the redacted bytes.
 		const reverted = msg("assistant", [{ type: "text", text: "original" }]);
 		mgr.syncMessages([reverted]);
 		expect(mgr.build(makeContext(), OPTS).messages[0]).toBe(reverted);
@@ -403,7 +428,7 @@ describe("message sync", () => {
 		const msgs = [msg("user", "q"), msg("assistant", null, { tool_calls: [call] })];
 		mgr.syncMessages(msgs);
 
-		// role+content unchanged: only a full digest catches this.
+		// role+content unchanged: the log aliases the mutated object, so the new arguments are served.
 		call.function.arguments = '{"path":"/b"}';
 		mgr.syncMessages(msgs);
 		expect(mgr.log.length).toBe(2);

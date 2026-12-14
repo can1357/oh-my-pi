@@ -9,6 +9,9 @@
 ### Fixed
 
 - SubQ Savant's encrypted reasoning traces (`rt1.…`) are no longer shown as thinking text: omp stores them as redacted thinking and replays them on the reasoning field, which SubQ decrypts back into its prompt ([#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
 
 ## [19.6.0] - 2026-12-12
 
