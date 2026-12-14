@@ -1242,10 +1242,36 @@ export class SecretObfuscator {
 		const direct = this.#deobfuscateMap.get(placeholder);
 		if (direct !== undefined) return direct;
 		const bare = placeholderWithoutFriendlyName(placeholder);
-		if (bare === undefined || this.#prefixIsSecretShaped(placeholder.slice(2, placeholder.indexOf("_")))) {
-			return undefined;
-		}
+		if (bare === undefined) return undefined;
+		const prefix = placeholder.slice(2, placeholder.indexOf("_"));
+		if (this.#prefixIsSecretShaped(prefix) || this.#prefixSpellsKnownSecretPart(prefix)) return undefined;
 		return this.#deobfuscateMap.get(bare);
+	}
+
+	// The bare-alias fallback cannot require the dropped prefix to be one this
+	// instance minted: a placeholder minted under a since-renamed friendly name
+	// must still restore on an instance (or a fresh, renamed-config instance)
+	// that never minted that name. What it CAN refuse is a prefix that itself
+	// carries secret material: `#prefixIsSecretShaped` only catches a prefix
+	// containing a whole known secret, so a forged prefix spelling only the
+	// opening of a longer secret (e.g. `GITHUBPATABC123` for a 43-char
+	// `github_pat_abc123…` secret) slipped through at every length above the
+	// exact-fit fixture. A prefix of at least `MIN_OBFUSCATE_SECRET_LEN`
+	// occurring inside any known secret's normalized form is secret-shaped
+	// for this fallback regardless of the secret's total length.
+	#prefixSpellsKnownSecretPart(prefix: string): boolean {
+		if (prefix.length < MIN_OBFUSCATE_SECRET_LEN) return false;
+		for (const values of [
+			this.#configuredSecretValues,
+			this.#mintedSecretValues,
+			this.#currentRegexSecretValues,
+			this.#sharedRegexSecretValues,
+		]) {
+			for (const value of values) {
+				if (value.length >= prefix.length && sanitizeForCollisionCheck(value).includes(prefix)) return true;
+			}
+		}
+		return false;
 	}
 
 	#deobfuscate(text: string): string {
