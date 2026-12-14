@@ -39,6 +39,7 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+const inheritContextRule = '"current" | "plan" | "checkpoint"' as const;
 
 /**
  * Keep a batch item's `model` key through undeclared-key deletion: argument
@@ -65,6 +66,7 @@ export const taskItemSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"inheritContext?": inheritContextRule,
 	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
@@ -76,6 +78,7 @@ const taskItemSchemaIsolated = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"isolated?": "boolean",
+	"inheritContext?": inheritContextRule,
 	"+": "delete",
 });
 
@@ -88,6 +91,7 @@ export const taskSchema = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"isolated?": "boolean",
+	"inheritContext?": inheritContextRule,
 	"+": "delete",
 });
 const taskSchemaNoIsolation = type({
@@ -98,6 +102,7 @@ const taskSchemaNoIsolation = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"inheritContext?": inheritContextRule,
 	"+": "delete",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
@@ -178,6 +183,7 @@ function createTaskSchema(options: {
 				...toolsField,
 				...gatedFields,
 				"isolated?": "boolean",
+				"inheritContext?": inheritContextRule,
 				"+": "delete",
 			});
 			return guardBatchAgent(
@@ -197,6 +203,7 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			"inheritContext?": inheritContextRule,
 			"+": "delete",
 		});
 		return guardBatchAgent(
@@ -218,6 +225,7 @@ function createTaskSchema(options: {
 			...toolsField,
 			...gatedFields,
 			"isolated?": "boolean",
+			"inheritContext?": inheritContextRule,
 			"+": "delete",
 		});
 	}
@@ -230,6 +238,7 @@ function createTaskSchema(options: {
 		...schemaFields,
 		...toolsField,
 		...gatedFields,
+		"inheritContext?": inheritContextRule,
 		"+": "delete",
 	});
 }

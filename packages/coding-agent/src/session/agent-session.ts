@@ -260,7 +260,7 @@ import { computeNonMessageTokens, type SystemPromptSources } from "./context-usa
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
-import type { PlanModeState } from "../plan-mode/state";
+import { filterStalePlanModeContextMessages, type PlanModeState } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
 import goalTodoContextPrompt from "../prompts/goals/goal-todo-context.md" with { type: "text" };
 import anthropicUsageWrapUpPrompt from "../prompts/system/anthropic-usage-wrap-up.md" with { type: "text" };
@@ -270,6 +270,7 @@ import interruptedThinkingTemplate from "../prompts/system/interrupted-thinking.
 import restoredSubagentsTemplate from "../prompts/system/restored-subagents.md" with { type: "text" };
 import manualContinuePrompt from "../prompts/system/manual-continue.md" with { type: "text" };
 import planModeActivePrompt from "../prompts/system/plan-mode-active.md" with { type: "text" };
+import planModeDesignActivePrompt from "../prompts/system/plan-mode-design-active.md" with { type: "text" };
 import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" with { type: "text" };
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
@@ -383,6 +384,7 @@ import {
 import type {
 	AgentSessionConfig,
 	AgentSessionDisposeOptions,
+	ArmPrewalkOptions,
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
@@ -1236,6 +1238,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly restrictToolNames: boolean;
 	/** Restricted session that admits its bound extensions' tools; revived restricted subagents inherit it. */
 	readonly allowRestrictedExtensionTools: boolean;
+	/** Whether tool reconciliation guarantees `todo` will be enabled when prewalk claims it. */
+	readonly canReconcilePrewalkTodo: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
 	#costGate: CostGateApi;
@@ -2602,15 +2606,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Arm prewalk outside the normal startup path so an explicit slash command starts immediately.
+	 * Arm prewalk outside the normal startup path so an explicit slash command or plan approval starts immediately;
+	 * `options` controls plan-nudge suppression and whether an active arm is replaced.
 	 */
-	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
-		return this.#prewalk.arm(target, thinkingLevel);
+	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: ArmPrewalkOptions): boolean {
+		return this.#prewalk.arm(target, thinkingLevel, options);
 	}
 
 	/** Whether prewalk claims `todo` regardless of `todo.enabled`; read by the tool registry (`ToolSession.prewalkOwnsTodo`). */
 	get prewalkOwnsTodo(): boolean {
 		return this.#prewalk.ownsTodo;
+	}
+
+	/** Whether the transcript ends with an unanswered prompt that an idle continue will resume directly. */
+	hasUnansweredPrompt(): boolean {
+		return this.#recovery.hasUnansweredPrompt();
 	}
 
 	/**
@@ -2693,6 +2703,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.restrictToolNames = config.restrictToolNames === true;
 		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
+		this.canReconcilePrewalkTodo =
+			!this.restrictToolNames &&
+			config.reconcileSettingsGatedTools !== undefined &&
+			config.canReconcilePrewalkTodo !== false;
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
@@ -3404,7 +3418,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
-			transformContext: (messages, signal) => this.#transformContext(messages, signal),
+			transformContext: async (messages, signal) =>
+				filterStalePlanModeContextMessages(await this.#transformContext(messages, signal), this.#planModeState),
 			convertToLlm: config.convertToLlm ?? ((messages, model) => convertToLlm(messages, model, this.#obfuscator)),
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
@@ -9867,6 +9882,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setPlanModeState(state: PlanModeState | undefined): void {
+		const prev = this.#planModeState;
+		if (prev?.enabled && state?.enabled && (prev.style ?? "spec") !== (state.style ?? "spec")) {
+			this.#dropModeContext(PLAN_MODE_CONTEXT_MESSAGE_TYPE, "plan-mode-style-change");
+		}
 		this.#planModeState = state;
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
@@ -10034,11 +10053,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
 		const branch = this.sessionManager.getBranchView();
+		const inheritedThroughEntryId = this.sessionManager.getHeader()?.inheritedThroughEntryId;
+		const inheritedIds = inheritedThroughEntryId
+			? new Set(this.sessionManager.getBranch(inheritedThroughEntryId).map(e => e.id))
+			: undefined;
 		// /clear cancels checkpoints as well as clearing messages, including on resume.
 		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
 		for (let i = start; i < branch.length; i++) {
 			const entry = branch[i]!;
 			if (entry.type === "message") messageCount++;
+			if (inheritedIds?.has(entry.id)) continue;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
 				pending = {
@@ -10222,7 +10246,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const planExists = fs.existsSync(resolvedPlanPath);
 		// Capability gates, not the visible surface: mounted tool commands stay callable.
 		const capableToolNames = this.getEnabledToolNames();
-		const content = prompt.render(planModeActivePrompt, {
+		const template = state.style === "design" ? planModeDesignActivePrompt : planModeActivePrompt;
+		const content = prompt.render(template, {
 			planFilePath: displayPlanPath,
 			planExists,
 			askToolName: "ask",
@@ -10242,6 +10267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "custom",
 			customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 			content,
+			details: { style: state.style ?? "spec" },
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -15745,16 +15771,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// The rewound turn's reply is the exploration branch's newest, so this records its prompt.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
+		const exploredLeafId = this.sessionManager.getLeafId();
+		const summaryDetails = {
+			startedAt: checkpointState.startedAt,
+			...(exploredLeafId ? { exploredLeafId } : {}),
+		};
 		this.#bash.withBranchTransition(() => {
 			try {
-				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
-					startedAt: checkpointState.startedAt,
-				});
+				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, summaryDetails);
 			} catch (error) {
 				logger.warn("Rewind branch checkpoint missing, falling back to root", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
+				this.sessionManager.branchWithSummary(null, report, summaryDetails);
 			}
 		});
 		// The cut branch may hold the live preset's entry: record it where the session now continues.
@@ -17033,6 +17062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
+		const outgoingPrewalkState = this.#prewalk.state;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -17280,6 +17310,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			if (switchingToDifferentSession && this.#prewalk.state === outgoingPrewalkState) {
+				await this.#prewalk.clearForSessionSwitch();
+			}
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

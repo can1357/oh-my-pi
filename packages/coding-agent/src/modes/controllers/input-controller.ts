@@ -228,6 +228,7 @@ const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
+	"design",
 	"vibe",
 	"precise",
 	"goal",
@@ -865,7 +866,13 @@ export class InputController {
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
-			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
+			[
+				"app.plan.toggle",
+				() =>
+					void (this.ctx.planModeEnabled && this.ctx.planModeStyle === "design"
+						? this.ctx.handleDesignModeCommand()
+						: this.ctx.handlePlanModeCommand()),
+			],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],

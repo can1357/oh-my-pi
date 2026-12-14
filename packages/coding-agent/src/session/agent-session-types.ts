@@ -168,6 +168,17 @@ export interface Prewalk {
 	thinkingLevel?: ConfiguredThinkingLevel;
 }
 
+/** Options for arming a prewalk handoff programmatically. */
+export interface ArmPrewalkOptions {
+	/**
+	 * Skip injecting `prewalk-plan.md` because a user-approved plan is already active; still
+	 * enforces the `todo` + first edit/write handoff gate and continuation nudges.
+	 */
+	skipPlanNudge?: boolean;
+	/** Replace any existing pending prewalk arm instead of returning `false`. */
+	replace?: boolean;
+}
+
 /**
  * PlanYolo starts in read-only plan mode, auto-approves the proposal, then
  * switches to a target model for implementation.
@@ -370,6 +381,8 @@ export interface AgentSessionConfig {
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/** Re-resolves settings-gated tools against live settings; driven by `SessionTools.reconcileBuiltinTools`. */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
+	/** Whether `reconcileBuiltinTools()` guarantees `todo` when prewalk claims it. */
+	canReconcilePrewalkTodo?: boolean;
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	/** Persistent controls: projected onto main turns by `prepareConversationRequest`, replayed by side turns and native compaction. */

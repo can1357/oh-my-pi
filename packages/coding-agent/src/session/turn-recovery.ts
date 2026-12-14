@@ -4157,6 +4157,12 @@ export class TurnRecovery {
 	 * @returns the prompt to resume; undefined while busy, or when an assistant
 	 * turn already answers the last prompt.
 	 */
+	hasUnansweredPrompt(): boolean {
+		const messages = this.#host.agent.state.messages;
+		let tail = conversationEnd(messages);
+		while (tail > 0 && isCutOffAssistant(messages[tail - 1])) tail--;
+		return unansweredPrompt(messages, tail) !== undefined;
+	}
 	prepareResume(): AgentMessage | undefined {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return undefined;
 		const messages = this.#host.agent.state.messages;
