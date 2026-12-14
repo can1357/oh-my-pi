@@ -121,9 +121,7 @@ export function recordStepsSent(sessionManager: SessionManager, sent: number, pr
 export function readStepProgress(entries: readonly FileEntry[]): StepProgress | undefined {
 	let prompts: string[] | undefined;
 	let sent = 0;
-	const start = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
+	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== TASK_STEPS_ENTRY || !isRecord(entry.data)) continue;
 		const data = entry.data;
 		if (Array.isArray(data.prompts) && data.prompts.every(text => typeof text === "string")) prompts = data.prompts;
