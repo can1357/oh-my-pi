@@ -8,7 +8,8 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
 import { assistantMessage, messageUpdate, useControllerEnv } from "../../helpers/ucodingagen14";
@@ -42,7 +43,7 @@ describe("EventController finalizes assistant block when tool-call args stream",
 			true,
 		],
 	] as const)("finalizes %s", async (_name, content, usageRow, finalized) => {
-		if (usageRow) cfgDisplayShowTokenUsage.set(settings, true);
+		if (usageRow) cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 		const message = assistantMessage([...content]);
 		const { controller, streaming } = createFixture(message);
 		await controller.handleEvent(messageUpdate(message));
@@ -50,7 +51,7 @@ describe("EventController finalizes assistant block when tool-call args stream",
 	});
 
 	it("emits the per-turn usage row with the turn's local timestamp at message_end", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
+		cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 		const message = assistantMessage([{ type: "text", text: "done" }], {
 			usage: { ...assistantMessage().usage, input: 1234, output: 7, totalTokens: 1241 },
 			// Single-digit local fields exercise zero-padding.

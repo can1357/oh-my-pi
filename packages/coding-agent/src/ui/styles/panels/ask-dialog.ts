@@ -19,6 +19,7 @@ import {
 	type PaintContext,
 	type Painter,
 } from "@oh-my-pi/pi-tui/term/paint";
+import { defineRoleWidget, type Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -88,11 +89,9 @@ function noteSuffix(theme: Theme, note: string | undefined): string {
 export function pillChipsLine(theme: Theme, pills: readonly AskPill[], note: string | undefined): string {
 	const { shown, hidden } = foldPills(pills);
 	const chips = shown.map(pill =>
-		pill.chosen
-			? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
-			: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
+		pill.chosen ? theme.bg("selectedBg", theme.fg("success", ` ✓ ${pill.cut} `)) : theme.fg("dim", ` ${pill.cut} `),
 	);
-	if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
+	if (hidden > 0) chips.push(theme.fg("dim", ` +${hidden} `));
 	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? noteSuffix(theme, note) : ""}`;
 }
 
@@ -250,15 +249,25 @@ function title(model: AskDialogModel): string {
 }
 
 const looks = new Map<string, Painter>();
+const lookMice = new Map<string, NonNullable<Widget["mouse"]>>();
 
 /**
  * Register another card drawn on the `omp.ask.card` role (an HTML form uses
  * the ask card's native roles): a card whose `term.look` is `look` paints
  * with `painter`.
  */
-export function defineAskCardLook(look: string, painter: Painter): void {
+export function defineAskCardLook(look: string, painter: Painter, mouse?: Widget["mouse"]): void {
 	looks.set(look, painter);
+	if (mouse) lookMice.set(look, mouse);
 }
+
+defineRoleWidget("col", "omp.ask.card", {
+	mouse(node, mouse, at, cx, hit) {
+		const look = termOf<{ look: string }>(node).look;
+		const handle = look === undefined ? undefined : lookMice.get(look);
+		return handle?.(node, mouse, at, cx, hit) ?? false;
+	},
+});
 
 // An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
 defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));

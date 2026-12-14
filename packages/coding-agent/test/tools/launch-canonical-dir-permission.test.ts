@@ -17,19 +17,19 @@ function failRealpath(dir: string, code: string): void {
 }
 
 it.each(["EPERM", "EACCES"])("resolves the normalized absolute path when realpath throws %s", async code => {
-	using dir = TempDir.createSync("@omp-canonical-");
+	using dir = TempDir.createSync("omp-canonical-");
 	failRealpath(path.resolve(dir.path()), code);
 	await expect(canonicalProjectDir(dir.path())).resolves.toBe(path.resolve(dir.path()));
 });
 
 it("rethrows realpath errors that are not missing-path or permission errors", async () => {
-	using dir = TempDir.createSync("@omp-canonical-");
+	using dir = TempDir.createSync("omp-canonical-");
 	failRealpath(path.resolve(dir.path()), "ELOOP");
 	await expect(canonicalProjectDir(dir.path())).rejects.toMatchObject({ code: "ELOOP" });
 });
 
 it("still resolves symlinks to their real target when realpath succeeds", async () => {
-	using dir = TempDir.createSync("@omp-canonical-");
+	using dir = TempDir.createSync("omp-canonical-");
 	const target = dir.join("target");
 	await fs.mkdir(target);
 	await fs.symlink(target, dir.join("link"), "dir");

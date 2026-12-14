@@ -35,7 +35,13 @@ import {
 	toCodes,
 } from "./retain-entry";
 import { countUserTurns, extractMessages, retentionStart } from "./transcript";
-import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
+import {
+	type DrainResult,
+	HindsightOutbox,
+	type RetainInput,
+	type TranscriptReceipt,
+	type TranscriptRetain,
+} from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
 export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
@@ -118,17 +124,20 @@ export interface HindsightSessionStateOptions {
  * `enqueue` resolves; flushes deliver every pending event for this destination,
  * including ones earlier processes left behind.
  *
- * Transcript auto-retains (`HindsightSessionState.retainSession` in
- * `full-session` mode, `#retainSinceMarker` in `last-turn` mode) are
- * intentionally not routed through this queue — each submits a transcript as
- * one item and already runs `async: true` server-side.
+ * Transcript auto-retains (`HindsightSessionState.retainSession` in `full-session`
+ * mode, `#retainSinceMarker` in `last-turn` mode) are not queued: each submits a
+ * transcript as one item and already runs `async: true` server-side. Their
+ * session-end `remaining` run is the exception: the payload is persisted here
+ * before the direct send, so a shutdown deadline can abort the send without
+ * losing the turns.
  */
 export class HindsightRetainQueue {
 	readonly #state: HindsightSessionState;
 	readonly #agentDir: string;
 	#outbox?: HindsightOutbox;
 	#timer?: NodeJS.Timeout;
-	#flushing?: Promise<void>;
+	/** The in-flight drain; resolves `true` when it ended without a retryable failure or contention. */
+	#flushing?: Promise<boolean>;
 	#closed = false;
 	/** Events this queue published since its last drain started. */
 	#pending = 0;
@@ -172,6 +181,33 @@ export class HindsightRetainQueue {
 		this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
 	}
 
+	/**
+	 * Persists a remaining-turn transcript before its direct send, replacing a pending
+	 * snapshot of the same document. Deliberately not gated on {@link dispose}: the final
+	 * retain runs on a disposed state (see `hindsight-auto-retain.test.ts`). Not counted in
+	 * {@link #pending}: the direct send owns delivery, and a snapshot it leaves behind (aborted
+	 * at the shutdown deadline) waits for the next start's drain, so a flush already in
+	 * flight must not re-drain it alongside that send.
+	 */
+	persistTranscript(retain: TranscriptRetain): Promise<TranscriptReceipt> {
+		return this.#getOutbox().enqueueTranscript(retain);
+	}
+
+	/** Drops the durable copy of a transcript its direct send delivered, unless a newer snapshot replaced it. */
+	discardTranscript(receipt: TranscriptReceipt): Promise<void> {
+		return this.#getOutbox().discard(receipt);
+	}
+
+	/** Drops any pending snapshot of a document a direct send just replaced with the live transcript. */
+	discardDocument(sessionId: string, documentId: string): Promise<void> {
+		return this.#getOutbox().discardDocument(sessionId, documentId);
+	}
+
+	/** Runs a direct send that supersedes a pending snapshot apart from this process's drains of the destination. */
+	deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		return this.#getOutbox().deliverExclusively(deliver);
+	}
+
 	#schedule(delay: number): void {
 		if (!this.#closed && !this.#timer) {
 			this.#timer = setTimeout(() => {
@@ -190,23 +226,30 @@ export class HindsightRetainQueue {
 		}
 
 		if (this.#flushing) {
-			// Coalesce: wait for the in-flight drain, then drain anything that
-			// landed after it started so we don't strand items.
-			await this.#flushing;
-			if (this.#pending > 0) await this.flush();
+			// Coalesce: wait for the in-flight drain and any re-drain its owner starts, then
+			// drain anything that landed after them so we don't strand items.
+			let drained = true;
+			while (this.#flushing) drained = await this.#flushing;
+			if (drained && this.#pending > 0) await this.flush();
 			return;
 		}
 
 		this.#pending = 0;
 		this.#flushing = this.#drain();
+		let drained: boolean;
 		try {
-			await this.#flushing;
+			drained = await this.#flushing;
 		} finally {
 			this.#flushing = undefined;
 		}
+		// An event published after this drain took its outbox snapshot missed it. Drain it now
+		// instead of waiting for another caller to flush, unless the drain failed or met
+		// contention: the retry it scheduled picks the event up without bypassing its backoff.
+		if (drained && this.#pending > 0) await this.flush();
 	}
 
-	async #drain(): Promise<void> {
+	/** Returns whether the drain ended without a retryable failure or contention; otherwise it scheduled a retry. */
+	async #drain(): Promise<boolean> {
 		const notice = (message: string) => this.#state.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
 		let outbox: HindsightOutbox;
 		let result: DrainResult;
@@ -220,7 +263,7 @@ export class HindsightRetainQueue {
 				`Hindsight outbox unavailable: ${memoryNoticeErrorText(errorText)}. Undelivered memories stay on disk.`,
 			);
 			this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
-			return;
+			return false;
 		}
 		if (result.quarantined > 0) {
 			notice(
@@ -229,10 +272,13 @@ export class HindsightRetainQueue {
 		}
 		if (result.error === undefined) {
 			this.#failures = 0;
-			// Another holder owns this destination (draining it, or enqueueing a batch
-			// that may still roll back); events it did not list wait for us.
-			if (result.busy) this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
-			return;
+			// Another holder owns this destination (draining it, sending a transcript directly, or
+			// enqueueing a batch that may still roll back); events it did not list wait for us.
+			if (result.busy) {
+				this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
+				return false;
+			}
+			return true;
 		}
 		logger.warn("Hindsight retain delivery failed", {
 			bankId: this.#state.bankId,
@@ -248,6 +294,7 @@ export class HindsightRetainQueue {
 		// Exponential backoff from the debounce interval; ±20% jitter spreads processes sharing an outage.
 		const backoff = Math.min(RETAIN_RETRY_MAX_MS, RETAIN_FLUSH_INTERVAL_MS * 2 ** (this.#failures - 1));
 		this.#schedule(Math.round(backoff * (0.8 + Math.random() * 0.4)));
+		return false;
 	}
 
 	dispose(): void {
@@ -451,9 +498,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/**
 	 * The `full-session` retain: sends the whole transcript as the session's one document, with
 	 * its incremental cache (`last-turn` retains go through {@link #retainSinceMarker}); `signal`
-	 * cancels a retain that has not been sent yet.
+	 * cancels a retain that has not been sent yet. `persist` marks the session-end remaining-turn
+	 * retain: its payload is written to the outbox first, replacing a stale pending snapshot of the
+	 * same document, so a shutdown deadline cannot drop it. Every snapshot, a persisted session-end
+	 * one included, upserts the one session document, and every delivered send drops any pending
+	 * snapshot of it.
 	 */
-	async retainSession(messages: HindsightMessage[], options: { signal?: AbortSignal } = {}): Promise<void> {
+	async retainSession(
+		messages: HindsightMessage[],
+		options: { signal?: AbortSignal; persist?: boolean } = {},
+	): Promise<void> {
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const boundary = this.#lastRetainedMessageIndex;
@@ -470,13 +524,25 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const { transcript: newPart } = prepareRetentionTranscript(newMessages, true, { includeTimestamps: true });
 		if (!newPart) return;
 		const transcript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
-
-		await this.#sendRetain({
+		const request: RetainRequest = {
 			documentId: this.sessionId,
 			transcript,
 			timestamp: sourceTimestamp,
 			metadataSessionId: this.sessionId,
 			signal: options.signal,
+		};
+		if (options.persist) await this.#persistTranscript(request);
+
+		options.signal?.throwIfAborted();
+		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+		// A drain sending an older snapshot of this document must not land after the live transcript,
+		// nor start before the discard; until then its drains defer.
+		await this.retainQueue.deliverExclusively(async () => {
+			options.signal?.throwIfAborted();
+			await this.#postRetain(request);
+			// The live transcript holds every turn a pending snapshot of this document does, whoever
+			// wrote it: replaying that snapshot later would replace this send with older content.
+			await this.#discardDelivered(() => this.retainQueue.discardDocument(this.sessionId, this.sessionId));
 		});
 		this.#cachedTranscript = transcript;
 		// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
@@ -484,18 +550,27 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = messages.length;
 	}
 
+	/**
+	 * Sends the window a pending record holds ({@link #retainSinceMarker}). `persist`, set for a
+	 * `remaining` retain, first writes the window to the outbox under the record's document and
+	 * session ids, so an abort stops only the direct send and the next start replays that same
+	 * document; a delivered send drops the copy. A window the bank refuses keeps its copy, which
+	 * the outbox quarantines for review.
+	 */
 	async #sendPendingRetain(
 		sessionManager: SessionManager,
 		ownership: RetainOwnership,
 		pendingEntryId: string,
 		request: RetainRequest,
+		persist: boolean,
 	): Promise<"sent" | "refused" | "stale"> {
+		const persisted = persist ? await this.#persistTranscript(request) : undefined;
+		request.signal?.throwIfAborted();
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		request.signal?.throwIfAborted();
 		if (!this.#ownsPending(sessionManager, ownership, pendingEntryId)) return "stale";
 		try {
 			await this.#postRetain(request);
-			return "sent";
 		} catch (err) {
 			if (err instanceof HindsightError && REJECTED_PAYLOAD_STATUSES.has(err.statusCode ?? 0)) {
 				logger.warn("Hindsight: retain refused by bank; passing over window", {
@@ -509,12 +584,53 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			}
 			throw err;
 		}
+		// Delivered directly: the durable copy is no longer needed. One a concurrent drain
+		// already sent is simply gone; one a newer snapshot replaced stays for delivery.
+		if (persisted) await this.#discardDelivered(() => this.retainQueue.discardTranscript(persisted));
+		return "sent";
 	}
 
-	async #sendRetain(request: RetainRequest): Promise<void> {
-		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		request.signal?.throwIfAborted();
-		await this.#postRetain(request);
+	/**
+	 * Write-ahead of a remaining-turn transcript: the shutdown budget may abort the request (or
+	 * this process) before the server acknowledges it, and the outbox entry is what the next start
+	 * drains. Undefined when the outbox cannot take it; the direct send still goes.
+	 */
+	async #persistTranscript(request: RetainRequest): Promise<TranscriptReceipt | undefined> {
+		try {
+			return await this.retainQueue.persistTranscript({
+				sessionId: request.metadataSessionId,
+				documentId: request.documentId,
+				content: request.transcript,
+				context: this.config.retainContext,
+				tags: this.#transcriptTags() ?? [],
+				timestamp: request.timestamp,
+			});
+		} catch (err) {
+			logger.warn("Hindsight: could not persist the last turns before retaining", {
+				bankId: this.bankId,
+				error: String(err),
+			});
+			return undefined;
+		}
+	}
+
+	async #discardDelivered(discard: () => Promise<void>): Promise<void> {
+		try {
+			await discard();
+		} catch (err) {
+			logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
+				bankId: this.bankId,
+				error: String(err),
+			});
+		}
+	}
+
+	/** Tags of a transcript retain: the retain tags plus `hindsight.conversationTags`, without duplicates. */
+	#transcriptTags(): string[] | undefined {
+		const { conversationTags } = this.config;
+		return conversationTags.length
+			? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
+			: this.retainTags;
 	}
 
 	async #postRetain({ documentId, transcript, timestamp, metadataSessionId, signal }: RetainRequest): Promise<void> {
@@ -522,9 +638,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			documentId,
 			context: this.config.retainContext,
 			metadata: { session_id: metadataSessionId },
-			tags: this.retainTags,
+			tags: this.#transcriptTags(),
 			timestamp,
 			async: true,
+			// Same mode as an outbox replay, so both paths overwrite the document identically.
+			updateMode: "replace",
 			signal,
 		});
 	}
@@ -562,20 +680,20 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * `auto`: retains once `retainEveryNTurns` user turns arrived since the last retain.
 	 * `remaining`: retains once this process added a user turn since then. In `last-turn`
 	 * mode either sends what no earlier retain sent ({@link #retainSinceMarker}).
+	 * A `remaining` run persists its payload to the outbox before sending, so an abort only
+	 * stops the direct send: the turns are delivered from the outbox on the next start.
 	 */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
 		if (!this.config.autoRetain) return;
 		const signal = kind === "remaining" ? this.#remainingSignal : undefined;
-		if (signal?.aborted) return;
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
 		const start = retentionStart(entries, manager.getHeader?.());
 		const userTurns = countUserTurns(entries, start);
-		const newTurns =
-			kind === "remaining"
-				? userTurns - Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart)
-				: userTurns - this.lastRetainedTurn;
+		const retainedThrough =
+			kind === "remaining" ? Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart) : this.lastRetainedTurn;
+		const newTurns = userTurns - retainedThrough;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
 		if (this.config.retainMode === "last-turn") {
 			const everyNTurns = kind === "remaining" ? newTurns : this.config.retainEveryNTurns;
@@ -586,7 +704,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (messages.length === 0) return;
 
 		try {
-			await this.retainSession(messages, { signal });
+			await this.retainSession(messages, { signal, persist: kind === "remaining" });
 			this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
@@ -598,6 +716,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				});
 			}
 		} catch (err) {
+			// An abort still persisted the payload; it is not a failure and the next start drains it.
 			if (signal?.aborted) return;
 			logger.warn("Hindsight: auto-retain failed", {
 				providerSessionId: this.sessionId,
@@ -629,7 +748,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * for `retainEveryNTurns` new turns, so without this a session shorter than that never
 	 * reaches the bank and a longer one loses its last turns. Honors `autoRetain`; subagent
 	 * aliases, which never auto-retain, do nothing. Aborting `signal` cancels the retain,
-	 * also mid-request.
+	 * also mid-request; the turns are already in the outbox and the next start sends them.
 	 */
 	retainRemainingTurns(signal?: AbortSignal): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
@@ -671,9 +790,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * A `last-turn` retain: sends what no earlier retain to this scope sent, as one new
 	 * document, then appends a marker naming the last entry it sent ({@link nextRetainWindow}).
 	 * `forced` (`/memory enqueue`) also sends the last turns again. `everyNTurns` sizes the
-	 * window of a session with no marker; `signal` cancels a `remaining` retain before each
-	 * flush and during its send. Runs inside {@link #drainRetains}, so two turn ends never read
-	 * the same marker.
+	 * window of a session with no marker. A `remaining` retain writes each window to the outbox
+	 * before its send ({@link #sendPendingRetain}); `signal` cancels its direct sends, so an
+	 * abort leaves the window it reached in the outbox. Runs inside {@link #drainRetains}, so
+	 * two turn ends never read the same marker.
 	 *
 	 * In the step that reads the window, it appends a pending record of that window
 	 * ({@link persistRetainPending}), and it sends only once the session's storage holds the
@@ -703,28 +823,33 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		const persist = kind === "remaining";
 		let sentMessages = 0;
 		try {
 			let entries = sessionManager.getEntries();
 			let start = retentionStart(entries, sessionManager.getHeader?.());
 			let unfinished = findUnfinishedRetain(entries, scope, start);
 			while (unfinished) {
-				if (signal?.aborted) return;
 				if (!(await this.#durable(sessionManager, ownership, unfinished.pendingEntryId))) return;
-				const outcome = await this.#sendPendingRetain(sessionManager, ownership, unfinished.pendingEntryId, {
-					documentId: unfinished.documentId,
-					transcript: unfinished.transcript,
-					timestamp: new Date(unfinished.sourceTime),
-					metadataSessionId: unfinished.sessionId,
-					signal,
-				});
+				const outcome = await this.#sendPendingRetain(
+					sessionManager,
+					ownership,
+					unfinished.pendingEntryId,
+					{
+						documentId: unfinished.documentId,
+						transcript: unfinished.transcript,
+						timestamp: new Date(unfinished.sourceTime),
+						metadataSessionId: unfinished.sessionId,
+						signal,
+					},
+					persist,
+				);
 				if (outcome === "stale") return;
 				if (!this.#completeRetain(sessionManager, ownership, unfinished, outcome === "refused")) return;
 				entries = sessionManager.getEntries();
 				start = retentionStart(entries, sessionManager.getHeader?.());
 				unfinished = findUnfinishedRetain(entries, scope, start);
 			}
-			if (signal?.aborted) return;
 			const window = nextRetainWindow(entries, scope, {
 				start,
 				everyNTurns,
@@ -750,13 +875,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					sessionIdCodes: toCodes(sendingId),
 				});
 				if (!(await this.#durable(sessionManager, ownership, pendingEntryId))) return;
-				const outcome = await this.#sendPendingRetain(sessionManager, ownership, pendingEntryId, {
-					documentId: `${sendingId}-r-${documentTime}`,
-					transcript,
-					timestamp: new Date(sourceTime),
-					metadataSessionId: sendingId,
-					signal,
-				});
+				const outcome = await this.#sendPendingRetain(
+					sessionManager,
+					ownership,
+					pendingEntryId,
+					{
+						documentId: `${sendingId}-r-${documentTime}`,
+						transcript,
+						timestamp: new Date(sourceTime),
+						metadataSessionId: sendingId,
+						signal,
+					},
+					persist,
+				);
 				if (outcome === "stale") return;
 				const completed = this.#completeRetain(
 					sessionManager,

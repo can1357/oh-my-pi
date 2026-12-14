@@ -163,6 +163,18 @@ disabledExtensions:
    - extension-module:foo
 ```
 
+A project or `--config` list adds to the global one. To turn one globally
+disabled module back on in a project, list it in `enabledExtensions`:
+
+```yaml
+enabledExtensions:
+   - extension-module:foo
+```
+
+An id in `enabledExtensions` stays enabled even when a `disabledExtensions` list
+names it. In `/extensions`, an item a project or `--config` layer pins this way
+shows why its switch is blocked.
+
 An explicitly configured file path bypasses this name filter. Explicit-only
 sessions (`--no-extensions` / `disableExtensionDiscovery`) also omit the settings
 disable list entirely.
@@ -174,7 +186,7 @@ the list cannot disable them.
 
 ### Live source changes
 
-In the main session, changes to `extensions` or `disabledExtensions`, and a
+In the main session, changes to `extensions`, `disabledExtensions` or `enabledExtensions`, and a
 change of the session's working directory (`/move`, resuming a session from
 another project), re-scope settings-governed sources. Sources that leave the
 discovered set are suspended: their handlers, commands, tools, renderers,

@@ -526,6 +526,8 @@ const refused = {
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
 return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
+		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
 			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
 			banner: {
@@ -540,18 +542,18 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			offscreenPressScrolled: false,
 			farDrag: "sent",
 			farDragMisses: [],
-			fill: 'tab.fill("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			type: 'tab.type("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleFill: 'handle.fill() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleType: 'handle.type() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handlePress: 'handle.press() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed> saying "OK"',
-			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed> saying "OK"',
-			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal> saying "Stay signed in"',
+			fill: `tab.fill("#name") blocked: covered by ${modal}`,
+			type: `tab.type("#name") blocked: covered by ${modal}`,
+			press: `tab.press("Enter", { selector: "#name" }) blocked: covered by ${modal}`,
+			handleFill: `handle.fill() blocked: covered by ${modal}`,
+			handleType: `handle.type() blocked: covered by ${modal}`,
+			handlePress: `handle.press() blocked: covered by ${modal}`,
+			frameFill: `frame.fill("#deep") blocked: covered by ${framed}`,
+			framePress: `frame.press("Enter", { selector: "#deep" }) blocked: covered by ${framed}`,
+			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+			tern: { fill: modal, type: modal, press: modal },
 		});
 	});
 
@@ -1113,17 +1115,26 @@ return {
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
 		const html = `<!doctype html>
 <input id="number" type="number"><input id="text"><input id="email" type="email" multiple>
-<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">`;
+<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">
+<input id="reset-number" type="number" value="1" oninput="queueMicrotask(() => this.value = '1')">`;
 		const code = `await tab.fill("#number", " +.5 ");
+const decimal = await tab.value("#number");
+await tab.fill("#number", " +1e+2 ");
+const exponent = await tab.value("#number");
+const malformed = await tab.fill("#number", "1.2.3").then(() => "", error => error.message);
 await tab.fill("#text", "one\\r\\ntwo\\n");
 await tab.fill("#email", " a@b , c@d ");
 const reset = await tab.fill("#date", "2026-10-12").then(() => "", error => error.message);
-return [await tab.value("#number"), await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset];`;
+const resetNumber = await tab.fill("#reset-number", " +.5 ").then(() => "", error => error.message);
+return [decimal, exponent, malformed, await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset, resetNumber];`;
 		expect(await runInTab(html, code)).toEqual([
 			".5",
+			"1e+2",
+			expect.stringContaining("did not retain the requested value"),
 			"one two",
 			"a@b,c@d",
 			"2026-01-01",
+			expect.stringContaining("did not retain the requested value"),
 			expect.stringContaining("did not retain the requested value"),
 		]);
 	}, 30_000);
@@ -2022,6 +2033,54 @@ return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(c
 			`await tab.fill('input[name="projectName"], label/Project name', "omp");`,
 			20,
 			["is not a valid selector", "a label/ prefix applies to the whole selector and cannot join a CSS list"],
+			"timed out",
+		],
+		[
+			"a wait given a timeout fails at once on a selector the page cannot parse, even one spanning lines",
+			"<p>page</p>",
+			`await tab.waitFor("window.app &&\\n window.app.ready === true", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed wait on an empty selector fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("", { timeout: 60000 });`,
+			20,
+			["The provided selector is empty"],
+			"timed out",
+		],
+		[
+			"a timed wait on a slash prefix no query handler owns fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("foo/bar", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed waitForSelector fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a wait for hidden fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { hidden: true });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed frame wait fails at once on a selector the page cannot parse",
+			'<iframe id="f" srcdoc="<p>inner</p>"></iframe>',
+			`await (await tab.frame("#f")).waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
 			"timed out",
 		],
 	])(

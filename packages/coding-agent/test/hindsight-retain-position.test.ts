@@ -46,6 +46,7 @@ const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig =
 	retainEveryNTurns: 1,
 	retainOverlapTurns: 0,
 	retainContext: "omp",
+	conversationTags: [],
 	recallBudget: "mid",
 	recallMaxTokens: 1024,
 	recallTypes: [],

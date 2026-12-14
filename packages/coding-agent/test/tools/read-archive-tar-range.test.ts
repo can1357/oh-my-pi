@@ -23,7 +23,7 @@ function makeSession(cwd: string): ToolSession {
 }
 
 it("lists a plain TAR past the in-memory ceiling and reads only its selected small member", async () => {
-	await using temp = await TempDir.create("@read-tar-range-");
+	await using temp = await TempDir.create("read-tar-range-");
 	const archivePath = temp.join("large.tar");
 	await ar.writeArchive(archivePath, "tar", [
 		["fill.bin", new Uint8Array(6000)],
@@ -42,7 +42,7 @@ it("lists a plain TAR past the in-memory ceiling and reads only its selected sma
 });
 
 it("reuses a plain TAR index across member reads while its file-backed source remains readable", async () => {
-	await using temp = await TempDir.create("@read-tar-cache-");
+	await using temp = await TempDir.create("read-tar-cache-");
 	const archivePath = temp.join("members.tar");
 	await ar.writeArchive(archivePath, "tar", [
 		["first.txt", "first"],
@@ -81,7 +81,7 @@ it("reuses a plain TAR index across member reads while its file-backed source re
 
 for (const change of ["rewrite", "replace"] as const) {
 	it(`re-indexes a cached plain TAR after a same-size ${change}`, async () => {
-		await using temp = await TempDir.create("@read-tar-cache-change-");
+		await using temp = await TempDir.create("read-tar-cache-change-");
 		const archivePath = temp.join("members.tar");
 		await ar.writeArchive(archivePath, "tar", [["value.txt", "before"]]);
 		const originalTime = new Date("2020-01-02T00:00:00Z");

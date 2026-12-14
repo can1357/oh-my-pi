@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 function makeTempDir(): TempDir {
-	return TempDir.createSync("@pi-autoresearch-test-");
+	return TempDir.createSync("pi-autoresearch-test-");
 }
 
 function runs(metrics: number[], overrides: Record<number, Partial<ExperimentResult>> = {}): ExperimentResult[] {
@@ -365,7 +365,7 @@ function commandHarness(cwd: string, dirty = false) {
 describe("autoresearch slash command", () => {
 	let dbDir: TempDir;
 	beforeEach(() => {
-		dbDir = TempDir.createSync("@pi-autoresearch-cmd-");
+		dbDir = TempDir.createSync("pi-autoresearch-cmd-");
 		process.env.OMP_AUTORESEARCH_DB_DIR = dbDir.path();
 	});
 	afterEach(() => {

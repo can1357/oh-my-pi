@@ -61,7 +61,7 @@ import {
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
-import { type EditMode } from "../tools/details/edit";
+import { type EditMode, getPatchInputMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -487,6 +487,7 @@ const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
 
 /** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
 function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
+	if (getPatchInputMode(input) !== "apply_patch") return [];
 	const headers: Array<{ kind: string; path: string }> = [];
 	for (const line of input.split("\n")) {
 		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));
@@ -538,6 +539,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
+		// else, and an open native session roots the resolver that captures this tool and its session.
+		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
+		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+		});
 	}
 
 	get mode(): EditMode {
@@ -588,6 +598,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	get customWireName(): string | undefined {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
+
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
 
 	/**
 	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:
@@ -868,11 +881,25 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			notes.push(
-				repaired
-					? `Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`
-					: `Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
-			);
+			if (repaired?.status === "repaired") {
+				notes.push(
+					`Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`,
+				);
+			} else if (repaired?.status === "skipped") {
+				const detail =
+					repaired.reason === "removed"
+						? "was removed from disk"
+						: repaired.reason === "changed"
+							? "changed on disk"
+							: "could not be read from disk";
+				notes.push(
+					`Note: ${display} stopped parsing after this edit, but the file ${detail} while automatic syntax repair ran; the repair was skipped. Re-read the file before making further edits.`,
+				);
+			} else {
+				notes.push(
+					`Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
+				);
+			}
 		}
 		if (notes.length > 0) result.content.push({ type: "text", text: notes.join("\n\n") });
 		return result;

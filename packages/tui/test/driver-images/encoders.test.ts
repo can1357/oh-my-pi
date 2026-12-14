@@ -184,6 +184,31 @@ describe("fitImage", () => {
 	it("scales small images up to the caps", () => {
 		expect(fitImage(1, 1, { maxColumns: 4, maxRows: 4 }, cell)).toMatchObject({ columns: 4, rows: 4 });
 	});
+
+	it("keeps the aspect ratio when the width shrinks to whole columns", () => {
+		// 47.5px wide at 5 rows: 4 whole columns, so the height shrinks with the width.
+		const box = fitImage(95, 200, { maxColumns: 80, maxRows: 5 }, { w: 10, h: 20 });
+		expect(box).toEqual({ columns: 4, rows: 5, widthPx: 40, heightPx: 84 });
+		expect(box.widthPx / box.heightPx).toBeCloseTo(95 / 200, 2);
+	});
+
+	it("lays out in the displayed cell and sizes the raster in the protocol cell", () => {
+		// Displayed 16x20 cells, rasters in 10x20 cells the terminal stretches to 16x20.
+		const layout = { w: 16, h: 20 };
+		const raster = { w: 10, h: 20 };
+		// A square: 10 columns of 16px by 8 rows of 20px, encoded 100x160 (shown 160x160).
+		expect(fitImage(160, 160, {}, layout, raster)).toEqual({ columns: 10, rows: 8, widthPx: 100, heightPx: 160 });
+		expect(fitImage(100, 100, { maxColumns: 10, maxRows: 8 }, layout, raster)).toEqual({
+			columns: 10,
+			rows: 8,
+			widthPx: 100,
+			heightPx: 160,
+		});
+		// Row-limited, the width is not whole columns: 6 columns (96 shown px), 96 shown px tall.
+		const box = fitImage(100, 100, { maxColumns: 20, maxRows: 5 }, layout, raster);
+		expect(box).toEqual({ columns: 6, rows: 5, widthPx: 60, heightPx: 96 });
+		expect((box.widthPx * layout.w) / raster.w / box.heightPx).toBeCloseTo(1, 5);
+	});
 });
 
 describe("anchored sequences", () => {

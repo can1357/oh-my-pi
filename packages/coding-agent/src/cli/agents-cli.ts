@@ -60,11 +60,19 @@ function toFrontmatter(agent: AgentDefinition): Record<string, unknown> {
 
 	if (agent.tools !== undefined) frontmatter.tools = agent.tools;
 	if (agent.spawns !== undefined) frontmatter.spawns = agent.spawns;
+	// An empty list is written as `none`: a YAML `[]` would read back the same, but `none` says what it means.
+	if (agent.mcp !== undefined) frontmatter.mcp = agent.mcp.length === 0 ? "none" : agent.mcp;
 	if (agent.model && agent.model.length > 0) frontmatter.model = agent.model;
 	if (agent.thinkingLevel) frontmatter.thinkingLevel = agent.thinkingLevel;
 	if (agent.output !== undefined) frontmatter.output = agent.output;
 	if (agent.blocking) frontmatter.blocking = true;
 	if (agent.structured) frontmatter.structured = true;
+	if (agent.autoloadSkills !== undefined) frontmatter.autoloadSkills = agent.autoloadSkills;
+	if (agent.skills !== undefined) frontmatter.skills = agent.skills;
+	if (agent.readSummarize !== undefined) frontmatter.readSummarize = agent.readSummarize;
+	if (agent.memory !== undefined) frontmatter.memory = agent.memory;
+	if (agent.prewalk !== undefined) frontmatter.prewalk = agent.prewalk;
+	if (agent.advisor !== undefined) frontmatter.advisor = agent.advisor;
 
 	return frontmatter;
 }

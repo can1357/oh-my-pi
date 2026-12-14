@@ -29,8 +29,15 @@ provider "llama.cpp" {
 		revision ">=3.8" {
 			supports-reasoning-effort #true
 			template-reasoning-effort #true
-			thinking-efforts "low" "medium" "xhigh"
 			thinking-requires-effort #true
+		}
+		// Template effort vocabulary: Qwen 3.8 takes low/medium/xhigh; Qwen4
+		// takes low/high/xhigh and raises on `medium`.
+		revision ">=3.8 <4" {
+			thinking-efforts "low" "medium" "xhigh"
+		}
+		revision ">=4" {
+			thinking-efforts "low" "high" "xhigh"
 		}
 	}
 }

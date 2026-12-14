@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -134,7 +135,7 @@ describe("session exit diagnostics", () => {
 	}
 
 	it("records a durable tool start marker and shutdown diagnostic before a pending result exists", async () => {
-		const { dir, modelRegistry } = await setup("@pi-session-exit-");
+		const { dir, modelRegistry } = await setup("pi-session-exit-");
 		const sessionManager = SessionManager.create(dir.path(), dir.path());
 		await startPendingTool(createSession(sessionManager, modelRegistry));
 
@@ -156,7 +157,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("signal teardown persists the postmortem reason, not the generic dispose", async () => {
-		const { dir, modelRegistry } = await setup("@pi-session-exit-signal-");
+		const { dir, modelRegistry } = await setup("pi-session-exit-signal-");
 		const sessionManager = SessionManager.create(dir.path(), dir.path());
 		await startPendingTool(createSession(sessionManager, modelRegistry));
 		const activeSession = session!;
@@ -176,7 +177,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not materialize an empty session just to write an exit marker", async () => {
-		const { dir, modelRegistry } = await setup("@pi-empty-session-exit-");
+		const { dir, modelRegistry } = await setup("pi-empty-session-exit-");
 		const sessionManager = SessionManager.create(dir.path(), dir.path());
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected persistent session file path");
@@ -194,7 +195,8 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
-		const { dir, modelRegistry } = await setup("@pi-unowned-session-exit-");
+		await using daemon = await IsolatedDaemon.running();
+		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");
 		const creator = SessionManager.create(dir.path(), dir.path());
 		creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
 		creator.appendMessage({ ...pendingAssistant, content: [{ type: "text", text: "done" }], stopReason: "stop" });

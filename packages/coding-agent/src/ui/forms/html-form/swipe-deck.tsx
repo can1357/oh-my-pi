@@ -3,14 +3,17 @@
  * The swipe deck dialog: an ask whose form is a `<booldeck>` deck, drawn as a stack of cards in the ask card's
  * chrome (`omp.ask.card`) with the deck's own roles (`omp.swipe.*`). In Tern the pointer throws the top card
  * (`actions.swipe`: right yes, left no, up skip); keys and the round buttons decide it too, and the card they
- * decide flies off (`omp.swipe.gone`). The terminal draws the deck from the model
- * (`../../styles/forms/swipe-deck.ts`).
+ * decide flies off (`omp.swipe.gone`). The note button (↑) opens an editor under the deck for the top card's
+ * note, which its face shows once saved. A pip per card previews its card on hover and brings it on top on a
+ * click. The terminal draws the deck from the model (`../../styles/forms/swipe-deck.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import { cardTitle } from "../../../tools/html-form/data";
-import { actionKeyId, confirmKbd } from "../../keys/hints";
+import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { cardContext, cardTitle } from "../../../tools/html-form/data";
+import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
 import { ActionButton } from "../../overlays/panels/common";
 import "../../styles/forms";
 import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
@@ -18,7 +21,7 @@ import { keyTitle } from "../../styles/panels/common";
 import { idleCountdown } from "./countdown";
 import { Block, tspSpans } from "./html-form";
 import { type MediaState, pictureRowLimit } from "./media";
-import type { SwipeDeckModel, Verdict } from "./swipe-model";
+import { GO_ACT, type SwipeDeckModel, type Verdict } from "./swipe-model";
 
 export interface SwipeDeckProps {
 	readonly model: SwipeDeckModel;
@@ -43,9 +46,13 @@ const TONE: Record<Verdict, TspTone> = { yes: "success", no: "error", skip: "mut
 /** Where a card sits in the deck. */
 type CardRole = "omp.swipe.card" | "omp.swipe.next" | "omp.swipe.gone";
 
+/** Cells of a card's text a pip's preview shows under its question. */
+const PREVIEW_CONTEXT = 160;
+
 /**
- * Card `index` (node key `nodeKey`): its pictures, then its question over the rest of its text, then a stamp
- * per verdict, which Tern shows while the card is dragged that way or leaves with that verdict.
+ * Card `index` (node key `nodeKey`): its pictures, then its question over the rest of its text, the verdict a
+ * revisited top card already has and its note, then a stamp per verdict, which Tern shows while the card is
+ * dragged that way or leaves with that verdict.
  */
 function Card(props: {
 	readonly model: SwipeDeckModel;
@@ -77,6 +84,14 @@ function Card(props: {
 		if (block.kind === "image" || block.kind === "svg" || block.kind === "mermaid") pictures.push(node);
 		else copy.push(node);
 	});
+	const verdict = props.role === "omp.swipe.card" ? props.model.verdicts()[index] : undefined;
+	if (verdict)
+		copy.push(
+			<text key={`${nodeKey}.verdict`} role="omp.ask.note" spans={verdictSpans(props.model, index, verdict)} />,
+		);
+	const note = props.model.notes().get(index);
+	if (note !== undefined)
+		copy.push(<text key={`${nodeKey}.note`} role="omp.ask.note" wrap="word" spans={[{ s: "em", t: `✎ ${note}` }]} />);
 	return (
 		<col
 			key={nodeKey}
@@ -97,6 +112,14 @@ function Card(props: {
 			<text key="skip" role="omp.swipe.stamp" tone="muted" text="Skip" />
 		</col>
 	);
+}
+
+/** `Answered Keep`: the verdict card `index` has, in its tone. */
+function verdictSpans(model: SwipeDeckModel, index: number, verdict: Verdict): TspSpan[] {
+	return [
+		{ s: "muted", t: "Answered " },
+		{ s: TONE[verdict], t: model.cardLabel(index, verdict) },
+	];
 }
 
 /** The tally once every card is decided: `7 Keep · 2 Drop · 1 skipped`. */
@@ -125,7 +148,8 @@ function Deck(props: {
 		Card({ model, index: at, role, nodeKey, tone, media: props.media, pictureRows: props.pictureRows });
 	const children: JSXNode[] = [];
 	if (index < model.cards.length) {
-		if (index + 1 < model.cards.length) children.push(card(index + 1, "omp.swipe.next", `k${index + 1}`));
+		const next = model.next();
+		if (next !== undefined) children.push(card(next, "omp.swipe.next", `k${next}`));
 		children.push(card(index, "omp.swipe.card", `k${index}`));
 	} else {
 		const send = keyTitle(actionKeyId("tui.select.confirm", "enter"));
@@ -135,7 +159,7 @@ function Deck(props: {
 				<text role="omp.swipe.done.tally" spans={tallySpans(model)} />
 				<col role="omp.swipe.done.keys" align="center">
 					<text role="omp.ask.text" spans={[{ s: "muted", t: `${send} sends your answers` }]} />
-					<text role="omp.ask.text" spans={[{ s: "muted", t: "↺ changes the last one" }]} />
+					<text role="omp.ask.text" spans={[{ s: "muted", t: "↺ or a dot goes back to a card" }]} />
 				</col>
 			</col>,
 		);
@@ -148,17 +172,55 @@ function Deck(props: {
 	);
 }
 
-/** One pip per card: its verdict's tone, the top card accented, the rest dim. */
-function pipSpans(model: SwipeDeckModel): TspSpan[] {
+/**
+ * One pip per card: the top card's accented, the others in their verdict's tone or dim while undecided.
+ * Hovering one previews its card ({@link pipPreview}); clicking another brings its card on top.
+ */
+function Pips(props: { readonly model: SwipeDeckModel }): JSXNode {
+	const { model } = props;
 	const verdicts = model.verdicts();
-	return model.cards.flatMap((_, index): TspSpan[] => {
-		const verdict = verdicts[index];
-		const s = verdict ? TONE[verdict] : index === verdicts.length ? "accent" : "dim";
-		return index === 0 ? [{ s, t: "●" }] : [{ t: " " }, { s, t: "●" }];
-	});
+	const current = model.current();
+	return (
+		<col key="pips" align="center">
+			<row align="center" gap="sm">
+				{model.cards.map((_, index) => {
+					const verdict = verdicts[index];
+					const s = index === current ? "accent" : verdict ? TONE[verdict] : "dim";
+					return (
+						<text
+							key={`p${index}`}
+							role="omp.swipe.pips"
+							spans={[{ s, t: "●" }]}
+							title={`${index + 1}. ${model.questions[index]}`}
+							hovercard={pipPreview(model, index)}
+							actions={index === current ? undefined : { click: `${GO_ACT}${index}` }}
+						/>
+					);
+				})}
+			</row>
+		</col>
+	);
 }
 
-/** The round buttons under the stack (Tern centres them): undo, no, skip, yes. */
+/** What hovering card `index`'s pip shows: its question over the start of its text, its verdict and note. */
+function pipPreview(model: SwipeDeckModel, index: number): TspPropNode {
+	const line = (spans: TspSpan[]): TspPropNode => ({ k: "text", p: { wrap: "word", spans } });
+	const context = flattenLine(cardContext(model.cards[index]!));
+	const verdict = model.verdicts()[index];
+	const note = model.notes().get(index);
+	return {
+		k: "col",
+		p: { gap: "xs" },
+		c: [
+			line([{ s: "strong", t: model.questions[index]! }]),
+			...(context ? [line([{ s: "muted", t: truncate(context, PREVIEW_CONTEXT, "…") }])] : []),
+			line(verdict ? verdictSpans(model, index, verdict) : [{ s: "dim", t: "Not answered yet" }]),
+			...(note === undefined ? [] : [line([{ s: "em", t: `✎ ${note}` }])]),
+		],
+	};
+}
+
+/** The round buttons under the stack (Tern centres them): back, no, note, yes, skip. */
 function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 	const { model } = props;
 	const index = model.current();
@@ -166,12 +228,13 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 	const done = top === undefined ? "Every card is decided" : undefined;
 	return (
 		<row key="buttons" role="omp.swipe.buttons" align="center" gap="md">
+			{/* Tern sizes the back and skip buttons small by their `undo` and `skip` ids. */}
 			<ActionButton
 				id="undo"
 				label="↺"
 				tone="warning"
-				title={`Undo  ${keyTitle("backspace")}`}
-				disabled={index === 0 ? "Nothing to undo yet" : undefined}
+				title={`Back  ${keyTitle("down")}`}
+				disabled={index === 0 ? "This is the first card" : undefined}
 			/>
 			<ActionButton
 				id="no"
@@ -180,7 +243,7 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 				title={`${top?.no ?? "No"}  ${keyTitle("left")}`}
 				disabled={done}
 			/>
-			<ActionButton id="skip" label="↑" tone="info" title={`Skip  ${keyTitle("up")}`} disabled={done} />
+			<ActionButton id="note" label="✎" tone="accent" title={`Note  ${keyTitle("up")}`} disabled={done} />
 			<ActionButton
 				id="yes"
 				label="♥"
@@ -188,11 +251,59 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 				title={`${top?.yes ?? "Yes"}  ${keyTitle("right")}`}
 				disabled={done}
 			/>
+			<ActionButton
+				id="skip"
+				label=""
+				icon="frame-next"
+				tone="info"
+				title={`Skip  ${keyTitle("s")}`}
+				disabled={done}
+			/>
 		</row>
 	);
 }
 
+/** The editor of the note open on the top card. */
+function NoteEditor(props: { readonly model: SwipeDeckModel }): JSXNode {
+	const { model } = props;
+	const line = model.note();
+	if (!line) return null;
+	return (
+		<col key="note" role="omp.field">
+			<editor
+				key="input"
+				sendable={false}
+				maxLines={3}
+				placeholder="Note on this card"
+				text={line.text}
+				cursor={line.cursor}
+				onEdit={edit => model.edit(edit)}
+			/>
+		</col>
+	);
+}
+
 function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: number }): JSXNode {
+	if (props.model.note())
+		return (
+			<row key="actions" role="omp.actions" align="center" gap="sm">
+				<text role="omp.ask.note" text="blank removes the note" />
+				<spacer grow={1} />
+				<ActionButton
+					id="keep-note"
+					label="Keep"
+					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					keys={cancelKbd()}
+				/>
+				<ActionButton
+					id="save-note"
+					label="Save"
+					tone="accent"
+					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
+					keys={actionKbd("tui.input.submit", "enter")}
+				/>
+			</row>
+		);
 	const finished = props.model.finished();
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
@@ -241,6 +352,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 				restart();
 				return model.key(key);
 			}}
+			onPaste={paste => model.paste(paste.text)}
 			onAction={(act, event) => {
 				restart();
 				model.action(act, event.key);
@@ -271,10 +383,11 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 							</col>
 						) : null,
 						Deck({ model, media, pictureRows: rows }),
-						<text key="pips" role="omp.swipe.pips" spans={pipSpans(model)} />,
+						Pips({ model }),
 						Buttons({ model }),
 					];
 				}}
+				{() => NoteEditor({ model })}
 			</col>
 			{() => {
 				const notice = props.skipNotice?.();

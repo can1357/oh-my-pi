@@ -381,9 +381,10 @@ impl EditStore {
 type PreviewCallback = ThreadsafeFunction<EditPreviewBatch, UnknownReturnValue>;
 type WriterCallback = ThreadsafeFunction<EditWriteRequest, Promise<EditWriteResponse>>;
 
-/// Weak so a session awaiting GC never keeps the event loop alive: every call
+/// Weak so an open session never keeps the event loop alive: every call
 /// happens while the pump's preview callback or `apply`'s pending promise
-/// holds it.
+/// holds it. The host still roots the JS function for as long as this exists,
+/// so the session drops it once closed or applied (`Shared::release_resolver`).
 type ResolverCallback =
 	ThreadsafeFunction<String, Promise<EditUrlResolution>, String, Status, true, true>;
 
@@ -420,13 +421,29 @@ struct Shared {
 	applying:    AtomicBool,
 	wake:        flume::Sender<()>,
 	/// Host internal-URL resolver; without one, misses surface as errors.
-	resolve_url: Option<ResolverCallback>,
+	/// Taken when the session ends: the JS function it roots captures the
+	/// caller's tool and session, which must not wait for this wrapper's
+	/// finalizer (the function itself reaches the wrapper).
+	resolve_url: parking_lot::Mutex<Option<Arc<ResolverCallback>>>,
 }
 
 impl Shared {
 	fn enqueue(&self, op: ArgOp) {
 		self.queue.lock().push(op);
 		let _ = self.wake.try_send(());
+	}
+
+	/// The resolver while the session is live; a pass keeps its clone for its
+	/// own duration.
+	fn resolver(&self) -> Option<Arc<ResolverCallback>> {
+		self.resolve_url.lock().clone()
+	}
+
+	/// Stop rooting the host's resolver function. Passes already running
+	/// finish with their clone.
+	fn release_resolver(&self) {
+		let resolver = self.resolve_url.lock().take();
+		drop(resolver);
 	}
 
 	/// Drop the session's cached file reads, URL answers, and argument buffer
@@ -656,7 +673,7 @@ impl EditSession {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url,
+			resolve_url: parking_lot::Mutex::new(resolve_url.map(Arc::new)),
 		});
 		if let Some(on_preview) = on_preview {
 			napi::bindgen_prelude::spawn(preview_pump(Arc::clone(&shared), rx, on_preview));
@@ -704,7 +721,8 @@ impl EditSession {
 		// without this call's abort signal): every URL target the payload names
 		// is asked again, in one pass, before the first stage.
 		let mut resolved = HashSet::new();
-		if let Some(resolver) = &shared.resolve_url {
+		let resolver = shared.resolver();
+		if let Some(resolver) = &resolver {
 			for url in session.begin_apply_url_targets() {
 				let resolution = resolve_one(resolver, &url).await;
 				resolved.insert(url.clone());
@@ -728,7 +746,7 @@ impl EditSession {
 			}
 			let outcome = session.apply(request.clone(), &writer).await;
 			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &shared.resolve_url
+				&& let Some(resolver) = &resolver
 				&& resolve_misses(&mut session, resolver, &mut resolved).await
 			{
 				continue;
@@ -737,6 +755,8 @@ impl EditSession {
 		};
 		Shared::release(&mut session);
 		drop(session);
+		drop(resolver);
+		shared.release_resolver();
 		Ok(match outcome {
 			Ok(outcome) => EditApplyOutcome {
 				text:       outcome.text,
@@ -776,12 +796,14 @@ impl EditSession {
 	pub fn close(&self) {
 		self.shared.closed.store(true, Ordering::Release);
 		let _ = self.shared.wake.try_send(());
-		// While `apply` runs it owns the buffers and releases them itself. A
+		// While `apply` runs it owns the buffers and the resolver, and releases
+		// them itself. A
 		// busy lock otherwise belongs to a preview pass, which releases on its
 		// way out once it observes `closed`.
 		if self.shared.applying.load(Ordering::Acquire) {
 			return;
 		}
+		self.shared.release_resolver();
 		if let Ok(mut session) = self.shared.session.try_lock() {
 			self.shared.queue.lock().clear();
 			Shared::release(&mut session);
@@ -851,7 +873,8 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 		let Ok(Some(Pass { batch, mut urls, mut paths })) = pass else {
 			return None;
 		};
-		if shared.resolve_url.is_some() {
+		let resolver = shared.resolver();
+		if resolver.is_some() {
 			urls.retain(|url| resolved.insert(url.clone()));
 		} else {
 			urls.clear();
@@ -861,7 +884,7 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 			return Some(batch);
 		}
 		let mut url_answers = Vec::with_capacity(urls.len());
-		if let Some(resolver) = &shared.resolve_url {
+		if let Some(resolver) = &resolver {
 			for url in urls {
 				let resolution = resolve_one(resolver, &url).await;
 				url_answers.push((url, resolution));
@@ -1049,7 +1072,7 @@ pub struct InlineSloppyRegion {
 	pub payload: String,
 }
 
-/// Locate `*** Edit File: path` payloads the model emitted as plain text.
+/// Locate `@@:open path` payloads the model emitted as plain text.
 #[napi]
 pub fn extract_inline_sloppy_regions(text: String) -> Vec<InlineSloppyRegion> {
 	sloppy::parse::extract_inline_sloppy_regions(&text)
@@ -1298,7 +1321,7 @@ mod tests {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url: None,
+			resolve_url: parking_lot::Mutex::new(None),
 		};
 		let args = serde_json::json!({
 			"input": patch,

@@ -23,7 +23,7 @@ import {
 
 const AGENT_ID = "HandedOff";
 const MOCK_API_SOURCE = "test/parked-subagent-prewalk-revive";
-const workspace = useMockWorkspace("@omp-prewalk-revive-", MOCK_API_SOURCE, { headless: true });
+const workspace = useMockWorkspace("omp-prewalk-revive-", MOCK_API_SOURCE, { headless: true });
 
 it.each([false, true])(
 	"revives a parked subagent on its prewalk handoff target, keeping its todo list and not re-arming (route-only=%s)",
@@ -67,7 +67,6 @@ it.each([false, true])(
 				modelRegistry,
 				settings: quietWorkerSettings({
 					"task.agentPrewalk": { task: `${targetSelector}:${routeOnly ? "medium" : "high"}` },
-					"async.enabled": false,
 					modelRoles: { default: sourceSelector },
 				}),
 				enableLsp: false,
@@ -143,7 +142,6 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 	// Both models are operator-approved, so only the revive's model choice can move the worker.
 	const settings = quietWorkerSettings({
 		"task.perCallModel": "on",
-		"async.enabled": false,
 		modelRoles: {
 			default: `mock/${prewalkPlanner}`,
 			review: `mock/${prewalkPlanner}`,

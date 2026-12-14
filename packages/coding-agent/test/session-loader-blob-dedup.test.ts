@@ -50,7 +50,7 @@ describe("session image blob hydration", () => {
 	it.each(MODES)(
 		"reads each distinct %s resolution once without mixing provider URLs and base64 image data",
 		async mode => {
-			using tempDir = TempDir.createSync("@session-blob-dedup-");
+			using tempDir = TempDir.createSync("session-blob-dedup-");
 			const store = new BlobStore(tempDir.path());
 			const dataUrl = "data:image/png;base64,AAECAw==";
 			const bytes = Buffer.from(dataUrl);
@@ -82,7 +82,7 @@ describe("session image blob hydration", () => {
 	);
 
 	it("bounds concurrent reads of distinct images while sharing pending resolutions", async () => {
-		using tempDir = TempDir.createSync("@session-blob-dedup-concurrency-");
+		using tempDir = TempDir.createSync("session-blob-dedup-concurrency-");
 		const store = new BlobStore(tempDir.path());
 		const values = Array.from({ length: 16 }, (_, index) => Buffer.alloc(16, index));
 		const images = values.flatMap(value => {
@@ -120,7 +120,7 @@ describe("session image blob hydration", () => {
 	});
 
 	it.each(MODES)("leaves missing and malformed references intact and retries the next %s load", async mode => {
-		using tempDir = TempDir.createSync("@session-blob-dedup-missing-");
+		using tempDir = TempDir.createSync("session-blob-dedup-missing-");
 		const store = new BlobStore(tempDir.path());
 		const bytes = Buffer.from("published after the first load");
 		const ref = `blob:sha256:${new Bun.SHA256().update(bytes).digest("hex")}`;
@@ -141,7 +141,7 @@ describe("session image blob hydration", () => {
 	});
 
 	it.each(MODES)("surfaces blob read failures and retries repaired blobs on the next %s load", async mode => {
-		using tempDir = TempDir.createSync("@session-blob-dedup-failure-");
+		using tempDir = TempDir.createSync("session-blob-dedup-failure-");
 		const store = new BlobStore(tempDir.path());
 		const bytes = Buffer.from("repaired after a failed load");
 		const blob = store.putSync(bytes);

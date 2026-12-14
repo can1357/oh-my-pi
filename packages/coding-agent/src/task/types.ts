@@ -291,6 +291,11 @@ export interface AgentDefinition {
 	systemPrompt: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/**
+	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,
+	 * narrowed by the spawner's own. Absent = every server the spawner sees; empty = none.
+	 */
+	mcp?: string[];
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
@@ -300,6 +305,11 @@ export interface AgentDefinition {
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
+	/**
+	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
+	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
+	 */
+	skills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
 	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */

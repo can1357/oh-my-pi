@@ -90,7 +90,7 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 
 	beforeEach(async () => {
 		reset();
-		tmp = TempDir.createSync("@caller-root-ab-");
+		tmp = TempDir.createSync("caller-root-ab-");
 		dir = tmp.path();
 		({ root: rootA, child: childA, artifact: artifactA } = await setupRoot(dir, "A"));
 		({ root: rootB, child: childB, artifact: artifactB } = await setupRoot(dir, "B"));

@@ -91,8 +91,13 @@
 			return details?.patch ?? text;
 		}
 		async commit(...args) {
-			const [[subject, body], options] = parse("commit", args, ["body", "fixes", "amend", "noVerify", "silent"], 2);
-			const { fixes, amend, noVerify, silent } = options;
+			const [[subject, body], options] = parse(
+				"commit",
+				args,
+				["body", "fixes", "amend", "noVerify", "allowEmpty", "silent"],
+				2,
+			);
+			const { fixes, amend, noVerify, allowEmpty, silent } = options;
 			const response = await this.#run(
 				"commit",
 				{
@@ -101,6 +106,7 @@
 					fixes: fixes === undefined ? undefined : [fixes].flat(),
 					amend: amend || undefined,
 					noVerify: noVerify || undefined,
+					allowEmpty: allowEmpty || undefined,
 				},
 				silent,
 			);
