@@ -1,0 +1,189 @@
+name: Build Android Termux Artifacts
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "crates/**"
+      - "packages/**"
+      - "scripts/android-termux/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "package.json"
+      - "bun.lock"
+      - ".github/workflows/android-termux-release.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish to"
+        required: false
+        type: string
+        default: "termux-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-termux-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API: "31"
+  BUN_VERSION: "1.4.5"
+  CARGO_PROFILE: "ci"
+  OUT_DIR: "dist/android-termux"
+
+jobs:
+  build-and-release:
+    name: Build omp-js-bundle & pi_natives.android-arm64.node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read package version
+        id: version
+        run: |
+          VER="$(node -p "require('./packages/coding-agent/package.json').version")"
+          echo "omp_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Detected omp version: ${VER}"
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="${{ inputs.release_tag || 'termux-latest' }}"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            xz-utils \
+            binutils \
+            file \
+            libclang-dev \
+            llvm-dev \
+            pkg-config
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install Android NDK r27d
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+          add-to-path: false
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup show active-toolchain || true
+          rustup target add aarch64-linux-android
+
+      - name: Cache Cargo registry and target/aarch64-linux-android
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-linux-android/${{ env.CARGO_PROFILE }}
+          key: cargo-android-${{ env.ANDROID_API }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-android-${{ env.ANDROID_API }}-
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and compress omp-js-bundle
+        run: |
+          mkdir -p "$OUT_DIR"
+          OUT_DIR="$OUT_DIR" bun scripts/android-termux/build-js-bundle.ts --compress
+
+      - name: Cross-compile, stamp, verify, and compress pi_natives.android-arm64.node
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          OUT_DIR="$OUT_DIR" \
+          ANDROID_API="$ANDROID_API" \
+          CARGO_PROFILE="$CARGO_PROFILE" \
+            bash scripts/android-termux/build-natives.sh --compress
+
+      - name: Finalize SHA256SUMS.txt
+        run: |
+          cd "$OUT_DIR"
+          {
+            echo "# version: ${{ steps.version.outputs.omp_version }}"
+            echo "# commit: ${{ github.sha }}"
+            echo "# target: aarch64-linux-android (API ${ANDROID_API}, NDK r27d, -C target-cpu=generic, profile=${CARGO_PROFILE})"
+            sha256sum *.xz *.node 2>/dev/null || sha256sum *.xz
+          } > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: oh-my-pi-termux-${{ steps.version.outputs.omp_version }}-android-arm64
+          path: |
+            ${{ env.OUT_DIR }}/omp-js-bundle-*.tar.xz
+            ${{ env.OUT_DIR }}/pi_natives.android-arm64.node.xz
+            ${{ env.OUT_DIR }}/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish rolling GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.release_tag }}
+          OMP_VERSION: ${{ steps.version.outputs.omp_version }}
+        run: |
+          NOTES="$(cat <<EOF
+          Automated Android ARM64 (Termux / Bionic, API ${ANDROID_API}, NDK r27d) build for \`oh-my-pi\` **v${OMP_VERSION}**.
+
+          - **Commit:** \`${{ github.sha }}\`
+          - **Artifacts:**
+            - \`omp-js-bundle-${OMP_VERSION}.tar.xz\`
+            - \`pi_natives.android-arm64.node.xz\`
+            - \`SHA256SUMS.txt\`
+
+          > Note: Reuse your existing Bionic-native \`bun-v1.4.5-android-arm64\` binary in \`~/.local/bin/bun\`.
+
+          To update locally in Termux:
+          \`\`\`sh
+          gh release download ${TAG} --repo ${{ github.repository }} --dir ~/downloads/oh-my-pi-android-arm64 --clobber
+          sh scripts/android-termux/install-termux.sh ~/downloads/oh-my-pi-android-arm64
+          \`\`\`
+          EOF
+          )"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$OUT_DIR"/omp-js-bundle-*.tar.xz \
+              "$OUT_DIR"/pi_natives.android-arm64.node.xz \
+              "$OUT_DIR"/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Android Termux v${OMP_VERSION} (${{ github.sha }})" \
+              --notes "$NOTES"
+          else
+            gh release create "$TAG" \
+              "$OUT_DIR"/omp-js-bundle-*.tar.xz \
+              "$OUT_DIR"/pi_natives.android-arm64.node.xz \
+              "$OUT_DIR"/SHA256SUMS.txt \
+              --title "Android Termux v${OMP_VERSION} (${{ github.sha }})" \
+              --notes "$NOTES" \
+              --latest
+          fi
