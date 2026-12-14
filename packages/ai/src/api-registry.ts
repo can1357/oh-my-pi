@@ -61,7 +61,13 @@ export type CustomStreamSimpleFn = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
-export interface RegisteredCustomApi {
+/** What a custom API declares about the requests it serves. */
+export interface CustomApiOptions {
+	/** Its stream delivers user steering into a response while it streams ({@link StreamOptions.liveSteering}). */
+	liveSteering?: boolean;
+}
+
+export interface RegisteredCustomApi extends CustomApiOptions {
 	stream: CustomStreamFn;
 	streamSimple: CustomStreamSimpleFn;
 	sourceId?: string;
@@ -83,9 +89,11 @@ export function registerCustomApi(
 	streamSimple: CustomStreamSimpleFn,
 	sourceId?: string,
 	stream?: CustomStreamFn,
+	options?: CustomApiOptions,
 ): void {
 	assertCustomApiName(api);
 	customApiRegistry.set(api, {
+		...options,
 		stream: stream ?? ((model, context, options) => streamSimple(model, context, options as SimpleStreamOptions)),
 		streamSimple,
 		sourceId,

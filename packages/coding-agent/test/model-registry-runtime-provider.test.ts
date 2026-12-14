@@ -151,6 +151,12 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("cline-pass", "kimi-k3")).toBeDefined();
 	});
 
+	test("rejects live steering without a streamSimple handler before exposing the provider's models", () => {
+		const config = runtime({ liveSteering: true, models: [baseModel] });
+		expect(() => register("no-stream", config)).toThrow(/liveSteering.*streamSimple/);
+		expect(registry.find("no-stream", baseModel.id)).toBeUndefined();
+	});
+
 	test("validates provider config before mutating custom API state", () => {
 		const anthropicCount = getProviderModels(registry, "anthropic").length;
 		const invalid: ProviderConfigInput = {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom APIs can opt into mid-response steering with `registerCustomApi`'s `{ liveSteering: true }` option ([#22620](https://github.com/can1357/oh-my-pi/pull/22620) by [@b1scoito](https://github.com/b1scoito)).
+
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))

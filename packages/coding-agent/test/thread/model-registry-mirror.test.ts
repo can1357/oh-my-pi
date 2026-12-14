@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AuthStorage,
+	type Context,
+	type LiveSteering,
+	type SimpleStreamOptions,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -307,6 +314,83 @@ describe("worker model registry mirror", () => {
 			.then(() => "resolved", failureMessage);
 		expect(workerFailure).toBe(failure);
 	});
+
+	it("delivers worker steering only to opted-in streams and settles each claim once before the next boundary", async () => {
+		const delivered: unknown[] = [];
+		let source: LiveSteering | undefined;
+		const provider = createMockModel({
+			handler: async (_context, options) => {
+				source = options?.liveSteering;
+				if (source) {
+					const signal = new AbortController().signal;
+					await source.wait(signal);
+					const first = await source.claim(signal);
+					first?.accept();
+					first?.reject();
+					const second = await source.claim(signal);
+					second?.reject();
+					second?.accept();
+					delivered.push(first?.messages[0]?.content, second?.messages[0]?.content, await source.claim(signal));
+				}
+				return { content: ["done"] };
+			},
+		});
+		const config = { ...runtimeConfig({ apiKeys: [], aborted: false }), streamSimple: provider.stream };
+		const queued = ["first", "second", "later"];
+		registry.registerProvider(PROVIDER, config, SOURCE);
+		// Even when the settings wrapper offers a channel, a plain API must not gain access to the worker's queue.
+		expect(await probe.streamWithSteering(registry, PROVIDER, queued, "openai-enabled")).toEqual({
+			accepted: [],
+			deferred: [],
+			remaining: queued,
+		});
+		expect(source).toBeUndefined();
+
+		registry.registerProvider(PROVIDER, { ...config, liveSteering: true }, SOURCE);
+		await flushToMirrors();
+		// The mirrored API's own opt-in must suffice with the OpenAI setting disabled.
+		expect(await probe.streamWithSteering(registry, PROVIDER, queued)).toMatchObject({
+			accepted: [{ content: "first" }],
+			deferred: [{ content: "second" }],
+			remaining: ["later"],
+		});
+		expect(delivered).toEqual(["first", "second", undefined]);
+	});
+
+	it.each(["end", "abort", "pending"] as const)(
+		"releases steering waits and returns abandoned input on %s",
+		async mode => {
+			let waiting: Promise<void> | undefined;
+			const provider = createMockModel({
+				handler: async (_context, options) => {
+					const live = options?.liveSteering;
+					if (!live) throw new Error("missing worker steering channel");
+					const signal = new AbortController().signal;
+					const taking = live.claim(signal);
+					// In the pending case the response ends during the worker's conversion to provider messages.
+					if (mode !== "pending") await taking;
+					waiting = live.wait(signal);
+					if (mode === "abort") await waiting;
+					return { content: ["done"] };
+				},
+			});
+			registry.registerProvider(
+				PROVIDER,
+				{
+					...runtimeConfig({ apiKeys: [], aborted: false }),
+					liveSteering: true,
+					streamSimple: provider.stream,
+				},
+				SOURCE,
+			);
+			expect(await probe.streamWithSteering(registry, PROVIDER, ["abandoned"], mode)).toMatchObject({
+				accepted: [],
+				deferred: [{ content: "abandoned" }],
+				remaining: [],
+			});
+			await waiting;
+		},
+	);
 
 	it("streams a worker request whose tools carry class instances, handing main only their tool definitions", async () => {
 		const calls = await registerRuntimeAfterMirror({ apiKeys: [], aborted: false, tools: [] });
