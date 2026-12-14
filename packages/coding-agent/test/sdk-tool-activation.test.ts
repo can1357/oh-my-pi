@@ -6,7 +6,9 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { commandCodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -339,6 +341,16 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(mountedNames(session)).not.toContain("think");
 		await toggle(false);
 		expect(session.getActiveToolNames()).not.toContain("think");
+	});
+
+	it("does not force the scratchpad on a mandatory Messages model without effort levels", async () => {
+		const row = { id: "claude-haiku-4-5-20251001", reasoning: { mandatory: true }, context_length: 200_000 };
+		const discovery = commandCodeModelManagerOptions({ fetch: async () => Response.json({ data: [row] }) });
+		const specs = await discovery.fetchDynamicModels!();
+		const model = buildModel(specs!.find(spec => spec.id === row.id)!);
+		const session = await open({ settings: Settings.isolated({ externalThinking: true }), model });
+		expect(session.getActiveToolNames()).not.toContain("think");
+		expect(session.conversationReasoningPolicy(model).forceReasoningOff).toBe(false);
 	});
 
 	it("exposes the private think tool only on transports that can disable native reasoning", async () => {

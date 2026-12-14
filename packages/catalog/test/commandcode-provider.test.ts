@@ -419,8 +419,21 @@ describe("Command Code provider support", () => {
 		expect(bodies.map(({ body }) => body.reasoning_effort)).toEqual(["low", "high", undefined]);
 	});
 
-	test("advertised aliases apply once and only to listed destinations on chat and Responses", async () => {
-		const ids = ["vendor/chat", "moonshotai/Kimi-K3"];
+	test("Messages accepts an advertised alias for an unlisted effort", async () => {
+		const id = "claude-sonnet-4-6";
+		const models = await resolveRoster([
+			{ id, supported_reasoning_levels: ["low", "medium"], reasoning_effort_map: { high: "medium" } },
+		]);
+		const model = byId(models, id)!;
+		const { send, last } = captureBodies();
+		await send(model, { reasoning: Effort.High });
+		expect(last().thinking).toMatchObject({ type: "adaptive" });
+		expect(last().output_config).toMatchObject({ effort: "medium" });
+		expect(() => send(model, { reasoning: Effort.Max })).toThrow(/not supported/);
+	});
+
+	test("advertised aliases apply once and only to listed destinations on chat, Responses and Messages", async () => {
+		const ids = ["vendor/chat", "moonshotai/Kimi-K3", "claude-sonnet-4-6"];
 		const models = await resolveRoster(
 			ids.map(id => ({
 				id,
@@ -441,6 +454,7 @@ describe("Command Code provider support", () => {
 			] as const) {
 				await send(model, { reasoning });
 				if (model.api === "openai-responses") expect(last().reasoning).toMatchObject({ effort });
+				else if (model.api === "anthropic-messages") expect(last().output_config).toMatchObject({ effort });
 				else expect(last().reasoning_effort).toBe(effort);
 			}
 		}

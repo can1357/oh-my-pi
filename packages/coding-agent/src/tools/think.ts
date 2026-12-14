@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { requiresNativeReasoning } from "@oh-my-pi/pi-catalog/model-thinking";
 
 /** Whether a model transport can suppress native reasoning while private scratchpad thoughts are active. */
 export function supportsExternalThinking(model: Model | null | undefined): boolean {
@@ -11,7 +12,7 @@ export function supportsExternalThinking(model: Model | null | undefined): boole
 		compat !== undefined &&
 		"requiresThinkingEnabled" in compat &&
 		compat.requiresThinkingEnabled === true;
-	if (model.reasoning && (requiresThinking || (model.thinking?.requiresEffort && !model.thinking.suppressWhenOff))) {
+	if ((model.reasoning && requiresThinking) || requiresNativeReasoning(model)) {
 		return false;
 	}
 	// Transports rejecting `reasoning.effort` (xAI Grok 4, other reasoning-only Responses models) cannot honour

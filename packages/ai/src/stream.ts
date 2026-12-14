@@ -15,6 +15,7 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
+	requiresNativeReasoning,
 	requireSupportedEffort,
 	resolveWireModelId,
 	withoutUnverifiedThinking,
@@ -1478,9 +1479,7 @@ function normalizeMandatoryReasoningOptions<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): SimpleStreamOptions | undefined {
 	if (
-		!model.reasoning ||
-		!(model.thinking?.requiresEffort ?? model.reasoningRequired) ||
-		model.thinking?.suppressWhenOff ||
+		!requiresNativeReasoning(model) ||
 		(options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff)
 	) {
 		return options;
