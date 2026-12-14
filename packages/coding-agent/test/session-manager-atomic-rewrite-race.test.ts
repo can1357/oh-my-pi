@@ -784,20 +784,36 @@ describe("SessionManager atomic entry batches", () => {
 
 	it("latches a typed indeterminate error when rollback repair cannot be verified", async () => {
 		const { storage, manager, sessionFile } = await batchManager("root");
+		const operationError = new Error("batch committed but acknowledgement failed");
 		storage.behaviors.push(
-			{ commit: true, error: new Error("batch committed but acknowledgement failed") },
+			{ commit: true, error: operationError },
 			{ commit: false, error: new Error("authoritative repair failed before commit") },
 		);
 
 		const failure = await manager
 			.appendEntriesAtomically(() => manager.appendCustomEntry("possibly-durable-terminal"))
-			.catch(error => error);
+			.catch((error: unknown) => error);
 
-		expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
-		expect((failure as SessionPersistenceIndeterminateError).errors).toHaveLength(3);
+		if (!(failure instanceof SessionPersistenceIndeterminateError)) {
+			throw new Error("Expected an indeterminate persistence failure", { cause: failure });
+		}
 		expect(await storage.readText(sessionFile)).toContain(custom("possibly-durable-terminal"));
 		expect(hasCustom(manager, "possibly-durable-terminal")).toBe(false);
 		await expect(manager.flush()).rejects.toBeInstanceOf(SessionPersistenceIndeterminateError);
+
+		for (const retry of [
+			() => manager.recoverPersistenceFromCurrentState(),
+			() => manager.appendEntriesAtomically(() => manager.appendCustomEntry("retry-terminal")),
+		]) {
+			const retryError = new Error("authoritative repair still cannot write");
+			storage.behaviors.push({ commit: false, error: retryError });
+			await expect(retry()).rejects.toMatchObject({
+				message: failure.message,
+				operationError,
+				recoveryErrors: expect.arrayContaining([retryError]),
+			});
+		}
+		await expect(manager.flush()).rejects.toMatchObject({ message: failure.message });
 
 		await manager.recoverPersistenceFromCurrentState();
 		expect(await storage.readText(sessionFile)).not.toContain(custom("possibly-durable-terminal"));
