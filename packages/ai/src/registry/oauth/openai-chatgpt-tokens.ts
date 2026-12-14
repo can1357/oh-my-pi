@@ -1,6 +1,7 @@
 import { fetchWithRetry, isRecord } from "@oh-my-pi/pi-utils";
 import { BoundedJsonReadError, readBoundedJson } from "@oh-my-pi/pi-utils/bounded-json";
 import * as AIError from "../../error";
+import { decodeJwtJsonSegment, decodeJwtPayload } from "../jwt";
 import type { OAuthController, OAuthCredentials } from "./types";
 
 export const PROVIDER_ID = "openai-chatgpt";
@@ -11,6 +12,7 @@ const REQUIRED_PLAN_SCOPE = "chatgpt.tokens.use.direct";
 export const REQUESTED_SCOPE = `openid profile email offline_access resource.invoke ${REQUIRED_PLAN_SCOPE}`;
 
 const DISCOVERY_URL = `${AUTH_ISSUER}/.well-known/openid-configuration`;
+const JWKS_URL = `${AUTH_ISSUER}/.well-known/jwks.json`;
 const TOKEN_URL = `${AUTH_ISSUER}/api/accounts/oauth/token`;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -98,12 +100,8 @@ function entitlement(scope: string, definitive = false): void {
 }
 
 function decodeClaims(token: string): Record<string, unknown> {
-	const parts = token.split(".");
-	if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2] || !/^[A-Za-z0-9_-]+$/.test(parts[1]!)) {
-		throw new Error("Invalid ID token");
-	}
-	const payload: unknown = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
-	if (!isRecord(payload)) throw new Error("Invalid ID token claims");
+	const payload = decodeJwtPayload(token, true);
+	if (!payload) throw new Error("Invalid ID token claims");
 	return payload;
 }
 
@@ -117,13 +115,68 @@ function retainedNonce(token: string | undefined): string | undefined {
 	}
 }
 
-// OIDC Core 3.1.3.7 permits TLS server validation in place of signature
-// validation for an ID token received directly from the token endpoint.
+/** Verifies the directly received login token against the fixed OpenAI key set. */
+async function verifyLoginSignature(token: string, ctx: RequestContext): Promise<void> {
+	const parts = token.split(".");
+	const header = parts.length === 3 ? decodeJwtJsonSegment(parts[0]!, true) : null;
+	const signature = parts[2] ? Buffer.from(parts[2], "base64url") : null;
+	if (
+		!header ||
+		header.alg !== "RS256" ||
+		typeof header.kid !== "string" ||
+		!header.kid ||
+		["jku", "jwk", "x5u", "x5c", "crit"].some(name => name in header) ||
+		!signature ||
+		signature.toString("base64url") !== parts[2]
+	) {
+		throw oauthError("OpenAI ID token validation failed.", { kind: "validation" });
+	}
+	const response = await request(JWKS_URL, { headers: { Accept: "application/json" } }, ctx);
+	const body = await readObject(response);
+	if (ctx.signal?.aborted) throw new AIError.LoginCancelledError("OpenAI OAuth request was cancelled.");
+	const keys = Array.isArray(body?.keys)
+		? body.keys.filter(
+				(key: unknown) =>
+					isRecord(key) &&
+					key.kid === header.kid &&
+					key.kty === "RSA" &&
+					(key.alg === undefined || key.alg === "RS256") &&
+					(key.use === undefined || key.use === "sig") &&
+					(key.key_ops === undefined || (Array.isArray(key.key_ops) && key.key_ops.includes("verify"))) &&
+					typeof key.n === "string" &&
+					typeof key.e === "string" &&
+					!["d", "p", "q", "dp", "dq", "qi", "oth"].some(name => name in key),
+			)
+		: [];
+	if (response.status !== 200 || keys.length !== 1) {
+		throw oauthError("OpenAI ID token validation failed.", { kind: "validation" });
+	}
+	try {
+		const key = await crypto.subtle.importKey(
+			"jwk",
+			{ kty: "RSA", n: keys[0].n, e: keys[0].e },
+			{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+			false,
+			["verify"],
+		);
+		const verified = await crypto.subtle.verify(
+			"RSASSA-PKCS1-v1_5",
+			key,
+			signature,
+			new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+		);
+		if (!verified) throw new Error("Invalid signature");
+	} catch {
+		throw oauthError("OpenAI ID token validation failed.", { kind: "validation" });
+	}
+}
+
+// Refresh ID tokens are only checked for consistency with the verified login identity.
 function validateIdToken(
 	token: string,
 	clientId: string,
 	attempt: { nonce: string } | { prior: ChatGPTCredentials; receivedAt: number },
-): { subject: string; email?: string; hasNonce: boolean } {
+): { subject: string; email?: string } {
 	try {
 		const payload = decodeClaims(token);
 		const now = ("prior" in attempt ? attempt.receivedAt : Date.now()) / 1000;
@@ -152,7 +205,6 @@ function validateIdToken(
 				typeof payload.email === "string" && payload.email_verified === true
 					? payload.email.trim() || undefined
 					: undefined,
-			hasNonce: payload.nonce !== undefined,
 		};
 	} catch {
 		throw oauthError("OpenAI ID token validation failed.", {
@@ -237,6 +289,7 @@ export async function exchangeAuthorizationCode(
 	const fields = parseTokenResponse(token, receivedAt);
 	const idToken = requiredString(token, "id_token");
 	const { subject, email } = validateIdToken(idToken, args.clientId, { nonce: args.nonce });
+	await verifyLoginSignature(idToken, ctrl);
 	return { ...fields, subject, email, clientId: args.clientId, issuer: AUTH_ISSUER, idToken };
 }
 
@@ -287,12 +340,7 @@ export async function refreshOpenAIChatGPTToken(
 	if (identity.subject !== prior.subject) {
 		throw oauthError("OpenAI refresh changed the authenticated identity.", { kind: "validation", definitive: true });
 	}
-	return {
-		...prior,
-		...fields,
-		idToken: identity.hasNonce ? idToken : prior.idToken,
-		email: identity.email ?? prior.email,
-	};
+	return { ...prior, ...fields };
 }
 
 export async function revokeChatGPTToken(credentials: OAuthCredentials, options: RequestContext = {}): Promise<void> {

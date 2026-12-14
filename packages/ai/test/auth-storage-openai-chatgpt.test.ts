@@ -2,11 +2,13 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { withOAuthAccess } from "../src/auth-retry";
 import type { OAuthSignOutResult } from "../src/auth/types";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { ProviderHttpError } from "../src/error";
 import type { FetchImpl } from "../src/types";
 import { diskAuthFixture } from "./helpers/uai1";
+import { fixtureJwk, signedToken } from "./registry/oauth/chatgpt-signing-fixture";
 
 const provider = "openai-chatgpt";
 const issuer = "https://auth.openai.com";
@@ -39,6 +41,7 @@ function mockOpenAI(
 	let nonce: string | null;
 	const fetch: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
+		if (url === `${issuer}/.well-known/jwks.json`) return Response.json({ keys: [fixtureJwk] });
 		if (url === `${issuer}/.well-known/openid-configuration`) {
 			return Response.json({ issuer, revocation_endpoint: `${issuer}/revoke` });
 		}
@@ -58,17 +61,15 @@ function mockOpenAI(
 				expires_in: options.refreshExpiresIn ?? 3600,
 			});
 		}
-		const idToken = `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(
-			JSON.stringify({
-				nonce,
-				email: "person@example.test",
-				email_verified: true,
-				iss: issuer,
-				sub: "same-account",
-				aud: client,
-				exp: Math.floor(Date.now() / 1000) + 3600,
-			}),
-		).toString("base64url")}.signature`;
+		const idToken = signedToken({
+			nonce,
+			email: "person@example.test",
+			email_verified: true,
+			iss: issuer,
+			sub: "same-account",
+			aud: client,
+			exp: Math.floor(Date.now() / 1000) + 3600,
+		});
 		return Response.json({
 			access_token: `${client}-access`,
 			refresh_token: `${client}-refresh`,
@@ -191,6 +192,35 @@ it("native login selects exactly one stored registration and never falls back af
 	expect(retained.searchParams.get("client_id")).toBe("oaiapp_second");
 	expect(retained.searchParams.has("id_token_hint")).toBe(false);
 	expect(await auth.keys.peek(provider)).toBe("oaiapp_second-access");
+});
+
+it("reconnects a stored ID-token registration using a portable URL and manual callback", async () => {
+	const { auth, store } = fixture;
+	const openAI = mockOpenAI();
+	const client = "oaiapp_manual";
+	await signIn(auth, openAI, client);
+	const credential = store.listAuthCredentials(provider)[0]!.credential;
+	if (credential.type !== "oauth") throw new Error("Expected OAuth credential");
+	expect(credential.idToken).toEqual(expect.any(String));
+	const manual = Promise.withResolvers<string>();
+	const identity = await auth.oauth.login(provider, {
+		fetch: openAI.fetch,
+		onPrompt: async () => "1",
+		onManualCodeInput: () => manual.promise,
+		onAuth(info) {
+			expect(JSON.stringify(info)).not.toContain(credential.idToken!);
+			const authorization = new URL(info.url);
+			expect(authorization.origin).toBe(issuer);
+			expect(authorization.searchParams.has("id_token_hint")).toBe(false);
+			openAI.setNonce(authorization.searchParams.get("nonce"));
+			const callback = new URL(authorization.searchParams.get("redirect_uri")!);
+			callback.searchParams.set("state", authorization.searchParams.get("state")!);
+			callback.searchParams.set("code", "code");
+			manual.resolve(callback.href);
+		},
+	});
+	expect(identity).toMatchObject({ type: "oauth", email: "person@example.test" });
+	expect(await auth.keys.peek(provider)).toBe(`${client}-access`);
 });
 
 it("does not replay the predecessor after a malformed successful rotation", async () => {
@@ -355,7 +385,52 @@ it("does not retry a rejected bearer with a newly selected registration", async 
 		apiKey: "oaiapp_second-access",
 	});
 	const reauth = await signIn(auth, openAI, "oaiapp_first");
-	expect(reauth.searchParams.has("id_token_hint")).toBe(true);
+	expect(reauth.searchParams.has("id_token_hint")).toBe(false);
+});
+
+it.each([false, true])("fences direct OAuth 401 retry to its original registration (removed: %p)", async removed => {
+	const { auth } = fixture;
+	const openAI = mockOpenAI();
+	await signIn(auth, openAI, "oaiapp_first");
+	const initial = (await auth.oauth.access(provider))!;
+	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
+	const attempts: string[] = [];
+	const request = withOAuthAccess(
+		auth,
+		provider,
+		async access => {
+			attempts.push(access.accessToken);
+			if (attempts.length === 1) {
+				await signIn(auth, openAI, "oaiapp_second", "2");
+				if (removed) await auth.oauth.signOut(provider, initial.credentialId!);
+				throw new ProviderHttpError("Unauthorized", 401);
+			}
+			return access.accessToken;
+		},
+		{ seed: initial },
+	);
+
+	if (removed) {
+		await expect(request).rejects.toThrow("Unauthorized");
+		expect(attempts).toEqual(["oaiapp_first-access"]);
+		expect(openAI.refreshForms).toEqual([]);
+	} else {
+		await expect(request).resolves.toBe("oaiapp_first-replacement");
+		expect(attempts).toEqual(["oaiapp_first-access", "oaiapp_first-replacement"]);
+		expect(openAI.refreshForms.map(form => form.get("client_id"))).toEqual(["oaiapp_first"]);
+	}
+	expect((await auth.oauth.access(provider))?.accessToken).toBe("oaiapp_second-access");
+});
+
+it("fails closed for an unknown rejected registration bearer", async () => {
+	const { auth } = fixture;
+	const openAI = mockOpenAI();
+	await signIn(auth, openAI, "oaiapp_selected");
+	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
+	await expect(
+		auth.oauth.access(provider, undefined, { forceRefresh: true, rejectedAccessToken: "unknown-bearer" }),
+	).rejects.toThrow("The account used for this request is no longer available.");
+	expect(openAI.refreshForms).toEqual([]);
 });
 
 it("serializes renewal for concurrent requests to the selected registration", async () => {

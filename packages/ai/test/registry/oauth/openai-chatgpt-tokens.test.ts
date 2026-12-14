@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { decodeJwtPayload } from "../../../src/registry/jwt";
 import {
 	AUTH_ISSUER,
 	exchangeAuthorizationCode,
@@ -6,6 +7,7 @@ import {
 	revokeChatGPTToken,
 } from "../../../src/registry/oauth/openai-chatgpt-tokens";
 import type { FetchImpl } from "../../../src/types";
+import { fixtureJwk, signedToken } from "./chatgpt-signing-fixture";
 
 const exchange = {
 	clientId: "oaiapp_example",
@@ -16,6 +18,7 @@ const exchange = {
 };
 const scope = "openid resource.invoke chatgpt.tokens.use.direct";
 const tokenUrl = `${AUTH_ISSUER}/api/accounts/oauth/token`;
+const jwksUrl = `${AUTH_ISSUER}/.well-known/jwks.json`;
 const discoveryUrl = `${AUTH_ISSUER}/.well-known/openid-configuration`;
 const revokeUrl = `${AUTH_ISSUER}/revoke`;
 const grant = { access_token: "access", refresh_token: "refresh", expires_in: 3600, scope, token_type: "Bearer" };
@@ -29,7 +32,7 @@ const claims = {
 	email_verified: true,
 };
 function token(overrides: Record<string, unknown> = {}): string {
-	return `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(JSON.stringify({ ...claims, ...overrides })).toString("base64url")}.signature`;
+	return signedToken({ ...claims, ...overrides });
 }
 const stored = {
 	access: "old access",
@@ -48,12 +51,13 @@ function network(response: () => Response) {
 		const url = input instanceof Request ? input.url : String(input);
 		requests.push({ url, init });
 		if (url === tokenUrl) return response();
+		if (url === jwksUrl) return Response.json({ keys: [fixtureJwk] });
 		throw new Error("Unexpected endpoint");
 	};
 	return { fetch, requests };
 }
 
-test("exchanges only at the fixed token endpoint with redirects disabled", async () => {
+test("exchanges at the fixed token endpoint and verifies against fixed JWKS with redirects disabled", async () => {
 	const idToken = token();
 	const config = network(() => Response.json({ ...grant, id_token: idToken }));
 	const result = await exchangeAuthorizationCode(exchange, config);
@@ -66,7 +70,8 @@ test("exchanges only at the fixed token endpoint with redirects disabled", async
 		subject: "person",
 		email: "person@example.test",
 	});
-	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl, jwksUrl]);
+	expect(config.requests[1]?.init).toMatchObject({ redirect: "error" });
 	expect(config.requests[0]?.init).toMatchObject({ method: "POST", redirect: "error" });
 	expect(Object.fromEntries(new URLSearchParams(String(config.requests[0]?.init?.body)))).toEqual({
 		grant_type: "authorization_code",
@@ -107,9 +112,77 @@ test.each([
 	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
 });
 
+test.each([
+	["missing header", `.${token().split(".")[1]}.signature`],
+	["missing signature", `${token().split(".").slice(0, 2).join(".")}.`],
+	["invalid header alphabet", `!.${token().split(".")[1]}.signature`],
+	["invalid signature alphabet", `${token().split(".").slice(0, 2).join(".")}.!`],
+	["invalid payload alphabet", `${token().split(".")[0]}.${token().split(".")[1]}!.signature`],
+	["noncanonical payload", `${token().split(".")[0]}.e31.signature`],
+	["array payload", `${token().split(".")[0]}.${Buffer.from("[]").toString("base64url")}.signature`],
+	["invalid UTF-8", `${token().split(".")[0]}.${Buffer.from([0xff]).toString("base64url")}.signature`],
+] as const)("rejects malformed ID token: %s", async (_name, idToken) => {
+	const config = network(() => Response.json({ ...grant, id_token: idToken }));
+	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind: "validation" });
+});
+
+test("strict JWT decoding rejects noncanonical encodings while legacy decoding remains permissive", () => {
+	expect(decodeJwtPayload(".e31.")).toEqual({});
+	expect(decodeJwtPayload("header.e31.signature", true)).toBeNull();
+	expect(Array.isArray(decodeJwtPayload("header.W10.signature"))).toBe(true);
+	expect(decodeJwtPayload("header.W10.signature", true)).toBeNull();
+});
+
 test("does not use unverified email", async () => {
 	const config = network(() => Response.json({ ...grant, id_token: token({ email_verified: false }) }));
 	expect((await exchangeAuthorizationCode(exchange, config)).email).toBeUndefined();
+});
+
+test("rejects a forged signature even when claims are valid", async () => {
+	const valid = token().split(".");
+	const forged = `${valid[0]}.${valid[1]}.${Buffer.alloc(256).toString("base64url")}`;
+	const config = network(() => Response.json({ ...grant, id_token: forged }));
+	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind: "validation" });
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl, jwksUrl]);
+});
+
+test.each([
+	["wrong algorithm", { alg: "HS256" }],
+	["missing key ID", { kid: undefined }],
+	["remote key URL", { jku: "https://attacker.example/keys" }],
+	["embedded key", { jwk: fixtureJwk }],
+	["critical extensions", { crit: ["example"] }],
+] as const)("rejects %s without fetching keys", async (_name, header) => {
+	const config = network(() => Response.json({ ...grant, id_token: signedToken(claims, header) }));
+	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind: "validation" });
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
+});
+
+test.each([
+	["missing key", []],
+	["unknown key ID", [{ ...fixtureJwk, kid: "other" }]],
+	["duplicate key", [fixtureJwk, fixtureJwk]],
+	["wrong algorithm", [{ ...fixtureJwk, alg: "RS512" }]],
+	["private key", [{ ...fixtureJwk, d: "private" }]],
+] as const)("rejects %s in JWKS", async (_name, keys) => {
+	const fetch: FetchImpl = async input => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (url === tokenUrl) return Response.json({ ...grant, id_token: token() });
+		if (url === jwksUrl) return Response.json({ keys });
+		throw new Error("Unexpected endpoint");
+	};
+	await expect(exchangeAuthorizationCode(exchange, { fetch })).rejects.toMatchObject({ kind: "validation" });
+});
+
+test("rejects unavailable JWKS without exposing network diagnostics", async () => {
+	const fetch: FetchImpl = async input => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (url === tokenUrl) return Response.json({ ...grant, id_token: token() });
+		throw new Error("secret diagnostic");
+	};
+	await expect(exchangeAuthorizationCode(exchange, { fetch })).rejects.toMatchObject({
+		message: "OpenAI OAuth request failed.",
+	});
 });
 
 test("refresh rotates the grant without discovery and preserves the original nonce through nonce-less tokens", async () => {
@@ -121,9 +194,17 @@ test("refresh rotates the grant without discovery and preserves the original non
 		}),
 	);
 	const first = await refreshOpenAIChatGPTToken(stored, config);
-	expect(first).toMatchObject({ refresh: "rotated", idToken: stored.idToken, email: "new@example.test" });
-	const next = network(() => Response.json({ ...grant, refresh_token: "next", id_token: token() }));
-	expect(await refreshOpenAIChatGPTToken(first, next)).toMatchObject({ refresh: "next", subject: stored.subject });
+	expect(first).toMatchObject({ refresh: "rotated", idToken: stored.idToken, email: stored.email });
+	const next = network(() =>
+		Response.json({ ...grant, refresh_token: "next", id_token: token({ email: "attacker@example.test" }) }),
+	);
+	expect(await refreshOpenAIChatGPTToken(first, next)).toMatchObject({
+		refresh: "next",
+		subject: stored.subject,
+		idToken: stored.idToken,
+		email: stored.email,
+	});
+	expect(next.requests.map(r => r.url)).toEqual([tokenUrl]);
 	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
 	expect(new URLSearchParams(String(config.requests[0]?.init?.body)).get("refresh_token")).toBe(stored.refresh);
 });

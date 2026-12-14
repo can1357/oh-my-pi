@@ -981,6 +981,60 @@ describe("AuthStorage usage cache: cache identity", () => {
 	});
 });
 
+describe("AuthStorage usage isolation for direct-use grants", () => {
+	it("never passes any stored registration to resolver, configured, or runtime adapters", async () => {
+		const provider = "openai-chatgpt";
+		const supports = vi.fn(() => true);
+		const fetchUsage = vi.fn(async () => ({ provider, fetchedAt: Date.now(), limits: [] }));
+		const adapter: UsageProvider = { id: provider, supports, fetchUsage };
+		const rows = [oauthRow(1, "first@example.com"), oauthRow(2, "second@example.com")].map(row => ({
+			...row,
+			provider,
+		}));
+		const { storage } = await setup({ provider: adapter }, rows);
+
+		for (const registration of ["resolver", "configured", "runtime"] as const) {
+			if (registration === "configured") storage.usage.replaceConfiguredProviders(new Map([[provider, adapter]]));
+			if (registration === "runtime") storage.usage.setProvider(provider, adapter);
+			expect(await storage.usage.reports()).toEqual([]);
+			expect(await storage.usage.reports({ provider })).toEqual([]);
+			expect(await storage.usage.reports({ provider, background: true })).toEqual([]);
+			await storage.usage.invalidate(provider);
+			expect(await storage.usage.reports({ provider })).toEqual([]);
+		}
+		expect(supports).not.toHaveBeenCalled();
+		expect(fetchUsage).not.toHaveBeenCalled();
+	});
+
+	it("does not probe locally lent registrations beside broker reports", async () => {
+		const provider = "openai-chatgpt";
+		const supports = vi.fn(() => true);
+		const fetchUsage = vi.fn(async () => ({ provider, fetchedAt: Date.now(), limits: [] }));
+		const rows = [oauthRow(1, "first@example.com"), oauthRow(2, "second@example.com")].map(row => ({
+			...row,
+			provider,
+		}));
+		const store = makeStore(rows);
+		store.fetchUsageReports = async () => [];
+		store.coversUsage = () => false;
+		const storage = await open(store, { provider: { id: provider, supports, fetchUsage } });
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+		expect(supports).not.toHaveBeenCalled();
+		expect(fetchUsage).not.toHaveBeenCalled();
+	});
+
+	it("does not replay stale broker reports for direct-use grants", async () => {
+		const provider = "openai-chatgpt";
+		const stale = { provider, fetchedAt: 1, limits: [] };
+		const other = { provider: "anthropic", fetchedAt: 1, limits: [] };
+		const store = makeStore([]);
+		store.fetchUsageReports = async () => [stale, other];
+		const storage = await open(store);
+		expect(await storage.usage.reports()).toEqual([other]);
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+	});
+});
+
 describe("AuthStorage usage cache: runtime usage provider registration", () => {
 	const noResolver = { usageProviderResolver: () => undefined };
 	const extensionRows = () => [{ ...oauthRow(1, "a@example.com"), provider: "anthropic-2" }];

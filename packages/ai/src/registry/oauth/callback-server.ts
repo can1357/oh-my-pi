@@ -139,8 +139,8 @@ export interface OAuthCallbackFlowOptions<T extends CallbackResult = CallbackRes
 	timeoutMs?: number;
 	/** Provider-specific parsing for both browser and pasted callbacks. Null ignores a request. */
 	parseCallback?: (input: string, redirectUri: string, state: string, source: "browser" | "manual") => T | null;
-	/** Use an unguessable local launch endpoint; private-redacted also withholds the upstream URL from onAuth. */
-	launchMode?: "private" | "private-redacted";
+	/** Use an unguessable local launch endpoint. */
+	privateLaunch?: boolean;
 	callbackHeaders?: Record<string, string>;
 	timeoutError?: () => Error;
 }
@@ -197,7 +197,6 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 	#callbackResolve?: (result: T) => void;
 	#callbackReject?: (error: Error) => void;
 	#parseCallback?: OAuthCallbackFlowOptions<T>["parseCallback"];
-	#redactAuthUrl = false;
 	#launchPath = LAUNCH_PATH;
 	#callbackHeaders?: Record<string, string>;
 	#timeoutError?: () => Error;
@@ -238,9 +237,8 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
 		this.#parseCallback = preferredPortOrOptions.parseCallback;
-		if (preferredPortOrOptions.launchMode !== undefined) {
+		if (preferredPortOrOptions.privateLaunch) {
 			this.#launchPath = `${LAUNCH_PATH}/${randomBytes(32).toString("base64url")}`;
-			this.#redactAuthUrl = preferredPortOrOptions.launchMode === "private-redacted";
 		}
 		this.#callbackHeaders = preferredPortOrOptions.callbackHeaders;
 		this.#timeoutError = preferredPortOrOptions.timeoutError;
@@ -250,9 +248,12 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 	 * Generate provider-specific authorization URL.
 	 * @param state - CSRF state token
 	 * @param redirectUri - The actual redirect URI to use (may differ from expected if port fallback occurred)
-	 * @returns Authorization URL and optional instructions
+	 * @returns Portable authorization URL, optional private launch target, and instructions
 	 */
-	abstract generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }>;
+	abstract generateAuthUrl(
+		state: string,
+		redirectUri: string,
+	): Promise<{ url: string; privateLaunchUrl?: string; instructions?: string }>;
 
 	/**
 	 * Exchange authorization code for OAuth tokens.
@@ -328,9 +329,9 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 			}
 
 			// Generate auth URL with the ACTUAL redirect URI (may differ from expected if port was busy)
-			const { url: authUrl, instructions } = await this.generateAuthUrl(state, redirectUri);
+			const { url: authUrl, privateLaunchUrl, instructions } = await this.generateAuthUrl(state, redirectUri);
 			this.#throwIfCancelled();
-			if (this.#redactAuthUrl && !launchUrl) {
+			if (privateLaunchUrl && (!launchUrl || this.#launchPath === LAUNCH_PATH)) {
 				throw new AIError.ConfigurationError("A private OAuth launch URL is required for this authorization.");
 			}
 
@@ -338,10 +339,10 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 			// callers. `onAuth` immediately renders a UI that advertises the
 			// launch URL as a copy target, so `/launch` must already resolve if
 			// the user clicks/pastes it during the same render pass.
-			this.#pendingAuthUrl = authUrl;
+			this.#pendingAuthUrl = privateLaunchUrl ?? authUrl;
 
 			// Notify controller that auth is ready
-			this.ctrl.onAuth?.({ url: this.#redactAuthUrl && launchUrl ? launchUrl : authUrl, launchUrl, instructions });
+			this.ctrl.onAuth?.({ url: authUrl, launchUrl, instructions });
 			this.#throwIfCancelled();
 			this.ctrl.onProgress?.(
 				receiver || !this.#manualInputOnly

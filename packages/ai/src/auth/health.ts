@@ -1,3 +1,4 @@
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
@@ -98,8 +99,7 @@ export class CredentialHealth implements HealthApi {
 		options.signal?.throwIfAborted();
 		const origin = this.#deps.keys.source(provider);
 		const strategy = this.#deps.strategies(provider);
-		const usageProvider = this.#deps.usage.providerFor(provider);
-		const canFetchOAuthUsage = usageProvider !== undefined || this.#deps.store.getUsageReport !== undefined;
+		const canFetchOAuthUsage = this.#deps.usage.canFetchOAuthUsage(provider);
 		if (
 			!origin ||
 			(origin.kind !== "oauth" && origin.kind !== "api_key") ||
@@ -300,6 +300,12 @@ export class CredentialHealth implements HealthApi {
 				if (row.credential.orgId) base.orgId = row.credential.orgId;
 				if (row.credential.orgName) base.orgName = row.credential.orgName;
 				if (row.credential.refresh === REMOTE_REFRESH_SENTINEL) base.remoteRefresh = true;
+			}
+			// A generic health probe cannot safely consume a Responses-bound grant.
+			if (authPolicyFor(row.provider)?.responsesBearerBaseUrl) {
+				base.reason = `no usage probe configured for provider ${row.provider}`;
+				results.push(base);
+				continue;
 			}
 
 			const baseUrl = options?.baseUrlResolver?.(row.provider as Provider);

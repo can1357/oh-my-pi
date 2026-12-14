@@ -372,8 +372,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 
 	// ── catalog metadata ──
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
-	/** Restrict an explicit bearer to this exact Responses deployment, without redirects. */
-	"responses-bearer-base-url": { key: "responsesBearerBaseUrl", set: "catalog", shape: "scalar" },
 	"responses-stateless-only": {
 		key: "responsesStatelessOnly",
 		set: "catalog",

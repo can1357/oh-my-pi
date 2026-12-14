@@ -727,9 +727,26 @@ export class CredentialSelector {
 		provider: string,
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
-		exactCredentialId?: number,
 	): Promise<OAuthResolutionResult | undefined> {
 		await this.#deps.pool.adoptExternalChanges();
+		let exactCredentialId: number | undefined;
+		let rejectedIdentity: string | undefined;
+		// A rejected registration bearer belongs to the row that served the request,
+		// not necessarily the registration selected while the request was in flight.
+		if (registrationHookFor(provider) && options?.rejectedAccessToken) {
+			const rejectedId = this.#deps.pool.idForBearer(provider, options.rejectedAccessToken);
+			const failed = this.#deps.pool.entries(provider).find(entry => entry.id === rejectedId);
+			const identity = failed && resolveCredentialIdentityKey(provider, failed.credential);
+			if (
+				!failed ||
+				!identity ||
+				(sessionId !== undefined && !this.#deps.affinity.allows(provider, sessionId, failed.credential))
+			) {
+				throw new AIError.MissingApiKeyError(provider, "The account used for this request is no longer available.");
+			}
+			rejectedIdentity = identity;
+			exactCredentialId = failed.id;
+		}
 		const stored = this.#deps.pool
 			.credentials(provider)
 			.map((credential, index) => ({ credential, index }))
@@ -973,7 +990,9 @@ export class CredentialSelector {
 		// session preference exists yet) even if its cached token still looks
 		// valid — a peer/broker may have rotated it out from under us.
 		const forceRefreshIndex = options?.forceRefresh
-			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
+			? exactCredentialId !== undefined
+				? candidates[0]?.selection.index
+				: (sessionPreferredIndex ?? candidates[0]?.selection.index)
 			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
@@ -989,6 +1008,13 @@ export class CredentialSelector {
 				const beforeSync = candidate.selection.credential;
 				preflightRows ??= this.#reloadProviderRows(provider);
 				if (!this.#rebindOAuthSelection(preflightRows, candidate.selection, initialCredentialId)) {
+					preflightFailures.add(candidate);
+					return;
+				}
+				if (
+					rejectedIdentity !== undefined &&
+					resolveCredentialIdentityKey(provider, candidate.selection.credential) !== rejectedIdentity
+				) {
 					preflightFailures.add(candidate);
 					return;
 				}
@@ -1187,6 +1213,12 @@ export class CredentialSelector {
 					exactCredentialId,
 				});
 				if (!resolved) continue;
+				if (
+					rejectedIdentity !== undefined &&
+					(resolved.credentialId !== exactCredentialId ||
+						resolveCredentialIdentityKey(provider, resolved.credential) !== rejectedIdentity)
+				)
+					continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
 				// verdict that inner pass already attached.
 				const servedByCandidate =
@@ -1409,6 +1441,9 @@ export class CredentialSelector {
 			)
 				return undefined;
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
+			if (registration && updated.access !== result.apiKey) {
+				this.#deps.pool.noteBearer(provider, updated.access, credentialId);
+			}
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.recordSelection(
 					provider,

@@ -11,7 +11,6 @@ import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
 import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
-import { registrationHookFor } from "../registry/hooks/registration";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
@@ -587,37 +586,17 @@ export class KeyCascade implements KeysApi {
 		const tierPreferring = options?.serviceTier !== undefined;
 		// What selection starts from; a pin installed while it runs outranks its choice.
 		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
-		const rejectedId =
-			registrationHookFor(provider) && options?.rejectedAccessToken
-				? this.#deps.pool.idForBearer(provider, options.rejectedAccessToken)
-				: undefined;
-		if (registrationHookFor(provider) && options?.rejectedAccessToken) {
-			const failed = this.#deps.pool.entries(provider).find(entry => entry.id === rejectedId);
-			if (
-				!failed ||
-				(sessionId !== undefined && !this.#deps.affinity.allows(provider, sessionId, failed.credential))
-			) {
-				throw new AIError.MissingApiKeyError(provider, "The account used for this request is no longer available.");
-			}
-		}
 		try {
 			oauthResolved = await this.#deps.selector.resolveOAuth(
 				provider,
 				sessionId,
 				tierPreferring ? { ...options, recordAffinity: false } : options,
-				rejectedId,
 			);
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
 			oauthRefreshFailure = error;
 		}
-		if (
-			oauthResolved &&
-			(!registrationHookFor(provider) ||
-				((rejectedId === undefined || oauthResolved.credentialId === rejectedId) &&
-					((rejectedId !== undefined && sessionId === undefined) ||
-						this.#deps.affinity.allows(provider, sessionId, oauthResolved.credential))))
-		) {
+		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
 			if (serviceTierUnavailable && !restricted) {
 				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);

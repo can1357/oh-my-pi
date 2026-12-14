@@ -239,11 +239,7 @@ export class OAuthAccounts implements OAuthApi {
 			return undefined;
 		}
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
-		if (
-			!resolved ||
-			(registrationHookFor(provider) && !this.#deps.affinity.allows(provider, sessionId, resolved.credential))
-		)
-			return undefined;
+		if (!resolved) return undefined;
 		const { credential, credentialId } = resolved;
 		return {
 			accessToken: credential.access,

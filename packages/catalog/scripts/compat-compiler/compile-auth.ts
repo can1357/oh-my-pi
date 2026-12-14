@@ -779,6 +779,10 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "no-key-fallback":
 				result.noKeyFallback = singleBool(child);
 				break;
+			case "responses-bearer-base-url":
+				leaf(child, []);
+				result.responsesBearerBaseUrl = singleString(child);
+				break;
 			case "no-rotation":
 				result.noRotation = singleBool(child);
 				break;

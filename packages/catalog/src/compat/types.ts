@@ -628,6 +628,8 @@ export interface CompiledAuthProvider {
 	registrationHook?: string;
 	/** Never use runtime, configured, environment, or stored API keys for this provider. */
 	noKeyFallback?: boolean;
+	/** Fixed Responses destination for a direct-use OAuth bearer; redirects are forbidden. */
+	responsesBearerBaseUrl?: string;
 	/** Do not rotate between credentials after a request failure. */
 	noRotation?: boolean;
 	/** Remove credential rows rather than retaining disabled grants. */

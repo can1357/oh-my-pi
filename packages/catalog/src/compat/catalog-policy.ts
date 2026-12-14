@@ -1,7 +1,8 @@
 import { withoutUnverifiedThinking } from "../model-thinking";
 import type { CatalogPolicyInputs } from "../types";
+import { authPolicyFor } from "./auth";
 import { onCascadeRulesChange } from "./cascade";
-import { type ResolveRoute, resolveCatalogAxes } from "./resolve";
+import { type ResolveRoute, resolveBundledCatalogAxes, resolveCatalogAxes } from "./resolve";
 
 /**
  * Rule-owned catalog-axis policy by model. Resolve once per process rather
@@ -26,28 +27,37 @@ export function resolveCatalogPolicy(
 	model: CatalogPolicyInputs,
 	route?: ResolveRoute,
 ): Readonly<Record<string, unknown>> {
-	const key = `${model.provider}\u0000${model.providerType ?? ""}\u0000${model.api}\u0000${model.id}\u0000${model.requestModelId ?? ""}\u0000${model.reasoning ? 1 : 0}\u0000${route?.upstream ?? ""}`;
+	return resolveCachedCatalogPolicy(model, route);
+}
+
+function resolveCachedCatalogPolicy(
+	model: CatalogPolicyInputs,
+	route?: ResolveRoute,
+	bearerBaseUrl?: string,
+): Readonly<Record<string, unknown>> {
+	const key = `${bearerBaseUrl ?? ""}\u0000${model.provider}\u0000${model.providerType ?? ""}\u0000${model.api}\u0000${model.id}\u0000${model.requestModelId ?? ""}\u0000${model.reasoning ? 1 : 0}\u0000${route?.upstream ?? ""}`;
 	const cached = catalogPolicyCache.get(key);
 	if (cached !== undefined) return cached;
-	const policy = Object.freeze({ ...resolveCatalogAxes(withoutUnverifiedThinking(model), route) });
+	const spec = withoutUnverifiedThinking(model);
+	const policy = Object.freeze(
+		bearerBaseUrl === undefined
+			? { ...resolveCatalogAxes(spec, route) }
+			: { ...resolveBundledCatalogAxes(spec), responsesBearerBaseUrl: bearerBaseUrl },
+	);
 	if (catalogPolicyCache.size >= CATALOG_POLICY_CACHE_MAX) catalogPolicyCache.clear();
 	catalogPolicyCache.set(key, policy);
 	return policy;
 }
 
-/** Credential forwarding rules belong to the credential provider, not an overridable endpoint type. */
+/** Credential restrictions follow the credential provider and cannot be overridden at runtime. */
 export function resolveCredentialProviderPolicy(model: CatalogPolicyInputs): Readonly<Record<string, unknown>> {
-	return resolveCatalogPolicy(
-		model.providerType && model.providerType !== model.provider ? { ...model, providerType: undefined } : model,
-	);
+	const baseUrl = authPolicyFor(model.provider)?.responsesBearerBaseUrl;
+	const credentialModel =
+		model.providerType && model.providerType !== model.provider ? { ...model, providerType: undefined } : model;
+	return resolveCachedCatalogPolicy(credentialModel, undefined, baseUrl);
 }
 
 /** Canonical Responses base URL for a bearer restricted to a single deployment. */
 export function resolveResponsesBearerBaseUrl(target: CatalogPolicyInputs | string): string | undefined {
-	const model =
-		typeof target === "string"
-			? ({ provider: target, id: target, api: "openai-responses", reasoning: false } as const)
-			: target;
-	const baseUrl = resolveCredentialProviderPolicy(model).responsesBearerBaseUrl;
-	return typeof baseUrl === "string" ? baseUrl : undefined;
+	return authPolicyFor(typeof target === "string" ? target : target.provider)?.responsesBearerBaseUrl;
 }

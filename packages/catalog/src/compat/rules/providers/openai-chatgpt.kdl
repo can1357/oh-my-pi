@@ -4,7 +4,6 @@ provider "openai-chatgpt" {
 	hosted-image #false
 	omit-max-output-tokens #true
 	supports-websockets #false
-	responses-bearer-base-url "https://api.openai.com/v1"
 	responses-stateless-only #true
 	responses-omit-request-fields "prompt_cache_retention" "prompt_cache_options" "temperature"
 	responses-stable-effort #false

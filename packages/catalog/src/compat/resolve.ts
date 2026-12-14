@@ -49,6 +49,7 @@ import { API_COMPAT_RECORDS, AXES, type CompatRecordName } from "./axes";
 import {
 	catalogAxisProviders,
 	hasModelScopedEffortsRule,
+	resolveBundledCascadeCatalog,
 	resolveCascade,
 	resolveCascadeCatalog,
 	resolveCascadeCatalogAxis,
@@ -1511,6 +1512,11 @@ export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRou
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
 	target.upstream = route?.upstream;
 	return resolveCascadeCatalog(target);
+}
+
+/** Catalog assignments from the bundled cascade, without runtime provider overrides. */
+export function resolveBundledCatalogAxes(spec: CatalogPolicyInputs): Record<string, unknown> {
+	return resolveBundledCascadeCatalog(buildResolveTarget(spec, resolveIdentity(spec)));
 }
 
 /** One catalog assignment for a built model; skip identity and rule resolution for ineligible providers. */

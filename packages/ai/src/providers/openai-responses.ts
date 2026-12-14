@@ -844,12 +844,13 @@ const streamOpenAIResponsesOnce = (
 			}
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??=
-				deployment.supportsWebsockets === false
-					? "sse"
-					: resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
-						? "websocket"
-						: "sse";
+			if (deployment.supportsWebsockets === false) {
+				attemptContext.mode = "sse";
+			} else {
+				attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+					? "websocket"
+					: "sse";
+			}
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =

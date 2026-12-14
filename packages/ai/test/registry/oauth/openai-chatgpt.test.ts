@@ -4,6 +4,7 @@ import { loginOpenAIChatGPT, signOutOpenAIChatGPT } from "../../../src/registry/
 import { saveChatGPTRegistration } from "../../../src/registry/oauth/openai-chatgpt-state";
 import type { OAuthAuthInfo, OAuthController, OAuthCredentials } from "../../../src/registry/oauth/types";
 import type { FetchImpl } from "../../../src/types";
+import { fixtureJwk, signedToken } from "./chatgpt-signing-fixture";
 
 const ISSUER = "https://auth.openai.com";
 const CLIENT_ID = "issued-client";
@@ -12,6 +13,7 @@ const SUBJECT = "subject-fixture";
 const SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const DISCOVERY = `${ISSUER}/.well-known/openid-configuration`;
 const TOKEN = `${ISSUER}/api/accounts/oauth/token`;
+const JWKS = `${ISSUER}/.well-known/jwks.json`;
 const REVOKE = `${ISSUER}/oauth/revoke`;
 
 type OAuthFixture = {
@@ -47,22 +49,21 @@ async function oauthFixture(options: { tokenResponses?: readonly Response[] } = 
 				revocation_endpoint: REVOKE,
 			});
 		}
+		if (url.href === JWKS) return Response.json({ keys: [fixtureJwk] });
 		if (url.href === TOKEN) {
 			const response = tokenResponses.shift();
 			if (response) return response;
 			const fields = new URLSearchParams(String(init?.body));
 			const clientId = fields.get("client_id")!;
-			const idToken = `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(
-				JSON.stringify({
-					email: EMAIL,
-					email_verified: true,
-					nonce,
-					iss: ISSUER,
-					sub: SUBJECT,
-					aud: clientId,
-					exp: Math.floor(Date.now() / 1000) + 3600,
-				}),
-			).toString("base64url")}.signature`;
+			const idToken = signedToken({
+				email: EMAIL,
+				email_verified: true,
+				nonce,
+				iss: ISSUER,
+				sub: SUBJECT,
+				aud: clientId,
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			});
 			return Response.json({
 				access_token: "access",
 				refresh_token: "refresh",
@@ -171,6 +172,8 @@ describe("ChatGPT OAuth login", () => {
 		expect(manualSignal?.aborted).toBe(true);
 		const token = fx.requests.find(request => request.url.href === TOKEN)!;
 		expect(new URLSearchParams(String(token.init?.body)).get("client_id")).toBe(CLIENT_ID);
+		expect(fx.requests.map(request => request.url.href)).toEqual([TOKEN, JWKS]);
+		expect(fx.requests[1]?.init?.redirect).toBe("error");
 	});
 
 	test("persists its host identity before browser authorization and registration only after verification", async () => {
@@ -307,7 +310,9 @@ describe("ChatGPT OAuth login", () => {
 		};
 		const attempt = beginLogin(fx, { onPrompt: async () => "1" }, { activeCredentials: [active] });
 		const authorization = await attempt.authorization();
-		expect(authorization.url).toBe(authorization.launchUrl!);
+		const portable = new URL(authorization.url);
+		expect(portable.origin).toBe(ISSUER);
+		expect(portable.searchParams.has("id_token_hint")).toBe(false);
 		expect(JSON.stringify(authorization)).not.toContain("secret-token");
 		expect(new URL(authorization.launchUrl!).pathname).toMatch(/^\/launch\/[A-Za-z0-9_-]+$/);
 		const publicLaunch = await fetch(new URL("/launch", authorization.launchUrl!), { redirect: "manual" });
@@ -325,7 +330,9 @@ describe("ChatGPT OAuth login", () => {
 		const url = new URL(location);
 		expect(url.searchParams.get("client_id")).toBe("registered");
 		expect(url.searchParams.has("agent_name_hint")).toBe(false);
-		fx.setNonce(url.searchParams.get("nonce")!);
+		expect(url.searchParams.get("state")).toBe(portable.searchParams.get("state"));
+		expect(url.searchParams.get("nonce")).toBe(portable.searchParams.get("nonce"));
+		expect(url.searchParams.get("code_challenge")).toBe(portable.searchParams.get("code_challenge"));
 		const callback = new URL(url.searchParams.get("redirect_uri")!);
 		callback.searchParams.set("state", url.searchParams.get("state")!);
 		callback.searchParams.set("code", "code");

@@ -117,7 +117,7 @@ async function authorize(
 				callbackPath: CALLBACK_PATH,
 				callbackHostname: CALLBACK_HOST,
 				timeoutMs,
-				launchMode: idTokenHint ? "private-redacted" : "private",
+				privateLaunch: true,
 				callbackHeaders: CALLBACK_HEADERS,
 				timeoutError: () =>
 					new AIError.OAuthError("ChatGPT authorization timed out.", { provider: PROVIDER_ID, kind: "timeout" }),
@@ -132,8 +132,14 @@ async function authorize(
 			return randomBytes(32).toString("base64url");
 		}
 
-		async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string }> {
-			return { url: buildAuthorizationUrl({ state, nonce, challenge }, redirectUri, hostId, clientId, idTokenHint) };
+		async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; privateLaunchUrl?: string }> {
+			const attempt = { state, nonce, challenge };
+			return {
+				url: buildAuthorizationUrl(attempt, redirectUri, hostId, clientId),
+				privateLaunchUrl: idTokenHint
+					? buildAuthorizationUrl(attempt, redirectUri, hostId, clientId, idTokenHint)
+					: undefined,
+			};
 		}
 
 		async exchangeToken(

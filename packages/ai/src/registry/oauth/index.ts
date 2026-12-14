@@ -11,7 +11,8 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
-import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
+import { NEVER_EXPIRES } from "../engine/common";
+import { jwtExpiryMs } from "../jwt";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
 import type { OAuthCredentials, OAuthProviderId, OAuthProviderInfo, OAuthProviderInterface } from "./types";
 

@@ -4,6 +4,7 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -99,6 +100,57 @@ describe("ChatGPT subscription Responses transport", () => {
 		const result = await events.result();
 		expect(result.errorMessage).toContain("require https://api.openai.com/v1");
 		expect(called).toBe(false);
+	});
+
+	test("runtime overlays cannot relax the destination or request restrictions", async () => {
+		setRuntimeProviderRule("openai-chatgpt", {
+			"supports-websockets": true,
+			"responses-stateless-only": false,
+			"omit-max-output-tokens": false,
+			"responses-omit-request-fields": ["temperature"],
+		});
+		try {
+			let called = false;
+			const fetch: FetchImpl = async () => {
+				called = true;
+				return completion();
+			};
+			const result = await streamOpenAIResponses(
+				{ ...model, providerType: "openai", baseUrl: "https://example.invalid/v1" },
+				{ messages: [] },
+				{ apiKey: "synthetic-token", fetch, preferWebsockets: true },
+			).result();
+			expect(result.errorMessage).toContain("require https://api.openai.com/v1");
+			expect(called).toBe(false);
+
+			let body: Record<string, unknown> | undefined;
+			await streamOpenAIResponses(
+				model,
+				{ messages: [] },
+				{
+					apiKey: "synthetic-token",
+					preferWebsockets: true,
+					onPayload: payload => ({
+						...(payload as object),
+						store: true,
+						stream: false,
+						previous_response_id: "synthetic",
+						max_output_tokens: 10,
+						prompt_cache_retention: "24h",
+					}),
+					fetch: async (_input, init) => {
+						body = JSON.parse(String(init?.body));
+						return completion();
+					},
+				},
+			).result();
+			expect(body).toMatchObject({ store: false, stream: true });
+			expect(body).not.toHaveProperty("previous_response_id");
+			expect(body).not.toHaveProperty("max_output_tokens");
+			expect(body).not.toHaveProperty("prompt_cache_retention");
+		} finally {
+			setRuntimeProviderRule("openai-chatgpt", undefined);
+		}
 	});
 
 	test("plain Responses deployments retain conversation payloads", async () => {

@@ -6,6 +6,7 @@ auth "openai-chatgpt" {
 	device-bound #true
 	registration-hook hook="openai-chatgpt"
 	no-key-fallback #true
+	responses-bearer-base-url "https://api.openai.com/v1"
 	no-rotation #true
 	erase-on-removal #true
 	oauth-identity "oidc-registration"
