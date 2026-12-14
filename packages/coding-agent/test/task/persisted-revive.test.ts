@@ -47,10 +47,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
-import {
-	createPersistedSubagentReviverFactory,
-	type ResumeCwdPin,
-} from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -207,8 +204,6 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
-	/** The move startup's `--cwd` made of a resumed session. */
-	cwdPin?: ResumeCwdPin;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -230,7 +225,6 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
-		cwdPin: owner.cwdPin,
 		authStorage: owner.authStorage ?? ({} as never),
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
@@ -380,32 +374,30 @@ describe("persisted subagent revival", () => {
 	});
 
 	it.each([
-		["moves with its session when --cwd moved that session out of the directory it recorded", "child", true],
-		["stays in its directory when --cwd moved its session out of another", "otherDir", false],
-		["stays in its directory when --cwd moved another session", "otherSession", false],
-		["stays in its directory when no --cwd moved its session", "none", false],
-	] as const)("revives a child that %s", async (_name, pinned, follows) => {
+		["the root spawned", "root", true],
+		["a subagent of the root spawned", "plain", true],
+		["an isolated subagent spawned", "isolated", false],
+		["a parent the registry does not know spawned", "unknown", false],
+	] as const)("revives a child %s where the root runs now, or where it recorded", async (_name, parent, follows) => {
 		const recorded = makeTempDir();
-		const pinnedTo = makeTempDir();
-		// The root runs elsewhere now (a /move after the pin): the child still makes only the pinned move.
+		// A resume pinned to --cwd runs the root outside the directory its subagents recorded.
 		const rootCwd = makeTempDir();
 		const sessionFile = await createPersistedSession(recorded);
-		const ref = createRef(sessionFile);
+		let parentId = "Main";
+		if (parent === "unknown") parentId = "Gone";
+		if (parent === "plain" || parent === "isolated") {
+			parentId = "Parent";
+			const parentFile = await createPersistedSession(recorded, parent === "isolated" ? { isolated: true } : {});
+			registerAgent(parentId, { sessionFile: parentFile, status: "parked" });
+		}
+		const ref = { ...createRef(sessionFile), parentId };
 		const created = stubCreate();
-		const cwdPin =
-			pinned === "none"
-				? undefined
-				: {
-						rootSessionId: pinned === "otherSession" ? "another-session" : "root-session",
-						from: pinned === "otherDir" ? makeTempDir() : recorded,
-						to: pinnedTo,
-					};
 		await (
-			await reviverFor(rootCwd, ref, { cwdPin })
+			await reviverFor(rootCwd, ref)
 		)(ref);
 
 		const manager = created.options?.sessionManager;
-		expect(manager?.getCwd()).toBe(follows ? path.resolve(pinnedTo) : recorded);
+		expect(manager?.getCwd()).toBe(follows ? path.resolve(rootCwd) : recorded);
 		expect(manager?.getRecordedCwd()).toBe(recorded);
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});

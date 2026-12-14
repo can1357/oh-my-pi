@@ -23,7 +23,13 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+	MAIN_AGENT_ID,
+} from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -64,14 +70,6 @@ import {
 import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
-/** The move startup's explicit `--cwd` made of a resumed session: it runs in `to`, not in the `from` it opened in. */
-export interface ResumeCwdPin {
-	/** The resumed session, which its restored subagents' records name as their tree's main session. */
-	rootSessionId: string;
-	from: string;
-	to: string;
-}
-
 /**
  * Ambient context the reviver needs at revive time. The top-level session is
  * kept LIVE (cwd / artifact manager read on demand) so a later `/new` or cwd
@@ -80,11 +78,6 @@ export interface ResumeCwdPin {
  */
 export interface PersistedSubagentReviveContext {
 	session: AgentSession;
-	/**
-	 * A subagent of the pinned session recorded in its `from` ran where that session ran, so it is revived in
-	 * `to`. Subagents of any other session, and ones recorded elsewhere, keep their recorded directory.
-	 */
-	cwdPin?: ResumeCwdPin;
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
 	settings: Settings;
@@ -118,8 +111,11 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
-	/** {@link PersistedSubagentReviveContext.cwdPin}. */
-	readonly cwdPin: ResumeCwdPin | undefined;
+	/**
+	 * The subagent ran where {@link root} ran: no ancestor between them ran isolated. It is revived where the root
+	 * runs now, which a resume pinned to `--cwd` can make another directory than the one its transcript records.
+	 */
+	readonly followsRootCwd: boolean;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -233,6 +229,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
+		const followsRootCwd = await ranWhereRootRan(ref.parentId, registry, sessionStorage);
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
@@ -244,7 +241,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
-				cwdPin: ctx.cwdPin,
+				followsRootCwd,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -269,6 +266,29 @@ export function createPersistedSubagentReviverFactory(
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
+}
+
+/**
+ * Whether a subagent under `parentId` ran where the root session ran: a non-isolated spawn records its parent's
+ * cwd, so up a chain of non-isolated parents that is the root's. An isolated ancestor ran in its own worktree, and a
+ * chain the registry or a transcript cannot answer is not assumed to reach the root.
+ */
+async function ranWhereRootRan(
+	parentId: string | undefined,
+	registry: AgentRegistryApi,
+	storage: SessionStorage | undefined,
+): Promise<boolean> {
+	const seen = new Set<string>();
+	while (parentId !== MAIN_AGENT_ID) {
+		if (!parentId || seen.has(parentId)) return false;
+		seen.add(parentId);
+		const parent = registry.get(parentId);
+		if (!parent?.sessionFile) return false;
+		const init = (await SessionManager.peekSessionInit(parent.sessionFile, storage))?.init;
+		if (!init || init.isolated) return false;
+		parentId = parent.parentId;
+	}
+	return true;
 }
 
 /**
@@ -486,20 +506,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
-		// A child of the session startup's --cwd moved, recorded where that session ran, makes the same move: tools
-		// take the cwd from the manager, which reopened in the recorded directory. The move is recorded once, for
-		// that session's tree, so a later /new, /fork or /move of the root neither undoes nor widens it. A child
-		// recorded anywhere else (its parent's worktree, a directory a spawn chose) stays there.
-		const pin = spec.cwdPin;
-		const childRecordedCwd = reopened.getRecordedCwd();
-		if (
-			pin &&
-			spec.rootSessionId === pin.rootSessionId &&
-			childRecordedCwd &&
-			path.resolve(childRecordedCwd) === path.resolve(pin.from) &&
-			path.resolve(reopened.getCwd()) !== path.resolve(pin.to)
-		) {
-			reopened.setCwdWithoutRelocation(pin.to);
+		// Tools take the cwd from the manager, which reopened in the directory the transcript records; the session
+		// below is created in the root's. A subagent that ran where the root ran follows it there.
+		if (spec.followsRootCwd && path.resolve(reopened.getCwd()) !== path.resolve(cwd)) {
+			reopened.setCwdWithoutRelocation(cwd);
 		}
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =

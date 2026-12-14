@@ -6,7 +6,6 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import type { ResumeCwdPin } from "./task/persisted-revive";
 import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir, isFsError } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
@@ -2210,15 +2209,12 @@ export async function runRootCommand(
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		/** The move an explicit --cwd made of the resumed session; its revived subagents make the same move. */
-		let cwdPin: ResumeCwdPin | undefined;
 		if (typeof parsedArgs.resume === "string" && parsedArgs.cwd && sessionManager && !parsedArgs.noSession) {
 			// An explicit --cwd keeps startup on that path. The open may still have chosen another: a header directory
 			// that became enterable or a session another process moved since the check, a `--restore` in place, or
 			// another path to --cwd itself (a bind mount) whose parents and project discovery differ.
 			const openedCwd = sessionManager.getCwd();
 			if (normalizePathForComparison(openedCwd) !== normalizePathForComparison(cwd)) {
-				cwdPin = { rootSessionId: sessionManager.getSessionId(), from: openedCwd, to: cwd };
 				sessionManager.setCwdWithoutRelocation(cwd);
 				if (!(await isSameDirectory(openedCwd, cwd))) {
 					warnBeforeSession(`Resumed session opened in ${openedCwd}; staying in --cwd ${cwd}.`);
@@ -2651,7 +2647,6 @@ export async function runRootCommand(
 		// several concurrent top-level sessions.
 		const reviveContext = {
 			session,
-			cwdPin,
 			authStorage,
 			modelRegistry,
 			settings: settingsInstance,
