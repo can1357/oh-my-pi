@@ -307,8 +307,6 @@ export interface ExecRunPresentation {
 export interface PresentAssistantOptions {
 	/** Destinations of relative links (default: the viewed session's resolved targets). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
-	/** Provenance of a synthetic reply carried by a recorded tool result. */
-	readonly resultReplyKey?: string;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
@@ -334,16 +332,14 @@ export interface ToolCallSpec {
 
 /**
  * A tool call's live transcript entry, the value of {@link InteractiveModeContext.pendingTools}.
- * One handle routes events to whichever view draws the call: a tool card ({@link call}), a read
- * group shared by consecutive reads ({@link group}; several ids map to one handle), or a built-in
- * `write` to a reply URL drawn as assistant prose ({@link reply}). Methods taking `toolCallId`
- * address one read of a group; cards and replies ignore it.
+ * One handle routes events to whichever view draws the call: a tool card ({@link call}) or a read
+ * group shared by consecutive reads ({@link group}; several ids map to one handle). Methods taking
+ * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
-	readonly reply?: AssistantView;
 	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
@@ -516,7 +512,8 @@ export interface InteractiveModeContext {
 	setTerminalProgress(busy: boolean): void;
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
+	 * approval or login prompt); focus moves into it unless `options.focus` is false, and a focus
+	 * selector keeps following its pick as in `Overlays.show`. Closing the
 	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
@@ -812,8 +809,7 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**

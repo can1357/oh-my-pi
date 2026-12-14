@@ -35,12 +35,6 @@ import {
 	readArgsCollapseIntoGroup,
 	readArgsHaveTarget,
 } from "../../session/transcript/read-tool-group";
-import {
-	isReplyWrite,
-	replyDisplayMessage,
-	resultReplyKey,
-	toolResultReplies,
-} from "../../session/transcript/reply-write";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
@@ -90,12 +84,13 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
-import { displaceableBy } from "../utils/displaceable";
+import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
+import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -429,10 +424,8 @@ export class EventController {
 	#streamBlocks = new Set<TranscriptBlock>();
 	/** Execution reached the UI during the request/reply; its frames need not be in the cumulative assistant snapshot. */
 	#executionDuringReply = false;
-	/** Reply frames and finished calls painted ahead of their toolResult (parallel batches commit in call order). */
+	/** Finished calls painted ahead of their toolResult (parallel batches commit in call order). */
 	#uncommittedToolResults = new Set<string>();
-	/** Reply blocks drawn per call from its frames' `details.replies`, in order; the count dedupes repeated frames. */
-	#toolReplyBlocks = new Map<string, AssistantView[]>();
 	#lastAssistantComponent: AssistantView | undefined = undefined;
 	// Assistant component whose turn-ending error is currently mirrored in the
 	// pinned banner. Its inline `Error: …` line is suppressed while pinned and
@@ -458,10 +451,11 @@ export class EventController {
 	readonly composerPrediction: ComposerPredictionController;
 	// Insertion order is the eviction order when a burst exceeds the live-region cap.
 	#liveIrcCards = new Map<string, { card: IrcCard; timer: NodeJS.Timeout }>();
-	// Most recent `wait` tool block whose result still had every watched job
-	// running. Kept un-finalized (live) so the next `wait` call displaces it —
-	// one persistent poll instead of a stack of "waiting on N jobs" frames —
-	// and sealed in place the moment anything else lands below it.
+	// Most recent `wait` tool block left open by its result (see `displaceable.ts`):
+	// every watched job still running, or cut short by news. Kept un-finalized
+	// (live) so the job output that woke it joins it and the next `wait` call
+	// takes its place — one persistent card instead of a stack of waits — and
+	// sealed in place the moment anything else lands below it.
 	#displaceablePollComponent: PendingTool | undefined = undefined;
 	// Most recent successful `todo` snapshot in the active turn, with the call id it completed
 	// under (a card streamed before its id keeps the placeholder it was created with). Its block
@@ -734,7 +728,6 @@ export class EventController {
 		this.#syntheticFailureCards.clear();
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
 		this.#streamBlocks.clear();
 		this.#executionDuringReply = false;
 		this.#uncommittedToolResults.clear();
@@ -848,41 +841,6 @@ export class EventController {
 	 */
 	#finalizeAbandonedPostToolSegments(): void {
 		for (const segment of this.#postToolAssistantComponents.values()) segment.finalized.set(true);
-	}
-
-	/**
-	 * Reply blocks of calls still executing. Their results are not in the session's committed
-	 * messages yet, so a transcript rebuild must carry these over itself; replies of finished
-	 * calls are replayed from the persisted results.
-	 */
-	liveToolReplies(): AssistantView[] {
-		const live: AssistantView[] = [];
-		for (const toolCallId of this.#executionStartedCallIds) {
-			const views = this.#toolReplyBlocks.get(toolCallId);
-			if (views) live.push(...views);
-		}
-		return live;
-	}
-
-	/** Adopt the result replies a replay mounted, so later cumulative job frames do not append them again. */
-	inheritToolReplies(toolCallId: string, views: AssistantView[]): void {
-		this.#toolReplyBlocks.set(toolCallId, views);
-	}
-
-	/** Draw the replies of a call's frame (`details.replies`, see {@link toolResultReplies}) it has not drawn yet. */
-	#showToolReplies(toolCallId: string, details: unknown): void {
-		const replies = toolResultReplies(details);
-		const shown = this.#toolReplyBlocks.get(toolCallId) ?? [];
-		if (replies.length <= shown.length) return;
-		this.#uncommittedToolResults.add(toolCallId);
-		for (let i = shown.length; i < replies.length; i++) {
-			const view = this.ctx.presentAssistant(replyDisplayMessage(replies[i]!), {
-				resultReplyKey: resultReplyKey(toolCallId, i),
-			});
-			view.finalized.set(true);
-			shown.push(view);
-		}
-		this.#toolReplyBlocks.set(toolCallId, shown);
 	}
 
 	/**
@@ -1212,8 +1170,17 @@ export class EventController {
 		return view;
 	}
 
-	/** Mount a call's card (or reply block) and route its events to it. */
-	#presentToolCard(toolCallId: string, name: string, args: unknown, tool: AgentTool | undefined): PendingTool {
+	/**
+	 * Mount a call's card (or reply block) and route its events to it. A `wait` card carries `run`, the
+	 * wait run of the card it replaced.
+	 */
+	#presentToolCard(
+		toolCallId: string,
+		name: string,
+		args: unknown,
+		tool: AgentTool | undefined,
+		run?: WaitRun,
+	): PendingTool {
 		const card = this.ctx.presentToolCall({
 			name,
 			args,
@@ -1223,6 +1190,7 @@ export class EventController {
 			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
 			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
 		});
+		if (run) card.call?.setRun(run);
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
 		this.ctx.pendingTools.set(toolCallId, card);
@@ -1789,7 +1757,6 @@ export class EventController {
 	restorePendingToolResults(): void {
 		this.#seedHeldCompletionsFromPendingResults();
 		for (const result of this.ctx.viewSession.agent.getPendingToolResults()) {
-			this.#showToolReplies(result.toolCallId, result.details);
 			this.ctx.presentFileChanges(result.toolCallId, result.toolName, result.details, result.timestamp);
 		}
 		for (const [toolCallId, component] of this.ctx.pendingTools) {
@@ -1914,7 +1881,6 @@ export class EventController {
 		this.#syntheticFailureCards.clear();
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
 		// A new loop must not inherit a tool intent or a wait label.
 		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
 		this.#waitPhase = undefined;
@@ -1982,9 +1948,13 @@ export class EventController {
 				// (its terminal async update); the agent's receipt (with the tray), else
 				// a toast, stands in for the delivery, which draws no task job natively.
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast, feedback.hint);
-			} else {
+			} else if (
+				!this.#displaceablePollComponent ||
+				!joinNotify(this.#displaceablePollComponent, event.message, this.ctx.shell.transcript)
+			) {
 				this.ctx.addMessageToChat(event.message);
 				if (event.message.role !== "custom" || event.message.display) {
+					this.#closeOpenWait();
 					this.#repositionPendingReply();
 				}
 			}
@@ -2091,6 +2061,7 @@ export class EventController {
 		if (this.#renderedCustomMessages.has(signature)) return;
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
+		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);
 		this.#repositionPendingReply();
 		if (!block) return;
@@ -2207,27 +2178,26 @@ export class EventController {
 	}
 
 	/**
-	 * Resolve the pending displaceable poll block before the next block lands.
-	 * A follow-up `wait` call displaces it — the stale "waiting on N jobs" frame
-	 * is removed so repeated polls read as one persistent poll — while anything
-	 * else seals it in place as final history. Removal is gated on none of the
-	 * block's rows having entered native scrollback: rows already on the tape
-	 * are immutable visual history, so a scrolled-off poll seals instead of
+	 * Resolve the pending open wait block before the next block lands. A
+	 * follow-up `wait` call displaces it — the stale "waiting on N jobs" frame
+	 * is removed so repeated polls read as one persistent poll, and a card
+	 * holding job output hands its run to the new card (returned) — while
+	 * anything else seals it in place as final history. Removal is gated on none
+	 * of the block's rows having entered native scrollback: rows already on the
+	 * tape are immutable visual history, so a scrolled-off card seals instead of
 	 * being retracted.
 	 */
-	#resolveDisplaceablePoll(nextToolName?: string): void {
+	#resolveDisplaceablePoll(nextToolName?: string): WaitRun | undefined {
 		const previous = this.#displaceablePollComponent;
-		if (!previous) return;
+		if (!previous) return undefined;
 		this.#displaceablePollComponent = undefined;
-		if (
-			nextToolName === "wait" &&
-			displaceableBy(previous) !== undefined &&
-			!this.ctx.shell.transcript.retired(previous.block)
-		) {
-			this.ctx.shell.transcript.remove(previous.block);
-		}
-		// Sealing stops the waiting-poll spinner and settles the block.
-		previous.seal();
+		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
+	}
+
+	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
+	#closeOpenWait(): void {
+		const open = this.#displaceablePollComponent;
+		if (open && closeOpenWait(open)) this.#displaceablePollComponent = undefined;
 	}
 
 	/** The turn is over: the tracked `todo` snapshot is final. */
@@ -2287,10 +2257,6 @@ export class EventController {
 			this.#settledBeforeReturn.size
 		) {
 			return undefined;
-		}
-		// A live tool's reply frames would be emitted again on restore or when its result is replayed.
-		for (const id of this.#toolReplyBlocks.keys()) {
-			if (this.ctx.pendingTools.has(id) || this.#executionStartedCallIds.has(id)) return undefined;
 		}
 		const transientBlocks = this.#streamBlocks;
 		const streaming = this.ctx.streaming;
@@ -2527,6 +2493,7 @@ export class EventController {
 			).length;
 			if (visibleBlockCount > this.#lastVisibleBlockCount) {
 				this.#resetReadGroup();
+				this.#closeOpenWait();
 				this.#lastVisibleBlockCount = visibleBlockCount;
 			}
 
@@ -2617,17 +2584,9 @@ export class EventController {
 					renderArgs = content.arguments;
 				}
 				if (isNew) {
-					// A write's streamed path may still grow into a reply URL (`ou…` → `out://`), which
-					// draws as prose rather than a card; the block waits until the path tells. Empty partial
-					// JSON (`toolcall_start`) is still streaming, not final empty args. An unbound reveal
-					// never advances, so drop it: the next update's fresh entry shows all received.
-					if (partialJson !== undefined && isReplyWrite(renderToolName, renderArgs) === undefined) {
-						this.#toolArgsReveal.finish(content.id);
-						continue;
-					}
-					this.#resolveDisplaceablePoll(renderToolName);
+					const run = this.#resolveDisplaceablePoll(renderToolName);
 					this.#resetReadGroup();
-					const component = this.#presentToolCard(content.id, renderToolName, renderArgs, tool);
+					const component = this.#presentToolCard(content.id, renderToolName, renderArgs, tool, run);
 					this.#streamBlocks.add(component.block);
 					this.#toolArgsReveal.bind(content.id, component);
 					// A held completion settles only the new card; its user-facing
@@ -2667,8 +2626,6 @@ export class EventController {
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
 				const tool = this.ctx.viewSession.getToolByName(block.name);
-				// A reply streams as prose, not work: its intent never labels the working row.
-				if (isReplyWrite(toolRenderName(block.name, tool), args) !== false) continue;
 				let intent: string | undefined;
 				if (INTENT_FIELD in args) {
 					intent = workingIntentLabel(args[INTENT_FIELD]);
@@ -2903,11 +2860,7 @@ export class EventController {
 		this.#ensureWorkingLoaderWhileStreaming();
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
-		if (
-			!this.ctx.session.isAborting &&
-			!this.#hasToolCompletion(event.toolCallId) &&
-			isReplyWrite(renderToolName, event.args) !== true
-		) {
+		if (!this.ctx.session.isAborting && !this.#hasToolCompletion(event.toolCallId)) {
 			const intent =
 				workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)) ??
 				(this.#workingIntentCallId === event.toolCallId ? this.#workingIntent : undefined);
@@ -2918,7 +2871,7 @@ export class EventController {
 				this.#setWorkingToolIntent(event.toolCallId, intent);
 			}
 		}
-		this.#resolveDisplaceablePoll(renderToolName);
+		const run = this.#resolveDisplaceablePoll(renderToolName);
 		if (!this.ctx.pendingTools.has(event.toolCallId) && !this.#toolTimelineComponents.has(event.toolCallId)) {
 			const stale = this.#priorTurnToolComponents.get(event.toolCallId);
 			if (stale) {
@@ -2945,6 +2898,7 @@ export class EventController {
 				renderToolName,
 				renderArgsWithIntent(event.args, event.intent),
 				tool,
+				run,
 			);
 			component.setArgsComplete(event.toolCallId);
 			component.setExecutionStarted(event.toolCallId);
@@ -2987,7 +2941,6 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
-		this.#showToolReplies(event.toolCallId, event.partialResult.details);
 		if (isSettledJobFrame(event.partialResult.details)) {
 			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
 			// frames outlive `/new` and session switches: draw them only for a call this conversation made.
@@ -3145,7 +3098,6 @@ export class EventController {
 		if (this.#retractedToolCallIds.delete(event.toolCallId)) return;
 		this.#uncommittedToolResults.add(event.toolCallId);
 		this.#executionStartedCallIds.delete(event.toolCallId);
-		this.#showToolReplies(event.toolCallId, event.result.details);
 		this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.result.details);
 		// A synthetic aborted/error completion (agent-loop's placeholder for a
 		// never-run call on a terminal error/abort) settles the card in place so a

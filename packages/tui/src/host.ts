@@ -311,10 +311,13 @@ type Renderer = Pick<
  * In a Tern pane (`TERM_PROGRAM=tern`) the surface opens natively right after
  * the driver starts, on an assumed `hello` (`TspConnection.assume`), instead
  * of waiting for the reply: on a loaded machine the reply can come after a
- * fixed wait gave up. The reply then replaces what was assumed. When the
- * terminal answers DA1 without it, answers a version this build does not
- * speak, or stays silent for {@link HELLO_CONFIRM_MS}, the surface closes and
- * the host falls back to the terminal renderer ({@link Host.onChange}).
+ * fixed wait gave up. The reply then replaces what was assumed. A pane that
+ * answered DA1 without it while the driver started never opens the surface
+ * (its `TERM_PROGRAM=tern` was inherited: another emulator draws it, and
+ * would print the TSP messages). When the terminal answers DA1 without it
+ * later, answers a version this build does not speak, or stays silent for
+ * {@link HELLO_CONFIRM_MS}, the surface closes and the host falls back to the
+ * terminal renderer ({@link Host.onChange}).
  */
 export async function startHost(options: HostOptions): Promise<Host> {
 	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
@@ -365,7 +368,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	if (options.title) driver.setTitle(options.title);
 	let connection = await connecting;
 	if (assumed) {
-		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it.
+		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it
+		// (DA1 came first, or the reply named a version this build does not speak).
 		if (driver.tspExpected && assumed.confirmation !== "unsupported") connection = assumed;
 		else assumed.close();
 	}
