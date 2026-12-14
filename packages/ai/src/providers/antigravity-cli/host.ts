@@ -160,7 +160,8 @@ interface ActiveStep {
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
-	aborted: boolean;
+	/** A continuation can arrive before ACP has acknowledged the previous stream's abort. */
+	aborting?: PromiseWithResolvers<void>;
 }
 
 interface PendingCall {
@@ -255,7 +256,9 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
+		if (this.#step?.aborting) await this.#step.aborting.promise;
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
+		if (options.signal?.aborted) throw new Error("Request was aborted");
 		this.#cancelIdleStop();
 		const step: ActiveStep = {
 			writer,
@@ -263,19 +266,20 @@ export class AgyHost implements ProviderSessionState {
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
-			aborted: false,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
 		const onAbort = () => {
-			step.aborted = true;
-			this.#fail(new Error("Request was aborted"));
+			if (writer.done) return;
+			step.aborting = Promise.withResolvers<void>();
+			// Only a dispatched prompt with all its tool results delivered has a known input prefix.
+			if (this.#turn && !this.#turn.cancelling && !this.#pending) step.done.resolve(this.#cancelTurn());
+			else this.#fail(new Error("Request was aborted"));
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
+		let usingTransport = false;
 		try {
-			if (options.signal?.aborted) onAbort();
-			step.controller.signal.throwIfAborted();
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
@@ -298,6 +302,20 @@ export class AgyHost implements ProviderSessionState {
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
+			// Validate the replay before giving up a healthy conversation or its parked tool call.
+			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			let loadId: string | undefined;
+			if (plan.kind === "restore") {
+				try {
+					loadId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					this.#ownedConversations.add(loadId);
+				} catch {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay);
+				}
+			}
+			usingTransport = true;
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -308,22 +326,10 @@ export class AgyHost implements ProviderSessionState {
 				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
-			let loadId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
-				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
@@ -332,11 +338,11 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay);
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -395,14 +401,21 @@ export class AgyHost implements ProviderSessionState {
 				this.#prompt(model.id, replay);
 			}
 			await step.done.promise;
+			if (step.aborting) {
+				// ACP confirmed cancellation. The last result was already delivered, not still parked.
+				step.controller.signal.throwIfAborted();
+				this.#ledger = { entries: ledgerEntries(step.messages), abortedDigest: transcriptDigest([writer.output]) };
+			}
 		} catch (error) {
-			this.#fail(error);
-			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
+			if (usingTransport) this.#fail(error);
+			if (!step.aborting) throw mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
 			this.#armIdleStop();
+			step.aborting?.resolve();
 		}
+		if (step.aborting) throw new Error("Request was aborted");
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
@@ -760,7 +773,7 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
-		const live = step && !step.writer.done && !step.aborted ? step : undefined;
+		const live = step && !step.writer.done && !step.aborting ? step : undefined;
 		const conversationId = this.#conversation?.id;
 		if (
 			!announced ||
@@ -842,7 +855,7 @@ export class AgyHost implements ProviderSessionState {
 		if (this.#loading || !this.#turn || notification.sessionId !== this.#conversation?.id || this.#turn.cancelling)
 			return;
 		const update = notification.update;
-		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
+		const writer = this.#step?.aborting ? undefined : this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {

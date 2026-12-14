@@ -12,7 +12,7 @@ import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-write
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
-import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import type { ContentBlock, PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -43,6 +43,7 @@ class Harness {
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
+	readonly prompts: ContentBlock[][] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
@@ -296,7 +297,7 @@ describe("AgyHost sibling tool calls", () => {
 	});
 });
 
-describe("AgyHost usage of prompts that end without a live step", () => {
+describe("AgyHost interrupted prompts and usage", () => {
 	// Totals agy 1.5.29 reported for a cancelled two-call prompt and for a later one-call prompt.
 	const EARLIER: AgyUsage = {
 		inputTokens: 4_349,
@@ -338,6 +339,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			prompt: async params => {
 				const next = prompts.shift();
 				if (!next) throw new Error("unexpected prompt");
+				harness.prompts.push(params.prompt);
 				return next(params.sessionId, cancelled.promise);
 			},
 			cancel: async () => {
@@ -359,6 +361,127 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		await host.step(stepModel, { messages, tools: [READ_TOOL] }, {}, writer);
 		return writer;
 	}
+
+	it.each(["discard", "keep"])(
+		"resumes after a TTSR abort before replaying oversized tool history (%s)",
+		async mode => {
+			const harness = new Harness();
+			const streaming = Promise.withResolvers<void>();
+			const host = new AgyHost(harness.geminiDir, {
+				schedule: harness.schedule,
+				startTransport: async options => {
+					const connection = scriptedConnection(harness, [
+						async (id, cancelled) => {
+							harness.emitText(options, id, "x".repeat(150_001));
+							announce(options, id, "t1");
+							await options.onCall("read", { path: "a" }, id);
+							harness.emitText(options, id, "partial answer");
+							streaming.resolve();
+							await cancelled;
+							return { stopReason: "cancelled", usage: EARLIER };
+						},
+						async id => {
+							harness.emitText(options, id, "revised answer");
+							return { stopReason: "end_turn", usage: LATER };
+						},
+					]);
+					const transport = new FakeTransport(connection);
+					harness.transports.push(transport);
+					return transport;
+				},
+			});
+			try {
+				const request = user("read a");
+				const parked = await step(host, [request]);
+				const messages = [request, parked.output, readResult(parked, "A")];
+				const controller = new AbortController();
+				const writer = harness.writer();
+				const interrupted = host.step(
+					model,
+					{ messages, tools: [READ_TOOL] },
+					{ signal: controller.signal },
+					writer,
+				);
+				await streaming.promise;
+				controller.abort("TTSR matched rule: test");
+				const partial: Message[] = mode === "keep" ? [{ ...writer.output, stopReason: "aborted" }] : [];
+				// The agent races the abort signal, so it can continue before the old prompt has settled.
+				const retry = step(host, [...messages, ...partial, { role: "developer", content: "revise", timestamp: 1 }]);
+				await expect(interrupted).rejects.toThrow("Request was aborted");
+				const result = await retry;
+				expect(result.output.content).toEqual([{ type: "text", text: "revised answer" }]);
+				expect(result.output.usage.totalTokens).toBe(19_422 + 36_310);
+				expect(harness.prompts[1]).toEqual([{ type: "text", text: "revise" }]);
+				expect(harness.sessions).toHaveLength(1);
+				expect(harness.transports).toHaveLength(1);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("stops the transport when the cancelled prompt does not acknowledge the abort", async () => {
+		const harness = new Harness();
+		const controller = new AbortController();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: async () => {
+				const connection = scriptedConnection(harness, [
+					async (_id, cancelled) => {
+						controller.abort();
+						await cancelled;
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return transport;
+			},
+		});
+		try {
+			await expect(
+				host.step(model, { messages: [user("go")] }, { signal: controller.signal }, harness.writer()),
+			).rejects.toThrow("Request was aborted");
+			expect(harness.transports[0].closed).toBe(true);
+			expect(host.replayedDigests()).toBeUndefined();
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a parked tool usable after refusing an oversized replay of another branch", async () => {
+		const harness = new Harness();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: async options => {
+				const connection = scriptedConnection(harness, [
+					async id => {
+						announce(options, id, "t1");
+						const result = await options.onCall("read", { path: "a" }, id);
+						if (!result.isError) harness.emitText(options, id, "finished");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return transport;
+			},
+		});
+		try {
+			const request = user("read a");
+			const parked = await step(host, [request]);
+			await expect(step(host, [user("é".repeat(75_000))])).rejects.toThrow(/150000-byte limit/);
+			expect(harness.transports[0].closed).toBe(false);
+			const result = await step(host, [request, parked.output, readResult(parked, "A")]);
+			expect(result.output.content).toEqual([{ type: "text", text: "finished" }]);
+			expect(harness.prompts).toHaveLength(1);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
 
 	it("bills a prompt cancelled by a detached tool call on the next published step, once", async () => {
 		const harness = new Harness();

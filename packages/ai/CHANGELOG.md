@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing the live conversation after a rule interrupted a reply or an oversized replay was refused ([#22791](https://github.com/can1357/oh-my-pi/issues/22791), [#22854](https://github.com/can1357/oh-my-pi/pull/22854) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

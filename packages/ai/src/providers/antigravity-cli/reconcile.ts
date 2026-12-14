@@ -39,6 +39,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** A cancelled reply may be discarded or retained verbatim before the next input. */
+	abortedDigest?: string;
 }
 
 /** New user-side input for agy. */
@@ -70,7 +72,13 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			first.toolCallId === ledger.pendingToolCallId
 				? first
 				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
+		const keptAbort =
+			ledger.abortedDigest !== undefined &&
+			tail.length > 1 &&
+			first?.role === "assistant" &&
+			first.stopReason === "aborted" &&
+			transcriptDigest([first]) === ledger.abortedDigest;
+		const input = toolResult || keptAbort ? tail.slice(1) : tail;
 		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
 			return { kind: "resume", toolResult, input };
 		}
