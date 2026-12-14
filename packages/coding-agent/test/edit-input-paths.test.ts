@@ -28,7 +28,33 @@ it("reads every target of a heredoc-wrapped apply patch", () => {
 		expect(getEditInputPaths(input)).toEqual(["a.ts", "b.ts"]);
 	}
 	// While streaming, the closing EOF has not arrived yet.
+	expect(getEditInputPaths(`<<EOF\n${body}`)).toEqual(["a.ts", "b.ts"]);
 	expect(Array.from(patchInputPaths(`<<EOF\n${body}`))).toEqual(["a.ts", "b.ts"]);
+});
+
+it("reads an indented first header the apply patch parser trims", () => {
+	for (const input of [
+		"<<EOF\n*** Begin Patch\n  *** Add File: a.ts\n+hello\n*** End Patch\nEOF",
+		"*** Begin Patch\n  *** Add File: a.ts\n+hello\n*** End Patch",
+	]) {
+		expect(patchInputDialect(input)).toBe("apply_patch");
+		expect(getEditInputPaths(input)).toEqual(["a.ts"]);
+		expect(Array.from(patchInputPaths(input))).toEqual(["a.ts"]);
+	}
+});
+
+const contextRowPatch = "*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** End Patch";
+
+it("keeps header-shaped update context rows out of patchInputPaths", () => {
+	for (const input of [contextRowPatch, `<<EOF\n${contextRowPatch}\nEOF`]) {
+		expect(Array.from(patchInputPaths(input))).toEqual(["a.ts"]);
+	}
+});
+
+it("keeps header-shaped update context rows out of the edit preview paths", () => {
+	for (const input of [contextRowPatch, `<<EOF\n${contextRowPatch}\nEOF`]) {
+		expect(getEditInputPaths(input)).toEqual(["a.ts"]);
+	}
 });
 
 it("does not unwrap a heredoc around other dialects or without a Begin Patch marker", () => {
