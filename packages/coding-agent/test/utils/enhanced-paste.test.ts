@@ -218,7 +218,6 @@ describe("EnhancedPasteController", () => {
 			expect(pasted).toEqual(["text:one", "text:two"]);
 		});
 
-		// Kitty never echoes the `id`.
 		it("reports an empty reply at once on a terminal that never tags its replies", () => {
 			const { controller, writes, pasted, exchange } = harness();
 			listText(exchange, "pw1");
@@ -252,6 +251,28 @@ describe("EnhancedPasteController", () => {
 			expect(pasted).toEqual(["text:one", "text:two", "text:three"]);
 			expect(writes).toEqual([readFor("omp-1"), readFor("omp-2"), readFor("omp-3")]);
 			expect(controller.handleInput(packet("type=read:status=DONE"))).toBe(true);
+		});
+
+		it("drops the oldest waiting passwordless paste event once too many arrive before the first tagged reply", () => {
+			const { writes, pasted, exchange, reply } = harness();
+			for (let n = 1; n <= 6; n++) exchange("", [[textMime]]);
+			expect(pasted).toEqual(["status:Too many pastes waiting: dropped the oldest"]);
+
+			for (let n = 1; n <= 5; n++) reply(`omp-${n}`, [[textMime, b64(`paste${n}`)]]);
+			expect(pasted.slice(1)).toEqual(["text:paste1", "text:paste2", "text:paste3", "text:paste4", "text:paste5"]);
+			expect(writes).toEqual([1, 2, 3, 4, 5].map(n => readFor(`omp-${n}`)));
+		});
+
+		it("reads a passwordless paste event ahead of a later one with a password, in arrival order", () => {
+			const { writes, exchange, reply } = harness();
+			listText(exchange, "pw1");
+			exchange("", [[textMime]]);
+			listText(exchange, "pw3");
+			reply("omp-1", [[textMime, b64("one")]]);
+			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2")]);
+
+			reply("omp-2", [[textMime, b64("two")]]);
+			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2"), readFor("omp-3", "pw3")]);
 		});
 
 		it("leaves a tagged read alone when an untagged error ends a paste event waiting behind it", () => {

@@ -258,8 +258,9 @@ export class EnhancedPasteController {
 	}
 
 	#flushAside(state: PasteReadState): void {
-		for (const listing of state.aside ?? []) this.#enqueue(listing);
+		const aside = state.aside;
 		state.aside = undefined;
+		for (const listing of aside ?? []) this.#enqueue(listing);
 	}
 
 	#route(id: string | undefined): "reply" | "incoming" | "state" | "abandoned" | undefined {
@@ -375,7 +376,10 @@ export class EnhancedPasteController {
 		if (target === "incoming") {
 			const listing = this.#incoming;
 			this.#dropIncoming();
-			if (listing) this.#enqueue(listing);
+			if (listing) {
+				const reading = this.#state?.phase === "reading" && this.#state.aside?.length ? this.#state : undefined;
+				this.#enqueue(listing, reading);
+			}
 			this.#readQueued();
 			return;
 		}
@@ -392,7 +396,7 @@ export class EnhancedPasteController {
 		const closed = state.tentative;
 		state.tentative = undefined;
 		if (closed && closed.mimes.length > 0 && state.chunks.length === 0) {
-			(state.aside ??= []).push(closed);
+			this.#enqueue(closed, state);
 			this.#restartReadTimer(state);
 			return;
 		}
@@ -431,12 +435,19 @@ export class EnhancedPasteController {
 		this.#readQueued();
 	}
 
-	#enqueue(listing: PasteListingState): void {
-		if (this.#queued.length >= MAX_QUEUED_PASTES) {
-			this.#queued.shift();
+	/**
+	 * Queues a finished listing behind the pastes before it. `reading` is the read whose
+	 * `aside` list holds listings that wait for its reply to show whether the terminal tags
+	 * replies; they were completed before any later listing, so those go behind them. The cap
+	 * counts both lists together.
+	 */
+	#enqueue(listing: PasteListingState, reading?: PasteReadState): void {
+		const aside = reading ? (reading.aside ??= []) : undefined;
+		if (this.#queued.length + (aside?.length ?? 0) >= MAX_QUEUED_PASTES) {
+			(this.#queued.length > 0 ? this.#queued : aside)?.shift();
 			this.#handlers.showStatus("Too many pastes waiting: dropped the oldest");
 		}
-		this.#queued.push(listing);
+		(aside ?? this.#queued).push(listing);
 	}
 
 	#readQueued(): void {
