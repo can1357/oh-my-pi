@@ -20,7 +20,11 @@ import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text"
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
-type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
+type LedgerPart =
+	| { type: "text"; text: string }
+	| { type: "thinking" | "image"; value: string }
+	/** `collapsed` is the call's value once `/shake` empties its arguments in a collapsed exchange. */
+	| { type: "toolCall"; value: string; collapsed: string };
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
@@ -128,7 +132,8 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	if (message.role === "toolResult") {
 		const result = entry.toolResult;
 		if (!result || message.toolCallId !== result.id) return false;
-		if (message.prunedAt !== undefined) return true;
+		// agy keeps the original result when omp prunes it or collapses its exchange to a stub.
+		if (message.prunedAt !== undefined || message.collapsedStub) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
@@ -337,6 +342,7 @@ function ledgerParts(message: Message): LedgerPart[] {
 				parts.push({
 					type: "toolCall",
 					value: stableStringifyJson({ id: part.id, name: part.name, arguments: part.arguments }),
+					collapsed: stableStringifyJson({ id: part.id, name: part.name, arguments: {} }),
 				});
 				break;
 		}
@@ -389,6 +395,8 @@ function matchesParts(
 			if (current.text !== prior.text && (!allowTextElision || !matchesShakenText(prior.text, current.text))) {
 				return undefined;
 			}
+		} else if (prior.type === "toolCall" && current?.type === "toolCall" && current.value === prior.collapsed) {
+			// A collapsed exchange empties only local arguments; agy keeps the original call.
 		} else if (current?.type !== prior.type || current.value !== prior.value) {
 			if (prior.type === "thinking" && dropThinking) continue;
 			if (prior.type !== "image" || !allowImageOmission) return undefined;
