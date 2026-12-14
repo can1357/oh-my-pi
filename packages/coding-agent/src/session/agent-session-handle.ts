@@ -431,6 +431,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getPendingColdCompaction?(): PendingColdCompaction | undefined;
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
 	cancelPendingColdCompaction?(): boolean;
+	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

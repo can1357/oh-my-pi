@@ -11,6 +11,7 @@
 //
 // Unassigned: OpenAI Decisions (`openai-decisions`); its guide
 // (developers.openai.com/api/docs/guides/decisions) documents no question cap.
+// GitHub Copilot's decision routes are capped in `github-copilot.kdl`.
 //
 // Not isolatable: openjev-sglang (github.com/ekzhang/openjev-sglang) caps at
 // 64 but answers as `jev-latest` or its upstream model name, the same ids as
