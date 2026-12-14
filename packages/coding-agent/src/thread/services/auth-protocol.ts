@@ -472,4 +472,6 @@ export type SlowModeLaneProtocol = {
 		[failure: AnthropicSlowModeFailure, options: WireSlowModeHookOptions],
 		AnthropicSlowModeRetry | undefined
 	>;
+	/** Returns a sync unsubscribe (`rpcSync`). */
+	onStatusChange: RpcMethod<[listener: () => void], () => void>;
 };
