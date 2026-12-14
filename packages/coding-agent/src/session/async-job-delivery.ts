@@ -70,7 +70,7 @@ type AsyncResultJobDetails = {
 	durationMs?: number;
 	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
 	holdsRun?: false;
-	/** When the job's run settled ({@link AsyncJob.endTime}); restore compares it with the child's last transcript entry. */
+	/** When the job's run settled ({@link AsyncJob.endTime}); restore compares it with the child's last transcript message. */
 	endTime?: number;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
