@@ -5500,6 +5500,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settingsBoundStreamFn(streamModel, outbound, {
 					...streamOptions,
 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+					providerTools:
+						secretWire && streamOptions?.providerTools
+							? secretWire.projectProviderTools(streamOptions.providerTools)
+							: streamOptions?.providerTools,
 					onPayload:
 						secretWire && !directContext
 							? async (payload, model, signal) => {

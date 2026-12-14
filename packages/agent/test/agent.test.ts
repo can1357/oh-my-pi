@@ -815,8 +815,9 @@ describe("Agent", () => {
 		});
 	});
 
-	it("streams a provider-owned call once and dispatches only the local call in the same response", async () => {
+	it("keeps provider ownership through assistant rewrites and dispatches only the local sibling", async () => {
 		const ran: string[] = [];
+		const preflight: string[] = [];
 		const remote = toolCall("remote", "echo", { value: "remote" });
 		const local = toolCall("local", "echo", { value: "local" });
 		let turn = 0;
@@ -832,9 +833,23 @@ describe("Agent", () => {
 				tools.update(remote.id, { content: [{ type: "text", text: "late update" }] });
 				finish(stream, createAssistantMessage([remote, local]));
 			},
-			{ initialState: { model: baseModel, tools: [valueTool("echo", value => ran.push(value))] } },
+			{
+				initialState: { model: baseModel, tools: [valueTool("echo", value => ran.push(value))] },
+				transformAssistantMessage: message => {
+					message.content = message.content.map(block =>
+						block.type === "toolCall"
+							? { type: block.type, id: block.id, name: block.name, arguments: block.arguments }
+							: block,
+					);
+				},
+				beforeToolCall: ({ toolCall }) => {
+					preflight.push(toolCall.id);
+					return undefined;
+				},
+			},
 		);
 		const { events } = await promptRecorded(agent);
+		expect(preflight).toEqual(["local"]);
 		expect(ran).toEqual(["local"]);
 		expect(events.find(event => event.type === "turn_end")?.toolResults).toEqual(toolResults(agent));
 		expect(events.filter(event => event.type === "message_end" && event.message.role === "toolResult")).toHaveLength(

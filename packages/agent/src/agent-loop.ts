@@ -2710,7 +2710,6 @@ async function streamAssistantResponse(
 								);
 						if (harmonyMitigationEnabled) checkHarmonyLeak(finalMessage, partialMessage);
 						finalMessage = snapshotAssistantMessage(finalMessage);
-						reporter?.markReportedCalls(finalMessage);
 						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
@@ -2718,6 +2717,8 @@ async function streamAssistantResponse(
 						if (config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 						}
+						// Rewrites can reconstruct tool blocks without their ownership marker.
+						reporter?.markReportedCalls(finalMessage);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching

@@ -504,14 +504,6 @@ export function redactToolResult(
 		// a second tree walk with the empty shared set cannot change any field.
 		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return { result, details: learned() };
 		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
-		let mappedContent: typeof content | undefined;
-		for (let index = 0; index < content.length; index++) {
-			const block = content[index];
-			const mapped = mapToolResultBlock(block, redact);
-			if (mapped === block) continue;
-			mappedContent ??= content.slice();
-			mappedContent[index] = mapped;
-		}
 		// Redaction is a function of the text, the shared values and the
 		// registry: details known fixed under these values stay as they are,
 		// unless something minted since they were learned.
@@ -519,16 +511,31 @@ export function redactToolResult(
 			projectionKey === obfuscator.projectionKey &&
 			((!detailsDirty && sharedRegexSecretValues.size === 0) ||
 				reused?.fixedUnder === sharedRegexSecretValues.contentKey);
-		const details = keepDetails ? result.details : mapToolResultDetails(result.details, redact);
-		const providerMetadata = metadata && mapToolResultMetadata(metadata, redact);
-		const detailsReport = details === result.details ? learned() : undefined;
-		if (!mappedContent && details === result.details && providerMetadata === metadata)
-			return { result, details: detailsReport };
-		return {
-			result: { ...result, content: mappedContent ?? content, details, providerMetadata },
-			details: detailsReport,
-		};
+		const mapped = transformToolResultText(result, redact, keepDetails);
+		return { result: mapped, details: mapped.details === result.details ? learned() : undefined };
 	});
+}
+
+/** Map the same textual fields for request-local wire references and secret redaction. */
+export function transformToolResultText<T extends AgentToolResult<unknown>>(
+	result: T,
+	transform: (text: string) => string,
+	keepDetails = false,
+): T {
+	const { content, providerMetadata: metadata } = result;
+	let mappedContent: typeof content | undefined;
+	for (let index = 0; index < content.length; index++) {
+		const block = content[index];
+		const mapped = mapToolResultBlock(block, transform);
+		if (mapped === block) continue;
+		mappedContent ??= content.slice();
+		mappedContent[index] = mapped;
+	}
+	const details = keepDetails ? result.details : mapToolResultDetails(result.details, transform);
+	const providerMetadata = metadata && mapToolResultMetadata(metadata, transform);
+	return !mappedContent && details === result.details && providerMetadata === metadata
+		? result
+		: { ...result, content: mappedContent ?? content, details, providerMetadata };
 }
 
 function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {

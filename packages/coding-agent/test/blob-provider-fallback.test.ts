@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Context, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -120,6 +120,45 @@ describe("provider-file stream fallback", () => {
 		expect(calls).toEqual([...expected]);
 		expect(service.fallbacks).toEqual(expected.slice(0, -1));
 	});
+
+	it.each(["started", "settled"] as const)(
+		"does not replay an image URL attempt after a provider tool %s",
+		async state => {
+			const service = new FakeFallbackService();
+			const attempts: string[] = [];
+			const base: StreamFn = async (_model, context, options) => {
+				attempts.push(channelOf(context));
+				const tools = options?.providerTools;
+				if (!tools) throw new Error("Missing provider reporting");
+				const call: ToolCall = { type: "toolCall", name: "remote", id: "action", arguments: {} };
+				tools.start(call);
+				tools.update(call.id, { content: [{ type: "text", text: "working" }] });
+				if (state === "settled") {
+					await tools.settle({
+						role: "toolResult",
+						toolName: call.name,
+						toolCallId: call.id,
+						isError: false,
+						content: [{ type: "text", text: "committed" }],
+						timestamp: 1,
+					});
+				}
+				return scriptedStream("error");
+			};
+			const agent = new Agent({
+				initialState: { model },
+				convertToLlm: () => imageContext("url").messages,
+				streamFn: wrapStreamFnWithBlobUrlFallback(base, () => service),
+			});
+			await agent.prompt("report");
+			expect(attempts).toEqual(["url"]);
+			expect(service.fallbacks).toEqual([]);
+			expect(agent.state.messages.slice(-2)).toMatchObject([
+				{ role: "assistant", stopReason: "error", errorMessage: "image rejected" },
+				{ role: "toolResult", toolCallId: "action", isError: state !== "settled" },
+			]);
+		},
+	);
 
 	it("limits restored inline screenshot bytes before retrying a failed URL request", async () => {
 		const anthropicModel = buildModel({

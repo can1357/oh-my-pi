@@ -5,7 +5,7 @@
  */
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { Context } from "@oh-my-pi/pi-ai";
+import type { Context, ProviderTools } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -35,13 +35,26 @@ export function wrapStreamFnWithBlobUrlFallback(
 
 		const outer = new AssistantMessageEventStream();
 		let sawStart = false;
+		// A provider can already be executing a tool before its first content
+		// delta. Observe start synchronously, even if base fails before returning.
+		let reportedExecution = false;
+		const tools = options?.providerTools;
+		const providerTools: ProviderTools | undefined = tools && {
+			start(call) {
+				reportedExecution = true;
+				tools.start(call);
+			},
+			update: (id, partial) => tools.update(id, partial),
+			settle: result => tools.settle(result),
+		};
+		const guardedOptions = providerTools ? { ...options, providerTools } : options;
 
 		const run = async (): Promise<void> => {
 			let attemptContext = context;
 			let failedSourceAwaitingProof: ImageSource | undefined;
 			for (;;) {
 				const source = imageSource(attemptContext);
-				const inner = await base(model, attemptContext, options);
+				const inner = await base(model, attemptContext, guardedOptions);
 				let sawAttemptContent = false;
 				let retry = false;
 				let succeeded = false;
@@ -58,6 +71,7 @@ export function wrapStreamFnWithBlobUrlFallback(
 					if (
 						event.type === "error" &&
 						!sawAttemptContent &&
+						!reportedExecution &&
 						event.error.stopReason === "error" &&
 						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
 					) {
@@ -66,7 +80,7 @@ export function wrapStreamFnWithBlobUrlFallback(
 							model,
 						);
 						const fallbackSource = imageSource(fallback);
-						if (source !== "inline" && fallbackSource !== source) {
+						if (!reportedExecution && source !== "inline" && fallbackSource !== source) {
 							logger.warn("blob-broker: provider rejected image source; retrying with fallback", {
 								provider: model.provider,
 								model: model.id,
