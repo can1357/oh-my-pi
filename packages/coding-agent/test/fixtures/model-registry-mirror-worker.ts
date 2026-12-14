@@ -1,8 +1,12 @@
+import { once } from "node:events";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
-import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
-import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { type AgentMessage, type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
+import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
+import { type Api, type Context, type Model, streamSimple, type UserMessage } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
+import { createSettingsAwareStreamFn } from "../../src/session/settings-stream-fn";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
@@ -44,6 +48,13 @@ export interface MirrorProbe {
 	 * from a session tool whose own fields hold class instances (see {@link SessionBoundTool}).
 	 */
 	streamWithTools(registry: ModelRegistry, provider: string, id: string): Promise<StreamRecord>;
+	/** Stream with an agent channel; snapshot the queue as soon as the worker sees the final result. */
+	streamWithSteering(
+		registry: ModelRegistry,
+		provider: string,
+		queued: string[],
+		mode?: "openai-enabled" | "abort" | "pending" | "end",
+	): Promise<{ accepted: AgentMessage[]; deferred: AgentMessage[]; remaining: string[] }>;
 	/** Request-time headers of `provider/id` on the mirror, resolving `!command` values in this worker. */
 	resolveHeaders(registry: ModelRegistry, provider: string, id: string): Promise<Record<string, string> | undefined>;
 	/** `refreshRuntimeProviders` on the mirror (runs on main). */
@@ -129,6 +140,41 @@ const probe: MirrorProbe = {
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
 		const tool = new SessionBoundTool(new ProbeSession());
 		return recordStream(model, { messages: USER_HI, tools: normalizeTools([tool], { injectIntent: false }) });
+	},
+	streamWithSteering: async (registry, provider, queued, mode) => {
+		const model = registry.find(provider, "runtime-model");
+		if (!model) throw new Error(`mirror has no ${provider}/runtime-model`);
+		const controller = new AbortController();
+		const channel = new LiveSteeringChannel({
+			wait: async signal => {
+				if (queued.length || signal.aborted) return;
+				const aborted = once(signal, "abort");
+				if (mode === "abort") controller.abort();
+				await aborted;
+			},
+			take: async () => {
+				const content = queued.shift();
+				return content === undefined ? [] : [{ role: "user", content, timestamp: 0 }];
+			},
+			toProvider: async (messages, signal) => {
+				if (mode === "pending" && !signal.aborted) await once(signal, "abort");
+				return messages.filter((message): message is UserMessage => message.role === "user");
+			},
+		});
+		const send = createSettingsAwareStreamFn(
+			Settings.isolated({ "providers.openaiLiveSteering": mode === "openai-enabled" }),
+		);
+		const stream = await send(
+			model,
+			{ messages: USER_HI },
+			{
+				apiKey: "worker-request-key",
+				signal: controller.signal,
+				liveSteering: channel,
+			},
+		);
+		await stream.result();
+		return { accepted: channel.accepted, deferred: channel.deferred, remaining: queued };
 	},
 	resolveHeaders: async (registry, provider, id) => {
 		const model = registry.find(provider, id);

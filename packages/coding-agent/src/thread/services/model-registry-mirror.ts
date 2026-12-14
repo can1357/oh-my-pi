@@ -18,7 +18,15 @@
  * on main. Main pushes the resulting changes before it answers the call, so the
  * mirror has applied them when the call resolves.
  */
-import type { Api, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessageEvent,
+	Context,
+	LiveSteerClaim,
+	LiveSteering,
+	Model,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import { type FetchImpl, logger } from "@oh-my-pi/pi-utils";
@@ -110,11 +118,30 @@ function fetchThroughWorker(fetchOnWorker: WorkerFetch): FetchImpl {
 	};
 }
 
-/** Main side: a worker's stream options with its `fetch` rebuilt over the bridge. */
+/** Main side: settlement is synchronous to the provider. Its RPC precedes any subsequent claim or stream event. */
+function steeringThroughWorker(source: LiveSteering): LiveSteering {
+	return {
+		wait: source.wait,
+		async claim(signal) {
+			const claim = await source.claim(signal);
+			if (!claim) return undefined;
+			return {
+				messages: claim.messages,
+				accept: () => ignoreSettle(claim.accept()),
+				reject: () => ignoreSettle(claim.reject()),
+			};
+		},
+	};
+}
+
+/** Main side: rebuild the worker-backed parts of the stream options. */
 function streamOptionsOnMain(options: WireStreamOptions | undefined): SimpleStreamOptions | undefined {
 	if (!options) return undefined;
 	const { fetchOnWorker, ...rest } = options;
-	return fetchOnWorker ? { ...rest, fetch: fetchThroughWorker(fetchOnWorker) } : rest;
+	const result: SimpleStreamOptions = rest;
+	if (fetchOnWorker) result.fetch = fetchThroughWorker(fetchOnWorker);
+	if (rest.liveSteering) result.liveSteering = steeringThroughWorker(rest.liveSteering);
+	return result;
 }
 
 /** Run `streamSimple` here for a worker: every event goes to its sink in order, then the final message. */
@@ -241,10 +268,69 @@ function workerFetch(fetchImpl: FetchImpl): WorkerFetch {
 }
 
 /**
+ * Export just the queue operations, never the channel or its bookkeeping. A provider may
+ * use its own signal, leave a wait running, or end its stream while a claim is being prepared.
+ * Stop those operations and return undelivered input before the loop reads the channel.
+ */
+function workerSteering(source: LiveSteering, request?: AbortSignal) {
+	const end = new AbortController();
+	const lifetime = request ? AbortSignal.any([request, end.signal]) : end.signal;
+	const pending = new Set<Promise<LiveSteerClaim | undefined>>();
+	const outstanding = new Set<LiveSteerClaim>();
+	lifetime.addEventListener(
+		"abort",
+		() => {
+			for (const claim of outstanding) claim.reject();
+			outstanding.clear();
+		},
+		{ once: true },
+	);
+
+	const wire: LiveSteering = {
+		wait: signal => (lifetime.aborted ? Promise.resolve() : source.wait(AbortSignal.any([signal, lifetime]))),
+		async claim(signal) {
+			if (lifetime.aborted || signal.aborted) return undefined;
+			const bound = AbortSignal.any([signal, lifetime]);
+			const taking = source.claim(bound);
+			pending.add(taking);
+			let claim: LiveSteerClaim | undefined;
+			try {
+				claim = await taking;
+			} finally {
+				pending.delete(taking);
+			}
+			if (!claim) return undefined;
+			if (bound.aborted) {
+				claim.reject();
+				return undefined;
+			}
+			outstanding.add(claim);
+			return {
+				messages: claim.messages,
+				accept: () => {
+					if (outstanding.delete(claim)) claim.accept();
+				},
+				reject: () => {
+					if (outstanding.delete(claim)) claim.reject();
+				},
+			};
+		},
+	};
+	return {
+		wire,
+		close() {
+			end.abort();
+			return pending.size ? Promise.allSettled(pending) : undefined;
+		},
+	};
+}
+
+/**
  * Stream options a main-side `streamSimple` can receive. Callbacks with data
  * results cross as async remote functions and the abort signal is mirrored on
  * main; `fetch` (whose `Response` cannot cross) is bridged by
- * {@link workerFetch}. Thread-local state (per-session `Map`s, live class
+ * {@link workerFetch}. The proxy separately offers {@link workerSteering} to
+ * opted-in APIs only. Thread-local state (per-session `Map`s, live class
  * instances) and the Anthropic slow-mode hooks (a synchronous `isActive` main
  * cannot ask a worker) stay behind.
  */
@@ -254,7 +340,7 @@ function streamOptionsForMain(options: SimpleStreamOptions | undefined): WireStr
 	const dropped: string[] = [];
 	for (const key in options) {
 		const value: unknown = Reflect.get(options, key);
-		if (key === "fetch" || key === "anthropicSlowMode" || value === undefined) continue;
+		if (key === "fetch" || key === "liveSteering" || key === "anthropicSlowMode" || value === undefined) continue;
 		if (crossesLink(value)) Reflect.set(sent, key, value);
 		else dropped.push(key);
 	}
@@ -280,14 +366,24 @@ function contextForMain(context: Context): Context {
  * with the same error, and one that ends without a terminal event ends this
  * one with main's final result.
  */
-export function proxyStreamSimple(streamOnMain: MainStreamSimple): StreamSimple {
+export function proxyStreamSimple(streamOnMain: MainStreamSimple, liveSteering = false): StreamSimple {
 	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 		const stream = new AssistantMessageEventStream();
-		streamOnMain(model, contextForMain(context), streamOptionsForMain(options), (event: AssistantMessageEvent) =>
-			stream.push(event),
-		).then(
+		const sent = streamOptionsForMain(options);
+		const steering =
+			liveSteering && options?.liveSteering ? workerSteering(options.liveSteering, options.signal) : undefined;
+		if (sent && steering) sent.liveSteering = steering.wire;
+		// A terminal event settles result() immediately. Hold it until abandoned claims are deferred.
+		let terminal: AssistantMessageEvent | undefined;
+		let request = streamOnMain(model, contextForMain(context), sent, event => {
+			if (steering && stream.isComplete(event)) terminal = event;
+			else stream.push(event);
+		});
+		if (steering) request = request.finally(steering.close);
+		request.then(
 			result => {
-				if (!stream.done) stream.end(result);
+				if (terminal) stream.push(terminal);
+				else if (!stream.done) stream.end(result);
 			},
 			(error: unknown) => stream.fail(error),
 		);
@@ -314,7 +410,7 @@ function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
 function fromWireProviderConfig(wire: WireProviderConfig): ProviderConfigInput {
 	const { streamOnMain, streamHookOnMain, generateImageOnMain, webSearchOnMain, ...rest } = wire;
 	const config: ProviderConfigInput = rest;
-	if (streamOnMain) config.streamSimple = proxyStreamSimple(streamOnMain);
+	if (streamOnMain) config.streamSimple = proxyStreamSimple(streamOnMain, config.liveSteering);
 	if (streamHookOnMain) {
 		const stream: ProviderStream = proxyStreamSimple(streamHookOnMain);
 		config.stream = stream;
