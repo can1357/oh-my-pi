@@ -8,8 +8,8 @@ use std::{
 	io::{self, Read, Write},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
-	time::Duration,
 	sync::OnceLock,
+	time::Duration,
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -417,13 +417,13 @@ impl GitRepo {
 		// and later hooks must not keep the next commit waiting.
 		let commit_editmsg = self.info().git_dir.join("COMMIT_EDITMSG");
 		let editmsg_read = !options.no_verify
-			&& (self.hook_path_in(&repo, "commit-msg").is_some()
+			&& (self.hook_path_in(&repo, "commit-msg")?.is_some()
 				|| hook_configured(&repo, "commit-msg"));
 		// Git writes the message before `prepare-commit-msg` and runs that hook
 		// even under `--no-verify`, so a session commit writes the shared file
 		// too.
 		let prepare_writes = git_like
-			&& (self.hook_path_in(&repo, "prepare-commit-msg").is_some()
+			&& (self.hook_path_in(&repo, "prepare-commit-msg")?.is_some()
 				|| hook_configured(&repo, "prepare-commit-msg"));
 		let shared = if editmsg_read || prepare_writes {
 			Some(shared_repository_policy(&repo)?)
