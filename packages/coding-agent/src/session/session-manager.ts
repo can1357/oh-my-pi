@@ -4157,7 +4157,6 @@ export class SessionManager {
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
 			const designated = this.#sessionStorageDirs.includes(this.#sessionDir);
-			// A bucket-named folder a file was merely opened from (a backup copy) is no sessions root.
 			const managedRoot = designated ? this.#managedSessionRoot() : undefined;
 			if (managedRoot) {
 				// A bucket under a designated root is session storage too, as `moveTo` records it: file-change
@@ -4172,15 +4171,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * The sessions root whose project bucket `#sessionDir` is: the bucket of the runtime cwd, or of the recorded one
-	 * for a session that runs elsewhere (a fallback, a `--cwd` pin).
+	 * The sessions root whose project bucket `#sessionDir` is: the bucket of the runtime cwd, or, for a designated
+	 * folder of a session that runs elsewhere (a fallback, a `--cwd` pin), of the recorded one. A bucket-named folder a
+	 * file was merely opened from (a backup copy) is no sessions root.
 	 */
 	#managedSessionRoot(): string | undefined {
+		const fromRuntime = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
+		if (fromRuntime) return fromRuntime;
 		const recordedCwd = this.#header?.cwd;
-		return (
-			resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
-			(recordedCwd ? resolveManagedSessionRoot(this.#sessionDir, recordedCwd) : undefined)
-		);
+		if (!recordedCwd || !this.#sessionStorageDirs.includes(this.#sessionDir)) return undefined;
+		return resolveManagedSessionRoot(this.#sessionDir, recordedCwd);
 	}
 
 	/** Additional workspace directories beyond cwd (multi-root), absolute and normalized. */

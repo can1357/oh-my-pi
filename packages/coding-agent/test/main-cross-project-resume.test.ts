@@ -254,20 +254,24 @@ describe.each(PIN_CASES)("after the --cwd pin a session that %s", (_name, source
 	});
 });
 
-it("keeps a pinned session's sessions root when it moves to another project", async () => {
+it.each([
+	["keeps a pinned session's custom sessions root", "created-custom-root"],
+	["takes no sessions root from a bucket-named backup folder", "opened-from-backup"],
+] as const)("on /move to another project, %s", async (_name, source) => {
 	const root = await tempRoot("omp-xproj-pin-move-");
 	const recordedProject = path.join(root, "recorded");
 	const pinnedProject = path.join(root, "pinned");
 	const movedProject = path.join(root, "moved");
 	await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject), fsp.mkdir(movedProject)]);
-	const { manager, expectedRoot } = await openForPinTest("created-custom-root", root, recordedProject);
-	if (!expectedRoot) throw new Error("expected a custom sessions root");
+	const { manager, expectedRoot } = await openForPinTest(source, root, recordedProject);
 	try {
 		manager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
 		manager.setCwdWithoutRelocation(pinnedProject);
 		await manager.moveTo(movedProject);
 		expect(manager.getSessionDir()).toBe(
-			path.join(expectedRoot, path.basename(SessionManager.getDefaultSessionDir(movedProject))),
+			expectedRoot
+				? path.join(expectedRoot, path.basename(SessionManager.getDefaultSessionDir(movedProject)))
+				: SessionManager.getDefaultSessionDir(movedProject),
 		);
 	} finally {
 		await manager.close();
