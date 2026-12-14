@@ -2427,6 +2427,15 @@ export class SessionManager {
 			return;
 		}
 
+		if (this.#storage.hasDirectorySync?.(path.dirname(targetPath)) === false) {
+			// The journal directory is gone (a session delete took it while this
+			// manager was open): defer instead of recreating it. A missing
+			// journal in a kept directory still republishes below.
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			return;
+		}
+
 		try {
 			const reason = this.#continuationReason();
 			if (reason) targetPath = this.#moveOffSessionFile(reason);

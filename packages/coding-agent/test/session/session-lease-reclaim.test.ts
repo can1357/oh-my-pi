@@ -702,4 +702,34 @@ describe("session leases after a daemon restart", () => {
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
+
+	it("does not recreate a deleted journal directory on the lease-lost continuation", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-deleted-continuation-");
+		const sessionDir = path.join(dir.path(), "nested");
+		await fs.mkdir(sessionDir, { recursive: true });
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), sessionDir, storage);
+		try {
+			const { id } = await openJournal(manager);
+			await fs.rm(sessionDir, { recursive: true, force: true });
+			const peer = await restartDaemon(daemon);
+			expect(
+				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
+			).toBe(true);
+
+			manager.appendMessage({ role: "user", content: "after-the-delete", timestamp: 2 });
+			manager.flushSync();
+			// The lease-lost continuation must not resurrect the deleted
+			// directory as a sibling journal.
+			expect(
+				await fs.stat(sessionDir).then(
+					() => true,
+					() => false,
+				),
+			).toBe(false);
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
 });

@@ -216,6 +216,8 @@ export interface SessionStorage {
 	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
+	/** Whether `dir` still exists as a directory, or undefined when the backend has no directory concept. */
+	hasDirectorySync?(dir: string): boolean | undefined;
 	/**
 	 * Whether the backing store has confirmed `path` exists. {@link existsSync}
 	 * on a deferring backend also reports queued, unconfirmed writes; a check
@@ -797,6 +799,14 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.existsSync(path);
 	}
 
+	hasDirectorySync(dir: string): boolean {
+		try {
+			return fs.statSync(dir).isDirectory();
+		} catch {
+			return false;
+		}
+	}
+
 	writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#publishSync(fpath, tempPath => fs.writeFileSync(tempPath, content), options);
 	}
@@ -963,11 +973,13 @@ export class FileSessionStorage implements SessionStorage {
 		// its referent, so the rename does not replace the link.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
-		await fs.promises.mkdir(dir, { recursive: true });
 		// As {@link #publishSync}: check freshness before staging so a publish
 		// that is already doomed does not write a full-body temp only to
 		// discard it. A superseded rewrite skips staging for the same reason.
+		// The guard runs before the mkdir so a refused publish leaves a
+		// deleted directory deleted instead of recreating it empty.
 		if (options?.commitGuard && !options.commitGuard()) return;
+		await fs.promises.mkdir(dir, { recursive: true });
 		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
