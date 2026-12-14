@@ -25,6 +25,9 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
 
+/** Local replay validation failure; nothing was sent to agy, so the host must not tear down its live conversation for it. */
+export class ReplayLimitError extends Error {}
+
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
 	digest: string;
@@ -198,7 +201,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
+		throw new ReplayLimitError(
 			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
 		);
 	}

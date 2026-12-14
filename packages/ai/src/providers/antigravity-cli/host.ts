@@ -49,6 +49,7 @@ import {
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
+	ReplayLimitError,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
@@ -269,8 +270,15 @@ export class AgyHost implements ProviderSessionState {
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
 		const onAbort = () => {
+			if (step.aborted) return;
 			step.aborted = true;
-			this.#fail(new Error("Request was aborted"));
+			const error = new Error("Request was aborted");
+			step.controller.abort(error);
+			step.interrupted.reject(error);
+			step.done.reject(error);
+			// Cancel the in-flight turn so agy settles, but keep the process and ledger:
+			// a caller abort says nothing about their health. Unresponsive agy cannot be trusted.
+			if (this.#turn) void this.#cancelTurn().catch(() => this.#fail(error));
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -298,6 +306,22 @@ export class AgyHost implements ProviderSessionState {
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
+			// Validate the replay before abandoning the live turn: an oversized replay is a
+			// pre-send local error, so reject this step without wiping process, ledger, or conversation.
+			const buildReplay = (replayMessages: readonly Message[]): ContentBlock[] => {
+				try {
+					return replayPrompt(replayMessages);
+				} catch (error) {
+					if (!(error instanceof ReplayLimitError)) throw error;
+					step.controller.abort(error);
+					step.interrupted.reject(error);
+					step.done.reject(error);
+					throw error;
+				}
+			};
+			let replay: ContentBlock[] | undefined;
+			let replayStale = false;
+			if (plan.kind !== "resume") replay = buildReplay(plan.replay);
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -323,7 +347,10 @@ export class AgyHost implements ProviderSessionState {
 				if (forkId) {
 					this.#ownedConversations.add(forkId);
 					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
+				} else {
+					plan = { kind: "fresh", replay: [...context.messages] };
+					replayStale = true;
+				}
 			}
 			if (loadId) {
 				try {
@@ -334,9 +361,10 @@ export class AgyHost implements ProviderSessionState {
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
+					replayStale = true;
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			if (plan.kind !== "resume" && replayStale) replay = buildReplay(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -396,7 +424,10 @@ export class AgyHost implements ProviderSessionState {
 			}
 			await step.done.promise;
 		} catch (error) {
-			this.#fail(error);
+			if (error instanceof ReplayLimitError && !step.aborted) throw error;
+			// A caller abort already cancelled the turn without tearing down the host;
+			// #fail from there would kill a process agy may still be settling on.
+			if (!step.aborted) this.#fail(error);
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);

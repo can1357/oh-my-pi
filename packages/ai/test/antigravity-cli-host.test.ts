@@ -172,6 +172,7 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 	const harness = new Harness();
 	const gate = Promise.withResolvers<void>();
 	let prompts = 0;
+	let cancelled = false;
 	const host = new AgyHost(harness.geminiDir, {
 		schedule: harness.schedule,
 		startTransport: options => {
@@ -194,11 +195,16 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 					// Prompt 1 completes a normal first turn (populating the ledger);
 					// prompt 2 is the hanging steer the abort interrupts.
 					if (prompts === 2) await gate.promise;
+					// The cancelled prompt settles with stopReason "cancelled", not a normal completion.
+					if (prompts === 2 && cancelled) return { stopReason: "cancelled" };
 					harness.emitText(options, params.sessionId, "ok");
 					return { stopReason: "end_turn" };
 				},
 				// The fake records a cancel as releasing the hanging prompt.
-				cancel: async () => gate.resolve(),
+				cancel: async () => {
+					cancelled = true;
+					gate.resolve();
+				},
 			} as unknown as AgyConnection;
 			const transport = new FakeTransport(connection);
 			harness.transports.push(transport);

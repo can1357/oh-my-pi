@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI killing the live process and conversation when a replay exceeded the byte limit or a request was aborted; those now reject only the current step and preserve the live conversation for the next turn ([#22791](https://github.com/can1357/oh-my-pi/issues/22791)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
