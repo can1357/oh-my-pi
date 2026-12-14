@@ -341,12 +341,14 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
  * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
  * on a tool-call turn that has neither — were added for Kimi on OpenRouter and
  * OpenCode. They hold at the hosts omp knows: a URL that matches a known host
- * class other than Azure OpenAI's, or an HTTPS host the provider lists in
- * `endpoint-hosts`. Every other address — a gateway, a proxy, any Azure
- * address — gets the empty turn, both fields `""`: Kimi on Azure AI Foundry
- * accepts it, and copies a `"."` it is given into its next reply. Kimi still
- * reads reasoning it did not write there, so after a model switch the earlier
- * model's reasoning fills that field instead of becoming visible text.
+ * class other than Azure OpenAI's (a proxy that names such a host in its URL
+ * counts as that host, as everywhere in `hosts.ts`), or an HTTPS host the
+ * provider lists in `endpoint-hosts`. Every other address — a gateway, a proxy
+ * naming no known host, any Azure address — gets the empty turn, both fields
+ * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
+ * into its next reply. Synthetic reasoning stays allowed there, so after a
+ * model switch the earlier model's tool-turn thinking goes to that field
+ * instead of becoming visible text.
  * The provider's bundled base URL does not count: `gen:models` bakes these
  * flags while it rewrites `models.json`, so a provider new to that file would
  * bake differently on its first and second run.
@@ -600,7 +602,8 @@ function detectOpenAICompat(
 			(d.isOpenRouter && reasoningCapable),
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
+		allowsSyntheticReasoningContentForToolCalls:
+			facts.is("kimi") || ((!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo),
 		// Present as a key so models.yml `compat` can set it; `""` for Kimi off its placeholder hosts, else unset
 		// unless configured.
 		syntheticReasoningContentFallback: facts.is("kimi") && !d.isKimiPlaceholderHost ? "" : undefined,

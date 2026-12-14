@@ -827,6 +827,19 @@ describe("kimi model detection via detectCompat", () => {
 			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
 		},
 		{
+			name: "Kimi at a gateway under the deepseek provider after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "deepseek",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
 			name: "Kimi at Fireworks after a switch from Claude",
 			model: fromGpt4oMini({
 				provider: "fireworks",
