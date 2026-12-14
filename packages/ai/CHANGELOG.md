@@ -5,13 +5,7 @@
 ### Changed
 
 - Claude Haiku 5.5 judgments send the answer schema as a forced strict tool on the first attempt and fall back to the keyword path when the provider rejects it ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
-### Breaking Changes
 
-- Removed `StreamOptions.relocateDemotedReasoning`. Switching to Claude no longer adds foreign reasoning to tool results.
-
-### Added
-
-- Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
