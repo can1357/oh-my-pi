@@ -64,7 +64,13 @@ import {
 	cfgPersonality,
 	cfgSystemPromptTemplates,
 } from "./session/settings";
-import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
+import {
+	cfgOvnfsPath,
+	cfgTaskAgentCatalogDescriptionBudgetChars,
+	cfgTaskBatch,
+	cfgTaskCrossInstance,
+	cfgTaskEager,
+} from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
 
@@ -99,6 +105,7 @@ export const cfgSystemPromptInputs = combine({
 	taskBatch: cfgTaskBatch,
 	// Separate-checkout guidance names the ovnfs command.
 	ovnfsPath: cfgOvnfsPath,
+	taskAgentCatalogBudget: cfgTaskAgentCatalogDescriptionBudgetChars,
 	// Rule bucketing (TTSR registrations, rulebook, always-apply) runs at rebuild time.
 	ttsrEnabled: cfgTtsrEnabled,
 	ttsrBuiltinRules: cfgTtsrBuiltinRules,
