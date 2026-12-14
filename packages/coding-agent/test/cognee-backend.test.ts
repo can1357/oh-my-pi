@@ -1065,6 +1065,86 @@ describe("cogneeBackend", () => {
 		}
 	});
 
+	it("baselines turns completed while autoCapture was disabled when capture is re-enabled, without losing queued work", async () => {
+		let failing = true;
+		const delivered: string[] = [];
+		server.respond("POST /api/v1/remember/entry", req => {
+			if (failing) return Response.json({ detail: "Temporary overload" }, { status: 503 });
+			delivered.push((req.json as { entry: { question: string } }).entry.question);
+			return Response.json({ status: "session_stored", entry_type: "qa", entry_id: `qa-${delivered.length}` });
+		});
+
+		const temp = TempDir.createSync("cognee-enable-handoff-");
+		try {
+			const projectDir = temp.join("repo");
+			await fs.mkdir(projectDir, { recursive: true });
+			const settings = Settings.isolated({
+				"memory.backend": "cognee",
+				"cognee.apiUrl": server.url,
+			});
+			cfgCogneeAutoCapture.set(settings, false);
+			const backendSession = makeFakeSession({ sessionId: "enable-handoff", cwd: projectDir, settings });
+			let disposed = false;
+			const host = {
+				agent: { sessionId: "enable-handoff" },
+				settings,
+				modelRegistry: {},
+				isDisposed: () => disposed,
+				cwd: () => projectDir,
+				addDisposer: () => {},
+				emitNotice: () => {},
+				memoryBackendSession: () => backendSession,
+				getHindsightSessionState: () => undefined,
+				setHindsightSessionState: () => undefined,
+				getMnemopiSessionState: () => undefined,
+				takeMnemopiSessionState: () => undefined,
+				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+				refreshBaseSystemPrompt: async () => {},
+				replaceMemoryTools: async () => {},
+			} as unknown as SessionMemoryHost;
+			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
+			await memory.applyMemoryBackend();
+			await memory.transition;
+
+			// An explicit enqueue while disabled queues this turn, but the failing server leaves it pending.
+			backendSession.entries.push(
+				{ role: "user", text: "Queued while disabled" },
+				{ role: "assistant", text: "Queued answer" },
+			);
+			await cogneeBackend.enqueue("/tmp", projectDir, backendSession as never);
+			expect(getCogneeSessionState(backendSession as never)?.pendingEntries).toBe(1);
+
+			// This turn completes with capture still disabled and must never be uploaded retroactively.
+			backendSession.entries.push(
+				{ role: "user", text: "Disabled period turn" },
+				{ role: "assistant", text: "Disabled period answer" },
+			);
+			backendSession.emit({ type: "agent_end", messages: [] });
+			await getCogneeSessionState(backendSession as never)!.flushCaptured();
+			expect(delivered).toEqual([]);
+			expect(getCogneeSessionState(backendSession as never)?.pendingEntries).toBe(1);
+
+			cfgCogneeAutoCapture.set(settings, true);
+			await memory.settle();
+			failing = false;
+			await getCogneeSessionState(backendSession as never)!.flushCaptured();
+			expect(delivered).toEqual(["Queued while disabled"]);
+
+			backendSession.entries.push(
+				{ role: "user", text: "Turn after enabling" },
+				{ role: "assistant", text: "Answer after enabling" },
+			);
+			backendSession.emit({ type: "agent_end", messages: [] });
+			await getCogneeSessionState(backendSession as never)!.flushCaptured();
+
+			expect(delivered).toEqual(["Queued while disabled", "Turn after enabling"]);
+			expect(getCogneeSessionState(backendSession as never)?.pendingEntries).toBe(0);
+			disposed = true;
+		} finally {
+			await temp.remove();
+		}
+	});
+
 	it("does not hand off pending captures when apiUrl or apiKey changes to another server or tenant", async () => {
 		const serverB = startFakeCognee();
 		const temp = TempDir.createSync("cognee-handoff-scope-");

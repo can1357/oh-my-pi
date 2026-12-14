@@ -91,6 +91,7 @@ interface CaptureHandoff {
 	capturedAssistantChars: Map<string, number>;
 	sessionsWithEntries: Set<string>;
 	unimprovedSessions: Set<string>;
+	autoCapture: boolean;
 }
 
 const stashedCaptureHandoffs = new WeakMap<AgentSession, CaptureHandoff>();
@@ -241,6 +242,7 @@ export class CogneeSessionState {
 			capturedAssistantChars: this.#capturedAssistantChars,
 			sessionsWithEntries: this.#sessionsWithEntries,
 			unimprovedSessions: this.#unimprovedSessions,
+			autoCapture: this.config.autoCapture,
 		});
 		this.#pendingQueue = [];
 		this.#inFlightEntry = undefined;
@@ -248,9 +250,13 @@ export class CogneeSessionState {
 
 	#adoptCaptureHandoff(handoff: CaptureHandoff): void {
 		this.#pendingQueue = handoff.pending;
-		this.#capturedAssistantChars = handoff.capturedAssistantChars;
 		this.#sessionsWithEntries = handoff.sessionsWithEntries;
 		this.#unimprovedSessions = handoff.unimprovedSessions;
+		// While capture was disabled, #collect() returned before advancing the map. When it is enabled
+		// again, baseline every existing assistant entry so opted-out turns are not uploaded retroactively;
+		// entries already queued above remain queued.
+		if (!handoff.autoCapture && this.config.autoCapture) this.#setCaptureBaseline();
+		else this.#capturedAssistantChars = handoff.capturedAssistantChars;
 	}
 
 	get cogneeSessionId(): string {
