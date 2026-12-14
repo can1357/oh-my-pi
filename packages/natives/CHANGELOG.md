@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, child processes launched from embedded Bash now inherit `HOME` from `USERPROFILE` when `HOME` was not already set ([#22837](https://github.com/can1357/oh-my-pi/issues/22837)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

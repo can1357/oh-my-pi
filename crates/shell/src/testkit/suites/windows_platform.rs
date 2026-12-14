@@ -131,6 +131,50 @@ fn async_commands_list_traps_set_between_them_on_windows() {
 	);
 }
 
+/// Child tools need a HOME on Windows even when the parent only provides
+/// USERPROFILE.
+#[test]
+fn bash_child_home_follows_platform_and_inherited_value() {
+	use std::sync::Arc;
+
+	use parking_lot::Mutex;
+
+	for (platform, inherited, expected) in [
+		(Platform::Windows, None, Some("/home/tester")),
+		(Platform::Windows, Some("D:/custom home"), Some("D:/custom home")),
+		(Platform::Windows, Some(""), Some("")),
+		(Platform::Linux, None, None),
+	] {
+		let fs = crate::testkit::MemFs::new();
+		fs.add_file("/bin/home-probe.exe", b"MZ", 0o755);
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let child_env = Arc::clone(&seen);
+		let host = FakeHost::new()
+			.with_fs(fs)
+			.with_spawner(Box::new(move |spec| {
+				child_env
+					.lock()
+					.push(spec.env.get(b"HOME").map(ToOwned::to_owned));
+				Err(std::io::ErrorKind::NotFound.into())
+			}));
+		let init = ShellInit {
+			env: inherited
+				.into_iter()
+				.map(|home| ("HOME".into(), home.into()))
+				.collect(),
+			..ShellInit::default()
+		};
+		let cfg = EngineConfig { platform, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		rig.run(Script::command(b"/bin/home-probe.exe".to_vec()), Fault::None);
+		assert_eq!(
+			*seen.lock(),
+			[expected.map(BString::from)],
+			"{platform:?}, inherited HOME: {inherited:?}",
+		);
+	}
+}
+
 /// Windows `CreateProcessW` surfaces memory/pagefile exhaustion as raw OS
 /// errors `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14) and
 /// `ERROR_COMMITMENT_LIMIT` (1455), which Rust leaves uncategorized rather

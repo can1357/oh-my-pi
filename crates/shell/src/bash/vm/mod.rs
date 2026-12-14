@@ -1262,7 +1262,7 @@ fn host_stdio(host: &mut dyn Host, cache: &mut [Option<FdRef>; 3]) -> FdTable {
 	fds
 }
 
-/// Shell variables bash sets at startup (not exported unless imported).
+/// Apply shell startup defaults after importing the environment.
 fn startup_vars(k: &mut Kernel, cx: &mut Cx<'_>, init: &ShellInit) -> Result<(), StoreError> {
 	let ppid = cx.host.ppid();
 	let need_shell = state::global(cx.store, b"SHELL")?.is_none();
@@ -1538,6 +1538,9 @@ pub fn startup_values(
 		// integers; `PPID` is always the parent's.
 		let attrs = if matches!(name, b"PPID" | b"UID" | b"EUID") {
 			Attrs::READONLY.with(Attrs::INTEGER)
+		} else if name == b"HOME" && platform == crate::bash::ids::Platform::Windows {
+			// Native Windows typically provides USERPROFILE but not HOME.
+			Attrs::EXPORT
 		} else {
 			Attrs::NONE
 		};
