@@ -16,4 +16,6 @@ provider "fluence" {
 	// keep to the documented Chat Completions surface.
 	supports-developer-role #false
 	supports-store #false
+	// Qwen models default to `enable_thinking`, which is not an accepted field.
+	thinking-format "openai"
 }

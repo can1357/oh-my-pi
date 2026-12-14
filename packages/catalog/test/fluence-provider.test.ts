@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { buildModel } from "../src/build";
 import { resolveProviderModels } from "../src/model-manager";
 import { fluenceModelManagerOptions } from "../src/provider-models/openai-compat";
 
@@ -78,6 +79,17 @@ describe("Fluence discovery", () => {
 			cacheRead: 1.389,
 			cacheWrite: 1.389,
 		});
+	});
+
+	test("keeps Qwen reasoning models on the fields Fluence accepts", async () => {
+		const { fetch } = listFetch([{ id: "qwen/qwen3.5-flash", protocols: ["chat/completions"], reasoning: true }]);
+
+		const [spec] = (await fluenceModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
+		const { compat } = buildModel(spec!);
+
+		// The Qwen default sends `enable_thinking`, which Fluence answers with a 400.
+		expect(compat).toMatchObject({ thinkingFormat: "openai" });
+		expect(compat).not.toMatchObject({ reasoningDisableMode: "qwen-enable-thinking-false" });
 	});
 
 	test("refetches a warm cache, and never serves one key's roster to another", async () => {
