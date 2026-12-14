@@ -72,11 +72,6 @@ export interface EvalPreludeDefinition {
 	 */
 	summary?: string;
 	/**
-	 * Render `documentation` in the eval tool description instead of linking it
-	 * as an `help://eval/<name>` topic, so the first call needs no `read`.
-	 */
-	inlineDocumentation?: boolean;
-	/**
 	 * Short guide the session sends as a hidden message after the tool batch
 	 * holding this prelude's first call, so the model can start without reading
 	 * the `help://eval/<name>` topic (which keeps `documentation`) while the

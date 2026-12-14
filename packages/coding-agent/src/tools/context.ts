@@ -9,6 +9,12 @@ export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
+	/** Pass `update` to `deliver` as {@link transformResult} would; downstream redaction inside `deliver` may reuse this pass. */
+	deliverUpdate(
+		update: AgentToolResult<unknown>,
+		toolName: string,
+		deliver: (update: AgentToolResult<unknown>) => void,
+	): void;
 	sanitizeText(text: string): string;
 }
 
@@ -18,6 +24,10 @@ declare module "@oh-my-pi/pi-agent-core" {
 		hasUI?: boolean;
 		toolNames?: string[];
 		toolCall?: ToolCallContext;
+		/** The tool call belongs to this session's primary agent loop. */
+		primarySessionToolCall?: boolean;
+		/** Cursor bridge identity of the selected call, including its emitted spelling. */
+		cursorToolCall?: { id: string; name: string; resolvedName: string };
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
@@ -66,13 +76,15 @@ export class ToolContextStore {
 		private readonly trackUserWait?: UserWaitTracker,
 	) {}
 
-	getContext(toolCall?: ToolCallContext): AgentToolContext {
+	/** `primarySessionToolCall` marks calls of the session's own agent loop, not its advisors or side loops. */
+	getContext(toolCall?: ToolCallContext, primarySessionToolCall?: boolean): AgentToolContext {
 		return {
 			...this.getBaseContext(),
 			ui: this.#uiContext,
 			hasUI: this.#hasUI,
 			toolNames: this.#toolNames,
 			toolCall,
+			primarySessionToolCall,
 			// Direct (non-loop) executors such as the Cursor bridge install their own sink.
 			addAdditionalContext: toolCall?.addAdditionalContext,
 		};

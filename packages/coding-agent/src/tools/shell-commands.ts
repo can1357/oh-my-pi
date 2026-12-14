@@ -25,6 +25,27 @@ const MIN_COMMAND_MS = 5_000;
 /** A command word that is its own literal text: nothing to unquote, expand or glob. */
 const LITERAL_WORD = /^[\w./+@%:,-]+$/;
 
+/** The newest live command from the authored script, or its last completed command in a settled trace. */
+export function shellStep(trace: ShellTrace | undefined): string | undefined {
+	if (!trace) return undefined;
+	let lo = 0;
+	let hi = 0;
+	let latest = -1;
+	for (const unit of trace.units) {
+		// Runtime-generated units can contain expanded secrets. Show their caller, never their source.
+		if (unit.callout || unit.runner || unit.at === undefined) continue;
+		for (const node of unit.nodes) {
+			if (node.k !== "simple" || node.res === "function") continue;
+			const order = trace.status === undefined ? (node.live ? node.at : undefined) : node.end_seq;
+			if (order === undefined || order <= latest) continue;
+			lo = unit.at + node.lo;
+			hi = unit.at + node.hi;
+			latest = order;
+		}
+	}
+	return latest < 0 ? undefined : Buffer.from(trace.script).toString("utf8", lo, hi);
+}
+
 /** Keep the longest finished invocation and the oldest live candidate, regardless of iteration count. */
 export function traceCommands(trace: ShellTrace, runStartMs: number): TspTapeCommand[] {
 	const minimumNs = MIN_COMMAND_MS * 1e6;

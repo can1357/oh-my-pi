@@ -73,8 +73,6 @@ export interface EvalToolDetails {
 	statusEvents?: EvalStatusEvent[];
 	/** Evictable events dropped from the front of `statusEvents` (see {@link recordStatusEvent}). */
 	statusEventsElided?: number;
-	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
-	replies?: string[];
 	/**
 	 * The files the cell changed outside the edit tools (its own file I/O, `sh()`, `write()`), each as the
 	 * edit or write call that would have made the change; transcripts draw each as that card after the call.

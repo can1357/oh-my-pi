@@ -50,14 +50,18 @@ function usageText(reports: object[], options: ScopeOptions = {}): string {
 		options.activeIdentity ??
 		(options.stickyCredentialId !== undefined ? { credentialId: options.stickyCredentialId } : undefined);
 	// Fixtures that omit the provider stand for the active one's reports.
-	const scoped = reports.map(report => ({ provider: options.provider ?? "test-provider", ...report }));
+	const scoped = reports.map(report => ({
+		provider: options.provider ?? "test-provider",
+		...report,
+	}));
 	const quota = quotaFromReports(
 		scoped,
 		{ provider: options.provider, modelId: options.modelId, identity },
 		statusLineHost,
 		Date.now(),
 	);
-	return quotaText(quota) ?? "";
+	const model = options.modelId ? { id: options.modelId, provider: options.provider, thinking: false } : undefined;
+	return segmentText("usage", statusFacts({ quota, model })) ?? "";
 }
 
 function lim(windowId: string, usedFraction: number, scope: object = {}, rest: object = {}) {
@@ -103,8 +107,14 @@ function opencodeGoReport(credentialId: number, weekly: number, monthly: number)
 		provider: "opencode-go",
 		metadata: { credentialId },
 		limits: [
-			lim("7d", weekly, scope, { credentialId, window: { resetsAt: Date.now() + 150 * HOUR } }),
-			lim("monthly", monthly, scope, { credentialId, window: { resetsAt: Date.now() + 500 * HOUR } }),
+			lim("7d", weekly, scope, {
+				credentialId,
+				window: { resetsAt: Date.now() + 150 * HOUR },
+			}),
+			lim("monthly", monthly, scope, {
+				credentialId,
+				window: { resetsAt: Date.now() + 500 * HOUR },
+			}),
 		],
 	};
 }
@@ -120,9 +130,19 @@ describe("usage status-line segment", () => {
 	});
 
 	it("hides only the saved-reset badge when showResetCredits is off", () => {
-		const resetCredits = { bankedCount: 2, redeemableCount: 2, expiryHours: 293 };
-		const quota: StatusQuota = { sevenDay: { percent: 98, resetHours: 80 }, resetCredits };
-		const hidden = { preset: "custom" as const, segmentOptions: { usage: { showResetCredits: false } } };
+		const resetCredits = {
+			bankedCount: 2,
+			redeemableCount: 2,
+			expiryHours: 293,
+		};
+		const quota: StatusQuota = {
+			sevenDay: { percent: 98, resetHours: 80 },
+			resetCredits,
+		};
+		const hidden = {
+			preset: "custom" as const,
+			segmentOptions: { usage: { showResetCredits: false } },
+		};
 		expect(segmentText("usage", statusFacts({ quota }))).toContain("✦ 2 exp 12d 5h");
 		const content = segmentText("usage", statusFacts({ quota }), hidden);
 		expect(content).toContain("7d 98% (3d 8h)");
@@ -137,7 +157,10 @@ describe("usage status-line segment", () => {
 	});
 
 	it("sanitizes tier labels before rendering", () => {
-		const content = quotaText({ tier: "\u001b[31mbad\t tier\nvalue\u001b[0m", fiveHour: { percent: 50 } });
+		const content = quotaText({
+			tier: "\u001b[31mbad\t tier\nvalue\u001b[0m",
+			fiveHour: { percent: 50 },
+		});
 		expect(content).toContain("bad tier value");
 		expect(content).not.toMatch(/[\u001b\t\n]/);
 	});
@@ -161,7 +184,13 @@ describe("usage status-line segment", () => {
 		expect(percentStyle(24)).not.toBe("error");
 	});
 
-	it.each<{ name: string; reports: object[]; options?: ScopeOptions; has: string[]; lacks?: string[] }>([
+	it.each<{
+		name: string;
+		reports: object[];
+		options?: ScopeOptions;
+		has: string[];
+		lacks?: string[];
+	}>([
 		{
 			name: "selects the untiered scope for a model without its own windows",
 			reports: codexSparkReports,
@@ -203,7 +232,9 @@ describe("usage status-line segment", () => {
 		{
 			name: "keeps windows within the preferred untiered scope",
 			reports: [
-				{ limits: [lim("5h", 0.5, { tier: "stale" }), lim("5h", 0.24), lim("7d", 0.08, { tier: "prolite" })] },
+				{
+					limits: [lim("5h", 0.5, { tier: "stale" }), lim("5h", 0.24), lim("7d", 0.08, { tier: "prolite" })],
+				},
 			],
 			has: ["5h", "24%"],
 			lacks: ["prolite", "stale", "7d", "8%"],
@@ -223,7 +254,10 @@ describe("usage status-line segment", () => {
 					limits: [lim("5h", 0.24, { tier: "prolite" }), lim("7d", 0.08, { tier: "prolite" })],
 				},
 			],
-			options: { provider: "openai-codex", activeIdentity: { accountId: "active-account" } },
+			options: {
+				provider: "openai-codex",
+				activeIdentity: { accountId: "active-account" },
+			},
 			has: ["prolite", "24%", "8%"],
 			lacks: ["99%", "98%", "66%", "other"],
 		},
@@ -237,11 +271,17 @@ describe("usage status-line segment", () => {
 				},
 				{
 					provider: "anthropic",
-					metadata: { source: "ratelimit-headers", accountId: "active-account" },
+					metadata: {
+						source: "ratelimit-headers",
+						accountId: "active-account",
+					},
 					limits: [lim("5h", 0.24), lim("7d", 0.08)],
 				},
 			],
-			options: { provider: "anthropic", activeIdentity: { accountId: "active-account" } },
+			options: {
+				provider: "anthropic",
+				activeIdentity: { accountId: "active-account" },
+			},
 			has: ["5h", "24%", "7d", "8%"],
 			lacks: ["66%"],
 		},
@@ -287,8 +327,29 @@ describe("usage status-line segment", () => {
 			has: ["mo", "1%", "13d 23h"],
 		},
 		{
+			name: "shows only the pooled Ultra allowance regardless of the active model",
+			reports: [
+				{
+					limits: [
+						{
+							...lim("monthly", 0.051, {}, { window: { resetsAt: Date.now() + 10 * HOUR } }),
+							modelUsages: [{ modelId: "neon", usedPercentage: 100 }],
+						},
+					],
+				},
+			],
+			options: { provider: "google-ai-ultra", modelId: "neon" },
+			has: ["5.1% used"],
+			lacks: ["neon", "100%", "10h"],
+		},
+		{
 			name: "does not render monthly usage for providers outside the single-bucket gate",
-			reports: [{ provider: "github-copilot", limits: [lim("monthly", 0.42, {}, { id: "copilot:premium" })] }],
+			reports: [
+				{
+					provider: "github-copilot",
+					limits: [lim("monthly", 0.42, {}, { id: "copilot:premium" })],
+				},
+			],
 			options: { provider: "github-copilot" },
 			has: [],
 			lacks: ["mo", "42%"],
@@ -322,7 +383,11 @@ describe("usage status-line segment", () => {
 		},
 		{
 			name: "prefers canonical window ids over a conflicting reported span",
-			reports: [{ limits: [lim("5h", 0.24, {}, { window: { durationMs: 168 * HOUR } })] }],
+			reports: [
+				{
+					limits: [lim("5h", 0.24, {}, { window: { durationMs: 168 * HOUR } })],
+				},
+			],
 			has: ["5h", "24%"],
 			lacks: ["7d"],
 		},
@@ -373,9 +438,17 @@ describe("usage status-line segment", () => {
 					state: { messages, model },
 					model,
 					fetchUsageReports: async () => reports,
-					modelRegistry: { isUsingSubscription: () => false, authStorage: { oauth: { identity } } },
+					modelRegistry: {
+						isUsingSubscription: () => false,
+						authStorage: { oauth: { identity } },
+					},
 				}),
-				{ preset: "custom", leftSegments: [], rightSegments: ["usage"], sessionAccent: false },
+				{
+					preset: "custom",
+					leftSegments: [],
+					rightSegments: ["usage"],
+					sessionAccent: false,
+				},
 			);
 		}
 
@@ -394,7 +467,12 @@ describe("usage status-line segment", () => {
 		}
 
 		it("when the active provider changes", async () => {
-			const model = { id: "model", contextWindow: 1000, provider: "openai-codex", input: ["text"] };
+			const model = {
+				id: "model",
+				contextWindow: 1000,
+				provider: "openai-codex",
+				input: ["text"],
+			};
 			const reports = [
 				{ provider: "anthropic", limits: [lim("5h", 0.24)] },
 				{
@@ -414,7 +492,12 @@ describe("usage status-line segment", () => {
 		});
 
 		it("right after a failed turn, without waiting out the TTL", async () => {
-			const model = { id: "gemini-4-neon", contextWindow: 1000, provider: "gemini", input: ["text"] };
+			const model = {
+				id: "gemini-4-neon",
+				contextWindow: 1000,
+				provider: "gemini",
+				input: ["text"],
+			};
 			const reports: object[] = [];
 			const messages: object[] = [];
 			const line = liveLine(model, reports, () => undefined, messages);
@@ -424,14 +507,24 @@ describe("usage status-line segment", () => {
 				{ provider: "gemini", ...retryAfterReport("a", 10 * HOUR) },
 				{ provider: "gemini", ...retryAfterReport("b", 9 * HOUR) },
 			);
-			messages.push({ role: "assistant", stopReason: "error", timestamp: Date.now(), content: [] });
+			messages.push({
+				role: "assistant",
+				stopReason: "error",
+				timestamp: Date.now(),
+				content: [],
+			});
 			await repaint(line);
 			const content = await settle(line);
 			for (const part of ["limited", "2/2", "(9h)"]) expect(content).toContain(part);
 		});
 
 		it("when the active model changes within a provider", async () => {
-			const model = { id: "gpt-5.6-sol", contextWindow: 1000, provider: "openai-codex", input: ["text"] };
+			const model = {
+				id: "gpt-5.6-sol",
+				contextWindow: 1000,
+				provider: "openai-codex",
+				input: ["text"],
+			};
 			const reports = [
 				{
 					provider: "openai-codex",

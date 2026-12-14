@@ -229,7 +229,7 @@ describe("YieldTool", () => {
 			[{ data: { ok: true }, error: "boom" }, "yield cannot contain both data and error"],
 			[{ error: { message: "boom" } }, "error must be a string"],
 			[{ type: ["notes"] }, 'Section "notes" carries no `data`'],
-			[{ type: "summary", data: null, error: null }, "none were submitted"],
+			[{ type: "summary", data: null, error: null }, "and there are none"],
 		])("rejects %j", async (args, message) => {
 			await expect(makeTool().execute("call-invalid", args as never)).rejects.toThrow(message);
 		});
@@ -350,7 +350,7 @@ describe("YieldTool", () => {
 		it("rejects a data-less terminal type with no submitted sections, then aborts instead of retrying forever", async () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			await expect(tool.execute("call-empty-finalize", { type: "result" } as never)).rejects.toThrow(
-				/only finalizes previously submitted sections, and none were submitted/,
+				/only finalizes sections submitted since the last complete result \(if any\), and there are none/,
 			);
 			for (let attempt = 0; attempt < 2; attempt++) {
 				await expect(tool.execute("call-empty-retry", { type: "result" } as never)).rejects.toThrow(
@@ -376,6 +376,17 @@ describe("YieldTool", () => {
 			expect(abortResult.details).toMatchObject({ status: "aborted", data: undefined });
 			expect(String(abortResult.details?.error)).toContain("retrying forever");
 			expect(abortResult.content).toEqual([{ type: "text", text: expect.stringContaining("Task aborted") }]);
+		});
+
+		it("rejects a data-less finalize when a complete result came after the only sections", async () => {
+			const tool = makeTool(FINDINGS_SCHEMA);
+			await tool.execute("call-section", { type: ["findings"], data: "one finding" });
+			await tool.execute("call-complete", { data: { findings: ["complete"] } });
+			// S0 was submitted, but before the complete result that replaced it.
+			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow("there are none");
+			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
+			const finalize = await tool.execute("call-finalize-later", { type: "result" });
+			expect(finalize.details?.status).toBe("success");
 		});
 
 		it.each(["result", ["result"]])("accepts a data-less finalize %j after incremental sections", async type => {
@@ -861,7 +872,7 @@ describe("YieldTool", () => {
 			// Valid submissions did not consume the budget.
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				"Output does not match schema",
+				/Output does not match schema.*constraint is dropped/s,
 			);
 			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
 			expect(override.details).toEqual({
@@ -874,6 +885,28 @@ describe("YieldTool", () => {
 			await expect(tool.execute("call-missing", {} as never)).rejects.toThrow(
 				"yield must contain either `data` or `error`",
 			);
+		});
+
+		it("tells a strict run that a terminal yield past its schema retries fails the run, with no replacement offered", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			await expectRetryLadder(
+				() => tool.execute("call-short", { data: { token: "ab" } }),
+				/run is set to fail with a schema violation/,
+			);
+			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
+			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/run fails with a schema violation/);
+			expect(text).not.toMatch(/replace/);
+		});
+
+		it("offers a strict incremental section a replacement while the run continues", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			const section = () => tool.execute("call-section", { type: ["token"], data: "ab" });
+			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
+			const recorded = await section();
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/later `yield` replaces it/);
 		});
 
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {

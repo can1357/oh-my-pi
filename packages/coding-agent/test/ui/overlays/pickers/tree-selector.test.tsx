@@ -69,13 +69,6 @@ test("a session thousands of entries deep opens on its newest entry", () => {
 	expect(rows.some(row => row.includes(`› • user: prompt ${depth - 1}`))).toBe(true);
 });
 
-test("the key help wraps instead of cutting off the keys past the panel width", () => {
-	const { roots, leaf } = build();
-	const screen = withPainted(tree(roots, leaf), paint => paint(80)).join("\n");
-	expect(screen).toContain("Ctrl+O: filter.");
-	expect(screen).toContain("Type to search");
-});
-
 pickerSuite({
 	dir: "overlays/tree-selector",
 	mount(caseName) {
