@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -89,6 +89,8 @@ interface KeptAliveSetup {
 	cleanupDeadlineMs?: number;
 	/** The mocked `runSubprocess`; defaults to a finished, kept-alive agent. */
 	body?: (options: ExecutorOptions, result: SingleResult) => Promise<SingleResult>;
+	/** The run's merge mode; branch unless given. */
+	mergeMode?: "branch" | "patch";
 }
 
 /**
@@ -124,10 +126,13 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 		rootPatch: setup.releasePatch ?? patch,
 		nestedPatches: [],
 	});
-	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (...args) => {
 		commitStarted.resolve();
 		await setup.commitGate;
 		if (setup.commitError) throw setup.commitError;
+		// Like the real one, a release's empty delta commits no branch.
+		const delta = args[5];
+		if (delta && !delta.rootPatch && delta.nestedPatches.length === 0) return null;
 		events.push("commit");
 		return {
 			branchName: `omp/task/${id}`,
@@ -151,7 +156,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 			context: { repoRoot: "/repo" },
 			openWorkspace: nativeWorkspace(undefined),
 			agentId: id,
-			mergeMode: "branch",
+			mergeMode: setup.mergeMode ?? "branch",
 			artifactsDir,
 			cleanupDeadlineMs: setup.cleanupDeadlineMs,
 			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
@@ -511,6 +516,117 @@ describe("isolated agent release", () => {
 		const result = await running;
 		expect(result.error).toContain("deferred cleanup did not finish");
 		expect(t.commitSpy).not.toHaveBeenCalled();
+	});
+
+	it("returns a failed run's capture while the release's workspace removal is still stalled", async () => {
+		const removal = Promise.withResolvers<void>();
+		let releasing: Promise<boolean> | undefined;
+		const t = await setupKeptAlive("FailedRemovalStalled", {
+			cleanup: () => removal.promise,
+			body: async (options, result) => {
+				const session = lifecycleSession();
+				vi.spyOn(session, "dispose").mockResolvedValue();
+				await finishKeptAlive(options, session);
+				releasing = AgentLifecycleManager.global().release(options.id);
+				// The release's capture starts while the run is still running.
+				await t.commitStarted;
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		const result = await t.run();
+		expect(result.branchName).toBe("omp/task/FailedRemovalStalled");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+		expect(events).not.toContain("cleanup");
+		removal.resolve();
+		await releasing;
+		expect(events).toContain("cleanup");
+	});
+
+	it.each([
+		["SucceededPatchAfterKill", patch],
+		["SucceededEmptyAfterKill", ""],
+	] as const)(
+		"hands a patch-mode run's patch, even an empty one, and no branch to the caller when its release started first (%s)",
+		async (id, releasePatch) => {
+			const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+			const t = await setupKeptAlive(id, {
+				mergeMode: "patch",
+				releasePatch,
+				body: async (options, result) => {
+					await finishKeptAlive(options, lifecycleSession());
+					// A kill keeps the agent's row, and with it the history its result records.
+					await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+					return result;
+				},
+			});
+			const result = await t.run();
+			expect(result.error).toBeUndefined();
+			expect(result.patchPath).toBe(path.join(t.artifactsDir, `${id}.patch`));
+			expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(releasePatch);
+			expect(result.branchName).toBeUndefined();
+			if (releasePatch) expect(branchCleanup).toHaveBeenCalledWith("/repo", [`omp/task/${id}`]);
+			else expect(branchCleanup).not.toHaveBeenCalled();
+			expect(AgentRegistry.global().get(id)?.history?.branchName).toBeUndefined();
+		},
+	);
+
+	it("hands a patch-mode run its patch when the release it joins could not commit a branch", async () => {
+		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const warn = vi.spyOn(logger, "warn");
+		const t = await setupKeptAlive("SucceededPatchCommitFailed", {
+			mergeMode: "patch",
+			commitError: new Error("commit exploded"),
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toBeUndefined();
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(result.branchName).toBeUndefined();
+		// The id's branch name may be another session's branch: a failed commit's ref is left alone, and logged once.
+		expect(branchCleanup).not.toHaveBeenCalled();
+		await AgentLifecycleManager.global().release("SucceededPatchCommitFailed");
+		expect(
+			warn.mock.calls.filter(([message]) => String(message).includes("could not commit its task branch")),
+		).toHaveLength(1);
+	});
+
+	it("names a joined release's branch-commit failure in a successful branch-mode run's result", async () => {
+		const t = await setupKeptAlive("SucceededBranchCommitFailed", {
+			commitError: new Error("commit exploded"),
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toContain("commit exploded");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+	});
+
+	it("keeps the task branch of a failed patch-mode run whose release started during the run", async () => {
+		const branchCleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const t = await setupKeptAlive("FailedPatchAfterKill", {
+			mergeMode: "patch",
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				// A kill keeps the agent's row, and with it the history its result records.
+				await AgentLifecycleManager.global().release(options.id, undefined, { tombstone: true });
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		const result = await t.run();
+		expect(result.branchName).toBe("omp/task/FailedPatchAfterKill");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(AgentRegistry.global().get("FailedPatchAfterKill")?.history?.branchName).toBe(
+			"omp/task/FailedPatchAfterKill",
+		);
+		expect(branchCleanup).not.toHaveBeenCalled();
 	});
 
 	it("returns the release's branch for a successful run whose release started before its run-end capture", async () => {
