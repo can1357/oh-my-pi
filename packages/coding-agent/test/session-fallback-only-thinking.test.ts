@@ -732,6 +732,51 @@ describe("fallback-only thinking entries", () => {
 		}
 	});
 
+	test.each([
+		{ suffix: ":high", before: Effort.High, after: Effort.High },
+		{ suffix: "", before: Effort.Low, after: Effort.Medium },
+	])("persists restored selector effort across suffix-less available-model cycling ('$suffix')", async row => {
+		freshDir();
+		const transcript = SessionManager.inMemory(tempDir);
+		transcript.appendModelChange(`${PRIMARY}${row.suffix}`);
+		transcript.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		transcript.appendThinkingLevelChange(Effort.High, Effort.High, { retryFallback: true });
+		transcript.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const target = await writeTranscript(transcript);
+		const settings = (defaultThinkingLevel: Effort) =>
+			Settings.isolated({
+				defaultThinkingLevel,
+				modelRoles: { default: PRIMARY },
+			});
+		const manager = await SessionManager.open(target, path.join(tempDir, "active-available-cycle"));
+		const activeOptions = sessionOptions(manager, settings(Effort.Low));
+		const primary = activeOptions.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const secondary = activeOptions.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+		if (!primary || !secondary) throw new Error("Expected bundled Anthropic Sonnet models");
+		const availableSpy = vi.spyOn(activeOptions.modelRegistry, "getAvailable").mockReturnValue([primary, secondary]);
+		const { session } = await createAgentSession({ ...activeOptions, scopedModels: [] });
+		try {
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			const cycled = await session.cycleModel("forward");
+			expect(cycled?.isScoped).toBe(false);
+			expect(cycled?.model.id).toBe("claude-sonnet-4-6");
+			expect(session.configuredThinkingLevel()).toBe(row.before);
+			await session.sessionManager.flush();
+		} finally {
+			availableSpy.mockRestore();
+			await session.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-available-cycle"));
+		const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager, settings(Effort.Medium)));
+		try {
+			expect(reopened.model?.id).toBe("claude-sonnet-4-6");
+			expect(reopened.configuredThinkingLevel()).toBe(row.after);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
 	test("a recorded preset outranks the model default when only a retry fallback wrote effort", async () => {
 		freshDir();
 		const transcript = fallbackOnlyTranscript();

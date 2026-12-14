@@ -565,9 +565,10 @@ export class ModelControls {
 
 		// Apply the scoped model's configured thinking level, preserving auto. A
 		// scoped level is a configured choice for that model, so record it even when
-		// it matches the effort a fallback hop left in effect.
+		// it matches the effort a fallback hop left in effect; when auto is carried
+		// from a restored selector, persist it before the suffix-less model_change hides it.
 		this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel, false, {
-			recordUnchanged: !this.#autoThinking && next.thinkingLevel !== undefined,
+			recordUnchanged: this.#autoThinking ? this.#restoredSelectorPending : next.thinkingLevel !== undefined,
 		});
 		await this.#host.syncAfterModelChange(previousEditMode);
 
@@ -597,8 +598,10 @@ export class ModelControls {
 		await this.#host.setModelWithProviderSessionReset(nextModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
 		this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
-		// Re-apply the current thinking level (or auto) for the newly selected model
-		this.#reapplyThinkingLevel();
+		// Re-apply the current thinking level (or auto) for the newly selected model.
+		// A durable suffix-less model_change replaces a restored selector in the log,
+		// so persist the effort that selector supplied.
+		this.#reapplyThinkingLevel(undefined, this.#restoredSelectorPending);
 		await this.#host.syncAfterModelChange(previousEditMode);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
