@@ -16938,7 +16938,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
-		if (explicitModel && modelIsDisabled(explicitModel, this.settings)) {
+		// `onCwdChange` may re-scope Settings to the destination project, so that path
+		// revalidates the explicit model after the callback instead.
+		if (explicitModel && !options?.onCwdChange && modelIsDisabled(explicitModel, this.settings)) {
 			throw new Error(`Model "${formatModelString(explicitModel)}" is disabled by disabledModels`);
 		}
 		using _transition = this.#beginSessionTransition();
@@ -17069,6 +17071,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}
 					}
 				}
+			}
+			if (options?.onCwdChange && explicitModel && modelIsDisabled(explicitModel, this.settings)) {
+				throw new Error(`Model "${formatModelString(explicitModel)}" is disabled by disabledModels`);
 			}
 			if (switchingToDifferentSession) {
 				this.#freshProviderSessionId = undefined;

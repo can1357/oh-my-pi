@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import { cfgDisabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { BuildSessionContextOptions } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir, sonnet } from "./helpers/t-agent-session-7";
 
 function dir(name: string): string {
 	const dirPath = harnessDir().join(name);
@@ -79,6 +80,21 @@ describe("AgentSession.switchSession", () => {
 		if (callback) expect(callback).toHaveBeenCalledWith(targetDir, sourceDir);
 		expect(sessionManager.getSessionFile()).toBe(previousFile);
 		expect(sessionManager.getCwd()).toBe(sourceDir);
+	});
+
+	it("revalidates an explicit switch model after the cwd callback rescopes settings", async () => {
+		const { session, targetFile } = await crossProject();
+		const target = sonnet();
+		const onCwdChange = vi.fn(async () => {
+			cfgDisabledModels.override(session.settings, [`${target.provider}/${target.id}`]);
+			return true;
+		});
+
+		await expect(session.switchSession(targetFile, { model: target, onCwdChange })).rejects.toThrow(
+			/disabled by disabledModels/,
+		);
+		expect(onCwdChange).toHaveBeenCalled();
+		expect(session.sessionFile).not.toBe(targetFile);
 	});
 
 	it("resumes a target whose recorded directory is gone in the current cwd", async () => {

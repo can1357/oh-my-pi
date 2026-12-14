@@ -466,7 +466,9 @@ export class ModelControls {
 	 * @returns The new model info, or undefined if only one model available
 	 */
 	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
-		if (this.scopedModels.length > 0) {
+		// A configured scope keeps scoping semantics even when every entry is denied;
+		// falling through to the unscoped pool would silently leave the explicit list.
+		if (this.#scopedModels.length > 0) {
 			return this.#cycleScopedModel(direction);
 		}
 		return this.#cycleAvailableModel(direction);

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
+import { type Api, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -112,6 +113,25 @@ test("adoptDefaultModel keeps the thinking level of the role selected during ado
 	if (!adopted) throw new Error("expected an adopted model");
 	expect(formatModelStringWithRouting(adopted)).toBe("openrouter/vendor/model:nitro");
 	expect(controls.thinkingLevel).toBe(ThinkingLevel.High);
+});
+
+test("cycleModel keeps an explicit scope when every entry is denied", async () => {
+	const a = mk("prov", "a");
+	const b = mk("prov", "b");
+	const c = mk("prov", "c");
+	const d = mk("prov", "d");
+	const settings = Settings.isolated({ disabledModels: ["prov/a", "prov/d"] });
+	const { controls, current } = harness({
+		available: [a, b, c, d],
+		catalog: [a, b, c, d],
+		settings,
+		authenticated: () => true,
+		initialModel: b,
+		scopedModels: [{ model: a }, { model: d }],
+	});
+
+	expect(await controls.cycleModel()).toBeUndefined();
+	expect(current()).toBe(b);
 });
 
 test("cycleModel skips denied entries in an explicit scoped list", async () => {

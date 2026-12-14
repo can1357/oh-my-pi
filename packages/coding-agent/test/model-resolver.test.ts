@@ -1539,6 +1539,14 @@ describe("disabledModels filtering", () => {
 		expect(filterAvailableModelsByDisabledPatterns(kiloFree, ["kilo/*:high"])).toEqual([]);
 	});
 
+	test("a max-suffix glob denies its literal matches without stripping to the base", () => {
+		const literal = mk("kilo", "vendor/model:max", { api: "openai-completions" });
+		const plain = mk("kilo", "plain", { api: "openai-completions" });
+		expect(routesOf(filterAvailableModelsByDisabledPatterns([literal, plain], ["kilo/*:max"]))).toEqual([
+			"kilo/plain",
+		]);
+	});
+
 	test("returns nothing when every model is disabled", () => {
 		expect(filterAvailableModelsByDisabledPatterns(mockModels, ["anthropic/*", "openai/*"])).toEqual([]);
 	});

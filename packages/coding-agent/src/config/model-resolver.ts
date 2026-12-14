@@ -2388,17 +2388,27 @@ function exactSelectorModels(pattern: string, available: readonly Model<Api>[]):
 	return maxSuffix.level !== undefined ? matchesId(maxSuffix.base) : [];
 }
 
+/** Glob matches from both dialects, keyed so a model matched by each appears once. */
+function unionGlobMatches(pattern: string, available: Model<Api>[]): Model<Api>[] {
+	const byKey = new Map<string, Model<Api>>();
+	for (const model of matchingGlobModels(pattern, available)) byKey.set(formatModelString(model), model);
+	for (const model of crossingGlobMatches(pattern, available)) byKey.set(formatModelString(model), model);
+	return [...byKey.values()];
+}
+
 /** Concrete models matched by one denylist pattern: glob matchers for globs, exact match otherwise. */
 function disabledPatternMatches(pattern: string, available: Model<Api>[]): Model<Api>[] {
 	if (!isGlobPattern(pattern)) return exactSelectorModels(pattern, available);
-	const byKey = new Map<string, Model<Api>>();
-	for (const model of resolveGlobScopePattern(pattern, available).models) {
-		byKey.set(formatModelString(model), model);
+	// A thinking suffix strips in both dialects; a max/id suffix is literal first, and that
+	// decision must be made once over both dialects or the segment fallback broadens the rule.
+	const strict = splitThinkingSuffix(pattern);
+	if (strict.level !== undefined) return unionGlobMatches(strict.base, available);
+	const maxSuffix = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	if (maxSuffix.level !== undefined) {
+		const literal = unionGlobMatches(pattern, available);
+		return literal.length > 0 ? literal : unionGlobMatches(maxSuffix.base, available);
 	}
-	for (const model of matchingCrossingGlobModels(pattern, available)) {
-		byKey.set(formatModelString(model), model);
-	}
-	return [...byKey.values()];
+	return unionGlobMatches(pattern, available);
 }
 
 /**
