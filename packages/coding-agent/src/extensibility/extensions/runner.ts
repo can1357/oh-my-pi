@@ -2790,14 +2790,9 @@ export class ExtensionRunner {
 		}
 
 		// An executor or result hook can journal a newer edit before this result lands.
-		// A commit *before* invokeTool is different: the native mutation is then current
-		// and its result must still be persisted, including by the eval bridge.
-		if (
-			event.toolName === "todo" &&
-			todoRevision !== this.#todoCommitRevision &&
-			isRecord(currentEvent.details) &&
-			currentEvent.details.op !== "view"
-		) {
+		// Even a view can otherwise publish a stale ACP plan. A commit *before*
+		// invokeTool is different: the native mutation can still be current.
+		if (event.toolName === "todo" && todoRevision !== this.#todoCommitRevision && isRecord(currentEvent.details)) {
 			// Hooks already see masked details. Project the cache for comparison, never unmask the result.
 			const phases = this.#todoActions?.getTodoPhases();
 			const visiblePhases = secrets

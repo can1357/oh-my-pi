@@ -2836,6 +2836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			agentKind: () => this.#agentKind,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
@@ -10306,7 +10307,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!cfgTodoEnabled.get(this.settings)) return undefined;
 		const canCallTodoTool = this.getActiveToolNames().includes("todo");
 		if (!canCallTodoTool) return undefined;
-		const phases = this.getTodoPhases().filter(phase => phase.tasks.length > 0);
+		const phases = this.#todo.visiblePhases.filter(phase => phase.tasks.length > 0);
 		if (phases.length === 0) return undefined;
 
 		let total = 0;
@@ -13875,8 +13876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#todo.setPhases(phases);
 		// Hooks can edit a copy of the native tool's unmasked cache. Only the
 		// projected snapshot may cross into history or the editor's plan.
-		const snapshot = this.#todo.phases;
-		const visible = this.#obfuscator?.obfuscateObject(snapshot) ?? snapshot;
+		const visible = this.#todo.visiblePhases;
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: visible });
 		for (const id of this.#pendingTodoResults.keys()) this.#pendingTodoResults.set(id, true);
 		this.#clientBridge?.onTodoCommit?.(visible);

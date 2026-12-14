@@ -272,6 +272,27 @@ describe("ExtensionContext todo phases", () => {
 		expect(plans()).toEqual([[review, { ...publish, status: "completed" }], []]);
 	});
 
+	it("keeps an ACP view on its card without republishing it over a hook's replacement", async () => {
+		await using acp = await openAcp(pi => {
+			pi.on("tool_result", (event, ctx) => {
+				if (event.toolName === "todo" && event.input.op === "view") ctx.commitTodoPhases([PHASES[1]!]);
+			});
+		});
+		acp.session.agent.streamFn = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "view", name: "todo", arguments: { op: "view" } }] },
+				{ content: ["ok"] },
+			],
+		}).stream;
+		await acp.prompt("view");
+		expect(acp.plans()).toEqual([[{ content: "Publish", status: "in_progress", priority: "medium" }]]);
+		expect(
+			acp.updates.find(update => update.sessionUpdate === "tool_call_update" && update.status === "completed"),
+		).toMatchObject({ toolCallId: "view", rawOutput: { details: { op: "view", phases: [] } } });
+		await acp.reload();
+		expect(acp.plans()).toEqual([[{ content: "Publish", status: "in_progress", priority: "medium" }]]);
+	});
+
 	it("orders startup and tool_execution_end edits around a delayed ACP todo card", async () => {
 		const edited = Promise.withResolvers<void>();
 		await using acp = await openAcp(pi => {

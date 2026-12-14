@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
@@ -29,6 +32,39 @@ function todoRows(mode: InteractiveMode, columns = 120): string[] {
 function statusLine(mode: InteractiveMode, columns = 100): string {
 	return Bun.stripANSI(renderRows(() => StatusHud({ model: mode.hud.status }), columns).at(-1) ?? "");
 }
+
+describe("InteractiveMode extension todo edits", () => {
+	const harness = useModeHarness({
+		session: ({ dir, modelRegistry, sessionManager }) => {
+			const settings = Settings.isolated();
+			return {
+				settings,
+				secrets: new SessionSecrets(settings, dir, () => dir, dir),
+				extensionRunner: new ExtensionRunner([], new ExtensionRuntime(), dir, sessionManager, modelRegistry),
+			};
+		},
+	});
+
+	it("auto-clears a completed masked replacement and keeps it dismissed on reload", async () => {
+		const { mode, session } = harness;
+		await mode.initHooksAndCustomTools();
+		const secret = "synthetic-todo-hud-789";
+		const { placeholder } = await session.registerNamedSecret("todo-token", secret);
+		const ctx = session.extensionRunner!.createContext();
+		vi.useFakeTimers();
+		ctx.commitTodoPhases(todos(`Build ${secret}`, { [`Review ${secret}`]: "completed" }));
+		const render = () => todoRows(mode).join("\n");
+		expect(render()).toContain(`Review ${placeholder}`);
+		expect(render()).not.toContain(secret);
+		vi.advanceTimersByTime(cfgTasksTodoClearDelay.get(session.settings) * 1000);
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		expect(render()).toBe("");
+		await mode.reloadTodos();
+		expect(render()).toBe("");
+		expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(secret);
+	});
+});
 
 describe("InteractiveMode todo HUD", () => {
 	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.

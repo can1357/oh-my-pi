@@ -2563,7 +2563,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 		);
 
-		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
+		await logger.time("InteractiveMode.init:todos", () => this.reloadTodos());
 
 		this.#syncFrameSettings();
 		if (!this.#ownsStartedUi) {
@@ -4466,8 +4466,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		setActiveTodoDescriptions(descriptions);
 	}
 
-	async #loadTodoList(source: AgentViewSession = this.session): Promise<void> {
-		this.todoPhases = source.getTodoPhases();
+	#setTodoList(source: AgentViewSession, phases: TodoPhase[]): void {
+		// Both live edits and reloads can come from the unmasked native cache.
+		// HUD visibility is keyed to the projected labels in the journal.
+		const obfuscator = isLocalAgentSession(source) ? source.obfuscator : undefined;
+		this.todoPhases = obfuscator?.obfuscateObject(phases) ?? phases;
 		this.#todoPhasesOwner = source;
 		this.#syncTodoHudState(source);
 		this.#renderTodoList();
@@ -8337,17 +8340,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	setTodos(todos: TodoItem[] | TodoPhase[]): void {
-		this.todoPhases =
+		const phases =
 			todos.length > 0 && "tasks" in todos[0]
 				? (todos as TodoPhase[])
 				: [{ name: "Todos", tasks: todos as TodoItem[] }];
-		this.#todoPhasesOwner = this.viewSession;
-		this.#syncTodoHudState(this.viewSession);
-		this.#renderTodoList();
+		this.#setTodoList(this.viewSession, phases);
 	}
 
 	async reloadTodos(source: AgentViewSession = this.session): Promise<void> {
-		await this.#loadTodoList(source);
+		this.#setTodoList(source, source.getTodoPhases());
 	}
 
 	openExternalEditor(): void {

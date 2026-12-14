@@ -16,11 +16,13 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import * as utils from "@oh-my-pi/pi-utils";
 import { flattenRichText } from "@oh-my-pi/pi-wire";
 import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/format";
 import { scanWireReferences } from "../src/atoms/wire-reference";
 import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
+import { toolCallResponse } from "./helpers/agent-session-8";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { waitFor } from "./helpers/t-coding-agen-34";
 
@@ -395,6 +397,50 @@ describe("session secret boundaries", () => {
 			expect(jsonl).not.toContain(EPHEMERAL_SECRET);
 		}
 		expect(execute).toHaveBeenCalledTimes(2);
+	});
+
+	it("accepts masked todo labels after branching from an edit and forking from a native mutation", async () => {
+		const model = createMockModel();
+		const session = await openSession(model, { "todo.reminders": false }, ["todo"]);
+		const { placeholder } = await session.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		const manager = session.sessionManager;
+		session.commitTodoPhases([
+			{
+				name: `Build ${SECRET}`,
+				tasks: [
+					{ content: `Review ${SECRET}`, status: "in_progress" },
+					{ content: `Ship ${SECRET}`, status: "pending" },
+				],
+			},
+		]);
+		const cut = manager.appendMessage({ role: "user", content: "Discard", timestamp: Date.now() });
+		session.commitTodoPhases([]);
+		expect((await session.branch(cut)).cancelled).toBe(false);
+		const ship = `Ship ${placeholder}`;
+		model.push(toolCallResponse("todo", { op: "start", task: ship }, "start"));
+		model.push({ content: ["Started."] });
+		await session.prompt("Start shipping");
+		expect(getLatestTodoPhasesFromEntries(manager.getBranch())[0]?.tasks).toEqual([
+			{ content: `Review ${placeholder}`, status: "pending" },
+			{ content: ship, status: "in_progress" },
+		]);
+
+		const forkAt = manager
+			.getBranch()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant")!;
+		session.commitTodoPhases([]);
+		expect(await session.fork(forkAt.id)).toBe(true);
+		model.push(toolCallResponse("todo", { op: "done", task: ship }, "done"));
+		model.push(toolCallResponse("todo", { op: "rm", task: `Review ${placeholder}` }, "rm"));
+		model.push({ content: ["Finished."] });
+		await session.prompt("Finish shipping and remove review");
+		expect(getLatestTodoPhasesFromEntries(manager.getBranch())).toEqual([
+			{ name: `Build ${placeholder}`, tasks: [{ content: ship, status: "completed" }] },
+		]);
+		expect(session.getTodoPhases()[0]?.name).toBe(`Build ${SECRET}`);
+		await manager.flush();
+		expect(JSON.stringify(manager.getBranch())).not.toContain(SECRET);
+		expect(await Bun.file(session.sessionFile!).text()).not.toContain(SECRET);
 	});
 
 	it("keeps task assignments masked and gives the child a fresh registry with both authorized grants", async () => {
