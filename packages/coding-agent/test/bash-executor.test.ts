@@ -320,6 +320,12 @@ describe("executeBash", () => {
 		}
 	});
 
+	it("reports a cap below one byte as off, and cuts nothing then", async () => {
+		cfgToolsOutputMaxColumns.set(Settings.instance, 0.5);
+		const result = await run("printf '%s\\n' \"$OMP_OUTPUT_MAX_COLUMNS\"; printf '%040d\\n' 0");
+		expect(result.output).toBe(`0\n${"0".repeat(40)}\n`);
+	});
+
 	it("extracts terminal graphics before sanitization on failed and truncated output", async () => {
 		const frame = await encodeTerminalImage(IMAGE);
 		const result = await run(`printf '%s' ${shellQuote(frame)}; printf '%060000d\n' 0; printf tail; exit 7`);

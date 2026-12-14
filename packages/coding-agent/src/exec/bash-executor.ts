@@ -860,7 +860,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
 	}
 	// Fold the repo's direnv/devenv env into the command + env so devenv tools
-	// land on PATH; the caller's explicit `env` still wins. Thread the caller's
+	// land on PATH; the caller's explicit `env` still wins (except the output cap set below). Thread the caller's
 	// signal + timeout so an aborted / short-timeout call can't hang on a cold
 	// `.envrc` load before the abort listener is installed. The helper applies
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
@@ -881,9 +881,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// Where the sink below cuts each line of this command's output, for a program that wraps to fit
 	// (whole bytes, `0` = no cap). Per command, not in the session env: that env keys the persistent
 	// shell, and a changed setting has to reach the next command without starting a new one. Assigned
-	// last, so it replaces a value inherited from a parent omp or loaded by direnv.
-	const maxColumns = resolveOutputMaxColumns(settings);
-	commandEnv.OMP_OUTPUT_MAX_COLUMNS = String(Math.max(0, Math.floor(maxColumns)));
+	// last, so it replaces a value inherited from a parent omp or loaded by direnv. The sink gets the same
+	// whole number: a cap below 1 byte is off for both.
+	const configuredColumns = resolveOutputMaxColumns(settings);
+	const maxColumns = configuredColumns >= 1 ? Math.floor(configuredColumns) : 0;
+	commandEnv.OMP_OUTPUT_MAX_COLUMNS = String(maxColumns);
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
