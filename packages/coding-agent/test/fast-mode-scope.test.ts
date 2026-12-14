@@ -548,7 +548,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			await session.waitForIdle();
 			expect(session.isFastModeActive()).toBe(true);
 
-			expect(await runCommand(session, "/fast")).toEqual(["Fast mode disabled."]);
+			expect((await runCommand(session, "/fast")).outputs).toEqual(["Fast mode disabled."]);
 			expect(session.isFastModeActive()).toBe(false);
 			expect(session.agent.serviceTierResolver?.(model)).toBeUndefined();
 		});
