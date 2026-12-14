@@ -387,6 +387,28 @@ function hideFtsAveragesRecord(dbPath: string): void {
 	fs.writeFileSync(dbPath, bytes);
 }
 
+/** Rewrites one key of `history`'s unique prompt index in place; `to` must sort where `from` did. */
+function retargetUniqueIndexKey(dbPath: string, from: string, to: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>(
+			"SELECT rootpage FROM sqlite_master WHERE type = 'index' AND tbl_name = 'history' AND name LIKE 'sqlite_autoindex_%'",
+		)
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	const page = bytes.subarray((rootpage - 1) * page_size, rootpage * page_size);
+	// A small index fits one index-leaf page (type 10).
+	expect(page[0]).toBe(10);
+	const at = page.indexOf(from);
+	expect(at).toBeGreaterThan(0);
+	expect(page.indexOf(from, at + 1)).toBe(-1);
+	page.write(to, at);
+	fs.writeFileSync(dbPath, bytes);
+}
+
 /** A quarantined store, counted once: its `-wal`/`-shm` copies exist only where SQLite left those files. */
 function isQuarantinedStore(name: string): boolean {
 	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
@@ -449,6 +471,37 @@ it("repairs a stale chronological index on resubmission without replacing the hi
 	} finally {
 		repaired.close();
 	}
+});
+
+it("salvages a store whose stale unique index let a prompt in twice, merging the copies", async () => {
+	tempDir = TempDir.createSync("omp-history-unique-index-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	retargetUniqueIndexKey(dbPath, "alpha prompt 7", "alpha prompt 6");
+	const db = new Database(dbPath);
+	try {
+		db.run("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES ('alpha prompt 7', 1, '/other', 'x')");
+		expect(db.query("SELECT count(*) AS n FROM history NOT INDEXED WHERE prompt = 'alpha prompt 7'").get()).toEqual({
+			n: 2,
+		});
+	} finally {
+		db.close();
+	}
+	hideFtsAveragesRecord(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
+	const recent = storage.getRecent(100);
+	expect(recent).toHaveLength(31);
+	expect(recent.filter(entry => entry.prompt === "alpha prompt 7")).toMatchObject([
+		{ cwd: "/project", sessionId: "session-a", useCount: 2 },
+	]);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
 it("rebuilds a full-text index whose damage passes quick_check, so writes resume", async () => {
