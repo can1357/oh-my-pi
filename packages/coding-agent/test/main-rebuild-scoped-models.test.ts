@@ -5,7 +5,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { formatModelStringWithRouting, resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	formatModelString,
+	formatModelStringWithRouting,
+	resolveDisabledModelKeys,
+	resolveModelScope,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import {
 	cfgDisabledModels,
 	cfgEnabledModels,
@@ -85,6 +90,36 @@ class FakeSession implements ScopedModelSink {
 	}
 }
 
+/** A sink whose public scope is the filtered view, like AgentSession's live getter. */
+class FilteredSession implements ScopedModelSink {
+	isDisposed = false;
+	setCalls = 0;
+	disposers: Array<() => void> = [];
+	#raw: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	readonly #settings: Settings;
+	constructor(initial: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>, settings: Settings) {
+		this.#raw = [...initial];
+		this.#settings = settings;
+	}
+	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+		const disabled = resolveDisabledModelKeys(
+			this.#raw.map(entry => entry.model),
+			cfgDisabledModels.get(this.#settings),
+		);
+		return this.#raw.filter(entry => !disabled.has(formatModelString(entry.model)));
+	}
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
+		this.setCalls += 1;
+		this.#raw = scopedModels;
+	}
+	addDisposer(dispose: () => void): void {
+		this.disposers.push(dispose);
+	}
+	get raw(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+		return this.#raw;
+	}
+}
+
 async function startupScope(patterns: string[], registry: FakeRegistry, settings: Settings) {
 	return toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings), settings);
 }
@@ -104,6 +139,19 @@ describe("watchScopedModelSettings", () => {
 			for (const dispose of session.disposers) dispose();
 		}
 	}
+
+	it("clears the stored scope when the configured scope is removed", async () => {
+		const settings = Settings.isolated({ disabledModels: ["prov/a"] });
+		cfgEnabledModels.set(settings, ["prov/a"]);
+		const a = model("a");
+		const session = new FilteredSession([{ model: a }], settings);
+		expect(session.scopedModels).toEqual([]);
+
+		await watch(session, new FakeRegistry([a, model("b")]), settings, () => cfgEnabledModels.set(settings, []));
+
+		expect(session.raw).toEqual([]);
+		expect(session.setCalls).toBe(1);
+	});
 
 	it("replaces the scope when an enabled model changes only its upstream pin", async () => {
 		const source = "openrouter/z-ai/glm-4.7@sambanova";

@@ -84,6 +84,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
+	modelIsDisabled,
 	modelSelectorProviderHint,
 	parseModelPattern,
 	pickDefaultAvailableModel,
@@ -2604,8 +2605,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelPatternRetryFallbackRole: string | undefined;
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
-	const isDisabledModel = (candidate: Model) =>
-		resolveDisabledModelKeys([candidate], disabledModelPatterns(settings)).has(formatModelString(candidate));
+	const isDisabledModel = (candidate: Model) => modelIsDisabled(candidate, settings);
 	if (model && isDisabledModel(model)) {
 		modelFallbackMessage = `Supplied model ${formatModelString(model)} is disabled by disabledModels`;
 		model = undefined;

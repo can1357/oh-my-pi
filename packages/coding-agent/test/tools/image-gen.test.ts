@@ -350,6 +350,24 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5-allowed" });
 	});
 
+	it("filters a denied default image-runner swap before dispatch", async () => {
+		const deniedRunner = catalogModel("openai", "gpt-image-2", "openai-responses");
+		const chat = {
+			...catalogModel("openai", "gpt-5.5", "openai-responses", "chat"),
+			hostedImage: true,
+			imageModel: "openai/gpt-image-2",
+		};
+		const settings = Settings.isolated({ disabledModels: ["openai/gpt-image-2"] });
+		const { run, requests } = imageClient(
+			{ models: [deniedRunner, chat], activeModel: chat, settings },
+			hostedResponse,
+		);
+
+		await run();
+		expect(requests[0]?.body.model).toBe("gpt-5.5");
+		expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
+	});
+
 	it.each(["my-proxy", "litellm"])(
 		"lets %s generate via a hosted session model without its swap target",
 		async provider => {

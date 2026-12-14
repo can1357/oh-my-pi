@@ -151,7 +151,12 @@ export function resolveHostedImageCarrier(
  * own provider (its `imageModel` swap, then the session model itself when it
  * carries the hosted image tool), then the remaining built-in chain.
  */
-function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model | undefined, pool: Model[]): Model[] {
+function defaultImageCandidates(
+	chain: RoleChainCandidate[],
+	sessionModel: Model | undefined,
+	pool: Model[],
+	settings: Settings,
+): Model[] {
 	const sessionCandidates = sessionModel
 		? [
 				resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool),
@@ -165,7 +170,7 @@ function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model
 	];
 	const seen = new Set<string>();
 	return ordered.filter((model): model is Model => {
-		if (!model) return false;
+		if (!model || modelIsDisabled(model, settings)) return false;
 		const key = `${model.provider}/${model.id}`;
 		if (seen.has(key)) return false;
 		seen.add(key);
@@ -260,7 +265,12 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					throw new Error(`Image model selector did not match an available image model: ${params.model}`);
 				candidates = [selected];
 			} else {
-				candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
+				candidates = defaultImageCandidates(
+					resolveRoleChain("image", effectiveSettings, pool),
+					ctx.model,
+					pool,
+					effectiveSettings,
+				);
 			}
 
 			const failures: ProviderHttpError[] = [];

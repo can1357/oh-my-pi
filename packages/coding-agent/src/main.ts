@@ -1258,8 +1258,10 @@ function updateScopedModels(
 	const same =
 		current.length === mapped.length &&
 		current.every(entry => mapped.some(other => routedModelsAreEqual(entry.model, other.model)));
-	if (!same) session.setScopedModels(mapped);
-	return !same;
+	// `current` is the filtered view: a configured scope removed entirely (or denied
+	// down to nothing) also reads empty, so an empty target must always clear the store.
+	if (!same || mapped.length === 0) session.setScopedModels(mapped);
+	return !same || mapped.length === 0;
 }
 
 /**
