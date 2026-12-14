@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
