@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Correction for 19.6.1: `wait.watchdog` did not ship and cannot be enabled. Set `wait.idleTimeout` to a duration such as `90s` to have `wait` return a still-running snapshot after that long when waiting on your own background jobs or services. Waits for replies keep their built-in timing ([#22877](https://github.com/can1357/oh-my-pi/issues/22877)).
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath`. `cd` doesn't change an MCP server's own directory, so pass absolute paths to reach local files from the shell's directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
