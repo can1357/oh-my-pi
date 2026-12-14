@@ -172,6 +172,33 @@ describe("read URL a server never answers for one user agent", () => {
 		expect(requests).toEqual([{ method: "POST", body: "a=1" }]);
 	});
 
+	it("leaves a caller's bodyless POST its full timeout", async () => {
+		vi.useFakeTimers();
+		const sent = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<Response>();
+		const requests: { method: string | undefined; body: unknown }[] = [];
+		const fetchImpl: FetchImpl = (_input, init) => {
+			requests.push({ method: init?.method, body: init?.body });
+			sent.resolve();
+			return answer.promise;
+		};
+		const pending = readUrl("https://post.test/trigger", {
+			raw: true,
+			browser: false,
+			fetch: fetchImpl,
+			timeoutMs: 60_000,
+			method: "POST",
+		});
+		await sent.promise;
+
+		vi.advanceTimersByTime(PAGE_STALL_MS + 1_000);
+		answer.resolve(article());
+		const result = await pending;
+
+		expect(result.content).toContain("Revenue grew in the quarter");
+		expect(requests).toEqual([{ method: "POST", body: undefined }]);
+	});
+
 	it("stops at a caller abort during the stall window without trying another user agent", async () => {
 		vi.useFakeTimers();
 		const firstSent = Promise.withResolvers<void>();
