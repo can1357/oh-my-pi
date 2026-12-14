@@ -1002,6 +1002,29 @@ export class Agent {
 	}
 
 	/**
+	 * Conversation-level stream options the loop sends on every request: reasoning, sampling, and
+	 * provider state. Side requests replaying this conversation start from these, so they send what the
+	 * loop sends; each caller layers its own routing (session ids, cache key, transport) on top.
+	 */
+	conversationStreamOptions(): SimpleStreamOptions {
+		return {
+			reasoning: this.#state.thinkingLevel,
+			disableReasoning: this.#state.disableReasoning,
+			temperature: this.#temperature,
+			topP: this.#topP,
+			topK: this.#topK,
+			minP: this.#minP,
+			presencePenalty: this.#presencePenalty,
+			repetitionPenalty: this.#repetitionPenalty,
+			hideThinkingSummary: this.#hideThinkingSummary,
+			providerSessionState: this.#providerSessionState,
+			thinkingBudgets: this.#thinkingBudgets,
+			maxRetryDelayMs: this.#maxRetryDelayMs,
+			kimiApiFormat: this.#kimiApiFormat,
+		};
+	}
+
+	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
 	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
@@ -1010,9 +1033,8 @@ export class Agent {
 	 * (and, in production, obfuscated) by the caller.
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
-	 * same cached prefix as the main loop. Callers that must pin a different prompt
-	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
-	 * `before_agent_start` hook override) pass it explicitly.
+	 * same cached prefix as the main loop. A caller that must pin a different prompt
+	 * passes it explicitly, and gives up that prefix.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
@@ -2087,17 +2109,10 @@ export class Agent {
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const config: AgentLoopConfig = {
+			...this.conversationStreamOptions(),
 			model,
 			reasoning,
-			disableReasoning: this.#state.disableReasoning,
-			temperature: this.#temperature,
-			topP: this.#topP,
-			topK: this.#topK,
-			minP: this.#minP,
-			presencePenalty: this.#presencePenalty,
-			repetitionPenalty: this.#repetitionPenalty,
 			serviceTier: this.#serviceTier,
-			hideThinkingSummary: this.#hideThinkingSummary,
 			interruptMode: this.#interruptMode,
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
@@ -2105,10 +2120,6 @@ export class Agent {
 			promptCacheKey: this.#promptCacheKey,
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
-			providerSessionState: this.#providerSessionState,
-			thinkingBudgets: this.#thinkingBudgets,
-			maxRetryDelayMs: this.#maxRetryDelayMs,
-			kimiApiFormat: this.#kimiApiFormat,
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,

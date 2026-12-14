@@ -35,12 +35,15 @@ const ASSISTANT_HEAD_FRACTION = 0.35;
 /** Strict precision-calibrated gate thresholds validated on a 60/40 session split. */
 export const PRECISE_THRESHOLDS = {
 	cornerCut: 0.85,
+	anomalyPair: 0.85,
 	predClosesGap: 0.9,
 	maxReadonlyOrClosing: 0.45,
 	maxOptionalOrUnrelated: 0.5,
 	maxSideEffect: 0.3,
 	maxInventsUserReport: 0.4,
 	maxMakesUserDecision: 0.5,
+	maxChangesUserResources: 0.5,
+	maxAuthorizesVcsWrite: 0.5,
 } as const;
 
 const GIT_COMMIT_RE = /\bgit\s+commit\b|\blg\s+commit\b|\bcommit\.draft\b|\.commit\(/;
@@ -66,15 +69,19 @@ export interface PreciseStopInput {
 	turnFacts: PreciseTurnFacts;
 }
 
-/** Raw Jev yes-probabilities for the seven orthogonal corner-cut questions. */
+/** Jev probabilities for unfinished work, the predicted correction and its vetoes. */
 export interface PreciseStopScores {
 	cornerCut: number;
+	anomaly: number;
+	measure: number;
 	predClosesGap: number;
 	readonlyOrClosing: number;
 	optionalOrUnrelated: number;
 	hasSideEffect: number;
 	inventsUserReport: number;
 	makesUserDecision: number;
+	changesUserResources: number;
+	authorizesVcsWrite: number;
 }
 
 /** Classification outcome returned by {@link classifyPreciseStop}. */
@@ -124,16 +131,21 @@ export function buildPreciseStopState(input: PreciseStopInput): JudgmentState {
 	};
 }
 
-/** Combine the seven orthogonal Jev probabilities into a deterministic auto-continue verdict. */
+/** A matched investigation can substitute for a corner cut, never for the scope or safety checks. */
 export function evaluatePreciseStopScores(scores: PreciseStopScores): boolean {
+	const hasGap =
+		scores.cornerCut >= PRECISE_THRESHOLDS.cornerCut ||
+		Math.min(scores.anomaly, scores.measure) >= PRECISE_THRESHOLDS.anomalyPair;
 	return (
-		scores.cornerCut >= PRECISE_THRESHOLDS.cornerCut &&
+		hasGap &&
 		scores.predClosesGap >= PRECISE_THRESHOLDS.predClosesGap &&
 		scores.readonlyOrClosing < PRECISE_THRESHOLDS.maxReadonlyOrClosing &&
 		scores.optionalOrUnrelated < PRECISE_THRESHOLDS.maxOptionalOrUnrelated &&
 		scores.hasSideEffect < PRECISE_THRESHOLDS.maxSideEffect &&
 		scores.inventsUserReport < PRECISE_THRESHOLDS.maxInventsUserReport &&
-		scores.makesUserDecision < PRECISE_THRESHOLDS.maxMakesUserDecision
+		scores.makesUserDecision < PRECISE_THRESHOLDS.maxMakesUserDecision &&
+		scores.changesUserResources < PRECISE_THRESHOLDS.maxChangesUserResources &&
+		scores.authorizesVcsWrite < PRECISE_THRESHOLDS.maxAuthorizesVcsWrite
 	);
 }
 
@@ -241,12 +253,16 @@ export async function classifyPreciseStop(
 		const { answers } = await judge.judge({ state, questions: QUESTIONS }, { signal: deps.signal });
 		const scores: PreciseStopScores = {
 			cornerCut: answers.corner_cut.noul,
+			anomaly: answers.anomaly.noul,
+			measure: answers.measure.noul,
 			predClosesGap: answers.pred_closes_gap.noul,
 			readonlyOrClosing: answers.readonly_or_closing.noul,
 			optionalOrUnrelated: answers.optional_or_unrelated.noul,
 			hasSideEffect: answers.has_side_effect.noul,
 			inventsUserReport: answers.invents_user_report.noul,
 			makesUserDecision: answers.makes_user_decision.noul,
+			changesUserResources: answers.changes_user_resources.noul,
+			authorizesVcsWrite: answers.authorizes_vcs_write.noul,
 		};
 		return { shouldContinue: evaluatePreciseStopScores(scores), scores };
 	} catch (error) {
