@@ -82,6 +82,17 @@ export interface StatusContext {
 	readonly compactions?: number;
 }
 
+/** Per-account quota summary for multi-account statusline rendering. */
+export interface StatusAccountQuota {
+	readonly id: string;
+	readonly label: string;
+	readonly usedPercent: number;
+	readonly remainingPercent: number;
+	readonly active: boolean;
+	readonly exhausted?: boolean;
+	readonly resetsAt?: number;
+}
+
 /** Subscription quota windows of the active account (the `usage` segment). */
 export interface StatusQuota {
 	readonly tier?: string;
@@ -102,6 +113,7 @@ export interface StatusQuota {
 		readonly unavailableReason?: string;
 		readonly expiring?: { readonly tier: "soon" | "imminent"; readonly count: number };
 	};
+	readonly accounts?: readonly StatusAccountQuota[];
 }
 
 /** Advisor roster summary (the eye after the model name). */

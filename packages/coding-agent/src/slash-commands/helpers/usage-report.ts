@@ -1,4 +1,5 @@
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
+import { remainingPercent } from "../../modes/controllers/usage-column-layout";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
@@ -16,6 +17,7 @@ import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./activ
 import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
+import { collectStoredAccounts, formatUsageUnavailableReason } from "./usage-accounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
@@ -145,10 +147,14 @@ function renderUsageReports(
 				const window = limit.window?.label ?? limit.scope.windowId;
 				const allowance = formatAllowance(limit);
 				const title = formatLimitTitle(limit);
+				const usedFraction = resolveUsedFraction(limit);
+				const remainingPct = remainingPercent(limit);
+				const bar = renderAsciiBar(usedFraction, { showPercent: !allowance });
+				const barLine = remainingPct === undefined ? `  ${bar}` : `  ${bar} (${remainingPct}% left)`;
 				lines.push(
 					`- ${title}${formatWindowSuffix(title, window)}`,
 					`  ${formatUsageReportAccount(report, providerReports, limit, reportIndex)}: ${allowance ?? formatUsageAmount(limit)}${inUse ? "  ← in use by this session" : ""}`,
-					`  ${renderAsciiBar(limit.amount.usedFraction, { showPercent: !allowance })}`,
+					barLine,
 				);
 				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {
 					lines.push(
@@ -181,9 +187,25 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			fetchUsageReports: provider.fetchUsageReports.bind(provider),
 		});
 		const currentProvider = runtime.session.model?.provider;
+		let ultraUnavailableReason: string | undefined;
+		if (currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)) {
+			const authStorage = runtime.session.modelRegistry?.authStorage;
+			if (authStorage) {
+				const ultraAccounts = collectStoredAccounts(authStorage).filter(
+					account => account.provider === currentProvider,
+				);
+				for (const account of ultraAccounts) {
+					const reason = formatUsageUnavailableReason(account.usageUnavailable);
+					if (reason) {
+						ultraUnavailableReason = reason;
+						break;
+					}
+				}
+			}
+		}
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
-				? `${formatProviderName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				? `${formatProviderName(currentProvider)}: ${ultraUnavailableReason ?? usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider

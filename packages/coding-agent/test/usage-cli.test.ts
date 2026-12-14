@@ -1769,3 +1769,68 @@ describe("omp usage saved-reset expiry banner", () => {
 		expect(text).not.toMatch(/dev@example\.com|ws-pro|ws-team/);
 	});
 });
+
+describe("Google AI Ultra unavailable detail in omp usage (#22437)", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("distinguishes 200 {} empty payload from HTTP 503 and network errors in text and JSON output", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("google-ai-ultra", [
+			oauth("ya29.empty", { email: "empty@example.test", accountId: "acct-empty" }),
+			oauth("ya29.http", { email: "http@example.test", accountId: "acct-http" }),
+			oauth("ya29.net", { email: "net@example.test", accountId: "acct-net" }),
+		]);
+		const rows = authStorage.credentials.list("google-ai-ultra");
+		const byEmail = new Map(
+			rows.map(row => [row.credential.type === "oauth" ? row.credential.email : undefined, row.id]),
+		);
+		vi.spyOn(authStorage.usage, "reports").mockResolvedValue([]);
+		vi.spyOn(authStorage.usage, "unavailableDetail").mockImplementation((provider, id) => {
+			if (provider !== "google-ai-ultra") return undefined;
+			if (id === byEmail.get("empty@example.test")) {
+				return {
+					code: "empty-payload",
+					httpStatus: 200,
+					reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+				};
+			}
+			if (id === byEmail.get("http@example.test")) {
+				return { code: "http-error", httpStatus: 503, reason: "HTTP 503" };
+			}
+			if (id === byEmail.get("net@example.test")) {
+				return { code: "network-error", reason: "offline" };
+			}
+			return undefined;
+		});
+
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+		useUsageEnv(authStorage);
+		const textOut = captureOutput();
+		await runUsageCommand({ noExtensions: true, provider: "google-ai-ultra" });
+		const text = stripVTControlCharacters(textOut.stdout);
+		expect(text).toContain(
+			"empty@example.test — Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+		);
+		expect(text).toContain("http@example.test — HTTP 503 (usage endpoint error)");
+		expect(text).toContain("net@example.test — Network error: offline");
+
+		const json = await runUsageJson<{ accountsWithoutUsage: UsageAccountIdentity[] }>({
+			noExtensions: true,
+			provider: "google-ai-ultra",
+		});
+		expect(json.accountsWithoutUsage).toHaveLength(3);
+		expect(json.accountsWithoutUsage.find(a => a.email === "empty@example.test")?.usageUnavailable).toEqual({
+			code: "empty-payload",
+			httpStatus: 200,
+			reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+		});
+		expect(json.accountsWithoutUsage.find(a => a.email === "http@example.test")?.usageUnavailable?.code).toBe(
+			"http-error",
+		);
+		expect(json.accountsWithoutUsage.find(a => a.email === "net@example.test")?.usageUnavailable?.code).toBe(
+			"network-error",
+		);
+	});
+});

@@ -92,9 +92,9 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
-	usageAuthRejectedHint,
 	collectUnreportedAccounts,
 	selectReportableAccounts,
+	usageAuthRejectedHint,
 } from "../../slash-commands/helpers/usage-accounts";
 import { loadDailyActivity } from "../../stats/activity-client";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
@@ -598,10 +598,16 @@ export class SelectorController {
 				collectStoredAccounts(authStorage),
 				provider => authStorage.usage.providerFor(provider) !== undefined,
 			);
-			const unavailableAccounts = collectUnreportedAccounts(reports, accounts).map(account => ({
-				provider: account.provider,
-				label: [accountIdentityLabel(account), usageAuthRejectedHint(account)].filter(Boolean).join(" — "),
-			}));
+			const unavailableAccounts = collectUnreportedAccounts(reports, accounts).map(account => {
+				const rejectedHint = usageAuthRejectedHint(account);
+				const detail = rejectedHint ? undefined : account.usageUnavailable;
+				return {
+					provider: account.provider,
+					label: accountIdentityLabel(account),
+					...(rejectedHint ? { reason: rejectedHint } : {}),
+					...(detail ? { detail } : {}),
+				};
+			});
 			return { reports, unavailableAccounts };
 		};
 		const data = dashboardData(reports);

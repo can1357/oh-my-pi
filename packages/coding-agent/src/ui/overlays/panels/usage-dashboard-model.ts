@@ -13,6 +13,7 @@ import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
 import { formatProviderName } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
+import { formatUsageUnavailableReason } from "../../../slash-commands/helpers/usage-accounts";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
@@ -190,7 +191,11 @@ export function buildProviderCards(
 
 	const cards: { card: ProviderCard; fullest: number }[] = [];
 	for (const [provider, providerReports] of byProvider) {
-		const missing = unavailable.filter(account => account.provider === provider).map(account => account.label);
+		const missing = unavailable
+			.filter(account => account.provider === provider)
+			.map(account =>
+				[account.label, account.reason ?? formatUsageUnavailableReason(account.detail)].filter(Boolean).join(" — "),
+			);
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
 		for (const [index, report] of providerReports.entries()) {
 			for (const limit of report.limits) {

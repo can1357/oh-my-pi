@@ -439,6 +439,22 @@ export interface UsageFetchParams {
 	signal?: AbortSignal;
 }
 
+/** Reason a provider usage probe could not return a report. */
+export type UsageUnavailableCode =
+	| "empty-payload"
+	| "http-error"
+	| "network-error"
+	| "auth-rejected"
+	| "parse-error"
+	| "unsupported";
+
+/** Diagnostic detail explaining why a usage probe returned `null`. */
+export interface UsageUnavailableDetail {
+	readonly code: UsageUnavailableCode;
+	readonly httpStatus?: number;
+	readonly reason: string;
+}
+
 /** Shared runtime utilities for fetchers. */
 export interface UsageFetchContext {
 	fetch: FetchImpl;
@@ -446,6 +462,8 @@ export interface UsageFetchContext {
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
 	onRateLimit?: (retryAfter: string | null) => void;
+	/** Report why a usage probe returned `null` so UI/CLI layers can distinguish empty payloads from HTTP/network errors. */
+	onUnavailable?: (detail: UsageUnavailableDetail) => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed
