@@ -74,11 +74,11 @@ class "openai" {
 	revision ">=6 <7" {
 		supports-configuration-update #true
 	}
-	// GPT-6.2 never reads or writes the prompt cache for the top-level Responses
-	// `instructions` field (openai/codex#62312): it bills at the full input rate
-	// every turn, on API keys and ChatGPT sign-in alike, while a leading
-	// `developer` input item with the same text caches. GPT-6.1 caches both.
-	revision "=6.2" {
+	// Starting with GPT-6.2, Responses appends top-level instructions after
+	// input, beyond cache breakpoints. Leading developer messages can cache
+	// on every host, including proxies. Keep collapsed ids like gpt-52 out.
+	// https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works
+	revision ">=6.2 <10" {
 		uncached-instructions #true
 	}
 	// GPT-6.2 drops a reasoning item from a later request when content before it
