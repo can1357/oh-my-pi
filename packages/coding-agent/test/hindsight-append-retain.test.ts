@@ -1501,7 +1501,7 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 			{
 				tool: "edit",
 				caseName: "edit changed nothing",
-				args: { input: "[src/failed-edit.ts#ABCD]\nPUT 1-1:\n+x\n" },
+				args: { input: "@@:open src/failed-edit.ts\n@@:find\nx\n@@:rep\ny\n" },
 				details: { diff: "" },
 				expectedAction: "edit src/failed-edit.ts",
 				expectedFileEntities: [],
@@ -1655,6 +1655,13 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 				caseName: "debug no target",
 				args: { action: "status" },
 				expectedAction: "debug",
+				expectedFileEntities: [],
+			},
+			{
+				tool: "video_read",
+				caseName: "video_read no target",
+				args: { action: "metadata", video_id: "vid_demo" },
+				expectedAction: "video_read",
 				expectedFileEntities: [],
 			},
 			{

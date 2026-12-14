@@ -9,8 +9,7 @@
  * URL shapes:
  * - `issue://` / `pr://` — list recent items in the caller's default repo.
  * - `issue://owner/repo` / `pr://owner/repo` — list recent items for that repo.
- * - `issue://123` / `pr://123` — single item; repo derived from the caller's
- *   session cwd (passed through `ResolveContext`).
+ * - `issue://123` / `pr://123` — single item in the caller's default repo.
  * - `issue://owner/repo/123` / `pr://owner/repo/123` — fully qualified single
  *   item.
  * - `pr://ghe.example.com/owner/repo/123` — same, on a GitHub Enterprise host;
@@ -255,12 +254,12 @@ function diffSnapshotQuery(fetchedAt: number | undefined): string {
 async function resolveListRepo(
 	scheme: Scheme,
 	parsedRepo: string | undefined,
-	context: ResolveContext | undefined,
+	cwd: string,
+	signal?: AbortSignal,
 ): Promise<string> {
 	if (parsedRepo) return parsedRepo;
-	const cwd = resolveCwd(context);
 	try {
-		return await resolveDefaultRepoMemoized(cwd, context?.signal);
+		return await resolveDefaultRepoMemoized(cwd, signal);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		throw new Error(
@@ -309,8 +308,8 @@ async function fetchAndRenderList(
 	url: InternalUrl,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const repo = await resolveListRepo(scheme, options.repo, context);
-	const cwd = resolveCwd(context);
+	const cwd = resolveCwd(context, options.repo);
+	const repo = await resolveListRepo(scheme, options.repo, cwd, context?.signal);
 	const fields =
 		scheme === "issue"
 			? ["number", "title", "state", "author", "labels", "createdAt", "updatedAt", "url"]
@@ -427,7 +426,7 @@ async function fetchAndRenderPrDiff(
 	parsed: ParsedPrDiff,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const cwd = resolveCwd(context);
+	const cwd = resolveCwd(context, parsed.repo);
 	let repo = parsed.repo;
 	if (!repo) {
 		try {
@@ -493,7 +492,7 @@ export class IssueProtocolHandler implements ProtocolHandler {
 		}
 		try {
 			const lookup = await getOrFetchIssue({
-				cwd: resolveCwd(context),
+				cwd: resolveCwd(context, parsed.repo),
 				repo: parsed.repo,
 				issue: String(parsed.number),
 				includeComments: parsed.comments,
@@ -543,7 +542,7 @@ export class PrProtocolHandler implements ProtocolHandler {
 				throw new Error(`pr:// diff resolution failed: ${message}`);
 			}
 		}
-		const cwd = resolveCwd(context);
+		const cwd = resolveCwd(context, parsed.repo);
 		let repo = parsed.repo;
 		if (!repo) {
 			try {

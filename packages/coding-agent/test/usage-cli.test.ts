@@ -12,7 +12,7 @@ import {
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import {
 	actionableDisables,
 	annotateUsagePolicy,
@@ -235,6 +235,27 @@ describe("computeProviderWindowStats", () => {
 			makeLimit("copilot:premium", used, { provider: "github-copilot", tier, durationMs: 30 * DAY }),
 		]);
 	const codex = (...limits: UsageLimit[]) => [makeReport("openai-codex", "codex@example.test", limits)];
+
+	it("counts a model's 100% share as part of one partly used monthly allowance", () => {
+		const provider = "google-ai-ultra";
+		const reports = [
+			makeReport(provider, "a@example.test", [
+				{
+					...makeLimit("monthly", 0.051, { provider, label: "Monthly allowance", windowId: "monthly" }),
+					window: { id: "monthly", label: "Monthly" },
+					modelUsages: [{ modelId: "gemini-4-neon", usedPercentage: 100 }],
+				},
+			]),
+		];
+		const text = breakdown(reports, [
+			{ provider, type: "oauth", email: "a@example.test" },
+			{ provider, type: "oauth", email: "offline@example.test" },
+		]);
+		expect(limitRows(text)).toEqual(["● Monthly allowance 5.1% used (94.9% remaining)"]);
+		expect(text).toMatch(/Share of usage by model:\s+gemini-4-neon: 100%/);
+		expect(text).toContain("Monthly → 0.051/1 account");
+		expect(text).toContain("offline@example.test — Usage temporarily unavailable");
+	});
 
 	it.each<[string, UsageReport[], unknown[][], string[]?]>([
 		[
@@ -1053,7 +1074,7 @@ describe("formatUsageHistory", () => {
 
 describe("usage command configuration", () => {
 	it("uses PI_CONFIG_FILES account policies during auth discovery", async () => {
-		using tempDir = TempDir.createSync("@omp-usage-overlay-");
+		using tempDir = TempDir.createSync("omp-usage-overlay-");
 		const overlayPath = tempDir.join("overlay.yml");
 		const policy = (email: string, extra: Record<string, unknown>) => ({
 			auth: { accountPolicies: [{ provider: "openai-codex", account: { email }, ...extra }] },
@@ -1131,7 +1152,7 @@ describe("omp usage account policy", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-usage-policy-");
+		tempDir = TempDir.createSync("omp-usage-policy-");
 		setAgentDir(tempDir.path());
 	});
 
@@ -1272,6 +1293,8 @@ describe("omp usage reset", () => {
 	let codexConsume: { status: number; body: unknown } | Error | "stall";
 	/** Codex listing faults by bearer: `unavailable` fails upstream, `stall` never answers. */
 	let codexListFaults: Record<string, "unavailable" | "stall">;
+	/** How many of its two credits `codex-team`'s listing shows. */
+	let codexTeamCredits: number;
 	/** Title Anthropic gives the Claude grant. */
 	let claudeGrantLabel: string;
 	let authStorage: AuthStorage;
@@ -1339,7 +1362,7 @@ describe("omp usage reset", () => {
 							expires_at: soon,
 							description: "Banked for dev@example.test",
 						},
-					]
+					].slice(0, bearer === "Bearer codex-team" ? codexTeamCredits : undefined)
 				: [];
 			return Response.json({ credits, available_count: credits.length });
 		}
@@ -1366,10 +1389,11 @@ describe("omp usage reset", () => {
 	beforeEach(async () => {
 		requests = [];
 		listed = Promise.withResolvers<void>();
-		tempDir = TempDir.createSync("@omp-usage-reset-");
+		tempDir = TempDir.createSync("omp-usage-reset-");
 		setAgentDir(tempDir.path());
 		codexConsume = { status: 200, body: { code: "reset" } };
 		codexListFaults = {};
+		codexTeamCredits = 2;
 		claudeGrantLabel = "Reset for dev@example.test (Acme Corp)";
 		authStorage = memoryAuthStorage({ usageFetch });
 		await authStorage.credentials.set("openai-codex", [
@@ -1558,6 +1582,25 @@ describe("omp usage reset", () => {
 		expect(process.exitCode).toBe(1);
 	});
 
+	it("records a Codex balance another process spent while it waited as balance_spent, spending nothing", async () => {
+		const lockKey = resetAccountLockKey({ provider: "openai-codex", accountId: "acct-team" });
+		if (!lockKey) throw new Error("expected a reset lock key");
+		const info = vi.spyOn(logger, "info");
+		let run: Promise<void> | undefined;
+		await withFileLock(resetLockPath(lockKey), async () => {
+			run = reset({ target: `codex/${credentialIds().team}` });
+			await listed.promise;
+			codexTeamCredits = 1;
+		});
+		await run;
+		expect(consumes()).toEqual([]);
+		expect(process.exitCode).toBe(1);
+		expect(info).toHaveBeenCalledWith(
+			"reset spend",
+			expect.objectContaining({ trigger: "manual", code: "balance_spent" }),
+		);
+	});
+
 	it.each([
 		[
 			"the named Codex account's soonest-expiring credit",
@@ -1616,20 +1659,32 @@ describe("omp usage reset", () => {
 		expect(process.exitCode).toBe(1);
 	});
 
-	it.each<[string, typeof codexConsume, string]>([
-		["the credit was already redeemed", { status: 200, body: { code: "already_redeemed" } }, "already redeemed"],
-		["nothing is constrained", { status: 200, body: { code: "nothing_to_reset" } }, "nothing to reset right now"],
-		["the provider errors", { status: 500, body: {} }, "reset was not confirmed (http_500)"],
-		["the connection drops", new Error("socket hang up"), "couldn't confirm whether the reset applied"],
-		["the consume never answers", "stall", "couldn't confirm whether the reset applied"],
-	])("exits nonzero when %s", async (_name, answer, message) => {
+	it.each<[string, typeof codexConsume, string, string]>([
+		[
+			"the credit was already redeemed",
+			{ status: 200, body: { code: "already_redeemed" } },
+			"already redeemed",
+			"already_redeemed",
+		],
+		[
+			"nothing is constrained",
+			{ status: 200, body: { code: "nothing_to_reset" } },
+			"nothing to reset right now",
+			"nothing_to_reset",
+		],
+		["the provider errors", { status: 500, body: {} }, "reset was not confirmed (http_500)", "http_500"],
+		["the connection drops", new Error("socket hang up"), "couldn't confirm whether the reset applied", "error"],
+		["the consume never answers", "stall", "couldn't confirm whether the reset applied", "error"],
+	])("exits nonzero when %s", async (_name, answer, message, recorded) => {
 		codexConsume = answer;
 		shortenTimeouts();
+		const info = vi.spyOn(logger, "info");
 		await reset({ target: `codex/${credentialIds().team}` });
 		expect(stripVTControlCharacters(out.stderr)).toContain(message);
 		expect(out.stdout).toBe("");
 		expect(consumes()).toHaveLength(1);
 		expect(process.exitCode).toBe(1);
+		expect(info).toHaveBeenCalledWith("reset spend", expect.objectContaining({ trigger: "manual", code: recorded }));
 	});
 
 	it("spends on an auth-broker client with the broker's token from this process", async () => {

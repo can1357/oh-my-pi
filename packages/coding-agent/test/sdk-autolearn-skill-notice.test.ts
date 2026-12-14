@@ -31,7 +31,7 @@ describe("auto-learn skill notice", () => {
 		delete process.env.CLAUDE_CONFIG_DIR;
 		delete Bun.env.CLAUDE_CONFIG_DIR;
 		originalAgentDir = getAgentDir();
-		kit = new LeanSessionKit("@omp-skill-notice-", { keys: ["venice"] });
+		kit = new LeanSessionKit("omp-skill-notice-", { keys: ["venice"] });
 		cwd = kit.dir.join("work");
 		fs.mkdirSync(cwd);
 		spyOn(os, "homedir").mockReturnValue(kit.dir.path());

@@ -305,6 +305,7 @@ const REAL_CLOCK: MCPAddWizardClock = {
 	delay: ms => Bun.sleep(ms),
 	every(ms, tick) {
 		const handle = setInterval(tick, ms);
+		handle.unref?.();
 		return () => clearInterval(handle);
 	},
 };
@@ -355,6 +356,7 @@ export class MCPAddWizardModel {
 	/** Bumped when a test starts and on every step back: a test settling later is stale. */
 	#attempt = 0;
 	#oauthAbort: AbortController | null = null;
+	#stopHealthSpinner: (() => void) | null = null;
 	readonly #clock: MCPAddWizardClock;
 	#rev = 0;
 
@@ -649,7 +651,7 @@ export class MCPAddWizardModel {
 			return true;
 		}
 		if (id === "ctrl+c") {
-			this.callbacks.onCancel();
+			this.#cancelWizard();
 			return true;
 		}
 		if (this.view.kind === "input") {
@@ -661,7 +663,7 @@ export class MCPAddWizardModel {
 		const nav = listKeyId(id);
 		if (this.view.kind === "async" && nav !== "escape") return true;
 		if (nav === "escape") {
-			if (this.step === "name") this.callbacks.onCancel();
+			if (this.step === "name") this.#cancelWizard();
 			else this.#goBack();
 		} else if (nav === "enter") this.#choose();
 		else if (nav === "up") this.#moveSelection(-1);
@@ -706,12 +708,12 @@ export class MCPAddWizardModel {
 		switch (act) {
 			case "cancel":
 				this.#oauthAbort?.abort("MCP OAuth flow cancelled by user");
-				this.callbacks.onCancel();
+				this.#cancelWizard();
 				return;
 			case "back":
 				if (this.#oauthAbort) this.#oauthAbort.abort("MCP OAuth flow cancelled by user");
 				else if (this.view.kind === "input") this.#cancelInput();
-				else if (this.step === "name") this.callbacks.onCancel();
+				else if (this.step === "name") this.#cancelWizard();
 				else this.#goBack();
 				break;
 			case "next":
@@ -736,7 +738,7 @@ export class MCPAddWizardModel {
 	}
 
 	#cancelInput(): void {
-		if (this.step === "name") this.callbacks.onCancel();
+		if (this.step === "name") this.#cancelWizard();
 		else this.#goBack();
 	}
 
@@ -885,6 +887,7 @@ export class MCPAddWizardModel {
 
 	#goBack(): void {
 		this.#attempt++;
+		this.#cancelHealthCheck();
 		this.#validationError = null;
 		const s = this.state;
 		const connection = s.transport === "stdio" ? "args" : "url";
@@ -940,7 +943,25 @@ export class MCPAddWizardModel {
 				this.selected = s.scope === "user" ? 0 : 1;
 				break;
 		}
+
 		this.#show();
+	}
+
+	#cancelHealthCheck(): void {
+		this.#stopHealthSpinner?.();
+		this.#stopHealthSpinner = null;
+	}
+
+	#cancelWizard(): void {
+		this.dispose();
+		this.callbacks.onCancel();
+	}
+
+	dispose(): void {
+		this.#attempt++;
+		this.#cancelHealthCheck();
+		this.#oauthAbort?.abort();
+		this.#oauthAbort = null;
 	}
 
 	// ─── Async steps ────────────────────────────────────────────────────────
@@ -1096,6 +1117,7 @@ export class MCPAddWizardModel {
 			back: "Stop waiting",
 		});
 		const abort = new AbortController();
+		const attempt = ++this.#attempt;
 		this.#oauthAbort = abort;
 		try {
 			const fallback = s.oauthResourceIsFallback || (!s.oauthResource && s.transport !== "stdio");
@@ -1117,12 +1139,14 @@ export class MCPAddWizardModel {
 				},
 			);
 			this.#oauthAbort = null;
+			if (attempt !== this.#attempt) return;
 			s.oauthCredentialId = result.credentialId;
 			if (result.clientId) s.oauthClientId = result.clientId;
 			s.oauthResource = result.resource ?? resource;
 			await this.#healthCheck();
 		} catch (error) {
 			this.#oauthAbort = null;
+			if (attempt !== this.#attempt) return;
 			const cancelled = error instanceof Error && error.name === "MCPOAuthCancelledError";
 			const display = displayText(error instanceof Error ? error.message : String(error));
 			let tip: string | undefined;
@@ -1139,6 +1163,8 @@ export class MCPAddWizardModel {
 	}
 
 	async #healthCheck(): Promise<void> {
+		const attempt = ++this.#attempt;
+		this.#cancelHealthCheck();
 		const signedIn: WizardStatus = { key: "signed-in", state: "ok", label: "Signed in" };
 		const checking = {
 			phase: PHASE_AUTH,
@@ -1157,27 +1183,39 @@ export class MCPAddWizardModel {
 			statuses: [signedIn, { key: "health", state: "busy", label: "Waiting for the server to answer…" }],
 		});
 		const stop = this.#clock.every(80, () => {
+			if (attempt !== this.#attempt) {
+				stop();
+				if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
+				return;
+			}
 			this.ticks++;
 			this.touch();
 		});
+		this.#stopHealthSpinner = stop;
 		let failure: unknown;
 		let failed = false;
-		const test = this.callbacks.onTestConnection;
-		if (test) {
-			try {
-				const { promise: timeout, reject } = Promise.withResolvers<never>();
-				const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
+		try {
+			const test = this.callbacks.onTestConnection;
+			if (test) {
 				try {
-					await Promise.race([test(this.#config(true, true)), timeout]);
-				} finally {
-					clearTimeout(timer);
+					const { promise: timeout, reject } = Promise.withResolvers<never>();
+					const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
+					timer.unref?.();
+					try {
+						await Promise.race([test(this.#config(true, true)), timeout]);
+					} finally {
+						clearTimeout(timer);
+					}
+				} catch (error) {
+					failed = true;
+					failure = error;
 				}
-			} catch (error) {
-				failed = true;
-				failure = error;
 			}
+		} finally {
+			stop();
+			if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
 		}
-		stop();
+		if (attempt !== this.#attempt) return;
 		this.#async(
 			failed
 				? {
@@ -1207,6 +1245,7 @@ export class MCPAddWizardModel {
 					},
 		);
 		await this.#clock.delay(failed ? 2000 : 1000);
+		if (attempt !== this.#attempt) return;
 		this.#toScope();
 	}
 

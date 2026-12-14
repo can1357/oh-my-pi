@@ -86,8 +86,6 @@ export interface KernelExecutorBaseOptions {
 	signal?: AbortSignal;
 	onStatus?: (event: JsStatusEvent) => void;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	/** Host collector shared by this cell's I/O and bridged writes. */
@@ -367,7 +365,7 @@ function createBridgeAbortShield(source: AbortSignal | undefined): BridgeAbortSh
 		}
 		if (event.op !== EVAL_TIMEOUT_RESUME_OP || pauseDepth === 0) return;
 		pauseDepth--;
-		if (shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
+		if (pauseDepth === 0 && shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
 	};
 	shield.dispose = (): void => {
 		removeAbortListener?.();
@@ -627,7 +625,6 @@ export async function executeWithKernelBase<
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
-					onReply: options.onReply,
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
 					touchLog: options.touchLog,

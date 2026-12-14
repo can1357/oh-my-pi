@@ -13,7 +13,7 @@ import { buildSessionTrace, TRACE_ETAG_VERSION, traceFingerprintForEtag } from "
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-trace-etag-");
+installStatsTestIsolation("pi-stats-trace-etag-");
 
 const T = 1_700_000_000_000;
 const PROJECT = "--tmp--proj--";

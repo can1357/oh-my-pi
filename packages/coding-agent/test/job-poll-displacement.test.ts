@@ -2,13 +2,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { displaceableBy } from "@oh-my-pi/pi-coding-agent/modes/utils/displaceable";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { isSettled } from "@oh-my-pi/pi-tui";
+import { isSettled, isUiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
@@ -143,6 +144,7 @@ function attachTerminal(fixture: Fixture) {
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
 		redescribe: () => {},
+		renew: () => {},
 	});
 	return {
 		term,
@@ -183,6 +185,20 @@ describe("wait and todo displacement", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
+	});
+
+	// The card's call is made outside its block's scope: removing the block (compaction, a session
+	// switch, a fork) must retire what the call's presenter built, or every tool call of the process
+	// stays subscribed to the theme.
+	it("retires a card's presenter-built nodes when its block leaves the transcript", async () => {
+		const card = await run(fixture, "gone", "mystery_tool", {}, { content: [{ type: "text", text: "output" }] });
+		renderTranscript(fixture.ctx);
+		const body = [card.call?.view()?.body].flat().filter(isUiNode);
+		expect(body.length).toBeGreaterThan(0);
+		expect(body.some(node => node.disposed)).toBe(false);
+
+		fixture.ctx.shell.transcript.remove(card.block);
+		expect(body.every(node => node.disposed)).toBe(true);
 	});
 
 	it("keeps an all-running poll displaceable until sealed", async () => {
@@ -228,7 +244,7 @@ describe("wait and todo displacement", () => {
 	});
 
 	it("keeps a waiting poll beside the usage row that landed below it when the next wait starts", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
+		cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 		const first = await run(fixture, "t1", "wait", {}, pollResult(["running", "running"]));
 		const message = assistantCalls([], 4242);
 		await fixture.controller.handleEvent({ type: "message_start", message });
@@ -465,18 +481,20 @@ describe("#12248 completed wait turn replay", () => {
 			toolResult("w2", "wait", pollResult(["running"])),
 		];
 		const { ctx, helpers } = replayContext({
-			settings: Settings.isolated({ "display.showTokenUsage": true }),
+			settings: Settings.isolated({ "display.usage.items": [...USAGE_ITEMS] }),
 		});
 		helpers.renderSessionContext({ messages } as SessionContext);
 
 		const rows = renderTranscript(ctx);
 		const polls = rows.flatMap((row, index) => (row.includes("waiting on") ? [index] : []));
 		expect(polls).toHaveLength(2);
+		// The turn footer also counts tokens; only the request rows carry the metrics.
+		const requestRows = rows.map(row => (row.includes("this turn") ? "" : row));
 		for (const [i, label] of ["4.2K", "2.1K"].entries()) {
-			const metrics = rows.findIndex(row => row.includes(label));
+			const metrics = requestRows.findIndex(row => row.includes(label));
 			expect(metrics).toBeGreaterThan(polls[i]!);
 			if (i === 0) expect(metrics).toBeLessThan(polls[1]!);
-			expect(rows.filter(row => row.includes(label))).toHaveLength(1);
+			expect(requestRows.filter(row => row.includes(label))).toHaveLength(1);
 		}
 	});
 });

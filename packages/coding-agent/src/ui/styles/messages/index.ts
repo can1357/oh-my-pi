@@ -3,6 +3,7 @@ import "./user";
 import "./divider";
 import "./assistant";
 import "./notice";
+import "./changelog";
 import "./frame";
 import "./summary";
 import "./diagnostics";

@@ -7,10 +7,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { SshProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/ssh-protocol";
+import { closeConnection, ensureConnection } from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { ptree, readLines, TempDir } from "@oh-my-pi/pi-utils";
 
 // Live integration against `ssh localhost`. Skips automatically where key-based
 // localhost SSH is unavailable (CI without sshd). Capability lookup is mocked
@@ -40,6 +42,44 @@ const remote = async (script: string) =>
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.flatMap(c => (c.type === "text" ? [c.text ?? ""] : [])).join("\n");
 }
+
+it.skipIf(!SSH_OK || process.platform === "win32")(
+	"closing a shared SSH master lets an attached command finish",
+	async () => {
+		await using dir = await TempDir.create("mux-");
+		const socket = dir.join("s");
+		const host = { name: `omp-mux-${process.pid}`, host: `omp-mux-${process.pid}` };
+		const exec = ptree.exec;
+		// Use real localhost SSH, but keep discovery and all master operations
+		// off the user's sockets and out of the localhost ownership cache
+		using _route = vi.spyOn(ptree, "exec").mockImplementation((cmd, opts) => {
+			if (cmd[0] !== "ssh" || !cmd.includes(host.host)) return exec(cmd, opts);
+			const args = cmd.slice(1).map(arg => (arg === host.host ? "localhost" : arg));
+			return exec(["ssh", "-S", args.includes("-G") ? "none" : socket, ...args], opts);
+		});
+		const mux = ["ssh", "-S", socket, "-o", "BatchMode=yes", "-o", "ProxyCommand=false"];
+		try {
+			await ensureConnection(host);
+			// ProxyCommand=false prevents a direct connection if the socket is gone
+			await using client = Bun.spawn([...mux, "localhost", "echo ready; cat"], {
+				stdin: "pipe",
+				stdout: "pipe",
+				timeout: 5000,
+			});
+			const lines = readLines(client.stdout);
+			const decoder = new TextDecoder();
+			expect(decoder.decode((await lines.next()).value)).toBe("ready");
+			await closeConnection(host.name);
+			expect((await Bun.$`${mux} -O check localhost`.quiet().nothrow()).exitCode).not.toBe(0);
+			client.stdin.write("after cleanup\n");
+			await client.stdin.end();
+			expect(decoder.decode((await lines.next()).value)).toBe("after cleanup");
+			expect(await client.exited).toBe(0);
+		} finally {
+			await Bun.$`${mux} -O exit localhost`.quiet().nothrow();
+		}
+	},
+);
 
 describe.skipIf(!SSH_OK)("ssh:// handler against a real localhost ssh", () => {
 	const handler = new SshProtocolHandler();

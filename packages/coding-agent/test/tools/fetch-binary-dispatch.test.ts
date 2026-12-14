@@ -211,16 +211,16 @@ describe("read URL binary dispatch", () => {
 		["utf-8", "utf8", "ARTICLE_TITLE"],
 		["utf-16le", "utf16le", "Северный чай"],
 		["windows-1252", "latin1", "Café résumé"],
-	] as const)("refetches binary-looking HTML and decodes it as %s", async (charset, encoding, title) => {
+	] as const)("negotiates gzip on the first request and decodes HTML as %s", async (charset, encoding, title) => {
 		const html = `<!doctype html><h1>${title}</h1>${"<p>Readable article paragraph.</p>".repeat(30)}`;
 		const compressed = Bun.gzipSync(Buffer.from(html, encoding));
-		const encodings: string[] = [];
+		let firstEncoding: string | undefined;
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			fetch(request) {
 				const encoding = request.headers.get("accept-encoding") ?? "";
-				encodings.push(encoding);
+				firstEncoding ??= encoding;
 				const headers = encoding.includes("gzip")
 					? { "content-type": `text/html; charset=${charset}`, "content-encoding": "gzip" }
 					: { "content-type": "text/html" };
@@ -229,8 +229,7 @@ describe("read URL binary dispatch", () => {
 		});
 		try {
 			const result = await read(`${server.url}article`);
-			expect(encodings[0]).toBe("identity");
-			expect(encodings[1]).toContain("gzip");
+			expect(firstEncoding).toBe("gzip, deflate, br, zstd");
 			expect(result.details?.method).not.toBe("binary");
 			expect(textOutput(result)).toContain(title);
 		} finally {

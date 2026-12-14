@@ -4,6 +4,7 @@
  */
 import type { JamoWidth } from "../../text/width";
 import type { EmojiSupport } from "../../theme/contract";
+import type { TerminalIdentity } from "../io";
 import { classifyMultiplexer, type Env, insideMultiplexer, isSsh } from "../mux/detect";
 
 /** Static facts about one emulator. */
@@ -169,6 +170,18 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 	return PROGRAM_IDS[program.toLowerCase()] ?? null;
 }
 
+/** Options of {@link detectTerminalId}. */
+export interface DetectTerminalIdOptions {
+	/** Terminal names of the attached tmux clients (see `mux/tmux.ts`). */
+	readonly tmuxClientNames?: readonly string[];
+	/**
+	 * `TERM_PROGRAM` names the emulator whose shell launched this one, not the
+	 * one that owns the PTY (a Tern pane that left the TSP `hello` unanswered):
+	 * like an unrecognized name, it leaves the other emulator markers untrusted.
+	 */
+	readonly inheritedProgram?: boolean;
+}
+
 /**
  * Detect the emulator from `env`. Kitty and Alacritty set no `TERM_PROGRAM` of
  * their own, so one started from another emulator's shell still carries that
@@ -182,10 +195,10 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
  * the attached tmux client (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and
  * finally the `COLORTERM` true-color fallback.
  */
-export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = []): TerminalId {
+export function detectTerminalId(env: Env, options: DetectTerminalIdOptions = {}): TerminalId {
 	if (env.KITTY_WINDOW_ID && env.TERM === "xterm-kitty") return "kitty";
 	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
-	const program = terminalIdFromProgram(env.TERM_PROGRAM);
+	const program = options.inheritedProgram ? null : terminalIdFromProgram(env.TERM_PROGRAM);
 	if (program) return program;
 	if (!env.TERM_PROGRAM || classifyMultiplexer(env) !== null) {
 		if (env.KITTY_WINDOW_ID) return "kitty";
@@ -198,7 +211,7 @@ export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = 
 	if (isWindowsTerminal(env)) return "windowsTerminal";
 	// iTerm2 forwards LC_TERMINAL over SSH; inside a multiplexer its OSC 1337 has no passthrough.
 	if (env.LC_TERMINAL?.toLowerCase() === "iterm2" && !insideMultiplexer(env)) return "iterm2";
-	for (const name of tmuxClientNames) {
+	for (const name of options.tmuxClientNames ?? []) {
 		const id = terminalIdFromProgram(name);
 		if (id) return id;
 	}
@@ -256,4 +269,15 @@ export function emojiSupportFor(id: TerminalId, env: Env): EmojiSupport {
 /** Tern names itself in `TERM_PROGRAM`; a multiplexer started in a Tern pane may leave it behind. */
 export function isTernPane(env: Env): boolean {
 	return env.TERM_PROGRAM?.toLowerCase() === "tern";
+}
+
+/**
+ * Whether replayed history may carry OSC 133 prompt marks again. VS Code keeps the commands of
+ * marks that a scrollback clear erased, so each replay would add another set to its prompt list.
+ * VS Code is excluded even with a tmux session marker, since `TMUX` can be inherited from the shell
+ * that started VS Code while no tmux sits between omp and VS Code. SSH is excluded too, because
+ * the terminal at the other end is unknown when SSH does not forward its markers.
+ */
+export function replaysPromptMarks(identity: Pick<TerminalIdentity, "id" | "ssh">): boolean {
+	return identity.id !== "vscode" && !identity.ssh;
 }

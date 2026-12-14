@@ -5,6 +5,7 @@
 import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 
@@ -192,6 +193,12 @@ export const cfgHindsightRetainOverlapTurns = register({
 });
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
+
+export const cfgHindsightConversationTags = register({
+	id: "hindsight.conversationTags",
+	type: "array",
+	default: HINDSIGHT_CONVERSATION_TAGS_DEFAULT,
+});
 
 /**
  * Append mode: metadata key to source, where a source is `env:<NAME>`, `repository` (the

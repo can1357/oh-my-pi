@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { jsx } from "@oh-my-pi/pi-tui";
+import { isUiNode, jsx } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import { printRows } from "../../../src/ui/print-rows";
@@ -19,6 +19,19 @@ export const flowHooks: FlowHooks = flow =>
 
 for (const id of ["mystery_tool", "custom", "extension-framed-merged", "bash-builtin-renderer-off"])
 	flowSuite(id, flowHooks);
+
+// A call is made outside its block's scope: left undisposed, the nodes its presenter built keep their
+// paint caches subscribed to the theme for the life of the process, and the call with them.
+test("disposing a call retires the nodes its presenter built", () => {
+	const call = new ToolCall({ id: "gone", name: "unregistered-tool", args: {} });
+	call.updateResult({ content: [{ type: "text", text: "output" }] }, false);
+	const body = [call.view()?.body].flat().filter(isUiNode);
+	expect(body.length).toBeGreaterThan(0);
+	expect(body.some(node => node.disposed)).toBe(false);
+
+	call.dispose();
+	expect(body.every(node => node.disposed)).toBe(true);
+});
 
 test("tool args and result previews mask provider tokens before formatting or truncation", async () => {
 	const obfuscator = new SecretObfuscator([], "K".repeat(43));

@@ -41,7 +41,7 @@ test.each([
 
 test("SDK preserves the notes pair in an explicit runtime tool set and stores notes on the branch", async () => {
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network disabled in registration test"));
-	await using kit = new LeanSessionKit("@omp-context-tools-sdk-");
+	await using kit = new LeanSessionKit("omp-context-tools-sdk-");
 	const sessionManager = SessionManager.inMemory(kit.dir.path());
 	const session = await kit.start({
 		sessionManager,

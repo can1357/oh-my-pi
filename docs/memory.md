@@ -163,6 +163,17 @@ The primary session recalls on its first model turn (`hindsight.autoRecall: true
 | `hindsight.retainExcludePatterns` | `[]`           | Append mode: a list of JavaScript regular-expression sources, each compiled with flags `gm`; every match is cut from each message and action turn before it is stored or sent, and a message with nothing left is left out. An entry that does not compile is logged and ignored                                          |
 | `hindsight.recallReferenceKeys`   | `[]`           | A list of metadata keys; when set, the recall asks for every source fact and shows after each memory the values of these keys from its own metadata, or from its source facts' metadata                                                                                                                                   |
 
+Set `hindsight.conversationTags` in `config.yml` to add tags to conversation transcripts retained automatically or by `/memory enqueue`. The list defaults to empty. These tags are combined with any project tags, with duplicates removed.
+
+```yaml
+hindsight:
+   conversationTags:
+      - source:chat
+      - harness:omp
+```
+
+This setting does not affect explicit `retain` or `learn` writes or change recall filters. Changing it does not bulk-update previously retained transcripts.
+
 Tool-initiated `retain` and `learn` writes go through a durable outbox: each memory is written to a private file under `<agentDir>/hindsight-outbox/` (without the bearer token, with recognizable secrets redacted) before the tool reports it queued, and the file is deleted once the server accepts it. Failed deliveries stay on disk and retry with exponential backoff; the next primary session for the same API URL and bank delivers what earlier processes left. Each memory's id doubles as its server `document_id`, so a resend replaces instead of duplicating. Requests the server refuses (HTTP 400, 413, 422), malformed files, and events undelivered for 7 days move to `hindsight-outbox/quarantine/` with a warning and are deleted 30 days later. A 2xx response means server acceptance, not completed extraction. Automatic transcript retention does not use the outbox.
 
 Recall is injected as background context, not instructions, and recalled memory is also available as extra context during compaction. The first-turn recall is stored in the session file, so resuming, switching to, or forking the session sends it unchanged instead of recalling again; a context reset, a different bank or tag filter, or a branch that edits the first prompt recalls afresh. If the first-turn recall fails or times out, the session continues without it and later prompts do not retry, so the system prompt stays the same; a resumed session recalls afresh. Hindsight memories cannot be looked up by id, so changes to them since the recall are not reported. Mental models are still reloaded when a new process starts. Selecting Hindsight exposes `recall`, `retain`, and `reflect`; `memory_edit` is not available because upstream Hindsight memories are not edited through this backend.

@@ -42,6 +42,7 @@ export const KITTY: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: { w: 8, h: 16 },
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,

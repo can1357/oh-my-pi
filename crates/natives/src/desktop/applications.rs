@@ -60,18 +60,22 @@ pub struct ApplicationOpenOptions {
 #[napi(object)]
 #[derive(Clone, Debug)]
 pub struct OpenedApplication {
-	pub id:      String,
-	pub name:    String,
-	pub path:    String,
-	pub running: bool,
-	pub pid:     Option<u32>,
-	pub window:  Option<DesktopWindow>,
+	pub id:          String,
+	pub name:        String,
+	pub path:        String,
+	pub running:     bool,
+	pub pid:         Option<u32>,
+	pub window:      Option<DesktopWindow>,
+	/// On macOS, the application that was in front when an open without
+	/// `activate` or `reveal` started, when the opened application is in
+	/// front instead once the open returns; absent otherwise.
+	pub in_front_of: Option<Application>,
 }
 
 impl OpenedApplication {
 	pub(crate) fn new(application: Application, window: Option<DesktopWindow>) -> Self {
 		let Application { id, name, path, running, pid } = application;
-		Self { id, name, path, running, pid, window }
+		Self { id, name, path, running, pid, window, in_front_of: None }
 	}
 }
 
@@ -300,7 +304,9 @@ pub(crate) fn open(input: &str, options: ApplicationOpenOptions) -> CoreResult<O
 		let app = application(&apps, input)?;
 		let activate = options.activate.unwrap_or(false);
 		#[cfg(target_os = "macos")]
-		return platform::open(app, activate);
+		return platform::noting_front(!activate, platform::front_application, || {
+			platform::open(app, activate)
+		});
 		#[cfg(not(target_os = "macos"))]
 		return platform::open(app, activate)
 			.map(|application| OpenedApplication::new(application, None));
@@ -355,12 +361,10 @@ fn open_document(
 			.as_deref()
 			.map(|app| application(apps, app))
 			.transpose()?;
-		platform::open_document(
-			input,
-			app,
-			options.reveal.unwrap_or(false),
-			options.activate.unwrap_or(false),
-		)
+		let (reveal, activate) = (options.reveal.unwrap_or(false), options.activate.unwrap_or(false));
+		platform::noting_front(!reveal && !activate, platform::front_application, || {
+			platform::open_document(input, app, reveal, activate)
+		})
 	}
 	#[cfg(not(target_os = "macos"))]
 	{

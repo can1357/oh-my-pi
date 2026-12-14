@@ -11,7 +11,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 describe("inline tool descriptors across model switches", () => {
 	const gemini = getBundledModel("google", "gemini-3-pro-preview");
 	const glm = getBundledModel("opencode-go", "glm-5.3-flash");
-	const kit = new LeanSessionKit("@pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
+	const kit = new LeanSessionKit("pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
 	afterAll(() => kit[Symbol.asyncDispose]());
 	const start = (settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) =>
 		kit.start({ settings, model: gemini, toolNames: ["read"], ...options });
@@ -119,5 +119,27 @@ describe("inline tool descriptors across model switches", () => {
 			[gemini.id, true],
 			[glm.id, false],
 		]);
+	});
+
+	it.each<[string, Partial<CreateAgentSessionOptions>, boolean]>([
+		["custom systemPromptTemplate omitting toolInventory", { systemPromptTemplate: "Minimal system prompt." }, false],
+		[
+			"custom systemPromptTemplate rendering toolInventory",
+			{ systemPromptTemplate: "Minimal prompt.\n{{toolInventory}}" },
+			true,
+		],
+		["customSystemPrompt (SYSTEM.md)", { customSystemPrompt: "Custom SYSTEM.md prompt." }, false],
+		["systemPrompt callback replacing block 0", { systemPrompt: () => ["Replaced without catalog."] }, false],
+		[
+			"systemPrompt callback editing block 0 while keeping toolInventory",
+			{ systemPrompt: blocks => [blocks[0]!.replace("Workstation", "Host"), ...blocks.slice(1)] },
+			true,
+		],
+	])("gates wire description pruning on rendered inventory for %s", async (_label, extra, expectedPruned) => {
+		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto" }), extra);
+		const view = await providerView(session);
+		expect(view.catalog).toBe(expectedPruned);
+		expect(view.readDescription === "").toBe(expectedPruned);
+		expect(session.agent.pruneToolDescriptions).toBe(expectedPruned);
 	});
 });

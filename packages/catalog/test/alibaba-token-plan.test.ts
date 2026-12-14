@@ -14,14 +14,19 @@ const CHAT_LIMITS = [
 	["qwen3.6-plus", 1_000_000, 65_536],
 	["qwen3.8-max", 1_000_000, 131_072],
 	["qwen3.8-flash", 1_000_000, 131_072],
+	["qwen4-max", 1_000_000, 262_144],
 	["qwen4-max-preview", 1_000_000, 393_216],
 	["qwen4.0-max-preview", 1_000_000, 393_216],
 	["deepseek-v4-flash", 1_000_000, 384_000],
 	["deepseek-v4-flash-0731", 1_000_000, 384_000],
+	["deepseek-v4.1-flash", 1_000_000, 393_216],
+	["deepseek-v4.1-flash-1017", 1_000_000, 393_216],
 	["deepseek-v4-pro-0813", 1_000_000, 384_000],
 	["deepseek-v3.2", 131_072, 65_536],
 	["glm-5.1", 202_752, 128_000],
 	["glm-5", 202_752, 16_384],
+	["glm-5.3", 1_048_576, 131_072],
+	["glm-5.4", 1_048_576, 131_072],
 	["kimi-k2.7-code", 262_144, 262_144],
 	["kimi-k2.6", 262_144, 262_144],
 	["kimi-k2.5", 262_144, 98_304],
@@ -36,6 +41,9 @@ const QWEN_THINKING = {
 	whenThinking: { thinkingFormat: "openai", extraBody: { enable_thinking: true } },
 };
 const QWEN_EFFORTS = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.XHigh], defaultLevel: Effort.XHigh };
+
+// Qwen4 Max documents low/high/xhigh with a `high` default.
+const QWEN4_EFFORTS = { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.XHigh], defaultLevel: Effort.High };
 
 const discover = (data: readonly unknown[], apiKey = serializeAlibabaTokenPlanCredential("sk-sp-test", "")) => {
 	const stub = listFetch(data);
@@ -94,6 +102,7 @@ describe("QwenCloud Token Plan provider", () => {
 		for (const id of ["qwen4-max-preview", "qwen4.0-max-preview"]) {
 			expect(buildModel(models.get(id)!)).toMatchObject({ ...built, thinking: QWEN_EFFORTS });
 		}
+		expect(buildModel(models.get("qwen4-max")!)).toMatchObject({ ...built, thinking: QWEN4_EFFORTS });
 		expect(run.options.dynamicModelsAuthoritative).toBe(true);
 	});
 

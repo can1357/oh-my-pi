@@ -229,7 +229,7 @@ describe("YieldTool", () => {
 			[{ data: { ok: true }, error: "boom" }, "yield cannot contain both data and error"],
 			[{ error: { message: "boom" } }, "error must be a string"],
 			[{ type: ["notes"] }, 'Section "notes" carries no `data`'],
-			[{ type: "summary", data: null, error: null }, "none were submitted"],
+			[{ type: "summary", data: null, error: null }, "and there are none"],
 		])("rejects %j", async (args, message) => {
 			await expect(makeTool().execute("call-invalid", args as never)).rejects.toThrow(message);
 		});
@@ -287,6 +287,30 @@ describe("YieldTool", () => {
 			expect(result.details).toEqual({ data: { n: 4 }, status: "success", error: undefined });
 		});
 
+		it("pinpoints a trailing brace in JSON-string data and asks for the object itself", async () => {
+			const tool = makeTool({ type: "object", properties: { answer: { type: "string" } }, required: ["answer"] });
+			const json = JSON.stringify({ answer: 'a quote " and a brace } before a trailing \\' });
+			const submission = tool.execute("call-malformed-data", { data: `${json}}` });
+			await expect(submission).rejects.toThrow(/`data` is a string of malformed JSON/);
+			await expect(submission).rejects.toThrow(
+				new RegExp(`complete after ${json.length} characters, but more follow.*"}"`),
+			);
+			await expect(submission).rejects.toThrow(/Send `data` as the object itself/);
+		});
+
+		it("does not prescribe an array when malformed JSON-string data could match an object branch", async () => {
+			const tool = makeTool({
+				anyOf: [
+					{ type: "array", items: { type: "number" } },
+					{ type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+				],
+			});
+			const submission = tool.execute("call-malformed-union-data", { data: '{"n":4}}' });
+			await expect(submission).rejects.toThrow(/Send `data` as the object or array itself, not a JSON string/);
+			const corrected = await tool.execute("call-corrected-union-data", { data: { n: 4 } });
+			expect(corrected.details).toMatchObject({ status: "success", data: { n: 4 } });
+		});
+
 		it("arg validation serializes object payloads for string-typed output fields", () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			expect(
@@ -326,7 +350,7 @@ describe("YieldTool", () => {
 		it("rejects a data-less terminal type with no submitted sections, then aborts instead of retrying forever", async () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			await expect(tool.execute("call-empty-finalize", { type: "result" } as never)).rejects.toThrow(
-				/only finalizes previously submitted sections, and none were submitted/,
+				/only finalizes sections submitted since the last complete result \(if any\), and there are none/,
 			);
 			for (let attempt = 0; attempt < 2; attempt++) {
 				await expect(tool.execute("call-empty-retry", { type: "result" } as never)).rejects.toThrow(
@@ -352,6 +376,17 @@ describe("YieldTool", () => {
 			expect(abortResult.details).toMatchObject({ status: "aborted", data: undefined });
 			expect(String(abortResult.details?.error)).toContain("retrying forever");
 			expect(abortResult.content).toEqual([{ type: "text", text: expect.stringContaining("Task aborted") }]);
+		});
+
+		it("rejects a data-less finalize when a complete result came after the only sections", async () => {
+			const tool = makeTool(FINDINGS_SCHEMA);
+			await tool.execute("call-section", { type: ["findings"], data: "one finding" });
+			await tool.execute("call-complete", { data: { findings: ["complete"] } });
+			// S0 was submitted, but before the complete result that replaced it.
+			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow("there are none");
+			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
+			const finalize = await tool.execute("call-finalize-later", { type: "result" });
+			expect(finalize.details?.status).toBe("success");
 		});
 
 		it.each(["result", ["result"]])("accepts a data-less finalize %j after incremental sections", async type => {
@@ -408,9 +443,9 @@ describe("YieldTool", () => {
 		it("validates per-label sub-schemas with retry feedback and resets the budget after a valid section (#3870)", async () => {
 			const tool = makeTool(REVIEW_SCHEMA);
 			const finding = { title: "bug", body: "details" };
-			await expect(tool.execute("call-bad-1", { type: ["findings"], data: "just text" } as never)).rejects.toThrow(
-				/Section "findings" does not match schema.*2 retry attempt\(s\) remain/,
-			);
+			const prose = tool.execute("call-bad-1", { type: ["findings"], data: "just text" } as never);
+			await expect(prose).rejects.toThrow(/Section "findings" does not match schema.*2 retry attempt\(s\) remain/);
+			await expect(prose).rejects.not.toThrow(/JSON string/);
 			await expect(
 				tool.execute("call-bad-2", { type: ["findings"], data: JSON.stringify({ findings: [finding] }) } as never),
 			).rejects.toThrow(/1 retry attempt\(s\) remain/);
@@ -566,6 +601,19 @@ describe("YieldTool", () => {
 				/Section "findings" does not match schema: review\/summary: must be at most 3 characters/,
 			);
 			await expect(invalid).rejects.toThrow(/`data`.*decoded value.*not a JSON string/);
+		});
+
+		it("reports malformed JSON-string sections without treating an invalid prefix as a complete array", async () => {
+			const tool = makeTool({
+				type: "object",
+				properties: { rows: { type: "array", items: { type: "array", items: { type: "number" } } } },
+			});
+			const submission = tool.execute("call-malformed-section", { type: ["rows"], data: " [1,]]" });
+			await expect(submission).rejects.toThrow(
+				/Section "rows" does not match schema.*`data` is a string of malformed JSON: JSON Parse error/,
+			);
+			await expect(submission).rejects.toThrow(/Send `data` as the array itself/);
+			await expect(submission).rejects.not.toThrow(/but more follow/);
 		});
 
 		it("keeps a string section's own violations when its text happens to parse as JSON", async () => {
@@ -824,7 +872,7 @@ describe("YieldTool", () => {
 			// Valid submissions did not consume the budget.
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				"Output does not match schema",
+				/Output does not match schema.*constraint is dropped/s,
 			);
 			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
 			expect(override.details).toEqual({
@@ -837,6 +885,28 @@ describe("YieldTool", () => {
 			await expect(tool.execute("call-missing", {} as never)).rejects.toThrow(
 				"yield must contain either `data` or `error`",
 			);
+		});
+
+		it("tells a strict run that a terminal yield past its schema retries fails the run, with no replacement offered", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			await expectRetryLadder(
+				() => tool.execute("call-short", { data: { token: "ab" } }),
+				/run is set to fail with a schema violation/,
+			);
+			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
+			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/run fails with a schema violation/);
+			expect(text).not.toMatch(/replace/);
+		});
+
+		it("offers a strict incremental section a replacement while the run continues", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			const section = () => tool.execute("call-section", { type: ["token"], data: "ab" });
+			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
+			const recorded = await section();
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/later `yield` replaces it/);
 		});
 
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {

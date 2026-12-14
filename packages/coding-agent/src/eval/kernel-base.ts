@@ -84,6 +84,10 @@ export interface Frame {
 	data?: string;
 	text?: string;
 	view?: EvalView;
+	/** A view's print statement. */
+	site?: string;
+	/** A view of a short one-line structure. */
+	small?: boolean;
 	image?: Record<string, unknown>;
 	event?: EvalStatusEvent;
 	value?: unknown;
@@ -607,7 +611,13 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			case "view": {
 				// The view's text already arrived through stdout; only the pretty view travels here.
 				if (typeof frame.text === "string" && isRecord(frame.view) && pending.options?.onDisplay) {
-					await pending.options.onDisplay({ type: "view", text: frame.text, view: frame.view });
+					await pending.options.onDisplay({
+						type: "view",
+						text: frame.text,
+						view: frame.view,
+						...(typeof frame.site === "string" ? { site: frame.site } : {}),
+						...(frame.small === true ? { small: true } : {}),
+					});
 				}
 				return;
 			}

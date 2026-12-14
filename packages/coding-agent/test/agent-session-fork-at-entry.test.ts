@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession, SessionBusyError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
@@ -101,6 +102,22 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
 	});
 
+	it("forks at a notice row, keeping the conversation through it", async () => {
+		const { session, forkAt } = await createSeededSession();
+		const manager = session.sessionManager;
+		manager.branch(forkAt);
+		const notice = manager.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true);
+		manager.appendMessage({ role: "user", content: "after notice", timestamp: Date.now() });
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		const sourceFile = session.sessionFile;
+
+		expect(await session.fork(notice)).toBe(true);
+
+		expect(session.sessionFile).not.toBe(sourceFile);
+		expect(session.sessionManager.getBranch().findLast(isTranscriptEntry)?.id).toBe(notice);
+		expect(session.messages.at(-1)).toMatchObject({ role: "custom", customType: "async-result" });
+	});
+
 	it("leaves the session file and live messages untouched when session_before_branch vetoes", async () => {
 		const emit = vi.fn(async (event: { type: string }) =>
 			event.type === "session_before_branch" ? { cancel: true } : undefined,
@@ -180,6 +197,38 @@ describe("AgentSession.fork(entryId)", () => {
 		},
 	);
 
+	it.each(["original answer", "unanswered"])(
+		"keeps the active %s when the batch has a later sibling answer",
+		async state => {
+			const { session } = await createSeededSession();
+			const manager = session.sessionManager;
+			const batch = manager.appendMessage({
+				...assistantMsg("asking"),
+				content: [{ type: "toolCall", id: "question", name: "ask", arguments: {} }],
+				stopReason: "toolUse",
+			});
+			const answer = (text: string) =>
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: "question",
+					toolName: "ask",
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			const original = answer("original answer");
+			manager.branch(batch);
+			const abandoned = answer("abandoned answer");
+			manager.branch(state === "unanswered" ? batch : original);
+
+			expect(await session.fork(batch)).toBe(true);
+
+			expect(manager.getEntry(abandoned)).toBeUndefined();
+			if (state === "unanswered") expect(manager.getEntry(original)).toBeUndefined();
+			else expect(manager.getEntry(original)).toBeDefined();
+		},
+	);
+
 	it.each([
 		["the assistant tool-call message", "batch"],
 		["a mid-batch tool result", "firstResult"],
@@ -206,7 +255,8 @@ describe("AgentSession.fork(entryId)", () => {
 			}),
 			firstResult: manager.appendMessage(toolResult("call-a")),
 		};
-		// A label between results is a non-message entry the cut steps over.
+		// A label and an excluded display row between results are stepped over.
+		manager.appendCustomMessageEntry("progress", "Still reading", true, undefined, "agent", undefined, true);
 		manager.appendLabelChange(ids.firstResult, "checked");
 		const lastResult = manager.appendMessage(toolResult("call-b"));
 		manager.appendMessage({ role: "user", content: "after the batch", timestamp: Date.now() });
@@ -218,5 +268,69 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(kept.at(-1)?.id).toBe(lastResult);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
+	});
+
+	it.each(["before", "after"])("keeps batch results across an in-context custom notice when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendCustomMessageEntry("context", "New instructions", false);
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		const second = result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(second);
+	});
+
+	it.each(["before", "after"])("does not join results across a reset boundary when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendResetBoundary();
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(cut);
 	});
 });

@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
-import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
+import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
@@ -13,17 +14,52 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
+import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
+import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
+import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
 	fs,
 	parseEntries: text => {
-		const entries = parseSessionEntries(text).filter(
-			entry => entry.type === "message" || entry.type === "model_change",
-		);
-		for (const entry of entries) {
-			if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+		const entries: AgentTranscriptEntry[] = [];
+		for (const entry of parseSessionEntries(text)) {
+			if (entry.type === "message") {
+				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+				entries.push(entry);
+			} else if (
+				entry.type === "compaction" ||
+				entry.type === "model_change" ||
+				(entry.type === "custom" && jobResultOf(entry))
+			) {
+				entries.push(entry);
+			} else if (
+				entry.type === "custom_message" &&
+				entry.display !== false &&
+				(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
+			) {
+				const message = customMessageEntryMessage(entry);
+				if (message) {
+					const { id, parentId, timestamp } = entry;
+					entries.push({ type: "message", id, parentId, timestamp, message });
+				}
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === SHAKE_DELTA_TYPE &&
+				isRecord(entry.data) &&
+				isIdleCompactionMarkerInfo(entry.data.marker)
+			) {
+				entries.push({
+					type: "message",
+					id: entry.id,
+					parentId: entry.parentId,
+					timestamp: entry.timestamp,
+					message: createCompactionMarker(entry.data.marker, entry.timestamp),
+				});
+			}
 		}
 		return entries;
 	},

@@ -23,6 +23,7 @@ import { AssistantMessageBlock } from "../../transcript/messages/assistant-messa
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { jobFrameResult, type JobResultData } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
@@ -33,6 +34,8 @@ interface Expandable {
 /** One turn's blocks (`messages`: the prompt, or the reply then its tool results). */
 function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
+	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
+	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
@@ -71,13 +74,19 @@ function TurnBlocks(props: {
 		const call = new ToolCall({ id: part.id, name: part.name, args: part.arguments });
 		call.setArgsComplete();
 		call.setExpanded(expanded);
-		if (result) {
+		const frame = props.jobResults?.get(part.id)?.result;
+		if (frame) {
+			const settled = jobFrameResult(frame);
+			call.updateResult(settled.result, settled.partial);
+			call.seal();
+		} else if (result) {
 			call.updateResult({ content: result.content, details: result.details, isError: result.isError }, false);
 			call.seal();
 		}
 		props.onExpandable(call);
 		blocks.push(<ToolBlock call={call} />);
-		for (const change of result ? fileChangeCalls(part.id, part.name, result.details) : []) {
+		const changes = result ? fileChangeCalls(part.id, part.name, frame?.details ?? result.details) : [];
+		for (const change of changes) {
 			const card = fileChangeToolCall(change);
 			card.setExpanded(expanded);
 			props.onExpandable(card);
@@ -94,12 +103,19 @@ export class TurnViews {
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
+	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
+
+	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
+	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+		this.#jobResults = jobResults;
+	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
 	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
 		return this.nodes(key, () => (
 			<TurnBlocks
 				messages={messages}
+				jobResults={this.#jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
 			/>

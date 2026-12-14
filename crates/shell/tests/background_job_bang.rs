@@ -86,16 +86,18 @@ wait "$p" && [ "$p" -ge 1073741824 ] && printf 'in-process\n'"#,
 /// an executable only overrides the extra when the command is backgrounded.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_path_preference_falls_back_to_the_extra() {
+	// A child `sh` writes each file the script runs, for the reason
+	// `omp_shell::testkit::program` gives.
 	assert_shell_outputs(&[(
 		r#"dir=$(/usr/bin/mktemp -d) || exit
 trap 'rm -rf "$dir"' EXIT
 PATH="$dir" yes --version >/dev/null & absent=$!
 wait "$absent"; a=$?
-: > "$dir/yes"
+/bin/sh -c ': > "$1"' sh "$dir/yes"
 PATH="$dir" yes --version >/dev/null & nonexec=$!
 wait "$nonexec"; n=$?
-printf '#!/bin/sh\nexit 19\n' > "$dir/yes"
-printf '#!/bin/sh\nexit 21\n' > "$dir/timeout"
+/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/yes" '#!/bin/sh' 'exit 19'
+/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/timeout" '#!/bin/sh' 'exit 21'
 /bin/chmod +x "$dir/yes" "$dir/timeout"
 PATH="$dir" yes --version >/dev/null; fg=$?
 PATH="$dir" yes --version >/dev/null & external=$!
