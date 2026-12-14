@@ -1,14 +1,33 @@
+import { authPolicyFor, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
-import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
+import { registrationHookFor } from "../registry/hooks/registration";
+import type {
+	AuthCredential,
+	OAuthCredential,
+	SessionPinOptions,
+	SessionPinTarget,
+	SessionRestrictionLease,
+	SessionsApi,
+} from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
-import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
+import { registrationIdentityHash, resolveCredentialIdentityKey } from "./sqlite-credential-store";
 
 /** Prefix for persisted session-to-credential affinity. */
 export const SESSION_STICKY_CACHE_PREFIX = "session:sticky:";
+/** Durable registration bindings are not cache preferences and must not expire. */
+export const SESSION_BINDING_CACHE_PREFIX = "session:binding:";
+const SESSION_BINDING_EXPIRES_AT_SEC = Number.MAX_SAFE_INTEGER;
+
+/** Mandatory registration binding persistence failed; this is not an OAuth failure. */
+export class RegistrationBindingStorageError extends Error {
+	constructor(cause: unknown) {
+		super("Could not persist or read the session registration binding", { cause });
+	}
+}
 /** Persisted sticky rows live this long past their last use. */
 const SESSION_STICKY_TTL_SEC = 30 * 24 * 60 * 60;
 /**
@@ -36,6 +55,8 @@ export type SessionCredential = {
 	type: AuthCredential["type"];
 	index: number;
 	credentialId?: number;
+	/** Stable registration identity, including across deletion and reconnect. */
+	registrationIdentity?: string;
 	lastUsedAtMs?: number;
 	/** Set only by the public user-facing pin API; automatic warm affinity leaves it absent. */
 	explicit?: true;
@@ -63,17 +84,20 @@ export class SessionAffinity implements SessionsApi {
 	#pool: CredentialPool;
 	#overrides: KeyOverrides;
 	#restrictions: SessionRestrictions;
+	#agentDir: string | undefined;
 
 	constructor(
 		store: AuthCredentialStore,
 		pool: CredentialPool,
 		overrides: KeyOverrides,
 		restrictions: SessionRestrictions,
+		agentDir?: string,
 	) {
 		this.#store = store;
 		this.#pool = pool;
 		this.#overrides = overrides;
 		this.#restrictions = restrictions;
+		this.#agentDir = agentDir;
 	}
 
 	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
@@ -94,7 +118,11 @@ export class SessionAffinity implements SessionsApi {
 
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
-		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
+		return (
+			authPolicyFor(provider)?.noKeyFallback === true ||
+			registrationHookFor(provider, this.#agentDir) !== undefined ||
+			(sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true)
+		);
 	}
 
 	/**
@@ -102,11 +130,128 @@ export class SessionAffinity implements SessionsApi {
 	 * session, otherwise only an OAuth credential whose identity key is allowed.
 	 */
 	allows(provider: string, sessionId: string | undefined, credential: AuthCredential): boolean {
+		const registration = registrationHookFor(provider, this.#agentDir);
+		if (registration) {
+			if (credential.type !== "oauth") return false;
+			const pin = sessionId === undefined ? undefined : this.#lookup(provider, sessionId);
+			if (pin) {
+				if (
+					pin.index < 0 ||
+					pin.registrationIdentity === undefined ||
+					!this.#matchesRegistration(provider, credential, pin.registrationIdentity)
+				) {
+					return false;
+				}
+			} else if (!registration.matchesSelected(credential)) {
+				return false;
+			}
+		}
 		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
 		if (allowed === undefined) return true;
 		if (credential.type !== "oauth") return false;
 		const identityKey = resolveCredentialIdentityKey(provider, credential);
 		return identityKey !== null && allowed.has(identityKey);
+	}
+
+	#readRegistrationBinding(provider: string, sessionId: string): SessionCredential | undefined {
+		const live = this.#sessionLastCredential.get(provider)?.get(sessionId);
+		if (live) return live;
+		const raw =
+			this.#bindingRead(`${SESSION_BINDING_CACHE_PREFIX}${provider}:${sessionId}`) ??
+			this.#bindingRead(`${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`);
+		if (!raw) return undefined;
+		try {
+			return JSON.parse(raw) as SessionCredential;
+		} catch (error) {
+			throw new RegistrationBindingStorageError(error);
+		}
+	}
+
+	registrationHash(provider: string, sessionId: string): string | undefined {
+		if (!registrationHookFor(provider, this.#agentDir)) return undefined;
+		// Broker-only and custom stores without strict cache support cannot
+		// hold a binding for a provider absent from their credential pool.
+		if (!this.#store.getCacheStrict && !this.#pool.credentials(provider).length) return undefined;
+		const binding = this.#readRegistrationBinding(provider, sessionId);
+		if (!binding) return undefined;
+		const identity = binding.registrationIdentity;
+		if (!identity) throw new RegistrationBindingStorageError("Missing registration identity");
+		const hash = identity.startsWith("hash:") ? identity.slice(5) : registrationIdentityHash(provider, identity);
+		if (!hash) throw new RegistrationBindingStorageError("Invalid registration identity");
+		return hash;
+	}
+
+	/** Check a destination registration without changing any session binding. */
+	allowsProspective(
+		provider: string,
+		sessionId: string | undefined,
+		credential: AuthCredential,
+		hash?: string,
+		allowedIdentityKeys?: readonly string[],
+	): boolean {
+		const registration = registrationHookFor(provider, this.#agentDir);
+		if (!registration) return this.allows(provider, sessionId, credential);
+		if (credential.type !== "oauth") return false;
+		const pin = sessionId === undefined ? undefined : this.#readRegistrationBinding(provider, sessionId);
+		if (pin) {
+			if (!pin.registrationIdentity || (hash !== undefined && !this.#bindingMatchesHash(provider, pin, hash))) {
+				return false;
+			}
+			if (!this.#matchesRegistration(provider, credential, pin.registrationIdentity)) return false;
+		} else if (hash !== undefined) {
+			if (registrationIdentityHash(provider, credential) !== hash) return false;
+		} else if (!registration.matchesSelected(credential)) {
+			return false;
+		}
+		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
+		if (allowed === undefined && allowedIdentityKeys === undefined) return true;
+		const identityKey = resolveCredentialIdentityKey(provider, credential);
+		return (
+			identityKey !== null &&
+			(allowed === undefined || allowed.has(identityKey)) &&
+			(allowedIdentityKeys === undefined || allowedIdentityKeys.includes(identityKey))
+		);
+	}
+
+	#matchesRegistration(provider: string, credential: AuthCredential, identity: string): boolean {
+		return identity.startsWith("hash:")
+			? registrationIdentityHash(provider, credential) === identity.slice(5)
+			: resolveCredentialIdentityKey(provider, credential) === identity;
+	}
+
+	#bindingMatchesHash(provider: string, binding: SessionCredential, hash: string): boolean {
+		const identity = binding.registrationIdentity;
+		if (identity === undefined) return false;
+		return identity.startsWith("hash:")
+			? identity.slice(5) === hash
+			: registrationIdentityHash(provider, identity) === hash;
+	}
+
+	#bindingRead(key: string): string | null {
+		try {
+			if (!this.#store.getCacheStrict) throw new Error("Strict cache reads are unavailable");
+			return this.#store.getCacheStrict(key);
+		} catch (error) {
+			throw new RegistrationBindingStorageError(error);
+		}
+	}
+
+	#bindingInsert(provider: string, sessionId: string, pin: SessionCredential): SessionCredential {
+		try {
+			if (!this.#store.getOrInsertCache) throw new Error("Atomic cache insertion is unavailable");
+			const raw = this.#store.getOrInsertCache(
+				`${SESSION_BINDING_CACHE_PREFIX}${provider}:${sessionId}`,
+				JSON.stringify(pin),
+				SESSION_BINDING_EXPIRES_AT_SEC,
+			);
+			const winner = JSON.parse(raw) as SessionCredential;
+			this.#sessionLastCredential.get(provider)?.delete(sessionId);
+			SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, winner);
+			return this.#lookup(provider, sessionId)!;
+		} catch (error) {
+			if (error instanceof RegistrationBindingStorageError) throw error;
+			throw new RegistrationBindingStorageError(error);
+		}
 	}
 
 	/** Whether the stored row at `index` may serve `sessionId` (see {@link allows}). */
@@ -134,6 +279,7 @@ export class SessionAffinity implements SessionsApi {
 
 	/** Drop every pin for a provider, both in memory and in the persisted cache. */
 	clearProvider(provider: string): void {
+		if (registrationHookFor(provider, this.#agentDir)) return;
 		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
@@ -171,6 +317,9 @@ export class SessionAffinity implements SessionsApi {
 		if (!sessionId || !this.#permits(provider, sessionId, index)) return;
 		const nowMs = lastUsedAtMs ?? Date.now();
 		const credentialId = this.#pool.entries(provider)[index]?.id;
+		const registrationIdentity = registrationHookFor(provider, this.#agentDir)
+			? resolveCredentialIdentityKey(provider, this.#pool.credentials(provider)[index]!)
+			: null;
 		const sessionMap = SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider);
 		const previous = sessionMap.get(sessionId);
 		const sameCredential =
@@ -182,10 +331,16 @@ export class SessionAffinity implements SessionsApi {
 			type,
 			index,
 			credentialId,
+			...(registrationIdentity === null ? {} : { registrationIdentity }),
 			lastUsedAtMs: nowMs,
 			...(isExplicit ? { explicit: true as const } : {}),
 			...(pinGeneration === undefined ? {} : { pinGeneration }),
 		};
+		if (registrationHookFor(provider, this.#agentDir)) {
+			if (registrationIdentity === null) throw new RegistrationBindingStorageError("Missing registration identity");
+			this.#bindingInsert(provider, sessionId, sessionCredential);
+			return;
+		}
 		sessionMap.set(sessionId, sessionCredential);
 
 		if (credentialId === undefined) return;
@@ -234,7 +389,10 @@ export class SessionAffinity implements SessionsApi {
 		if (!sessionId) return;
 		const current = this.get(provider, sessionId);
 		const pinnedSince =
-			current?.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration);
+			current !== undefined &&
+			((current.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration)) ||
+				(registrationHookFor(provider, this.#agentDir) !== undefined &&
+					current.credentialId !== basis?.credentialId));
 		if (!pinnedSince) this.record(provider, sessionId, type, index);
 	}
 
@@ -276,31 +434,67 @@ export class SessionAffinity implements SessionsApi {
 			// index-ordered snapshot, so re-resolve the pin through its durable row
 			// id: a compacted array must not point the session at a different
 			// account, and a deleted account must not hand its slot to a sibling.
-			if (live.credentialId === undefined) return live;
+			if (registrationHookFor(provider, this.#agentDir) && live.registrationIdentity === undefined) {
+				live.index = -1;
+				return live;
+			}
+			if (live.credentialId === undefined && live.registrationIdentity === undefined) return live;
 			const stored = this.#pool.entries(provider);
-			const actualIndex = stored.findIndex(entry => entry.id === live.credentialId);
+			const actualIndex = stored.findIndex(entry =>
+				live.registrationIdentity !== undefined
+					? this.#matchesRegistration(provider, entry.credential, live.registrationIdentity)
+					: entry.id === live.credentialId,
+			);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
+				if (registrationHookFor(provider, this.#agentDir)) {
+					live.index = -1;
+					return live;
+				}
 				this.#sessionLastCredential.get(provider)?.delete(sessionId);
 				return undefined;
 			}
 			live.index = actualIndex;
+			live.credentialId = stored[actualIndex]?.id;
 			return live;
 		}
 		try {
-			const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
-			const raw = this.#store.getCache(cacheKey);
+			const binding = registrationHookFor(provider, this.#agentDir) !== undefined;
+			const cacheKey = `${binding ? SESSION_BINDING_CACHE_PREFIX : SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
+			const durable = binding ? this.#bindingRead(cacheKey) : this.#store.getCache(cacheKey);
+			let raw =
+				durable ?? (binding ? this.#bindingRead(`${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`) : null);
 			if (raw) {
+				// A concurrent first writer wins over the legacy row.
+				if (binding && !durable) {
+					if (!this.#store.getOrInsertCache) throw new Error("Atomic cache insertion is unavailable");
+					raw = this.#store.getOrInsertCache(cacheKey, raw, SESSION_BINDING_EXPIRES_AT_SEC);
+				}
 				const val = JSON.parse(raw) as SessionCredential;
+				if (binding && val.registrationIdentity === undefined) {
+					val.index = -1;
+					SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, val);
+					return val;
+				}
 
-				if (val.credentialId !== undefined) {
+				if (val.credentialId !== undefined || val.registrationIdentity !== undefined) {
 					const stored = this.#pool.entries(provider);
-					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
+					const actualIndex = stored.findIndex(entry =>
+						val.registrationIdentity !== undefined
+							? this.#matchesRegistration(provider, entry.credential, val.registrationIdentity)
+							: entry.id === val.credentialId,
+					);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
+						if (binding) {
+							val.index = -1;
+							SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, val);
+							return val;
+						}
 						this.#persistedSticky.get(provider)?.delete(sessionId);
 						this.#store.setCache(cacheKey, "", 0);
 						return undefined;
 					}
 					val.index = actualIndex;
+					val.credentialId = stored[actualIndex]?.id;
 				} else {
 					// Fallback: drop unsafe index-only cache rows to prevent wrong-account routing
 					this.#persistedSticky.get(provider)?.delete(sessionId);
@@ -312,11 +506,12 @@ export class SessionAffinity implements SessionsApi {
 					type: val.type,
 					index: val.index,
 					credentialId: val.credentialId,
+					...(val.registrationIdentity === undefined ? {} : { registrationIdentity: val.registrationIdentity }),
 					lastUsedAtMs: val.lastUsedAtMs,
 					...(val.explicit === true ? { explicit: true } : {}),
 					...(val.pinGeneration === undefined ? {} : { pinGeneration: val.pinGeneration }),
 				};
-				if (typeof val.lastUsedAtMs === "number") {
+				if (val.credentialId !== undefined && typeof val.lastUsedAtMs === "number") {
 					SessionAffinity.#sessionsFor(this.#persistedSticky, provider).set(sessionId, {
 						type: val.type,
 						credentialId: val.credentialId,
@@ -329,6 +524,10 @@ export class SessionAffinity implements SessionsApi {
 				return sessionVal;
 			}
 		} catch (err) {
+			if (registrationHookFor(provider, this.#agentDir)) {
+				if (err instanceof RegistrationBindingStorageError) throw err;
+				throw new RegistrationBindingStorageError(err);
+			}
 			logger.debug("Failed to read session sticky credential from persistent store cache", { err });
 		}
 		return undefined;
@@ -337,6 +536,9 @@ export class SessionAffinity implements SessionsApi {
 	/** Clears the last credential used by a session for a provider. */
 	clear(provider: string, sessionId: string | undefined): void {
 		if (!sessionId) return;
+		// Registration identity is a mandatory conversation binding, not a
+		// sticky preference that retry or credential invalidation may discard.
+		if (registrationHookFor(provider, this.#agentDir)) return;
 		const sessionMap = this.#sessionLastCredential.get(provider);
 		if (sessionMap) {
 			sessionMap.delete(sessionId);
@@ -401,17 +603,39 @@ export class SessionAffinity implements SessionsApi {
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean {
+	pin(provider: string, sessionId: string, credential: SessionPinTarget, options?: SessionPinOptions): boolean {
+		if (typeof credential !== "number") {
+			return this.#restoreRegistration(provider, sessionId, credential.registrationHash, credential.restoredAtMs);
+		}
 		if (!sessionId || this.#overrides.suppressesOAuth(provider, this.isRestricted(provider, sessionId))) {
 			return false;
 		}
 		const stored = this.#pool.entries(provider);
-		const index = stored.findIndex(entry => entry.id === credentialId);
+		const index = stored.findIndex(entry => entry.id === credential);
 		const target = stored[index];
 		if (target?.credential.type !== "oauth" || !this.allows(provider, sessionId, target.credential)) return false;
 		const restoredAtMs = options?.restoredAtMs;
 		this.record(provider, sessionId, "oauth", index, restoredAtMs, restoredAtMs === undefined);
-		return true;
+		return this.allows(provider, sessionId, target.credential);
+	}
+
+	#restoreRegistration(provider: string, sessionId: string, hash: string, restoredAtMs: number): boolean {
+		if (!sessionId || !registrationHookFor(provider, this.#agentDir)) return false;
+		const existing = this.#lookup(provider, sessionId);
+		if (existing) return this.#bindingMatchesHash(provider, existing, hash);
+		const identity = `hash:${hash}`;
+		const entries = this.#pool.entries(provider);
+		const index = entries.findIndex(entry => this.#matchesRegistration(provider, entry.credential, identity));
+		const target = entries[index];
+		const pin: SessionCredential = {
+			type: "oauth",
+			index,
+			credentialId: target?.id,
+			registrationIdentity: identity,
+			lastUsedAtMs: restoredAtMs,
+		};
+		const winner = this.#bindingInsert(provider, sessionId, pin);
+		return this.#bindingMatchesHash(provider, winner, hash);
 	}
 
 	/**
@@ -430,10 +654,30 @@ export class SessionAffinity implements SessionsApi {
 	): number {
 		if (!sourceSessionId || !targetSessionId || sourceSessionId === targetSessionId) return 0;
 		let inherited = 0;
-		for (const provider of this.#pool.providers()) {
-			const credential = this.get(provider, sourceSessionId);
-			if (!credential || !this.#permits(provider, targetSessionId, credential.index)) continue;
+		const providers = new Set([
+			...this.#pool.providers(),
+			// A store without strict binding support cannot have bound sessions
+			// for providers absent from its pool.
+			...(this.#store.getCacheStrict
+				? authProviders()
+						.filter(policy => policy.registrationHook)
+						.map(policy => policy.id)
+				: []),
+		]);
+		for (const provider of providers) {
+			const binding = registrationHookFor(provider, this.#agentDir) !== undefined;
+			const credential = binding ? this.#lookup(provider, sourceSessionId) : this.get(provider, sourceSessionId);
+			if (!credential) continue;
 			if (include && !include(provider, credential.explicit === true)) continue;
+			if (binding) {
+				// An already-bound child cannot be silently substituted. Copy even
+				// an unavailable parent identity so it remains unavailable there.
+				if (this.#lookup(provider, targetSessionId)) continue;
+				const winner = this.#bindingInsert(provider, targetSessionId, { ...credential });
+				if (winner.registrationIdentity === credential.registrationIdentity) inherited += 1;
+				continue;
+			}
+			if (!this.#permits(provider, targetSessionId, credential.index)) continue;
 			this.record(
 				provider,
 				targetSessionId,
@@ -454,6 +698,7 @@ export class SessionAffinity implements SessionsApi {
 	 * headroom, before considering a model/provider fallback.
 	 */
 	release(provider: string, sessionId: string): boolean {
+		if (registrationHookFor(provider, this.#agentDir)) return false;
 		if (!this.get(provider, sessionId)) return false;
 		this.clear(provider, sessionId);
 		return true;

@@ -50,6 +50,36 @@ it.each([[false], [true]])(
 	},
 );
 
+it("omits device-bound grants on export and refuses mixed imports before writing any row", async () => {
+	using dir = TempDir.createSync("omp-auth-transfer-device-bound-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("auth.db"));
+	try {
+		const grant = {
+			...login,
+			issuer: "https://auth.openai.com",
+			subject: "subject",
+			clientId: "client-a",
+			idToken: "test-id",
+		};
+		await store.upsertAuthCredential("openai-chatgpt", grant);
+		await store.upsertAuthCredential("openai", apiKey);
+		const before = store.listAuthCredentials();
+		expect(exportAuthCredentials(store).credentials).toEqual([{ provider: "openai", credential: apiKey }]);
+		await expect(
+			importAuthCredentials(store, {
+				version: 1,
+				credentials: [
+					{ provider: "anthropic", credential: login },
+					{ provider: "openai-chatgpt", credential: grant },
+				],
+			}),
+		).rejects.toThrow(/Cannot import device-bound credentials for openai-chatgpt/);
+		expect(store.listAuthCredentials()).toEqual(before);
+	} finally {
+		store.close();
+	}
+});
+
 it("rejects a credential with a broker-owned refresh token", () => {
 	const doc = JSON.stringify({
 		version: 1,

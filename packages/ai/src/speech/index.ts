@@ -1,3 +1,4 @@
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { synthesizeOpenAiSpeech } from "./openai-speech";
@@ -32,6 +33,9 @@ export function synthesizeSpeech(
 	request: SpeechRequest,
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ValidationError(`Speech cannot use ${model.provider} credentials`);
+	}
 	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
 	switch (model.api) {
 		case "xai-tts":

@@ -27,6 +27,7 @@ import type { ModelSpeed } from "./service-tier";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -1997,6 +1998,7 @@ export function resolveRoutedModelSelector(
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
+	sessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
@@ -2004,7 +2006,7 @@ export function resolveSessionModelSelector(
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return modelRegistry.hasConfiguredAuth(resolved.model, sessionId) ? resolved : undefined;
 }
 
 /**
@@ -2061,7 +2063,14 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: {
+		exactOnly?: boolean;
+		allowedProvider?: string | null;
+		/** Check the configured chain even without a parent fallback, for example for an account pool. */
+		checkCandidateAuth?: boolean;
+		/** Return undefined to fall back to key resolution for this model. */
+		probeAuth?: (model: Model<Api>) => boolean | undefined;
+	},
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -2086,12 +2095,22 @@ export async function resolveModelOverrideWithAuthFallback(
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
+	if (!primary.model || (!parentActiveModelPattern && !options?.checkCandidateAuth)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
-	const primaryKey = await modelRegistry.getApiKey(primary.model, sessionId);
-	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
+	const usable = async (model: Model<Api>, allowKeyless: boolean): Promise<boolean> => {
+		const configured = options?.probeAuth?.(model);
+		if (configured !== undefined) return configured;
+		try {
+			const key = await modelRegistry.getApiKey(model, sessionId);
+			return (allowKeyless && key === kNoAuth) || isAuthenticated(key);
+		} catch (error) {
+			if (error instanceof MissingApiKeyError) return false;
+			throw error;
+		}
+	};
+	if (await usable(primary.model, true)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
@@ -2099,12 +2118,12 @@ export async function resolveModelOverrideWithAuthFallback(
 	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
-		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
+		if (await usable(candidate.model, true)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
 
+	if (!parentActiveModelPattern) return { ...primary, authFallbackUsed: false };
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {
 		return { ...primary, authFallbackUsed: false };
@@ -2112,8 +2131,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (modelsAreEqual(fallback.model, primary.model)) {
 		return { ...primary, authFallbackUsed: false };
 	}
-	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
-	if (!isAuthenticated(fallbackKey)) {
+	if (!(await usable(fallback.model, false))) {
 		return { ...primary, authFallbackUsed: false };
 	}
 

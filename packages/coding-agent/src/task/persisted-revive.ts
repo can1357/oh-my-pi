@@ -29,6 +29,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
+import { seedCredentialPins } from "../session/credential-pin";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
@@ -313,7 +314,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
 	let perCallModel: Model | undefined;
-	let assertApprovedModel: ((model: Model) => void) | undefined;
+	let assertApprovedModel: ((model: Model, sessionId?: string) => void) | undefined;
 	if (init.perCallModel) {
 		try {
 			if (!init.perCallModelIdentity || init.perCallThinkingLevel === undefined) {
@@ -322,7 +323,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
-			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
+			const sessionId = reopened.getSessionId();
+			seedCredentialPins(spec.modelRegistry.authStorage, reopened, sessionId, { registrationOnly: true });
+			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, {
+				getAvailable: () => spec.modelRegistry.getAvailable("chat", sessionId),
+			});
 			if (!perCallModel) {
 				throw new PerCallModelError(
 					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
@@ -365,7 +370,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				}
 				return grants;
 			};
-			assertApprovedModel = model => {
+			assertApprovedModel = (model, sessionId = reopened.getSessionId()) => {
 				// Parent models grant only while the real parent is live, including
 				// after this revival; transcript metadata never substitutes for it.
 				const liveParentSession = resolveParentSession();
@@ -375,6 +380,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						model,
 						grantsFor(parentModel ? parentModelGrantPattern(parentModel) : undefined),
 						spec.modelRegistry,
+						sessionId,
 					);
 				} catch (error) {
 					// Only an approval denial depends on the parent; an unavailable model is refused either way.
@@ -512,8 +518,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
 						disableModelFallback: true,
 						disableServerSideFallback: true,
-						assertDispatchModel: (model: Model) => {
-							assertApprovedModel(model);
+						assertDispatchModel: (model: Model, sessionId?: string) => {
+							assertApprovedModel(model, sessionId);
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}

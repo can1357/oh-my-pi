@@ -228,7 +228,9 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 			const input = ctrl.onManualCodeInput
 				? ctrl.onManualCodeInput(signal)
 				: ctrl.onPrompt!({ message: "Paste the authorization code (or callback URL)", secret: true });
-			const code = agyAuthorizationCode(await bounded(input, signal, LOGIN_TIMEOUT_MS));
+			const pasted = await bounded(input, signal, LOGIN_TIMEOUT_MS);
+			if (pasted === undefined) throw new AIError.LoginCancelledError();
+			const code = agyAuthorizationCode(pasted);
 			process.stdin.write(`${code}\n`);
 			await bounded(Promise.resolve(process.stdin.end()), signal, FINISH_TIMEOUT_MS);
 			const exitCode = await bounded(process.exited, signal, FINISH_TIMEOUT_MS);

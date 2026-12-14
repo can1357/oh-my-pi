@@ -83,6 +83,11 @@ export class SessionAccountPoolScope {
 		this.restrict(primarySessionId);
 	}
 
+	/** The allowlist adoption will apply, without installing a restriction lease. */
+	prospectivePools(): OAuthAccountPools {
+		return this.#pools;
+	}
+
 	/** Restrict `sessionId` to the pools, once per id until {@link release}. */
 	restrict(sessionId: string): void {
 		if (this.#leases.has(sessionId)) return;
@@ -127,8 +132,11 @@ export class SessionAccountPoolScope {
 	 */
 	registry(registry: ModelRegistry): ModelRegistry {
 		const target = scopedRegistryTargets.get(registry) ?? registry;
-		const getApiKey = (model: Model<Api>, sessionId?: string, options?: { signal?: AbortSignal }) =>
-			target.getApiKey(model, this.#sessionIdFor(model.provider, sessionId), options);
+		const getApiKey = (
+			model: Model<Api>,
+			sessionId?: string,
+			options?: Pick<AuthApiKeyOptions, "signal" | "recordAffinity">,
+		) => target.getApiKey(model, this.#sessionIdFor(model.provider, sessionId), options);
 		const getApiKeyWithCredentialForProvider = (provider: string, sessionId?: string, options?: AuthApiKeyOptions) =>
 			target.getApiKeyWithCredentialForProvider(provider, this.#sessionIdFor(provider, sessionId), options);
 		const scoped: Partial<ModelRegistry> = {

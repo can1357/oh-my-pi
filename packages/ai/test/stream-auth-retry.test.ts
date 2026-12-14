@@ -1,8 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as path from "node:path";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
+import { saveChatGPTRegistration, selectChatGPTRegistration } from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
@@ -14,6 +17,8 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "./helpers/uai2";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -123,6 +128,98 @@ const resolver =
 describe("streamSimple resolver auth retry", () => {
 	afterEach(() => {
 		unregisterCustomApis(SOURCE_ID);
+	});
+
+	it("does not retry a rejected ChatGPT request with an account selected while it was in flight", async () => {
+		const storage = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
+		const providerId = "openai-chatgpt";
+		const originalAgentDir = getAgentDir();
+		const dir = TempDir.createSync();
+		setAgentDir(dir.path());
+		const refreshFetch = spyOn(globalThis, "fetch").mockResolvedValue(
+			Response.json({ error: "invalid_grant" }, { status: 400 }),
+		);
+		try {
+			const [first, second] = ["A", "B"].map(subject => ({
+				type: "oauth" as const,
+				access: `bearer-${subject}`,
+				refresh: `refresh-${subject}`,
+				expires: Date.now() + 3_600_000,
+				clientId: `client-${subject}`,
+				issuer: "https://auth.openai.com",
+				subject,
+			}));
+			await storage.credentials.set(providerId, [first, second]);
+			await saveChatGPTRegistration(first);
+			await saveChatGPTRegistration(second);
+			await selectChatGPTRegistration(first);
+			const bearers: Array<string | null> = [];
+			const response = await streamSimple(getBundledModel(providerId, "gpt-6.2-sol"), context, {
+				apiKey: storage.keys.resolver(providerId, { sessionId: "stream-account-switch" }),
+				fetch: async (_input, init) => {
+					bearers.push(new Headers(init?.headers).get("authorization"));
+					await selectChatGPTRegistration(second);
+					return Response.json(
+						{ error: { message: "invalid token", type: "authentication_error" } },
+						{ status: 401 },
+					);
+				},
+			}).result();
+			expect(response.stopReason).toBe("error");
+			expect(bearers[0]).toBe("Bearer bearer-A");
+			expect(bearers).not.toContain("Bearer bearer-B");
+		} finally {
+			refreshFetch.mockRestore();
+			storage.close();
+			setAgentDir(originalAgentDir);
+			dir.removeSync();
+		}
+	});
+
+	it("keeps a session on its registration across profile changes, removal, and reconnect", async () => {
+		const originalAgentDir = getAgentDir();
+		const dir = TempDir.createSync();
+		setAgentDir(dir.path());
+		const dbPath = path.join(dir.path(), "agent.db");
+		const options = { usageProviderResolver: () => undefined };
+		let storage = await AuthStorage.create(dbPath, options);
+		const providerId = "openai-chatgpt";
+		const [first, second] = ["A", "B"].map(subject => ({
+			type: "oauth" as const,
+			access: `bearer-${subject}`,
+			refresh: `refresh-${subject}`,
+			expires: Date.now() + 3_600_000,
+			clientId: `client-${subject}`,
+			issuer: "https://auth.openai.com",
+			subject,
+		}));
+		try {
+			await storage.credentials.set(providerId, [first, second]);
+			await saveChatGPTRegistration(first);
+			await saveChatGPTRegistration(second);
+			await selectChatGPTRegistration(first);
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			await selectChatGPTRegistration(second);
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			expect(await storage.keys.get(providerId, "new-session")).toBe("bearer-B");
+			storage.close();
+			storage = await AuthStorage.create(dbPath, options);
+			await storage.credentials.reload();
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			const row = storage.credentials
+				.list(providerId)
+				.find(entry => entry.credential.type === "oauth" && entry.credential.subject === "A");
+			expect(row).toBeDefined();
+			await storage.credentials.removeById(providerId, row!.id);
+			await expect(storage.keys.get(providerId, "old-session")).rejects.toThrow();
+			expect(await storage.keys.get(providerId, "new-session")).toBe("bearer-B");
+			await storage.credentials.upsert(providerId, { ...first, access: "bearer-A-reconnected" });
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A-reconnected");
+		} finally {
+			storage.close();
+			setAgentDir(originalAgentDir);
+			dir.removeSync();
+		}
 	});
 
 	it("surfaces an exact Anthropic model 404 after text without replaying partial output", async () => {

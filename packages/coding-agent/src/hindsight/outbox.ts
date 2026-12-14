@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { type HindsightClientApi, HindsightError } from "./client";
 
 const QUARANTINE_DIR = "quarantine";

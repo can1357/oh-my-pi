@@ -11,7 +11,8 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
-import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
+import { NEVER_EXPIRES } from "../engine/common";
+import { jwtExpiryMs } from "../jwt";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
 import type { OAuthCredentials, OAuthProviderId, OAuthProviderInfo, OAuthProviderInterface } from "./types";
 
@@ -71,10 +72,18 @@ export function setUnpausedProviders(providers: Iterable<string>): void {
 	pauseRevision++;
 }
 
+/** Reject custom OAuth registrations reserved for native providers. */
+export function assertOAuthProviderRegistrationAllowed(id: string): void {
+	if (authPolicyFor(id)?.registrationHook !== undefined) {
+		throw new AIError.ConfigurationError(`OAuth provider "${id}" is reserved for its native registration.`);
+	}
+}
+
 /**
  * Register a custom OAuth provider.
  */
 export function registerOAuthProvider(provider: OAuthProviderInterface): void {
+	assertOAuthProviderRegistrationAllowed(provider.id);
 	customOAuthProviders.set(provider.id, provider);
 	notePauseOverride(provider.id);
 }
@@ -90,7 +99,7 @@ export function unregisterOAuthProvider(id: string): void {
  * Get a custom OAuth provider by ID.
  */
 export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | undefined {
-	return customOAuthProviders.get(id);
+	return authPolicyFor(id)?.registrationHook === undefined ? customOAuthProviders.get(id) : undefined;
 }
 
 /**
@@ -188,7 +197,7 @@ export async function refreshProviderOAuthToken(
 	signal?: AbortSignal,
 	reason?: OAuthRefreshReason,
 ): Promise<OAuthCredentials> {
-	const custom = customOAuthProviders.get(provider);
+	const custom = getOAuthProvider(provider);
 	if (!custom) return refreshOAuthToken(provider, credentials, signal, reason);
 	if (!custom.refreshToken) {
 		throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {

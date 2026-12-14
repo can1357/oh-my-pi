@@ -17,11 +17,14 @@
  * stick or re-rank.
  */
 
+import { authPolicyFor, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
+
 import type { AuthStorage } from "./auth-storage";
 import type { SessionManager } from "./session-manager";
 
 /** Account fields shared by `OAuthAccountIdentity` and `OAuthAccountSummary`. */
 interface CredentialPinIdentity {
+	registrationHash?: string;
 	accountId?: string;
 	email?: string;
 	projectId?: string;
@@ -42,6 +45,7 @@ interface CredentialPinIdentity {
  * Returns `undefined` when the identity carries no account key at all.
  */
 export function credentialPinHash(provider: string, identity: CredentialPinIdentity): string | undefined {
+	if (identity.registrationHash) return identity.registrationHash;
 	if (!identity.accountId && !identity.email) return undefined;
 	const key = [
 		provider,
@@ -73,6 +77,17 @@ export function recordCredentialPin(
 	sessionManager.appendCredentialPin(provider, hash);
 }
 
+/** Capture mandatory bindings, even when their registrations are disconnected. */
+export function captureRegistrationPins(authStorage: AuthStorage, sessionId: string): Map<string, string> {
+	const pins = new Map<string, string>();
+	for (const provider of authProviders()) {
+		if (provider.oauthIdentity !== "oidc-registration") continue;
+		const hash = authStorage.sessions.registrationHash(provider.id, sessionId);
+		if (hash !== undefined) pins.set(provider.id, hash);
+	}
+	return pins;
+}
+
 /**
  * Re-pin the accounts recorded in the session file onto the auth store's
  * session stickiness. No-op per provider when the account is gone (logged out)
@@ -83,8 +98,26 @@ export function recordCredentialPin(
  * Seeds with the session's effective last-use time so stale resumes still fall
  * through to usage ranking.
  */
-export function seedCredentialPins(authStorage: AuthStorage, sessionManager: SessionManager, sessionId: string): void {
+export function seedCredentialPins(
+	authStorage: AuthStorage,
+	sessionManager: SessionManager,
+	sessionId: string,
+	{ registrationOnly = false }: { registrationOnly?: boolean } = {},
+): void {
 	for (const [provider, pin] of sessionManager.getCredentialPins()) {
+		// A legacy account/email digest cannot distinguish OIDC registrations.
+		// Treat it as a missing registration rather than borrowing the current default.
+		if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
+			if (
+				!authStorage.sessions.pin(provider, sessionId, { registrationHash: pin.hash, restoredAtMs: pin.lastUsedAt })
+			) {
+				throw new Error(
+					`Cannot use ${provider}: the conversation's saved registration conflicts with its auth binding.`,
+				);
+			}
+			continue;
+		}
+		if (registrationOnly) continue;
 		const accounts = authStorage.oauth.accounts(provider, sessionId);
 		if (accounts.length === 0) continue;
 		const match = accounts.find(account => credentialPinHash(provider, account) === pin.hash);

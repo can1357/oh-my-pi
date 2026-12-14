@@ -12,8 +12,10 @@ import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import { resolveCredentialIdentityKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
@@ -59,7 +61,7 @@ import {
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type OAuthAccountPools, SessionAccountPoolScope, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -5245,14 +5247,14 @@ interface DispatchModelGuardInputs {
  * the lifecycle reviver, so the guard is built at module scope: a closure created inside the run
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
-function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
+function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model, sessionId?: string) => void {
 	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
-	return model => {
+	return (model, sessionId) => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
-			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
+			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry, sessionId);
 			assertModelFitsTaskEffortCeiling(model, effortCeiling);
 		}
 	};
@@ -5741,6 +5743,45 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			const sourceSessionId = options.credentialSourceSessionId ?? id;
+			// Ordinary pool preflight uses a temporary restriction. A durable
+			// registration must not be copied to a throwaway session id.
+			const ordinaryPools: Record<string, readonly string[]> = Object.create(null);
+			const deniedRegistrations = new Set<string>();
+			for (const [provider, pool] of Object.entries(options.oauthAccountPools ?? {})) {
+				if (authPolicyFor(provider)?.registrationHook === undefined) {
+					ordinaryPools[provider] = pool;
+					continue;
+				}
+				const active = authStorage.oauth.accounts(provider, sourceSessionId).find(account => account.active);
+				const stored = active && authStorage.credentials.list(provider).find(row => row.id === active.credentialId);
+				const identity = stored && resolveCredentialIdentityKey(provider, stored.credential);
+				if (!identity || !pool.includes(identity)) deniedRegistrations.add(provider);
+			}
+			const preflightId = crypto.randomUUID();
+			const pooled = (provider: string) => Object.hasOwn(ordinaryPools, provider);
+			const preflightScope = Object.keys(ordinaryPools).length
+				? new SessionAccountPoolScope(authStorage, ordinaryPools, preflightId)
+				: undefined;
+			const pooledRegistry = preflightScope?.registry(modelRegistry);
+			const preflightRegistry = {
+				getAvailable: () => {
+					const inherited = modelRegistry
+						.getAvailable(undefined, sourceSessionId)
+						.filter(candidate => !deniedRegistrations.has(candidate.provider));
+					if (!pooledRegistry) return inherited;
+					return [
+						...inherited.filter(candidate => !pooled(candidate.provider)),
+						...pooledRegistry
+							.getAvailable(undefined, preflightId)
+							.filter(candidate => pooled(candidate.provider)),
+					];
+				},
+				getApiKey: (candidate: Model) =>
+					(pooled(candidate.provider) ? pooledRegistry! : modelRegistry).getApiKey(candidate, preflightId, {
+						recordAffinity: false,
+					}),
+			};
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5751,11 +5792,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
 					options.parentActiveModelPattern,
-					modelRegistry,
+					preflightRegistry,
 					settings,
-					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
+					sourceSessionId,
+					{
+						exactOnly: !!options.perCallModelGrants,
+						allowedProvider,
+						checkCandidateAuth: options.oauthAccountPools !== undefined,
+						probeAuth: candidate =>
+							authPolicyFor(candidate.provider)?.registrationHook !== undefined
+								? !deniedRegistrations.has(candidate.provider) &&
+									modelRegistry.hasConfiguredAuth(candidate, sourceSessionId)
+								: undefined,
+					},
+				).finally(() => preflightScope?.release()),
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
@@ -5782,7 +5832,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Preflight skips these checks while the registry is cold, so hold the model
 			// a per-call child actually starts on to them before its session exists.
 			if (options.perCallModelGrants && model) {
-				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
+				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry, sourceSessionId);
 			}
 			// The tagged or exact-name override tier dispatch resolved for this
 			// agent. The session evaluates it against its final model —

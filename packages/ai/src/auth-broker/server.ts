@@ -490,10 +490,19 @@ class SnapshotSource {
 		};
 	}
 
+	hasCredential(id: number): boolean {
+		return this.#currentRows().credentials.some(
+			entry => entry.id === id && !authPolicyFor(entry.provider)?.deviceBound,
+		);
+	}
+
 	#currentRows(): GenerationSnapshotRows {
 		if (this.#rows?.generation === this.#storage.credentials.generation) return this.#rows;
 		const snapshot = this.#storage.credentials.snapshot();
-		const rows: GenerationSnapshotRows = { generation: snapshot.generation, credentials: snapshot.credentials };
+		const rows: GenerationSnapshotRows = {
+			generation: snapshot.generation,
+			credentials: snapshot.credentials.filter(entry => !authPolicyFor(entry.provider)?.deviceBound),
+		};
 		this.#rows = rows;
 		return rows;
 	}
@@ -968,7 +977,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				}
 				if (req.method === "GET" && pathname === "/v1/credentials/disabled") {
 					const provider = url.searchParams.get("provider") ?? undefined;
-					const disabled = await opts.storage.credentials.listDisabled(provider, req.signal);
+					const disabled =
+						provider && authPolicyFor(provider)?.deviceBound
+							? []
+							: (await opts.storage.credentials.listDisabled(provider, req.signal)).filter(
+									entry => !authPolicyFor(entry.provider)?.deviceBound,
+								);
 					const body: DisabledCredentialsResponse = { generatedAt: Date.now(), disabled };
 					return json(200, body);
 				}
@@ -977,6 +991,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const id = Number.parseInt(refreshMatch[1], 10);
 					const reason = url.searchParams.get("reason");
 					try {
+						if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 						const entry = await opts.storage.oauth.refresh(
 							id,
 							req.signal,
@@ -1010,6 +1025,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (!parsed.ok) return parsed.response;
 					const cause =
 						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
+					if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 					const ok = await opts.storage.credentials.disable(id, cause);
 					if (!ok) {
 						logger.info("auth-broker disable miss", { id, peer, cause });
@@ -1026,6 +1042,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (!parsed.ok) return parsed.response;
 					const cause =
 						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
+					if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 					const outcome = opts.storage.credentials.disableIfWireMatches(id, parsed.data.expectedData, cause);
 					if (outcome === "missing") {
 						logger.info("auth-broker disable miss", { id, peer, cause });
@@ -1050,10 +1067,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						blockScope: parsed.data.blockScope,
 						blockedUntilMs: parsed.data.blockedUntilMs,
 					};
-					if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
-						logger.info("auth-broker credential block miss", { id, peer });
-						return json(404, { error: `No credential with id=${id}` });
-					}
+					if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 					try {
 						opts.storage.blocks.upsert(block);
 						const response: CredentialBlockResponse = { ok: true };
@@ -1077,9 +1091,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const id = Number.parseInt(blockDeleteMatch[1], 10);
 					const parsed = await parseBody(req, credentialBlockDeleteRequestSchema);
 					if (!parsed.ok) return parsed.response;
-					if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
-						return json(404, { error: `No credential with id=${id}` });
-					}
+					if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 					try {
 						opts.storage.blocks.delete(id, parsed.data.providerKey, parsed.data.blockScope);
 						const response: CredentialBlocksDeleteResponse = { ok: true };
@@ -1094,11 +1106,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				const blocksDeleteMatch = req.method === "DELETE" ? pathname.match(BLOCKS_ROUTE) : null;
 				if (blocksDeleteMatch) {
 					const id = Number.parseInt(blocksDeleteMatch[1], 10);
-					if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
-						logger.info("auth-broker credential blocks delete miss", { id, peer });
-						return json(404, { error: `No credential with id=${id}` });
-					}
 					try {
+						if (!snapshotSource.hasCredential(id)) return json(404, { error: `No credential with id=${id}` });
 						opts.storage.blocks.deleteAll(id);
 						const response: CredentialBlocksDeleteResponse = { ok: true };
 						logger.info("auth-broker credential blocks deleted", { id, peer });

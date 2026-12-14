@@ -86,6 +86,28 @@ describe("AuthStorage.health.check", () => {
 		expect(results[0].reason).toBeUndefined();
 	});
 
+	it("does not pass Responses-bound grants to generic health probes", async () => {
+		const provider = "openai-chatgpt";
+		const supports = vi.fn(() => true);
+		const fetchUsage = vi.fn(async () => report(provider));
+		const refresh = vi.fn<NonNullable<AuthCredentialStore["refreshOAuthCredential"]>>();
+		const completionProbe = vi.fn<CompletionProbe>();
+		const auth = await open(
+			[1, 2].map(id => row(id, provider, oauthCredential(id, { expires: Date.now() - 60_000 }))),
+			{ usageProviderResolver: () => ({ id: provider, supports, fetchUsage }) },
+			{ refreshOAuthCredential: refresh },
+		);
+		const results = await auth.health.check({ completionProbe });
+		expect(results).toMatchObject([
+			{ id: 1, provider, ok: null },
+			{ id: 2, provider, ok: null },
+		]);
+		expect(supports).not.toHaveBeenCalled();
+		expect(fetchUsage).not.toHaveBeenCalled();
+		expect(refresh).not.toHaveBeenCalled();
+		expect(completionProbe).not.toHaveBeenCalled();
+	});
+
 	it("skips both probes when the credential cannot refresh", async () => {
 		const refresh = vi
 			.fn<NonNullable<AuthCredentialStore["refreshOAuthCredential"]>>()

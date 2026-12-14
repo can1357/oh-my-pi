@@ -11,6 +11,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	$env,
 	directoryIsEnterable,
@@ -37,7 +38,7 @@ import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { moveFileAcrossDevices } from "@oh-my-pi/pi-utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
@@ -5401,12 +5402,19 @@ export class SessionManager {
 			origin?: SessionBranchOrigin;
 			copyArtifacts?: boolean;
 			subagentTree?: SubagentTreeSpend;
+			registrationPins?: ReadonlyMap<string, string>;
 		},
 	): string | undefined {
 		this.#moveWriter.assertWritable();
 		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
+		const registrationPins = new Map<string, string>(
+			[...this.getCredentialPins()]
+				.filter(([provider]) => authPolicyFor(provider)?.oauthIdentity === "oidc-registration")
+				.map(([provider, pin]) => [provider, pin.hash] as const),
+		);
+		for (const [provider, hash] of options?.registrationPins ?? []) registrationPins.set(provider, hash);
 		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
@@ -5472,9 +5480,27 @@ export class SessionManager {
 			labels.push(labelEntry);
 			parentId = labelEntry.id;
 		}
+		// Mandatory registration bindings belong to the retained conversation, even
+		// when their journal entry followed the selected cut leaf.
+		const pins: CredentialPinEntry[] = [];
+		const pinIds = new Set([...keptIds, ...labels.map(label => label.id)]);
+		for (const [provider, hash] of registrationPins) {
+			const entry: CredentialPinEntry = {
+				type: "credential_pin",
+				id: generateId(pinIds),
+				parentId,
+				timestamp,
+				runtime: currentRuntimeIdentity(),
+				provider,
+				hash,
+			};
+			pinIds.add(entry.id);
+			pins.push(entry);
+			parentId = entry.id;
+		}
 
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = [...entriesToKeep, ...labels, ...pins];
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}

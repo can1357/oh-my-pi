@@ -5,7 +5,7 @@ import type { AnnotationOverlayDraft, TextReviewSource } from "./annotation-type
 import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { ANNOTATION_DRAFTS_DIR } from "../../../../session/artifacts-dir-entries";
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
-import { writeFileAtomically } from "../../../../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { parseReviewDiffSnapshot } from "../review/diff";
 import type { ResolvedReviewTarget } from "../review/target";
 

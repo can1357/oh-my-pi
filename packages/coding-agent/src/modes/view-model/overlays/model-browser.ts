@@ -161,7 +161,7 @@ export interface ModelBrowserRegistry {
 	/** Identity of the full catalog snapshot; without one, compare its rows. Availability can change independently. */
 	readonly catalogRevision?: object;
 	getError(): unknown;
-	getAvailable(kind?: ModelKind | "all"): Model[];
+	getAvailable(kind?: ModelKind | "all", sessionId?: string): Model[];
 	getAll(kind?: ModelKind | "all"): Model[];
 }
 
@@ -330,13 +330,30 @@ function* roleAssignmentsWork(
 	return roles;
 }
 
+/** Keep the scoped objects and their routing while intersecting with availability. */
+export function availableScopedModels<T>(
+	scoped: readonly T[],
+	available: readonly Model[],
+	modelOf: (entry: T) => Model,
+): T[] {
+	// Availability is provider-scoped. Explicit models can be discovery results
+	// or routed variants not present in the registry's current catalog snapshot.
+	const providers = new Set(available.map(model => model.provider));
+	return scoped.filter(entry => providers.has(modelOf(entry).provider));
+}
+
 /**
  * Role-resolution pool for a `--models` scope: the scoped models plus every
  * available non-chat runner (the scope only filters chat models).
  */
-export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrowserRegistry): Model[] {
-	const pool = [...scoped];
-	for (const model of registry.getAvailable("all")) {
+export function scopedRolePool(
+	scoped: ReadonlyArray<Model>,
+	registry: ModelBrowserRegistry,
+	sessionId?: string,
+): Model[] {
+	const available = registry.getAvailable("all", sessionId);
+	const pool = availableScopedModels(scoped, available, model => model);
+	for (const model of available) {
 		if (modelKind(model) === "chat" || scoped.some(entry => modelsAreEqual(entry, model))) continue;
 		pool.push(model);
 	}
@@ -573,13 +590,18 @@ interface SessionModelScopeInputs {
 	error: string | undefined;
 }
 
-function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyArray<Model>): SessionModelScopeInputs {
+function readScopeInputs(
+	registry: ModelBrowserRegistry,
+	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
+): SessionModelScopeInputs {
 	if (scopedModels.length > 0) {
 		try {
-			const pool = scopedRolePool(scopedModels, registry);
-			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
+			const pool = scopedRolePool(scopedModels, registry, sessionId);
+			const scoped = availableScopedModels(scopedModels, pool, model => model);
+			return { scoped, allModels: pool, roleModels: pool, error: undefined };
 		} catch (cause) {
-			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
+			return { scoped: [], allModels: [], roleModels: [], error: errorMessage(cause) };
 		}
 	}
 	const loadError = registry.getError();
@@ -589,7 +611,7 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 	const allModels = registry.getAll("all");
 	let roleModels: ReadonlyArray<Model>;
 	try {
-		roleModels = registry.getAvailable("all");
+		roleModels = registry.getAvailable("all", sessionId);
 	} catch (cause) {
 		error = errorMessage(cause);
 		roleModels = [];
@@ -676,8 +698,9 @@ export function buildSessionModelScope(
 	settings: ModelBrowserSource,
 	registry: ModelBrowserRegistry,
 	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
 ): SessionModelScope {
-	return drainWork(sessionModelScopeWork(settings, registry, scopedModels));
+	return drainWork(sessionModelScopeWork(settings, registry, scopedModels, sessionId));
 }
 
 /**
@@ -690,10 +713,11 @@ export function* sessionModelScopeWork(
 	settings: ModelBrowserSource,
 	registry: ModelBrowserRegistry,
 	scopedModels: ReadonlyArray<Model>,
+	sessionId?: string,
 ): Generator<void, SessionModelScope, undefined> {
 	const key: SessionModelScopeKey = {
 		// Reading the models can materialize the snapshot: read its revision afterwards.
-		...readScopeInputs(registry, scopedModels),
+		...readScopeInputs(registry, scopedModels, sessionId),
 		catalogRevision: registry.catalogRevision,
 		preferences: settings.preferences ?? settings,
 		revision: settings.revision,

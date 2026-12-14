@@ -58,6 +58,7 @@ export interface ModelPickerRegistry extends ModelBrowserRegistry {
 export interface ModelPickerProps {
 	readonly source: ModelBrowserSource;
 	readonly registry: ModelPickerRegistry;
+	readonly sessionId?: string;
 	/** The `--models` scope (empty: every available chat model). */
 	readonly scopedModels: ReadonlyArray<ScopedModelItem>;
 	readonly callbacks: ModelPickerCallbacks;
@@ -125,6 +126,7 @@ export interface ModelPickerPrewarm {
 	};
 	/** The `--models` scope (empty: every available chat model). */
 	readonly scopedModels: ReadonlyArray<Model>;
+	readonly sessionId?: string;
 	readonly currentContextTokens?: number;
 	/** Stops the work between slices. */
 	readonly signal?: AbortSignal;
@@ -143,7 +145,7 @@ export async function prewarmModelPicker(prewarm: ModelPickerPrewarm): Promise<v
 	await runSlicedWork(
 		untilAborted(
 			(function* () {
-				scope = yield* sessionModelScopeWork(source, registry, prewarm.scopedModels);
+				scope = yield* sessionModelScopeWork(source, registry, prewarm.scopedModels, prewarm.sessionId);
 			})(),
 			signal,
 		),
@@ -286,6 +288,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			source,
 			registry,
 			scopedModels.map(entry => entry.model),
+			props.sessionId,
 		);
 		batch(() => {
 			configError.set(scoped.error);

@@ -281,6 +281,13 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
 	return null;
 }
 
+/** Privacy-preserving stable identifier for a selected OIDC registration or its stored identity key. */
+export function registrationIdentityHash(provider: string, credential: AuthCredential | string): string | undefined {
+	if (authPolicyFor(provider)?.oauthIdentity !== "oidc-registration") return undefined;
+	const key = typeof credential === "string" ? credential : resolveCredentialIdentityKey(provider, credential);
+	return key === null ? undefined : new Bun.CryptoHasher("sha256").update(`${provider}\0${key}`).digest("hex");
+}
+
 /**
  * Identity key of a credential: the `identityKey` that broker snapshots carry
  * and that broker account pools and `sessions.restrict` match, such as
@@ -289,6 +296,10 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  */
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
+	if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
+		const { issuer, subject, clientId } = credential;
+		return issuer && subject && clientId ? `oidc:${JSON.stringify([issuer, subject, clientId])}` : null;
+	}
 	// Explicit fields precede token claims of the same kind. When the policy's
 	// preferred field is present no JWT claim can change the resulting key.
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
@@ -342,6 +353,10 @@ export function matchesReplacementCredential(
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
 		return false;
+	}
+	if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
+		const incomingKey = resolveCredentialIdentityKey(provider, incoming);
+		return incomingKey !== null && incomingKey === existingIdentityKey;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
 	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
@@ -529,10 +544,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
+	#hardDeleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
+	#insertCacheIfAbsentStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
 	#getCredentialBlockStmt: Statement;
@@ -603,11 +620,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#deleteByProviderStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
 			);
+			this.#hardDeleteByProviderStmt = prepare("DELETE FROM auth_credentials WHERE provider = ?");
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
 			this.#getCacheIncludingExpiredStmt = prepare("SELECT value FROM cache WHERE key = ?");
 			this.#upsertCacheStmt = prepare(
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+			);
+			this.#insertCacheIfAbsentStmt = prepare(
+				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING",
 			);
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
@@ -1878,10 +1899,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				}
 			}
 
+			const eraseOnRemoval = authPolicyFor(providerName)?.eraseOnRemoval === true;
 			for (const row of existing) {
 				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
+					if (eraseOnRemoval) this.#hardDeleteStmt.run(row.id);
+					else this.#deleteStmt.run("replaced by newer credential", row.id);
 				}
+			}
+			if (eraseOnRemoval) {
+				for (const row of this.#disabledRows(providerName)) this.#hardDeleteStmt.run(row.id);
 			}
 
 			return result;
@@ -2068,6 +2094,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		try {
+			const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+			if (row && authPolicyFor(row.provider)?.eraseOnRemoval) {
+				return this.#hardDeleteStmt.run(id).changes > 0;
+			}
 			const result = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
 			return result.changes > 0;
 		} catch {
@@ -2077,10 +2107,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * CAS-style disable: only soft-deletes the row when its (opened) `data` still
-	 * matches `expectedData` and the row has not already been disabled. Used by
-	 * the OAuth refresh-failure path to avoid clobbering a peer that rotated the
-	 * row between our pre-check and the disable.
+	 * CAS-style disable: removes or soft-deletes a credential according to its provider policy
+	 * only when its opened data still matches `expectedData`
+	 * and it has not already been disabled. This protects a peer's rotated grant.
 	 */
 	tryDisableAuthCredentialIfMatches(
 		id: number,
@@ -2093,12 +2122,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				const row = this.#credentialState(id);
 				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+				if (authPolicyFor(row.provider)?.eraseOnRemoval) return this.#hardDeleteStmt.run(id).changes > 0;
 				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
 			})
 			.immediate();
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
+			if (authPolicyFor(provider)?.eraseOnRemoval) {
+				this.#hardDeleteByProviderStmt.run(provider);
+				return;
+			}
 			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
 		} catch {
 			// Ignore delete failures
@@ -2113,6 +2147,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		} catch {
 			return null;
 		}
+	}
+
+	getCacheStrict(key: string): string | null {
+		const row = this.#getCacheStmt.get(key) as { value: string } | undefined;
+		return row?.value ?? null;
+	}
+
+	getOrInsertCache(key: string, value: string, expiresAtSec: number): string {
+		this.#insertCacheIfAbsentStmt.run(key, value, expiresAtSec);
+		const row = this.#getCacheIncludingExpiredStmt.get(key) as { value: string } | undefined;
+		if (!row) throw new Error("Durable cache insertion did not persist");
+		return row.value;
 	}
 
 	setCache(key: string, value: string, expiresAtSec: number): void {

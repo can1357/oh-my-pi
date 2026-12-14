@@ -19,6 +19,7 @@
  */
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
+import { SESSION_BINDING_CACHE_PREFIX } from "../auth/affinity";
 import type {
 	AuthCredentialStore,
 	CredentialRefreshLeaseFence,
@@ -256,17 +257,27 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#localProviders.delete(provider);
 	}
 
-	// Session pins and usage caches stay in the broker store's in-memory cache, as without local providers.
-	getCache(key: string): string | null {
-		return this.#broker.getCache(key);
+	// Mandatory device-bound session identity must survive a fresh broker client.
+	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
+		return key.startsWith(SESSION_BINDING_CACHE_PREFIX)
+			? this.#local.getCache(key, options)
+			: this.#broker.getCache(key);
+	}
+
+	getCacheStrict(key: string): string | null {
+		return this.#local.getCacheStrict(key);
+	}
+
+	getOrInsertCache(key: string, value: string, expiresAtSec: number): string {
+		return this.#local.getOrInsertCache(key, value, expiresAtSec);
 	}
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
-		this.#broker.setCache(key, value, expiresAtSec);
+		(key.startsWith(SESSION_BINDING_CACHE_PREFIX) ? this.#local : this.#broker).setCache(key, value, expiresAtSec);
 	}
 
 	deleteCachePrefix(prefix: string): void {
-		this.#broker.deleteCachePrefix(prefix);
+		(prefix.startsWith(SESSION_BINDING_CACHE_PREFIX) ? this.#local : this.#broker).deleteCachePrefix(prefix);
 	}
 
 	cleanExpiredCache(): void {

@@ -1409,8 +1409,8 @@ export class RpcClient {
 	/**
 	 * Trigger OAuth login for the given provider.
 	 * The server will emit an `open_url` extension_ui_request for the auth URL.
-	 * Providers that require pasted-code completion may then emit an `input`
-	 * extension_ui_request; pass `onManualCodeInput` to satisfy it.
+	 * Non-secret provider prompts, including registration selection and pasted-code
+	 * completion, use an `input` extension_ui_request; pass `onManualCodeInput` to satisfy them.
 	 * Resolves when login completes or rejects on failure.
 	 *
 	 * @param onOpenUrl Called when the server emits the auth URL. The host must

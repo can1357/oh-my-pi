@@ -918,6 +918,7 @@ export class SelectorController {
 		await prewarmModelPicker({
 			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
 			registry,
+			sessionId: viewed.sessionId,
 			scopedModels: this.ctx.session.scopedModels.map(entry => entry.model),
 			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
 			signal,
@@ -1091,6 +1092,7 @@ export class SelectorController {
 				const picker = ModelPicker({
 					source,
 					registry: this.ctx.session.modelRegistry,
+					sessionId: viewed.sessionId,
 					scopedModels: this.ctx.session.scopedModels,
 					callbacks,
 					options,
@@ -2584,9 +2586,11 @@ export class SelectorController {
 				// paste the OAuth flow consumes — the hidden composer's `/login <url>`
 				// path is unreachable while the dialog holds focus (#5339).
 				onManualCodeInput: useManualInput
-					? signal =>
+					? (signal, hint) =>
 							dialog.showManualInput(
-								`If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ${formatKeyHint("enter")}:`,
+								hint
+									? `${hint} Then press ${formatKeyHint("enter")}.`
+									: `If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ${formatKeyHint("enter")}:`,
 								signal,
 							)
 					: undefined,

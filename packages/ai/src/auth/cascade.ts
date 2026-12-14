@@ -246,8 +246,31 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
+	source(
+		provider: string,
+		{ env = "dedicated", sessionId, prospectiveRegistration }: AuthSourceOptions = {},
+	): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (authPolicyFor(provider)?.noKeyFallback) {
+			if (this.#deps.overrides.configKey(provider) !== undefined) return undefined;
+			return this.#deps.pool
+				.credentials(provider)
+				.some(
+					credential =>
+						credential.type === "oauth" &&
+						(prospectiveRegistration
+							? this.#deps.affinity.allowsProspective(
+									provider,
+									sessionId,
+									credential,
+									prospectiveRegistration.hash,
+									prospectiveRegistration.allowedIdentityKeys,
+								)
+							: this.#deps.affinity.allows(provider, sessionId, credential)),
+				)
+				? { kind: "oauth", concrete: true }
+				: undefined;
+		}
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
 		const bearing = this.#getAuthBearingCredentials(provider);
@@ -290,12 +313,14 @@ export class KeyCascade implements KeysApi {
 	 */
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		const runtimeKey = this.#deps.overrides.runtimeKey(provider);
+		const subscription = authPolicyFor(provider)?.noKeyFallback === true;
+		if (subscription && this.#deps.overrides.configKey(provider) !== undefined) return undefined;
+		const runtimeKey = subscription ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;
 		}
 
-		const configKey = this.#deps.overrides.configKey(provider);
+		const configKey = subscription ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
 			return await this.#deps.overrides.resolve(configKey);
 		}
@@ -311,7 +336,9 @@ export class KeyCascade implements KeysApi {
 		// and a refresh of one row resolve the same key; a row it rejects is skipped, as `get()` does.
 		const getApiKey = getProviderDefinition(provider)?.getApiKey;
 		const servable = (credential: AuthCredential): credential is OAuthCredential =>
-			credential.type === "oauth" && (!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
+			credential.type === "oauth" &&
+			(!subscription || this.#deps.affinity.allows(provider, undefined, credential)) &&
+			(!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
 		const oauthSelection =
 			this.#deps.selector.selectByType(
 				provider,
@@ -333,6 +360,7 @@ export class KeyCascade implements KeysApi {
 			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
 			return oauthSelection.credential.access;
 		}
+		if (subscription) return undefined;
 
 		const loginApiKeySelection = this.#deps.selector.selectByType(
 			provider,
@@ -610,6 +638,12 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
+			if (authPolicyFor(provider)?.noKeyFallback) {
+				throw new AIError.MissingApiKeyError(
+					provider,
+					`No usable OAuth session for ${provider}. Run /login ${provider} to reconnect.`,
+				);
+			}
 			throw new AIError.MissingApiKeyError(
 				provider,
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
@@ -659,6 +693,7 @@ export class KeyCascade implements KeysApi {
 	 */
 	resolver(provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }): ApiKeyResolver {
 		const { sessionId, baseUrl, modelId } = options ?? {};
+		const registrationBound = authPolicyFor(provider)?.registrationHook !== undefined;
 		// One resolver serves many requests, and they fail out of order, so the
 		// token a 401 rejected is looked up from the bearer that request sent.
 		const provenance = createOAuthProvenance();
@@ -668,10 +703,10 @@ export class KeyCascade implements KeysApi {
 			return resolved;
 		};
 		return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
-			const rejectedAccessToken = provenance.accessFor(previousKey);
 			if (error === undefined) {
 				return resolve({ signal, serviceTier });
 			}
+			if (registrationBound && previousKey === undefined) return undefined;
 			if (lastChance) {
 				const rotation = await this.#deps.rotate(provider, sessionId, {
 					error,
@@ -682,6 +717,7 @@ export class KeyCascade implements KeysApi {
 				});
 				return resolveAfterRotation(rotation, error, () => resolve({ signal, serviceTier }));
 			}
+			const rejectedAccessToken = provenance.accessFor(previousKey) ?? (registrationBound ? previousKey : undefined);
 			return resolve({
 				forceRefresh: true,
 				refreshReason: refreshReasonFor(error),
@@ -707,11 +743,12 @@ export class KeyCascade implements KeysApi {
 	 */
 	describe(provider: string, sessionId?: string): string | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		if (this.#deps.overrides.runtimeKey(provider) !== undefined) {
+		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
+		if (!restricted && this.#deps.overrides.runtimeKey(provider) !== undefined) {
 			return "runtime override (--api-key)";
 		}
 		if (this.#deps.overrides.configKey(provider) !== undefined) {
-			return "config override (models.yml)";
+			return restricted ? undefined : "config override (models.yml)";
 		}
 
 		const baseLabel = this.#deps.sourceLabel ?? "local store";
@@ -723,7 +760,12 @@ export class KeyCascade implements KeysApi {
 		): string | undefined => {
 			const typed = stored
 				.map((entry, index) => ({ entry, index }))
-				.filter(({ entry }) => entry.credential.type === type && (filter?.(entry.credential) ?? true));
+				.filter(
+					({ entry }) =>
+						entry.credential.type === type &&
+						(!restricted || this.#deps.affinity.allows(provider, sessionId, entry.credential)) &&
+						(filter?.(entry.credential) ?? true),
+				);
 			if (typed.length === 0) return undefined;
 			const sticky = session?.type === type ? typed.find(entry => entry.index === session.index) : undefined;
 			const chosen = sticky?.entry ?? typed[0].entry;
@@ -738,6 +780,7 @@ export class KeyCascade implements KeysApi {
 		// Deliberate login credentials win; then an explicit env var; then a stored static api_key.
 		const oauthSource = describeStored("oauth");
 		if (oauthSource) return oauthSource;
+		if (restricted) return undefined;
 		const loginApiKeySource = describeStored(
 			"api_key",
 			credential =>

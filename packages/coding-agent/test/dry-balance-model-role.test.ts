@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { type Api, type FetchImpl, type Model, type OAuthAccess, streamSimple } from "@oh-my-pi/pi-ai";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { saveChatGPTRegistration, selectChatGPTRegistration } from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type DryBalanceModelRegistry, runDryBalanceCommand } from "@oh-my-pi/pi-coding-agent/cli/dry-balance-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const model = buildModel({
 	provider: "acme",
@@ -144,4 +146,50 @@ test("dry-balance --bench retries a 401 with the same account's refreshed API ke
 	expect(bearers).toEqual(["Bearer initial-key", "Bearer refreshed-key"]);
 	expect(refreshCalls).toEqual([{ credentialId: 7, forceRefresh: true }]);
 	expect(summary.bench?.success.total).toBe(1);
+});
+
+test("dry-balance --bench uses only the selected ChatGPT account, including on a 401", async () => {
+	const store = await SqliteAuthCredentialStore.open(":memory:");
+	const previousAgentDir = getAgentDir();
+	const dir = TempDir.createSync("omp-dry-balance-chatgpt-");
+	setAgentDir(dir.path());
+	try {
+		const provider = "openai-chatgpt";
+		const chatgpt = getBundledModel(provider, "gpt-6.2-sol");
+		const authStorage = new AuthStorage(store);
+		const [first, second] = ["first", "second"].map(name => ({
+			type: "oauth" as const,
+			access: `access-${name}`,
+			refresh: `refresh-${name}`,
+			expires: Date.now() + 60 * 60_000,
+			clientId: `client-${name}`,
+			issuer: "https://auth.openai.com",
+			subject: name,
+		}));
+		await authStorage.credentials.set(provider, [first, second]);
+		await saveChatGPTRegistration(first);
+		await saveChatGPTRegistration(second);
+		await selectChatGPTRegistration(first);
+
+		const bearers: Array<string | null> = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			bearers.push(new Headers(init?.headers).get("authorization"));
+			await selectChatGPTRegistration(second);
+			return Response.json({ error: { message: "invalid token", type: "authentication_error" } }, { status: 401 });
+		};
+		await run(
+			{ model: `${provider}/${chatgpt.id}`, flags: { bench: true, json: true } },
+			registry(authStorage, [chatgpt]),
+			Settings.isolated(),
+			{
+				streamSimple: (streamModel, context, options) => streamSimple(streamModel, context, { ...options, fetch }),
+				stderrIsTTY: false,
+			},
+		);
+		expect(bearers).toEqual(["Bearer access-first"]);
+	} finally {
+		setAgentDir(previousAgentDir);
+		dir.removeSync();
+		store.close();
+	}
 });

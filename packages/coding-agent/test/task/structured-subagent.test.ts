@@ -818,6 +818,17 @@ describe("per-call model preflight", () => {
 	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
 	const untaggedM1 = { ...AGENT, name: "m1", model: ["mock/target"], thinkingLevel: "auto" as const };
 
+	it("uses the parent's credential session without relaxing exact approval", async () => {
+		const live = perCallSession({ config: REVIEW });
+		const parent = "parent-provider-session";
+		live.getCredentialSourceSessionId = () => parent;
+		live.modelRegistry!.getAvailable = (_kind, sessionId) => (sessionId === parent ? [target] : [painter]);
+		mockDiscovery();
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: live, perCallModel: "mock/target:high" })),
+		).resolves.toMatchObject(ROUTED);
+	});
+
 	it.each<[string, PerCallCase, object]>([
 		["routes an approved model above the agent's own (on, task)", pick("mock/target:high", { agent: OWN }), ROUTED],
 		[

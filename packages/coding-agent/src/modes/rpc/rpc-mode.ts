@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { PASTE_CODE_LOGIN_PROVIDERS, type ImageContent, type Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -1078,7 +1078,10 @@ export async function openRpcSession(
 	};
 }
 
-type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
+type RpcModelLookupSession = Pick<
+	AgentSession,
+	"getAvailableModels" | "getAvailableModelsForDestination" | "modelRegistry"
+>;
 
 /**
  * The available model with exactly this provider and id. Models missing from
@@ -1087,9 +1090,18 @@ type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelReg
  * after session ready. Catalog hits skip the wait, so the RPC queue is not
  * stalled behind unrelated discovery.
  */
-async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
-	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
-	const model = find();
+async function findRpcModel(
+	session: RpcModelLookupSession,
+	provider: string,
+	modelId: string,
+	destination?: string | null,
+) {
+	const find = async () =>
+		(destination === undefined
+			? session.getAvailableModels()
+			: await session.getAvailableModelsForDestination(destination)
+		).find(m => m.provider === provider && m.id === modelId);
+	const model = await find();
 	if (model) return model;
 	await session.modelRegistry.awaitBackgroundRefresh();
 	return find();
@@ -1138,11 +1150,12 @@ async function findSessionFileById(
 async function resolveRequestedRpcModel(
 	session: RpcModelLookupSession,
 	command: { provider?: string; modelId?: string },
+	destination?: string | null,
 ): Promise<Model | undefined> {
 	const { provider, modelId } = command;
 	if (provider === undefined && modelId === undefined) return undefined;
 	if (provider === undefined || modelId === undefined) throw new Error("provider and modelId must be given together");
-	const model = await findRpcModel(session, provider, modelId);
+	const model = await findRpcModel(session, provider, modelId, destination);
 	if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
 	return model;
 }
@@ -2549,12 +2562,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "fork" && session.isBusyForSnapshot) {
 					return error(id, "fork", new SessionBusyError("fork the session").message, "session_busy");
 				}
-				const requestedModel =
-					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
-				const change: RpcSessionChangeCommand =
+				const destination =
 					command.type === "switch_session"
-						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
-						: command;
+						? await resolveRpcSessionPath(session.sessionManager, command)
+						: undefined;
+				const requestedModel =
+					command.type === "switch_session"
+						? await resolveRequestedRpcModel(session, command, destination)
+						: undefined;
+				const change: RpcSessionChangeCommand =
+					command.type === "switch_session" ? { ...command, sessionPath: destination! } : command;
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
 				}
@@ -2664,9 +2681,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "open_session": {
-				const requestedModel = await resolveRequestedRpcModel(session, command);
-				// Validation first, as for the other session changes.
 				const target = await findRpcOpenSessionTarget(session, command);
+				const requestedModel = await resolveRequestedRpcModel(
+					session,
+					command,
+					target.alreadyOpen ? undefined : target.resume,
+				);
+				// Validation first, as for the other session changes.
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
 				await btw.close();
@@ -3217,15 +3238,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "login", `Unknown OAuth provider: ${command.providerId}`);
 				}
 				const uiCtx = new RpcExtensionUIContext(pendingExtensionRequests, output);
-				// Track whether onAuth has fired. Providers that require interactive
-				// input before a browser URL cannot be satisfied headlessly; after
-				// onAuth, prompt input is the pasted OAuth code/redirect URL path.
-				// The login-warning acceptance is the exception: a plain yes/no the host can show.
-				let authEmitted = false;
+				let authStarted = false;
 				try {
 					await session.modelRegistry.authStorage.oauth.login(command.providerId, {
 						onAuth: info => {
-							authEmitted = true;
+							authStarted = true;
 							output({
 								type: "extension_ui_request",
 								id: Snowflake.next() as string,
@@ -3246,18 +3263,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									{ kind: "configuration", provider: command.providerId },
 								);
 							}
-							if (!authEmitted && !prompt.riskAcknowledgement) {
-								// onPrompt called before any auth URL — provider requires
-								// interactive input that cannot be satisfied headlessly.
-								return Promise.reject(
-									new Error(
-										`Provider '${command.providerId}' requires interactive prompts ` +
-											"which are not supported in RPC mode. Use the terminal UI to log in.",
-									),
+							if (!authStarted && !prompt.riskAcknowledgement && !prompt.registrationSelection) {
+								throw new OAuthError(
+									`Provider '${command.providerId}' requires input before authorization, ` +
+										"which is not supported in RPC mode. Use the terminal UI to log in.",
+									{ kind: "configuration", provider: command.providerId },
 								);
 							}
 							return (await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 })) ?? "";
 						},
+						onManualCodeInput: PASTE_CODE_LOGIN_PROVIDERS.has(command.providerId)
+							? (signal, hint) =>
+									uiCtx.input(hint ?? "Paste the authorization code or full callback URL:", undefined, {
+										timeout: 600_000,
+										signal,
+									})
+							: undefined,
 					});
 					await session.refreshAfterLogin(command.providerId);
 					return success(id, "login", { providerId: command.providerId });

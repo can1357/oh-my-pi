@@ -699,6 +699,7 @@ export async function discoverAuthStorageWithConfig(
 	);
 	const storage = new AuthStorage(store, {
 		...options.authStorageOptions,
+		agentDir,
 		configValueResolver: options.configValueResolver,
 		sourceLabel,
 		accountPolicies,

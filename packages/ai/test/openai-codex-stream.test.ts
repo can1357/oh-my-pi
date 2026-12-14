@@ -2411,6 +2411,20 @@ describe("openai-codex streaming", () => {
 		expect(retryInput).not.toContain("Partial answer");
 	});
 
+	it("rejects restricted credentials before prewarming a websocket", async () => {
+		const ws = installScriptedWebSocket();
+		using options = wsSession("restricted-prewarm");
+		const model = {
+			...createCodexTestModel("https://example.invalid"),
+			provider: "openai-chatgpt",
+			providerType: "openai",
+		};
+		await expect(prewarmOpenAICodexResponses(model, options)).rejects.toThrow(
+			"credentials require direct OpenAI Responses transport",
+		);
+		expect(ws.sockets).toHaveLength(0);
+	});
+
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
 		const ws = installScriptedWebSocket(() => {});
 		const fetchMock = captureFetch();

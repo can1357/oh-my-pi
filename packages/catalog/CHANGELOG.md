@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `openai-chatgpt/gpt-6.2-sol` to the bundled catalog for eligible ChatGPT subscriptions. ([#22847](https://github.com/can1357/oh-my-pi/pull/22847) by [@simonbunge](https://github.com/simonbunge))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

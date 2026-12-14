@@ -435,7 +435,8 @@ function preflightPerCallModel(
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
 	};
 	// A cold registry is checked again in the executor once models are loaded.
-	const available = modelRegistry?.getAvailable("all");
+	const sessionId = request.session.getCredentialSourceSessionId?.();
+	const available = modelRegistry?.getAvailable("all", sessionId);
 	if (!modelRegistry || !available?.length) return grants;
 	const model = resolveModelOverride([perCallModel], { getAvailable: () => available }, settings, {
 		exactOnly: true,
@@ -451,7 +452,7 @@ function preflightPerCallModel(
 		);
 	}
 	try {
-		assertPerCallModelApproved(model, grants, modelRegistry);
+		assertPerCallModelApproved(model, grants, modelRegistry, sessionId);
 	} catch (error) {
 		if (error instanceof PerCallModelError) fail(error.message);
 		throw error;

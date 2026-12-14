@@ -1,11 +1,17 @@
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { saveChatGPTRegistration, selectChatGPTRegistration } from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import * as registry from "@oh-my-pi/pi-ai/registry";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { logoutCredential, toLogoutAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
+import {
+	listLogoutAccounts,
+	logoutCredential,
+	toLogoutAccounts,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { LogoutAccountSelector } from "../../../src/ui/overlays/pickers/logout-account-selector";
 import { findKind, mountOverlay } from "../../helpers/overlay-terminal";
@@ -166,6 +172,82 @@ describe("logout account selector", () => {
 		} finally {
 			provider.mockRestore();
 			authStorage.close();
+		}
+	});
+
+	it("preselects the serving ChatGPT registration when both share an email, then reports no remaining auth", async () => {
+		const originalAgentDir = getAgentDir();
+		const agentDir = TempDir.createSync();
+		setAgentDir(agentDir.path());
+		const authStorage = await AuthStorage.create(":memory:");
+		const provider = "openai-chatgpt";
+		const sessionId = "logout-chatgpt";
+		try {
+			const first = {
+				type: "oauth" as const,
+				access: "first-access",
+				refresh: "first-refresh",
+				expires: Date.now() + 60_000,
+				email: "same@example.com",
+				clientId: "oaiapp_first",
+				issuer: "https://auth.openai.com",
+				subject: "same-subject",
+			};
+			const second = {
+				...first,
+				access: "second-access",
+				refresh: "second-refresh",
+				clientId: "oaiapp_second",
+			};
+			await saveChatGPTRegistration(first);
+			await saveChatGPTRegistration(second);
+			await authStorage.credentials.upsert(provider, first);
+			await authStorage.credentials.upsert(provider, second);
+			await selectChatGPTRegistration(second);
+			const rows = authStorage.credentials.list(provider);
+			const selected = rows.find(
+				row => row.credential.type === "oauth" && row.credential.clientId === second.clientId,
+			)!;
+			expect(authStorage.sessions.pin(provider, sessionId, selected.id)).toBe(true);
+			authStorage.keys.setRuntime(provider, "spoofed-key");
+			expect(authStorage.keys.describe(provider, sessionId)).toContain("same@example.com");
+			const accounts = await listLogoutAccounts(authStorage, provider, sessionId);
+			expect(accounts.filter(account => account.active).map(account => account.credentialId)).toEqual([selected.id]);
+			const choices: number[] = [];
+			const term = mountOverlay(
+				() =>
+					LogoutAccountSelector({
+						provider: "ChatGPT",
+						accounts,
+						onSelect: account => choices.push(account.credentialId),
+						onOpenConnection: () => {},
+						onCancel: () => {},
+					}),
+				{ columns: 100 },
+			);
+			try {
+				term.press("enter");
+			} finally {
+				term.dispose();
+			}
+			expect(choices).toEqual([selected.id]);
+			const session = {
+				modelRegistry: { authStorage, refreshProvider: async () => {} },
+				sessionId,
+				refreshScopedModels: async () => {},
+			};
+
+			expect(await logoutCredential(session, provider, choices[0]!, "sign-out-local")).toEqual({
+				removed: true,
+				remainingSource: undefined,
+			});
+			expect(authStorage.credentials.list(provider).map(row => row.id)).toEqual([
+				rows.find(row => row.id !== selected.id)!.id,
+			]);
+		} finally {
+			authStorage.close();
+			setAgentDir(originalAgentDir);
+			agentDir.removeSync();
 		}
 	});
 });

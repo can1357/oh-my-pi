@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- ChatGPT subscription models can summarize conversations through the standard Responses API without a separate compaction endpoint. ([#22847](https://github.com/can1357/oh-my-pi/pull/22847) by [@simonbunge](https://github.com/simonbunge))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

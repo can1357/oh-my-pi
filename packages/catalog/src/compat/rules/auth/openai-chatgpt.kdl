@@ -1,0 +1,16 @@
+auth "openai-chatgpt" {
+	name "OpenAI (ChatGPT subscription)"
+	login "custom" hook="openai-chatgpt"
+	paste-code #true
+	refresh hook="openai-chatgpt"
+	sign-out hook="openai-chatgpt"
+	device-bound #true
+	registration-hook hook="openai-chatgpt"
+	no-key-fallback #true
+	responses-bearer-base-url "https://api.openai.com/v1"
+	no-rotation #true
+	erase-on-removal #true
+	oauth-identity "oidc-registration"
+	required-scope "chatgpt.tokens.use.direct"
+	manage-url "https://chatgpt.com/settings/usage" label="Manage ChatGPT usage"
+}

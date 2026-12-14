@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options. ([#22847](https://github.com/can1357/oh-my-pi/pull/22847) by [@simonbunge](https://github.com/simonbunge))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

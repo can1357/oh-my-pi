@@ -308,6 +308,7 @@ export type ModelPresetSession = Pick<
 	| "scopedModelsFromSettings"
 	| "refreshScopedModels"
 	| "modelRegistry"
+	| "sessionId"
 >;
 
 /**
@@ -328,7 +329,7 @@ export function roleModelCandidates(
 /** First authed model for a preset with no `default`, mirroring startup's automatic pick. */
 function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]): Model | undefined {
 	return pickDefaultAvailableModel(
-		candidates.filter(candidate => session.modelRegistry.hasConfiguredAuth(candidate)),
+		candidates.filter(candidate => session.modelRegistry.hasConfiguredAuth(candidate, session.sessionId)),
 		provider => session.modelRegistry.hasConcreteAuth(provider),
 	);
 }
@@ -355,7 +356,7 @@ function resolvePresetDefault(
 	}
 	const resolved = resolveModelRoleValue(roleValue, candidates, options);
 	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
-	if (!session.modelRegistry.hasConfiguredAuth(resolved.model)) {
+	if (!session.modelRegistry.hasConfiguredAuth(resolved.model, session.sessionId)) {
 		return `no credentials for ${resolved.model.provider}/${resolved.model.id}`;
 	}
 	return {

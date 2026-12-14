@@ -280,7 +280,7 @@ describe("RPC extension UI over a live process", () => {
 export default function(pi) {
   globalThis.fetch = async () => { throw new Error("Offline login fixture refuses network"); };
   // rpc-alias is a second login for rpc-ordinary's credentials, like openai-codex-device.
-  for (const [id, secret, storeCredentialsAs] of [["rpc-secret", true], ["rpc-ordinary", false], ["rpc-alias", false, "rpc-ordinary"]]) {
+  for (const [id, secret, storeCredentialsAs] of [["rpc-secret", true], ["rpc-ordinary", false], ["rpc-alias", false, "rpc-ordinary"], ["rpc-key", false]]) {
     pi.registerProvider(id, {
       baseUrl: "http://127.0.0.1:9/v1",
       api: "openai-completions",
@@ -289,8 +289,9 @@ export default function(pi) {
         name: id,
         storeCredentialsAs,
         login: async callbacks => {
+          const answer = await callbacks.onPrompt({ message: id, ...(secret ? { secret: true, registrationSelection: true } : id === "rpc-key" ? {} : { registrationSelection: true }) });
           callbacks.onAuth({ url: "https://example.invalid/authorize" });
-          return callbacks.onPrompt({ message: id, ...(secret ? { secret: true } : {}) });
+          return answer;
         }
       }
     });
@@ -333,6 +334,17 @@ export default function(pi) {
 				command: "login",
 				success: false,
 				error: expect.stringContaining("requires secret input"),
+			});
+			expect(
+				await rpc.request({
+					type: "login",
+					providerId: "rpc-key",
+					id: "key",
+				}),
+			).toMatchObject({
+				command: "login",
+				success: false,
+				error: expect.stringContaining("requires input before authorization"),
 			});
 			expect(
 				await rpc.request({

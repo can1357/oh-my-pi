@@ -478,6 +478,21 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find(provider, "fallback-model")).toBeDefined();
 	});
 
+	test("restricted provider runtime discovery cannot receive credentials and keeps static models", async () => {
+		const discover = vi.fn(async () => [spec("dynamic-model")]);
+		register(
+			"openai-chatgpt",
+			runtime({
+				api: "openai-responses",
+				models: [spec("static-model")],
+				fetchDynamicModels: discover,
+			}),
+		);
+		await registry.refreshRuntimeProviders("online");
+		expect(discover).not.toHaveBeenCalled();
+		expect(registry.find("openai-chatgpt", "static-model")).toBeDefined();
+	});
+
 	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {
 		const provider = "runtime-configured-provider";
 		const configured = withConfig(
@@ -745,6 +760,30 @@ describe("ModelRegistry runtime provider registration", () => {
 		register("anthropic", { headers: { "X-Source-B-Header": "from-source-b" } }, "ext://b");
 		await acrossRefresh("anthropic", () => expectHeader("anthropic", "X-Source-A-Header", undefined));
 		await expectHeader("anthropic", "X-Source-B-Header", "from-source-b");
+	});
+
+	test("reserved OAuth registration leaves the existing adapter and registry unchanged", () => {
+		const api = "custom-reservation-test-api";
+		register("existing-provider", runtime({ api, streamSimple, models: [baseModel] }), "ext://atomic");
+		const adapter = getCustomApi(api);
+		const models = registry.getAll();
+		const { snapshot: before, unsubscribe } = registry.subscribeMirror(() => {});
+		const replacement: NonNullable<ProviderConfigInput["streamSimple"]> = () =>
+			({}) as unknown as AssistantMessageEventStream;
+
+		expect(() =>
+			register(
+				"openai-chatgpt",
+				oauthConfig("openai-chatgpt", undefined, { api, streamSimple: replacement }),
+				"ext://oauth",
+			),
+		).toThrow("reserved");
+		expect(getCustomApi(api)).toBe(adapter);
+		expect(registry.getAll()).toEqual(models);
+		const { snapshot: after, unsubscribe: unsubscribeAfter } = registry.subscribeMirror(() => {});
+		expect(after).toEqual(before);
+		unsubscribe();
+		unsubscribeAfter();
 	});
 
 	test("clearSourceRegistrations and syncExtensionSources remove source-scoped API and OAuth providers", () => {

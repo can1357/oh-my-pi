@@ -772,6 +772,28 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;
+			case "registration-hook":
+				leaf(child, ["hook"]);
+				result.registrationHook = hookName(child, "hook");
+				break;
+			case "no-key-fallback":
+				result.noKeyFallback = singleBool(child);
+				break;
+			case "responses-bearer-base-url":
+				leaf(child, []);
+				result.responsesBearerBaseUrl = singleString(child);
+				break;
+			case "no-rotation":
+				result.noRotation = singleBool(child);
+				break;
+			case "erase-on-removal":
+				result.eraseOnRemoval = singleBool(child);
+				break;
+			case "oauth-identity":
+				leaf(child, []);
+				if (singleString(child) !== "oidc-registration") malformed(child);
+				result.oauthIdentity = "oidc-registration";
+				break;
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;

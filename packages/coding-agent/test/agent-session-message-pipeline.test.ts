@@ -520,6 +520,18 @@ describe("AgentSession message pipeline", () => {
 		expect(side.contexts).toHaveLength(0);
 	});
 
+	it("rejects a capped ChatGPT subscription side turn before starting inference", async () => {
+		const side = recorder();
+		const session = makeSession({
+			model: getBundledModel("openai-chatgpt", "gpt-6.2-sol"),
+			sideStreamFn: side.fn,
+		});
+		await expect(session.runEphemeralTurn({ promptText: "Question?", maxTokens: 10 })).rejects.toThrow(
+			"does not support maxTokens for ephemeral turns",
+		);
+		expect(side.contexts).toHaveLength(0);
+	});
+
 	it.each(["payload", "response"] as const)("forwards side-turn aborts into %s lifecycle callbacks", async kind => {
 		const controller = new AbortController();
 		const entered = Promise.withResolvers<void>();

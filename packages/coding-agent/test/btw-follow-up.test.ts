@@ -14,7 +14,7 @@ import type { DictationTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import { BtwHistoryModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/btw-history-panel-model";
 import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
 import { Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import * as atomicFile from "@oh-my-pi/pi-utils/atomic-file";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { BtwHistoryPanel } from "../src/ui/overlays/panels/btw-history-panel";

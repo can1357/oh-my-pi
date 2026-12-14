@@ -1,3 +1,4 @@
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcriptions";
@@ -23,6 +24,9 @@ export function transcribeAudio(
 	request: TranscriptionRequest,
 	options: TranscriptionOptions,
 ): Promise<TranscriptionResult> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ValidationError(`Transcription cannot use ${model.provider} credentials`);
+	}
 	switch (model.api) {
 		case "openai-transcriptions":
 			return transcribeOpenAI(model, request, options);

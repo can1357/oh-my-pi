@@ -196,6 +196,23 @@ describe("AgentSession aside delivery", () => {
 		return file;
 	}
 
+	it("rejects an unauthenticated ordinary model override without interrupting the outgoing turn", async () => {
+		const targetFile = await createTargetSessionFile(path.join(tempDir.path(), "sessions"));
+		const slow = createSlowTool();
+		const { session, mock } = createSession({ responses: [slowCall], tools: [slow.tool] });
+		const run = session.prompt("go");
+		await slow.started.promise;
+		const invalid = { ...session.model!, provider: "synthetic-unauthenticated" };
+		await expect(session.switchSession(targetFile, { model: invalid })).rejects.toThrow(
+			"No API key for synthetic-unauthenticated/",
+		);
+		expect(slow.state.abortSeen).toBe(false);
+		slow.release.resolve();
+		await run;
+		await session.waitForIdle();
+		expect(sent(mock, 1)).toContain("SLOW_DONE");
+	});
+
 	const asideVia: Record<string, (session: AgentSession) => Promise<unknown>> = {
 		sendCustomMessage: s => s.sendCustomMessage(extAside("MID_RUN_ASIDE"), { deliverAs: "aside" }),
 		sendUserMessage: s => s.sendUserMessage("MID_RUN_ASIDE", { deliverAs: "aside" }),

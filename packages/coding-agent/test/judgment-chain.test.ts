@@ -303,6 +303,21 @@ describe("ChainJudge", () => {
 		},
 	);
 
+	it("skips a restricted native judge before resolving its credential", async () => {
+		const restricted = { ...JEV_PREVIEW, provider: "openai-chatgpt", providerType: "typesafe" } as Model<Api>;
+		const { judge, registry } = setup([restricted, JEV_PREVIEW]);
+		const getApiKey = vi.spyOn(registry, "getApiKey");
+		const resolver = vi.spyOn(registry, "resolver");
+		const { urls } = mockFetch();
+
+		const result = await judge().judge(LEVEL_REQUEST);
+
+		expect(result.answers.level.choice).toBe("high");
+		expect(getApiKey.mock.calls.some(([model]) => model.provider === restricted.provider)).toBe(false);
+		expect(resolver.mock.calls.some(([model]) => model.provider === restricted.provider)).toBe(false);
+		expect(urls).toEqual([TYPESAFE_URL]);
+	});
+
 	it.each([false, true])("tries the lead first and falls back on failure (%s)", async leadFails => {
 		const { judge } = setup([JEV_PREVIEW], [JEV_PREVIEW, OPENROUTER_JEV]);
 		const { urls } = mockFetch(url =>

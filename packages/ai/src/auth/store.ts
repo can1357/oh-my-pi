@@ -89,6 +89,9 @@ export interface CredentialRowStore {
 export interface CredentialCacheStore {
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
 	setCache(key: string, value: string, expiresAtSec: number): void;
+	/** Strict reads and atomic first writes for mandatory durable session bindings. */
+	getCacheStrict?(key: string): string | null;
+	getOrInsertCache?(key: string, value: string, expiresAtSec: number): string;
 	/** Drop all cache rows whose keys start with the supplied prefix. */
 	deleteCachePrefix?(prefix: string): void;
 	cleanExpiredCache(): void;
@@ -266,12 +269,25 @@ export interface CredentialUpstream {
  * Concrete implementations are {@link SqliteAuthCredentialStore} and the broker's
  * `RemoteAuthCredentialStore`.
  */
+export interface PendingOAuthCredentialStore {
+	/** Return an unverified successor only while the active predecessor matches. */
+	getPendingOAuthCredential(id: number, expectedData: string): OAuthCredential | undefined;
+	/** Save an unverified successor while the predecessor row and refresh lease still match. */
+	savePendingOAuthCredentialIfMatches(
+		id: number,
+		expectedData: string,
+		credential: OAuthCredential,
+		lease?: CredentialRefreshLeaseFence,
+	): boolean;
+}
+
 export interface AuthCredentialStore
 	extends
 		CredentialRowStore,
 		CredentialCacheStore,
 		Partial<CredentialBlockStore>,
 		Partial<CredentialRefreshLeaseStore>,
+		Partial<PendingOAuthCredentialStore>,
 		Partial<UsageLedgerStore>,
 		Partial<CredentialUpstream> {}
 
