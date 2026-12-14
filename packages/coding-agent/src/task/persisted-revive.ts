@@ -215,10 +215,13 @@ export function createPersistedSubagentReviverFactory(
 			if (!kind) {
 				kind = SessionManager.peekSessionInit(file, sessionStorage).then(async read => {
 					if (!read) return undefined;
-					if (read.init) return read.init.isolated ? "isolated" : "spawn";
-					// No contract: the main session only when it sits in no other transcript's artifacts folder.
-					// One that does is a spawn whose contract is not written yet (a copy under way): not known.
-					return (await fs.exists(`${path.dirname(file)}.jsonl`)) ? undefined : "main";
+					// Where it sits decides first: a transcript in no other transcript's artifacts folder is the main
+					// session, whatever entries it carries (a fork of a subagent's transcript keeps its contract).
+					const folderOwner = `${path.dirname(file)}.jsonl`;
+					if (!(await (sessionStorage?.exists(folderOwner) ?? fs.exists(folderOwner)))) return "main";
+					// A spawn: without its contract yet (a copy under way) it is not known.
+					if (!read.init) return undefined;
+					return read.init.isolated ? "isolated" : "spawn";
 				});
 				ancestorKinds.set(file, kind);
 				// Only a spawn contract that was read stays: a file that cannot be read, or shows none (yet), is

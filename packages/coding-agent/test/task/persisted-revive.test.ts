@@ -426,6 +426,27 @@ describe("persisted subagent revival", () => {
 		expect(manager?.getSessionFile()).toBe(sessionFile);
 	});
 
+	it("reads a top-level transcript as the main session even when it carries a spawn contract", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const tree = makeTempDir();
+		// A session forked from a subagent's transcript keeps its contract but sits where main sessions do.
+		const rootFile = await placeTranscript(
+			await createPersistedSession(recorded, { isolated: true }),
+			path.join(tree, "root.jsonl"),
+		);
+		const sessionFile = await placeTranscript(
+			await createPersistedSession(recorded),
+			path.join(rootFile.slice(0, -6), "Child.jsonl"),
+		);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		await (
+			await reviverFor(rootCwd, ref)
+		)(ref);
+		expect(created.options?.sessionManager?.getCwd()).toBe(path.resolve(rootCwd));
+	});
+
 	it("reads a parent transcript again after it could not be read", async () => {
 		const recorded = makeTempDir();
 		const rootCwd = makeTempDir();
