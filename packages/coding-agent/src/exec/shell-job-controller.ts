@@ -7,7 +7,7 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobManagerApi,
 } from "../async/job-manager";
-import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
+import { jobStreamUri, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
 import type { ToolSession } from "../tools/registry";
@@ -315,15 +315,10 @@ export class ShellJobController {
 						}
 					}
 					try {
-						// Read on the originating thread, not through the manager's worker proxy.
-						const sources = await jobOutputSources({ id: jobId, generation: row.generation, outputs });
-						const primary =
-							primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0) ?? sources[0];
-						if (primary) {
-							const tail = await primary.readLines(1, RESULT_TAIL_LINES, { newest: true });
-							if (tail)
-								row.resultTail = { streamId: primary.id, uri: primary.uri, from: tail.from, lines: tail.lines };
-						}
+						// Only captured stdout/stderr belongs in an automatic notice.
+						const tail = await outputs.readLines(0, { from: 1, max: RESULT_TAIL_LINES, newest: true });
+						if (tail?.lines.length)
+							row.resultTail = { streamId: 0, uri: jobStreamUri(jobId, 0), from: tail.from, lines: tail.lines };
 					} catch (error) {
 						logger.warn("Failed reading terminal shell job output", { jobId, error: String(error) });
 					}

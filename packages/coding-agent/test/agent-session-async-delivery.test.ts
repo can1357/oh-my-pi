@@ -554,6 +554,49 @@ describe("AgentSession owner-routed async delivery", () => {
 		}
 	});
 
+	it.each([
+		{ outcome: "completed", stderr: false },
+		{ outcome: "cancelled", stderr: false },
+		{ outcome: "completed", stderr: true },
+	])("keeps redirected files out of a $outcome notice (stderr: $stderr)", async ({ outcome, stderr }) => {
+		await using temp = await TempDir.create("bash-followup-redirect-");
+		const store = SessionManager.inMemory(temp.path());
+		const { manager, settings } = await startSession({ agentId: "NoticeOwner", sessionManager: store });
+		const tools = toolSession(temp, settings, {
+			getAgentId: () => "NoticeOwner",
+			getSessionId: () => store.getSessionId(),
+			asyncJobManager: manager,
+			backgroundLifecycle: "interactive",
+		});
+		try {
+			const report = stderr ? '; printf "visible-%s\\n" $((6*7)) >&2' : "";
+			const launch = await new BashTool(tools).execute("launch-redirect", {
+				command: `(printf "QZ-%s\\n" $(( 5*5*1000+11 )) > probe.txt; until test -e finish; do sleep 0.02; done${report}) & until test -s probe.txt; do sleep 0.02; done`,
+				timeout: 30,
+			});
+			const id = launch.details?.backgroundJobs?.[0]?.id;
+			if (!id) throw new Error("Expected background job");
+			if (outcome === "cancelled") expect(manager.cancel(id)).toBe(true);
+			else await Bun.write(temp.join("finish"), "");
+			await settleOwnedJobs(manager);
+			expect(manager.getJob(id)?.status).toBe(outcome);
+
+			const notice = asyncResultMessages()
+				.map(message => textOf(message.content))
+				.find(text => text.includes(id));
+			if (notice === undefined) throw new Error("Expected job notice");
+			const fileStream = `proc://${id}/streams/1`;
+			expect(notice).not.toContain("QZ-25011");
+			expect(notice).not.toContain(fileStream);
+			if (stderr) expect(notice).toContain("visible-42");
+			expect(sessionEntriesContain("QZ-25011")).toBe(false);
+			const file = await new ReadTool(tools).execute("read-redirect", { path: fileStream });
+			expect(textOf(file.content)).toContain("QZ-25011");
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("routes an advisor-owned launch completion through the session", async () => {
 		const { mock, sessionManager } = await startSession({ jobs: "none" });
 		const owner = `${sessionManager.getSessionId()}-advisor`;
