@@ -6,6 +6,7 @@ import * as path from "node:path";
 import {
 	isSqliteCorruptionError,
 	openSqliteDatabase,
+	openSqliteDatabaseSync,
 	openSqliteReader,
 	readSalvageableRows,
 	SALVAGE_MAX_IMAGE_BYTES,
