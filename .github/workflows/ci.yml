@@ -765,12 +765,12 @@ jobs:
    # Builds (does not publish) every release binary on one Linux x64 image in
    # parallel with the test fan-out; the needs are the two native_addons jobs,
    # whose artifacts supply their addons. bun cross-compiles every target;
-   # macOS binaries are Developer ID signed and notarized here too
-   # (rcodesign). Windows legs Authenticode-sign their addon before embedding
-   # it, then the executable (scripts/codesign.ts); that addon is also
-   # what the npm leaf ships. Windows signing follows the release's signing
-   # mode (required unless relaxed). release_smoke then runs each binary on its own
-   # platform.
+   # macOS legs sign and notarize the addon before embedding, then the
+   # executable (rcodesign). Windows legs Authenticode-sign their addon before
+   # embedding it, then sign the executable (scripts/codesign.ts). The signed
+   # Windows addon also ships in the npm leaf. Windows signing follows the
+   # release's signing mode (required unless relaxed). release_smoke then runs
+   # each binary on its own platform.
    # Publishing (npm leaves, GitHub release, build.stencil.so, core npm) is gated on
    # release_gate downstream.
    release_binary:
@@ -858,6 +858,17 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: ${{ matrix.native_targets }}
+         # Chrome may be the first to extract the addon after an upgrade.
+         # Gatekeeper assesses that quarantined Mach-O independently of omp.
+         - name: Sign and notarize macOS native addon
+           if: matrix.platform == 'darwin'
+           env:
+              APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+              APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+              APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+              APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+              APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+           run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          # The standalone binary writes its embedded addon to disk and loads it,
          # where Windows judges the DLL on its own signature. Signed after the
          # version stamp, which leaves an already stamped addon untouched.
@@ -971,28 +982,30 @@ jobs:
            run: |
               set -euo pipefail
               chmod +x "$BINARY"
-              if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict --verbose=2 "$BINARY"; fi
+              if [[ "$RUNNER_OS" == macOS ]]; then
+                verify=(codesign --verify --strict --verbose=2)
+                if [[ "$MACOS_SIGNING" == true ]]; then
+                  # With credentials both files must have a Developer ID Application signature.
+                  verify+=(--test-requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+                fi
+                "${verify[@]}" "$BINARY"
+              fi
               runtime_dir="$(mktemp -d)"
+              if [[ "$RUNNER_OS" == macOS ]]; then export PI_NATIVES_DIR="$runtime_dir/natives"; fi
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test
-         # ci-macos-sign.sh signs ad hoc whenever its step lacks the APPLE_*
-         # credentials, so an ad-hoc binary while the secrets exist means they
-         # stopped reaching it.
-         - name: Assert Developer ID signature
-           if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
-           env:
-              BINARY: binaries/${{ matrix.binary }}
-           run: |
-              info="$(codesign -dvvv "$BINARY" 2>&1)"
-              echo "$info"
-              if grep -qE "flags=.*adhoc|Signature=adhoc" <<< "$info"; then
-                echo "::error::$BINARY is ad-hoc signed (Developer ID signing did not run)"
-                exit 1
+              if [[ "$RUNNER_OS" == macOS ]]; then
+                addons=("$PI_NATIVES_DIR"/*/embedded-*/pi_natives.*.node)
+                if [[ ${#addons[@]} != 1 || ! -f "${addons[0]}" ]]; then
+                  echo "::error::Expected one extracted addon under $PI_NATIVES_DIR"
+                  exit 1
+                fi
+                "${verify[@]}" "${addons[0]}"
+                if [[ "$MACOS_SIGNING" == true ]]; then
+                  # An unstapled Mach-O relies on an online notarization ticket lookup.
+                  spctl -a -t exec -vv "$BINARY" || echo "spctl non-zero (unstapled binary; ticket served online)"
+                fi
               fi
-              # Informational: a bare (unstapled) Mach-O relies on the online
-              # notarization ticket lookup, so surface the Gatekeeper result
-              # without gating the release on it.
-              spctl -a -t exec -vv "$BINARY" || echo "spctl non-zero (expected for unstapled bare binary; ticket served online)"
          - name: Smoke release binary (Alpine)
            if: matrix.alpine
            env:

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Fixed macOS Gatekeeper blocking `omp` when Chrome's browser relay is the first to run after an upgrade ([#22863](https://github.com/can1357/oh-my-pi/issues/22863)).
 
 ## [19.6.1] - 2026-12-14
 

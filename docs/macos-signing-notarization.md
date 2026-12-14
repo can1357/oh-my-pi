@@ -1,44 +1,39 @@
 # macOS signing & notarization
 
 The compiled macOS `omp` binaries (served by build.stencil.so and attached to
-GitHub Releases) can be signed with a
-**Developer ID Application** certificate and **notarized** by Apple. This makes
-them eligible for Gatekeeper acceptance when the notarization ticket is
-available. The repository also maintains a Homebrew tap; formula installs
-have different quarantine behavior from browser downloads (see below).
+GitHub Releases) and the native addons embedded in them can be signed with a
+**Developer ID Application** certificate and **notarized** by Apple. Gatekeeper
+can assess the extracted addon independently: Chrome can quarantine it when the
+browser relay is the first process to run after an upgrade.
 
 Like every other release build, the macOS binaries are built and signed on
 Linux: the Darwin legs of the `release_binary` matrix
-(`.github/workflows/ci.yml`) cross-compile them with bun and sign them with
-`scripts/ci-macos-sign.sh`, which drives
-[rcodesign](https://github.com/indygreg/apple-platform-rs) (the open-source
+(`.github/workflows/ci.yml`) sign the addon, cross-compile the executable with
+bun, and sign the executable. Both signatures use `scripts/ci-macos-sign.sh`,
+which drives [rcodesign](https://github.com/indygreg/apple-platform-rs) (the open-source
 implementation of `codesign` and `notarytool`, pinned and sha256-checked by the
 script). With all five `APPLE_*` repository secrets below configured, the
 script signs with the Developer ID and notarizes; with none, it signs ad hoc
-(same entitlements) so releases still run. A partial set is an error.
+so releases still run. A partial set is an error.
 
 ## How it works
 
-1. `ci:release:build-binaries` cross-compiles the binary on Linux. Bun's own
-   signature is not shippable: arm64 gets a bare linker signature, and x86_64
-   keeps the Bun runtime's Developer ID signature, which no longer matches the
-   appended payload.
-2. `scripts/ci-macos-sign.sh` replaces it. With credentials it:
-   - signs with the Developer ID certificate, the hardened runtime
-     (`--code-signature-flags runtime`), a secure timestamp
-     (`--for-notarization`), and `scripts/macos-entitlements.plist`, keeping
-     the file name (`omp-darwin-<arch>`) as the signing identifier;
-   - packages the binary in a ZIP and submits it with
-     `rcodesign notary-submit --wait`, retrying a failed submission up to three
-     times. Credential files are removed on exit.
-3. `release_smoke` runs each binary on its own hardware (`macos-15-intel`,
-   `macos-15`) before anything publishes: `codesign --verify --strict`,
-   then `--version` and `--smoke-test` under the final signature, which is the
-   hardened-runtime launch check. When signing secrets are configured it also
-   asserts that the signature is not ad-hoc. `release_github` and
-   `release_build` (build.stencil.so) publish these same artifacts, so nothing
-   re-verifies the published assets.
-4. For non-canary releases, `release_brew` regenerates and pushes the tap formula,
+1. `release_binary` installs the stamped native addon, then signs and notarizes
+   it before `ci:release:build-binaries` embeds its bytes.
+2. `ci:release:build-binaries` cross-compiles the executable on Linux. Bun's
+   arm64 output has a bare linker signature, and its x86_64 output keeps the
+   Bun runtime's Developer ID signature, which no longer matches the payload.
+   The workflow replaces that signature and notarizes the executable.
+3. `scripts/ci-macos-sign.sh` uses the file name as the signing identifier and
+   applies `scripts/macos-entitlements.plist` only to the executable. With
+   credentials it signs with the hardened runtime and a secure timestamp,
+   submits a ZIP of the signed file, and waits for Apple to accept it.
+4. `release_smoke` runs `--version` and `--smoke-test` on Intel and arm64 macOS.
+   It checks the executable and the addon it extracts with
+   `codesign --verify --strict` and requires Developer ID signatures when
+   signing secrets are configured. `release_github` and `release_build`
+   (build.stencil.so) publish these same artifacts.
+5. For non-canary releases, `release_brew` regenerates and pushes the tap formula,
    pointing at the build.stencil.so downloads, once `release_build` has
    published them. It skips when
    `HOMEBREW_TAP_DEPLOY_KEY` is absent; that secret is separate from signing.
@@ -53,7 +48,7 @@ bridge, so the hardened runtime needs:
 | `com.apple.security.cs.allow-jit`                        | JavaScriptCore JITs at runtime.                                                                                                                                                                                                                                                                                               |
 | `com.apple.security.cs.allow-unsigned-executable-memory` | JSC executable memory pages.                                                                                                                                                                                                                                                                                                  |
 | `com.apple.security.automation.apple-events`             | Allows macOS to prompt for Automation permission when `xcrun mcpbridge` connects to Xcode; without it, first-time Xcode MCP initialization hangs until timeout.                                                                                                                                                               |
-| `com.apple.security.cs.disable-library-validation`       | omp extracts its native addon (`pi_natives.<triple>.node`) and other optional dylibs to a runtime cache and `dlopen()`s them. They do not share the main binary's Team ID, so without this the hardened runtime aborts with _"mapping process and mapped file have different Team IDs"_ — breaking effectively every command. |
+| `com.apple.security.cs.disable-library-validation`       | `omp` loads optional dylibs and can load addons outside the signed standalone build. They need not share the executable's Team ID; without this entitlement macOS rejects those loads. |
 
 Without `disable-library-validation`, a signed+notarized binary signs and
 notarizes fine but **fails at first real use**. `release_smoke` runs
@@ -62,9 +57,9 @@ anything publishes.
 
 ### Stapling limitation (important)
 
-A bare Mach-O executable **cannot be stapled** (`stapler` only supports
-`.app`/`.pkg`/`.dmg`). The binary is genuinely notarized — the notary service
-returns `Accepted` and the ticket exists on Apple's servers keyed to its cdhash — but
+A bare Mach-O executable or addon **cannot be stapled** (`stapler` only supports
+`.app`/`.pkg`/`.dmg`). The ticket for each signed Mach-O is on Apple's servers
+after notarization returns `Accepted`, keyed to its cdhash, but
 the ticket must be fetched online rather than read from the executable.
 `release_smoke` reports `spctl -a -t exec -vv` for visibility but does
 not gate the release on it: an unstapled bare binary can produce a non-zero
@@ -151,10 +146,10 @@ You can exercise the full sign+notarize path on a Linux machine (real cert +
 API key) by exporting the five env vars and running:
 
 ```sh
+# Install the stamped arm64 addon and export the five APPLE_* variables first.
+bash scripts/ci-macos-sign.sh packages/natives/native/pi_natives.darwin-arm64.node
 RELEASE_TARGETS=darwin-arm64 bun run ci:release:build-binaries
-APPLE_CERTIFICATE_P12=… APPLE_CERTIFICATE_PASSWORD=… \
-APPLE_API_KEY_ID=… APPLE_API_ISSUER_ID=… APPLE_API_KEY=… \
-  bash scripts/ci-macos-sign.sh packages/coding-agent/binaries/omp-darwin-arm64
+bash scripts/ci-macos-sign.sh packages/coding-agent/binaries/omp-darwin-arm64
 ```
 
 Without the env vars the same command signs ad hoc.

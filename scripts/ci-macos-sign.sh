@@ -1,35 +1,25 @@
 #!/usr/bin/env bash
 #
-# Sign a compiled macOS `omp` binary on Linux: with a Developer ID identity
-# and notarization when the credentials are configured, ad hoc otherwise.
+# Sign a macOS Mach-O executable or native addon (.node) on Linux: with a
+# Developer ID identity and notarization when configured, ad hoc otherwise.
 #
 # The release build (`ci:release:build-binaries`) cross-compiles the binary on
 # Linux, where Bun's own signature is not usable as shipped: the arm64 binary
 # carries a bare linker signature, and the x86_64 one keeps the Bun runtime's
-# Developer ID signature, which no longer matches the appended payload. This
-# script *replaces* it with
-#   - with credentials: a Developer ID Application signature plus the hardened
-#     runtime, a secure timestamp, and the JIT, Apple Events, and
-#     library-validation entitlements that the Bun runtime, Xcode MCP bridge,
-#     and runtime-extracted native addon require (see
-#     scripts/macos-entitlements.plist), then notarizes the result with App
-#     Store Connect API credentials;
-#   - without any: an ad-hoc signature with the same entitlements, so the
-#     binary runs (forks and releases before the secrets exist).
+# Developer ID signature, which no longer matches the appended payload.
+# This script replaces it and also signs the stamped addon before bundling:
+#   - with credentials: a Developer ID Application signature, hardened runtime,
+#     and secure timestamp, then notarization with App Store Connect API credentials;
+#   - without credentials: an ad-hoc signature, so fork builds still run.
+# Only the executable receives the JIT, Apple Events, and library-validation
+# entitlements (see scripts/macos-entitlements.plist).
 # Both go through rcodesign (github.com/indygreg/apple-platform-rs, pinned and
 # sha256-checked below), the open-source implementation of codesign and
-# notarytool. The signing identifier is the file name (omp-darwin-<arch>),
-# as every release before had it.
+# notarytool. The signing identifier is the file name.
 #
-# A bare Mach-O executable cannot be stapled (stapling only supports .app/.pkg/
-# .dmg), so the notarization ticket is served online: Gatekeeper fetches it by
-# cdhash on first assessment. `curl` downloads and Homebrew *formula* installs do
-# not set the quarantine bit, so they never invoke Gatekeeper; for an offline,
-# quarantined cask we would need a stapleable .pkg/.dmg wrapper (follow-up).
-# Apple's `codesign --verify --strict` and the launch check under the final
-# signature run on a macOS runner afterwards (release_smoke in
-# .github/workflows/ci.yml); notarization itself rejects a malformed signature
-# first.
+# A bare Mach-O cannot be stapled, so Gatekeeper fetches its notarization
+# ticket by cdhash on first assessment. release_smoke verifies the executable
+# and its extracted addon with Apple's codesign on macOS after this runs.
 #
 # Credentials (GitHub Actions secrets; all five or none):
 #   APPLE_CERTIFICATE_P12        base64 of the Developer ID Application .p12 bundle
@@ -68,11 +58,10 @@ if ((${#set_vars[@]} && ${#missing[@]})); then
 fi
 developer_id=$((${#set_vars[@]} > 0))
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENTITLEMENTS="$SCRIPT_DIR/macos-entitlements.plist"
-if [[ ! -f "$ENTITLEMENTS" ]]; then
-	echo "ci-macos-sign: entitlements not found: $ENTITLEMENTS" >&2
-	exit 1
+sign_options=(--binary-identifier "$(basename "$BINARY")")
+if [[ "$BINARY" != *.node ]]; then
+	SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+	sign_options+=(--entitlements-xml-file "$SCRIPT_DIR/macos-entitlements.plist")
 fi
 
 # rcodesign 0.29.0, linux-musl, per host arch.
@@ -96,7 +85,7 @@ curl -fsSL --retry 3 -o "$tarball" \
 echo "$sha  $tarball" | sha256sum -c - >/dev/null
 tar -xzf "$tarball" -C "$WORKDIR" --strip-components=1
 RCODESIGN="$WORKDIR/rcodesign"
-sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+sign=("$RCODESIGN" sign "${sign_options[@]}")
 
 if ((!developer_id)); then
 	echo "ci-macos-sign: no APPLE_* credentials; signing ad hoc"
