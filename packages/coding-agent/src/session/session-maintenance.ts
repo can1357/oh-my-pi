@@ -141,6 +141,7 @@ import {
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
+import { hasStrippableActiveContextImages, planRejectedImageRepair } from "./rejected-image-recovery";
 import {
 	resolveCompactionConfiguredTarget,
 	resolveContextPromotionConfiguredTarget,
@@ -1145,6 +1146,36 @@ export class SessionMaintenance {
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
+	hasStrippableActiveContextImages(): boolean {
+		return hasStrippableActiveContextImages(this.#host.sessionManager.getModelBranchView(), this.#model);
+	}
+
+	/** Strip rejected carriers from the active model history while keeping the transcript intact. */
+	async stripActiveContextImages(): Promise<{ removed: number }> {
+		const generation = this.#host.promptGeneration();
+		const assertCurrent = this.#historyReductionGuard({
+			isCurrent: () => !this.#host.isDisposed() && this.#host.promptGeneration() === generation,
+		});
+		const countOptions = { excludeEncryptedReasoning: true } as const;
+		const plan = planRejectedImageRepair(this.#host.sessionManager.getModelBranchView(), this.#model, entry => {
+			const message = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+			return message ? this.#tokenizer.countMessage(message, countOptions) : 0;
+		});
+		if (!plan) return { removed: 0 };
+		try {
+			const adopted = await this.#commitHistoryReduction(
+				plan.delta,
+				plan.savings,
+				assertCurrent,
+				"strip-rejected-images",
+			);
+			return { removed: adopted ? plan.removed : 0 };
+		} catch (error) {
+			if (error instanceof CompactionCancelledError) return { removed: 0 };
+			throw error;
+		}
+	}
+
 	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
 	async #commitShake(
 		delta: ShakeDelta,
@@ -1163,6 +1194,21 @@ export class SessionMaintenance {
 			tokensFreed: result.tokensFreed,
 			...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
 		};
+		await this.#commitHistoryReduction(
+			delta,
+			savings,
+			assertCurrent,
+			result.mode === "images" ? "drop-images" : "shake",
+		);
+		return result;
+	}
+
+	async #commitHistoryReduction(
+		delta: ShakeDelta,
+		savings: readonly (readonly [entryIndex: number, tokens: number])[],
+		assertCurrent: () => void,
+		reason: string,
+	): Promise<boolean> {
 		const manager = this.#host.sessionManager;
 		const sessionId = this.#host.sessionId();
 		const navigation = manager.branchNavigationRevision;
@@ -1190,18 +1236,42 @@ export class SessionMaintenance {
 			manager.branchNavigationRevision !== navigation ||
 			(manager.getLeafId() !== id && !manager.getBranchView().some(entry => entry.id === id))
 		) {
-			return result;
+			return false;
 		}
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
+		this.#host.resetAdvisorRuntimes(reason);
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
-		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
-		return result;
+		if (delta.marker) {
+			const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
+			await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
+		}
+		return true;
+	}
+
+	#historyReductionGuard(opts: SessionShakeOptions): () => void {
+		const manager = this.#host.sessionManager;
+		const leaf = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const navigation = manager.branchNavigationRevision;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		return () => {
+			if (
+				opts.signal?.aborted ||
+				opts.isCurrent?.() === false ||
+				this.#model !== model ||
+				this.#host.sessionId() !== sessionId ||
+				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
+				manager.bodyRevision !== revision ||
+				manager.branchNavigationRevision !== navigation
+			) {
+				throw new CompactionCancelledError();
+			}
+		};
 	}
 
 	/**
@@ -1225,24 +1295,7 @@ export class SessionMaintenance {
 	 */
 	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
 		const manager = this.#host.sessionManager;
-		const leaf = manager.getLeafId();
-		const revision = manager.bodyRevision;
-		const navigation = manager.branchNavigationRevision;
-		const model = this.#model;
-		const sessionId = this.#host.sessionId();
-		const assertCurrent = () => {
-			if (
-				opts.signal?.aborted ||
-				opts.isCurrent?.() === false ||
-				this.#model !== model ||
-				this.#host.sessionId() !== sessionId ||
-				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
-				manager.bodyRevision !== revision ||
-				manager.branchNavigationRevision !== navigation
-			) {
-				throw new CompactionCancelledError();
-			}
-		};
+		const assertCurrent = this.#historyReductionGuard(opts);
 		assertCurrent();
 		const branchEntries = manager.getModelBranch();
 		const savings: [entryIndex: number, tokens: number][] = [];

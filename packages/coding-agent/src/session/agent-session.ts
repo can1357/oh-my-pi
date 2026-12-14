@@ -2987,6 +2987,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
+			rejectedImageRecovery: {
+				hasStrippableImages: () => this.#maintenance.hasStrippableActiveContextImages(),
+				strip: () => this.#maintenance.stripActiveContextImages(),
+			},
 			withBranchTransition: operation => {
 				const result = this.#bash.withBranchTransition(operation);
 				// The cut branch may hold the live preset's entry: record it where the session now continues.
@@ -6402,6 +6406,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
 			if (activeGoal) {
+				if (this.#recovery.canRecoverRejectedContext(msg)) {
+					const didRetry = await this.#recovery.handleRetryableError(msg);
+					if (didRetry) {
+						endLoop({ continuing: true });
+						return;
+					}
+				}
 				// Payload rejections and overflows the chain may take get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
 				if (
 					(AIError.isPayloadRejection(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) &&

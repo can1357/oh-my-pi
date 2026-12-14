@@ -6,7 +6,7 @@ import {
 	type ShakeApplicationRegion,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
@@ -26,7 +26,7 @@ type PersistedSpan = { end: number; digest: string };
 type Replacement = { replacement: string; replacementTokens: number; level: ShakeActionLevel };
 /** Sparse edits address an ancestor entry, never the transient message index. */
 export type ShakeEdit = { entryId: string } & (
-	| { kind: "images" | "thinking" | "suppressNote" }
+	| { kind: "images" | "rejectedImages" | "historyRewrite" | "thinking" | "suppressNote" }
 	| (Replacement &
 			(
 				| {
@@ -187,6 +187,80 @@ function writable<T extends Editable>(entry: T): T {
 	return { ...entry, message };
 }
 
+/** Text block that takes a rejected image's place, so the turn keeps its shape. */
+export const STRIPPED_IMAGE_PLACEHOLDER = "[pruned: image removed]";
+
+function stripRejectedContentImages(content: UserContentBlock[], apply: boolean): number {
+	let count = 0;
+	for (let index = 0; index < content.length; index++) {
+		if (content[index]!.type !== "image") continue;
+		if (apply) content[index] = { type: "text", text: STRIPPED_IMAGE_PLACEHOLDER };
+		count++;
+	}
+	return count;
+}
+
+function stripRejectedEntryImages(entry: Editable, apply: boolean): number {
+	if (entry.type === "custom_message") {
+		return typeof entry.content === "string" ? 0 : stripRejectedContentImages(entry.content, apply);
+	}
+	const message = entry.message;
+	switch (message.role) {
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+			return typeof message.content === "string" ? 0 : stripRejectedContentImages(message.content, apply);
+		case "toolResult":
+			return stripRejectedContentImages(message.content, apply);
+		case "bashExecution": {
+			const count = message.images?.length ?? 0;
+			if (apply && count > 0) message.images = undefined;
+			return count;
+		}
+		case "fileMention": {
+			let count = 0;
+			for (let index = 0; index < message.files.length; index++) {
+				const file = message.files[index]!;
+				if (!file.image) continue;
+				if (apply) {
+					message.files[index] = {
+						...file,
+						image: undefined,
+						content: file.content || STRIPPED_IMAGE_PLACEHOLDER,
+					};
+				}
+				count++;
+			}
+			return count;
+		}
+		default:
+			return 0;
+	}
+}
+
+/** Native Responses computer results send a required metadata screenshot, not the content images. */
+export function countRejectedImages(entry: Editable, metadataWire: boolean): number {
+	if (
+		metadataWire &&
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		entry.message.providerMetadata?.type === "computer"
+	) {
+		return 0;
+	}
+	return stripRejectedEntryImages(entry, false);
+}
+
+/** Copy-on-write application for a carrier selected by rejected-image recovery. */
+export function applyRejectedImages(entry: Editable): Editable {
+	const copy = writable(entry);
+	if (copy.type === "message" && copy.message.role === "fileMention") {
+		copy.message.files = copy.message.files.slice();
+	}
+	return stripRejectedEntryImages(copy, true) > 0 ? copy : entry;
+}
+
 function nonnegative(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -195,6 +269,8 @@ function isEdit(value: unknown): value is ShakeEdit {
 	if (!isRecord(value) || typeof value.entryId !== "string") return false;
 	switch (value.kind) {
 		case "images":
+		case "rejectedImages":
+		case "historyRewrite":
 		case "thinking":
 		case "suppressNote":
 			return true;
@@ -298,6 +374,7 @@ class ShakePass {
 	constructor(
 		readonly path: SessionEntry[],
 		readonly indices: Map<string, number>,
+		readonly at: number,
 	) {}
 
 	copy<T extends Editable>(entry: T): T {
@@ -316,6 +393,15 @@ class ShakePass {
 		switch (op.kind) {
 			case "images":
 				this.path[pos] = applyShakeImages(entry).entry;
+				return;
+			case "rejectedImages":
+				this.path[pos] = applyRejectedImages(entry);
+				return;
+			case "historyRewrite":
+				if (entry.type === "message" && entry.message.role === "user") {
+					const historyRewriteAt = Math.max(entry.message.historyRewriteAt ?? this.at, this.at);
+					this.path[pos] = { ...entry, message: { ...entry.message, historyRewriteAt } };
+				}
 				return;
 			case "suppressNote":
 				this.path[pos] = suppressNote(entry);
@@ -398,7 +484,7 @@ export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
 			const delta = event.data;
 			if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
-				const pass = new ShakePass(projected, indices);
+				const pass = new ShakePass(projected, indices, delta.at);
 				for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
 				applyShakeRegions(pass.items, delta.at, observeSplice);
 				if (validAnchor(delta.anchor)) pass.applyAnchor(delta.anchor);
