@@ -71,14 +71,19 @@ interface PendingOps {
 	readonly ops: TspOp[];
 	start: number;
 	overflow: { readonly json: string; readonly bytes: number } | undefined;
+	/** Editable node ids whose `edit` flag is paused until their split text finishes. */
+	pausedEdit?: Set<string>;
 }
 
 /**
  * An op that won't fit even in an empty frame. Expand only that op, in place,
  * so eviction, ack pacing and late settle/focus ops keep their usual ordering.
+ * Editable text nodes have `edit` disabled until every piece arrives so an
+ * in-place edit cannot emit a truncated full-source `change` event.
  * The writer measures each piece again, including JSON escapes and its envelope.
  */
-function splitFrameOp(ops: TspOp[], at: number): boolean {
+function splitFrameOp(pending: PendingOps, at: number, isEditable: (id: string) => boolean): boolean {
+	const { ops } = pending;
 	const op = ops[at]!;
 	if (op[0] === "add") {
 		const [, , parent, before, node] = op;
@@ -101,14 +106,21 @@ function splitFrameOp(ops: TspOp[], at: number): boolean {
 			TSP_TEXT_KINDS.some(k => k === node.k)
 		) {
 			const shell: TspNode = { ...node };
-			shell.p = { ...props, text: "" };
+			const editable = "edit" in props && props.edit === true;
+			shell.p = editable ? { ...props, text: "", edit: false } : { ...props, text: "" };
 			ops[at] = ["add", node.id, parent, before, shell];
-			ops.splice(at + 1, 0, ["text", node.id, "append", props.text]);
+			if (editable) {
+				(pending.pausedEdit ??= new Set()).add(node.id);
+				ops.splice(at + 1, 0, ["text", node.id, "append", props.text], ["set", node.id, { edit: true }]);
+			} else {
+				ops.splice(at + 1, 0, ["text", node.id, "append", props.text]);
+			}
 			return true;
 		}
 		return false;
 	}
 	if (op[0] !== "text" && op[0] !== "splice") return false;
+	const id = op[1];
 	const text = op[0] === "text" ? op[3] : op[4];
 	let cut = Math.floor(text.length / 2);
 	if (cut === 0) return false;
@@ -116,13 +128,16 @@ function splitFrameOp(ops: TspOp[], at: number): boolean {
 	if (cut === text.length) return false;
 	const first = text.slice(0, cut);
 	const rest = text.slice(cut);
-	if (op[0] === "text") {
-		ops[at] = ["text", op[1], op[2], first];
-		ops.splice(at + 1, 0, ["text", op[1], "append", rest]);
+	const headOp: TspOp = op[0] === "text" ? ["text", id, op[2], first] : ["splice", id, op[2], op[3], first];
+	// Delete only once; insert subsequent pieces before the retained suffix.
+	const tailOp: TspOp = op[0] === "text" ? ["text", id, "append", rest] : ["splice", id, op[2] + cut, 0, rest];
+	if (!pending.pausedEdit?.has(id) && isEditable(id)) {
+		(pending.pausedEdit ??= new Set()).add(id);
+		ops[at] = ["set", id, { edit: false }];
+		ops.splice(at + 1, 0, headOp, tailOp, ["set", id, { edit: true }]);
 	} else {
-		// Delete only once; insert subsequent pieces before the retained suffix.
-		ops[at] = ["splice", op[1], op[2], op[3], first];
-		ops.splice(at + 1, 0, ["splice", op[1], op[2] + cut, 0, rest]);
+		ops[at] = headOp;
+		ops.splice(at + 1, 0, tailOp);
 	}
 	return true;
 }
@@ -512,7 +527,8 @@ export class NativeBackend {
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			pending.overflow = undefined;
-			if (overhead + size > MAX_FRAME_BYTES && splitFrameOp(ops, end)) continue;
+			if (overhead + size > MAX_FRAME_BYTES && splitFrameOp(pending, end, id => this.#reconciler!.isEditable(id)))
+				continue;
 			if (separator && bytes + 1 + size > MAX_FRAME_BYTES) {
 				pending.overflow = { json, bytes: size };
 				break;

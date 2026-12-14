@@ -510,6 +510,12 @@ export class Reconciler {
 		return path.reverse();
 	}
 
+	/** Whether wire id `id` is currently reconciled with `edit: true`. */
+	isEditable(id: string): boolean {
+		const rec = this.#byId.get(id);
+		return Boolean(rec && !rec.released && rec.props?.edit === true);
+	}
+
 	/**
 	 * The key of the child of node `id` that wire id `item` names (a `list`
 	 * selection), or `item` itself when it names no child (picker item ids).

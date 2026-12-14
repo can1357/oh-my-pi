@@ -1356,6 +1356,37 @@ describe("native pacing and transport", () => {
 		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
+	it("keeps editing disabled on a split editable document until every text chunk arrives", async () => {
+		const source = signal("A".repeat(1_100_000));
+		const h = await mount(() => ({ main: <doc key="plan" edit text={source} /> }), {
+			credits: 1,
+			autoAck: false,
+		});
+		const planProps = () => h.doc().tree("main/plan").p as { edit?: boolean; text?: string };
+		// Initial mount splits across multiple frames; every intermediate frame keeps edit disabled.
+		expect(planProps().edit).toBe(false);
+		expect(planProps().text?.length ?? 0).toBeLessThan(1_100_000);
+		while ((planProps().text?.length ?? 0) < 1_100_000) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: "A".repeat(1_100_000) });
+
+		// Replacing an already-editable document with an oversized body also disables editing mid-split.
+		const replacement = "B".repeat(1_100_000);
+		h.tern.ackAll();
+		h.run(() => source.set(replacement));
+		expect(planProps().edit).toBe(false);
+		expect(planProps().text?.length ?? 0).toBeLessThan(replacement.length);
+		while ((planProps().text?.length ?? 0) < replacement.length) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: replacement });
+	});
+
 	it("chunks frames over the negotiated APC limit", async () => {
 		const long = "é漢🙂 ".repeat(40);
 		const h = await mount(() => ({ main: <text>{long}</text> }), { apc: 32 });
