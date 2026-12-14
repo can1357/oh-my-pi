@@ -583,7 +583,7 @@ export function addFlag(id: number | undefined, flag: Flag): number {
 }
 
 function statusFromId(id: number | undefined): number | undefined {
-	return id && !isClassified(id) ? id : undefined;
+	return typeof id === "number" && !isClassified(id) && id >= 100 && id <= 599 ? id : undefined;
 }
 
 /** HTTP status on an error. `structural` reads status fields and causes only, not status codes named in message text. */
@@ -645,8 +645,8 @@ export function statusFromAssistantError(
 ): number | undefined {
 	if (message.errorStatus !== undefined) return message.errorStatus;
 	if (opts?.rawId === true) {
-		const rawId = message.errorId;
-		if (typeof rawId === "number" && rawId >= 100 && rawId <= 599) return rawId;
+		const raw = statusFromId(message.errorId);
+		if (raw !== undefined) return raw;
 	}
 	if (
 		opts?.skipMessage === true ||
