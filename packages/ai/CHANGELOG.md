@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native Mistral Vibe ACP support: the `mistral-vibe-acp` provider streams through an installed official `vibe-acp` child and brokers its `omp_*` MCP tool calls back to OMP tools; `tools/vibe-acp-orchestrator` adds a bounded `delegate_to_vibe` task tool over the same ACP runner.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
