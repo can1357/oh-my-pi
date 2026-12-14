@@ -162,6 +162,19 @@ import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } f
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import {
+	type ContextPruneInspection,
+	type ElideToolResultsRequest,
+	type ElideToolResultsResult,
+	formatPrunedToolResultsArtifact,
+	inspectBranchContext,
+	planImagePrune,
+	planToolResultElision,
+	type PruneContextHost,
+	type PruneImagesResult,
+	resolveActiveContextWindow,
+	type ShakeContextResult,
+} from "./context-prune";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -808,6 +821,11 @@ export class SessionMaintenance {
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
 	#deferredResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
+	/** Monotonic sequence counter for surgical prune mutations. */
+	#pruneSequence = 0;
+	/** Branch-local edits accumulated until a subsequent provider response accepts them. */
+	#pendingPruneRollbacks: Array<{ id: string; seq: number }> = [];
+	#pendingLiveContextSync = false;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
 	 * dead end. Membership suppresses the repeated rescue + warning while no cut
@@ -1152,26 +1170,52 @@ export class SessionMaintenance {
 		result: ShakeResult,
 		opts: SessionShakeOptions,
 		assertCurrent: () => void,
+		trackPrune: boolean,
 	): Promise<ShakeResult> {
-		const idle = opts.idleMarker;
-		delta.marker = {
-			...(idle ?? {
-				method: result.usedSpotlight ? "spotlight" : "shake",
-				trigger: "shake",
-				tokensBefore: Math.round(this.#host.getContextUsage()?.tokens ?? 0),
-			}),
-			tokensFreed: result.tokensFreed,
-			...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
-		};
+		if (!trackPrune) {
+			const idle = opts.idleMarker;
+			delta.marker = {
+				...(idle ?? {
+					method: result.usedSpotlight ? "spotlight" : "shake",
+					trigger: "shake",
+					tokensBefore: Math.round(this.#host.getContextUsage()?.tokens ?? 0),
+				}),
+				tokensFreed: result.tokensFreed,
+				...(idle && idle.tokensBefore > 0
+					? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) }
+					: {}),
+			};
+		}
+		await this.#publishShakeDelta(
+			delta,
+			savings,
+			assertCurrent,
+			result.mode === "images" ? "drop-images" : "shake",
+			trackPrune,
+		);
+		return result;
+	}
+
+	async #publishShakeDelta(
+		delta: ShakeDelta,
+		savings: readonly (readonly [entryIndex: number, tokens: number])[],
+		assertCurrent: () => void,
+		rebaseReason: string,
+		trackPrune: boolean,
+	): Promise<boolean> {
 		const manager = this.#host.sessionManager;
 		const sessionId = this.#host.sessionId();
 		const navigation = manager.branchNavigationRevision;
 		const id = await manager.appendShakeDelta(delta, () => {
 			assertCurrent();
+			if (savings.length === 0) return;
 			// A running turn may have appended its provider usage while the artifact was being saved.
 			// Credit the prefix of the anchor that's current at publication, not the one at plan time.
 			const branch = manager.getModelBranchView();
-			const { anchorIndex, isAnchored } = branchUsageAnchor(branch);
+			const compaction = trackPrune
+				? resolveActiveContextWindow(branch, { model: this.#model }).compaction
+				: undefined;
+			const { anchorIndex, isAnchored } = branchUsageAnchor(branch, compaction);
 			const anchor = branch[anchorIndex];
 			if (anchor?.type !== "message" || anchor.message.role !== "assistant") return;
 			let removed = 0;
@@ -1190,18 +1234,46 @@ export class SessionMaintenance {
 			manager.branchNavigationRevision !== navigation ||
 			(manager.getLeafId() !== id && !manager.getBranchView().some(entry => entry.id === id))
 		) {
-			return result;
+			return false;
 		}
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
+		if (trackPrune) {
+			this.#pendingLiveContextSync = true;
+			this.#pendingPruneRollbacks.push({ id, seq: ++this.#pruneSequence });
+		}
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
+		this.#host.resetAdvisorRuntimes(rebaseReason);
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
-		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
-		return result;
+		if (delta.marker) {
+			const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
+			await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
+		}
+		return true;
+	}
+
+	#captureShakeScope(opts: Pick<SessionShakeOptions, "signal" | "isCurrent"> = {}): () => void {
+		const manager = this.#host.sessionManager;
+		const leaf = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const navigation = manager.branchNavigationRevision;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		return () => {
+			if (
+				opts.signal?.aborted ||
+				opts.isCurrent?.() === false ||
+				this.#model !== model ||
+				this.#host.sessionId() !== sessionId ||
+				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
+				manager.bodyRevision !== revision ||
+				manager.branchNavigationRevision !== navigation
+			) {
+				throw new CompactionCancelledError();
+			}
+		};
 	}
 
 	/**
@@ -1223,28 +1295,14 @@ export class SessionMaintenance {
 	 * No-op (zero counts) when nothing is eligible, and a `thinking` run whose
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
 	 */
-	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
-		const manager = this.#host.sessionManager;
-		const leaf = manager.getLeafId();
-		const revision = manager.bodyRevision;
-		const navigation = manager.branchNavigationRevision;
-		const model = this.#model;
-		const sessionId = this.#host.sessionId();
-		const assertCurrent = () => {
-			if (
-				opts.signal?.aborted ||
-				opts.isCurrent?.() === false ||
-				this.#model !== model ||
-				this.#host.sessionId() !== sessionId ||
-				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
-				manager.bodyRevision !== revision ||
-				manager.branchNavigationRevision !== navigation
-			) {
-				throw new CompactionCancelledError();
-			}
-		};
+	shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
+		return this.#shake(mode, opts, false);
+	}
+
+	async #shake(mode: ShakeMode, opts: SessionShakeOptions, trackPrune: boolean): Promise<ShakeResult> {
+		const assertCurrent = this.#captureShakeScope(opts);
 		assertCurrent();
-		const branchEntries = manager.getModelBranch();
+		const branchEntries = this.#host.sessionManager.getModelBranch();
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
@@ -1267,7 +1325,7 @@ export class SessionMaintenance {
 			}
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
-			return this.#commitShake(delta, savings, result, opts, assertCurrent);
+			return this.#commitShake(delta, savings, result, opts, assertCurrent, trackPrune);
 		}
 
 		if (mode === "thinking") {
@@ -1327,13 +1385,17 @@ export class SessionMaintenance {
 				tokensFreed,
 			};
 			if (removed === 0 && notesDropped === 0) return result;
-			return this.#commitShake(delta, savings, result, opts, assertCurrent);
+			return this.#commitShake(delta, savings, result, opts, assertCurrent, trackPrune);
 		}
 
 		const wire = this.#thinkingWire();
+		const window = trackPrune ? resolveActiveContextWindow(branchEntries, { model: this.#model }) : undefined;
+		if (window && window.startIndex >= branchEntries.length) {
+			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+		}
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			keepBoundaryId: this.#readBoundaryId(branchEntries),
+			keepBoundaryId: window ? branchEntries[window.startIndex]?.id : this.#readBoundaryId(branchEntries),
 			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
 			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
 		});
@@ -1462,7 +1524,7 @@ export class SessionMaintenance {
 					}
 				: {}),
 		};
-		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent);
+		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent, trackPrune);
 	}
 
 	/**
@@ -1567,6 +1629,163 @@ export class SessionMaintenance {
 			signal: opts.signal,
 			spotlightClient: opts.spotlightClient,
 		});
+	}
+
+	/** Narrow surgical-pruning host exposed to the discoverable `prune_context` tool. */
+	createPruneContextHost(): PruneContextHost {
+		return {
+			inspectContext: limit => this.inspectContext(limit),
+			pruneImages: options => this.pruneImages(options),
+			elideToolResults: options => this.elideToolResults(options),
+			shakeContext: () => this.shakeContext(),
+		};
+	}
+
+	/** Inspect active branch context (images + heaviest prunable tool results). */
+	inspectContext(limit?: number): ContextPruneInspection {
+		const branchEntries = this.#host.sessionManager.getModelBranchView();
+		const protectedTools = this.#withPlanProtection(DEFAULT_SHAKE_CONFIG).protectedTools;
+		return inspectBranchContext(branchEntries, this.#tokenizer, {
+			limit,
+			model: this.#model,
+			protectedTools,
+		});
+	}
+
+	/** Surgically prune older images from model context, keeping the newest `keepRecent` blocks. */
+	async pruneImages(options: { keepRecent?: number } = {}): Promise<PruneImagesResult> {
+		const assertCurrent = this.#captureShakeScope();
+		const branchEntries = this.#host.sessionManager.getModelBranchView();
+		const protectedTools = this.#withPlanProtection(DEFAULT_SHAKE_CONFIG).protectedTools;
+		const { removed, tokensFreed, plan } = planImagePrune(branchEntries, this.#tokenizer, {
+			keepRecent: options.keepRecent,
+			model: this.#model,
+			protectedTools,
+		});
+		if (plan) await this.#publishShakeDelta(plan.delta, plan.savings, assertCurrent, "prune-images", true);
+		return { removed, tokensFreed };
+	}
+
+	/** Surgically elide targeted or oversized tool results, offloading originals to `local://`. */
+	async elideToolResults(options: ElideToolResultsRequest): Promise<ElideToolResultsResult> {
+		const assertCurrent = this.#captureShakeScope();
+		const protectedTools = this.#withPlanProtection(DEFAULT_SHAKE_CONFIG).protectedTools;
+		let reservedArtifact: { id?: string; path?: string };
+		try {
+			reservedArtifact = await this.#host.sessionManager.allocateArtifactPath();
+		} catch (error) {
+			throw new Error("prune_context could not allocate a recovery artifact", { cause: error });
+		}
+		const artifactId = reservedArtifact.id;
+		const artifactPath = reservedArtifact.path;
+		if (!artifactId || !artifactPath) {
+			if (artifactPath) {
+				await fs.rm(artifactPath, { force: true }).catch((error: unknown) => {
+					logger.warn("Failed to remove incomplete prune artifact reservation", {
+						path: artifactPath,
+						error: toError(error).message,
+					});
+				});
+			}
+			throw new Error("prune_context could not allocate a recovery artifact");
+		}
+		let reservationFilled = false;
+		try {
+			assertCurrent();
+			const branchEntries = this.#host.sessionManager.getModelBranchView();
+			const result = planToolResultElision(branchEntries, this.#tokenizer, {
+				...options,
+				artifactId,
+				model: this.#model,
+				protectedTools,
+			});
+			if (!result.plan) return { elided: 0, tokensFreed: 0, skippedIds: result.skippedIds };
+			try {
+				await writeArtifact(artifactPath, formatPrunedToolResultsArtifact(result.offloadedSections));
+				reservationFilled = true;
+			} catch (error) {
+				throw new Error("prune_context could not save a recovery artifact", { cause: error });
+			}
+			await this.#publishShakeDelta(result.plan.delta, result.plan.savings, assertCurrent, "prune-context", true);
+			return {
+				elided: result.elided,
+				tokensFreed: result.tokensFreed,
+				artifactId,
+				skippedIds: result.skippedIds,
+			};
+		} finally {
+			if (!reservationFilled) {
+				await fs.rm(artifactPath, { force: true }).catch((error: unknown) => {
+					logger.warn("Failed to remove unused prune artifact reservation", {
+						path: artifactPath,
+						error: toError(error).message,
+					});
+				});
+			}
+		}
+	}
+
+	/** Run the artifact-backed shake pass and keep its delta pending until accepted. */
+	async shakeContext(): Promise<ShakeContextResult> {
+		const result = await this.#shake(
+			"elide",
+			{ config: { ...AGGRESSIVE_SHAKE_CONFIG, compactStage: false }, requireArtifact: true },
+			true,
+		);
+		return {
+			toolResultsDropped: result.toolResultsDropped,
+			blocksDropped: result.blocksDropped + (result.thinkingBlocksDropped ?? 0),
+			tokensFreed: result.tokensFreed,
+			artifactId: result.artifactId,
+		};
+	}
+
+	/** Whether any surgical context prune is awaiting provider acceptance and can be rolled back. */
+	hasPendingPruneRollback(): boolean {
+		return this.#pendingPruneRollbacks.length > 0;
+	}
+
+	/** Current monotonic sequence number for surgical context prunes. */
+	getPruneSequence(): number {
+		return this.#pruneSequence;
+	}
+
+	/** Drop pending prune rollbacks recorded at or before `seq` (all when omitted) once accepted by a provider response. */
+	acknowledgePruneAccepted(seq?: number): void {
+		if (this.#pendingPruneRollbacks.length === 0) return;
+		if (seq === undefined) {
+			this.#pendingPruneRollbacks = [];
+			return;
+		}
+		this.#pendingPruneRollbacks = this.#pendingPruneRollbacks.filter(entry => entry.seq > seq);
+	}
+
+	/** Drop every pending surgical-prune rollback (new session, fork, branch, or switch). */
+	clearPendingPruneRollback(): void {
+		this.#pendingPruneRollbacks = [];
+	}
+
+	/** Omit pending surgical reductions after a provider 400/422 rejection. */
+	async rollbackPendingPrune(reason: string): Promise<boolean> {
+		const pending = this.#pendingPruneRollbacks;
+		if (pending.length === 0) return false;
+		const seq = pending.at(-1)!.seq;
+		const reverts = pending.map(edit => edit.id);
+		const restored = await this.#publishShakeDelta(
+			{ at: Date.now(), ops: [], reverts },
+			[],
+			this.#captureShakeScope(),
+			"prune-rollback",
+			false,
+		);
+		if (!restored) return false;
+		this.acknowledgePruneAccepted(seq);
+		this.#pendingLiveContextSync = false;
+		logger.warn("Reverted pending surgical context prune after provider rejection", {
+			reason,
+			passes: reverts.length,
+		});
+		return true;
 	}
 
 	/** One-shot, artifact-backed mechanical reduction for a pre-output Responses body-read timeout. */
@@ -3877,6 +4096,16 @@ export class SessionMaintenance {
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
+		if (this.#pendingLiveContextSync) {
+			if (context && !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) {
+				return;
+			}
+			if (signal?.aborted || this.#host.isDisposed()) return;
+			this.#pendingLiveContextSync = false;
+			const sessionContext = this.#host.buildDisplaySessionContext();
+			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+			this.#replaceActiveMessages(activeMessages);
+		}
 
 		const ready = this.#readyCompaction;
 		if (ready && context) {

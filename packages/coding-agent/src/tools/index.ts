@@ -36,6 +36,7 @@ export * from "./memory-edit";
 export * from "./memory-recall";
 export * from "./memory-reflect";
 export * from "./memory-retain";
+export * from "./prune-context";
 export * from "./read";
 export * from "./report-tool-issue";
 export * from "./resolve";

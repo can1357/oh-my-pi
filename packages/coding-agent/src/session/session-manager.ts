@@ -67,7 +67,7 @@ import {
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
-import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
+import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta, shakeRollbackIds } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -978,7 +978,11 @@ export class SessionEntryIndex {
 		for (let i = memo.scanned; i < branch.length; i++) {
 			const entry = branch[i];
 			memo.projected?.push(entry);
-			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
+			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) {
+				needsProjection = true;
+				// A rollback can restore ancestors that already underwent projection.
+				if (shakeRollbackIds(entry)) memo.projected = undefined;
+			}
 		}
 		if (needsProjection) memo.projected = projectShakeBranch(memo.projected ?? branch);
 		memo.scanned = branch.length;

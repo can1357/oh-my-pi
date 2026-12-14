@@ -567,6 +567,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this entry. */
+	historyRewriteAt?: number;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
 }

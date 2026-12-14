@@ -1599,6 +1599,8 @@ export interface DeveloperMessage {
 	synthetic?: boolean;
 	/** True when the synthetic prompt was a deliberate operator action (`.`, `c` continue shortcut) rather than an automatic continuation — its timestamp is the turn's prompt time. */
 	userInitiated?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1818,6 +1820,8 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/** Timestamp of a client-side history rewrite represented by this result (an image pruned from it); unlike `prunedAt`, the output itself stays intact. */
+	historyRewriteAt?: number;
 	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,

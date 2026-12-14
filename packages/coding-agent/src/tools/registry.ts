@@ -59,6 +59,8 @@ import { BashTool } from "./bash";
 import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
+import type { PruneContextHost } from "../session/context-prune";
+import { PruneContextTool } from "./prune-context";
 import { DebugTool } from "./debug";
 import { EvalTool } from "./eval";
 import { resolveEvalBackends } from "./eval-backends";
@@ -97,6 +99,7 @@ import {
 	cfgGitlabEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
+	cfgPruneContextEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -568,6 +571,8 @@ export interface ToolSession {
 	setCheckpointState?: (state: CheckpointState | null) => void;
 	/** Get the most recent completed rewind, if this session just rewound a checkpoint. */
 	getLastCompletedRewind?: () => CompletedRewindState | undefined;
+	/** Surgical context inspection and pruning host for `prune_context`. */
+	getContextPruneHost?: () => PruneContextHost | undefined;
 
 	/**
 	 * What this conversation accumulated through its tools (snapshots, conflict
@@ -654,6 +659,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	rewind: RewindTool.createIf,
 	context_notes: ContextNotesTool.createIf,
 	new_context: NewContextTool.createIf,
+	prune_context: PruneContextTool.createIf,
 	task: s => TaskTool.create(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
@@ -872,6 +878,7 @@ async function buildBuiltinToolPlan(
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
 		if (name === "context_notes" || name === "new_context")
 			return cfgCompactionExperimentalContextManagement.get(session.settings);
+		if (name === "prune_context") return cfgPruneContextEnabled.get(session.settings);
 		if (name === "checkpoint" || name === "rewind")
 			return (
 				cfgCheckpointEnabled.get(session.settings) &&

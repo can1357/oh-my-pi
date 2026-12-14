@@ -73,6 +73,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this entry. */
+	historyRewriteAt?: number;
 }
 
 export interface CustomEntry<T = unknown> extends SessionEntryBase {

@@ -6,7 +6,7 @@ import {
 	type ShakeApplicationRegion,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, TextContent, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
@@ -22,11 +22,14 @@ import { SHAKE_DELTA_TYPE } from "./compaction/types";
 
 export { SHAKE_DELTA_TYPE };
 
+export const PRUNED_IMAGE_PLACEHOLDER = "[image pruned from context]";
+
 type PersistedSpan = { end: number; digest: string };
 type Replacement = { replacement: string; replacementTokens: number; level: ShakeActionLevel };
 /** Sparse edits address an ancestor entry, never the transient message index. */
 export type ShakeEdit = { entryId: string } & (
 	| { kind: "images" | "thinking" | "suppressNote" }
+	| { kind: "pruneImages"; count: number; historyRewriteAt?: number }
 	| (Replacement &
 			(
 				| {
@@ -46,6 +49,8 @@ export type ShakeEdit = { entryId: string } & (
 export interface ShakeDelta {
 	at: number;
 	ops: ShakeEdit[];
+	/** Rejected surgical prune passes to omit on this branch only. */
+	reverts?: string[];
 	/** Display-only summary of this pass, recorded atomically with its reductions. */
 	marker?: IdleCompactionMarkerInfo;
 	anchor?: {
@@ -99,6 +104,28 @@ function resultDigest(content: readonly { type: string; text?: string }[], persi
 	return hash.toString(16);
 }
 
+/** Encode an elision against the text of the currently projected tool result. */
+export function shakeToolResultEdit(
+	entryId: string,
+	message: ToolResultMessage,
+	replacement: string,
+	replacementTokens: number,
+	level: ShakeActionLevel,
+): Extract<ShakeEdit, { kind: "toolResult" }> {
+	return {
+		entryId,
+		kind: "toolResult",
+		toolCallId: message.toolCallId,
+		level,
+		replacement,
+		replacementTokens,
+		digest: resultDigest(message.content),
+		...(message.content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
+			persistedDigest: resultDigest(message.content, true),
+		}),
+	};
+}
+
 /** Persist the planner's replacements, not its source entries or artifact originals. */
 export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDelta {
 	const ops = items.map(({ region, level, replacement, replacementTokens }): ShakeEdit => {
@@ -133,15 +160,7 @@ export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDel
 			case "toolResult": {
 				const message = region.entry.message;
 				if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
-				return {
-					...base,
-					kind: region.kind,
-					toolCallId: region.toolCallId,
-					digest: resultDigest(message.content),
-					...(message.content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
-						persistedDigest: resultDigest(message.content, true),
-					}),
-				};
+				return shakeToolResultEdit(entryId, message, replacement, replacementTokens, level);
 			}
 			case "toolExchange": {
 				const { kind, toolCallId, toolName, callTokens } = region;
@@ -179,6 +198,69 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 }
 
 type Editable = Extract<SessionEntry, { type: "message" | "custom_message" }>;
+
+function pruneContentImages<T extends UserContentBlock>(
+	content: string | T[],
+	count: number,
+): (T | TextContent)[] | undefined {
+	if (typeof content === "string") return undefined;
+	let reduced: (T | TextContent)[] | undefined;
+	for (let i = 0; count > 0 && i < content.length; i++) {
+		if (content[i].type !== "image") continue;
+		(reduced ??= content.slice())[i] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
+		count--;
+	}
+	return reduced;
+}
+
+function applySurgicalImages(entry: Editable, op: Extract<ShakeEdit, { kind: "pruneImages" }>): Editable {
+	let { count } = op;
+	const carrier = entry.type === "custom_message" ? entry : entry.message;
+	const marker =
+		op.historyRewriteAt === undefined
+			? undefined
+			: {
+					historyRewriteAt: Math.max(
+						"historyRewriteAt" in carrier ? (carrier.historyRewriteAt ?? 0) : 0,
+						op.historyRewriteAt,
+					),
+				};
+	if (entry.type === "custom_message") {
+		const content = pruneContentImages(entry.content, count);
+		return content ? { ...entry, ...marker, content } : entry;
+	}
+	const message = entry.message;
+	switch (message.role) {
+		case "custom":
+		case "hookMessage": {
+			const content = pruneContentImages(message.content, count);
+			return content ? { ...entry, message: { ...message, ...marker, content } } : entry;
+		}
+		case "user":
+		case "developer":
+		case "toolResult": {
+			const content = pruneContentImages(message.content, count);
+			return content ? { ...entry, message: { ...message, ...marker, content } } : entry;
+		}
+		case "bashExecution": {
+			if (!message.images?.length) return entry;
+			const images = count >= message.images.length ? undefined : message.images.slice(count);
+			return { ...entry, message: { ...message, ...marker, images } };
+		}
+		case "fileMention": {
+			if (!message.files.some(file => file.image)) return entry;
+			const files = message.files.map(file =>
+				file.image && count-- > 0
+					? { ...file, image: undefined, content: file.content || PRUNED_IMAGE_PLACEHOLDER }
+					: file,
+			);
+			return { ...entry, message: { ...message, ...marker, files } };
+		}
+		default:
+			return entry;
+	}
+}
+
 function writable<T extends Editable>(entry: T): T {
 	if (entry.type === "custom_message")
 		return { ...entry, content: Array.isArray(entry.content) ? entry.content.slice() : entry.content };
@@ -198,6 +280,12 @@ function isEdit(value: unknown): value is ShakeEdit {
 		case "thinking":
 		case "suppressNote":
 			return true;
+		case "pruneImages":
+			return (
+				nonnegative(value.count) &&
+				value.count > 0 &&
+				(value.historyRewriteAt === undefined || nonnegative(value.historyRewriteAt))
+			);
 	}
 	if (
 		typeof value.replacement !== "string" ||
@@ -317,6 +405,9 @@ class ShakePass {
 			case "images":
 				this.path[pos] = applyShakeImages(entry).entry;
 				return;
+			case "pruneImages":
+				this.path[pos] = applySurgicalImages(entry, op);
+				return;
 			case "suppressNote":
 				this.path[pos] = suppressNote(entry);
 				return;
@@ -387,9 +478,23 @@ class ShakePass {
 	}
 }
 
+/** IDs of prior surgical reductions reverted by one branch-local journal entry. */
+export function shakeRollbackIds(entry: SessionEntry): readonly string[] | undefined {
+	if (entry.type !== "custom" || entry.customType !== SHAKE_DELTA_TYPE || !isRecord(entry.data)) return;
+	const ids = entry.data.reverts;
+	if (Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === "string")) return ids;
+}
+
 /** Apply only events encountered on this root-to-leaf path, to their ancestors. */
 export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 	if (!path.some(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) return path;
+	let reverted: Set<string> | undefined;
+	for (const entry of path) {
+		const ids = shakeRollbackIds(entry);
+		if (!ids) continue;
+		reverted ??= new Set();
+		for (const id of ids) reverted.add(id);
+	}
 	const projected = path.slice();
 	const indices = new Map<string, number>();
 	for (const [index, event] of path.entries()) {
@@ -397,7 +502,13 @@ export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 			// Preserve tree topology but consume this event, so projecting this view again is inert.
 			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
 			const delta = event.data;
-			if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
+			if (
+				!reverted?.has(event.id) &&
+				!indices.has(event.id) &&
+				isRecord(delta) &&
+				nonnegative(delta.at) &&
+				Array.isArray(delta.ops)
+			) {
 				const pass = new ShakePass(projected, indices);
 				for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
 				applyShakeRegions(pass.items, delta.at, observeSplice);
