@@ -35,8 +35,10 @@ function harness(options: {
 	catalog: Model<Api>[];
 	settings: Settings;
 	authenticated: (model: Model<Api>) => boolean;
+	initialModel?: Model<Api>;
+	scopedModels?: Array<{ model: Model<Api> }>;
 }): { controls: ModelControls; current: () => Model<Api> | undefined } {
-	let current: Model<Api> | undefined;
+	let current: Model<Api> | undefined = options.initialModel;
 	const host: ModelControlsHost = {
 		agent: {
 			setThinkingLevel: () => {},
@@ -51,6 +53,7 @@ function harness(options: {
 				options.available.some(model => model.provider === provider && options.authenticated(model)),
 			refreshSelectedModelMetadata: async (model: Model<Api>) => model,
 			clearSuppressedSelector: () => {},
+			getApiKeyForProvider: async () => "test-key",
 		} as unknown as ModelRegistry,
 		sessionManager: {
 			appendModelChange: () => "",
@@ -71,7 +74,10 @@ function harness(options: {
 		emit: () => {},
 		emitSessionEvent: async () => {},
 	};
-	return { controls: new ModelControls(host, {}), current: () => current };
+	return {
+		controls: new ModelControls(host, { scopedModels: options.scopedModels }),
+		current: () => current,
+	};
 }
 
 test("adoptDefaultModel falls back to a credentialed model when the default role's provider is unavailable", async () => {
@@ -106,4 +112,24 @@ test("adoptDefaultModel keeps the thinking level of the role selected during ado
 	if (!adopted) throw new Error("expected an adopted model");
 	expect(formatModelStringWithRouting(adopted)).toBe("openrouter/vendor/model:nitro");
 	expect(controls.thinkingLevel).toBe(ThinkingLevel.High);
+});
+
+test("cycleModel skips denied entries in an explicit scoped list", async () => {
+	const a = mk("prov", "a");
+	const b = mk("prov", "b");
+	const c = mk("prov", "c");
+	const settings = Settings.isolated({ disabledModels: ["prov/b"] });
+	const { controls, current } = harness({
+		available: [a, b, c],
+		catalog: [a, b, c],
+		settings,
+		authenticated: () => true,
+		initialModel: a,
+		scopedModels: [{ model: a }, { model: b }, { model: c }],
+	});
+
+	const cycled = await controls.cycleModel();
+	if (!cycled) throw new Error("expected a scoped cycle result");
+	expect(cycled.model).toBe(c);
+	expect(current()).toBe(c);
 });

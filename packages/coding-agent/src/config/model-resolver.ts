@@ -1896,15 +1896,16 @@ export function resolveModelOverride(
 		const find = (selector: string) =>
 			availableModels.find(model => `${model.provider}/${model.id}` === selector) ??
 			findOpenRouterRouteVariant(selector, availableModels);
-		const exact = (selector: string) => {
+		const exact = (selector: string, options?: { allowDenied?: boolean }) => {
+			const allowed = (model: Model<Api>) =>
+				options?.allowDenied === true || !(settings && modelIsDisabled(model, settings));
 			// Some real ids end in a level-shaped segment, so the literal id wins over a suffix split.
 			const literal = find(selector);
-			if (literal && !(settings && modelIsDisabled(literal, settings)))
-				return { model: literal, explicitThinkingLevel: false };
+			if (literal && allowed(literal)) return { model: literal, explicitThinkingLevel: false };
 			const { base, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
 			if (!level) return undefined;
 			const model = find(base);
-			if (!model || (settings && modelIsDisabled(model, settings))) return undefined;
+			if (!model || !allowed(model)) return undefined;
 			return {
 				model,
 				thinkingLevel: level === AUTO_THINKING ? AUTO_THINKING : resolveExplicitThinkingLevel(model, level),
@@ -1916,8 +1917,10 @@ export function resolveModelOverride(
 			const direct = exact(selector);
 			if (direct) return direct;
 			// The pin is part of the selection: it rides the resolved model to dispatch.
+			// Resolve its base without the denylist; a `!` rule may re-enable the pin
+			// while the unpinned base stays denied.
 			const routing = splitUpstreamRouting(selector);
-			const routed = routing ? exact(routing.base) : undefined;
+			const routed = routing ? exact(routing.base, { allowDenied: true }) : undefined;
 			if (routing && routed && supportsUpstreamRouting(routed.model)) {
 				const routedModel = applyUpstreamRouting(routed.model, routing.upstream);
 				if (!(settings && modelIsDisabled(routedModel, settings))) return { ...routed, model: routedModel };

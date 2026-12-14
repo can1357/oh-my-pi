@@ -47,6 +47,7 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import {
 	disabledModelPatterns,
 	formatModelString,
+	modelIsDisabled,
 	resolveDisabledModelKeys,
 	resolveExplicitModelRole,
 	resolveProviderModelReference,
@@ -359,7 +360,10 @@ export function resolveGatewayModel(
 	const prefix = "openrouter/";
 	if (!id.startsWith(prefix)) return undefined;
 	const variant = resolveProviderModelReference("openrouter", id.slice(prefix.length), index.catalog, settings);
-	return variant && accepts(variant) ? variant : undefined;
+	if (!variant) return undefined;
+	// The shared resolver returns exact catalog rows before its own denylist check.
+	if (index.denied.has(formatModelString(variant)) || modelIsDisabled(variant, settings)) return undefined;
+	return accepts(variant) ? variant : undefined;
 }
 
 /**

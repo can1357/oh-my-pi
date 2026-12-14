@@ -330,6 +330,15 @@ describe("resolveGatewayModel", () => {
 			expect(resolveGatewayModel("claude-allowed", index)).toBe(allowed);
 		});
 
+		test("a denied OpenRouter catalog row cannot be revived by a plain id naming it", () => {
+			const base = servedModel("openrouter", "vendor/model", "openai-completions");
+			const settings = Settings.isolated({ disabledModels: ["openrouter/*"] });
+			const index = indexModelsByRequestId([base], new Set(["openrouter"]), undefined, settings);
+
+			expect(index.models).toEqual([]);
+			expect(resolveGatewayModel("openrouter/vendor/model", index, undefined, settings)).toBeUndefined();
+		});
+
 		test("a re-enabled synthesized route variant still resolves from its denied base row", () => {
 			const base = servedModel("openrouter", "vendor/model", "openai-completions");
 			const settings = Settings.isolated({

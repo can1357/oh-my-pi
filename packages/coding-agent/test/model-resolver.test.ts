@@ -633,6 +633,17 @@ describe("resolveModelOverride", () => {
 		expect(exact("openrouter/z-ai/no-such-model:nitro").model).toBeUndefined();
 	});
 
+	test("exactOnly resolves an @upstream pin re-enabled under a denied base", () => {
+		const base = mk("openrouter", "vendor/model", { api: "openai-completions" });
+		const settings = Settings.isolated({
+			disabledModels: ["openrouter/*", "!openrouter/vendor/model@upstream"],
+		});
+		const result = resolveModelOverride(["openrouter/vendor/model@upstream"], lookup([base]), settings, {
+			exactOnly: true,
+		});
+		expect(route(result.model)).toBe("openrouter/vendor/model@upstream");
+	});
+
 	test.each<[string, string, Level]>([
 		["sonnet:off", SONNET, "off"],
 		[`${QWEN}:high`, QWEN, Effort.High],

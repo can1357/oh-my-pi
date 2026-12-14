@@ -217,11 +217,19 @@ export class ModelControls {
 		return this.#autoResolvedLevel;
 	}
 
-	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
+	/** Models explicitly scoped to the session's cycle command, minus disabled providers and denied models. */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
-		const disabledProviders = cfgDisabledProviders.get(this.#host.settings);
-		if (disabledProviders.length === 0) return this.#scopedModels;
-		return this.#scopedModels.filter(scoped => !disabledProviders.includes(scoped.model.provider));
+		const settings = this.#host.settings;
+		const disabledProviders = cfgDisabledProviders.get(settings);
+		const disabledModels = resolveDisabledModelKeys(
+			this.#scopedModels.map(scoped => scoped.model),
+			disabledModelPatterns(settings),
+		);
+		if (disabledProviders.length === 0 && disabledModels.size === 0) return this.#scopedModels;
+		return this.#scopedModels.filter(
+			scoped =>
+				!disabledProviders.includes(scoped.model.provider) && !disabledModels.has(formatModelString(scoped.model)),
+		);
 	}
 
 	/**
