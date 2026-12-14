@@ -900,6 +900,594 @@ describe("mergeChangelogContent", () => {
 			semantic: true,
 		});
 	});
+
+	test("falls back on non-bullet content in unreleased subsections and duplicate Unreleased headings (F1)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Existing fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const oursClean = base.replace("- Existing fix", "- Existing fix\n- Ours fix");
+
+		// * bullet alone in a new/existing subsection
+		const theirsStarOnly = base.replace("- Existing fix", "* Star bullet");
+		expect(mergeChangelogContent(base, oursClean, theirsStarOnly)).toEqual({
+			status: "fallback",
+			reason: "non-bullet content modified in unreleased subsection",
+		});
+
+		// * bullet appended after a - bullet
+		const theirsStarAppended = base.replace("- Existing fix", "- Existing fix\n* Star bullet");
+		expect(mergeChangelogContent(base, oursClean, theirsStarAppended)).toEqual({
+			status: "fallback",
+			reason: "non-bullet content modified in unreleased subsection",
+		});
+
+		// Prose-only subsection added in [Unreleased]
+		const theirsProseSubsection = base.replace(
+			"## [Unreleased]\n\n### Fixed",
+			"## [Unreleased]\n\n### Notes\n\nMigration guidance.\n\n### Fixed",
+		);
+		expect(mergeChangelogContent(base, oursClean, theirsProseSubsection)).toEqual({
+			status: "fallback",
+			reason: "non-bullet content modified in unreleased subsection",
+		});
+
+		// Non-bullet intro line edit inside an [Unreleased] subsection
+		const baseWithIntro = base.replace("### Fixed\n\n- Existing fix", "### Fixed\n\nIntro note.\n\n- Existing fix");
+		const oursWithIntroClean = baseWithIntro.replace("- Existing fix", "- Existing fix\n- Ours fix");
+		const theirsEditedIntro = baseWithIntro.replace("Intro note.", "Updated intro note.");
+		expect(mergeChangelogContent(baseWithIntro, oursWithIntroClean, theirsEditedIntro)).toEqual({
+			status: "fallback",
+			reason: "non-bullet content modified in unreleased subsection",
+		});
+
+		// Duplicate ## [Unreleased] headings
+		const duplicateUnreleased = `${base}\n## [Unreleased]\n\n### Added\n\n- Extra\n`;
+		expect(mergeChangelogContent(base, oursClean, duplicateUnreleased)).toEqual({
+			status: "fallback",
+			reason: "duplicate Unreleased headings",
+		});
+	});
+
+	test("merges single-side prefix edits across tails and rejects divergent prefix edits as semantic conflicts (F2)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"Original intro.",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Base fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"",
+		].join("\n");
+
+		// Single-side theirs prefix edit preserved
+		const oursBullet = base.replace("- Base fix", "- Base fix\n- Ours fix");
+		const theirsPrefix = base.replace("Original intro.", "Theirs updated intro.");
+		expect(mergeChangelogContent(base, oursBullet, theirsPrefix)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"Theirs updated intro.",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Base fix",
+				"- Ours fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		});
+
+		// ours prefix edit + poisoned ours (tail taken from base) preserves ours prefix
+		const poisonedOursWithPrefix = base
+			.replace("Original intro.", "Ours updated intro.")
+			.replace("- Released fix", "- Released fix\n- Poisoned ours fix");
+		const theirsBullet = base.replace("- Base fix", "- Base fix\n- Theirs fix");
+		expect(mergeChangelogContent(base, poisonedOursWithPrefix, theirsBullet)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"Ours updated intro.",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Base fix",
+				"- Poisoned ours fix",
+				"- Theirs fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		});
+
+		// Divergent prefix edits return semantic conflict fallback
+		const oursPrefix = base.replace("Original intro.", "Ours updated intro.");
+		expect(mergeChangelogContent(base, oursPrefix, theirsPrefix)).toEqual({
+			status: "fallback",
+			reason: "conflicting changelog prefix edits",
+			semantic: true,
+		});
+
+		// ours prefix edit preserved even when theirs cuts a release (trunkRaw = theirs)
+		const theirsReleaseCut = [
+			"# Changelog",
+			"",
+			"Original intro.",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Base fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Released fix",
+			"",
+		].join("\n");
+		expect(mergeChangelogContent(base, oursPrefix, theirsReleaseCut)).toEqual({
+			status: "merged",
+			content: theirsReleaseCut.replace("Original intro.", "Ours updated intro."),
+		});
+	});
+
+	test("handles poisoned commits that move an unreleased bullet into a released section (F3)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Shared unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const poisonedMove = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"- Shared unreleased fix",
+			"",
+		].join("\n");
+
+		const cleanOtherAdd = base.replace("- Shared unreleased fix", "- Shared unreleased fix\n- Concurrent clean fix");
+
+		const expectedNormal = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Shared unreleased fix",
+			"- Concurrent clean fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, cleanOtherAdd, poisonedMove)).toEqual({
+			status: "merged",
+			content: expectedNormal,
+		});
+		expect(mergeChangelogContent(base, poisonedMove, cleanOtherAdd)).toEqual({
+			status: "merged",
+			content: expectedNormal,
+		});
+
+		// Release-trunk mode: one side cuts 19.6.0 with Shared unreleased fix, other side poisoned 19.5.0
+		const releaseCut = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Shared unreleased fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, releaseCut, poisonedMove)).toEqual({
+			status: "merged",
+			content: releaseCut,
+		});
+		expect(mergeChangelogContent(base, poisonedMove, releaseCut)).toEqual({
+			status: "merged",
+			content: releaseCut,
+		});
+	});
+
+	test("preserves cross-category move plus replacement in unreleased merge (F5)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Added",
+			"",
+			"- Feature B",
+			"",
+			"### Fixed",
+			"",
+			"- Bug A",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = base.replace("- Feature B", "- Feature B\n- Feature C");
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Feature B",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Added",
+				"",
+				"- Feature C",
+				"",
+				"### Fixed",
+				"",
+				"- Feature B",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("flags delete-vs-edit unreleased conflict even when one side also changed releases (F7)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Released entry",
+			"- Contested entry",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const oursReleaseAndEdit = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Contested entry (edited)",
+			"",
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Released entry",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const theirsDeleteContested = base.replace("- Contested entry\n", "");
+		expect(mergeChangelogContent(base, oursReleaseAndEdit, theirsDeleteContested)).toEqual({
+			status: "fallback",
+			reason: "both sides modified the same unreleased entry",
+			semantic: true,
+		});
+		expect(mergeChangelogContent(base, theirsDeleteContested, oursReleaseAndEdit)).toEqual({
+			status: "fallback",
+			reason: "both sides modified the same unreleased entry",
+			semantic: true,
+		});
+	});
+
+	test("deletes all copies of a duplicate bullet in [Unreleased] (F8)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Duplicate fix",
+			"- Keep me",
+			"- Duplicate fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = base.replace("- Keep me", "- Keep me\n- Ours addition");
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Keep me",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Keep me",
+				"- Ours addition",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("preserves mixed-indentation sibling bullets without dropping indented items (F9)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"  - Shared fix",
+			"- Sibling fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = base.replace("- Sibling fix", "- Sibling fix\n- Ours fix");
+		const theirs = base.replace("- Sibling fix", "- Sibling fix\n- Theirs fix");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"  - Shared fix",
+				"- Sibling fix",
+				"- Ours fix",
+				"- Theirs fix",
+				"",
+				"## [19.5.0] - 2026-12-01",
+				"",
+				"### Fixed",
+				"",
+				"- Old fix",
+				"",
+			].join("\n"),
+		});
+	});
+
+	test("merges identical release cuts on both sides with different [Unreleased] additions (F13)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Released in 19.6.0",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const cutHeader = [
+			"## [19.6.0] - 2026-12-10",
+			"",
+			"### Fixed",
+			"",
+			"- Released in 19.6.0",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const ours = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Ours post-release fix",
+			"",
+			cutHeader,
+		].join("\n");
+		const theirs = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Theirs post-release fix",
+			"",
+			cutHeader,
+		].join("\n");
+
+		expect(mergeChangelogContent(base, ours, theirs)).toEqual({
+			status: "merged",
+			content: [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Ours post-release fix",
+				"- Theirs post-release fix",
+				"",
+				cutHeader,
+			].join("\n"),
+		});
+	});
+
+	test("detects conflict markers wider than 7 characters (F14)", () => {
+		const base = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Base fix",
+			"",
+			"## [19.5.0] - 2026-12-01",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix",
+			"",
+		].join("\n");
+
+		const oursWideMarkers = `${base}\n<<<<<<<<< ours\n- Foo\n=========\n- Bar\n>>>>>>>>> theirs\n`;
+		const theirs = base.replace("- Base fix", "- Base fix\n- Theirs fix");
+
+		expect(mergeChangelogContent(base, oursWideMarkers, theirs)).toEqual({
+			status: "fallback",
+			reason: "existing conflict markers",
+		});
+	});
 });
 
 describe("git integration", () => {

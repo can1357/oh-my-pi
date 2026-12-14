@@ -1090,7 +1090,20 @@ export async function changelogPaths(repoRoot: string): Promise<string[]> {
 
 async function changelogDiff(repoRoot: string, since: string, paths: readonly string[]): Promise<string> {
 	if (paths.length === 0) return "";
-	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
+	return git(
+		[
+			"diff",
+			"--unified=0",
+			"--no-color",
+			"--no-ext-diff",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+			since,
+			"--",
+			...paths,
+		],
+		repoRoot,
+	);
 }
 
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {

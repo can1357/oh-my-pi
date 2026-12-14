@@ -737,7 +737,14 @@ async function main(): Promise<void> {
 		// Fall through to standard 3-way merge-file on any unexpected read/parse error.
 	}
 
-	process.exit(await runFallbackMergeFile(oursPath, basePath, theirsPath, markerSize));
+	const code = await runFallbackMergeFile(oursPath, basePath, theirsPath, markerSize);
+	if (code === 0 && semanticConflictReason !== undefined) {
+		process.stderr.write(
+			`merge-changelog: ${semanticConflictReason} (${pathname ?? oursPath}); review and git add\n`,
+		);
+		process.exit(1);
+	}
+	process.exit(code);
 }
 
 if (import.meta.main) {
