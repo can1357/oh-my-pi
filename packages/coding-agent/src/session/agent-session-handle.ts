@@ -187,8 +187,11 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
+	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
@@ -203,6 +206,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
 	getCompactionCount(): number;
+	/** Prompt-cache token counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/**
@@ -389,7 +394,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether advisors bill through a subscription. */
 	isAdvisorUsingSubscription(): boolean;
 	/** Provider usage reports for the active account. */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null>;
 	/** Snapshot of the session's async jobs. */
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null;
 	/** Tree of the session's async jobs. */
@@ -428,6 +433,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getPendingColdCompaction?(): PendingColdCompaction | undefined;
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
 	cancelPendingColdCompaction?(): boolean;
+	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

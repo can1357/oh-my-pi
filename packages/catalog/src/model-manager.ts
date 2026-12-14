@@ -771,6 +771,12 @@ function mergeDynamicModel<TApi extends Api>(
 	const supportsImage = dynamicInputAuthoritative
 		? dynamicModel.input.includes("image")
 		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
+	const supportsAudio = dynamicInputAuthoritative
+		? dynamicModel.input.includes("audio")
+		: existingModel.input.includes("audio") || dynamicModel.input.includes("audio");
+	const mergedInput: ("text" | "image" | "audio")[] = ["text"];
+	if (supportsImage) mergedInput.push("image");
+	if (supportsAudio) mergedInput.push("audio");
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
@@ -827,7 +833,7 @@ function mergeDynamicModel<TApi extends Api>(
 		// `buildModel` re-derives a provisional ladder from the merged evidence;
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
-		input: supportsImage ? ["text", "image"] : ["text"],
+		input: mergedInput,
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
 			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
@@ -934,7 +940,7 @@ const ModelSpecShape = type({
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
-	input: "('text' | 'image')[] > 0",
+	input: "('text' | 'image' | 'audio')[] > 0",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
 		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),

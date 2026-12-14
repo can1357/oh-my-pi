@@ -143,6 +143,7 @@ export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
 function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "user") return undefined;
@@ -184,13 +185,15 @@ interface UnfinishedTurn {
  * was retrying (after Esc and `/retry`) still counts as unfinished, and so does a custom
  * message prompt (an extension's `triggerTurn`, which is a `custom_message` entry, not a
  * `message`) before or after the snapshot. A custom message after an answer with no
- * snapshot is not the tail, as before.
+ * snapshot is not the tail, as before. A `/clear` boundary ends the scan like such a
+ * finished answer: earlier entries never form the tail.
  */
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
 	let customPrompt = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
 		if (entry.type === "custom_message") {
 			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
 			continue;
@@ -220,6 +223,7 @@ function findUnfinishedTurn(
 	let exitIndex = -1;
 	let exit: SessionExitData | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
+		if (entries[index]!.type === "reset_boundary") break;
 		const candidate = readSessionExit(entries[index]!);
 		if (!candidate) continue;
 		exitIndex = index;
@@ -242,6 +246,7 @@ function findUnfinishedTurn(
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		previousAssistant = entry.message;
 		break;
@@ -286,6 +291,7 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 	}
 	for (let index = abortIndex - 1; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "message" && entry.type !== "custom_message") continue;
 		if (!isEvalSnapshotEntry(entry)) return false;
 		return !hasRestorableTurn(entries.slice(0, index + 1));
@@ -301,11 +307,12 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
  */
 export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 	const tailIndex = findTailIndex(entries);
+	if (tailIndex < 0) return false;
 	for (let index = entries.length - 1; index > tailIndex; index--) {
 		if (readSessionExit(entries[index]!)?.kind === "normal") return false;
 	}
-	const tail = tailIndex >= 0 ? entries[tailIndex]! : undefined;
-	if (tail?.type === "message" && isInterruptedTurnAbort(tail.message)) {
+	const tail = entries[tailIndex]!;
+	if (tail.type === "message" && isInterruptedTurnAbort(tail.message)) {
 		return !isFalseAbortAfterSnapshot(entries, tailIndex);
 	}
 	return findUnfinishedTurn(entries, { assumeExit: true }) !== undefined;
@@ -354,7 +361,7 @@ export function createInterruptedTurnAbortMessage(
 export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "message") return false;
+		if (entry.type === "message" || entry.type === "reset_boundary") return false;
 		if (readSessionExit(entry)) return true;
 	}
 	return false;
@@ -369,6 +376,7 @@ export function createInterruptedToolResults(
 	let assistant: AssistantMessage | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
+		if (entry?.type === "reset_boundary") break;
 		if (entry?.type !== "message") continue;
 		tail ??= entry.message;
 		if (entry.message.role === "assistant") {
@@ -531,7 +539,23 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 /** Finds tool calls left pending at the end of a session branch. */
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
-	for (const entry of entries) {
+	// Every assistant message replaces the pending set, so the scan starts at the last one
+	// (or after the last /clear boundary): reading an earlier message's content would load
+	// stowed history back from the cold store.
+	let start = entries.length - 1;
+	while (start >= 0) {
+		const entry = entries[start]!;
+		if (entry.type === "reset_boundary") {
+			start++;
+			break;
+		}
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			break;
+		}
+		start--;
+	}
+	for (let index = Math.max(start, 0); index < entries.length; index++) {
+		const entry = entries[index];
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;
@@ -614,7 +638,9 @@ export function restoreTerminatedBashJobs(
 ): void {
 	const commands = new Map<string, string>();
 	const running = new Map<string, InterruptedBashJob>();
-	for (const entry of entries) {
+	const start = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	for (let index = start; index < entries.length; index++) {
+		const entry = entries[index]!;
 		if (entry.type === "custom_message") {
 			if (entry.customType === "async-result") forgetSettledJobDetails(entry.details, running, true);
 			continue;

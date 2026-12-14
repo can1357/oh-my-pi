@@ -1,5 +1,7 @@
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/session/compaction/labels";
+import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
 import "./transcript-dom-shim";
 import { followTranscriptTail, Transcript, updateTranscriptTailLock } from "../src/components/transcript/Transcript";
 import type { ActiveTool } from "../src/lib/client";
@@ -59,6 +61,58 @@ it("renders both host strings and guest text blocks as user Markdown", () => {
 	});
 	expect(countElements(html, ".tr-row--user .tr-md code")).toBe(1);
 	expect(countElements(html, ".tr-row--user .tr-md strong")).toBe(1);
+});
+
+it("recomputes visible compaction titles from recorded metadata without displaying hidden custom messages", () => {
+	const base = { parentId: null, timestamp: TIMESTAMP };
+	const compact = {
+		...base,
+		type: "compaction" as const,
+		firstKeptEntryId: "z",
+		summary: "Earlier work",
+		tokensBefore: 600,
+	};
+	const idle = {
+		...base,
+		type: "custom_message" as const,
+		customType: IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+		content: "Old idle marker",
+		display: true,
+		details: { method: "soft", trigger: "cold-resume", tokensBefore: 500, tokensAfter: 80 },
+	};
+	const handoff = {
+		...base,
+		type: "custom_message" as const,
+		customType: "handoff",
+		content: "Continue the earlier work",
+		display: true,
+	};
+	const delta = { ...base, type: "custom" as const, customType: SHAKE_DELTA_TYPE };
+	const html = render({
+		entries: [
+			{ ...compact, id: "c", method: "spotlight", tokensAfter: 50, warning: "Limited savings" },
+			{ ...compact, id: "legacy" },
+			{ ...idle, id: "i" },
+			{ ...idle, id: "hidden-idle", display: false },
+			{ ...handoff, id: "h" },
+			{ ...handoff, id: "hidden-handoff", display: false, content: "Secret handoff" },
+			{
+				...delta,
+				id: "s",
+				data: { marker: { method: "shake", trigger: "shake", tokensBefore: 90, tokensAfter: 40 } },
+			},
+			{ ...delta, id: "old-delta", data: { edits: [] } },
+		],
+	});
+	expect(html).toContain("🔦 Spotlighted · 600 → 50 tokens · Limited savings");
+	expect(html).toContain("📦 Compacted · 600 tokens");
+	expect(html).toContain("🪶 Soft compacted ❄️ · 500 → 80 tokens");
+	expect(html).toContain("🫨 Shaken · 90 → 40 tokens");
+	expect(html).toContain("🤝 Handed off");
+	expect(html).toContain("Continue the earlier work");
+	expect(html).not.toContain("Old idle marker");
+	expect(html).not.toContain("Secret handoff");
+	expect(countElements(html, ".tr-divider")).toBe(4);
 });
 
 it("follows the tail when live, but preserves manual scroll until the next reconnect", () => {

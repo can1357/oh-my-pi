@@ -736,7 +736,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 			publisher,
 			publisher.session.applyRoleModel({ ...entry, model: localModel(publisher.session, entry.model) }),
 		),
-	fetchUsageReports: async (publisher, signal) => toWireData(await publisher.session.fetchUsageReports(signal)),
+	fetchUsageReports: async (publisher, signal, background) =>
+		toWireData(await publisher.session.fetchUsageReports(signal, background)),
 	runEphemeralTurn: async (publisher, args) => toWireData(await publisher.session.runEphemeralTurn(args)),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>
 		publisher.session.exportToHtml(outputPath, useUserThemes),

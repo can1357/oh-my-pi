@@ -8,10 +8,11 @@ import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-p
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import {
-	cfgDisplayShowTokenUsage,
+	cfgDisplayUsageItems,
 	cfgTerminalShowImages,
 	cfgTuiMaxInlineImageRows,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { AssistantView, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { isSettled } from "@oh-my-pi/pi-tui";
@@ -86,7 +87,7 @@ const header = (group: PendingTool | undefined) =>
 
 /** A completed turn with token usage shown. */
 async function usageTurn(content: Block[]) {
-	cfgDisplayShowTokenUsage.set(settings, true);
+	cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 	const fixture = setup();
 	const message = codex(content);
 	message.usage = { ...zeroUsage, input: 1234, output: 7, totalTokens: 1241 };
