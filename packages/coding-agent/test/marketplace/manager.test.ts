@@ -629,7 +629,7 @@ describe("MarketplaceManager", () => {
 		expect(await lock()).toEqual(before);
 	});
 
-	it("keeps a scoped runtime name when the missing cache hides its package.json", async () => {
+	it("keeps scoped settings when the cache no longer identifies the runtime name", async () => {
 		put(path.join(mkt, "plugins/hello-plugin/package.json"), { name: "@vendor/hello", version: "1.0.0" });
 		await installHelloIn("user");
 		await editJson(path.join(root, "omp-plugins.lock.json"), config => {
@@ -638,7 +638,7 @@ describe("MarketplaceManager", () => {
 		const before = await lock();
 		const link = path.join(root, "node_modules", "@vendor", "hello");
 		const cache = fs.realpathSync(link);
-		fs.unlinkSync(path.join(cache, "package.json"));
+		put(path.join(cache, "package.json"), { version: "1.0.0" });
 		const doctor = pluginManagerAt(root);
 		fs.unlinkSync(link);
 		expect(await doctor.doctor({ fix: true })).toContainEqual(
@@ -649,18 +649,26 @@ describe("MarketplaceManager", () => {
 			}),
 		);
 		expect(await lock()).toEqual(before);
+		fs.unlinkSync(path.join(cache, "package.json"));
+		await doctor.doctor({ fix: true });
+		expect(await lock()).toEqual(before);
 		fs.rmSync(cache, { recursive: true });
 		await doctor.doctor({ fix: true });
 		expect(await lock()).toEqual(before);
 	});
 
 	it("does not restore a link from an unreadable marketplace manifest", async () => {
-		await installHelloIn("user");
+		const [installed] = await installHelloIn("user");
 		const link = path.join(root, "node_modules", "hello-plugin");
-		put(path.join(fs.realpathSync(link), "package.json"), "{");
+		const manifest = path.join(installed.installPath, "package.json");
+		put(manifest, "{");
 		fs.unlinkSync(link);
 		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
-			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+			expect.objectContaining({
+				name: "marketplace:hello-plugin:link",
+				message: expect.stringContaining(manifest),
+				fixed: false,
+			}),
 		);
 		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
 	});
@@ -669,7 +677,12 @@ describe("MarketplaceManager", () => {
 		await installHelloIn("user");
 		const link = path.join(root, "node_modules", "hello-plugin");
 		fs.unlinkSync(link);
-		put(path.join(link, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		put(path.join(link, "package.json"), { name: "hello-plugin", version: "9.9.9", omp: { tools: "tools" } });
+		fs.mkdirSync(path.join(link, "tools"));
+		expect(await pluginManagerAt(root).doctor()).toContainEqual(
+			expect.objectContaining({ name: "plugin:hello-plugin", status: "ok", message: "v9.9.9" }),
+		);
+		put(path.join(root, "package.json"), { dependencies: {} });
 		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
 			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
 		);
@@ -682,10 +695,8 @@ describe("MarketplaceManager", () => {
 		put(path.join(localPlugin, "package.json"), { name: "hello-plugin", version: "9.9.9", omp: { tools: "tools" } });
 		fs.mkdirSync(path.join(localPlugin, "tools"));
 		const link = path.join(root, "node_modules", "hello-plugin");
-		fs.rmSync(link, { recursive: true, force: true });
-		fs.symlinkSync(localPlugin, link, "dir");
-
 		const pluginManager = pluginManagerAt(root);
+		await pluginManager.link(localPlugin);
 		expect((await pluginManager.list()).map(plugin => `${plugin.name}@${plugin.version}`)).toEqual([
 			"hello-plugin@9.9.9",
 		]);
@@ -694,6 +705,14 @@ describe("MarketplaceManager", () => {
 			status: "ok",
 			message: "v9.9.9",
 		});
+
+		fs.unlinkSync(link);
+		const before = await lock();
+		expect(await pluginManager.doctor({ fix: true })).toContainEqual(
+			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+		);
+		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+		expect(await lock()).toEqual(before);
 	});
 
 	it("installPlugin embeds config-only LSP/DAP metadata, keeping YAML files YAML", async () => {

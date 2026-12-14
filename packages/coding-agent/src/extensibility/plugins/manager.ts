@@ -149,6 +149,7 @@ type PluginPackageSnapshot =
 interface MarketplaceTarget {
 	pluginId: string;
 	installPath: string;
+	version: string;
 	realpath?: string;
 }
 
@@ -349,7 +350,7 @@ export class PluginManager {
 						const pkg: RuntimePackageJson = await Bun.file(packageJsonPath).json();
 						if (typeof pkg.name === "string" && pkg.name.length > 0) {
 							packageName = pkg.name;
-						}
+						} else unresolved.add(pluginId);
 					} catch (err) {
 						// The catalog name is enough to recognize an existing link, not to recreate it.
 						unresolved.add(pluginId);
@@ -361,7 +362,7 @@ export class PluginManager {
 						}
 					}
 
-					const target: MarketplaceTarget = { pluginId, installPath: entry.installPath };
+					const target: MarketplaceTarget = { pluginId, installPath: entry.installPath, version: entry.version };
 					const targets = byName.get(packageName);
 					if (targets) targets.push(target);
 					else byName.set(packageName, [target]);
@@ -1069,7 +1070,7 @@ export class PluginManager {
 		pluginPath: string,
 		targets: MarketplaceTarget[],
 		unresolved: Set<string>,
-		options: DoctorOptions,
+		{ fix, hasPkgJson, version }: { fix?: boolean; hasPkgJson: boolean; version: string },
 	): Promise<DoctorCheck | undefined> {
 		const check: DoctorCheck = {
 			name: `marketplace:${name}:link`,
@@ -1081,6 +1082,7 @@ export class PluginManager {
 			if (!isEnoent(error)) throw error;
 			return undefined;
 		});
+		if (!hasPkgJson && entry?.isDirectory()) return undefined;
 		if (entry?.isSymbolicLink()) {
 			// A developer link may deliberately shadow the marketplace install.
 			try {
@@ -1095,8 +1097,10 @@ export class PluginManager {
 		} else if (targets.length !== 1) {
 			check.message = `Multiple marketplace installs claim ${name}`;
 		} else if (unresolved.has(targets[0].pluginId)) {
-			check.message = `Cannot verify cache; run \`omp plugin upgrade ${targets[0].pluginId} --scope user\``;
-		} else if (options.fix) {
+			check.message = `Cannot verify marketplace manifest: ${path.join(targets[0].installPath, "package.json")}`;
+		} else if (targets[0].version !== version) {
+			check.message = `Runtime version ${version} differs from ${targets[0].pluginId} ${targets[0].version}; check for a local override`;
+		} else if (fix) {
 			try {
 				assertRuntimePackageName(name);
 				await fs.promises.mkdir(path.dirname(pluginPath), { recursive: true });
@@ -1168,7 +1172,11 @@ export class PluginManager {
 
 			const targets = marketplace.byName.get(name);
 			if (!fromDependencies && targets) {
-				const check = await this.#checkMarketplaceLink(name, pluginPath, targets, marketplace.unresolved, options);
+				const check = await this.#checkMarketplaceLink(name, pluginPath, targets, marketplace.unresolved, {
+					fix: options.fix,
+					hasPkgJson,
+					version: config.plugins[name].version,
+				});
 				if (check) {
 					checks.push(check);
 					if (check.fixed) restoredLink = true;
