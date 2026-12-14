@@ -567,9 +567,18 @@ export function mergeChangelogContent(base: string, ours: string, theirs: string
 
 	const identicalReleaseKeys = new Set<string>();
 	if (bothChangedIdenticalReleases) {
+		const baseReleaseTitles = new Set(
+			baseDoc.sections.filter(section => section.title !== "Unreleased").map(section => section.title),
+		);
 		const baseReleasedKeys = collectReleasedItemKeys(baseDoc);
-		for (const key of collectReleasedItemKeys(oursDoc)) {
-			if (!baseReleasedKeys.has(key)) identicalReleaseKeys.add(key);
+		for (const section of oursDoc.sections) {
+			if (section.title === "Unreleased") continue;
+			const isNewRelease = !baseReleaseTitles.has(section.title);
+			for (const key of collectSectionItemKeyCounts(section).keys()) {
+				if (isNewRelease || !baseReleasedKeys.has(key)) {
+					identicalReleaseKeys.add(key);
+				}
+			}
 		}
 	}
 	const oursDelta = computeUnreleasedDelta(baseDoc, oursDoc, oursRel.misplacedAdditions, identicalReleaseKeys);

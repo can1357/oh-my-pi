@@ -296,6 +296,7 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 			continue;
 		}
 
+		const currentItemIndent = leadingIndent(line.text);
 		const currentContentCol = itemContentColumn(line.text);
 		const start = index;
 		index++;
@@ -307,8 +308,9 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 				index++;
 				continue;
 			}
+			const nextIndent = leadingIndent(nextText);
 			if (isListItemLine(nextText)) {
-				if (leadingIndent(nextText) < currentContentCol) {
+				if (nextIndent < currentContentCol && nextIndent <= Math.max(3, currentItemIndent)) {
 					break;
 				}
 				sawBlankLine = false;
@@ -316,8 +318,10 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 				continue;
 			}
 			if (
-				leadingIndent(nextText) < currentContentCol &&
-				(sawBlankLine || /^(?:[*+] |1[.)] )/.test(nextText.trimStart()) || /^\s*#{1,6}\s/.test(nextText))
+				nextIndent < currentContentCol &&
+				(sawBlankLine ||
+					(nextIndent <= Math.max(3, currentItemIndent) && /^(?:[*+] |1[.)] )/.test(nextText.trimStart())) ||
+					/^ {0,3}#{1,6}(?:[ \t]|$)/.test(nextText))
 			) {
 				break;
 			}
