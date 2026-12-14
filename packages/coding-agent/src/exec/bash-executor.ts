@@ -878,6 +878,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	// Where the sink below cuts each line of this command's output, for a program that wraps to fit
+	// (whole bytes, `0` = no cap). Per command, not in the session env: that env keys the persistent
+	// shell, and a changed setting has to reach the next command without starting a new one. Assigned
+	// last, so it replaces a value inherited from a parent omp or loaded by direnv.
+	const maxColumns = resolveOutputMaxColumns(settings);
+	commandEnv.OMP_OUTPUT_MAX_COLUMNS = String(Math.max(0, Math.floor(maxColumns)));
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -902,7 +908,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
-		maxColumns: resolveOutputMaxColumns(settings),
+		maxColumns,
 		chunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,
 	});
 

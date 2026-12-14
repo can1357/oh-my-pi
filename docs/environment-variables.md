@@ -675,6 +675,16 @@ echo "$PI_SESSION_ID"
 
 Git hooks run by the `eval` `commit` helper receive the same three variables. `PI_TOOL_CALL_ID` is the tool bridge's generated ID for the `commit` call, not the ID of the enclosing `eval` call.
 
+### Output line cap
+
+Commands whose output omp cuts per line also receive that cap, so a program can wrap its lines to fit:
+
+| Variable                 | Value                                                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `OMP_OUTPUT_MAX_COLUMNS` | `tools.outputMaxColumns` in whole bytes: a line up to this long is shown whole. `0` when the cap is off |
+
+It is set for `bash` tool calls (foreground, background, PTY, and `name`-launched services), eval `sh()`, user `!` commands, `/loop` conditions, and autoresearch runs. The value is read when each command starts, so a changed setting reaches the next command; a service keeps the value it started with. A command in an ACP client terminal does not get it: omp does not cut that output per line.
+
 ---
 
 ## 8) UI/theme/session detection (auto-detected env)
