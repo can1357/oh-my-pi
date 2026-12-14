@@ -231,22 +231,32 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
+	// Backpressure deferral keeps queued bytes far below `watchdog.armBytes`: watch for zero
+	// forward progress while output is deferred so a non-draining PTY still triggers disconnect.
+	const deferredWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
+	let deferredWaiters = 0;
 	let stallPoll: ReturnType<typeof setInterval> | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
 		watchdog.reset();
+		deferredWatchdog.reset();
 	};
 	const sampleStall = (pending: number): void => {
 		if (dead) return;
-		if (watchdog.sample(pending, performance.now())) {
+		const now = performance.now();
+		if (watchdog.sample(pending, now) || (deferredWaiters > 0 && deferredWatchdog.sample(pending, now))) {
 			disconnected("output stalled");
 			return;
 		}
-		if (watchdog.armed && !stallPoll) {
+		if (deferredWaiters === 0 && deferredWatchdog.armed) {
+			deferredWatchdog.reset();
+		}
+		const armed = watchdog.armed || deferredWatchdog.armed;
+		if (armed && !stallPoll) {
 			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
-		} else if (!watchdog.armed && stallPoll) {
+		} else if (!armed && stallPoll) {
 			stopStallPoll();
 		}
 	};
@@ -264,11 +274,19 @@ export function createTerminalDriver(
 		// A stream without fd backpressure can report itself drained synchronously.
 		let waiting = false;
 		let drained = false;
+		deferredWaiters++;
 		stream.onDrain(() => {
+			if (drained) return;
 			drained = true;
+			if (deferredWaiters > 0) deferredWaiters--;
+			if (deferredWaiters === 0) {
+				deferredWatchdog.reset();
+				if (!watchdog.armed && stallPoll) stopStallPoll();
+			}
 			if (waiting) resume();
 		});
 		waiting = true;
+		if (!drained) sampleStall(pending);
 		return !drained;
 	};
 	const repaintAfterDrain = (): void => {
