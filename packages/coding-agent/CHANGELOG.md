@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tools.approvalTimeout` denies a tool approval nobody answers in time; the denial is typed (`expired: true` on `tool_approval_resolved` and in the journal) and never grants
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

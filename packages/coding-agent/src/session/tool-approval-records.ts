@@ -25,6 +25,8 @@ export interface ToolApprovalResolvedData {
 	reason?: string;
 	/** `extension` when an extension answered through `ctx.resolveToolApproval`; `local` otherwise. */
 	by: ApprovalAnswerer;
+	/** Nobody answered before the approval timeout; always with `approved: false`. */
+	expired?: true;
 	resolvedAt: string;
 }
 

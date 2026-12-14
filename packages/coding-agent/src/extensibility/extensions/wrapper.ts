@@ -32,7 +32,7 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, cfgToolsApprovalTimeout } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -537,6 +537,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
+			const timeoutSeconds = approvalSettings ? cfgToolsApprovalTimeout.get(approvalSettings) : 0;
 			try {
 				outcome = await this.runner.approvalBroker.request(
 					hasUI ? this.runner.getUIContext() : undefined,
@@ -564,6 +565,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),
 						...(secrets && { sanitizeText: secrets.sanitizeText }),
+						...(timeoutSeconds > 0 && { timeoutMs: timeoutSeconds * 1000 }),
 						onDialog: () => {
 							context?.onApprovalPrompt?.();
 							releaseApprovalWait = context?.awaitingApproval?.();
@@ -605,6 +607,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			const { answer, by } = outcome;
 			if (answer === "deny") {
 				cancelPreflight();
+				if (outcome.expired) {
+					throw new Error(
+						`Tool call approval expired: nobody answered within ${timeoutSeconds}s (tools.approvalTimeout): ${this.tool.name}`,
+					);
+				}
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);

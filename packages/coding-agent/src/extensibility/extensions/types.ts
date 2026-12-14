@@ -1737,6 +1737,8 @@ export interface ToolApprovalResolvedEvent {
 	reason?: string;
 	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
 	by: "local" | "extension";
+	/** Nobody answered before `tools.approvalTimeout` ran out. Always a denial: an expired approval never grants. */
+	expired?: true;
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */

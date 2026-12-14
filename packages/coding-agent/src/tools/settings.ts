@@ -487,6 +487,28 @@ export const cfgToolsApprovalMode = register({
 	},
 });
 
+// Deny an approval nobody answers in time. An expired approval is a typed denial (`expired` on
+// `tool_approval_resolved` and in the journal), never a grant.
+export const cfgToolsApprovalTimeout = register({
+	id: "tools.approvalTimeout",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Approval Timeout",
+		description:
+			"Deny a tool approval that nobody answers (the dialog or an extension) within this many seconds (0 waits forever). The agent is told the approval expired; it never counts as approved.",
+		options: [
+			{ value: "0", label: "Disabled" },
+			{ value: "60", label: "1 minute" },
+			{ value: "300", label: "5 minutes" },
+			{ value: "900", label: "15 minutes" },
+			{ value: "3600", label: "1 hour" },
+		],
+	},
+});
+
 // Which keys answer an approval prompt in the interactive TUI.
 //   "default" — Enter takes the highlighted choice, arrows move it; with a draft, Enter
 //               sends it (denying the pending calls).

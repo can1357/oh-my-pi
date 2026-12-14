@@ -1670,6 +1670,32 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
+		it("denies a prompt nobody answers within tools.approvalTimeout, telling the agent it expired", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			const select = vi.fn(
+				(_title: string, _options: string[], options?: { signal?: AbortSignal }) =>
+					new Promise<string | undefined>(resolve =>
+						options?.signal?.addEventListener("abort", () => resolve(undefined), { once: true }),
+					),
+			);
+			selectWith(runner, select);
+			const context = toolContext("always-ask", {
+				settings: Settings.isolated({ "tools.approvalMode": "always-ask", "tools.approvalTimeout": 1 }),
+			});
+			await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow(
+				"Tool call approval expired: nobody answered within 1s (tools.approvalTimeout): dangerous_tool",
+			);
+			expect(rec).toEqual([
+				{ type: "tool_approval_requested", reason: undefined, sessionId: sessionManager.getSessionId() },
+				{
+					type: "tool_approval_resolved",
+					approved: false,
+					reason: "no answer within 1s",
+					sessionId: sessionManager.getSessionId(),
+				},
+			]);
+		});
+
 		it("refuses a headless call without approval handlers before rendering its prompt", async () => {
 			const formatApprovalDetails = vi.fn((): string[] => {
 				throw new Error("formatter failed");

@@ -987,6 +987,11 @@ export function acceptedApprovalAnswer(
 	return grant ? { grant: grant.scope, always: "always" in answer && answer.always === true } : undefined;
 }
 
+/** A timeout for messages: whole seconds when it is one, else milliseconds. */
+function approvalTimeoutLabel(ms: number): string {
+	return ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`;
+}
+
 /** Who settled an approval: `extension` through `ctx.resolveToolApproval`; `local` for the host's dialog, an abort or a refusal. */
 export type ApprovalAnswerer = "local" | "extension";
 
@@ -1009,11 +1014,18 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
+	/**
+	 * Deny when nobody (the dialog or an extension) answers within this many ms of the request being
+	 * announced: the outcome is a `deny` marked `expired`, and later answers are turned away.
+	 */
+	timeoutMs?: number;
 }
 
 export interface ApprovalOutcome {
 	answer: ExtensionApprovalAnswer;
 	by: ApprovalAnswerer;
+	/** The approval timed out unanswered; `answer` is always `deny`. */
+	expired?: true;
 }
 
 /** Where a broker reports its approvals: the runner's event handlers and the session journal. */
@@ -1070,7 +1082,12 @@ export class ApprovalBroker {
 			...(subject.reason ? { reason: subject.reason } : {}),
 		});
 		let announced = false;
-		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
+		const reportResolved = async (
+			approved: boolean,
+			by: ApprovalAnswerer,
+			rawReason?: string,
+			expired?: true,
+		): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
 			await recordToolApprovalResolved(reporting.records(), {
 				toolCallId: subject.toolCallId,
@@ -1078,6 +1095,7 @@ export class ApprovalBroker {
 				approved,
 				...(reason ? { reason } : {}),
 				by,
+				...(expired && { expired }),
 			});
 			// Handlers hear the resolution only of a request that was announced to them.
 			if (!resolvedHandlers || !announced) return;
@@ -1094,6 +1112,7 @@ export class ApprovalBroker {
 					approved,
 					...(reason ? { reason } : {}),
 					by,
+					...(expired && { expired }),
 				}),
 			).catch(error => {
 				if (!signal?.aborted) throw error;
@@ -1118,10 +1137,12 @@ export class ApprovalBroker {
 			throw error;
 		}
 		const approved = outcome.answer !== "deny";
-		const deniedBy = !ui
-			? "no interactive UI available"
-			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
-		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		const deniedBy = outcome.expired
+			? `no answer within ${approvalTimeoutLabel(options.timeoutMs!)}`
+			: !ui
+				? "no interactive UI available"
+				: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
+		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy, outcome.expired);
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
 	}
@@ -1137,10 +1158,12 @@ export class ApprovalBroker {
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
+		let deadline: Timer | undefined;
 		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
 		const finish = (outcome: ApprovalOutcome | Error): void => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(deadline);
 			this.#open.delete(subject.approvalId);
 			signal?.removeEventListener("abort", onAbort);
 			dialog.abort();
@@ -1149,6 +1172,10 @@ export class ApprovalBroker {
 		};
 		const onAbort = () => finish(new AbortError(signal!));
 		signal?.addEventListener("abort", onAbort, { once: true });
+		// Expiry settles here, like any other answer, so it closes the dialog and can never grant.
+		if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+			deadline = setTimeout(() => finish({ answer: "deny", by: "local", expired: true }), options.timeoutMs);
+		}
 		if (answerable) {
 			this.#open.set(subject.approvalId, {
 				subject: { ...subject },

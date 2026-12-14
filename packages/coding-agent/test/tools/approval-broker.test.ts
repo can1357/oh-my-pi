@@ -247,3 +247,83 @@ describe("ApprovalBroker", () => {
 		expect(broker.list()).toEqual([]);
 	});
 });
+
+describe("ApprovalBroker approval timeout", () => {
+	it("an unanswered approval expires to a typed denial, closes the dialog and refuses late answers", async () => {
+		const journal = SessionManager.inMemory();
+		const resolved: unknown[] = [];
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				if (event.type === "tool_approval_resolved") resolved.push(event);
+			},
+			records: () => journal,
+		});
+		const { ui, opened } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("t"), answerable: true, timeoutMs: 20 });
+		const dialogSignal = await opened;
+		expect(await outcome).toEqual({ answer: "deny", by: "local", expired: true });
+		expect(dialogSignal?.aborted).toBe(true);
+		expect(broker.resolve("t", "once")).toBe(false);
+		expect(broker.list()).toEqual([]);
+		expect(resolved).toEqual([
+			expect.objectContaining({
+				approvalId: "t",
+				approved: false,
+				by: "local",
+				expired: true,
+				reason: "no answer within 20ms",
+			}),
+		]);
+		const record = journal
+			.getEntries()
+			.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+		expect(record).toMatchObject({ data: { approved: false, by: "local", expired: true } });
+	});
+
+	it("an answer before the deadline wins and the deadline never fires after it", async () => {
+		const broker = newBroker();
+		const { ui, opened, answer } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("u"), answerable: true, timeoutMs: 30 });
+		await opened;
+		answer.resolve("once");
+		expect(await outcome).toEqual({ answer: "once", by: "local" });
+		await Bun.sleep(60);
+		expect(broker.resolve("u", "deny")).toBe(false);
+	});
+
+	it("an extension answer before the deadline wins", async () => {
+		const broker = newBroker();
+		const { ui, opened } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("v"), answerable: true, timeoutMs: 30 });
+		await opened;
+		expect(broker.resolve("v", "session")).toBe(true);
+		expect(await outcome).toEqual({ answer: "session", by: "extension" });
+	});
+
+	it("a deadline that runs out while tool_approval_requested handlers run still denies", async () => {
+		const journal = SessionManager.inMemory();
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				if (event.type === "tool_approval_requested") await Bun.sleep(60);
+			},
+			records: () => journal,
+		});
+		const { ui } = dialog();
+		const outcome = await broker.request(ui, buildPrompt, { subject: subject("w"), answerable: true, timeoutMs: 20 });
+		expect(outcome).toEqual({ answer: "deny", by: "local", expired: true });
+		expect(ui.approve).not.toHaveBeenCalled();
+	});
+
+	it("without a timeout an unanswered approval keeps waiting", async () => {
+		const broker = newBroker();
+		const { ui, opened, answer } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("y"), answerable: true });
+		await opened;
+		await Bun.sleep(40);
+		expect(broker.list().map(open => open.approvalId)).toEqual(["y"]);
+		answer.resolve("deny");
+		expect(await outcome).toEqual({ answer: "deny", by: "local" });
+	});
+});
