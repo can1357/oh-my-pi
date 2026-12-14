@@ -5,9 +5,13 @@ export type PatchInputDialect = "sloppy" | "historical_sloppy" | "apply_patch";
 const COLON_START = /^(?:[ \t]*\r?\n)*@@:(?:begin(?=\r?\n|$)|open(?= |\r?\n|$))/;
 const STARRED_START =
 	/^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i;
+// The apply_patch parser drops a `<<EOF` wrapper only when `*** Begin Patch` follows it; the closing `EOF` may still be streaming.
+const HEREDOC_APPLY_PATCH_START =
+	/^\s*<<(?:EOF|'EOF'|"EOF")\r?\n[ \t]*\*{3} Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*\*{3} (?:Add|Update|Delete) File:/;
 
 export function patchInputDialect(input: string): PatchInputDialect | undefined {
 	if (COLON_START.test(input)) return "sloppy";
+	if (HEREDOC_APPLY_PATCH_START.test(input)) return "apply_patch";
 	const header = STARRED_START.exec(input);
 	return header ? (header[1].toLowerCase() === "edit" ? "historical_sloppy" : "apply_patch") : undefined;
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF`.
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed
