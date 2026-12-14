@@ -4,7 +4,7 @@
 
 ### Added
 
-- Commands omp runs (`bash` tool calls, eval `sh()`, `!` commands) can read `OMP_OUTPUT_MAX_COLUMNS`, the per-line output cap in bytes (`0` when off), and wrap their output instead of having long lines cut
+- Commands omp runs (`bash` tool calls, eval `sh()`, `!` commands) can read `OMP_OUTPUT_MAX_COLUMNS`, the per-line output cap in bytes (`0` when off), and wrap their output instead of having long lines cut ([#22878](https://github.com/can1357/oh-my-pi/pull/22878) by [@Dangerboi](https://github.com/Dangerboi))
 
 ### Fixed
 
