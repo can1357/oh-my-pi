@@ -13,7 +13,8 @@ import { mountNode, type ViewEntry, ViewList } from "./views";
 export interface OverlayOptions {
 	/**
 	 * Take keyboard focus: the overlay (default), a node inside it, or none (toasts).
-	 * A selector follows replacements of its focused target without taking focus from another view.
+	 * A selector keeps focus on its pick ({@link followFocus}): a rebuild that replaces the pick, or takes it out
+	 * of the tree, hands focus to the new pick; focus that moved elsewhere stays there.
 	 */
 	readonly focus?: boolean | ((root: UiNode) => UiNode);
 	/** Defer terminal focus requests from views this fullscreen overlay hides until it closes. */
@@ -124,18 +125,7 @@ export class Overlays {
 		this.#list.push(entry);
 		const focus = options?.focus ?? true;
 		if (focus === true) this.#focus.focus(view.node);
-		else if (focus) {
-			stopFocus = createRoot(dispose => {
-				let target: UiNode | undefined;
-				structuralEffect(() => {
-					const next = focus(view.node);
-					const holder = untrack(this.#focus.focused);
-					if (!target || (target.disposed && holder === target)) this.#focus.focus(next);
-					target = next;
-				});
-				return dispose;
-			});
-		}
+		else if (focus) stopFocus = followFocus(view.node, focus, this.#focus);
 		return handle;
 	}
 
@@ -156,6 +146,28 @@ export class Overlays {
 	closeAll(): void {
 		for (const entry of this.#list.peek().toReversed()) entry.handle.close();
 	}
+}
+
+/**
+ * Focus what `select` picks under `root`, then keep following it: the selector re-runs whenever the nodes it read
+ * change, and a new pick takes focus while the previous pick still holds it. A pick that was replaced, or only taken
+ * out of the tree, would otherwise keep focus on a node no key reaches; focus another view or node took is left
+ * alone. Returns the stop.
+ */
+export function followFocus(
+	root: UiNode,
+	select: (root: UiNode) => UiNode,
+	host: Pick<FocusHost, "focused" | "focus">,
+): () => void {
+	return createRoot(dispose => {
+		let target: UiNode | undefined;
+		structuralEffect(() => {
+			const next = select(root);
+			if (next !== target && (!target || untrack(host.focused) === target)) host.focus(next);
+			target = next;
+		});
+		return dispose;
+	});
 }
 
 /** Whether `node` is a descendant of `root` (a node inside an overlay's tree). */
