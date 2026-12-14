@@ -34,6 +34,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../tools/output-meta";
+import { OUTPUT_MAX_COLUMNS_ENV } from "../utils/output-cap-env";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
@@ -883,7 +884,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// shell, and a changed setting has to reach the next command without starting a new one. Assigned
 	// last, so it replaces a value inherited from a parent omp or loaded by direnv.
 	const maxColumns = resolveOutputMaxColumns(settings);
-	commandEnv.OMP_OUTPUT_MAX_COLUMNS = String(maxColumns);
+	commandEnv[OUTPUT_MAX_COLUMNS_ENV] = String(maxColumns);
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
