@@ -32,7 +32,8 @@ const LIVE_PAID_MODEL_IDS = ["claude-opus-4-8", "gpt-5.5"] as const;
 /** Zen's System One rows, appended to every successful discovery. */
 const ZEN_SEED_IDS = seedModels("opencode-zen").map(model => model.id);
 const GO_V1 = "https://opencode.ai/inference/go/v1";
-const ZEN_V1 = "https://opencode.ai/zen/v1";
+const ZEN = "https://opencode.ai/inference";
+const ZEN_V1 = `${ZEN}/v1`;
 const GATEWAYS = { "opencode-go": opencodeGoModelManagerOptions, "opencode-zen": opencodeZenModelManagerOptions };
 
 type Gateway = keyof typeof GATEWAYS;
@@ -75,9 +76,21 @@ test.each([
 	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 });
 
+test("opencode-go serves the free Savant SKU's wire-exact low/high/max ladder with the gateway's high default (#22272)", () => {
+	const model = buildModel(
+		modelSpec("subq-savant-1.4-free", "openai-responses", "opencode-go", {
+			baseUrl: GO_V1,
+			contextWindow: 1_000_000,
+		}),
+	);
+	expect(model.thinking?.mode).toBe("effort");
+	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	expect(model.thinking?.defaultLevel).toBe(Effort.High);
+});
+
 test.each([
 	["opencode-go", "https://opencode.ai/zen/go"],
-	["opencode-zen", "https://opencode.ai/zen"],
+	["opencode-zen", ZEN],
 ])("%s serves Claude Haiku 5.5 with Anthropic's low..max ladder and explicit Off (#19128)", (provider, baseUrl) => {
 	const model = buildModel(
 		modelSpec("claude-haiku-5-5", "anthropic-messages", provider, {
@@ -463,7 +476,7 @@ describe("OpenCode provider discovery", () => {
 			expect.objectContaining({
 				name: "Jev 1.13",
 				api: "typesafe",
-				baseUrl: "https://opencode.ai/zen",
+				baseUrl: `${ZEN}/systemone`,
 				kind: "judge",
 				cost: expect.objectContaining({ input: 0.042, output: 0 }),
 			}),
@@ -477,7 +490,11 @@ describe("OpenCode provider discovery", () => {
 		);
 		const jevRows = proxied.specs.map(spec => buildModel(spec)).filter(model => model.id === "jev-1.13");
 		expect(jevRows).toHaveLength(1);
-		expect(jevRows[0]).toMatchObject({ api: "typesafe", kind: "judge", baseUrl: "https://proxy.example/zen" });
+		expect(jevRows[0]).toMatchObject({
+			api: "typesafe",
+			kind: "judge",
+			baseUrl: "https://proxy.example/zen/systemone",
+		});
 	});
 
 	test("routes Go's free Jev judge to the Console System One endpoint, not the Go gateway", async () => {
@@ -501,7 +518,7 @@ describe("OpenCode provider discovery", () => {
 			{ id: "decision-next", name: "Decision Next", type: "decision" },
 		]);
 		const models = specs.map(spec => buildModel(spec));
-		const judge = { api: "typesafe", baseUrl: "https://opencode.ai/zen", kind: "judge" };
+		const judge = { api: "typesafe", baseUrl: `${ZEN}/systemone`, kind: "judge" };
 		expect(models.filter(model => model.id === "jev-1.14")).toEqual([
 			expect.objectContaining({ ...judge, cost: expect.objectContaining({ input: 0.042 }) }),
 		]);
@@ -696,9 +713,15 @@ describe("OpenCode provider discovery", () => {
 		// Unbundled future Muse Spark revisions stay on /responses (#10610).
 		["opencode-go", "muse-spark-1.4-contributor", "openai-responses", GO_V1, false],
 		["opencode-zen", "muse-spark-1.4-contributor-free", "openai-responses", ZEN_V1, false],
+		// Muse Ember routes to /responses across revisions; exact ids invalidate stale completions caches (#22339).
+		["opencode-go", "muse-ember-1.1-free", "openai-responses", GO_V1, true],
+		["opencode-go", "muse-ember-1.1", "openai-responses", GO_V1, false],
+		["opencode-zen", "muse-ember-1.0", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.1-free", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.2", "openai-responses", ZEN_V1, false],
 		// #12359, #12030
 		["opencode-go", "union-alpha", "anthropic-messages", "https://opencode.ai/inference/go", true],
-		["opencode-zen", "union-alpha", "anthropic-messages", "https://opencode.ai/zen", true],
+		["opencode-zen", "union-alpha", "anthropic-messages", ZEN, true],
 		["opencode-zen", "gpt-6-astra", "openai-responses", ZEN_V1, true],
 		["opencode-zen", "minimax-m3-free", "openai-completions", ZEN_V1, false],
 		["opencode-go", "minimax-m3", "openai-completions", GO_V1, false],
@@ -708,6 +731,27 @@ describe("OpenCode provider discovery", () => {
 		const { options, byId } = await discover(provider, [id]);
 		expect(byId.get(id)).toMatchObject({ api, ...(baseUrl ? { baseUrl } : {}) });
 		if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
+	});
+
+	// Routing alone is covered by the table above; this pins the ladder that rides with it.
+	test("gives Go and Zen Muse Ember discovery the minimal..max effort ladder on Responses (#22339)", async () => {
+		for (const [provider, id, baseUrl] of [
+			["opencode-go", "muse-ember-1.1-free", GO_V1],
+			["opencode-zen", "muse-ember-1.2", ZEN_V1],
+		] as const) {
+			const { byId } = await discover(provider, [id]);
+			const model = buildModel(byId.get(id)!);
+			expect(model).toMatchObject({
+				api: "openai-responses",
+				baseUrl,
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+				},
+			});
+			expect(model.thinking?.unverified).toBeUndefined();
+		}
 	});
 
 	test("routes Go Argon and Zen Gemini 4 discovery to native Gemini with thinking levels (#17031, #15977)", async () => {
@@ -968,6 +1012,9 @@ test("mergePreviousSnapshotModels drops retired and complete-seed providers' row
 			opencode: { "legacy-opencode-model": row("opencode", "legacy-opencode-model") },
 			coralbricks: { "retired-coral-model": row("coralbricks", "retired-coral-model") },
 			"yolo-auto": { "retired-yolo-model": row("yolo-auto", "retired-yolo-model") },
+			"coralbricks-subscription": {
+				"retired-coral-subscription-model": row("coralbricks-subscription", "retired-coral-subscription-model"),
+			},
 			"fixture-provider": { "kept-fallback-model": row("fixture-provider", "kept-fallback-model") },
 		},
 		new Set(),

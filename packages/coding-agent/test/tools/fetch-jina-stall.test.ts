@@ -121,7 +121,7 @@ describe("read URL: Jina response validation", () => {
 	});
 
 	it("uses a stored Jina credential when the environment key is absent", async () => {
-		const tempDir = TempDir.createSync("@omp-jina-reader-auth-");
+		const tempDir = TempDir.createSync("omp-jina-reader-auth-");
 		try {
 			const dbPath = path.join(tempDir.path(), "agent.db");
 			const auth = await SqliteAuthCredentialStore.open(dbPath);

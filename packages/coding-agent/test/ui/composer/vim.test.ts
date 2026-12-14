@@ -3,7 +3,8 @@
  * run against the composer. Expected results come from Vim 9.2 (`vim -Nu NONE`) for the same keys.
  */
 import { describe, expect, it } from "bun:test";
-import { chipLabel, type VimMode } from "../../../src/ui/composer";
+import { formatAtomChip } from "../../../src/atoms";
+import type { VimMode } from "../../../src/ui/composer";
 import { settle } from "./harness";
 import { BACKSPACE, DOWN, ESC, LEFT, UP, VimComposer, vimEditor, walk } from "./vim-harness";
 
@@ -468,16 +469,17 @@ describe("composer Vim mode", () => {
 	});
 
 	describe("protected regions", () => {
+		const atom = { type: "secret", id: "deploy" } as const;
+		const label = formatAtomChip(atom).label;
 		it.each([
-			// "see [Ima": the selection's tail lands inside the token.
-			["a Visual delete that clips an atom removes it whole", "see ", "here", "vllllllld", " here"],
+			["a Visual delete reaching an atom removes it whole", "see ", "here", "vlllld", " here"],
 			["x never splits an atom", "", `${BACKSPACE}!`, "x", "!"],
-			["a counted r refuses to cut an atom", "ab", "tail", "5rx", "ab[Image #1] tail"],
+			["a counted r refuses to cut an atom", "ab", "tail", "5rx", `ab${label} tail`],
 		])("%s", (_name, before, after, keys, want) => {
 			const editor = new VimComposer();
 			editor.setVimMode(true);
 			editor.setText(before);
-			editor.insertAtom("[Image #1]");
+			editor.composer.insertRichText([atom, " "]);
 			editor.handleInput(after);
 			check(editor, [`<Esc>gg${keys}`, want]);
 		});
@@ -695,7 +697,7 @@ describe("composer Vim mode", () => {
 			editor.rememberDraft();
 			editor.handleInput(`\x1b[200~${live}\x1b[201~`);
 			// Each draft numbers its own chips: the live one's paste is #1 again.
-			expect(editor.getText()).toBe(`${chipLabel("paste", 1)} `);
+			expect(editor.getText()).toBe(`${formatAtomChip({ type: "paste", n: 1, content: live }).label} `);
 			editor.setVimMode(true);
 			press(editor, "<Esc>k");
 			expect(editor.getExpandedText()).toBe(`${older} `);
@@ -752,12 +754,11 @@ describe("composer Vim mode with attachments", () => {
 		editor.setText("an older draft");
 		editor.rememberDraft();
 		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
-		editor.setText("look at this");
-		editor.composer.pendingImages.push(image);
+		editor.composer.setRichText(["look at this ", { type: "image", n: 1 }], [image]);
 		check(editor, ["<Esc>k", "an older draft"]);
 		// The recalled draft had no image; the live one's must not show on it.
 		expect(editor.composer.pendingImages).toEqual([]);
-		check(editor, ["j", "look at this"]);
+		check(editor, ["j", `look at this ${formatAtomChip({ type: "image", n: 1 }).label}`]);
 		expect(editor.composer.pendingImages).toEqual([image]);
 	});
 

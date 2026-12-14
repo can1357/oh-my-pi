@@ -1,0 +1,15 @@
+/**
+ * Cloudflare Pages config.
+ * Docs: https://developers.cloudflare.com/pages/functions/wrangler-configuration/
+ *
+ * `name` MUST match the existing Pages project in the dashboard. Routes are
+ * prerendered static files; unknown paths serve `dist/404.html`.
+ * `public/_redirects` holds the install/changelog shortcuts and redirects for
+ * retired routes; `scripts/prerender.ts` writes `dist/_headers`.
+ */
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "omp",
+	"compatibility_date": "2026-05-15",
+	"pages_build_output_dir": "./dist"
+}

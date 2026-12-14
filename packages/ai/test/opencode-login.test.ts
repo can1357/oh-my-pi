@@ -3,7 +3,7 @@ import { loginAttempt } from "./helpers/uai9";
 
 it.each([
 	["opencode-go", "OpenCode Go"],
-	["opencode-zen", "OpenCode Zen"],
+	["opencode-zen", "OpenCode Console"],
 ])("prompts for the selected OpenCode provider %s at the shared console (#8738)", async (provider, name) => {
 	const { login, auth, prompts } = loginAttempt(provider, "sk-test-key");
 	expect(await login()).toBe("sk-test-key");

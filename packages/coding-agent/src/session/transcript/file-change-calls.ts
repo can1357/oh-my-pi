@@ -2,7 +2,8 @@
  * The files a bash run or eval cell changed outside the edit tools (`sed -i`, a redirection, the Python
  * it ran), as transcripts draw them: after the call, each as the settled card of the edit or write call
  * that would have made the change. The call's result lists them in `details.changes`
- * (`tools/file-changes.ts`); nothing reaches the model.
+ * (`tools/file-changes.ts`); a call that returned while its background job ran has them in the job's
+ * last frame instead, which the session records (`JOB_RESULT_CUSTOM_TYPE`). Nothing reaches the model.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 

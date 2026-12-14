@@ -10,7 +10,7 @@ function model() {
 }
 
 it("does not create a journal without a session or for non-positive savings", async () => {
-	using dir = TempDir.createSync("@omp-snapcompact-journal-");
+	using dir = TempDir.createSync("omp-snapcompact-journal-");
 	const journal = dir.join("savings.jsonl");
 	const selected = model();
 	await createSnapcompactSavingsRecorder(() => null, journal)([{ toolCallId: "call_1", savedTokens: 5000 }], selected);

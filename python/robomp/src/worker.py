@@ -14,19 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import grp
+import json
 import logging
 import os
 import shutil
 import sys
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from omp_rpc import (
-    HostTool,
     HostToolCompletedEvent,
-    HostToolContext,
     MessageUpdateEvent,
     RpcClient,
     RpcError,
@@ -554,10 +553,7 @@ def _build_prompt(
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
 
-def _rejection_error(result: Any) -> str:
-    """Error text for a `tool_calls` row of a call omp rejected before `execute()`."""
-    texts = [block["text"] for block in result.get("content", []) if block.get("type") == "text"]
-    return "; ".join(["rejected before execute()", *texts])
+_AUDIT_ARGS_MAX_CHARS = 4000
 
 
 def _redact_value(value: Any) -> Any:
@@ -571,19 +567,27 @@ def _redact_value(value: Any) -> Any:
     return value
 
 
-def _recording_entry(tools: list[HostTool[Any, Any]], entered: set[str]) -> list[HostTool[Any, Any]]:
-    """Copies of `tools` that add each call's `tool_call_id` to `entered` when `execute()` starts."""
+def _audit_args(args: Any) -> dict[str, Any]:
+    """Shape captured tool-start arguments for a `tool_calls` row, truncating large payloads."""
+    if args is None:
+        return {}
+    redacted = _redact_value(args)
+    encoded = json.dumps(redacted, separators=(",", ":"), default=str)
+    if len(encoded) > _AUDIT_ARGS_MAX_CHARS:
+        return {"truncated": encoded[:_AUDIT_ARGS_MAX_CHARS]}
+    return redacted if isinstance(redacted, dict) else {"value": redacted}
 
-    def wrap(tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
-        execute = tool.execute
 
-        def run(params: Any, context: HostToolContext[Any]) -> Any:
-            entered.add(context.tool_call_id)
-            return execute(params, context)
-
-        return replace(tool, execute=run)
-
-    return [wrap(tool) for tool in tools]
+def _tool_result_text(result: Any) -> str:
+    """Join the text blocks of a tool result; empty when it carries none."""
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        str(block["text"])
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+    )
 
 
 def _rejected_tool_commands(result: Any, host_tool_names: set[str]) -> list[str]:
@@ -619,18 +623,42 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
-    # Tool call ids whose host tool's `execute()` started; omp_rpc sends the call id on the `execute` context.
-    executed_calls: set[str] = set()
-    custom_tools = _recording_entry(host_tools.build(bindings), executed_calls)
+    custom_tools = host_tools.build(bindings)
     host_tool_names = {tool.name for tool in custom_tools}
-    # Per tool call: the raw args taken at its start.
-    call_args: dict[str, Any] = {}
+    # Arguments of in-flight calls, keyed by tool call id; each entry is dropped
+    # on the call's end event.
+    pending_tool_args: dict[str, Any] = {}
 
     def _on_tool_start(event: ToolExecutionStartEvent) -> None:
-        call_args[event.tool_call_id] = event.args
+        pending_tool_args[event.tool_call_id] = event.args
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
+        args = pending_tool_args.pop(event.tool_call_id, None)
+        entered = event.tool_call_id in bindings.entered_tool_calls
+        bindings.entered_tool_calls.discard(event.tool_call_id)
+        # Both the raw start args and the omp rejection text can carry credentialed URLs.
+        audit_args = _audit_args(args)
+        audit_error = redact_credentials(_tool_result_text(event.result) or "rejected before execute")
+        if event.is_error and not entered and tool_name in host_tool_names:
+            # Rejected before `execute()` (schema validation, argument
+            # decoding): the tool never audited itself, so record the
+            # rejection here. Failures inside `execute()` audit themselves.
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=tool_name,
+                args=audit_args,
+                error=audit_error,
+            )
+        # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
+        # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
+        for rejected in _rejected_tool_commands(event.result, host_tool_names):
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=rejected,
+                args=audit_args,
+                error=audit_error,
+            )
         # `tool_name` is transport-normalized by omp_rpc for top-level calls and
         # tool commands run inside a `bash` call, but an eval-bridged host tool
         # only surfaces as the enclosing `eval`; terminal-action detection
@@ -648,30 +676,6 @@ def _run_rpc_blocking(
                 "ok": ok,
             },
         )
-        # A host tool whose `execute()` started may raise or audit on its own; only a call
-        # omp rejected before `execute()` (no `execute()` entry) gets the rejection row.
-        args = call_args.pop(event.tool_call_id)
-        executed = event.tool_call_id in executed_calls
-        executed_calls.discard(event.tool_call_id)
-        # Both the raw start args and the omp rejection text can carry credentialed URLs.
-        audit_args = _redact_value(args if isinstance(args, dict) else {"raw": args})
-        audit_error = redact_credentials(_rejection_error(event.result))
-        if event.is_error and tool_name in host_tool_names and not executed:
-            inputs.db.log_tool_call(
-                issue_key=bindings.issue_key,
-                tool=tool_name,
-                args=audit_args,
-                error=audit_error,
-            )
-        # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
-        # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
-        for rejected in _rejected_tool_commands(event.result, host_tool_names):
-            inputs.db.log_tool_call(
-                issue_key=bindings.issue_key,
-                tool=rejected,
-                args=audit_args,
-                error=audit_error,
-            )
 
     def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:
         # Fires for every dispatch path (top-level, a tool command run inside a
@@ -764,7 +768,7 @@ def _run_rpc_blocking(
         custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
-        max_event_history=50_000,
+        max_event_history=settings.max_event_history,
         extra_args=extra_args,
         user=inputs.slot_uid,
         group=inputs.slot_uid if inputs.slot_uid is not None else None,

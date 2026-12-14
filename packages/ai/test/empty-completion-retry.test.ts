@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
+import { createCodexModel } from "./helpers";
 import { usage } from "./helpers/tai7";
 
 const context: Context = { messages: [] };
@@ -50,7 +51,7 @@ function retry(
 	let attempts = 0;
 	const waits: number[] = [];
 	const stream = withReplaySafeStreamRetry(
-		{},
+		createCodexModel("gpt-5"),
 		context,
 		{
 			providerRetryWait: async ms => void waits.push(ms),

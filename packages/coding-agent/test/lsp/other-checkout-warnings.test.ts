@@ -38,7 +38,7 @@ let queriedFile: string;
 let otherFile: string;
 
 beforeEach(async () => {
-	dir = await TempDir.create("@omp-lsp-checkout-");
+	dir = await TempDir.create("omp-lsp-checkout-");
 	const root = await fs.realpath(dir.path());
 	cwd = path.join(root, "main");
 	checkout = path.join(root, "feature");

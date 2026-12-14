@@ -23,6 +23,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          # A root dependency change (lockfile/catalog/patches) affects every
          # job; without these a lockfile-only push shipped untested — and a
          # release retagged onto such a commit never triggered its run.
@@ -53,6 +57,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          - "bun.lock"
          - "bunfig.toml"
          - "package.json"
@@ -65,12 +73,12 @@ on:
             type: boolean
             default: false
          # A main push takes the mode from its release commit's `Signing:`
-         # line (scripts/release.ts --signing), else best-effort.
+         # line (scripts/release.ts --signing), else required.
          signing:
             description: "Release signing: best-effort ships a file unsigned when signing it fails, required fails the release, skip signs nothing"
             type: choice
             options: [best-effort, required, skip]
-            default: best-effort
+            default: required
 
 # Release runs publish a `v*` tag pushed atomically with main HEAD; sharing
 # the cheap branch-wide `CI-refs/heads/main` group meant a later main push
@@ -97,9 +105,6 @@ env:
    # (model-registry refresh, session fork, credential bridge) over the 30 s
    # default on shared hosts; 120 s still catches a real hang.
    OMP_TEST_TIMEOUT: "120"
-   # SHA-256 of the Stencil Labs, Inc. code signing certificate scripts/esigner.ts
-   # must sign with (it stops before spending a credit otherwise). Rotate at renewal.
-   ES_CERTIFICATE_SHA256: 6acb30d3cf5d7212e04c6f497797180943616a4f987a5da1ac2591acf9d75ae1
 
 permissions:
    contents: read
@@ -128,7 +133,8 @@ jobs:
          # the GitHub release prerelease, and skip the stable-only brew tap.
          channel: ${{ steps.detect.outputs.channel }}
          # best-effort, required or skip: the run's `signing` input, else the
-         # release commit's `Signing:` line, else best-effort.
+         # release commit's `Signing:` line, else required. The build manifest
+         # updaters verify is signed in release_build whatever the mode.
          signing: ${{ steps.detect.outputs.signing }}
       steps:
          # Only a main-branch run needs tags fetched, so `git tag --points-at
@@ -146,7 +152,7 @@ jobs:
               SIGNING: ${{ inputs.signing }}
            run: |
               signing=${SIGNING:-$(git log -1 --format=%B | sed -n 's/^Signing: //p' | tail -n 1)}
-              signing=${signing:-best-effort}
+              signing=${signing:-required}
               case $signing in
                 best-effort | required | skip) ;;
                 *) echo "::error::unknown signing mode $signing"; exit 1 ;;
@@ -761,9 +767,9 @@ jobs:
    # whose artifacts supply their addons. bun cross-compiles every target;
    # macOS binaries are Developer ID signed and notarized here too
    # (rcodesign). Windows legs Authenticode-sign their addon before embedding
-   # it, then the executable (scripts/esigner.ts); that addon is also
-   # what the npm leaf ships. Windows signing is best-effort: a file it cannot
-   # sign ships unsigned. release_smoke then runs each binary on its own
+   # it, then the executable (scripts/codesign.ts); that addon is also
+   # what the npm leaf ships. Windows signing follows the release's signing
+   # mode (required unless relaxed). release_smoke then runs each binary on its own
    # platform.
    # Publishing (npm leaves, GitHub release, build.stencil.so, core npm) is gated on
    # release_gate downstream.
@@ -832,6 +838,8 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
+         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -853,19 +861,14 @@ jobs:
          # The standalone binary writes its embedded addon to disk and loads it,
          # where Windows judges the DLL on its own signature. Signed after the
          # version stamp, which leaves an already stamped addon untouched.
-         # Every eSigner step follows the release's signing mode: best-effort
-         # (the default) leaves a file unsigned when missing credentials, spent
-         # credits or an outage stop it, required fails the release, skip signs
-         # nothing. esigner.ts replaces a file only after checking its signature.
+         # Every signing step follows the release's signing mode: required (the
+         # default) fails the release when Cloud KMS or the timestamp authority
+         # fails it, best-effort leaves the file unsigned, skip signs nothing.
+         # codesign.ts replaces a file only after checking its signature.
          - name: Sign Windows native addon
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
-           env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
-           run: bun scripts/esigner.ts sign --malware-block "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+           run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          - name: Upload embedded Windows native addon
            if: matrix.platform == 'win32'
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -881,12 +884,8 @@ jobs:
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
            env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
               BINARY: ${{ matrix.binary_path }}
-           run: bun scripts/esigner.ts sign --malware-block "$BINARY"
+           run: bun scripts/codesign.ts sign "$BINARY"
          - name: Sign macOS binary
            # Replaces bun's signature with a Developer ID + hardened-runtime one
            # carrying the required JIT, Apple Events, and library-validation
@@ -1216,12 +1215,7 @@ jobs:
          - name: Sign checksum manifest
            if: needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
-           env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
-           run: bun scripts/esigner.ts sign-detached SHA256SUMS.txt
+           run: bun scripts/codesign.ts sign-detached SHA256SUMS.txt
          - name: Attest checksum manifest
            uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
            with:
@@ -1256,7 +1250,8 @@ jobs:
       needs: [release_metadata, release_gate, release_binary, release_smoke, release_github]
       runs-on: ubuntu-22.04
       # `id-token: write` lets the upload mint the GitHub OIDC token (audience
-      # build.stencil.so) the service authenticates the publisher with.
+      # build.stencil.so) the service authenticates the publisher with, and the
+      # one scripts/codesign.ts reaches Cloud KMS with to sign the build manifest.
       permissions:
          id-token: write
          contents: read
@@ -1276,7 +1271,8 @@ jobs:
            with:
               name: omp-export-viewer
               path: packages/coding-agent
-         # Dependency-free script (bun APIs + curl), so no `bun install`.
+         # Dependency-free script (bun APIs + curl), so no `bun install`. It signs
+         # the manifest updaters trust, whatever the signing mode, before uploading.
          - name: Publish to build.stencil.so
            run: bun scripts/ci-build-upload.ts "${{ needs.release_metadata.outputs.release-tag }}" packages/coding-agent/binaries/omp-*
 

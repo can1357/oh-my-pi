@@ -17,10 +17,9 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -217,7 +216,7 @@ describe("queued user delivery policy", () => {
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
-		const dir = TempDir.createSync("@pi-queued-memory-");
+		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -878,8 +877,8 @@ describe("queued user delivery policy", () => {
 				steering: [],
 				followUp: [],
 				[queue]: [
-					{ text: "dequeued input", images: [image] },
-					{ text: "queued after", images: [image] },
+					{ text: "dequeued input", images: [image], richText: ["dequeued input"] },
+					{ text: "queued after", images: [image], richText: ["queued after"] },
 				],
 			});
 			expect(agent.hasQueuedMessages()).toBe(false);
@@ -908,7 +907,10 @@ describe("queued user delivery policy", () => {
 		held.remove();
 
 		expect(delivered.filter(message => JSON.stringify(message).includes("dequeued"))).toEqual([]);
-		expect(restored).toEqual({ steering: [{ text: "dequeued steer" }], followUp: [{ text: "dequeued follow-up" }] });
+		expect(restored).toEqual({
+			steering: [{ text: "dequeued steer", images: undefined, richText: ["dequeued steer"] }],
+			followUp: [{ text: "dequeued follow-up", images: undefined, richText: ["dequeued follow-up"] }],
+		});
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 

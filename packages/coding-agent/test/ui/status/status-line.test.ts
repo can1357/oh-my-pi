@@ -86,9 +86,34 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 			const bar = preview(undefined);
 			for (const level of [undefined, "low", "high"]) {
 				facts.set({ ...facts(), autoResolvedLevel: level });
-				const effort = level ? symbols.symbol(`thinking.${level}`).split(" ")[0] : "";
+				const effort = level ? ` ${symbols.symbol(`thinking.${level}`).split(" ")[0]}` : "";
 				expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${auto}${effort} Opus`);
 			}
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test.each(["high", "persistent"])("compact pinned %s keeps its icon separated from the model name", level => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
+	const { symbols } = env.theme();
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model"],
+		rightSegments: [],
+		compactThinkingLevel: true,
+	};
+	createRoot(dispose => {
+		try {
+			const { preview } = createStatusLine({
+				settings: () => settings,
+				facts: () => ({ ...corpusStatusFacts(), thinkingLevel: level }),
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const effort = symbols.symbol(`thinking.${level}`).split(" ")[0];
+			expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${effort} Opus`);
 		} finally {
 			dispose();
 		}
@@ -129,8 +154,7 @@ stagedSuite("composer/status-line", corpusCase => {
 		"hook a": () => update({ hooks: [HOOK_A] }),
 		"hook b": () => update({ hooks: [HOOK_A, HOOK_B] }),
 		"top-rule chip, left bar, gap": () => place({ bar: "left", gap: true }),
-		"plan mode": () => update({ plan: { enabled: true, paused: false } }),
-		"plan paused": () => update({ plan: { enabled: true, paused: true } }),
+		"plan mode": () => update({ plan: true }),
 		"autocomplete active": () => place({ autocomplete: true }),
 		"autocomplete inactive": () => place({ autocomplete: false }),
 		"subagents running": () => update({ subagents: 2 }),

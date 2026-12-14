@@ -78,6 +78,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -108,6 +109,8 @@ import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../sess
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { RawSseMirror } from "../debug/raw-sse-buffer";
+import { RequestMonitor, type RequestTraceState } from "../session/request-trace";
 import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -215,6 +218,7 @@ function emptyViewState(): SessionViewState {
 		contextUsageRevision: 0,
 		contextUsage: undefined,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
 		hasInterruptibleInput: false,
@@ -249,6 +253,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
+	readonly retainHome?: () => () => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -275,7 +281,16 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
+	/** Mirrors the home thread's request trace, kept current whether watched or not (see {@link applyRequest}). */
+	readonly requests = new RequestMonitor();
+	/** Mirrors the home thread's raw SSE capture while its viewer is open. */
+	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
+	readonly #retainHome: (() => () => void) | undefined;
+	/** Releases of the home-worker holds of commands in flight. */
+	readonly #holds = new Set<() => void>();
+	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
+	readonly #abandonOn = new Set<AbortSignal>();
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: PublishedSessionState;
@@ -308,6 +323,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
+	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -315,6 +331,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.home = init.home;
 		this.agentId = init.agentId;
 		this.#host = init.host;
+		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#state = init.state;
@@ -369,6 +386,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
+			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
@@ -491,6 +509,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.systemPrompt;
 	}
 
+	get activeRepoRoot(): string | undefined {
+		return this.#view.activeRepoRoot;
+	}
+
 	get skills(): readonly Skill[] {
 		return this.#view.skills;
 	}
@@ -513,6 +535,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
+	}
+
+	get isRetryRequestInFlight(): boolean {
+		return this.#view.isRetryRequestInFlight;
 	}
 
 	get retryAttempt(): number {
@@ -683,8 +709,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.advisorUsingSubscription;
 	}
 
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
-		return this.#command("fetchUsageReports", signal);
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null> {
+		return this.#command("fetchUsageReports", signal, background);
 	}
 
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
@@ -740,7 +766,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#builtInTools.has(name);
 	}
 
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } {
+	getQueuedMessages(): QueueSnapshot {
 		return this.#view.queuedMessages;
 	}
 
@@ -766,7 +792,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: { ...chips, steering: withoutIndex(chips.steering, chip) },
+				queuedMessages: {
+					...chips,
+					steering: withoutIndex(chips.steering, chip),
+					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
+				},
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
@@ -775,7 +805,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: { ...chips, followUp: withoutIndex(chips.followUp, chip) },
+				queuedMessages: {
+					...chips,
+					followUp: withoutIndex(chips.followUp, chip),
+					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
+				},
 			};
 		} else {
 			return undefined;
@@ -857,6 +891,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationStateListeners.add(listener);
+		return () => {
+			this.#speculationStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -887,14 +928,41 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
+	/**
+	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
+	 * aborts, every command in flight here (this dispose included, also once the home closed the
+	 * session) stops holding the home worker: their answer may never come.
+	 */
+	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
+		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
+		if (wait) this.#abandonHoldsOn(wait);
+		if (!disposing) return;
 		try {
-			await this.#command("dispose", options);
+			await disposing;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+	}
+
+	#abandonHoldsOn(wait: AbortSignal): void {
+		if (wait.aborted) {
+			this.#dropHolds();
+			return;
+		}
+		if (this.#holds.size === 0 || this.#abandonOn.has(wait)) return;
+		this.#abandonOn.add(wait);
+		wait.addEventListener("abort", this.#dropHolds, { once: true });
+	}
+
+	readonly #dropHolds = (): void => {
+		for (const release of this.#holds) release();
+		this.#holds.clear();
+		this.#unwatchAbandon();
+	};
+
+	#unwatchAbandon(): void {
+		for (const wait of this.#abandonOn) wait.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn.clear();
 	}
 
 	/** Bridge only: merge a state patch from the publisher. */
@@ -902,6 +970,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+	}
+
+	#emitSpeculationChange(): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#speculationStateListeners]) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("RemoteAgentSession speculation listener threw", {
+					key: this.instanceKey,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
@@ -917,6 +999,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
@@ -925,15 +1008,22 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
 		this.tokenRate.apply(tokenRate);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
 	applyViewPatch(patch: Partial<SessionViewState>): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
@@ -971,6 +1061,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 	}
 
+	/**
+	 * Bridge only: a request's facts at home. Mirrors the live trace (or the one
+	 * that just ended) and routes its restart back to the worker.
+	 */
+	applyRequest(state: RequestTraceState): void {
+		if (this.#closed !== undefined) return;
+		this.requests.mirror(state, () => this.#notify("restartRequest"));
+	}
+
+	/** The home thread's captured raw SSE stream as text; a live view reads {@link rawSseDebugBuffer} instead. */
+	rawSseText(): Promise<string> {
+		return this.#command("rawSseText");
+	}
+
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
@@ -1004,10 +1108,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
+		this.requests.dispose();
+		this.rawSseDebugBuffer.close();
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#speculationStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
@@ -1196,11 +1303,22 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
+		// The bridge's hold on the home worker ends when the session's dispose begins, so a `dispose`
+		// reply always comes after it: without a hold of its own, the last session's dispose leaves
+		// the worker unref'd and the process exits with the call pending.
+		const release = this.#retainHome?.();
+		if (release) this.#holds.add(release);
 		try {
 			return await this.#host.remote.call(method, ...args);
 		} catch (error) {
 			if (error instanceof RpcClosedError) throw this.#goneError();
 			throw error;
+		} finally {
+			if (release) {
+				this.#holds.delete(release);
+				release();
+				if (this.#holds.size === 0) this.#unwatchAbandon();
+			}
 		}
 	}
 }

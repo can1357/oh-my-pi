@@ -8,7 +8,6 @@ whether the workspace's omp session directory already holds a JSONL transcript.
 from __future__ import annotations
 
 import asyncio
-import itertools
 import stat
 import threading
 from collections.abc import Callable, Iterator
@@ -42,7 +41,6 @@ class _FakeRpcClient:
         self.prompts: list[str] = []
         self.tool_start_listeners: list[Callable[[Any], None]] = []
         self.tool_end_listeners: list[Callable[[Any], None]] = []
-        self._call_ids = itertools.count(1)
         self.host_tool_completed_listeners: list[Callable[[Any], None]] = []
         self.set_todos_calls: list[list[dict]] = []
         self.get_todos_calls = 0
@@ -84,17 +82,17 @@ class _FakeRpcClient:
         self.get_todos_calls += 1
         return ()
 
-    def emit_tool_end(
-        self, tool_name: str, *, result: Any = None, is_error: bool | None = None, args: Any = None
-    ) -> None:
-        tool_call_id = f"call-{next(self._call_ids)}"
-        # omp reports every call's start before its end, including calls it rejects.
-        start = SimpleNamespace(tool_call_id=tool_call_id, tool_name=tool_name, args=args)
+    def emit_tool_start(self, tool_name: str, *, args: Any, tool_call_id: str = "call-1") -> None:
+        event = SimpleNamespace(tool_name=tool_name, tool_call_id=tool_call_id, args=args)
         for cb in self.tool_start_listeners:
-            cb(start)
+            cb(event)
+
+    def emit_tool_end(
+        self, tool_name: str, *, result: Any = None, is_error: bool | None = None, tool_call_id: str = "call-1"
+    ) -> None:
         event = SimpleNamespace(
-            tool_call_id=tool_call_id,
             tool_name=tool_name,
+            tool_call_id=tool_call_id,
             result={} if result is None else result,
             is_error=is_error,
         )
@@ -196,6 +194,7 @@ def _make_inputs(
         issue=issue,
         issue_key=f"{repo.full_name}#{issue.number}",
         abort=None,
+        entered_tool_calls=set(),
     )
     return inputs, bindings
 
@@ -319,6 +318,7 @@ async def test_run_rpc_omits_continue_when_session_empty(
         loop.close()
     assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ()
     client_kwargs = _FakeRpcClient.instances[0].kwargs
+    assert client_kwargs["max_event_history"] == settings.max_event_history
     assert client_kwargs["env"]["HOME"] == str(agent_home)
     assert client_kwargs["env"]["GITHUB_TOKEN"] == ""
     assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] == ""
@@ -736,9 +736,9 @@ async def test_run_rpc_records_host_tool_call_rejected_before_execute(
     monkeypatch.setattr("robomp.worker.host_tools.build", build_host_tools)
 
     def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_tool_start("classify_pr", args={"rank": "urgent"})
         client.emit_tool_end(
             "classify_pr",
-            args={"rank": "urgent"},
             result={"content": [{"type": "text", "text": "rank must be one of: low, medium, high"}]},
             is_error=True,
         )
@@ -758,7 +758,7 @@ async def test_run_rpc_records_host_tool_call_rejected_before_execute(
 
     rows = inputs.db._conn.execute("SELECT tool, args_json, error FROM tool_calls").fetchall()
     assert [tuple(row) for row in rows] == [
-        ("classify_pr", '{"rank":"urgent"}', "rejected before execute(); rank must be one of: low, medium, high")
+        ("classify_pr", '{"rank":"urgent"}', "rank must be one of: low, medium, high")
     ]
 
 
@@ -773,12 +773,9 @@ async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
     def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
         # omp runs a mounted tool command inside `bash`: start and end both name the
         # transport tool, and no `host_tool_call` frame is sent for a rejected command.
-        start = SimpleNamespace(tool_call_id="bash-1", tool_name="bash", args={"command": "classify_pr --rank urgent"})
-        for cb in client.tool_start_listeners:
-            cb(start)
-        end = SimpleNamespace(
-            tool_call_id="bash-1",
-            tool_name="bash",
+        client.emit_tool_start("bash", args={"command": "classify_pr --rank urgent"}, tool_call_id="bash-1")
+        client.emit_tool_end(
+            "bash",
             result={
                 "content": [
                     {
@@ -789,9 +786,8 @@ async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
                 "details": {"toolCommands": [{"tool": "classify_pr", "mode": "execute", "exitCode": 1}]},
             },
             is_error=True,
+            tool_call_id="bash-1",
         )
-        for cb in client.tool_end_listeners:
-            cb(end)
 
     _install_prompt_hook(monkeypatch, _on_prompt)
     loop = asyncio.new_event_loop()
@@ -811,7 +807,7 @@ async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
         (
             "classify_pr",
             '{"command":"classify_pr --rank urgent"}',
-            "rejected before execute(); Invalid arguments for classify_pr: rank must be one of: low, medium, high",
+            "Invalid arguments for classify_pr: rank must be one of: low, medium, high",
         )
     ]
 
@@ -826,17 +822,12 @@ async def test_run_rpc_redacts_credentials_in_rejected_host_tool_row(
     secret_url = "https://user:s3cret@example.com/repo.git"
 
     def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
-        start = SimpleNamespace(tool_call_id="call-1", tool_name="classify_pr", args={"url": secret_url})
-        for cb in client.tool_start_listeners:
-            cb(start)
-        end = SimpleNamespace(
-            tool_call_id="call-1",
-            tool_name="classify_pr",
+        client.emit_tool_start("classify_pr", args={"url": secret_url})
+        client.emit_tool_end(
+            "classify_pr",
             result={"content": [{"type": "text", "text": f"cannot fetch {secret_url}"}], "details": {}},
             is_error=True,
         )
-        for cb in client.tool_end_listeners:
-            cb(end)
 
     _install_prompt_hook(monkeypatch, _on_prompt)
     loop = asyncio.new_event_loop()
@@ -857,7 +848,8 @@ async def test_run_rpc_redacts_credentials_in_rejected_host_tool_row(
     assert tool == "classify_pr"
     assert "s3cret" not in args_json
     assert "s3cret" not in error
-    assert "user:" not in args_json and "***@example.com" in args_json
+    assert "user:" not in args_json and "https://***@example.com/repo.git" in args_json
+    assert "https://***@example.com/repo.git" in error
 
 
 @pytest.mark.asyncio
@@ -877,17 +869,12 @@ async def test_run_rpc_writes_no_rejection_row_for_host_tool_raised_in_execute(
         # omp_rpc turns this exception into an `isError` host_tool_result for the call.
         with pytest.raises(RpcCommandError):
             tool.execute({}, context)
-        start = SimpleNamespace(tool_call_id="call-1", tool_name="fetch_issue_thread", args={})
-        for cb in client.tool_start_listeners:
-            cb(start)
-        end = SimpleNamespace(
-            tool_call_id="call-1",
-            tool_name="fetch_issue_thread",
+        client.emit_tool_start("fetch_issue_thread", args={})
+        client.emit_tool_end(
+            "fetch_issue_thread",
             result={"content": [{"type": "text", "text": "this tool requires issue context"}], "details": {}},
             is_error=True,
         )
-        for cb in client.tool_end_listeners:
-            cb(end)
 
     _install_prompt_hook(monkeypatch, _on_prompt)
     loop = asyncio.new_event_loop()
@@ -1062,6 +1049,88 @@ async def test_run_rpc_review_pr_stops_after_eval_bridged_submit(
 
     fake = _FakeRpcClient.instances[0]
     assert fake.prompts == ["kickoff"]
+
+
+class _LedgerDb:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    def set_event_model(self, _delivery_id: Any, _model: Any) -> None:
+        pass
+
+    def get_issue(self, _key: Any) -> None:
+        return None
+
+    def log_tool_call(self, **row: Any) -> int:
+        self.rows.append(row)
+        return len(self.rows)
+
+
+def _run_review_with_ledger(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    on_prompt: Callable[[_FakeRpcClient, SimpleNamespace], None],
+) -> tuple[_LedgerDb, SimpleNamespace]:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    ledger = _LedgerDb()
+    inputs.db = ledger  # type: ignore[assignment]
+    bindings.db = ledger
+    monkeypatch.setattr("robomp.worker.host_tools.build", lambda _b: (SimpleNamespace(name="submit_pr_review"),))
+    _install_prompt_hook(monkeypatch, lambda client, _prompt: on_prompt(client, bindings))
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="review_pr",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+    return ledger, bindings
+
+
+_REJECTION = {"content": [{"type": "text", "text": "Validation failed for tool submit_pr_review: event"}]}
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_audits_host_tool_rejected_before_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-tool call rejected before `execute()` still lands in the audit ledger (#17358)."""
+
+    def _on_prompt(client: _FakeRpcClient, _bindings: SimpleNamespace) -> None:
+        client.emit_tool_start("submit_pr_review", args={"body": "x", "event": "BOGUS"})
+        client.emit_tool_end("submit_pr_review", result=_REJECTION, is_error=True)
+
+    ledger, bindings = _run_review_with_ledger(tmp_path, settings, monkeypatch, _on_prompt)
+
+    first = ledger.rows[0]
+    assert first == {
+        "issue_key": bindings.issue_key,
+        "tool": "submit_pr_review",
+        "args": {"body": "x", "event": "BOGUS"},
+        "error": "Validation failed for tool submit_pr_review: event",
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_does_not_reaudit_errors_raised_inside_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`execute()` audits its own failures; the end event must not add a second row."""
+
+    def _on_prompt(client: _FakeRpcClient, bindings: SimpleNamespace) -> None:
+        client.emit_tool_start("submit_pr_review", args={"body": "x"})
+        bindings.entered_tool_calls.add("call-1")
+        client.emit_tool_end("submit_pr_review", result=_REJECTION, is_error=True)
+
+    ledger, bindings = _run_review_with_ledger(tmp_path, settings, monkeypatch, _on_prompt)
+
+    assert ledger.rows == []
+    assert bindings.entered_tool_calls == set()
 
 
 # ---------------------------------------------------------------------------

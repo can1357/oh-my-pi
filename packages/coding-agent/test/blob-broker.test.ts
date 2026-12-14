@@ -278,6 +278,7 @@ it.each([
 	["openai-completions", "kimi-code", false],
 	["anthropic-messages", "kimi-code", false],
 	["openai-completions", "moonshot", false],
+	["openai-completions", "refuseless", false],
 	["bedrock-converse-stream", "amazon-bedrock", false],
 ])("supportsRemoteImageUrls(%s via %s) is %p", (api, provider, expected) => {
 	expect(supportsRemoteImageUrls(makeModel(api, provider))).toBe(expected);
@@ -403,6 +404,22 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		expect(events).toEqual(["start", "done"]);
 		expect((await stream.result()).stopReason).toBe("stop");
 		expect(service.isQuarantined("anthropic")).toBe(true);
+	});
+
+	it("hands a context overflow back without an inline retry", async () => {
+		const { service, calls, wrapped } = wrap([
+			[
+				{ type: "start", partial: message("error", "") },
+				failure(
+					'400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 2800111 tokens > 1000000 maximum"}}',
+				),
+			],
+		]);
+		const decorated = await service.decorateContext(makeContext(), anthropicModel);
+		const result = await (await wrapped(anthropicModel, decorated, undefined)).result();
+		expect(result.errorMessage).toContain("prompt is too long");
+		expect(calls).toHaveLength(1);
+		expect(service.isQuarantined("anthropic")).toBe(false);
 	});
 
 	it("does not retry once content streamed, and passes undecorated contexts through", async () => {

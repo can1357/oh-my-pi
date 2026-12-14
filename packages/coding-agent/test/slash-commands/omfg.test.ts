@@ -11,7 +11,7 @@ describe("/omfg slash command", () => {
 	])("routes the raw suffix of %j to the omfg handler", async (input, complaint) => {
 		const h = tuiSlash({ handleOmfgCommand: vi.fn(async () => {}) });
 		expect(await h.run(input)).toBe(true);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.handleOmfgCommand).toHaveBeenCalledWith(complaint);
 	});
 });

@@ -16,7 +16,7 @@ const ROSTERS: Record<string, unknown[]> = {
 		{ modelId: "claude-opus-5.5", tokenLimits: LIMITS },
 	],
 };
-const fx = useRegistryFixture("@pi-test-kiro-");
+const fx = useRegistryFixture("pi-test-kiro-");
 const registry = (fetch: FetchImpl) => new ModelRegistry(fx.auth, fx.dir.join("models.json"), { fetch });
 
 test("Kiro discovery lists every login's models and routes each to a login serving it", async () => {

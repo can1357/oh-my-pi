@@ -19,6 +19,8 @@ import {
 	GLOBAL_SCOPE,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
+import { openDaemonTouch } from "../../src/daemon/touch-client";
+import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -140,6 +142,41 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 	return ticks(await logText(client, id)).at(-1) ?? 0;
 }
 
+it("declines an upgrade as busy while a touch route is open, and accepts it once the route closes", async () => {
+	const route = await openDaemonTouch("step");
+	if (!route) throw new Error("Daemon touch route unavailable");
+	const newer = await wireClient("999.0.0+1");
+	try {
+		// A newer client must be able to tell "come back later" from "not newer".
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		route.close();
+		// The revoke reaches the broker asynchronously; until then the daemon still answers busy.
+		await waitFor(async () => {
+			const result = (await newer.request({ op: "upgrade" })) as { reexec: boolean; reason?: string };
+			if (!result.reexec) expect(result.reason).toBe("busy");
+			return result.reexec;
+		}, "the daemon to accept the upgrade");
+		await newer.closed;
+	} finally {
+		newer.close();
+	}
+});
+
+it("keeps a move's fence through publication instead of upgrading under its coordinator", async () => {
+	const client = await daemonClient();
+	const { token } = await client.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", { profile: harness.dir });
+	const newer = await wireClient("999.0.0+1");
+	try {
+		await client.call(SESSION_LEASES_KIND, "publishing", { token });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		await client.call(SESSION_LEASES_KIND, "endMove", { token });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		await newer.closed;
+	} finally {
+		newer.close();
+	}
+});
+
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
@@ -213,7 +250,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 
 			const older = await wireClient("0.0.1+1");
 			try {
-				expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false });
+				expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "not-newer" });
 				// Still the same image, still serving the older client.
 				expect(await older.request({ op: "ping" })).toMatchObject({ pid: daemonPid });
 			} finally {

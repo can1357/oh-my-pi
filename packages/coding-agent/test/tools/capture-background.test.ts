@@ -19,11 +19,7 @@ function sessionFor(root: string, manager?: AsyncJobManager): ToolSession {
 		allocateOutputArtifact: async () => ({ path: root, id: "failed" }),
 		asyncJobManager: manager,
 		settings: Settings.isolated({
-			"async.enabled": true,
 			"bashInterceptor.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"eval.autoBackground.enabled": true,
-			"eval.autoBackground.thresholdMs": 0,
 			"tools.outputMaxColumns": 8,
 		}),
 	});
@@ -33,7 +29,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("capture failure across background and cancellation boundaries", () => {
 	it("retains the capture warning on a foreground bash abort", async () => {
-		await using temp = await TempDir.create("@capture-abort-");
+		await using temp = await TempDir.create("capture-abort-");
 		const controller = new AbortController();
 		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
 			controller.abort();
@@ -64,7 +60,7 @@ describe("capture failure across background and cancellation boundaries", () => 
 	});
 
 	it.each(["bash", "eval"] as const)("completes background %s even when output capture fails", async kind => {
-		await using temp = await TempDir.create("@capture-background-");
+		await using temp = await TempDir.create("capture-background-");
 		const deliveries: string[] = [];
 		const manager = new AsyncJobManager({
 			onJobComplete: async (_id, text) => {
@@ -89,7 +85,7 @@ describe("capture failure across background and cancellation boundaries", () => 
 								outputLines: 1,
 								artifactError: "write",
 							});
-							return new BashTool(session).execute("background", { command: "echo example", async: true });
+							return new BashTool(session).execute("background", { command: "echo example", timeout: 1 });
 						}
 					: () => {
 							vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_code, options) => {
@@ -97,7 +93,11 @@ describe("capture failure across background and cancellation boundaries", () => 
 								await gate.promise;
 								return evalResult("completed cell", { totalBytes: 80 });
 							});
-							return new EvalTool(session).execute("eval", { language: "js", code: "print('example')" });
+							return new EvalTool(session).execute("eval", {
+								language: "js",
+								code: "print('example')",
+								timeout: 1,
+							});
 						};
 			const result = await launch();
 			const jobId = result.details?.async?.jobId;
