@@ -110,6 +110,15 @@ export interface TurnUsageSummary {
 	readonly cost: number;
 }
 
+/** Running totals immediately before a replayed row. No message content is retained. */
+export interface TurnUsageState {
+	readonly startedAt: number | undefined;
+	readonly incomplete: boolean;
+	readonly input: number;
+	readonly output: number;
+	readonly cost: number;
+}
+
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its
  * requests and returns the turn's summary on the message that ends the run (any stop but
@@ -117,6 +126,7 @@ export interface TurnUsageSummary {
  */
 export class TurnUsageTally {
 	#startedAt: number | undefined;
+	#incomplete = false;
 	#input = 0;
 	#output = 0;
 	#cost = 0;
@@ -124,6 +134,24 @@ export class TurnUsageTally {
 	/** When the current turn's prompt was sent; undefined when no prompt anchors it. */
 	get startedAt(): number | undefined {
 		return this.#startedAt;
+	}
+
+	snapshot(): TurnUsageState {
+		return {
+			startedAt: this.#startedAt,
+			incomplete: this.#incomplete,
+			input: this.#input,
+			output: this.#output,
+			cost: this.#cost,
+		};
+	}
+
+	restore(state: TurnUsageState): void {
+		this.#startedAt = state.startedAt;
+		this.#incomplete = state.incomplete;
+		this.#input = state.input;
+		this.#output = state.output;
+		this.#cost = state.cost;
 	}
 
 	/** Forget the turn: its clock and partial sums (a new session view). */
@@ -165,6 +193,12 @@ export class TurnUsageTally {
 
 	add(message: AssistantMessage): TurnUsageSummary | undefined {
 		const { usage } = message;
+		// Older journals may omit usage on a hidden step. Never label a partial sum as a full turn.
+		if (!usage?.cost || this.#incomplete) {
+			this.#incomplete = true;
+			if (message.stopReason !== "toolUse") this.#clearSums();
+			return undefined;
+		}
 		this.#input += billedInput(usage);
 		this.#output += billedOutput(usage);
 		this.#cost += usage.cost.total;
@@ -183,6 +217,7 @@ export class TurnUsageTally {
 	}
 
 	#clearSums(): void {
+		this.#incomplete = false;
 		this.#input = 0;
 		this.#output = 0;
 		this.#cost = 0;

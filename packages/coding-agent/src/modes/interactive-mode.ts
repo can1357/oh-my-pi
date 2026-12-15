@@ -4289,10 +4289,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-			compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
-		});
+		const context = this.#uiHelpers.transcriptContext();
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read

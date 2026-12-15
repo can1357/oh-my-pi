@@ -170,6 +170,7 @@ export class SessionProviderBoundary {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			compactionHistoryLimit: options?.compactionHistoryLimit,
+			keepBackgroundResult: options?.keepBackgroundResult,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		});

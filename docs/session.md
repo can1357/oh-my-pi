@@ -629,8 +629,10 @@ For a shorter live transcript, set `display.collapseCompacted` to `false` and
 the view starts at the third most recent compaction on the selected branch.
 When a turn spans the cut, its request and steering messages appear above
 the divider. Pending calls and calls matching visible results are kept there
-too. Earlier compactions and intermediate work stay hidden, even in a single
-long turn. If the history ends at a compaction, the last request and final
+too. A background job that is still running keeps its card across a focus
+change. Turn totals include earlier steps hidden by the limit. Earlier
+compactions and intermediate work stay hidden, even in a single long turn.
+If the history ends at a compaction, the last request and final
 answer remain visible until a new turn starts. Any positive limit stops at
 the last `/clear`, even when fewer than N compactions have occurred since.
 A replacement of a snapcompact marker counts once.

@@ -1,5 +1,12 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import {
+	customMessageEntryMessage,
+	isUserRequestEntry,
+	textContent,
+	transcriptEntryMessage,
+} from "./transcript/transcript-entry";
+import { TurnUsageTally, type TurnUsageState } from "../modes/view-model/overlays/usage-row";
+import { jobResultOf } from "./transcript/tool-execution";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
@@ -12,6 +19,8 @@ import {
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
+	type ToolResultMessage,
+	type Usage,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
@@ -187,10 +196,17 @@ export function snapcompactHistoryBlockOptions(
 	};
 }
 
+interface ReplayUsage {
+	readonly turn: TurnUsageState;
+	readonly previous: Usage | undefined;
+}
+
 export interface SessionContext {
 	messages: AgentMessage[];
 	/** Temporary display rows above a terminal divider, until a fresh request starts. */
 	terminalPinCount?: number;
+	/** Complete turn state at gaps in the bounded display transcript, keyed by the next visible index. */
+	usageBefore?: ReadonlyMap<number, ReplayUsage>;
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
@@ -260,6 +276,8 @@ export interface BuildSessionContextOptions {
 	collapseCompactedHistory?: boolean;
 	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
 	compactionHistoryLimit?: number;
+	/** True when a returned call still owns a live background card in this view. */
+	keepBackgroundResult?: (result: ToolResultMessage) => boolean;
 	/**
 	 * IDs emitted by the current run. They can include completed calls. A live
 	 * rebuild keeps unpaired calls from this set until their results arrive.
@@ -301,7 +319,7 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "compactionHistoryLimit"
+	"collapseCompactedHistory" | "compactionHistoryLimit" | "keepBackgroundResult"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -465,6 +483,34 @@ function replacedSnapcompact(entry: CompactionEntry, next: SessionEntry | undefi
 	);
 }
 
+/** Match only live starts on this branch. Forward order lets a later completion
+ * or a reused call ID supersede the old start without indexing the whole journal. */
+function activeBackgroundResults(
+	path: readonly SessionEntry[],
+	floor: number,
+	start: number,
+	keep: BuildSessionContextOptions["keepBackgroundResult"],
+): Map<string, number> {
+	const active = new Map<string, number>();
+	if (!keep) return active;
+	for (let i = floor; i < path.length && (i < start || active.size); i++) {
+		const entry = path[i];
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "toolResult") {
+				if (i < start && keep(message)) active.set(message.toolCallId, i);
+				else active.delete(message.toolCallId);
+			} else if (active.size && message.role === "assistant") {
+				for (const block of message.content) if (block.type === "toolCall") active.delete(block.id);
+			}
+		} else if (active.size && entry.type === "custom") {
+			const job = jobResultOf(entry);
+			if (job) active.delete(job.toolCallId);
+		}
+	}
+	return active;
+}
+
 /** Only the live view is bounded. An interrupted turn may span many compactions:
  * carry individual requests and calls across the cut, never the entire intervening span. */
 function transcriptWindow(
@@ -508,7 +554,10 @@ function transcriptWindow(
 	let needRequest = first !== "request";
 	let terminal = first === undefined;
 	let keepLastAnswer = terminal;
-	for (let i = start - 1; i >= floor && (needRequest || needed.size); i--) {
+	// A detached call has already returned. Only retain its running snapshot
+	// when there is a matching call on this branch and the job is still active.
+	const background = activeBackgroundResults(path, floor, start, options.keepBackgroundResult);
+	for (let i = start - 1; i >= floor && (needRequest || needed.size || background.size); i--) {
 		const entry = path[i];
 		if (isRolloverRequestEntry(entry)) {
 			if (needRequest) {
@@ -524,12 +573,17 @@ function transcriptWindow(
 			const message = entry.message;
 			const keepText = keepLastAnswer && message.stopReason === "stop";
 			keepLastAnswer = false;
-			if (!keepText && !needed.size) continue;
+			if (!keepText && !needed.size && !background.size) continue;
 			// A final answer can share its row with both completed and pending calls.
 			const before = needed.size;
-			const content = message.content.filter(block =>
-				block.type === "toolCall" ? needed.delete(block.id) : keepText,
-			);
+			const content = message.content.filter(block => {
+				if (block.type !== "toolCall") return keepText;
+				const result = background.get(block.id);
+				if (result === undefined) return needed.delete(block.id);
+				pinned.set(result, path[result]);
+				background.delete(block.id);
+				return true;
+			});
 			if (!content.length) continue;
 			pinned.set(
 				i,
@@ -703,6 +757,7 @@ export function buildBranchContext(
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
 	let terminalPinCount: number | undefined;
+	let usageBefore: Map<number, ReplayUsage> | undefined;
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -814,10 +869,30 @@ export function buildBranchContext(
 		// Emit pinned rows and then the visible suffix in journal order. Full exports
 		// omit the live limit and retain all history, including entries before /clear.
 		const { start, pinned, terminal } = transcriptWindow(path, options, resetBoundaryIdx);
+		// Replay the same clock, reset and billing rules as the renderer, even across
+		// hidden steps. A snapshot replaces the tally, so a pinned call counts once.
+		const tally = start > resetBoundaryIdx + 1 ? new TurnUsageTally() : undefined;
+		let previous: Usage | undefined;
+		let gap = false;
+		const checkpoint = () => {
+			if (!gap || !tally) return;
+			(usageBefore ??= new Map()).set(messages.length, { turn: tally.snapshot(), previous });
+			gap = false;
+		};
 		// Hidden entries still determine whether the next assistant row reports a cache reset.
 		for (let i = 0; i < start; i++) {
 			const entry = path[i];
 			const pin = pinned.get(i);
+			if (pin) checkpoint();
+			if (tally && i > resetBoundaryIdx && (entry.type === "message" || entry.type === "custom_message")) {
+				const message = transcriptEntryMessage(entry);
+				if (message?.role === "assistant") {
+					tally.add(message);
+					const { usage } = message;
+					if (usage && usage.cacheRead + usage.cacheWrite + usage.input > 0) previous = usage;
+					if (!pin) gap = true;
+				} else if (message && tally.observe(message) && !pin) gap = true;
+			}
 			if (pin) {
 				appendMessage(pin);
 				continue;
@@ -825,6 +900,7 @@ export function buildBranchContext(
 			handleEntryResetTracking(entry);
 			if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
+		checkpoint();
 		if (terminal && messages.length) terminalPinCount = messages.length;
 		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
@@ -1198,6 +1274,7 @@ export function buildBranchContext(
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		...(terminalPinCount && { terminalPinCount }),
+		...(usageBefore && { usageBefore }),
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,

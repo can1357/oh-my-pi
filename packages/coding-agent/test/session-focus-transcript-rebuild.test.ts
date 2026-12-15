@@ -17,6 +17,11 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import {
+	cfgDisplayCollapseCompacted,
+	cfgDisplayCompactionHistoryLimit,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -45,7 +50,7 @@ const grep = (id: string, pattern: string): ToolCall => ({
 	arguments: { pattern },
 });
 
-function toolCallMessage(id: string, name: string, args: Record<string, unknown>): AgentMessage {
+function toolCallMessage(id: string, name: string, args: Record<string, unknown>): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "toolCall", id, name, arguments: args }],
@@ -55,7 +60,7 @@ function toolCallMessage(id: string, name: string, args: Record<string, unknown>
 		stopReason: "toolUse",
 		usage,
 		timestamp: Date.now(),
-	} as AgentMessage;
+	};
 }
 
 const user = (value: string, timestamp: number) =>
@@ -466,6 +471,180 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		const { ctx } = createFixture(makeSession([backgroundTaskCall, backgroundTaskRunningResult], false));
 		await ctx.renderInitialMessages();
 		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+});
+
+describe("bounded inline history", () => {
+	function bounded(streaming: boolean, jobs: string[] = []) {
+		const journal = SessionManager.inMemory();
+		const main = makeSession([], streaming, jobs);
+		const { ctx, focus } = createFixture(main);
+		const settings = Settings.instance;
+		const collapsed = cfgDisplayCollapseCompacted.get(settings);
+		const limit = cfgDisplayCompactionHistoryLimit.get(settings);
+		cfgDisplayCollapseCompacted.set(settings, false);
+		cfgDisplayCompactionHistoryLimit.set(settings, 1);
+		cleanups.push(() => {
+			cfgDisplayCollapseCompacted.set(settings, collapsed);
+			cfgDisplayCompactionHistoryLimit.set(settings, limit);
+		});
+		main.session.buildTranscriptSessionContext = options =>
+			journal.buildSessionContext({ ...options, transcript: true });
+		return { journal, main, ctx, focus };
+	}
+
+	it("restores a detached task across a cut and routes progress after focus returns", async () => {
+		const jobs = ["job-bg"];
+		const { journal, main, ctx, focus } = bounded(false, jobs);
+		const first = journal.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2 });
+		await ctx.renderInitialMessages();
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await focus.focusAgent("Worker");
+		journal.appendCompaction("second cut", undefined, first, 9500);
+		journal.appendMessage({ role: "user", content: "later", timestamp: 3 });
+		jobs.length = 0; // During handoff, the latest progress frame is the only evidence of the job.
+		await main.emitToolUpdate(backgroundProgressUpdate("while-away"));
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("later");
+		expect(count(ctx, "while-away")).toBe(1);
+		await main.emitToolUpdate(backgroundProgressUpdate("after-return"));
+		expect(count(ctx, "after-return")).toBe(1);
+		await main.emitToolUpdate(backgroundProgressUpdate("finished", "completed"));
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("finished");
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("does not apply an active frame to an older detached call with the same ID", async () => {
+		const { journal, ctx, main } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage({
+			...backgroundTaskRunningResult,
+			details: { async: { state: "running", jobId: "retired" } },
+		});
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "new", timestamp: 2 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		await main.emitToolUpdate(backgroundProgressUpdate("current-job"));
+		await ctx.renderInitialMessages();
+		expect(count(ctx, "current-job")).toBe(1);
+	});
+
+	it("does not revive a job whose final frame was persisted while focus was away", async () => {
+		const { journal, ctx, focus } = bounded(false, ["job-bg"]);
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		journal.appendCompaction("cut", undefined, first, 9000);
+		journal.appendCustomEntry("job_result", {
+			toolCallId: "task-bg",
+			toolName: "task",
+			result: backgroundProgressUpdate("done", "completed").partialResult,
+		});
+		journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("current");
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	const billed = (timestamp: number, stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+		role: "assistant",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		content: [text(stopReason === "stop" ? "final" : "hidden step")],
+		stopReason,
+		timestamp,
+		completedAt: timestamp + 100,
+		usage: { ...usage, input: 100, output: 10, totalTokens: 110, cost: { ...usage.cost, total: 1 } },
+	});
+
+	it("shows the full turn cost after a cut without drawing hidden steps", async () => {
+		const { journal, ctx } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "request", timestamp: 1000 });
+		journal.appendMessage(billed(1100, "toolUse"));
+		journal.appendMessage({ ...billed(1200, "toolUse"), content: [grep("late", "search pattern")] });
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({
+			role: "toolResult",
+			toolCallId: "late",
+			toolName: "grep",
+			content: [text("one match")],
+			isError: false,
+			timestamp: 1250,
+		});
+		const answer = billed(1300, "stop");
+		journal.appendMessage(answer);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("hidden step");
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing final answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 300, output: 30, cost: 3, elapsedMs: 400 });
+	});
+
+	it("keeps a detached card when a new prompt retires the exchange above the divider", async () => {
+		const { journal, ctx, main } = bounded(false, ["job-bg"]);
+		const first = journal.appendMessage({ role: "user", content: "previous request", timestamp: 1 });
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage(backgroundTaskRunningResult);
+		journal.appendMessage(billed(3, "stop"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).toContain("previous request");
+		await main.emit({ type: "message_start", message: user("next", 4) });
+		expect(rendered(ctx)).not.toContain("previous request");
+		await main.emitToolUpdate(backgroundProgressUpdate("still active"));
+		expect(count(ctx, "still active")).toBe(1);
+	});
+
+	it("keeps the previous cache read and counts writes and orchestration once on a pinned final answer", async () => {
+		const { journal, ctx } = bounded(false);
+		ctx.settings = Settings.isolated({ "display.cacheMissMarker": true });
+		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 100 });
+		journal.appendMessage(billed(200, "toolUse"));
+		journal.appendMessage({ role: "user", content: "current", timestamp: 1000 });
+		const step = billed(1100, "toolUse");
+		step.usage = {
+			...step.usage,
+			cacheRead: 100000,
+			cacheWrite: 200,
+			orchestration: { input: 80, output: 5, cacheRead: 70000 },
+		};
+		journal.appendMessage(step);
+		const answer = billed(1200, "stop");
+		answer.usage = { ...answer.usage, cacheWrite: 100000 };
+		journal.appendMessage(answer);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing pinned answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 100480, output: 25, cost: 2, elapsedMs: 300 });
+		expect(entry.view.cacheInvalidation.peek()).toEqual({ reprocessedTokens: 100100 });
+	});
+
+	it("hands hidden usage to the live controller once across a focus round trip", async () => {
+		const { journal, ctx, main, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		journal.appendMessage(billed(1100, "toolUse"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		const answer = billed(1200, "stop");
+		await main.emit({ type: "message_start", message: answer });
+		await main.emit({ type: "message_end", message: answer });
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing live answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
 	});
 });
 
