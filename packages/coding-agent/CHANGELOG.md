@@ -15,6 +15,7 @@
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - Fixed `pty: true` on bash tools registered by extensions so `sudo` prompts work again ([#20699](https://github.com/can1357/oh-my-pi/issues/20699))
+- Legacy `createBashToolDefinition` bash tools no longer fall back to the extension's own UI for `pty: true`: without the call's `toolContext` they run without a PTY and note `[pty unavailable; ran without]`, matching the built-in bash tool ([#22929](https://github.com/can1357/oh-my-pi/pull/22929) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.6.1] - 2026-12-14
 

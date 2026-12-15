@@ -17,7 +17,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	type AgentMessage,
-	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	type MessageCountOptions,
@@ -94,6 +93,7 @@ import type {
 	ToolShellEnvironmentContext,
 	WriteToolResultEvent,
 } from "./extensions/types";
+import { createCustomToolContext } from "./extensions/types";
 import { Type } from "./legacy-typebox";
 import { getEnabledPlugins, resolvePluginExtensionPaths, type ScopedInstalledPlugin } from "./plugins/loader";
 import type { Skill } from "./skills";
@@ -197,7 +197,11 @@ export interface WriteToolOptions {
 const legacyBashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds" })),
-	pty: Type.Optional(Type.Boolean()),
+	pty: Type.Optional(
+		Type.Boolean({
+			description: "Run in a pseudo-terminal (pty=true only takes effect when connected to an interactive UI)",
+		}),
+	),
 });
 
 const legacyReadSchema = Type.Object({
@@ -567,16 +571,18 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			const runner = spawnCwd === cwd ? tool : createRegistryTool(spawnCwd, "bash");
 			// ToolDefinition.execute receives an ExtensionContext; the built-in bash
 			// runner takes AgentToolContext, whose `ui`/`hasUI` gate the PTY overlay
-			// (bash-pty-selection.ts). Bridge through `toolContext` when present so
-			// the call's own UI reach wins over the extension runner's; a bare
-			// `{ hasUI, ui }` context is forwarded as-is. Absent either, the runner
-			// gets no context and `pty` falls back with its unavailable notice.
-			const agentContext: AgentToolContext | undefined = ctx?.toolContext
-				? (ctx.toolContext as AgentToolContext)
-				: ctx && ("hasUI" in ctx || "ui" in ctx)
-					? (ctx as unknown as AgentToolContext)
-					: undefined;
-			return runner.execute(toolCallId, { command: spawn?.command ?? command, timeout, pty }, signal, onUpdate, agentContext);
+			// (bash-pty-selection.ts). Bridge only through `toolContext` — the call's
+			// own UI reach — so `createCustomToolContext` leaves `ui`/`hasUI`/
+			// `toolCall` undefined when it is absent and `pty` falls back with its
+			// unavailable notice. Never forward the extension's own `ui`/`hasUI`.
+			const agentContext = ctx ? createCustomToolContext(ctx) : undefined;
+			return runner.execute(
+				toolCallId,
+				{ command: spawn?.command ?? command, timeout, pty },
+				signal,
+				onUpdate,
+				agentContext,
+			);
 		},
 	});
 }
