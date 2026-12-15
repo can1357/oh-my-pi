@@ -196,12 +196,15 @@ export interface BashPtyOptions {
 	 */
 	onStdin?: (write: (data: string) => void) => void;
 	/**
-	 * Invoked by the executor just before it starts the PTY, with a writer that
-	 * queues keys until the native session exists and then flushes them in
-	 * order. The command controller arms its key interceptor from here, after
-	 * any `user_bash` hook has declined: if this never fires (hook-supplied
-	 * result, non-PTY run, executor throws before the PTY arm), the composer
-	 * keeps its draft untouched.
+	 * Invoked by the executor once the run is committed to a PTY — the shell
+	 * resolved and the PTY backend selected, but before the direnv preflight
+	 * and the native start — with a writer that queues keys (bounded, in UTF-8
+	 * bytes) until the native session exists and then flushes them in order.
+	 * The command controller arms its key interceptor from here, after any
+	 * `user_bash` hook has declined: if this never fires (hook-supplied result,
+	 * non-PTY run), the composer keeps its draft untouched. If the executor
+	 * throws after arming, the queue simply never flushes; the controller
+	 * detaches its interceptor when the run settles.
 	 */
 	onPtyArming?: (write: (data: string) => void) => void;
 }
@@ -847,6 +850,58 @@ function buildUserShellPtyEnv(
 	return env;
 }
 
+/** Ceiling, in UTF-8 bytes, for keys queued before the native PTY exists. */
+const MAX_QUEUED_PTY_BYTES = 64 * 1024;
+
+/**
+ * Keys armed before the native session spawns (while the direnv preflight
+ * loads, say) queue here, bounded, and flush in order when the session
+ * starts; after that they write straight through. The limit counts UTF-8
+ * bytes, because that is what the native PTY writes: a 30,000-char CJK paste
+ * is 90 KB on the wire, not 30 KB of UTF-16 code units. One writer serves
+ * both phases, and `arm()` points it at the live session and
+ * flushes the queue, so the function the controller captured at arming time
+ * stays the input path for the whole run.
+ */
+class QueuingPtyWriter {
+	#session: PtySession | undefined;
+	#queued: string[] = [];
+	#queuedBytes = 0;
+	#encoder = new TextEncoder();
+
+	write = (data: string): void => {
+		if (!this.#session) {
+			const bytes = this.#bytes(data);
+			if (this.#queuedBytes + bytes > MAX_QUEUED_PTY_BYTES) return;
+			this.#queuedBytes += bytes;
+			this.#queued.push(data);
+			return;
+		}
+		this.#writeLive(data);
+	};
+
+	/** Point the writer at the live session and flush the queue in order; returns the writer. */
+	arm(session: PtySession): (data: string) => void {
+		this.#session = session;
+		for (const chunk of this.#queued) this.#writeLive(chunk);
+		this.#queued.length = 0;
+		this.#queuedBytes = 0;
+		return this.write;
+	}
+
+	#writeLive(data: string): void {
+		try {
+			this.#session?.write(data);
+		} catch {
+			// The command exited between the keystroke and the write.
+		}
+	}
+
+	#bytes(data: string): number {
+		return this.#encoder.encode(data).length;
+	}
+}
+
 /**
  * Run a user-shell command on a headless PTY. Interactive zsh/fish startup
  * (zle, job control, gitstatus) requires a real TTY — piping through the
@@ -861,6 +916,8 @@ async function executeUserShellPty(run: {
 	cwd: string | undefined;
 	env: Record<string, string>;
 	pty: BashPtyOptions;
+	/** The writer handed to `onPtyArming` in {@link executeBash}; armed onto the live session at native start, its queue flushes then. */
+	ptyWriter: QueuingPtyWriter;
 	timeoutMs: number | undefined;
 	signal: AbortSignal | undefined;
 	sink: OutputSink;
@@ -868,32 +925,7 @@ async function executeUserShellPty(run: {
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 }): Promise<BashResult> {
 	const session = new PtySession();
-	// Keys armed before the native session spawns queue here (bounded) and
-	// flush in order when it starts; after that they write straight through.
-	let ptyStarted = false;
-	const queuedPtyInput: string[] = [];
-	let queuedPtyBytes = 0;
-	const maxQueuedPtyBytes = 64 * 1024;
-	const writeToPty = (data: string): void => {
-		if (!ptyStarted) {
-			if (queuedPtyBytes + data.length > maxQueuedPtyBytes) return;
-			queuedPtyBytes += data.length;
-			queuedPtyInput.push(data);
-			return;
-		}
-		try {
-			session.write(data);
-		} catch {
-			// The command exited between the keystroke and the write.
-		}
-	};
-	if (run.pty.onPtyArming) {
-		try {
-			run.pty.onPtyArming(writeToPty);
-		} catch {
-			// Arming is best-effort key forwarding; a failed arm must not fail the run.
-		}
-	}
+	const ptyWriter = run.ptyWriter;
 	const newlines = new StreamNewlineNormalizer();
 	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
 	// waits out its reply timeout (#10214). Answer its queries from the output.
@@ -929,11 +961,8 @@ async function executeUserShellPty(run: {
 		},
 		err => {
 			if (err) return;
-			ptyStarted = true;
-			for (const chunk of queuedPtyInput) writeToPty(chunk);
-			queuedPtyInput.length = 0;
-			queuedPtyBytes = 0;
-			run.pty.onStdin?.(writeToPty);
+			const ready = ptyWriter.arm(session);
+			run.pty.onStdin?.(ready);
 		},
 	);
 	if (result.timedOut) {
@@ -970,6 +999,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// color when stdout is one. bash keeps the snapshot + embedded-shell path;
 	// `cd` keeps the persistent shell so the session cwd can follow it.
 	const usePty = willUsePty(command, settings, options);
+	// Arm PTY key-forwarding now, before the awaits below (the direnv preflight
+	// most of all): the shell has resolved and the PTY backend is selected, so
+	// keys typed while the environment loads queue in the writer — passed to
+	// executeUserShellPty, which arms it onto the native session at start —
+	// instead of editing the composer. If the run throws after arming (a URL
+	// cwd, a slow preflight that aborts), the queue simply never flushes and
+	// the controller detaches its interceptor when the run settles.
+	const ptyWriter = usePty && options?.pty ? new QueuingPtyWriter() : undefined;
+	if (ptyWriter && options?.pty?.onPtyArming) {
+		try {
+			options.pty.onPtyArming(ptyWriter.write);
+		} catch {
+			// Arming is best-effort key forwarding; a failed arm must not fail the run.
+		}
+	}
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
 	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
@@ -1077,6 +1121,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cwd: commandCwd,
 				env: buildUserShellPtyEnv(shellEnv, commandEnv),
 				pty: options.pty,
+				// willUsePty already required pty options, so the writer exists.
+				ptyWriter: ptyWriter!,
 				timeoutMs: requestedMs === 0 ? undefined : Math.max(1_000, requestedMs ?? 300_000),
 				signal: options?.signal,
 				sink,
