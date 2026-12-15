@@ -199,7 +199,7 @@ impl ShellApi<'_, '_> {
 		self
 			.shell
 			.k
-			.emit_op(self.cx, vp, node, EventData::Subshell { child });
+			.emit_op(self.cx, vp, node, EventData::Subshell { child, script_file: false });
 		run
 	}
 
@@ -217,12 +217,9 @@ impl ShellApi<'_, '_> {
 		let child = self.shell.k.spawned.last().map(|p| p.vpid);
 		if let (Some(child), Some(bang)) = (
 			child,
-			self
-				.shell
-				.k
-				.bangs
-				.iter_mut()
-				.find(|b| b.vproc == caller && b.stage == BangStage::Callout),
+			self.shell.k.bangs.iter_mut().find(|b| {
+				b.vproc == caller && matches!(b.stage, BangStage::Callout | BangStage::CalloutHeld)
+			}),
 		) {
 			bang.vproc = child;
 			bang.stage = BangStage::Lone;
@@ -230,9 +227,43 @@ impl ShellApi<'_, '_> {
 		run
 	}
 
+	/// For a callout that runs its one command on a later turn: keeps the
+	/// pid of the background job it is the lone command of open past this
+	/// turn, so [`Self::exec_subshell_in`] can still hand the job over.
+	/// [`Self::release_callout`] settles it on its virtual pid instead; an
+	/// answered call settles it too. Called while the host handles the
+	/// [`Step::Call`](super::Step::Call).
+	pub fn hold_callout(&mut self) {
+		let caller = self.vproc().vpid;
+		if let Some(bang) = self
+			.shell
+			.k
+			.bangs
+			.iter_mut()
+			.find(|b| b.vproc == caller && b.stage == BangStage::Callout)
+		{
+			bang.stage = BangStage::CalloutHeld;
+		}
+	}
+
+	/// Settles a [held](Self::hold_callout) job on its virtual pid: the
+	/// callout runs its command without handing the job over.
+	pub fn release_callout(&mut self) {
+		let caller = self.vproc().vpid;
+		if self
+			.shell
+			.k
+			.bangs
+			.iter()
+			.any(|b| b.vproc == caller && b.stage == BangStage::CalloutHeld)
+		{
+			self.shell.k.settle_bang(caller, None);
+		}
+	}
+
 	/// Lineage of the calling vproc.
 	pub fn lineage(&self) -> Lineage {
-		self.vproc().lineage
+		*self.vproc().lineage
 	}
 
 	/// Print `name: line N: tool: msg` on the calling vproc's stderr (before

@@ -1,198 +1,143 @@
 import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { invalidateCommandConfig } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /**
- * Regression for v15.2.4 tp- key bug: when Xiaomi `tp-` token-plan keys hit
- * discovery, models came back with `baseUrl: token-plan-sgp.xiaomimimo.com/v1`,
- * but the bundled `xiaomi/*` entries in `models.json` carry the standard
- * `api.xiaomimimo.com/v1` host. The old merge forced `existing.baseUrl` over
- * the discovered value, sending stream calls to the wrong host → 401.
+ * Regression for the v15.2.4 tp- key bug: Xiaomi `tp-` token-plan keys discover models on
+ * `token-plan-sgp.xiaomimimo.com`, but the old merge forced the bundled `api.xiaomimimo.com` host → 401.
  */
-
 const STANDARD = "https://api.xiaomimimo.com/v1";
 const TOKEN_PLAN = "https://token-plan-sgp.xiaomimimo.com/v1";
+const PROXY = "https://my-proxy.example.com/v1";
+const GATEWAY = "http://localhost:4000";
 
-function bundled(baseUrl: string): Model<"openai-completions"> {
-	return buildModel({
-		id: "mimo-v2.5",
-		name: "MiMo v2.5",
-		api: "openai-completions",
-		provider: "xiaomi",
-		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	});
+function bundled(baseUrl: string, extra: Partial<Model<"openai-completions">> = {}): Model<"openai-completions"> {
+	return {
+		...buildModel({
+			id: "mimo-v2.5",
+			name: "MiMo v2.5",
+			api: "openai-completions",
+			provider: "xiaomi",
+			baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+		}),
+		...extra,
+	};
+}
+
+/** Runs `body` with a `!command` that prints a token file's contents, rotated via the returned `rotate`. */
+async function withTokenCommand(body: (command: string, rotate: (token: string) => Promise<void>) => Promise<void>) {
+	using dir = TempDir.createSync("omp-rot-");
+	const tokenFile = dir.join("token.txt");
+	// Re-invoke the running Bun; JSON-quoted paths survive spaces under both `/bin/sh -c` and `cmd.exe /c`.
+	const readScript = "process.stdout.write(await Bun.file(Bun.argv[1]).text())";
+	const command = `!${JSON.stringify(process.execPath)} -e "${readScript}" ${JSON.stringify(tokenFile)}`;
+	await Bun.write(tokenFile, "token-A");
+	try {
+		await body(command, async token => {
+			// A 401 auth-retry rotation invalidates the command cache.
+			await Bun.write(tokenFile, token);
+			invalidateCommandConfig(command);
+		});
+	} finally {
+		invalidateCommandConfig(command);
+	}
 }
 
 describe("mergeDiscoveredModel", () => {
-	test("prefers discovered baseUrl over bundled baseUrl (xiaomi tp- regression)", () => {
-		const discovered = bundled(TOKEN_PLAN);
-		const existing = bundled(STANDARD);
-		const merged = mergeDiscoveredModel(discovered, existing);
-		expect(merged.baseUrl).toBe(TOKEN_PLAN);
-	});
-
-	test("falls back to existing baseUrl when discovery did not supply one", () => {
-		const discovered = { ...bundled(STANDARD), baseUrl: undefined as unknown as string };
-		const existing = bundled(STANDARD);
-		const merged = mergeDiscoveredModel(discovered, existing);
-		expect(merged.baseUrl).toBe(STANDARD);
+	test.each<[string, string, Model<"openai-completions"> | undefined, Record<string, string> | undefined, string]>([
+		[
+			"prefers the discovered baseUrl over the bundled one (xiaomi tp-)",
+			TOKEN_PLAN,
+			bundled(STANDARD),
+			undefined,
+			TOKEN_PLAN,
+		],
+		["falls back to the existing baseUrl when discovery supplied none", "", bundled(STANDARD), undefined, STANDARD],
+		[
+			"lets an override baseUrl win when no bundled entry exists",
+			STANDARD,
+			undefined,
+			{ baseUrl: TOKEN_PLAN },
+			TOKEN_PLAN,
+		],
+		[
+			"lets a user override baseUrl win over discovery with a bundled entry",
+			STANDARD,
+			bundled(STANDARD),
+			{ baseUrl: PROXY },
+			PROXY,
+		],
+	])("%s", (_label, discoveredUrl, existing, override, expected) => {
+		const discovered = bundled(STANDARD, { baseUrl: (discoveredUrl || undefined) as string });
+		expect(mergeDiscoveredModel(discovered, existing, override).baseUrl).toBe(expected);
 	});
 
 	test("merges headers: existing first, discovered overrides per-key", async () => {
-		const discovered: Model<"openai-completions"> = {
-			...bundled(TOKEN_PLAN),
-			headers: { "x-tp": "1", "x-shared": "discovered" },
-		};
-		const existing: Model<"openai-completions"> = {
-			...bundled(STANDARD),
-			headers: { "x-bundled": "1", "x-shared": "existing" },
-		};
-		const merged = mergeDiscoveredModel(discovered, existing);
-		expect(await merged.resolveHeaders?.()).toEqual({
-			"x-bundled": "1",
-			"x-shared": "discovered",
-			"x-tp": "1",
-		});
-	});
-
-	test("provider override path: override baseUrl wins when no bundled entry", () => {
-		const discovered = bundled(STANDARD);
-		const merged = mergeDiscoveredModel(discovered, undefined, { baseUrl: TOKEN_PLAN });
-		expect(merged.baseUrl).toBe(TOKEN_PLAN);
-	});
-
-	test("user providerOverride baseUrl wins over discovered baseUrl even when bundled entry exists", () => {
-		const discovered = bundled(STANDARD);
-		const existing = bundled(STANDARD);
-		const merged = mergeDiscoveredModel(discovered, existing, { baseUrl: "https://my-proxy.example.com/v1" });
-		expect(merged.baseUrl).toBe("https://my-proxy.example.com/v1");
+		const merged = mergeDiscoveredModel(
+			bundled(TOKEN_PLAN, { headers: { "x-tp": "1", "x-shared": "discovered" } }),
+			bundled(STANDARD, { headers: { "x-bundled": "1", "x-shared": "existing" } }),
+		);
+		expect(await merged.resolveHeaders?.()).toEqual({ "x-bundled": "1", "x-shared": "discovered", "x-tp": "1" });
 	});
 
 	test("preserves provider override transport on rediscovery (#2555 openrouter gateway regression)", async () => {
-		// Bundled openrouter entry carries transport=pi-native after
-		// applying providerOverride at boot (#loadBuiltInModels). Discovery
-		// refetched the same model from /v1/models — provider catalogs
-		// never set transport in defaults, so the discovered model has no
-		// transport hint of its own.
-		const existing: Model<"openai-completions"> = {
-			...bundled("http://localhost:4000"),
+		// Discovered catalogs never set transport, so the override applied at boot must survive the merge.
+		const headers = { Authorization: "Bearer gateway-token" };
+		const merged = mergeDiscoveredModel(bundled(GATEWAY), bundled(GATEWAY, { transport: "pi-native", headers }), {
+			baseUrl: GATEWAY,
 			transport: "pi-native",
-			headers: { Authorization: "Bearer gateway-token" },
-		};
-		const discovered = bundled("http://localhost:4000");
-		const merged = mergeDiscoveredModel(discovered, existing, {
-			baseUrl: "http://localhost:4000",
-			transport: "pi-native",
-			headers: { Authorization: "Bearer gateway-token" },
+			headers,
 		});
-		expect(merged.transport).toBe("pi-native");
-		expect(merged.baseUrl).toBe("http://localhost:4000");
-		expect(await merged.resolveHeaders?.()).toEqual({ Authorization: "Bearer gateway-token" });
-	});
-
-	test("provider override path (no bundled entry): transport flows through", () => {
-		const discovered = bundled("http://localhost:4000");
-		const merged = mergeDiscoveredModel(discovered, undefined, {
-			baseUrl: "http://localhost:4000",
-			transport: "pi-native",
-		});
-		expect(merged.transport).toBe("pi-native");
+		expect([merged.transport, merged.baseUrl]).toEqual(["pi-native", GATEWAY]);
+		expect(await merged.resolveHeaders?.()).toEqual(headers);
+		const noBundled = mergeDiscoveredModel(bundled(GATEWAY), undefined, { baseUrl: GATEWAY, transport: "pi-native" });
+		expect(noBundled.transport).toBe("pi-native");
 	});
 
 	test("returns model untouched when no existing entry and no override", () => {
 		const discovered = bundled(TOKEN_PLAN);
-		const merged = mergeDiscoveredModel(discovered, undefined);
-		expect(merged).toEqual(discovered);
+		expect(mergeDiscoveredModel(discovered, undefined)).toEqual(discovered);
 	});
 
-	test("resolves provider-override `!command` headers on the inference path (#10457)", async () => {
-		const discovered = bundled(STANDARD);
-		const merged = mergeDiscoveredModel(discovered, undefined, {
-			headers: { "X-Project-Id": "!echo resolved-value" },
-		});
-		// Discovery providers previously carried the raw `!command` literal into
-		// the model's headers, leaking it verbatim to the upstream server.
-		expect((await merged.resolveHeaders?.())?.["X-Project-Id"]).toBe("resolved-value");
-	});
-
-	test("resolves `!command` headers merged from a bundled entry (#10457)", async () => {
-		const discovered = bundled(STANDARD);
-		const existing: Model<"openai-completions"> = {
-			...bundled(STANDARD),
-			headers: { "X-Project-Id": "!echo resolved-value" },
-		};
-		const merged = mergeDiscoveredModel(discovered, existing);
-		expect((await merged.resolveHeaders?.())?.["X-Project-Id"]).toBe("resolved-value");
-	});
+	test.each<[string, Model<"openai-completions"> | undefined, Record<string, Record<string, string>> | undefined]>([
+		["a provider override", undefined, { headers: { "X-Project-Id": "!echo resolved-value" } }],
+		["a bundled entry", bundled(STANDARD, { headers: { "X-Project-Id": "!echo resolved-value" } }), undefined],
+	])(
+		"resolves `!command` headers merged from %s instead of leaking the literal (#10457)",
+		async (_label, existing, override) => {
+			const merged = mergeDiscoveredModel(bundled(STANDARD), existing, override);
+			expect((await merged.resolveHeaders?.())?.["X-Project-Id"]).toBe("resolved-value");
+		},
+	);
 
 	test("raw provider `!command` headers win over the discovery snapshot and re-resolve on rotation (#10458)", async () => {
-		const tokenFile = path.join(os.tmpdir(), `omp-rot-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
-		// Cross-platform + space-safe: re-invoke the running Bun to print the
-		// token file's contents. All paths are JSON-quoted so a temp dir with
-		// spaces survives both `/bin/sh -c` and `cmd.exe /c`, and the eval body
-		// carries no double quotes of its own.
-		const readScript = "process.stdout.write(await Bun.file(Bun.argv[1]).text())";
-		const command = `!${JSON.stringify(process.execPath)} -e "${readScript}" ${JSON.stringify(tokenFile)}`;
-		await Bun.write(tokenFile, "token-A");
-		try {
-			// The discovered model carries the discovery-time resolved snapshot,
-			// and the existing entry stands in for a prior-merge value — either
-			// would shadow the live provider header if ordered last.
-			const discovered: Model<"openai-completions"> = {
-				...bundled(STANDARD),
-				headers: { "X-Token": "stale-snapshot" },
-			};
-			const existing: Model<"openai-completions"> = {
-				...bundled(STANDARD),
-				headers: { "X-Token": "stale-snapshot" },
-			};
-			const merged = mergeDiscoveredModel(discovered, existing, { headers: { "X-Token": command } });
-			// Raw provider header wins over the discovery snapshot...
+		await withTokenCommand(async (command, rotate) => {
+			const stale = { headers: { "X-Token": "stale-snapshot" } };
+			const merged = mergeDiscoveredModel(bundled(STANDARD, stale), bundled(STANDARD, stale), {
+				headers: { "X-Token": command },
+			});
 			expect((await merged.resolveHeaders?.())?.["X-Token"]).toBe("token-A");
-			// ...and a 401 auth-retry rotation (cache invalidation) reaches it.
-			await Bun.write(tokenFile, "token-B");
-			invalidateCommandConfig(command);
+			await rotate("token-B");
 			expect((await merged.resolveHeaders?.())?.["X-Token"]).toBe("token-B");
-		} finally {
-			invalidateCommandConfig(command);
-			await fs.rm(tokenFile, { force: true });
-		}
+		});
 	});
 
-	test("authHeader+apiKey provider (no explicit headers) re-derives Authorization live on rotation (#10551)", async () => {
-		const tokenFile = path.join(os.tmpdir(), `omp-ah-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
-		const readScript = "process.stdout.write(await Bun.file(Bun.argv[1]).text())";
-		const apiKey = `!${JSON.stringify(process.execPath)} -e "${readScript}" ${JSON.stringify(tokenFile)}`;
-		await Bun.write(tokenFile, "token-A");
-		try {
-			// A discovered model may still carry a stale snapshot bearer in
-			// `model.headers.Authorization`; with `authHeader: true` + a
-			// command-backed `apiKey` and no explicit `headers:` block the merge
-			// must re-derive Authorization from the live `apiKey` instead.
-			const discovered: Model<"openai-completions"> = {
-				...bundled(STANDARD),
-				headers: { Authorization: "Bearer stale-token" },
-			};
+	test("authHeader+apiKey provider re-derives Authorization live on rotation (#10551)", async () => {
+		await withTokenCommand(async (apiKey, rotate) => {
+			// The discovered model's baked bearer must not shadow the command-backed `apiKey`.
+			const discovered = bundled(STANDARD, { headers: { Authorization: "Bearer stale-token" } });
 			const merged = mergeDiscoveredModel(discovered, undefined, { authHeader: true, apiKey });
-			// Live apiKey wins over the discovery-time baked bearer...
 			expect((await merged.resolveHeaders?.())?.Authorization).toBe("Bearer token-A");
-			// ...and a 401 force-refresh (command-cache invalidation) reaches it.
-			await Bun.write(tokenFile, "token-B");
-			invalidateCommandConfig(apiKey);
+			await rotate("token-B");
 			expect((await merged.resolveHeaders?.())?.Authorization).toBe("Bearer token-B");
-		} finally {
-			invalidateCommandConfig(apiKey);
-			await fs.rm(tokenFile, { force: true });
-		}
+		});
 	});
 });

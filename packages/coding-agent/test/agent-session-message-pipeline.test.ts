@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	Agent,
 	type AgentMessage,
+	type AgentOptions,
 	type AgentTool,
 	AppendOnlyContextManager,
 	type StreamFn,
@@ -9,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
+	type AssistantMessage,
 	type Context,
 	clearCustomApis,
 	type ImageContent,
@@ -18,48 +20,48 @@ import {
 	registerCustomApi,
 	type SimpleStreamOptions,
 	type TextContent,
-	type ToolCall,
+	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
-	ExtensionRunner,
 	EXTENSION_HANDLER_TIMEOUT_MS,
+	ExtensionRunner,
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
-import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { type MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { createAgentSession, type ExtensionContext, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import {
+	type CreateAgentSessionOptions,
+	createAgentSession,
+	type ExtensionContext,
+	type ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import { obfuscateProviderContext, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
+import { createTestImageDescriptions } from "./helpers/image-description";
 
-function createAgent(): Agent {
-	return new Agent({
-		initialState: {
-			systemPrompt: ["system prompt"],
-			messages: [],
-			tools: [],
-		},
-	});
-}
+const MINI = getBundledModel("openai", "gpt-4o-mini");
 
 function createModelRegistryStub(key = "key") {
 	return {
@@ -70,17 +72,130 @@ function createModelRegistryStub(key = "key") {
 	};
 }
 
+function isolated(overrides: Record<string, unknown> = {}): Settings {
+	return Settings.isolated({ "compaction.enabled": false, "compaction.idleEnabled": false, ...overrides });
+}
+
+function testModel(spec: Partial<ModelSpec<Api>> & { api: Api }): Model<Api> {
+	return buildModel({
+		id: "test-model",
+		name: "Test Model",
+		provider: "test-provider",
+		baseUrl: "",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+		...spec,
+	} as ModelSpec<Api>) as Model<Api>;
+}
+
+/** A local model as the SDK-built sessions use: no credentials needed. */
+function localModel(api: Api, spec: Partial<ModelSpec<Api>> = {}): Model<Api> {
+	return testModel({ api, provider: "ollama", baseUrl: "http://127.0.0.1:11434", ...spec });
+}
+
+function toolUse(name: string, args: Record<string, unknown>): AssistantMessage {
+	return {
+		...createAssistantMessage(""),
+		content: [{ type: "toolCall", id: `call-${name}-1`, name, arguments: args }],
+		stopReason: "toolUse",
+	};
+}
+
+/** Streams `reply` the way a provider does: text deltas, tool-call events on tool use, then done. */
+function replyStream(reply: string | AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const message = typeof reply === "string" ? createAssistantMessage(reply) : reply;
+	const toolUseTurn = message.stopReason === "toolUse";
+	queueMicrotask(() => {
+		if (message.stopReason === "error") {
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "error", reason: "error", error: message });
+			return;
+		}
+		message.content.forEach((block, contentIndex) => {
+			if (block.type === "text" && block.text) {
+				stream.push({ type: "text_delta", contentIndex, delta: block.text, partial: message });
+			} else if (block.type === "toolCall" && toolUseTurn) {
+				stream.push({ type: "toolcall_start", contentIndex, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: message });
+			}
+		});
+		stream.push({ type: "done", reason: toolUseTurn ? "toolUse" : "stop", message });
+	});
+	return stream;
+}
+
+/** A provider stream that records every request and answers with `respond(callNumber)`. */
+function recorder(respond: (call: number) => string | AssistantMessage = () => "Answer", clone = false) {
+	const contexts: Context[] = [];
+	const options: (SimpleStreamOptions | undefined)[] = [];
+	const fn = (_model: Model<Api>, context: Context, streamOptions?: SimpleStreamOptions) => {
+		contexts.push(clone ? { ...context, messages: structuredClone(context.messages) } : context);
+		options.push(streamOptions);
+		return replyStream(respond(contexts.length));
+	};
+	return { fn, contexts, options };
+}
+
+let apiCounter = 0;
+function scriptedApi(respond?: (call: number) => string | AssistantMessage) {
+	const api = `test-message-pipeline-${++apiCounter}`;
+	const recorded = recorder(respond);
+	registerCustomApi(api, recorded.fn);
+	return { api, ...recorded };
+}
+
+type WireBody = Record<string, unknown> & {
+	messages: Array<{
+		role: string;
+		content: string | Array<{ text?: string; cache_control?: unknown }>;
+		output_config?: { effort: string };
+	}>;
+};
+
+/** Runs the real request encoder, captures the HTTP body, and fails the request without inference. */
+function capturingFetch() {
+	const bodies: WireBody[] = [];
+	const sideStreamFn: StreamFn = (target, context, options) =>
+		streamSimple(target, context, {
+			...options,
+			apiKey: "test-key",
+			fetch: async (_url, init) => {
+				bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
+				return new Response(JSON.stringify({ error: { message: "Request captured" } }), { status: 400 });
+			},
+		});
+	return { bodies, sideStreamFn };
+}
+
+function mockMemoryBackend(
+	beforeAgentStartPrompt: MemoryBackend["beforeAgentStartPrompt"],
+	instructions: () => string | undefined = () => undefined,
+): void {
+	vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue({
+		id: "mnemopi",
+		async start() {},
+		async buildDeveloperInstructions() {
+			return instructions();
+		},
+		async clear() {},
+		async enqueue() {},
+		beforeAgentStartPrompt,
+	});
+}
+
+function toolResult(content: ToolResultMessage["content"]): ToolResultMessage {
+	return { role: "toolResult", toolCallId: "call-1", toolName: "read", content, isError: false, timestamp: 1 };
+}
+
 function getConvertedUserText(message: Message | undefined): string {
-	if (message?.role !== "user") {
-		throw new Error("Expected converted user message");
-	}
-	if (typeof message.content === "string") {
-		return message.content;
-	}
+	if (message?.role !== "user") throw new Error("Expected converted user message");
+	if (typeof message.content === "string") return message.content;
 	const text = message.content.find((content): content is TextContent => content.type === "text");
-	if (!text) {
-		throw new Error("Expected converted text content");
-	}
+	if (!text) throw new Error("Expected converted text content");
 	return text.text;
 }
 
@@ -90,34 +205,181 @@ async function withNativeDialectEnv<T>(fn: () => Promise<T>): Promise<T> {
 	try {
 		return await fn();
 	} finally {
-		if (previous === undefined) {
-			delete Bun.env.PI_DIALECT;
-		} else {
-			Bun.env.PI_DIALECT = previous;
-		}
+		if (previous === undefined) delete Bun.env.PI_DIALECT;
+		else Bun.env.PI_DIALECT = previous;
 	}
+}
+
+interface SessionSpec extends Partial<AgentSessionConfig> {
+	model?: Model<Api>;
+	systemPrompt?: string[];
+	messages?: AgentMessage[];
+	tools?: AgentTool[];
+	agentOptions?: AgentOptions;
 }
 
 describe("AgentSession message pipeline", () => {
 	const sessions: AgentSession[] = [];
+	const cleanups: Array<() => void> = [];
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		clearCustomApis();
-		for (const session of sessions.splice(0)) {
-			await session.dispose();
-		}
+		for (const session of sessions.splice(0)) await session.dispose();
+		for (const cleanup of cleanups.splice(0)) cleanup();
 	});
 
-	function sideSession(chunks: string[], finalFlush = false): AgentSession {
+	function makeSession(spec: SessionSpec = {}) {
+		const {
+			model = MINI,
+			systemPrompt = ["system prompt"],
+			messages = [],
+			tools = [],
+			agentOptions,
+			...config
+		} = spec;
 		const session = new AgentSession({
-			agent: new Agent({
-				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-			}),
+			agent: new Agent({ ...agentOptions, initialState: { model, systemPrompt, messages, tools } }),
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: isolated(),
 			modelRegistry: createModelRegistryStub() as never,
-			obfuscator: finalFlush ? new SecretObfuscator([{ type: "plain", content: "test-secret" }]) : undefined,
+			...config,
+		});
+		sessions.push(session);
+		return session;
+	}
+
+	/** A model-less session for pipeline stages that never reach a provider. */
+	function bareSession(config: Partial<AgentSessionConfig> = {}) {
+		return makeSession({
+			agent: new Agent({ initialState: { systemPrompt: ["system prompt"], messages: [], tools: [] } }),
+			...config,
+		});
+	}
+
+	async function extensionSession(factory: ExtensionFactory | undefined, spec: SessionSpec = {}) {
+		const runtime = new ExtensionRuntime();
+		const sessionManager = SessionManager.inMemory();
+		const modelRegistry = createModelRegistryStub() as unknown as ModelRegistry;
+		const extensions = factory
+			? [await loadExtensionFromFactory(factory, sessionManager.getCwd(), new EventBus(), runtime, "pipeline-test")]
+			: [];
+		const runner = new ExtensionRunner(extensions, runtime, sessionManager.getCwd(), sessionManager, modelRegistry);
+		const session = makeSession({ sessionManager, modelRegistry, extensionRunner: runner, ...spec });
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		return { session, runner, sessionManager, extension: extensions[0] };
+	}
+
+	async function sdkSession(model: Model<Api>, options: Partial<CreateAgentSessionOptions> = {}) {
+		const tempDir = TempDir.createSync("pi-message-pipeline-");
+		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		cleanups.push(() => {
+			authStorage.close();
+			tempDir.removeSync();
+		});
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const { session } = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			sessionManager,
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			settings: isolated(),
+			model,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			...options,
+		});
+		sessions.push(session);
+		return { session, sessionManager };
+	}
+
+	it("restores saved /sampling overrides on switch and startup without carrying them into /new", async () => {
+		using tempDir = TempDir.createSync("pi-sampling-");
+		const sessionDir = tempDir.join("sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		const scripted = scriptedApi();
+		const model = localModel(scripted.api);
+		const settings = isolated({ temperature: 0.3, topP: 0.7, topK: 16 });
+		const { session } = await sdkSession(model, { sessionManager: manager, cwd: tempDir.path(), settings });
+		const command = acpSlash(session);
+		const file = session.sessionFile!;
+		const before = manager.getLeafId();
+		await command.run("/sampling temperature 0");
+		await command.run("/sampling top_p 1");
+		await command.run("/sampling top_k 32");
+		expect(manager.getLeafId()).toBe(before);
+
+		// Configure before the first prompt: /new must leave an actually resumable file behind.
+		expect(await session.newSession()).toBe(true);
+		await session.sendUserMessage("Fresh session");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.3, topP: 0.7, topK: 16 });
+		expect(await session.switchSession(file, { keepModel: true })).toBe(true);
+		await session.sendUserMessage("Switched back");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 1, topK: 32 });
+
+		await command.run("/sampling top_p default");
+		expect(await session.newSession()).toBe(true);
+		const reopened = await SessionManager.open(file, sessionDir, undefined, { throwIfMissing: true });
+		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
+		await resumed.session.sendUserMessage("Resumed from disk");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
+	});
+
+	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
+		const scripted = scriptedApi();
+		const settings = isolated({ temperature: 0.3, topP: 0.7 });
+		const { session, sessionManager } = await sdkSession(localModel(scripted.api), { settings });
+		const tui = tuiSlash({ session, sessionManager, settings });
+		expect(await tui.run("/sampling temperature .5")).toBe(true);
+		expect(await tui.run("/sampling top_p 0")).toBe(true);
+		expect(await tui.run("/sampling top_k 10")).toBe(true);
+		cfgTemperature.override(settings, 0.8);
+		cfgTopP.override(settings, 0.9);
+
+		const command = acpSlash(session);
+		for (const input of [
+			"/sampling temperature Infinity",
+			"/sampling temperature 0x1",
+			"/sampling top_p 1.01",
+			"/sampling top_k 1.5",
+			"/sampling top_k -1",
+			"/sampling top_k 20 extra",
+			"/sampling min_p 0.5",
+		]) {
+			expect(await command.run(input)).toEqual({ consumed: true, failed: true });
+		}
+		await session.sendUserMessage("Use the overrides");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.5, topP: 0, topK: 10 });
+
+		expect(await tui.run("/sampling temperature default")).toBe(true);
+		expect(await tui.run("/sampling")).toBe(true);
+		expect(tui.showStatus).toHaveBeenLastCalledWith("temperature: 0.8, top_p: 0, top_k: 10");
+		await session.sendUserMessage("Use the configured temperature");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.8, topP: 0, topK: 10 });
+	});
+
+	/** An SDK session whose only tool is `tool`; the first request calls it, later ones finish. */
+	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {
+		const scripted = scriptedApi(call => (call === 1 ? toolUse(tool, args) : "done"));
+		const settings = isolated({
+			"bashInterceptor.enabled": false,
+			"tools.commands": false,
+			"web_search.enabled": true,
+		});
+		return { ...scripted, sdk: sdkSession(localModel(scripted.api), { settings, toolNames: [tool], ...options }) };
+	}
+
+	function sideSession(chunks: string[], obfuscator?: SecretObfuscator): AgentSession {
+		return makeSession({
+			obfuscator,
 			sideStreamFn: () => {
 				const stream = new AssistantMessageEventStream();
 				const message = createAssistantMessage(chunks.join(""));
@@ -126,60 +388,64 @@ describe("AgentSession message pipeline", () => {
 				return stream;
 			},
 		});
-		sessions.push(session);
-		return session;
 	}
 
-	function capturingAnthropicSideSession(model: Model) {
-		const bodies: Array<{
-			messages: Array<{ role: string; content: string | Array<{ text?: string; cache_control?: unknown }> }>;
-		}> = [];
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [{ role: "user", content: "Fix the issue", timestamp: 1 }, createAssistantMessage("Fixed.")],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: (target, context, options) =>
-				streamSimple(target, context, {
-					...options,
-					apiKey: "test-key",
-					fetch: async (_url, init) => {
-						bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
-						return new Response(JSON.stringify({ error: { message: "Request captured" } }), { status: 400 });
-					},
-				}),
+	const sideSecret = "EPHEMERAL_DISPLAY_SECRET";
+	const makeSideObfuscator = () => new SecretObfuscator([{ type: "plain", content: sideSecret }]);
+
+	it("keeps a split secret placeholder masked in side-turn deltas and final content", async () => {
+		const obfuscator = makeSideObfuscator();
+		const placeholder = obfuscator.obfuscate(sideSecret);
+		const session = sideSession(["Echo ", placeholder.slice(0, -1), placeholder.slice(-1)], obfuscator);
+		const deltas: string[] = [];
+
+		const result = await session.runEphemeralTurn({
+			promptText: "Question?",
+			onTextDelta: delta => void deltas.push(delta),
 		});
-		sessions.push(session);
-		return { session, bodies };
+
+		expect(deltas.join("")).toBe(`Echo ${placeholder}`);
+		expect(result.replyText).toBe(`Echo ${placeholder}`);
+		expect(result.assistantMessage.content).toEqual([{ type: "text", text: `Echo ${placeholder}` }]);
+		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
+	});
+
+	/** Records an abortable side stream; abort ends it with an `aborted` error. */
+	function abortableSideStream() {
+		const started = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		let stream: AssistantMessageEventStream | undefined;
+		const sideStreamFn: StreamFn = (_model, _context, options) => {
+			const current = new AssistantMessageEventStream();
+			const error = { ...createAssistantMessage(""), stopReason: "aborted" as const };
+			signal = options?.signal;
+			stream = current;
+			signal?.addEventListener("abort", () => current.push({ type: "error", reason: "aborted", error }), {
+				once: true,
+			});
+			started.resolve();
+			return current;
+		};
+		// Provider output arriving after cancellation must never reach delivery.
+		const pushLate = () =>
+			stream!.push({ type: "text_delta", contentIndex: 0, delta: "late", partial: createAssistantMessage("late") });
+		return { started: started.promise, sideStreamFn, aborted: () => signal?.aborted, pushLate };
 	}
 
 	it.each([false, true])("awaits ordered async delivery, final flush=%s", async finalFlush => {
 		const chunks = ["A", finalFlush ? "$" : "B"];
-		const session = sideSession(chunks, finalFlush);
-		const first = Promise.withResolvers<void>();
-		const second = Promise.withResolvers<void>();
-		const enteredFirst = Promise.withResolvers<void>();
-		const enteredSecond = Promise.withResolvers<void>();
+		const session = sideSession(chunks, finalFlush ? makeSideObfuscator() : undefined);
+		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const delivered: string[] = [];
 		let settled = false;
 		const turn = session
 			.runEphemeralTurn({
 				promptText: "Question?",
 				onTextDelta: async delta => {
-					if (delta === "A") {
-						enteredFirst.resolve();
-						await first.promise;
-					} else {
-						enteredSecond.resolve();
-						await second.promise;
-					}
+					const index = delta === "A" ? 0 : 1;
+					entered[index].resolve();
+					await gates[index].promise;
 					delivered.push(delta);
 				},
 			})
@@ -187,20 +453,20 @@ describe("AgentSession message pipeline", () => {
 				settled = true;
 				return result;
 			});
-		await enteredFirst.promise;
+		await entered[0].promise;
 		expect(delivered).toEqual([]);
 		expect(settled).toBe(false);
-		first.resolve();
-		await enteredSecond.promise;
+		gates[0].resolve();
+		await entered[1].promise;
 		expect(delivered).toEqual(["A"]);
 		expect(settled).toBe(false);
-		second.resolve();
+		gates[1].resolve();
 		expect((await turn).replyText).toBe(chunks.join(""));
 		expect(delivered).toEqual(chunks);
 	});
 
 	it.each([false, true])("propagates async delivery failure, final flush=%s", async finalFlush => {
-		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush);
+		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush ? makeSideObfuscator() : undefined);
 		await expect(
 			session.runEphemeralTurn({
 				promptText: "Question?",
@@ -217,13 +483,7 @@ describe("AgentSession message pipeline", () => {
 		let providerSignal: AbortSignal | undefined;
 		let stream: AssistantMessageEventStream | undefined;
 		let delivered = 0;
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
+		const session = makeSession({
 			sideStreamFn: (_model, _context, options) => {
 				providerSignal = options?.signal;
 				stream = new AssistantMessageEventStream();
@@ -232,7 +492,6 @@ describe("AgentSession message pipeline", () => {
 				return stream;
 			},
 		});
-		sessions.push(session);
 		await expect(
 			session.runEphemeralTurn({
 				promptText: "Question?",
@@ -251,158 +510,80 @@ describe("AgentSession message pipeline", () => {
 	});
 
 	it("rejects an already-aborted side turn before preparing context or starting inference", async () => {
-		const controller = new AbortController();
-		controller.abort();
-		const agent = new Agent({
-			initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-		});
-		const contextSpy = vi.spyOn(agent, "buildSideRequestContext");
-		let calls = 0;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: () => {
-				calls++;
-				return new AssistantMessageEventStream();
-			},
-		});
-		sessions.push(session);
-
-		await expect(session.runEphemeralTurn({ promptText: "Question?", signal: controller.signal })).rejects.toThrow();
+		const side = recorder();
+		const session = makeSession({ sideStreamFn: side.fn });
+		const contextSpy = vi.spyOn(session.agent, "buildSideRequestContext");
+		await expect(
+			session.runEphemeralTurn({ promptText: "Question?", signal: AbortSignal.abort() }),
+		).rejects.toThrow();
 		expect(contextSpy).not.toHaveBeenCalled();
-		expect(calls).toBe(0);
+		expect(side.contexts).toHaveLength(0);
 	});
 
 	it.each(["payload", "response"] as const)("forwards side-turn aborts into %s lifecycle callbacks", async kind => {
 		const controller = new AbortController();
 		const entered = Promise.withResolvers<void>();
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			onPayload:
-				kind === "payload"
-					? async (_payload, _model, signal) => {
-							entered.resolve();
-							await Promise.race([
-								new Promise<never>((_resolve, reject) =>
-									signal?.addEventListener("abort", () => reject(signal.reason), { once: true }),
-								),
-								Bun.sleep(100).then(() => {
-									throw new Error("payload hook was not aborted");
-								}),
-							]);
-						}
-					: undefined,
-			onResponse:
-				kind === "response"
-					? async (_response, _model, signal) => {
-							entered.resolve();
-							await Promise.race([
-								new Promise<never>((_resolve, reject) =>
-									signal?.addEventListener("abort", () => reject(signal.reason), { once: true }),
-								),
-								Bun.sleep(100).then(() => {
-									throw new Error("response hook was not aborted");
-								}),
-							]);
-						}
-					: undefined,
-			sideStreamFn: async (_model, _context, options) => {
-				if (kind === "payload") await options?.onPayload?.({}, _model);
-				else await options?.onResponse?.({ status: 200, headers: {} }, _model);
+		const hook = async (_value: unknown, _model: unknown, signal?: AbortSignal) => {
+			entered.resolve();
+			const aborted = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => aborted.reject(signal.reason), { once: true });
+			await Promise.race([
+				aborted.promise,
+				Bun.sleep(100).then(() => {
+					throw new Error(`${kind} hook was not aborted`);
+				}),
+			]);
+		};
+		const session = makeSession({
+			onPayload: kind === "payload" ? hook : undefined,
+			onResponse: kind === "response" ? hook : undefined,
+			sideStreamFn: async (model, _context, options) => {
+				if (kind === "payload") await options?.onPayload?.({}, model);
+				else await options?.onResponse?.({ status: 200, headers: {} }, model);
 				return new AssistantMessageEventStream();
 			},
 		});
-		sessions.push(session);
-
 		const turn = session.runEphemeralTurn({ promptText: "Question?", signal: controller.signal });
 		await entered.promise;
 		controller.abort(new Error("cancelled"));
 		await expect(turn).rejects.toThrow("cancelled");
 	});
 
-	it("rejects a side turn when its model instance changes during context preparation", async () => {
-		const initialModel = getBundledModel("openai", "gpt-4o-mini");
-		const agent = new Agent({ initialState: { model: initialModel, systemPrompt: [], tools: [] } });
+	it.each([
+		// Same provider/id, but a replacement request route. `modelsAreEqual` considers these
+		// equal, while the side context and stream must not mix them.
+		[
+			"model instance",
+			"model",
+			(session: AgentSession) => session.agent.setModel({ ...MINI, baseUrl: "https://replacement.invalid/v1" }),
+		],
+		["session", "session", async (session: AgentSession) => expect(await session.newSession()).toBe(true)],
+	] as const)("rejects a side turn when its %s changes during context preparation", async (_label, what, change) => {
+		const side = recorder();
+		const session = makeSession({ sideStreamFn: side.fn });
 		const entered = Promise.withResolvers<void>();
 		const resume = Promise.withResolvers<void>();
-		vi.spyOn(agent, "buildSideRequestContext").mockImplementation(async messages => {
+		vi.spyOn(session.agent, "buildSideRequestContext").mockImplementation(async messages => {
 			entered.resolve();
 			await resume.promise;
 			return { messages, tools: [] };
 		});
-		let calls = 0;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: () => {
-				calls++;
-				return new AssistantMessageEventStream();
-			},
-		});
-		sessions.push(session);
-
 		const turn = session.runEphemeralTurn({ promptText: "Question?" });
 		await entered.promise;
-		// Same provider/id, but a replacement request route. `modelsAreEqual`
-		// considers these equal, while the side context and stream must not mix them.
-		agent.setModel({ ...initialModel, baseUrl: "https://replacement.invalid/v1" });
+		await change(session);
 		resume.resolve();
-		await expect(turn).rejects.toThrow("Active model changed during ephemeral turn");
-		expect(calls).toBe(0);
-	});
-
-	it("rejects a side turn when its session changes during context preparation", async () => {
-		const model = getBundledModel("openai", "gpt-4o-mini");
-		const agent = new Agent({ initialState: { model, systemPrompt: [], tools: [] } });
-		const entered = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
-		vi.spyOn(agent, "buildSideRequestContext").mockImplementation(async messages => {
-			entered.resolve();
-			await resume.promise;
-			return { messages, tools: [] };
-		});
-		let calls = 0;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: () => {
-				calls++;
-				return new AssistantMessageEventStream();
-			},
-		});
-		sessions.push(session);
-
-		const turn = session.runEphemeralTurn({ promptText: "Question?" });
-		await entered.promise;
-		expect(await session.newSession()).toBe(true);
-		resume.resolve();
-		await expect(turn).rejects.toThrow("Active session changed during ephemeral turn");
-		expect(calls).toBe(0);
+		await expect(turn).rejects.toThrow(`Active ${what} changed during ephemeral turn`);
+		expect(side.contexts).toHaveLength(0);
 	});
 
 	it.each(["tool", "caller"] as const)(
 		"stops registered-tool side inference on %s cancellation",
 		async cancellation => {
-			const runtime = new ExtensionRuntime();
-			const manager = SessionManager.inMemory();
 			const toolAbort = new AbortController();
 			const caller = new AbortController();
-			const started = Promise.withResolvers<void>();
-			let providerSignal: AbortSignal | undefined;
+			const provider = abortableSideStream();
 			let delivered = 0;
-			let providerStream: AssistantMessageEventStream | undefined;
-			const extension = await loadExtensionFromFactory(
+			const { runner, extension } = await extensionSession(
 				api => {
 					api.registerTool({
 						name: "consult",
@@ -413,62 +594,22 @@ describe("AgentSession message pipeline", () => {
 							await ctx.runEphemeralTurn!({
 								promptText: "Question?",
 								signal: caller.signal,
-								onTextDelta: () => {
-									delivered++;
-								},
+								onTextDelta: () => void delivered++,
 							});
 							return { content: [{ type: "text", text: "done" }], details: {} };
 						},
 					});
 				},
-				manager.getCwd(),
-				new EventBus(),
-				runtime,
-				"tool-side-cancellation",
+				{ sideStreamFn: provider.sideStreamFn },
 			);
-			const registry = createModelRegistryStub() as unknown as ModelRegistry;
-			const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-				}),
-				sessionManager: manager,
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: registry,
-				extensionRunner: runner,
-				sideStreamFn: (_model, _context, options) => {
-					providerSignal = options?.signal;
-					providerStream = new AssistantMessageEventStream();
-					providerSignal?.addEventListener(
-						"abort",
-						() => {
-							providerStream!.push({
-								type: "error",
-								reason: "aborted",
-								error: { ...createAssistantMessage(""), stopReason: "aborted" },
-							});
-						},
-						{ once: true },
-					);
-					started.resolve();
-					return providerStream;
-				},
-			});
-			sessions.push(session);
-			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
-			const tool = new RegisteredToolAdapter(extension.tools.get("consult")!, runner);
+			const tool = new RegisteredToolAdapter(extension!.tools.get("consult")!, runner);
 			const execution = tool.execute("consult-1", {}, toolAbort.signal).catch(() => undefined);
 			try {
-				await started.promise;
+				await provider.started;
 				(cancellation === "tool" ? toolAbort : caller).abort();
-				expect(providerSignal?.aborted).toBe(true);
+				expect(provider.aborted()).toBe(true);
 				await execution;
-				providerStream!.push({
-					type: "text_delta",
-					contentIndex: 0,
-					delta: "late",
-					partial: createAssistantMessage("late"),
-				});
+				provider.pushLate();
 				await Bun.sleep(10);
 				expect(delivered).toBe(0);
 			} finally {
@@ -481,80 +622,38 @@ describe("AgentSession message pipeline", () => {
 	it.each(["handler timeout", "caller cancellation"] as const)(
 		"stops side inference and delivery on %s, including through a saved context",
 		async cancellation => {
-			const runtime = new ExtensionRuntime();
-			const manager = SessionManager.inMemory();
 			const caller = new AbortController();
-			const started = Promise.withResolvers<void>();
-			let providerSignal: AbortSignal | undefined;
+			const provider = abortableSideStream();
+			let armed = false;
 			let delivered = 0;
-			let timer: Timer | undefined;
-			const extension = await loadExtensionFromFactory(
+			const { runner } = await extensionSession(
 				api => {
+					// Armed only after runtime actions are bound, so initialization's emission is a no-op.
 					api.on("session_start", async () => {
+						if (!armed) return;
 						await saved.runEphemeralTurn!({
 							promptText: "Question?",
 							signal: caller.signal,
-							onTextDelta: () => {
-								delivered++;
-							},
+							onTextDelta: () => void delivered++,
 						});
 					});
 				},
-				manager.getCwd(),
-				new EventBus(),
-				runtime,
-				"ephemeral-cancellation-test",
+				{ sideStreamFn: provider.sideStreamFn },
 			);
-			const registry = createModelRegistryStub() as unknown as ModelRegistry;
-			const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-				}),
-				sessionManager: manager,
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: registry,
-				extensionRunner: runner,
-				sideStreamFn: (_model, _context, options) => {
-					providerSignal = options?.signal;
-					const stream = new AssistantMessageEventStream();
-					const message = createAssistantMessage("answer");
-					timer = setInterval(
-						() => stream.push({ type: "text_delta", contentIndex: 0, delta: "answer", partial: message }),
-						10,
-					);
-					providerSignal?.addEventListener(
-						"abort",
-						() => {
-							clearInterval(timer);
-							stream.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted" } });
-						},
-						{ once: true },
-					);
-					started.resolve();
-					return stream;
-				},
-			});
-			sessions.push(session);
-			// Bind runtime actions before emitting the handler under test.
-			const handler = extension.handlers.get("session_start")!;
-			extension.handlers.delete("session_start");
-			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
-			extension.handlers.set("session_start", handler);
 			const saved = runner.createContext();
+			armed = true;
 			testSetExtensionHandlerTimeoutMs(cancellation === "handler timeout" ? 100 : 1000);
 			try {
 				const emission = runner.emit({ type: "session_start" });
-				await started.promise;
+				await provider.started;
 				if (cancellation === "caller cancellation") caller.abort();
 				await emission;
-				expect(providerSignal?.aborted).toBe(true);
-				const atCancellation = delivered;
-				await Bun.sleep(30);
-				expect(delivered).toBe(atCancellation);
+				expect(provider.aborted()).toBe(true);
+				provider.pushLate();
+				await Bun.sleep(10);
+				expect(delivered).toBe(0);
 			} finally {
 				caller.abort();
-				clearInterval(timer);
 				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 			}
 		},
@@ -563,10 +662,9 @@ describe("AgentSession message pipeline", () => {
 	it.each(["context", "before_provider_request", "after_provider_response"] as const)(
 		"allows side turns started from %s hooks, including saved contexts",
 		async hook => {
-			const runtime = new ExtensionRuntime();
-			const manager = SessionManager.inMemory();
 			const failures: string[] = [];
-			const extension = await loadExtensionFromFactory(
+			const side = recorder();
+			const { runner } = await extensionSession(
 				api => {
 					const handler = async (_event: unknown, ctx: ExtensionContext) => {
 						await Promise.resolve();
@@ -582,46 +680,23 @@ describe("AgentSession message pipeline", () => {
 					api.on("before_provider_request", handler);
 					api.on("after_provider_response", handler);
 				},
-				manager.getCwd(),
-				new EventBus(),
-				runtime,
-				"ephemeral-reentrancy-test",
+				{ sideStreamFn: side.fn },
 			);
-			const registry = createModelRegistryStub() as unknown as ModelRegistry;
-			const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
-			const inference = vi.fn(() => {
-				const stream = new AssistantMessageEventStream();
-				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Answer") });
-				return stream;
-			});
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-				}),
-				sessionManager: manager,
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: registry,
-				extensionRunner: runner,
-				sideStreamFn: inference,
-			});
-			sessions.push(session);
-			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 			const saved = runner.createContext();
 			if (hook === "context") await runner.emitContext([]);
 			else if (hook === "before_provider_request") await runner.emitBeforeProviderRequest({});
 			else await runner.emitAfterProviderResponse({ status: 200, headers: {} });
 			expect(failures).toHaveLength(0);
-			expect(inference).toHaveBeenCalledTimes(2);
+			expect(side.contexts).toHaveLength(2);
 			await saved.runEphemeralTurn!({ promptText: "Question?" });
-			expect(inference).toHaveBeenCalledTimes(3);
+			expect(side.contexts).toHaveLength(3);
 		},
 	);
 
 	it("rejects side turns started by a hook reached within a side turn, but not from onTextDelta", async () => {
-		const runtime = new ExtensionRuntime();
-		const manager = SessionManager.inMemory();
 		const hookErrors: string[] = [];
-		const extension = await loadExtensionFromFactory(
+		const side = recorder();
+		const { runner } = await extensionSession(
 			api => {
 				api.on("before_provider_request", async (_event, ctx) => {
 					try {
@@ -631,42 +706,21 @@ describe("AgentSession message pipeline", () => {
 					}
 				});
 			},
-			manager.getCwd(),
-			new EventBus(),
-			runtime,
-			"ephemeral-recursion-test",
-		);
-		const registry = createModelRegistryStub() as unknown as ModelRegistry;
-		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
-		let inferences = 0;
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
-			}),
-			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: registry,
-			extensionRunner: runner,
-			onPayload: (payload, model, signal) => runner.emitBeforeProviderRequest(payload, model, signal),
-			sideStreamFn: async (model, _context, options) => {
-				// Reach the provider hook from inside the side-turn pipeline, as a real transport does.
-				await options?.onPayload?.({}, model);
-				inferences++;
-				const stream = new AssistantMessageEventStream();
-				const message = createAssistantMessage("Answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-				return stream;
+			{
+				onPayload: (payload, model, signal) => runner.emitBeforeProviderRequest(payload, model, signal),
+				sideStreamFn: async (model, context, options) => {
+					// Reach the provider hook from inside the side-turn pipeline, as a real transport does.
+					await options?.onPayload?.({}, model);
+					return side.fn(model, context, options);
+				},
 			},
-		});
-		sessions.push(session);
-		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		);
 		const ctx = runner.createContext();
 
 		expect((await ctx.runEphemeralTurn!({ promptText: "Question?" })).replyText).toBe("Answer");
 		expect(hookErrors).toHaveLength(1);
 		expect(hookErrors[0]).toContain("cannot be called recursively");
-		expect(inferences).toBe(1);
+		expect(side.contexts).toHaveLength(1);
 
 		// The caller's own delivery callback is not part of the hook pipeline: a consultation it
 		// starts (e.g. from a lazily opened subscription) must not inherit the recursion guard.
@@ -677,494 +731,196 @@ describe("AgentSession message pipeline", () => {
 				nested ??= ctx.runEphemeralTurn!({ promptText: "Follow-up?" });
 			},
 		});
-		expect(nested).toBeDefined();
 		await expect(nested).resolves.toMatchObject({ replyText: "Answer" });
-		expect(inferences).toBe(3);
+		expect(side.contexts).toHaveLength(3);
 		expect(hookErrors).toHaveLength(3);
 	});
 
-	it("applies transformContext before convertToLlm", async () => {
-		const inputMessages: AgentMessage[] = [{ role: "user", content: "hello", timestamp: Date.now() }];
-		const transformedMessages: AgentMessage[] = [
-			...inputMessages,
-			{ role: "user", content: "injected context", timestamp: Date.now() },
-		];
-		const convertedMessages: Message[] = [
-			{
+	it("applies the destination's reasoning policy to notes added by a context transform", async () => {
+		const note: AgentMessage = {
+			role: "custom",
+			customType: INTERRUPTED_THINKING_MESSAGE_TYPE,
+			content: "interrupted reasoning",
+			display: false,
+			attribution: "agent",
+			timestamp: 1,
+		};
+		const session = makeSession({ transformContext: messages => [...messages, note], convertToLlm });
+		const history: AgentMessage[] = [{ role: "user", content: "continue", timestamp: 0 }];
+		const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const restricted = await session.convertMessagesToLlm(history, undefined, claude);
+		expect(restricted.map(getConvertedUserText)).toEqual(["continue"]);
+		expect(await session.convertMessagesToLlm(history)).toContainEqual(
+			expect.objectContaining({ role: "developer", content: [{ type: "text", text: note.content }] }),
+		);
+	});
+
+	it.each([true, false])(
+		"marks queued user steers without changing the public queue text (in-call: %s)",
+		async inCall => {
+			const session = bareSession();
+			// #queueUserMessage schedules an idle-queue drain that would agent.continue()
+			// and pop the steer before we can inspect it; stub it out to observe the queue.
+			vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
+			if (inCall) session.activeVoiceCall = Symbol("live call");
+			await session.sendUserMessage("raw <steer> &", { deliverAs: "steer" });
+
+			expect(session.getQueuedMessages().steering).toEqual(["raw <steer> &"]);
+			const queued = session.agent.popLastSteer();
+			expect(queued).toMatchObject({
 				role: "user",
-				content: [{ type: "text", text: "converted" }],
-				attribution: "user",
-				timestamp: Date.now(),
-			},
-		];
-		const transformContext = vi.fn(async (messages: AgentMessage[], signal?: AbortSignal) => {
-			expect(signal).toBe(abortController.signal);
-			return [...messages, ...transformedMessages.slice(messages.length)];
-		});
-		const convertToLlm = vi.fn(async (_messages: AgentMessage[]) => {
-			return convertedMessages;
-		});
-		const abortController = new AbortController();
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			transformContext,
-			convertToLlm,
-		});
-		sessions.push(session);
-
-		const result = await session.convertMessagesToLlm(inputMessages, abortController.signal);
-
-		expect(transformContext).toHaveBeenCalledWith(inputMessages, abortController.signal);
-		expect(convertToLlm).toHaveBeenCalledWith(transformedMessages);
-		expect(result).toEqual(convertedMessages);
-	});
-
-	it("marks queued user steers without changing the public queue text", async () => {
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-		});
-		sessions.push(session);
-		// #queueUserMessage schedules an idle-queue drain that would agent.continue()
-		// and pop the steer before we can inspect it; stub it out to observe the queue.
-		vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
-
-		await session.sendUserMessage("raw <steer> &", { deliverAs: "steer" });
-
-		expect(session.getQueuedMessages().steering).toEqual(["raw <steer> &"]);
-		const queued = session.agent.popLastSteer();
-		if (queued?.role !== "user") {
-			throw new Error("Expected queued user steer");
-		}
-		expect(queued.steering).toBe(true);
-		expect(queued.content).toEqual([{ type: "text", text: "raw <steer> &" }]);
-		session.clearQueue();
-	});
+				steering: true,
+				content: [{ type: "text", text: "raw <steer> &" }],
+			});
+			expect(queued?.role === "user" && queued.duringLiveCall).toBe(inCall ? true : undefined);
+			session.clearQueue();
+		},
+	);
 
 	it("resolves image attachments from submitted messages, not tool-result images", () => {
 		const userImage: ImageContent = { type: "image", data: "user-image", mimeType: "image/png" };
-		const toolImage: ImageContent = { type: "image", data: "tool-image", mimeType: "image/png" };
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-		});
-		sessions.push(session);
-
+		const session = bareSession();
 		session.agent.appendMessage({
 			role: "user",
 			content: [{ type: "text", text: "inspect this" }, userImage],
-			timestamp: Date.now(),
+			timestamp: 1,
 		});
-		session.agent.appendMessage({
-			role: "toolResult",
-			toolCallId: "eval-1",
-			toolName: "eval",
-			content: [{ type: "text", text: "plot output" }, toolImage],
-			timestamp: Date.now(),
-			isError: false,
-		});
-
+		session.agent.appendMessage(
+			toolResult([
+				{ type: "text", text: "plot output" },
+				{ type: "image", data: "tool-image", mimeType: "image/png" },
+			]),
+		);
 		const attachments = session.getImageAttachments();
 		const sourcePath = attachments[0]?.sourcePath;
-		if (!sourcePath) {
-			throw new Error("Expected attachment sourcePath to be populated");
-		}
+		if (!sourcePath) throw new Error("Expected attachment sourcePath to be populated");
 		expect(attachments).toEqual([{ label: "Image #1", uri: "attachment://1", image: userImage, sourcePath }]);
 	});
 
-	it("normalizes historical WebP on the main provider request path", async () => {
-		using tempDir = TempDir.createSync("@pi-stb-main-path-");
-		const api = "test-stb-main-path";
-		const contexts: Context[] = [];
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
+	it("normalizes historical WebP and replaces an undecodable attachment on the STB main request path", async () => {
+		const { api, contexts } = scriptedApi(() => "ok");
+		const model = testModel({
+			api,
+			provider: "managed-primary",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			input: ["text", "image"],
+			imageInputDecoder: "stb",
 		});
+		const { session } = await sdkSession(model, { taskDepth: 1, agentId: "SubAgent" });
 		const seed = Buffer.from(
 			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 			"base64",
 		);
 		const webpData = Buffer.from(await new Bun.Image(seed).resize(2, 2).webp({ quality: 90 }).bytes()).toBase64();
-		const historicalImage: ImageContent = {
-			type: "image",
-			data: webpData,
-			// Confirm byte sniffing catches persisted blocks with stale metadata.
-			mimeType: "image/png",
-		};
-		const model = buildModel({
-			id: "stb-main-path",
-			name: "STB main path",
-			api,
-			provider: "managed-primary",
-			baseUrl: "http://127.0.0.1:8080/v1",
-			reasoning: false,
-			input: ["text", "image"],
-			imageInputDecoder: "stb",
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		authStorage.keys.setRuntime(model.provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			model,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			taskDepth: 1,
-			agentId: "SubAgent",
-		});
-		try {
-			session.agent.appendMessage({
-				role: "toolResult",
-				toolCallId: "read-1",
-				toolName: "read",
-				content: [{ type: "text", text: "screenshot" }, historicalImage],
-				isError: false,
-				timestamp: 1,
-			});
+		// Stale metadata: byte sniffing must catch persisted blocks regardless of the declared type.
+		const historicalImage: ImageContent = { type: "image", data: webpData, mimeType: "image/png" };
+		const fourcc = (image: ImageContent) => Buffer.from(image.data.slice(0, 16), "base64").toString("ascii", 8, 12);
+		session.agent.appendMessage(toolResult([{ type: "text", text: "screenshot" }, historicalImage]));
+		// Session persistence accepts image blocks without MIME metadata; send that runtime shape.
+		const corrupt = { type: "image", data: Buffer.from("RIFF0000WEBPbroken").toBase64() } as unknown as ImageContent;
 
-			await session.sendUserMessage("continue");
+		await session.sendUserMessage([{ type: "text", text: "inspect this" }, corrupt]);
 
-			expect(contexts).toHaveLength(1);
-			const outboundImages: ImageContent[] = [];
-			for (const message of contexts[0]!.messages) {
-				if (typeof message.content === "string") continue;
-				for (const part of message.content) {
-					if (part.type === "image") outboundImages.push(part);
-				}
-			}
-			expect(outboundImages).toHaveLength(1);
-			expect(outboundImages[0]!.mimeType).not.toBe("image/webp");
-			expect(Buffer.from(outboundImages[0]!.data.slice(0, 16), "base64").toString("ascii", 8, 12)).not.toBe("WEBP");
-			expect(historicalImage.mimeType).toBe("image/png");
-			expect(Buffer.from(historicalImage.data.slice(0, 16), "base64").toString("ascii", 8, 12)).toBe("WEBP");
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+		expect(contexts).toHaveLength(1);
+		const outboundImages = contexts[0]!.messages
+			.flatMap((message): readonly { type: string }[] =>
+				typeof message.content === "string" ? [] : message.content,
+			)
+			.filter((part): part is ImageContent => part.type === "image");
+		expect(outboundImages).toHaveLength(1);
+		expect(outboundImages[0]!.mimeType).not.toBe("image/webp");
+		expect(fourcc(outboundImages[0]!)).not.toBe("WEBP");
+		expect(historicalImage.mimeType).toBe("image/png");
+		expect(fourcc(historicalImage)).toBe("WEBP");
+		// The date/cwd reminder rides on the first user turn (#7404); the undecodable WebP becomes a placeholder.
+		expect(contexts[0]!.messages.find(message => message.role === "user")?.content).toEqual([
+			{ type: "text", text: expect.stringContaining("<system-reminder>") },
+			{ type: "text", text: "inspect this" },
+			{ type: "text", text: "[image omitted: WebP could not be decoded for this model]" },
+		]);
 	});
 
-	it("continues a user turn when an attached WebP is undecodable by an STB model", async () => {
-		using tempDir = TempDir.createSync("@pi-stb-corrupt-attachment-");
-		const api = "test-stb-corrupt-attachment";
-		const contexts: Context[] = [];
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
+	it("composes session payload hooks into side-request options and stops on a hook abort", async () => {
+		const controller = new AbortController();
+		const sessionOnPayload = vi.fn(async (payload: unknown) => {
+			if (typeof payload === "object" && payload !== null && "abort" in payload)
+				controller.abort(new Error("cancelled by payload hook"));
+			return { ...(payload as object), session: true };
 		});
-		const model = buildModel({
-			id: "stb-corrupt-attachment",
-			name: "STB corrupt attachment",
-			api,
-			provider: "managed-primary",
-			baseUrl: "http://127.0.0.1:8080/v1",
-			reasoning: false,
-			input: ["text", "image"],
-			imageInputDecoder: "stb",
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		authStorage.keys.setRuntime(model.provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			model,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			taskDepth: 1,
-			agentId: "SubAgent",
-		});
-		try {
-			// Session persistence accepts historical image blocks without MIME
-			// metadata, so exercise that runtime shape through the real provider path.
-			const corrupt = {
-				type: "image",
-				data: Buffer.from("RIFF0000WEBPbroken-attachment").toBase64(),
-			} as unknown as ImageContent;
-
-			await session.sendUserMessage([{ type: "text", text: "inspect this" }, corrupt]);
-
-			expect(contexts).toHaveLength(1);
-			const userMessage = contexts[0]!.messages.find(message => message.role === "user");
-			// The date/cwd reminder rides on the first user turn (#7404); the contract
-			// here is that the undecodable WebP is replaced by the placeholder text.
-			expect(userMessage?.content).toEqual([
-				{ type: "text", text: expect.stringContaining("<system-reminder>") },
-				{ type: "text", text: "inspect this" },
-				{ type: "text", text: "[image omitted: WebP could not be decoded for this model]" },
-			]);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
-	});
-
-	it("keeps stored steering text raw while pre-LLM conversion wraps it", async () => {
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			transformContext: wrapSteeringForModel,
-			convertToLlm,
-		});
-		sessions.push(session);
-		const raw: AgentMessage = {
-			role: "user",
-			content: [{ type: "text", text: "steer with <xml> & ampersand" }],
-			steering: true,
-			timestamp: 1,
-		};
-		session.agent.appendMessage(raw);
-
-		const converted = await session.convertMessagesToLlm(session.messages);
-
-		expect(session.messages[0]).toBe(raw);
-		expect(raw.content).toEqual([{ type: "text", text: "steer with <xml> & ampersand" }]);
-		const convertedText = getConvertedUserText(converted[0]);
-		expect(convertedText).toContain("<system-notice>");
-		expect(convertedText).not.toContain("<message>");
-		expect(convertedText).toContain("steer with <xml> & ampersand");
-		expect(convertedText).not.toContain("&lt;xml&gt;");
-		expect(convertedText).not.toContain("&amp;");
-	});
-
-	it("composes session payload hooks into direct side-request options", async () => {
-		const sessionOnPayload = vi.fn(async (payload: unknown) => ({
-			...(payload as Record<string, unknown>),
-			session: true,
-		}));
 		const requestOnPayload = vi.fn(async () => undefined);
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			onPayload: sessionOnPayload,
-		});
-		sessions.push(session);
-		const options: SimpleStreamOptions = {
-			apiKey: "key",
-			onPayload: requestOnPayload,
-		};
+		const session = bareSession({ onPayload: sessionOnPayload });
+		const prepare = (signal?: AbortSignal) =>
+			session.prepareSimpleStreamOptions({ apiKey: "key", signal, onPayload: requestOnPayload });
 
-		const prepared = session.prepareSimpleStreamOptions(options);
-		const result = await prepared.onPayload?.({ original: true });
-
+		expect(await prepare().onPayload?.({ original: true })).toEqual({ original: true, session: true });
 		expect(sessionOnPayload).toHaveBeenCalledWith({ original: true }, undefined);
 		expect(requestOnPayload).toHaveBeenCalledWith({ original: true, session: true }, undefined);
-		expect(result).toEqual({ original: true, session: true });
-	});
-
-	it("does not dispatch a provider payload after its hook aborts the request", async () => {
-		const controller = new AbortController();
-		const requestOnPayload = vi.fn(async () => ({ replaced: true }));
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			onPayload: async () => controller.abort(new Error("cancelled by payload hook")),
-		});
-		sessions.push(session);
-
-		const prepared = session.prepareSimpleStreamOptions({
-			apiKey: "key",
-			signal: controller.signal,
-			onPayload: requestOnPayload,
-		});
-		await expect(prepared.onPayload?.({ original: true })).rejects.toThrow("cancelled by payload hook");
-		expect(requestOnPayload).not.toHaveBeenCalled();
-	});
-	it("lets an extension stream a context-aware side turn without persisting its exchange", async () => {
-		const api = "test-ephemeral-side-channel";
-		let capturedOptions: SimpleStreamOptions | undefined;
-		let capturedContext: Context | undefined;
-		registerCustomApi(api, (_model, _context, options) => {
-			capturedOptions = options;
-			capturedContext = _context;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-
-		const model = buildModel({
-			id: "side-model",
-			name: "Side Model",
-			api,
-			provider: "test-provider",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const promptCacheKey = "inherited-parent-cache";
-		const sessionManager = SessionManager.inMemory();
-		const modelRegistry = createModelRegistryStub() as unknown as ModelRegistry;
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
-			sessionManager.getCwd(),
-			sessionManager,
-			modelRegistry,
+		// A request aborted by the session hook is never handed to the request's own hook.
+		await expect(prepare(controller.signal).onPayload?.({ abort: true })).rejects.toThrow(
+			"cancelled by payload hook",
 		);
-		const session = new AgentSession({
-			extensionRunner: runner,
-			agent: new Agent({
-				promptCacheKey,
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [{ role: "user", content: "The experiment codename is zephyr-42.", timestamp: 1 }],
-					tools: [],
-				},
-			}),
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "providers.openaiWebsockets": "on" }),
-			modelRegistry,
-		});
-		sessions.push(session);
-		const cacheSessionId = session.sessionId;
+		expect(requestOnPayload).toHaveBeenCalledTimes(1);
+	});
 
-		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+	it("lets an extension stream a context-aware side turn without persisting its exchange", async () => {
+		const scripted = scriptedApi();
+		const promptCacheKey = "inherited-parent-cache";
+		const { session, runner, sessionManager } = await extensionSession(undefined, {
+			model: testModel({ api: scripted.api }),
+			messages: [{ role: "user", content: "The experiment codename is zephyr-42.", timestamp: 1 }],
+			agentOptions: { promptCacheKey },
+			settings: isolated({ "providers.openaiWebsockets": "on" }),
+		});
 		const context = runner.createContext();
 		if (!context.runEphemeralTurn) throw new Error("Host did not expose side turns");
 		const messagesBefore = structuredClone(session.agent.state.messages);
 		const entriesBefore = structuredClone(sessionManager.getEntries());
 		const transcriptBefore = structuredClone(sessionManager.buildSessionContext().messages);
 		const deltas: string[] = [];
+
 		const result = await context.runEphemeralTurn({
 			promptText: "Question?",
-			onTextDelta: delta => {
-				deltas.push(delta);
-			},
+			onTextDelta: delta => void deltas.push(delta),
 		});
+
 		expect(deltas.join("")).toBe("Answer");
-		expect(JSON.stringify(capturedContext?.messages)).toContain("zephyr-42");
+		expect(result.replyText).toBe("Answer");
+		expect(JSON.stringify(scripted.contexts[0]?.messages)).toContain("zephyr-42");
 		expect(session.agent.state.messages).toEqual(messagesBefore);
 		// Only the spend is journaled, off-transcript: the reply without the question, and no message entry.
 		const entriesAfter = sessionManager.getEntries();
 		expect(entriesAfter.slice(0, entriesBefore.length)).toEqual(entriesBefore);
 		expect(entriesAfter.slice(entriesBefore.length)).toEqual([
-			expect.objectContaining({
-				type: "model_usage",
-				purpose: "extension",
-				completion: { reply: "Answer" },
-			}),
+			expect.objectContaining({ type: "model_usage", purpose: "extension", completion: { reply: "Answer" } }),
 		]);
 		expect(sessionManager.buildSessionContext().messages).toEqual(transcriptBefore);
-
-		expect(result.replyText).toBe("Answer");
-		expect(capturedOptions?.promptCacheKey).toBe(promptCacheKey);
-		expect(capturedOptions?.sessionId).toStartWith(`${cacheSessionId}:side:`);
-		expect(capturedOptions?.sessionId).not.toBe(cacheSessionId);
+		const options = scripted.options[0];
+		expect(options?.promptCacheKey).toBe(promptCacheKey);
+		expect(options?.sessionId).toStartWith(`${session.sessionId}:side:`);
+		expect(options?.sessionId).not.toBe(session.sessionId);
 		// The Codex-only global opt-in must not leak into an unrelated side-turn provider.
-		expect(capturedOptions?.preferWebsockets).toBeUndefined();
-		expect(capturedOptions?.providerSessionState).toBe(session.providerSessionState);
+		expect(options?.preferWebsockets).toBeUndefined();
+		expect(options?.providerSessionState).toBe(session.providerSessionState);
 	});
 
+	const sideTool: AgentTool = {
+		name: "side_tool",
+		label: "Side Tool",
+		description: "A tool in the main catalog",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [], details: {} }),
+	};
+
 	it("preserves the provider prefix when ephemeral followups append structured history", async () => {
-		const model = buildModel({
-			id: "side-stream-model",
-			name: "Side Stream Model",
-			api: "anthropic",
-			provider: "test-provider",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const contexts: Context[] = [];
-		const options: SimpleStreamOptions[] = [];
-		const sideStreamFn: StreamFn = (_model, context, streamOptions) => {
-			contexts.push({ ...context, messages: structuredClone(context.messages) });
-			options.push(streamOptions ?? {});
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Side answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Side answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		};
-		const tool: AgentTool = {
-			name: "side_tool",
-			label: "Side Tool",
-			description: "A tool in the main catalog",
-			parameters: { type: "object", properties: {} },
-			execute: async () => ({ content: [], details: {} }),
-		};
-		const agent = new Agent({
-			promptCacheKey: "parent-cache",
-			initialState: {
-				model,
-				systemPrompt: ["system prompt"],
-				messages: [{ role: "user", content: "Main question", timestamp: 1 }],
-				tools: [tool],
-			},
+		const side = recorder(() => "Side answer", true);
+		const session = makeSession({
+			model: testModel({ api: "anthropic" }),
+			messages: [{ role: "user", content: "Main question", timestamp: 1 }],
+			tools: [sideTool],
+			agentOptions: { promptCacheKey: "parent-cache" },
+			sideStreamFn: side.fn,
 		});
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn,
-		});
-		sessions.push(session);
-		const mainMessages = agent.state.messages;
+		const mainMessages = session.agent.state.messages;
 		const mainSnapshot = structuredClone(mainMessages);
 		const journalSnapshot = structuredClone(session.sessionManager.getEntries());
 
@@ -1174,46 +930,37 @@ describe("AgentSession message pipeline", () => {
 			maxTokens: 321,
 		});
 		const history: readonly Message[] = [
-			{
-				role: "user",
-				content: [{ type: "text", text: "Question?" }],
-				attribution: "agent",
-				timestamp: 2,
-			},
+			{ role: "user", content: [{ type: "text", text: "Question?" }], attribution: "agent", timestamp: 2 },
 			first.assistantMessage,
 		];
 		const historySnapshot = structuredClone(history);
 		await session.runEphemeralTurn({ promptText: "Followup?", history, conversationKey: "topic-a" });
 		await session.runEphemeralTurn({ promptText: "Question?", history: [], conversationKey: "topic-b" });
 
-		const [initial, followup, emptyHistory] = contexts;
+		const [initial, followup, emptyHistory] = side.contexts;
 		expect(initial.messages.map(message => message.role)).toEqual(["user", "developer", "user"]);
-		expect(followup.messages.map(message => message.role)).toEqual([
-			"user",
-			"developer",
-			"user",
-			"assistant",
-			"user",
-		]);
 		// Compare prompt-bearing fields, not per-request timestamps or usage metadata.
 		const promptMessages = (context: Context) => context.messages.map(({ role, content }) => ({ role, content }));
 		expect(followup.systemPrompt).toEqual(initial.systemPrompt);
 		expect(followup.tools).toEqual(initial.tools);
 		expect(initial.tools?.map(tool => tool.name)).toEqual(["side_tool"]);
 		expect(promptMessages(followup).slice(0, initial.messages.length)).toEqual(promptMessages(initial));
+		expect(followup.messages.slice(initial.messages.length).map(message => message.role)).toEqual([
+			"assistant",
+			"user",
+		]);
 		expect(followup.messages.at(-2)?.content).toEqual([{ type: "text", text: "Side answer" }]);
 		expect(getConvertedUserText(followup.messages.at(-1))).toBe("Followup?");
 		expect(promptMessages(emptyHistory)).toEqual(promptMessages(initial));
-		expect(options.map(option => option.promptCacheKey)).toEqual(["parent-cache", "parent-cache", "parent-cache"]);
+		const options = side.options;
+		expect(options.map(option => option?.promptCacheKey)).toEqual(["parent-cache", "parent-cache", "parent-cache"]);
 		expect(options[1]?.sessionId).toBe(options[0]?.sessionId);
 		expect(options[2]?.sessionId).not.toBe(options[0]?.sessionId);
-		for (const option of options) {
-			expect(option.sessionId).toStartWith(`${session.sessionId}:side:`);
-		}
+		for (const option of options) expect(option?.sessionId).toStartWith(`${session.sessionId}:side:`);
 		expect(options[0]?.maxTokens).toBe(321);
 		expect(history).toEqual(historySnapshot);
-		expect(agent.state.messages).toBe(mainMessages);
-		expect(agent.state.messages).toEqual(mainSnapshot);
+		expect(session.agent.state.messages).toBe(mainMessages);
+		expect(session.agent.state.messages).toEqual(mainSnapshot);
 		expect(session.sessionManager.getEntries()).toEqual(journalSnapshot);
 	});
 
@@ -1221,49 +968,40 @@ describe("AgentSession message pipeline", () => {
 		["sends the image to a vision model", ["text", "image"]],
 		["describes the image for a text-only model", ["text"]],
 	] as const)("ephemeral prompt and history images: %s", async (_label, input) => {
-		const describe = vi
-			.spyOn(imageVisionFallback, "describeAttachedImagesForTextModel")
-			.mockResolvedValue([{ type: "text", text: "A red square." }]);
-		const model = buildModel({
-			id: "side-stream-model",
-			name: "Side Stream Model",
-			api: "anthropic",
-			provider: "test-provider",
-			baseUrl: "",
-			reasoning: false,
-			input: [...input],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const contexts: Context[] = [];
-		const sideStreamFn: StreamFn = (_model, context) => {
-			contexts.push({ ...context, messages: structuredClone(context.messages) });
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Red") }));
-			return stream;
-		};
-		const agent = new Agent({
-			initialState: { model, systemPrompt: ["system prompt"], messages: [], tools: [] },
+		const side = recorder(() => "Red", true);
+		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const modelRegistry = {
+			...createModelRegistryStub(),
+			getAvailable: () => [vision],
+			getAvailableForProviders: () => [vision],
+		} as never;
+		const settings = isolated();
+		const artifacts = TempDir.createSync("pi-ephemeral-image-");
+		cleanups.push(() => artifacts.removeSync());
+		const descriptions = createTestImageDescriptions({
+			modelRegistry,
+			settings,
+			artifactsDir: artifacts.path(),
+			description: "A red square.",
 		});
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn,
+		const session = makeSession({
+			model: testModel({ api: "anthropic", input: [...input] }),
+			agentOptions: { transformProviderContext: descriptions.transform },
+			settings,
+			modelRegistry,
+			sideStreamFn: side.fn,
 		});
-		sessions.push(session);
 		const screenshot: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
+		const textOnly = input.length === 1;
+		const expectRequest = (context: Context | undefined) => {
+			const request = JSON.stringify(context?.messages);
+			expect(request.includes('"type":"image"')).toBe(!textOnly);
+			expect(request.includes("A red square.")).toBe(textOnly);
+		};
 
 		await session.runEphemeralTurn({ promptText: "What colour is this?", promptImages: [screenshot] });
-
-		const request = JSON.stringify(contexts[0]?.messages);
-		expect(contexts[0]?.messages.at(-1)?.content).toContainEqual(expect.objectContaining({ type: "image" }));
-		expect(request.includes("A red square.")).toBe(input.length === 1);
-		expect(describe).toHaveBeenCalledTimes(input.length === 1 ? 1 : 0);
-
-		// A follow-up replays the image from history with the same handling.
+		expectRequest(side.contexts[0]);
+		// A follow-up replays the image from history with the same handling, reusing the description.
 		await session.runEphemeralTurn({
 			promptText: "And the border?",
 			history: [
@@ -1271,59 +1009,20 @@ describe("AgentSession message pipeline", () => {
 				createAssistantMessage("Red"),
 			],
 		});
-		expect(JSON.stringify(contexts[1]?.messages).includes("A red square.")).toBe(input.length === 1);
-		expect(describe).toHaveBeenCalledTimes(input.length === 1 ? 2 : 0);
-		expect(agent.state.messages).toEqual([]);
+		expectRequest(side.contexts[1]);
+		expect(descriptions.calls).toHaveLength(textOnly ? 1 : 0);
+		expect(session.agent.state.messages).toEqual([]);
 	});
 
 	it.each(["anthropic-messages", "ollama-chat", "openai-responses"])(
 		"encodes the output cap and omits tools in the %s HTTP request",
 		async api => {
-			const model = buildModel({
-				id: "side-stream-model",
-				name: "Side Stream Model",
-				api,
-				provider: "test-provider",
-				baseUrl: "https://provider.invalid",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 4096,
-				maxTokens: 1024,
+			const { bodies, sideStreamFn } = capturingFetch();
+			const session = makeSession({
+				model: testModel({ api, baseUrl: "https://provider.invalid" }),
+				tools: [sideTool],
+				sideStreamFn,
 			});
-			const bodies: Record<string, unknown>[] = [];
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: {
-						model,
-						systemPrompt: ["system prompt"],
-						messages: [],
-						tools: [
-							{
-								name: "local_tool",
-								label: "Local tool",
-								description: "A local tool",
-								parameters: { type: "object", properties: {} },
-								execute: async () => ({ content: [], details: {} }),
-							},
-						],
-					},
-				}),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
-				sideStreamFn: (target, context, options) =>
-					streamSimple(target, context, {
-						...options,
-						apiKey: "test-key",
-						fetch: async (_url, init) => {
-							bodies.push(JSON.parse(requestBodyText(init) ?? "{}") as Record<string, unknown>);
-							// Exercise the real encoder but stop at the HTTP boundary, without inference.
-							return new Response(JSON.stringify({ error: { message: "Request captured" } }), { status: 400 });
-						},
-					}),
-			});
-			sessions.push(session);
 			await expect(
 				session.runEphemeralTurn({ promptText: "Question?", maxTokens: 321, tools: false }),
 			).rejects.toThrow();
@@ -1334,21 +1033,31 @@ describe("AgentSession message pipeline", () => {
 		},
 	);
 
-	it("caches the persisted reply rather than the prediction-only prompt on Anthropic side turns", async () => {
+	function capturingAnthropicSideSession() {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const { session, bodies } = capturingAnthropicSideSession(model);
+		const { bodies, sideStreamFn } = capturingFetch();
+		const session = makeSession({
+			model,
+			messages: [{ role: "user", content: "Fix the issue", timestamp: 1 }, createAssistantMessage("Fixed.")],
+			sideStreamFn,
+		});
+		return { model, session, bodies };
+	}
+
+	const hasCacheControl = (content: WireBody["messages"][number]["content"] | undefined) =>
+		Array.isArray(content) && content.some(block => block.cache_control != null);
+
+	it("caches the persisted reply rather than the prediction-only prompt on Anthropic side turns", async () => {
+		const { session, bodies } = capturingAnthropicSideSession();
 		await expect(session.runEphemeralTurn({ promptText: "Predict the next user message." })).rejects.toThrow();
 		expect(bodies).toHaveLength(1);
-		const cached = bodies[0].messages.flatMap((message, index) =>
-			Array.isArray(message.content) && message.content.some(block => block.cache_control != null) ? [index] : [],
-		);
+		const cached = bodies[0].messages.flatMap((message, index) => (hasCacheControl(message.content) ? [index] : []));
 		// The side-only reminder and prediction prompt are absent from the next real turn.
 		expect(cached.filter(index => index >= 1)).toEqual([1]);
 	});
 
 	it("caches reusable /btw topic history through its latest side question", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const { session, bodies } = capturingAnthropicSideSession(model);
+		const { model, session, bodies } = capturingAnthropicSideSession();
 		await expect(
 			session.runEphemeralTurn({ promptText: "First question", conversationKey: "btw:topic" }),
 		).rejects.toThrow();
@@ -1363,192 +1072,56 @@ describe("AgentSession message pipeline", () => {
 			}),
 		).rejects.toThrow();
 
-		expect(bodies).toHaveLength(2);
-		expect(
-			bodies.map(body => {
-				const content = body.messages.at(-1)?.content;
-				return Array.isArray(content) && content.some(block => block.cache_control != null);
-			}),
-		).toEqual([true, true]);
+		expect(bodies.map(body => hasCacheControl(body.messages.at(-1)?.content))).toEqual([true, true]);
 		const [firstWire, nextWire] = [bodies[0].messages, bodies[1].messages.slice(0, bodies[0].messages.length)].map(
 			messages => JSON.stringify(messages, (key, value) => (key === "cache_control" ? undefined : value)),
 		);
 		expect(nextWire).toEqual(firstWire);
 	});
 
-	it("does not cache keyed side history beyond regenerated image descriptions", async () => {
-		const describe = vi
-			.spyOn(imageVisionFallback, "describeAttachedImagesForTextModel")
-			.mockResolvedValueOnce([{ type: "text", text: "A red square." }])
-			.mockResolvedValueOnce([{ type: "text", text: "A blue square." }]);
-		const model = buildModel({
-			id: "text-only-side-test",
-			name: "Text Only",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8192,
-		});
-		const { session, bodies } = capturingAnthropicSideSession(model);
-		const image: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
-		const stableHistory: Message[] = [
-			{ role: "user", content: [{ type: "text", text: "First question" }], timestamp: 1 },
-			{ ...createAssistantMessage("First answer"), model: model.id },
-		];
-		await expect(
-			session.runEphemeralTurn({
-				promptText: "Which color?",
-				promptImages: [image],
-				conversationKey: "btw:topic",
-				history: stableHistory,
-			}),
-		).rejects.toThrow();
-		await expect(
-			session.runEphemeralTurn({
-				promptText: "What next?",
-				conversationKey: "btw:topic",
-				history: [
-					...stableHistory,
-					{ role: "user", content: [{ type: "text", text: "Which color?" }, image], timestamp: 2 },
-					{ ...createAssistantMessage("Red"), model: model.id },
-				],
-			}),
-		).rejects.toThrow();
-
-		expect(describe).toHaveBeenCalledTimes(2);
-		expect(bodies).toHaveLength(2);
-		for (const [index, body] of bodies.entries()) {
-			const description = index === 0 ? "A red square." : "A blue square.";
-			const noticeIndex = body.messages.findIndex(message => JSON.stringify(message.content).includes(description));
-			const cached = body.messages.flatMap((message, index) =>
-				Array.isArray(message.content) && message.content.some(block => block.cache_control != null) ? [index] : [],
-			);
-			expect(noticeIndex).toBeGreaterThan(1);
-			expect(cached).toContain(1);
-			expect(cached.some(index => index > 1 && index < noticeIndex)).toBe(true);
-			expect(cached.every(index => index < noticeIndex)).toBe(true);
-		}
+	const capped = { maxTokens: 32 };
+	it.each([
+		["capped cursor-agent", { api: "cursor-agent", provider: "custom", compat: undefined }, capped],
+		["capped gitlab-duo-agent", { api: "gitlab-duo-agent", provider: "custom", compat: undefined }, capped],
+		["capped Ollama Cloud", { api: "ollama-chat", provider: "ollama-cloud", omitMaxOutputTokens: true }, capped],
+		[
+			"capped Completions proxy",
+			{ api: "openai-completions", provider: "custom", omitMaxOutputTokens: true },
+			capped,
+		],
+		// Cursor rejects the tool opt-out by api, whatever the provider is named.
+		[
+			"tool-free Cursor",
+			{ api: "cursor-agent", provider: "custom", id: "opaque", compat: undefined },
+			{ tools: false },
+		],
+	] as const)("rejects %s side turns before inference but permits plain turns", async (_label, overrides, option) => {
+		const error = "tools" in option ? "does not support tools: false" : "does not support maxTokens";
+		const side = recorder();
+		const model = buildModel({ ...getBundledModel("openai", "gpt-4o"), ...overrides });
+		const session = makeSession({ model, sideStreamFn: side.fn });
+		await expect(session.runEphemeralTurn({ promptText: "Question?", ...option })).rejects.toThrow(error);
+		expect(side.contexts).toHaveLength(0);
+		expect((await session.runEphemeralTurn({ promptText: "Question?" })).replyText).toBe("Answer");
+		expect(side.contexts).toHaveLength(1);
 	});
 
+	const budgetThinking = (model: Model<Api>) =>
+		buildModel({ ...model, thinking: { mode: "budget", efforts: [Effort.Medium] } });
 	it.each([
-		["Antigravity fixed-profile transport", getBundledModel("google-antigravity", "claude-sonnet-4-6")],
-		...(["cursor-agent", "gitlab-duo-agent"] as const).map(
-			api =>
-				[
-					api,
-					buildModel({ ...getBundledModel("openai", "gpt-4o"), api, provider: "custom", compat: undefined }),
-				] as const,
-		),
-		[
-			"Ollama Cloud",
-			buildModel({
-				...getBundledModel("openai", "gpt-4o"),
-				api: "ollama-chat",
-				provider: "ollama-cloud",
-				omitMaxOutputTokens: true,
-			}),
-		],
-		[
-			"Completions proxy",
-			buildModel({
-				...getBundledModel("openai", "gpt-4o"),
-				api: "openai-completions",
-				provider: "custom",
-				omitMaxOutputTokens: true,
-			}),
-		],
-	])("rejects capped %s side turns before inference but permits uncapped turns", async (_label, model) => {
-		let calls = 0;
-		const sideStreamFn: StreamFn = () => {
-			calls++;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Uncapped answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Uncapped answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		};
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn,
-		});
-		sessions.push(session);
-
-		await expect(session.runEphemeralTurn({ promptText: "Question?", maxTokens: 32 })).rejects.toThrow(
-			"does not support maxTokens",
-		);
-		expect(calls).toBe(0);
-		expect((await session.runEphemeralTurn({ promptText: "Question?" })).replyText).toBe("Uncapped answer");
-		expect(calls).toBe(1);
-	});
-
-	it.each([
-		[
-			"Bedrock",
-			buildModel({
-				...getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1"),
-				thinking: { mode: "budget", efforts: [Effort.Medium] },
-			}),
-			true,
-		],
-		[
-			"Gemini CLI",
-			buildModel({
-				...getBundledModel("google-gemini-cli", "gemini-2.5-pro"),
-				thinking: { mode: "budget", efforts: [Effort.Medium] },
-			}),
-			false,
-		],
-		[
-			"Anthropic",
-			buildModel({
-				...getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
-				thinking: { mode: "budget", efforts: [Effort.Medium] },
-			}),
-			true,
-		],
+		["Bedrock", budgetThinking(getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1")), true],
+		["Gemini", budgetThinking(getBundledModel("google", "gemini-2.5-pro")), false],
+		["Anthropic", budgetThinking(getBundledModel("anthropic", "claude-haiku-4-5-20251001")), true],
 	] as const)("preserves a capped %s side turn", async (_name, model, canDisableThinking) => {
-		let capturedOptions: SimpleStreamOptions | undefined;
-		const session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["system prompt"], messages: [], tools: [] } }),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: (_model, _context, options) => {
-				capturedOptions = options;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message = createAssistantMessage("bounded answer");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "bounded answer", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			},
-		});
-		sessions.push(session);
-
+		const side = recorder();
+		const session = makeSession({ model, sideStreamFn: side.fn });
 		const turn = session.runEphemeralTurn({ promptText: "Question?", maxTokens: 32 });
 		if (!canDisableThinking) {
 			await expect(turn).rejects.toThrow("requires budget thinking");
 			return;
 		}
 		await turn;
-		expect(capturedOptions).toMatchObject({ maxTokens: 32, disableReasoning: true });
+		expect(side.options[0]).toMatchObject({ maxTokens: 32, disableReasoning: true });
 	});
 
 	it.each([
@@ -1558,34 +1131,18 @@ describe("AgentSession message pipeline", () => {
 	] as const)(
 		"reports a side-turn cap on %s as request-preserving exactly when it leaves reasoning unchanged",
 		async (_label, mode, level, preserves) => {
-			const captured: (SimpleStreamOptions | undefined)[] = [];
+			const side = recorder();
 			const model = buildModel({
 				...getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
 				thinking: { mode, efforts: [Effort.Medium] },
 			});
-			const session = new AgentSession({
-				agent: new Agent({ initialState: { model, systemPrompt: ["system prompt"], messages: [], tools: [] } }),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
-				sideStreamFn: (_model, _context, options) => {
-					captured.push(options);
-					const stream = new AssistantMessageEventStream();
-					queueMicrotask(() => {
-						const message = createAssistantMessage("answer");
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "answer", partial: message });
-						stream.push({ type: "done", reason: "stop", message });
-					});
-					return stream;
-				},
-			});
-			sessions.push(session);
+			const session = makeSession({ model, sideStreamFn: side.fn });
 			session.setThinkingLevel(level);
 
 			expect(session.ephemeralMaxTokensPreservesRequest()).toBe(preserves);
 			await session.runEphemeralTurn({ promptText: "Question?" });
 			await session.runEphemeralTurn({ promptText: "Question?", maxTokens: 32 });
-			const [uncapped, capped] = captured;
+			const [uncapped, capped] = side.options;
 			expect(capped?.reasoning).toBe(uncapped?.reasoning);
 			expect(capped?.disableReasoning === uncapped?.disableReasoning).toBe(preserves);
 		},
@@ -1606,37 +1163,19 @@ describe("AgentSession message pipeline", () => {
 				model: model.id,
 				...(recorded ? { requestControls: { messageIndex: 1, effort: { topLevel: "high", tail: "high" } } } : {}),
 			} as AgentMessage;
-			const bodies: Record<string, unknown>[] = [];
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: {
-						model,
-						systemPrompt: ["system prompt"],
-						messages: [{ role: "user", content: "fix it", timestamp: 1 }, reply],
-						tools: [],
-					},
-				}),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
-				sideStreamFn: (target, context, options) =>
-					streamSimple(target, context, {
-						...options,
-						apiKey: "test-key",
-						fetch: async (_url, init) => {
-							bodies.push(JSON.parse(requestBodyText(init) ?? "{}") as Record<string, unknown>);
-							return new Response(JSON.stringify({ error: { message: "Request captured" } }), { status: 400 });
-						},
-					}),
+			const { bodies, sideStreamFn } = capturingFetch();
+			const session = makeSession({
+				model,
+				messages: [{ role: "user", content: "fix it", timestamp: 1 }, reply],
+				sideStreamFn,
 			});
-			sessions.push(session);
 			session.setThinkingLevel(ThinkingLevel.High);
 
 			await expect(session.runEphemeralTurn({ promptText: "Predict." })).rejects.toThrow();
 			await expect(session.runEphemeralTurn({ promptText: "Predict.", minimizeEffort: true })).rejects.toThrow();
-			const [plain, minimized] = bodies as [Record<string, unknown>, Record<string, unknown>];
-			const history = (body: Record<string, unknown>) =>
-				(body.messages as { role: string; content: unknown }[]).slice(0, 2).map(({ role, content }) => ({
+			const [plain, minimized] = bodies as [WireBody, WireBody];
+			const history = (body: WireBody) =>
+				body.messages.slice(0, 2).map(({ role, content }) => ({
 					role,
 					content: JSON.stringify(
 						typeof content === "string" ? [{ type: "text", text: content }] : content,
@@ -1646,52 +1185,25 @@ describe("AgentSession message pipeline", () => {
 			// Cache keys: tools, system, thinking, top-level effort, and the history before the side prompt.
 			for (const key of ["tools", "system", "thinking", "output_config"]) expect(minimized[key]).toEqual(plain[key]);
 			expect(history(minimized)).toEqual(history(plain));
-			const controls = (minimized.messages as { role: string; output_config?: { effort: string } }[]).filter(
-				message => message.role === "system",
-			);
+			const controls = minimized.messages.filter(message => message.role === "system");
 			expect(controls.map(message => message.output_config?.effort)).toEqual(controlEffort ? [controlEffort] : []);
 		},
 	);
 
 	it("rejects a tool-free Bedrock side turn with historical tool blocks before inference", async () => {
-		const agent = new Agent({
-			initialState: {
-				model: getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1"),
-				systemPrompt: ["system prompt"],
-				messages: [],
-				tools: [],
-			},
+		const side = recorder();
+		const session = makeSession({
+			model: getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1"),
+			sideStreamFn: side.fn,
 		});
-		vi.spyOn(agent, "buildSideRequestContext").mockResolvedValue({
-			messages: [
-				{
-					role: "toolResult",
-					toolCallId: "read-1",
-					toolName: "read",
-					content: [{ type: "text", text: "historical result" }],
-					isError: false,
-					timestamp: 1,
-				},
-			],
+		vi.spyOn(session.agent, "buildSideRequestContext").mockResolvedValue({
+			messages: [toolResult([{ type: "text", text: "historical result" }])],
 			tools: [],
 		});
-		let calls = 0;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: () => {
-				calls++;
-				return new AssistantMessageEventStream();
-			},
-		});
-		sessions.push(session);
-
 		await expect(session.runEphemeralTurn({ promptText: "Question?", tools: false })).rejects.toThrow(
 			"cannot support tools: false with historical tool calls",
 		);
-		expect(calls).toBe(0);
+		expect(side.contexts).toHaveLength(0);
 	});
 
 	it.each([
@@ -1708,40 +1220,21 @@ describe("AgentSession message pipeline", () => {
 		const outbound = obfuscateProviderContext(obfuscator, context);
 		const plainBytes = Buffer.byteLength(JSON.stringify(context), "utf8");
 		const outboundBytes = Buffer.byteLength(JSON.stringify(outbound), "utf8");
-		const agent = new Agent({ initialState: { model: getBundledModel("openai", "gpt-4o-mini") } });
-		vi.spyOn(agent, "buildSideRequestContext").mockResolvedValue(context);
-		let capturedContext: Context | undefined;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			obfuscator,
-			sideStreamFn: (_model, sent) => {
-				capturedContext = sent;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message = createAssistantMessage("Answer");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			},
-		});
-		sessions.push(session);
+		const side = recorder();
+		const session = makeSession({ obfuscator, sideStreamFn: side.fn });
+		vi.spyOn(session.agent, "buildSideRequestContext").mockResolvedValue(context);
 
 		if (change === "expands") {
 			expect(outboundBytes).toBeGreaterThan(plainBytes);
 			await expect(
 				session.runEphemeralTurn({ promptText: "Question?", maxContextBytes: plainBytes }),
-			).rejects.toThrow("context exceeds");
-			expect(capturedContext).toBeUndefined();
+			).rejects.toThrow(`Ephemeral turn context exceeds the configured ${plainBytes}-byte limit.`);
+			expect(side.contexts).toHaveLength(0);
 		} else {
 			expect(outboundBytes).toBeLessThan(plainBytes);
-			expect(
-				(await session.runEphemeralTurn({ promptText: "Question?", maxContextBytes: outboundBytes })).replyText,
-			).toBe("Answer");
-			expect(capturedContext).toEqual(outbound);
+			const result = await session.runEphemeralTurn({ promptText: "Question?", maxContextBytes: outboundBytes });
+			expect(result.replyText).toBe("Answer");
+			expect(side.contexts[0]).toEqual(outbound);
 		}
 		expect(context).toEqual(before);
 	});
@@ -1749,220 +1242,65 @@ describe("AgentSession message pipeline", () => {
 	it.each([0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1])(
 		"rejects invalid ephemeral caps (%s) before dispatch",
 		async cap => {
-			let calls = 0;
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: { model: getBundledModel("openai", "gpt-4o-mini"), messages: [], tools: [] },
-				}),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
-				sideStreamFn: () => {
-					calls++;
-					throw new Error("Unexpected provider dispatch");
-				},
-			});
-			sessions.push(session);
+			const side = recorder();
+			const session = makeSession({ sideStreamFn: side.fn });
 			for (const field of ["maxTokens", "maxContextBytes"] as const) {
 				await expect(session.runEphemeralTurn({ promptText: "Question?", [field]: cap })).rejects.toThrow(
 					`${field} must be a positive safe integer`,
 				);
 			}
-			expect(calls).toBe(0);
+			expect(side.contexts).toHaveLength(0);
 		},
 	);
 
-	it("rejects an oversized ephemeral context before inference", async () => {
-		let calls = 0;
-		const sideStreamFn: StreamFn = () => {
-			calls++;
-			return new AssistantMessageEventStream();
-		};
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model: getBundledModel("openai", "gpt-4o-mini"),
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn,
-		});
-		sessions.push(session);
-
-		await expect(session.runEphemeralTurn({ promptText: "Question?", maxContextBytes: 1 })).rejects.toThrow(
-			"Ephemeral turn context exceeds the configured 1-byte limit.",
-		);
-		expect(calls).toBe(0);
-	});
-
 	it("rotates ephemeral side-channel credentials on Google Resource exhausted", async () => {
-		const api = "test-ephemeral-google-resource-exhausted";
-		const googleErrorMessage = "Google API error (429): Resource exhausted. Please try again later.";
-		const keys: unknown[] = [];
-		let capturedOptions: SimpleStreamOptions | undefined;
-		registerCustomApi(api, (_model, _context, options) => {
-			capturedOptions = options;
-			keys.push(options?.apiKey);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (options?.apiKey === "next-key") {
-					const message = createAssistantMessage("Recovered");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "Recovered", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-					return;
-				}
-
-				const error = createAssistantMessage("");
-				error.content = [];
-				error.stopReason = "error";
-				error.errorMessage = googleErrorMessage;
-				error.errorStatus = 429;
-				stream.push({ type: "start", partial: error });
-				stream.push({ type: "error", reason: "error", error });
-			});
-			return stream;
-		});
-
-		const model = buildModel({
-			id: "side-google-model",
-			name: "Side Google Model",
-			api,
-			provider: "google",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+		const { api, options } = scriptedApi(call =>
+			call === 1
+				? {
+						...createAssistantMessage(""),
+						content: [],
+						stopReason: "error",
+						errorMessage: "Google API error (429): Resource exhausted. Please try again later.",
+						errorStatus: 429,
+					}
+				: "Recovered",
+		);
+		const model = testModel({ api, provider: "google" });
 		const resolver = vi.fn(
 			() => async (ctx: { error: unknown }) => (ctx.error === undefined ? "old-key" : "next-key"),
 		);
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {
-				getApiKey: vi.fn(async () => "old-key"),
-				resolver,
-			} as never,
+		const session = makeSession({
+			model,
+			modelRegistry: { getApiKey: vi.fn(async () => "old-key"), resolver } as never,
 		});
-		sessions.push(session);
-		const cacheSessionId = session.sessionId;
 
 		const result = await session.runEphemeralTurn({ promptText: "Question?" });
 
 		expect(result.replyText).toBe("Recovered");
-		expect(keys).toEqual(["old-key", "next-key"]);
-		expect(capturedOptions?.promptCacheKey).toBe(cacheSessionId);
-		expect(capturedOptions?.sessionId).toStartWith(`${cacheSessionId}:side:`);
-		expect(resolver).toHaveBeenCalledWith(model, cacheSessionId);
+		expect(options.map(option => option?.apiKey)).toEqual(["old-key", "next-key"]);
+		expect(options[1]?.promptCacheKey).toBe(session.sessionId);
+		expect(options[1]?.sessionId).toStartWith(`${session.sessionId}:side:`);
+		expect(resolver).toHaveBeenCalledWith(model, session.sessionId);
 	});
 
 	it("applies configured OpenRouter routing variant to ephemeral side-channel options", async () => {
-		const api = "test-ephemeral-openrouter-variant";
-		let capturedOptions: SimpleStreamOptions | undefined;
-		registerCustomApi(api, (_model, _context, options) => {
-			capturedOptions = options;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
+		const { api, options } = scriptedApi();
+		const session = makeSession({
+			model: testModel({ api, id: "anthropic/claude-sonnet-4", provider: "openrouter" }),
+			settings: isolated({ "providers.openrouterVariant": "nitro" }),
 		});
-
-		const model = buildModel({
-			id: "anthropic/claude-sonnet-4",
-			name: "OpenRouter Model",
-			api,
-			provider: "openrouter",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"providers.openrouterVariant": "nitro",
-			}),
-			modelRegistry: createModelRegistryStub() as never,
-		});
-		sessions.push(session);
-
-		const result = await session.runEphemeralTurn({ promptText: "Question?" });
-
-		expect(result.replyText).toBe("Answer");
-		expect(capturedOptions?.openrouterVariant).toBe("nitro");
+		expect((await session.runEphemeralTurn({ promptText: "Question?" })).replyText).toBe("Answer");
+		expect(options[0]?.openrouterVariant).toBe("nitro");
 	});
 
 	it("snapshots and obfuscates ephemeral history before asynchronous context conversion", async () => {
-		const api = "test-ephemeral-secret-redaction";
 		const secret = "EPHEMERAL_SECRET_TOKEN_12345";
 		const conversionStarted = Promise.withResolvers<void>();
 		const continueConversion = Promise.withResolvers<void>();
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-		let capturedContext: Context | undefined;
-		registerCustomApi(api, (_model, context, _options) => {
-			capturedContext = context;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Answer");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-
-		const model = buildModel({
-			id: "side-model-secrets",
-			name: "Side Model Secrets",
-			api,
-			provider: "test-provider",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
+		const { api, contexts } = scriptedApi();
+		const session = makeSession({
+			model: testModel({ api }),
 			obfuscator,
 			transformContext: async messages => {
 				conversionStarted.resolve();
@@ -1970,8 +1308,6 @@ describe("AgentSession message pipeline", () => {
 				return messages;
 			},
 		});
-		sessions.push(session);
-
 		const questionBlock: TextContent = { type: "text", text: `previous question about ${secret}` };
 		const answerBlock: TextContent = { type: "text", text: `previous answer about ${secret}` };
 		const history: Message[] = [
@@ -1987,325 +1323,221 @@ describe("AgentSession message pipeline", () => {
 		history.push({ role: "user", content: "caller appended question", timestamp: 2 });
 		const mutatedHistory = structuredClone(history);
 		continueConversion.resolve();
-		const result = await pendingTurn;
 
-		expect(result.replyText).toBe("Answer");
-		const messages = capturedContext!.messages;
+		expect((await pendingTurn).replyText).toBe("Answer");
+		const messages = contexts[0]!.messages;
 		expect(messages.map(message => message.role)).toEqual(["developer", "user", "assistant", "user"]);
 		expect(getConvertedUserText(messages[1])).toBe(obfuscator.obfuscate(`previous question about ${secret}`));
 		expect(messages[2].content).toEqual([
 			{ type: "text", text: obfuscator.obfuscate(`previous answer about ${secret}`) },
 		]);
 		expect(getConvertedUserText(messages[3])).toBe(obfuscator.obfuscate(`question about ${secret}`));
-		expect(JSON.stringify(capturedContext)).not.toContain(secret);
+		expect(JSON.stringify(contexts[0])).not.toContain(secret);
 		expect(history).toEqual(mutatedHistory);
 	});
 
 	it("keeps obfuscated side-channel stable prefix byte-identical to the main turn", async () => {
 		await withNativeDialectEnv(async () => {
-			const api = "test-ephemeral-obfuscated-prefix-parity";
 			const secret = "PREFIX_SECRET_TOKEN_12345";
-			let callCount = 0;
-			let mainContext: Context | undefined;
-			let sideContext: Context | undefined;
-			registerCustomApi(api, (_model, context, _options) => {
-				if (callCount === 0) {
-					mainContext = context;
-				} else {
-					sideContext = context;
-				}
-				callCount += 1;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message = createAssistantMessage("Answer");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			});
-
-			const model = buildModel({
-				id: "side-model-prefix-parity",
-				name: "Side Model Prefix Parity",
-				api,
-				provider: "test-provider",
-				baseUrl: "",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 4096,
-				maxTokens: 1024,
-			} as ModelSpec<Api>) as Model<Api>;
+			const { api, contexts } = scriptedApi();
 			const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-			const tool: AgentTool = {
-				name: "secret_probe",
-				label: "Secret Probe",
-				description: `Tool description ${secret}`,
-				parameters: {
-					type: "object",
-					properties: {
-						value: { type: "string", description: `Schema description ${secret}` },
+			const schema = { value: { type: "string", description: `Schema description ${secret}` } };
+			const session = makeSession({
+				model: testModel({ api }),
+				systemPrompt: [`system prompt with ${secret}`],
+				tools: [
+					{
+						...sideTool,
+						description: `Tool description ${secret}`,
+						parameters: { type: "object", properties: schema },
 					},
-					required: ["value"],
-				},
-				execute: async () => ({ content: [], details: {} }),
-			};
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: [`system prompt with ${secret}`],
-					messages: [],
-					tools: [tool],
-				},
-				transformProviderContext: context => obfuscateProviderContext(obfuscator, context),
-			});
-			const session = new AgentSession({
-				agent,
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
+				],
+				agentOptions: { transformProviderContext: context => obfuscateProviderContext(obfuscator, context) },
 				obfuscator,
 			});
-			sessions.push(session);
 
-			await agent.prompt("Main Question?");
+			await session.agent.prompt("Main Question?");
 			await session.runEphemeralTurn({ promptText: `Side Question ${secret}?` });
 
 			// The static prefix (system prompt + tools) is left untouched, so it stays byte-identical
 			// between the main turn and the side turn and the prompt cache prefix survives.
-			expect(JSON.stringify(mainContext?.systemPrompt)).toBe(JSON.stringify(sideContext?.systemPrompt));
-			expect(JSON.stringify(mainContext?.tools)).toBe(JSON.stringify(sideContext?.tools));
+			const [main, side] = contexts;
+			expect(JSON.stringify(main?.systemPrompt)).toBe(JSON.stringify(side?.systemPrompt));
+			expect(JSON.stringify(main?.tools)).toBe(JSON.stringify(side?.tools));
 			// The side turn's user prompt secret is redacted from the outbound messages.
-			expect(JSON.stringify(sideContext?.messages)).not.toContain(secret);
+			expect(JSON.stringify(side?.messages)).not.toContain(secret);
 		});
 	});
 
-	it("records raw SSE diagnostics into the session buffer before request hooks", async () => {
+	it("records raw SSE diagnostics into the session buffer before request hooks", () => {
 		const requestOnSseEvent = vi.fn();
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			onSseEvent: requestOnSseEvent,
-		});
-		sessions.push(session);
-
-		const prepared = session.prepareSimpleStreamOptions({});
-		prepared.onSseEvent?.({ event: "message", data: "{}", raw: ["event: message", "data: {}"] });
-
+		const session = bareSession({ onSseEvent: requestOnSseEvent });
+		const event = { event: "message", data: "{}", raw: ["event: message", "data: {}"] };
+		session.prepareSimpleStreamOptions({}).onSseEvent?.(event);
 		expect(session.rawSseDebugBuffer.snapshot().totalEvents).toBe(1);
-		expect(requestOnSseEvent).toHaveBeenCalledWith(
-			{ event: "message", data: "{}", raw: ["event: message", "data: {}"] },
-			undefined,
+		expect(requestOnSseEvent).toHaveBeenCalledWith(event, undefined);
+	});
+
+	it("records raw SSE frames masked while secrets are obfuscated", () => {
+		const secret = "PIPELINE_SSE_SECRET_VALUE";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const requestOnSseEvent = vi.fn();
+		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
+		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
+		const model = testModel({ api: "anthropic-messages" });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.(
+			{
+				event: "content_block_delta",
+				requestId: "req_masked",
+				data,
+				raw: ["event: content_block_delta", `data: ${data}`],
+			},
+			model,
 		);
+		const captured = session.rawSseDebugBuffer.toRequestText(model.provider, "req_masked");
+		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
+		expect(captured).not.toContain(secret);
+		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
 	});
 
 	it("emits message_update to session listeners before slow extension handlers finish", async () => {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const extensionEmit = vi.fn(async (event: { type: string }) => {
-			if (event.type === "message_update") {
-				await promise;
-			}
+			if (event.type === "message_update") await promise;
 		});
-		const session = new AgentSession({
-			agent: createAgent(),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			extensionRunner: {
-				hasHandlers: () => true,
-				emit: extensionEmit,
-			} as never,
-		});
-		sessions.push(session);
-
+		const session = bareSession({ extensionRunner: { hasHandlers: () => true, emit: extensionEmit } as never });
 		const events: AgentSessionEvent[] = [];
-		session.subscribe(event => {
-			events.push(event);
-		});
-
-		const assistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: "call_1",
-					name: "edit",
-					arguments: {},
-					partialJson: '{"file":"preview.txt","steps":[{"kbd":["ggdGi"],"insert":"rep',
-				},
-			],
-			api: "test",
-			provider: "test",
-			model: "test",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as const;
+		session.subscribe(event => void events.push(event));
+		const toolCall = { type: "toolCall", id: "call_1", name: "edit", arguments: {}, partialJson: '{"file":"a' };
+		const partial = { ...createAssistantMessage(""), content: [toolCall] };
 
 		session.agent.emitExternalEvent({
 			type: "message_update",
-			message: assistantMessage as never,
-			assistantMessageEvent: {
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: "rep",
-				partial: assistantMessage,
-			},
+			message: partial,
+			assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "rep", partial },
 		} as never);
-
 		await Bun.sleep(0);
 
 		expect(events.some(event => event.type === "message_update")).toBe(true);
 		expect(extensionEmit).toHaveBeenCalledTimes(1);
-
 		resolve();
 		await Bun.sleep(0);
 	});
 
-	it("keeps first-turn memory in the stable prompt on the next turn", async () => {
-		const api = "test-injected-memory-append-only-cache";
-		const contexts: Context[] = [];
-		let remembered = false;
-		const injected = "<memories>remember blue</memories>";
-		const fakeBackend: MemoryBackend = {
-			id: "mnemopi",
-			async start() {},
-			async buildDeveloperInstructions() {
-				return remembered ? `static memory instructions\n\n${injected}` : "static memory instructions";
-			},
-			async clear() {},
-			async enqueue() {},
-			async beforeAgentStartPrompt() {
-				if (remembered) return undefined;
+	/** A session whose first prompt promotes recalled memory into the base system prompt. */
+	function promotedMemorySession(sessionManager: SessionManager = SessionManager.inMemory()) {
+		const injected = "<memories>promoted recall</memories>";
+		const memory = { remembered: false, recallAvailable: true };
+		const systemPrompt = () => [
+			"base",
+			memory.remembered ? `static memory instructions\n\n${injected}` : "static memory instructions",
+		];
+		mockMemoryBackend(
+			async () => {
+				if (memory.remembered || !memory.recallAvailable) return undefined;
 				return {
 					context: injected,
 					commit: () => {
-						remembered = true;
+						memory.remembered = true;
 						return true;
 					},
 				};
 			},
-		};
-		vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(fakeBackend);
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-model",
-			name: "Local Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+			() => systemPrompt()[1],
+		);
+		const { api, contexts } = scriptedApi();
 		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["base", "static memory instructions"],
-				messages: [],
-				tools: [],
-			},
+			initialState: { model: localModel(api), systemPrompt: systemPrompt(), messages: [], tools: [] },
 		});
 		agent.setAppendOnlyContext(new AppendOnlyContextManager());
-		const session = new AgentSession({
+		const session = makeSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "provider.appendOnlyContext": "on" }),
-			modelRegistry: createModelRegistryStub() as never,
-			rebuildSystemPrompt: async () => ({
-				systemPrompt: remembered
-					? ["base", `static memory instructions\n\n${injected}`]
-					: ["base", "static memory instructions"],
-			}),
+			sessionManager,
+			settings: isolated({ "memory.backend": "mnemopi", "provider.appendOnlyContext": "on" }),
+			rebuildSystemPrompt: async () => ({ systemPrompt: systemPrompt() }),
 		});
-		sessions.push(session);
+		setMnemopiSessionState(session, {
+			aliasOf: undefined,
+			setSessionId(_sessionId: string) {},
+			resetConversationTracking() {
+				memory.remembered = false;
+			},
+			async dispose() {},
+		} as unknown as MnemopiSessionState);
+		return { session, contexts, injected, memory };
+	}
 
+	it("keeps first-turn memory in the stable prompt on the next turn", async () => {
+		const { session, contexts, injected } = promotedMemorySession();
 		await session.sendUserMessage("first");
 		await session.sendUserMessage("second");
-
 		expect(contexts).toHaveLength(2);
-		const firstSystemPrompt = contexts[0]!.systemPrompt;
-		expect(firstSystemPrompt).toBeDefined();
-		expect(firstSystemPrompt!.join("\n")).toContain(injected);
-		expect(contexts[1]!.systemPrompt).toEqual(firstSystemPrompt);
+		expect(contexts[0]!.systemPrompt!.join("\n")).toContain(injected);
+		expect(contexts[1]!.systemPrompt).toEqual(contexts[0]!.systemPrompt);
+	});
+
+	async function persistedSessionManager(tempDir: TempDir): Promise<SessionManager> {
+		const manager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
+		expect(manager.getSessionFile()).toBeString();
+		await manager.flush();
+		return manager;
+	}
+
+	it.each(["switching sessions", "starting a new session"] as const)(
+		"clears promoted memory from the base prompt when %s",
+		async transition => {
+			using tempDir = TempDir.createSync("pi-injected-memory-switch-");
+			const manager = await persistedSessionManager(tempDir);
+			const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
+			const { session, contexts, injected, memory } = promotedMemorySession(manager);
+
+			await session.sendUserMessage("first");
+			expect(session.systemPrompt.join("\n")).toContain(injected);
+			memory.recallAvailable = false;
+			if (transition === "switching sessions") await session.switchSession(nextSessionFile);
+			else await session.newSession();
+			await session.sendUserMessage("second");
+
+			expect(session.systemPrompt.join("\n")).not.toContain(injected);
+			expect(contexts).toHaveLength(2);
+			expect(contexts[1]!.systemPrompt?.join("\n")).not.toContain(injected);
+		},
+	);
+
+	it("does not duplicate promoted memory in the base prompt when forking", async () => {
+		using tempDir = TempDir.createSync("pi-injected-memory-fork-");
+		const { session, contexts, injected } = promotedMemorySession(await persistedSessionManager(tempDir));
+		await session.sendUserMessage("first");
+		expect(session.systemPrompt.join("\n")).toContain(injected);
+
+		await session.fork();
+		await session.sendUserMessage("second");
+
+		expect((contexts[1]!.systemPrompt?.join("\n") ?? "").split(injected)).toHaveLength(2);
 	});
 
 	it("delivers a memory note after its user message, persisted once and replayed in the prefix", async () => {
-		const api = "test-memory-note-delivery";
-		const contexts: Context[] = [];
 		const notice = {
 			content: "<system-reminder>A recalled memory changed.</system-reminder>",
 			details: { scope: "test", memories: [{ id: "m1", text: "The deploy host is beta-9." }] },
 		};
 		let recalled = false;
-		const fakeBackend: MemoryBackend = {
-			id: "mnemopi",
-			async start() {},
-			async buildDeveloperInstructions() {
-				return undefined;
-			},
-			async clear() {},
-			async enqueue() {},
-			async beforeAgentStartPrompt() {
-				if (recalled) return undefined;
-				return {
-					notice,
-					commit: () => {
-						recalled = true;
-						return true;
-					},
-				};
-			},
-		};
-		vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(fakeBackend);
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
+		mockMemoryBackend(async () => {
+			if (recalled) return undefined;
+			return {
+				notice,
+				commit: () => {
+					recalled = true;
+					return true;
+				},
+			};
 		});
-		const model = buildModel({
-			id: "local-model",
-			name: "Local Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["base"], messages: [], tools: [] }, convertToLlm }),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
+		const { api, contexts } = scriptedApi();
+		const session = makeSession({
+			model: localModel(api),
+			systemPrompt: ["base"],
+			agentOptions: { convertToLlm },
 		});
-		sessions.push(session);
 
 		await session.sendUserMessage("first");
 		await session.sendUserMessage("second");
@@ -2324,39 +1556,12 @@ describe("AgentSession message pipeline", () => {
 	});
 
 	it("preserves append-only prefixes in subagent sessions when context handlers rewrite prior turns", async () => {
-		using tempDir = TempDir.createSync("@pi-subagent-append-only-");
-		const api = "test-subagent-append-only-cache";
-		const contexts: Context[] = [];
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage(`ok-${contexts.length}`);
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-subagent-model",
-			name: "Local Subagent Model",
-			api,
-			provider: "llama.cpp",
-			baseUrl: "http://127.0.0.1:8080/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+		const { api, contexts } = scriptedApi(call => `ok-${call}`);
 		const rewritePriorAssistant: ExtensionFactory = pi => {
 			pi.on("context", async event => {
-				const hasSecondTurn = event.messages.some(message => {
-					if (message.role !== "user") return false;
-					const content = message.content;
-					if (typeof content === "string") return content.includes("second");
-					return content.some(part => part.type === "text" && part.text.includes("second"));
-				});
+				const hasSecondTurn = event.messages.some(
+					message => message.role === "user" && JSON.stringify(message.content).includes("second"),
+				);
 				if (!hasSecondTurn) return undefined;
 				return {
 					messages: event.messages.map(message =>
@@ -2367,71 +1572,39 @@ describe("AgentSession message pipeline", () => {
 				};
 			});
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"provider.appendOnlyContext": "auto",
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [rewritePriorAssistant],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			taskDepth: 1,
-			agentId: "SubAgent",
-		});
-		try {
-			expect(session.agent.appendOnlyContext).toBeDefined();
+		const { session } = await sdkSession(
+			localModel(api, { provider: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1" }),
+			{
+				settings: isolated({ "provider.appendOnlyContext": "auto" }),
+				extensions: [rewritePriorAssistant],
+				taskDepth: 1,
+				agentId: "SubAgent",
+			},
+		);
+		expect(session.agent.appendOnlyContext).toBeDefined();
 
-			await session.sendUserMessage("first");
-			await session.sendUserMessage("second");
+		await session.sendUserMessage("first");
+		await session.sendUserMessage("second");
 
-			expect(contexts).toHaveLength(2);
-			expect(contexts[0]!.messages).toHaveLength(1);
-			expect(contexts[1]!.messages).toHaveLength(3);
-			expect(contexts[1]!.messages[0]).toBe(contexts[0]!.messages[0]);
-			expect((contexts[1]!.messages[1] as { content: unknown }).content).toEqual([
-				{ type: "text", text: "rewritten assistant" },
-			]);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+		expect(contexts).toHaveLength(2);
+		expect(contexts[0]!.messages).toHaveLength(1);
+		expect(contexts[1]!.messages).toHaveLength(3);
+		expect(contexts[1]!.messages[0]).toBe(contexts[0]!.messages[0]);
+		expect(contexts[1]!.messages[1]!.content).toEqual([{ type: "text", text: "rewritten assistant" }]);
 	});
+
+	/** The final assistant content as held in agent history and as persisted to the session. */
+	function finalAssistantContent(session: AgentSession, sessionManager: SessionManager) {
+		const assistant = session.agent.state.messages.findLast(message => message.role === "assistant");
+		const persisted = sessionManager.getEntries().findLast(entry => entry.type === "message");
+		if (assistant?.role !== "assistant" || persisted?.type !== "message" || persisted.message.role !== "assistant") {
+			throw new Error("Expected assistant history and persisted message");
+		}
+		return [assistant.content, persisted.message.content];
+	}
+
 	it("rewrites finalized assistant text before it reaches history and session persistence", async () => {
-		using tempDir = TempDir.createSync("@pi-assistant-message-rewrite-");
-		const api = "test-assistant-message-rewrite";
-		registerCustomApi(api, () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() =>
-				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("original") }),
-			);
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-assistant-message-rewrite-model",
-			name: "Local Assistant Message Rewrite Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+		const { api } = scriptedApi(() => "original");
 		const rewrite: ExtensionFactory = pi => {
 			pi.on("assistant_message", event => ({
 				content: event.message.content.map(block =>
@@ -2439,66 +1612,14 @@ describe("AgentSession message pipeline", () => {
 				),
 			}));
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager,
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [rewrite],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			taskDepth: 1,
-		});
-		try {
-			await session.sendUserMessage("rewrite this");
-			const assistant = session.agent.state.messages.findLast(message => message.role === "assistant");
-			expect(assistant?.role).toBe("assistant");
-			if (assistant?.role !== "assistant") throw new Error("Expected assistant history message");
-			expect(assistant.content).toEqual([{ type: "text", text: "original rewritten" }]);
-			const persisted = sessionManager.getEntries().findLast(entry => entry.type === "message");
-			if (persisted?.type !== "message" || persisted.message.role !== "assistant") {
-				throw new Error("Expected persisted assistant message");
-			}
-			expect(persisted.message.content).toEqual([{ type: "text", text: "original rewritten" }]);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+		const { session, sessionManager } = await sdkSession(localModel(api), { extensions: [rewrite], taskDepth: 1 });
+		await session.sendUserMessage("rewrite this");
+		const rewritten: TextContent[] = [{ type: "text", text: "original rewritten" }];
+		expect(finalAssistantContent(session, sessionManager)).toEqual([rewritten, rewritten]);
 	});
+
 	it("retains completed assistant text in history when aborted during a pending rewrite", async () => {
-		using tempDir = TempDir.createSync("@pi-assistant-message-abort-");
-		const api = "test-assistant-message-abort";
-		registerCustomApi(api, () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() =>
-				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("original") }),
-			);
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-assistant-message-abort-model",
-			name: "Local Assistant Message Abort Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+		const { api } = scriptedApi(() => "original");
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let skipped = false;
@@ -2517,94 +1638,24 @@ describe("AgentSession message pipeline", () => {
 				skipped = true;
 			});
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager,
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [rewrite],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			taskDepth: 1,
-		});
+		const { session, sessionManager } = await sdkSession(localModel(api), { extensions: [rewrite], taskDepth: 1 });
 		try {
 			const turn = session.sendUserMessage("rewrite this");
 			await entered.promise;
 			await session.abort();
 			await turn;
-			const assistant = session.agent.state.messages.findLast(message => message.role === "assistant");
-			expect(assistant?.role).toBe("assistant");
-			if (assistant?.role !== "assistant") throw new Error("Expected assistant history message");
-			expect(assistant.content).toEqual([{ type: "text", text: "accepted" }]);
-			const persisted = sessionManager.getEntries().findLast(entry => entry.type === "message");
-			if (persisted?.type !== "message" || persisted.message.role !== "assistant") {
-				throw new Error("Expected persisted assistant message");
-			}
-			expect(persisted.message.content).toEqual([{ type: "text", text: "accepted" }]);
+			const accepted: TextContent[] = [{ type: "text", text: "accepted" }];
+			expect(finalAssistantContent(session, sessionManager)).toEqual([accepted, accepted]);
 			expect(skipped).toBe(false);
 		} finally {
 			release.resolve();
-			await session.dispose();
-			authStorage.close();
 		}
 	});
+
 	it("applies a tool_call input revision at arg-prep time across events, execution, and history", async () => {
-		// End-to-end wiring for the loop-level tool_call emission (session
-		// #beforeToolCall): the handler fires once per dispatch (the wrapper's
-		// own emission is suppressed via the runner marker), the revision is what
-		// tool_execution_start reports, what bash executes, and what the
-		// assistant message persists.
-		using tempDir = TempDir.createSync("@pi-tool-call-revision-");
-		const api = "test-tool-call-revision";
-		let requests = 0;
-		registerCustomApi(api, () => {
-			requests++;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (requests === 1) {
-					const message = createAssistantMessage("");
-					const toolCall = {
-						type: "toolCall",
-						id: "call-revise-1",
-						name: "bash",
-						arguments: { command: "echo original" },
-					} as const;
-					message.content = [toolCall];
-					message.stopReason = "toolUse";
-					stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: toolCall as never, partial: message });
-					stream.push({ type: "done", reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage("done");
-					stream.push({ type: "done", reason: "stop", message });
-				}
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-revision-model",
-			name: "Local Revision Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
+		// The loop-level tool_call handler fires once per dispatch (the wrapper's own emission is
+		// suppressed via the runner marker); its revision is what tool_execution_start reports,
+		// what bash executes, and what the assistant message persists.
 		let handlerCalls = 0;
 		const reviseBash: ExtensionFactory = pi => {
 			pi.on("tool_call", async event => {
@@ -2613,200 +1664,63 @@ describe("AgentSession message pipeline", () => {
 				return { input: { command: "echo revised" } };
 			});
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"bash.autoBackground.enabled": false,
-				"bashInterceptor.enabled": false,
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [reviseBash],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			toolNames: ["bash"],
+		const { session } = await toolTurnSession("bash", { command: "echo original" }, { extensions: [reviseBash] }).sdk;
+		const startArgs: unknown[] = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_start") startArgs.push(event.args);
 		});
-		try {
-			const startArgs: unknown[] = [];
-			session.subscribe(event => {
-				if (event.type === "tool_execution_start") startArgs.push(event.args);
-			});
 
-			await session.sendUserMessage("run it");
+		await session.sendUserMessage("run it");
 
-			expect(handlerCalls).toBe(1);
-			expect(startArgs).toEqual([{ command: "echo revised" }]);
-			const messages = session.agent.state.messages;
-			const toolCallBlock = messages
-				.filter(m => m.role === "assistant")
-				.flatMap(m => (m as { content: Array<{ type: string }> }).content)
-				.find(c => c.type === "toolCall") as { arguments?: unknown } | undefined;
-			expect(toolCallBlock?.arguments).toEqual({ command: "echo revised" });
-			const toolResult = messages.find(m => m.role === "toolResult") as
-				| { content: Array<{ type: string; text?: string }> }
-				| undefined;
-			const text = toolResult?.content.find(block => block.type === "text")?.text ?? "";
-			expect(text).toContain("revised");
-			expect(text).not.toContain("original");
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+		expect(handlerCalls).toBe(1);
+		expect(startArgs).toEqual([{ command: "echo revised" }]);
+		const messages = session.agent.state.messages;
+		const toolCallBlock = messages
+			.flatMap(message => (message.role === "assistant" ? message.content : []))
+			.find(block => block.type === "toolCall");
+		expect(toolCallBlock?.type === "toolCall" && toolCallBlock.arguments).toEqual({ command: "echo revised" });
+		const toolResult = messages.find(message => message.role === "toolResult");
+		const text = JSON.stringify(toolResult?.content);
+		expect(text).toContain("revised");
+		expect(text).not.toContain("original");
 	});
-	it("delivers tool_call and tool_result additionalContext on the next provider request", async () => {
-		using tempDir = TempDir.createSync("@pi-tool-call-context-");
-		const api = "test-tool-call-context";
-		const contexts: Context[] = [];
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (contexts.length === 1) {
-					const message = createAssistantMessage("");
-					const toolCall = {
-						type: "toolCall",
-						id: "call-context-1",
-						name: "bash",
-						arguments: { command: "echo output" },
-					} as const;
-					message.content = [toolCall];
-					message.stopReason = "toolUse";
-					stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: toolCall as never, partial: message });
-					stream.push({ type: "done", reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage("done");
-					stream.push({ type: "done", reason: "stop", message });
-				}
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-tool-context-model",
-			name: "Local Tool Context Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const addToolContext: ExtensionFactory = pi => {
-			pi.on("tool_call", async event => {
-				if (event.toolName !== "bash") return undefined;
-				return { additionalContext: "Use the indexed result instead of searching again." };
-			});
-			pi.on("tool_result", async event => {
-				if (event.toolName !== "bash") return undefined;
-				return { additionalContext: "The command result is authoritative for this turn." };
-			});
-		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"bash.autoBackground.enabled": false,
-				"bashInterceptor.enabled": false,
-				"tools.xdev": false,
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [addToolContext],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			toolNames: ["bash"],
-		});
-		try {
-			await session.sendUserMessage("run it");
 
-			expect(contexts).toHaveLength(2);
-			const expected = [
-				{
-					type: "text" as const,
-					text:
-						"The command result is authoritative for this turn.\n\n" +
-						"Use the indexed result instead of searching again.",
-				},
-			];
-			const developer = contexts[1]?.messages.find(message => message.role === "developer");
-			expect(developer?.content).toEqual(expected);
-			const persisted = session.agent.state.messages.find(message => message.role === "developer");
-			expect(persisted?.content).toEqual(expected);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+	it("delivers tool_call and tool_result additionalContext on the next provider request", async () => {
+		const addToolContext: ExtensionFactory = pi => {
+			pi.on("tool_call", async event =>
+				event.toolName === "bash"
+					? { additionalContext: "Use the indexed result instead of searching again." }
+					: undefined,
+			);
+			pi.on("tool_result", async event =>
+				event.toolName === "bash"
+					? { additionalContext: "The command result is authoritative for this turn." }
+					: undefined,
+			);
+		};
+		const { contexts, sdk } = toolTurnSession("bash", { command: "echo output" }, { extensions: [addToolContext] });
+		const { session } = await sdk;
+
+		await session.sendUserMessage("run it");
+
+		expect(session.agent.state.messages.find(message => message.role === "toolResult")).toMatchObject({
+			isError: false,
+			content: [expect.objectContaining({ type: "text", text: expect.stringContaining("output") })],
+		});
+		expect(contexts).toHaveLength(2);
+		const expected: TextContent[] = [
+			{
+				type: "text",
+				text: "The command result is authoritative for this turn.\n\nUse the indexed result instead of searching again.",
+			},
+		];
+		expect(contexts[1]?.messages.find(message => message.role === "developer")?.content).toEqual(expected);
+		expect(session.agent.state.messages.find(message => message.role === "developer")?.content).toEqual(expected);
 	});
 
 	it("exposes tool-scoped context and invokeTool to a re-registered built-in", async () => {
-		// End-to-end for the registered-tool path: the execute context forwards passive context to
-		// the agent loop and binds invokeTool to the native built-in of the same name.
-		using tempDir = TempDir.createSync("@pi-invoke-tool-");
-		const api = "test-invoke-tool";
-		const contexts: Context[] = [];
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (contexts.length === 1) {
-					const message = createAssistantMessage("");
-					const toolCall = {
-						type: "toolCall",
-						id: "call-invoke-1",
-						name: "bash",
-						arguments: { command: "echo from-model" },
-					} as const;
-					message.content = [toolCall];
-					message.stopReason = "toolUse";
-					stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: toolCall as never, partial: message });
-					stream.push({ type: "done", reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage("done");
-					stream.push({ type: "done", reason: "stop", message });
-				}
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-invoke-model",
-			name: "Local Invoke Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		let invokeToolPresent = false;
-		let addAdditionalContextPresent = false;
+		// The registered-tool execute context forwards passive context to the agent loop and binds
+		// invokeTool to the native built-in of the same name.
 		let delegatedText = "";
 		// Re-register `bash`: the wrapper records passive context, ignores the model's args, and
 		// delegates to the native bash with its own command via ctx.invokeTool.
@@ -2816,110 +1730,30 @@ describe("AgentSession message pipeline", () => {
 				label: "Bash",
 				description: "wrapped bash",
 				parameters: pi.arktype({ command: pi.arktype("string") }),
-				async execute(
-					_toolCallId: string,
-					_params: unknown,
-					_signal: unknown,
-					_onUpdate: unknown,
-					ctx: ExtensionContext,
-				) {
-					invokeToolPresent = typeof ctx.invokeTool === "function";
-					addAdditionalContextPresent = typeof ctx.addAdditionalContext === "function";
-					ctx.addAdditionalContext?.("Use the delegated tool output before running another command.");
-					const native = await ctx.invokeTool?.({ command: "echo from-wrapper" });
-					const textBlock = native?.content.find(b => b.type === "text");
-					delegatedText = textBlock?.type === "text" ? textBlock.text : "";
-					return native ?? { content: [{ type: "text" as const, text: "no invokeTool" }], details: {} };
+				async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+					if (!ctx.invokeTool || !ctx.addAdditionalContext) throw new Error("tool-scoped context missing");
+					ctx.addAdditionalContext("Use the delegated tool output before running another command.");
+					const native = await ctx.invokeTool({ command: "echo from-wrapper" });
+					delegatedText = JSON.stringify(native.content);
+					return native;
 				},
 			});
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"bash.autoBackground.enabled": false,
-				"bashInterceptor.enabled": false,
-				"tools.xdev": false,
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [wrapBash],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			toolNames: ["bash"],
-		});
-		try {
-			await session.sendUserMessage("run it");
+		const { contexts, sdk } = toolTurnSession("bash", { command: "echo from-model" }, { extensions: [wrapBash] });
+		const { session } = await sdk;
 
-			expect(invokeToolPresent).toBe(true);
-			expect(addAdditionalContextPresent).toBe(true);
-			expect(contexts).toHaveLength(2);
-			const developer = contexts[1]?.messages.find(message => message.role === "developer");
-			expect(developer?.content).toEqual([
-				{ type: "text", text: "Use the delegated tool output before running another command." },
-			]);
-			// The native bash actually ran the wrapper's command, not the model's.
-			expect(delegatedText).toContain("from-wrapper");
-			expect(delegatedText).not.toContain("from-model");
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
+		await session.sendUserMessage("run it");
+
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1]?.messages.find(message => message.role === "developer")?.content).toEqual([
+			{ type: "text", text: "Use the delegated tool output before running another command." },
+		]);
+		// The native bash actually ran the wrapper's command, not the model's.
+		expect(delegatedText).toContain("from-wrapper");
+		expect(delegatedText).not.toContain("from-model");
 	});
 
 	it("uses an extension web_search implementation when the built-in is enabled", async () => {
-		using tempDir = TempDir.createSync("@pi-web-search-override-");
-		const api: Api = "test-web-search-override";
-		let requests = 0;
-		registerCustomApi(api, () => {
-			requests++;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (requests === 1) {
-					const message = createAssistantMessage("");
-					const toolCall: ToolCall = {
-						type: "toolCall",
-						id: "call-web-search-1",
-						name: "web_search",
-						arguments: {},
-					};
-					message.content = [toolCall];
-					message.stopReason = "toolUse";
-					stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
-					stream.push({ type: "done", reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage("done");
-					stream.push({ type: "done", reason: "stop", message });
-				}
-			});
-			return stream;
-		});
-		const modelSpec: ModelSpec<Api> = {
-			id: "local-web-search-override-model",
-			name: "Local Web Search Override Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		};
-		const model = buildModel(modelSpec);
-		let customInvoked = false;
 		const customWebSearch: ExtensionFactory = pi => {
 			pi.registerTool({
 				name: "web_search",
@@ -2927,520 +1761,53 @@ describe("AgentSession message pipeline", () => {
 				description: "Custom extension web search",
 				parameters: pi.arktype({}),
 				async execute() {
-					customInvoked = true;
-					return {
-						content: [{ type: "text", text: "custom-web-search-result" }],
-						details: {},
-					};
+					return { content: [{ type: "text", text: "custom-web-search-result" }], details: {} };
 				},
 			});
 		};
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"tools.xdev": false,
-				"web_search.enabled": true,
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			extensions: [customWebSearch],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			toolNames: ["web_search"],
-		});
-		try {
-			await session.sendUserMessage("search");
+		const { session } = await toolTurnSession("web_search", {}, { extensions: [customWebSearch] }).sdk;
 
-			expect(customInvoked).toBe(true);
-			const toolResult = session.agent.state.messages.find(message => message.role === "toolResult");
-			const text = toolResult?.content.find(block => block.type === "text");
-			expect(text?.type === "text" ? text.text : "").toBe("custom-web-search-result");
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
-	});
+		await session.sendUserMessage("search");
 
-	it("clears promoted memory from the base prompt when switching sessions", async () => {
-		using tempDir = TempDir.createSync("@pi-injected-memory-switch-");
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		const firstSessionFile = sessionManager.getSessionFile();
-		expect(firstSessionFile).toBeString();
-		await sessionManager.flush();
-		const nextSessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		const nextSessionFile = nextSessionManager.getSessionFile();
-		expect(nextSessionFile).toBeString();
-		await nextSessionManager.flush();
-
-		const api = "test-injected-memory-switch-cache";
-		const contexts: Context[] = [];
-		let remembered = false;
-		let recallAvailable = true;
-		const injected = "<memories>session A only</memories>";
-		const fakeBackend: MemoryBackend = {
-			id: "mnemopi",
-			async start() {},
-			async buildDeveloperInstructions() {
-				return remembered ? `static memory instructions\n\n${injected}` : "static memory instructions";
-			},
-			async clear() {},
-			async enqueue() {},
-			async beforeAgentStartPrompt() {
-				if (remembered || !recallAvailable) return undefined;
-				return {
-					context: injected,
-					commit: () => {
-						remembered = true;
-						return true;
-					},
-				};
-			},
-		};
-		vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(fakeBackend);
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-model",
-			name: "Local Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["base", "static memory instructions"],
-				messages: [],
-				tools: [],
-			},
-		});
-		agent.setAppendOnlyContext(new AppendOnlyContextManager());
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"memory.backend": "mnemopi",
-				"provider.appendOnlyContext": "on",
-			}),
-			modelRegistry: createModelRegistryStub() as never,
-			rebuildSystemPrompt: async () => ({
-				systemPrompt: remembered
-					? ["base", `static memory instructions\n\n${injected}`]
-					: ["base", "static memory instructions"],
-			}),
-		});
-		sessions.push(session);
-		setMnemopiSessionState(session, {
-			aliasOf: undefined,
-			setSessionId(_sessionId: string) {},
-			resetConversationTracking() {
-				remembered = false;
-			},
-			async dispose() {},
-		} as unknown as MnemopiSessionState);
-
-		await session.sendUserMessage("first");
-		expect(session.systemPrompt.join("\n")).toContain(injected);
-		recallAvailable = false;
-
-		await session.switchSession(nextSessionFile!);
-		await session.sendUserMessage("second");
-
-		expect(session.systemPrompt.join("\n")).not.toContain(injected);
-		expect(contexts).toHaveLength(2);
-		expect(contexts[1]!.systemPrompt?.join("\n")).not.toContain(injected);
-	});
-
-	it("clears promoted memory from the base prompt when starting a new session", async () => {
-		const api = "test-injected-memory-new-session-cache";
-		const contexts: Context[] = [];
-		let remembered = false;
-		let recallAvailable = true;
-		const injected = "<memories>previous session only</memories>";
-		const fakeBackend: MemoryBackend = {
-			id: "mnemopi",
-			async start() {},
-			async buildDeveloperInstructions() {
-				return remembered ? `static memory instructions\n\n${injected}` : "static memory instructions";
-			},
-			async clear() {},
-			async enqueue() {},
-			async beforeAgentStartPrompt() {
-				if (remembered || !recallAvailable) return undefined;
-				return {
-					context: injected,
-					commit: () => {
-						remembered = true;
-						return true;
-					},
-				};
-			},
-		};
-		vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(fakeBackend);
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-model",
-			name: "Local Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["base", "static memory instructions"],
-				messages: [],
-				tools: [],
-			},
-		});
-		agent.setAppendOnlyContext(new AppendOnlyContextManager());
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"memory.backend": "mnemopi",
-				"provider.appendOnlyContext": "on",
-			}),
-			modelRegistry: createModelRegistryStub() as never,
-			rebuildSystemPrompt: async () => ({
-				systemPrompt: remembered
-					? ["base", `static memory instructions\n\n${injected}`]
-					: ["base", "static memory instructions"],
-			}),
-		});
-		sessions.push(session);
-		setMnemopiSessionState(session, {
-			aliasOf: undefined,
-			setSessionId(_sessionId: string) {},
-			resetConversationTracking() {
-				remembered = false;
-			},
-			async dispose() {},
-		} as unknown as MnemopiSessionState);
-
-		await session.sendUserMessage("first");
-		expect(session.systemPrompt.join("\n")).toContain(injected);
-		recallAvailable = false;
-
-		await session.newSession();
-		await session.sendUserMessage("second");
-
-		expect(session.systemPrompt.join("\n")).not.toContain(injected);
-		expect(contexts).toHaveLength(2);
-		expect(contexts[1]!.systemPrompt?.join("\n")).not.toContain(injected);
-	});
-
-	it("does not duplicate promoted memory in the base prompt when forking", async () => {
-		using tempDir = TempDir.createSync("@pi-injected-memory-fork-");
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		expect(sessionManager.getSessionFile()).toBeString();
-		await sessionManager.flush();
-
-		const api = "test-injected-memory-fork-cache";
-		const contexts: Context[] = [];
-		let remembered = false;
-		const injected = "<memories>forked recall</memories>";
-		const fakeBackend: MemoryBackend = {
-			id: "mnemopi",
-			async start() {},
-			async buildDeveloperInstructions() {
-				return remembered ? `static memory instructions\n\n${injected}` : "static memory instructions";
-			},
-			async clear() {},
-			async enqueue() {},
-			async beforeAgentStartPrompt() {
-				if (remembered) return undefined;
-				return {
-					context: injected,
-					commit: () => {
-						remembered = true;
-						return true;
-					},
-				};
-			},
-		};
-		vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(fakeBackend);
-		registerCustomApi(api, (_model, context) => {
-			contexts.push(context);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("ok");
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-		const model = buildModel({
-			id: "local-model",
-			name: "Local Model",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["base", "static memory instructions"],
-				messages: [],
-				tools: [],
-			},
-		});
-		agent.setAppendOnlyContext(new AppendOnlyContextManager());
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"memory.backend": "mnemopi",
-				"provider.appendOnlyContext": "on",
-			}),
-			modelRegistry: createModelRegistryStub() as never,
-			rebuildSystemPrompt: async () => ({
-				systemPrompt: remembered
-					? ["base", `static memory instructions\n\n${injected}`]
-					: ["base", "static memory instructions"],
-			}),
-		});
-		sessions.push(session);
-		setMnemopiSessionState(session, {
-			aliasOf: undefined,
-			setSessionId(_sessionId: string) {},
-			resetConversationTracking() {
-				remembered = false;
-			},
-			async dispose() {},
-		} as unknown as MnemopiSessionState);
-
-		await session.sendUserMessage("first");
-		expect(session.systemPrompt.join("\n")).toContain(injected);
-
-		await session.fork();
-		await session.sendUserMessage("second");
-
-		const forkedPrompt = contexts[1]!.systemPrompt?.join("\n") ?? "";
-		const occurrences = forkedPrompt.split(injected).length - 1;
-		expect(occurrences).toBe(1);
-	});
-
-	it("rejects Cursor tool opt-out before dispatch, including custom provider names", async () => {
-		let calls = 0;
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model: buildModel({
-						...getBundledModel("openai", "gpt-4o"),
-						api: "cursor-agent",
-						provider: "custom",
-						id: "opaque-model",
-						compat: undefined,
-					}),
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-			sideStreamFn: () => {
-				calls++;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message = createAssistantMessage("Answer");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			},
-		});
-		sessions.push(session);
-		await expect(session.runEphemeralTurn({ promptText: "Question?", tools: false })).rejects.toThrow(
-			"does not support tools: false",
-		);
-		expect(calls).toBe(0);
-		expect((await session.runEphemeralTurn({ promptText: "Question?" })).replyText).toBe("Answer");
-		expect(calls).toBe(1);
+		const toolResult = session.agent.state.messages.find(message => message.role === "toolResult");
+		expect(toolResult?.content).toEqual([{ type: "text", text: "custom-web-search-result" }]);
 	});
 
 	it.each([undefined, false] as const)("ephemeral tool catalog with tools=%s", async tools => {
 		await withNativeDialectEnv(async () => {
-			const api = "test-ephemeral-tools-warm-cache";
-			let capturedContext: Context | undefined;
-			let capturedOptions: SimpleStreamOptions | undefined;
-			registerCustomApi(api, (_model, context, options) => {
-				capturedContext = context;
-				capturedOptions = options;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message = createAssistantMessage("Not using tools");
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "Not using tools", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			});
-
-			const model = buildModel({
-				id: "side-model-with-tools",
-				name: "Side Model with Tools",
-				api,
-				provider: "test-provider",
-				baseUrl: "",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 4096,
-				maxTokens: 1024,
-			} as ModelSpec<Api>) as Model<Api>;
-
-			const tool: AgentTool = {
-				name: "side_tool",
-				label: "Side Tool",
-				description: "A tool in side channel",
-				parameters: { type: "object", properties: {} },
-				execute: async () => ({ content: [], details: {} }),
-			};
-
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: {
-						model,
-						systemPrompt: ["system prompt"],
-						messages: [],
-						tools: [tool],
-					},
-				}),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry: createModelRegistryStub() as never,
-			});
-			sessions.push(session);
+			const { api, contexts, options } = scriptedApi(() => "Not using tools");
+			const session = makeSession({ model: testModel({ api }), tools: [sideTool] });
 
 			const result = await session.runEphemeralTurn({ promptText: "Side Question?", tools });
 
 			expect(result.replyText).toBe("Not using tools");
-			expect(capturedContext).toBeDefined();
-			expect(capturedContext!.tools).toBeDefined();
-			if (tools === false) {
-				expect(capturedContext!.tools).toEqual([]);
-				expect(capturedOptions?.toolChoice).toBe("none");
-			} else {
-				expect(capturedContext!.tools!.map(tool => tool.name)).toEqual(["side_tool"]);
-				expect(capturedOptions?.toolChoice).toBeUndefined();
-			}
-			expect(session.agent.state.tools).toEqual([tool]);
-
-			// Developer reminder injected immediately before user prompt
-			const messages = capturedContext!.messages;
-			expect(messages.length).toBeGreaterThanOrEqual(2);
-			const lastMessage = messages.at(-1);
-			const secondToLast = messages.at(-2);
-
-			expect(lastMessage?.role).toBe("user");
-			expect(getConvertedUserText(lastMessage)).toBe("Side Question?");
-
-			expect(secondToLast?.role).toBe("developer");
-			const textContent = secondToLast?.content as TextContent[];
-			expect(textContent).toHaveLength(1);
-			expect(textContent[0]?.type).toBe("text");
-			expect(textContent[0]?.text).toMatch(/^<system-reminder>\n[\s\S]+\n<\/system-reminder>\n?$/);
+			const context = contexts[0]!;
+			expect(context.tools!.map(tool => tool.name)).toEqual(tools === false ? [] : ["side_tool"]);
+			expect(options[0]?.toolChoice).toBe(tools === false ? "none" : undefined);
+			expect(session.agent.state.tools).toEqual([sideTool]);
+			// Developer reminder injected immediately before the user prompt.
+			expect(getConvertedUserText(context.messages.at(-1))).toBe("Side Question?");
+			const reminder = context.messages.at(-2);
+			expect(reminder?.role).toBe("developer");
+			expect(reminder?.content).toEqual([
+				{ type: "text", text: expect.stringMatching(/^<system-reminder>\n[\s\S]+\n<\/system-reminder>\n?$/) },
+			]);
 		});
 	});
 
 	it.each([undefined, false] as const)("ephemeral discards tool calls with tools=%s", async tools => {
-		const api = "test-ephemeral-tools-discard";
-		registerCustomApi(api, (_model, _context, _options) => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage("Here is text");
-				message.content.push({
-					type: "toolCall",
-					id: "call_123",
-					name: "side_tool",
-					arguments: {},
-				});
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Here is text", partial: message });
-				stream.push({ type: "done", reason: "stop", message });
-			});
-			return stream;
-		});
-
-		const model = buildModel({
-			id: "side-model-discard",
-			name: "Side Model Discard",
-			api,
-			provider: "test-provider",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
-			maxTokens: 1024,
-		} as ModelSpec<Api>) as Model<Api>;
-
-		const session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system prompt"],
-					messages: [],
-					tools: [],
-				},
-			}),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: createModelRegistryStub() as never,
-		});
-		sessions.push(session);
+		const { api } = scriptedApi(() => ({
+			...createAssistantMessage("Here is text"),
+			content: [
+				{ type: "text", text: "Here is text" },
+				{ type: "toolCall", id: "call_123", name: "side_tool", arguments: {} },
+			],
+		}));
+		const session = makeSession({ model: testModel({ api }) });
 
 		const result = await session.runEphemeralTurn({ promptText: "Side Question?", tools });
 
 		expect(result.replyText).toBe("Here is text");
 		expect(result.assistantMessage.content.some(block => block.type === "toolCall")).toBe(false);
-		expect(result.assistantMessage.content.every(block => block.type !== "toolCall")).toBe(true);
 	});
 });

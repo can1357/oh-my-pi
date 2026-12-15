@@ -7,7 +7,7 @@
  */
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { type InternalUrlFilesystem, type UrlFileStat, UrlFsError } from "../../internal-urls/url-filesystem";
@@ -106,53 +106,6 @@ const DENY_FILES: Record<string, true> = {
 	"Thumbs.db": true,
 };
 
-/** Credential files by exact name. Never listed or read, even when hidden files are included. */
-const SECRET_FILES: Record<string, true> = {
-	".env": true,
-	".envrc": true,
-	".netrc": true,
-	".npmrc": true,
-	".pypirc": true,
-	".pgpass": true,
-	".boto": true,
-	".s3cfg": true,
-	".dockercfg": true,
-	".git-credentials": true,
-	".htpasswd": true,
-	htpasswd: true,
-	credentials: true,
-	"credentials.json": true,
-	"client_secret.json": true,
-	"service-account.json": true,
-	id_rsa: true,
-	id_dsa: true,
-	id_ecdsa: true,
-	id_ed25519: true,
-};
-
-/** Credential files by extension: keys, certificate stores, encrypted vaults, and infrastructure state that embeds secrets. */
-const SECRET_EXT = [
-	"pem",
-	"key",
-	"p12",
-	"pfx",
-	"jks",
-	"keystore",
-	"bks",
-	"ppk",
-	"kdbx",
-	"gpg",
-	"pgp",
-	"asc",
-	"der",
-	"crt",
-	"cer",
-	"tfvars",
-	"tfvars.json",
-	"tfstate",
-	"tfstate.backup",
-];
-
 const BINARY_EXT = [
 	"png",
 	"jpg",
@@ -217,23 +170,9 @@ const BINARY_EXT = [
 	"ipynb",
 ];
 
-const ENV_TEMPLATES: Record<string, true> = {
-	".env.example": true,
-	".env.sample": true,
-	".env.template": true,
-	".env.dist": true,
-};
-
 /** `lower` ends with `.<ext>` for some `ext` in `exts`. */
 function hasExt(lower: string, exts: readonly string[]): boolean {
 	return exts.some(ext => lower.length > ext.length && lower.endsWith(`.${ext}`));
-}
-
-/** Credential material: exact names, `.env.*` variants (except committed templates), and key/vault extensions. */
-function secret(name: string): boolean {
-	if (Object.hasOwn(SECRET_FILES, name)) return true;
-	if (name.startsWith(".env.")) return !Object.hasOwn(ENV_TEMPLATES, name);
-	return hasExt(name.toLowerCase(), SECRET_EXT);
 }
 
 /** Whether a root-relative regular file is searchable. */
@@ -246,7 +185,9 @@ export function eligibleFile(rel: string, size: number, includeHidden: boolean):
 		if (Object.hasOwn(DENY_DIRS, dir) || (!includeHidden && dir.startsWith("."))) return false;
 	}
 	if (!includeHidden && name.startsWith(".")) return false;
-	return !Object.hasOwn(DENY_FILES, name) && !secret(name) && !hasExt(name.toLowerCase(), BINARY_EXT);
+	return (
+		!Object.hasOwn(DENY_FILES, name) && !natives.isCredentialFileName(name) && !hasExt(name.toLowerCase(), BINARY_EXT)
+	);
 }
 
 export interface ListFilesOptions {

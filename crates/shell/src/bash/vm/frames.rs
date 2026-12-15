@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 31;
+pub const FRAMES_VERSION: u32 = 32;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -399,8 +399,8 @@ fn scratch_image(
 				}
 			},
 			Live::Ext(child) => report.lost.push(Lost::Ext { vpid, pid: child.pid() }),
-			// Fs ops are counted below; a timer is re-armed (from the
-			// restore) when the read retries.
+			// Fs ops are counted below; a read's deadline and timer start
+			// again (from the restore) when the read retries.
 			Live::Stat(_)
 			| Live::Access(_)
 			| Live::Path(_)
@@ -410,6 +410,8 @@ fn scratch_image(
 			| Live::Dir(_)
 			| Live::Spawn(_)
 			| Live::Timer(_)
+			| Live::ReadDeadline(_)
+			| Live::ReadTimer(_)
 			| Live::Fd(_)
 			| Live::Fs(_)
 			| Live::Zftp(_)
@@ -631,7 +633,7 @@ impl Shell {
 				own_traps: p.own_traps,
 				mode: p.mode,
 				zsh: p.zsh.clone(),
-				lineage: p.lineage,
+				lineage: *p.lineage,
 				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
 			});
 		}
@@ -866,7 +868,7 @@ impl Shell {
 			vp.own_traps = p.own_traps;
 			vp.mode = p.mode;
 			vp.zsh = p.zsh;
-			vp.lineage = p.lineage;
+			vp.lineage.set(p.lineage, crate::bash::RunId(0));
 			if let Some((id, node)) = p.command {
 				let unit = load_unit(
 					engine,
@@ -961,7 +963,9 @@ impl Shell {
 								)
 								| None => {},
 							}
-							if state.stage == Stage::Lookup && state.target == Some(Target::Search) {
+							if state.stage == Stage::Lookup
+								&& state.target.as_ref().is_some_and(Target::is_path_search)
+							{
 								report.reissued_fs += 1;
 							}
 							state

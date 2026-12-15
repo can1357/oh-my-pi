@@ -42,14 +42,14 @@ describe("local memory injection scope", () => {
 	});
 
 	it("injects the session project's memory when Settings is scoped to another directory", async () => {
-		tempDir = TempDir.createSync("@pi-memory-session-scope-");
+		tempDir = TempDir.createSync("pi-memory-session-scope-");
 		const agentDir = tempDir.join("agent");
 		const hostCwd = tempDir.join("host");
 		const projectCwd = tempDir.join("project");
 		await Bun.write(path.join(getMemoryRoot(agentDir, projectCwd), "memory_summary.md"), "PROJECT_SCOPE_SUMMARY\n");
 		await Bun.write(path.join(getMemoryRoot(agentDir, hostCwd), "learned.md"), "- HOST_SCOPE_LESSON\n");
 
-		const settings = Settings.isolated({ "async.enabled": false, "memory.backend": "local" });
+		const settings = Settings.isolated({ "memory.backend": "local" });
 		await settings.reloadForCwd(hostCwd);
 		const result = await createAgentSession({
 			cwd: projectCwd,

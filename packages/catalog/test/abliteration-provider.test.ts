@@ -1,108 +1,70 @@
-import { describe, expect, test, vi } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { abliterationModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
+import { discoverById, listFetch } from "./helpers/ucatalog2";
 
-function seed(id: string): Model<"openai-responses"> {
-	const spec = seedModels<"openai-responses">("abliteration").find(model => model.id === id);
-	if (!spec) throw new Error(`missing abliteration seed ${id}`);
-	return buildModel(spec);
-}
+const seeds = seedModels<"openai-responses">("abliteration").map(spec => buildModel(spec));
+const seed = (id: string) => seeds.find(model => model.id === id)!;
+const RESPONSES_LADDER = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
 
 describe("Abliteration provider support", () => {
-	test("derives the documented reasoning surface from the GLM lineage rules", () => {
-		// The gateway never returns encrypted reasoning items and streams long
-		// reasoning turns without keepalives.
-		for (const model of seedModels<"openai-responses">("abliteration").map(spec => buildModel(spec))) {
-			expect(model.reasoning).toBe(true);
-			expect(model.compat.includeEncryptedReasoning).toBe(false);
-			expect(model.compat.streamIdleTimeoutMs).toBe(0);
+	test("derives the documented reasoning surface and effort aliases from the GLM lineage rules", () => {
+		// No encrypted reasoning items, no keepalives on long reasoning turns.
+		for (const model of seeds) {
+			expect(model).toMatchObject({
+				reasoning: true,
+				compat: { includeEncryptedReasoning: false, streamIdleTimeoutMs: 0 },
+			});
 		}
-
-		// Base honors distinct depths; Responses rejects `max` there.
 		const base = seed("abliterated-model");
-		expect(base.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]);
+		expect(base.thinking?.efforts).toEqual(RESPONSES_LADDER);
 		expect(base.thinking?.requiresEffort).toBeUndefined();
 
-		// Large V2 (GLM-5.3) runs low/high/max, defaults to max and cannot
-		// disable reasoning.
+		// Large V2 (GLM-5.3): defaults to max, cannot disable reasoning; medium/xhigh stay
+		// selectable and map to the documented native modes on the wire.
 		const largeV2 = seed("abliterated-model-large-v2");
-		expect(largeV2.thinking?.defaultLevel).toBe(Effort.Max);
-		expect(largeV2.thinking?.requiresEffort).toBe(true);
-
-		// Large (GLM-5.2) runs high/max and defaults to high.
-		const large = seed("abliterated-model-large");
-		expect(large.thinking?.defaultLevel).toBe(Effort.High);
-		expect(large.thinking?.requiresEffort).toBeUndefined();
-	});
-
-	test("keeps documented effort aliases selectable and maps them to the native mode on the wire", () => {
-		// docs.abliteration.ai/capabilities/thinking: Large V2 maps medium/high
-		// → high and xhigh/max → max; Large maps minimal..high → high and
-		// xhigh/max → max. A ladder of only the native modes would clamp
-		// `medium` down to `low` and `xhigh` down to `high` before the request
-		// is built, so the aliases stay selectable and the wire map sends the
-		// mode the gateway documents for them.
-		const largeV2 = seed("abliterated-model-large-v2");
+		expect(largeV2.thinking).toMatchObject({ defaultLevel: Effort.Max, requiresEffort: true });
 		expect(clampThinkingLevelForModel(largeV2, Effort.Medium)).toBe(Effort.Medium);
 		expect(clampThinkingLevelForModel(largeV2, Effort.XHigh)).toBe(Effort.XHigh);
 		expect(clampThinkingLevelForModel(largeV2, Effort.Minimal)).toBe(Effort.Low);
 		expect(largeV2.compat.reasoningEffortMap).toEqual({ medium: "high", xhigh: "max" });
 
+		// Large (GLM-5.2): high/max, defaults to high.
 		const large = seed("abliterated-model-large");
+		expect(large.thinking?.defaultLevel).toBe(Effort.High);
+		expect(large.thinking?.requiresEffort).toBeUndefined();
 		expect(clampThinkingLevelForModel(large, Effort.XHigh)).toBe(Effort.XHigh);
 		expect(clampThinkingLevelForModel(large, Effort.Medium)).toBe(Effort.High);
 		expect(large.compat.reasoningEffortMap).toEqual({ xhigh: "max" });
 	});
 
-	test("discovers models from the Abliteration Models API with normalized base URL", async () => {
-		const fetchMock: FetchImpl = vi.fn(
-			async () =>
-				new Response(JSON.stringify({ data: [{ id: "abliterated-model" }, { id: "abliterated-model-next" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		) as unknown as FetchImpl;
-
+	test("discovers models with normalized base URL; unseeded ids inherit the provider quirks", async () => {
+		const { fetch, calls } = listFetch([{ id: "abliterated-model" }, { id: "abliterated-model-next" }]);
 		const options = abliterationModelManagerOptions({
 			apiKey: "ak_test",
 			baseUrl: "https://gateway.abliteration.test",
-			fetch: fetchMock,
+			fetch,
 		});
 		expect(options.dynamicModelsAuthoritative).toBe(true);
-		const models = await options.fetchDynamicModels?.();
+		const models = await discoverById(options);
 
-		expect(fetchMock).toHaveBeenCalledWith(
-			"https://gateway.abliteration.test/v1/models",
-			expect.objectContaining({
-				method: "GET",
-				headers: expect.objectContaining({ Authorization: "Bearer ak_test" }),
-			}),
-		);
-		expect(models?.map(model => model.id).sort()).toEqual(["abliterated-model", "abliterated-model-next"]);
-
-		// Discovered rows for documented ids keep their bundled surface; an
-		// unseeded id still reasons and inherits the provider wire quirks and
-		// the generic Responses ladder once built.
-		const discoveredBase = models?.find(model => model.id === "abliterated-model");
-		expect(discoveredBase?.thinking?.efforts).toContain(Effort.XHigh);
-		const discoveredNext = buildModel(models!.find(model => model.id === "abliterated-model-next")!);
-		expect(discoveredNext.reasoning).toBe(true);
-		expect(discoveredNext.thinking?.efforts).toEqual([
-			Effort.Minimal,
-			Effort.Low,
-			Effort.Medium,
-			Effort.High,
-			Effort.XHigh,
+		expect(calls).toMatchObject([
+			{ url: "https://gateway.abliteration.test/v1/models", authorization: "Bearer ak_test" },
 		]);
-		expect(discoveredNext.compat.includeEncryptedReasoning).toBe(false);
-		expect(discoveredNext.compat.streamIdleTimeoutMs).toBe(0);
+		expect([...models.keys()].sort()).toEqual(["abliterated-model", "abliterated-model-next"]);
+		expect(models.get("abliterated-model")?.thinking?.efforts).toContain(Effort.XHigh);
+		const next = buildModel(models.get("abliterated-model-next")!);
+		expect(next).toMatchObject({
+			reasoning: true,
+			compat: { includeEncryptedReasoning: false, streamIdleTimeoutMs: 0 },
+		});
+		expect(next.thinking?.efforts).toEqual(RESPONSES_LADDER);
 	});
 
-	test("falls back to bundled seed when discovery fails without a key", () => {
+	test("falls back to bundled seed without a key", () => {
 		const options = abliterationModelManagerOptions({ fetch: async () => new Response(null, { status: 503 }) });
 		expect(options.fetchDynamicModels).toBeUndefined();
 		expect(options.dynamicModelsAuthoritative).toBe(true);

@@ -1,0 +1,16 @@
+// Provider-wire compat for the "localai" serving engine (LocalAI).
+// Rules-only: custom providers select it with models.yml `type: localai`.
+
+provider "localai" {
+	endpoint-type "engine" {
+		// Owner-less, created-less cards; vLLM shares `/version`, but not the cards.
+		detect entry-keys="id object" get="/version" json-key="version"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// `chat_template_kwargs` are forwarded to the template as-is, while the
+		// top-level "none" effort only sets `enable_thinking` (DeepSeek templates
+		// read `thinking`), so both switches ride the kwargs.
+		thinking-format "chat-template"
+	}
+}

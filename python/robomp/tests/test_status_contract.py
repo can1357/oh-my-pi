@@ -12,11 +12,24 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from robomp.config import Settings, reset_settings_cache
 from robomp.db import get_database
 from robomp.server import create_app
+from tests.paused_pool import PausedPoolFactory
+
+
+def _create_app(settings: Settings) -> FastAPI:
+    """Build the app with a worker pool that never dispatches.
+
+    These tests queue events and then claim or inspect them; the real pool's
+    dispatch loop claims a queued event as soon as it sees one, so with it a
+    test's own claim could find nothing, or the event already running.
+    """
+    return create_app(settings, pool_factory=PausedPoolFactory())
+
 
 # Runtime/timestamp fields vary every run; normalize them so the live payload
 # can be compared against (or regenerated into) a byte-stable committed fixture.
@@ -41,26 +54,8 @@ def _normalize_for_fixture(value: Any) -> Any:
     return value
 
 
-@pytest.fixture
-def stub_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stop the WorkerPool dispatcher from claiming events.
-
-    ``create_app`` starts a live dispatch loop that steals freshly-``queued``
-    rows (moves them to ``running``) on a background thread. Tests that record
-    an event and then claim or inspect it race against that loop, flaking on
-    the event's observed state. Adopt this fixture in tests that exercise only
-    API/DB logic (not delivery) so state assertions are deterministic.
-    """
-    from robomp import queue as queue_module
-
-    async def _never_claim(self) -> None:
-        return None
-
-    monkeypatch.setattr(queue_module.WorkerPool, "_claim_next_unique", _never_claim)
-
-
-def test_status_contract(settings: Settings, stub_dispatch) -> None:
-    app = create_app(settings)
+def test_status_contract(settings: Settings) -> None:
+    app = _create_app(settings)
     with TestClient(app) as client:
         # Seed AFTER startup:
         db = get_database(settings.sqlite_path)
@@ -262,11 +257,11 @@ def _enable_replay(monkeypatch: pytest.MonkeyPatch) -> str:
     return token
 
 
-def test_cancel_happy_path(env, monkeypatch: pytest.MonkeyPatch, stub_dispatch) -> None:
+def test_cancel_happy_path(env, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _enable_replay(monkeypatch)
     cfg = Settings()
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -295,11 +290,11 @@ def test_cancel_happy_path(env, monkeypatch: pytest.MonkeyPatch, stub_dispatch) 
         }
 
 
-def test_cancel_errors_and_gating(env, monkeypatch: pytest.MonkeyPatch, stub_dispatch) -> None:
+def test_cancel_errors_and_gating(env, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _enable_replay(monkeypatch)
     cfg = Settings()
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -350,7 +345,7 @@ def test_cancel_errors_and_gating(env, monkeypatch: pytest.MonkeyPatch, stub_dis
     reset_settings_cache()
     cfg_disabled = Settings()
     cfg_disabled.ensure_paths()
-    app_disabled = create_app(cfg_disabled)
+    app_disabled = _create_app(cfg_disabled)
     with TestClient(app_disabled) as client:
         resp = client.post(
             "/api/cancel",
@@ -360,11 +355,11 @@ def test_cancel_errors_and_gating(env, monkeypatch: pytest.MonkeyPatch, stub_dis
         assert resp.status_code == 404
 
 
-def test_retry_state_transition(env, monkeypatch: pytest.MonkeyPatch, stub_dispatch) -> None:
+def test_retry_state_transition(env, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _enable_replay(monkeypatch)
     cfg = Settings()
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(

@@ -20,9 +20,9 @@ use super::{
 	expand::{CompoundElem, Expander, Stop, compound_text},
 	probe::{self, Search, absolute, candidates},
 	proc::{
-		AssignValue, Awaited, BangStage, DeferPhase, ExecAs, ExecState, Frame, FrameKind, JobState,
-		Live, PathSearch, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot, Stage, Target,
-		Transfer, Vproc,
+		AssignValue, Awaited, BangStage, DeferPhase, ExecAs, ExecState, Frame, FrameKind, JobLookup,
+		JobState, Live, PathSearch, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot,
+		Stage, Target, Transfer, Vproc,
 	},
 	state::{self, Level, Scope, Var, VarMap},
 	xtrace,
@@ -172,6 +172,21 @@ fn names_path(k: &Kernel, name: &[u8]) -> bool {
 	name.contains(&b'/')
 		|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
 			&& name.contains(&b'\\'))
+}
+
+/// The arguments of `argv` that are job specs naming a job of `vp` that runs
+/// a program, each with that program's OS pid ([`Invocation::jobs`]).
+fn job_pids(vp: &Vproc, argv: &[BString]) -> Vec<(BString, u32)> {
+	argv
+		.iter()
+		.skip(1)
+		.filter_map(|word| {
+			let JobLookup::Job(number) = vp.jobs.lookup(word.strip_prefix(b"%")?) else {
+				return None;
+			};
+			Some((word.clone(), vp.jobs.get(number)?.os_pid?))
+		})
+		.collect()
 }
 
 /// The current command's expanded words, borrowed shared: lookups that also
@@ -1845,6 +1860,10 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let posix = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix)
 			.unwrap_or(false);
 		let mut via = Via::Plain;
+		let simple_job = k
+			.bangs
+			.iter()
+			.any(|bang| bang.vproc == vp.vpid && bang.stage == BangStage::SimpleJob);
 		let target = loop {
 			// Borrowed (the resolution only reads `vp`): no copy of the
 			// name per command.
@@ -1879,8 +1898,14 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			} else {
 				false
 			};
-			// Outside posix mode a function name may contain a slash.
-			if via == Via::Plain && (!has_slash || !posix) && !special {
+			// Outside posix mode a function name may contain a slash. A host
+			// command that comes before functions skips them
+			// ([`Host::preempts_functions`](crate::bash::Host::preempts_functions)).
+			if via == Via::Plain
+				&& (!has_slash || !posix)
+				&& !special
+				&& (has_slash || !cx.host.preempts_functions(BStr::new(name)))
+			{
 				let found = match state::record(cx.store, vp, Key::Func(BStr::new(name))) {
 					Ok(Some(Record::Func { .. })) => true,
 					Ok(_) => false,
@@ -1971,6 +1996,20 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// has to outlive it (a detached tree, `nohup`) is the program
 				// on `PATH`: a nested shell ends with the shell it runs in.
 				Resolved::SelfShell if exec_as.is_some() || detached => break Target::Search,
+				Resolved::Tool(_) | Resolved::Native(_)
+					if simple_job
+						&& exec_as.is_none()
+						&& via != Via::Builtin
+						&& cx
+							.host
+							.prefers_background_program(BStr::new(&argv[0]), &resolved) =>
+				{
+					break match resolved {
+						Resolved::Native(native) => Target::SearchNative(native),
+						Resolved::Tool(tool) => Target::SearchTool(tool),
+						_ => unreachable!("only native commands and tools prefer PATH in a job"),
+					};
+				},
 				// Written for the program the host's command shadows: `PATH`
 				// first ([`Host::defers_to_path`](crate::bash::Host::defers_to_path)).
 				Resolved::Tool(_) | Resolved::Native(_) | Resolved::SelfShell
@@ -1985,7 +2024,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		s.target = Some(target);
 		s.via_command = matches!(via, Via::Command | Via::CommandP);
 	}
-	if st(vp).target == Some(Target::Search) {
+	if let Some(target) = &st(vp).target
+		&& target.is_path_search()
+	{
+		let fallback = target.search_fallback();
+		let preferred = fallback.is_some();
 		// File-system probes: `CmdExpanded` reads the clock after them.
 		k.clock_stale();
 		// bash's `search_for_command`: a `PATH` in the command's temporary
@@ -1999,7 +2042,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
-			let hashed = if std_path || temp_path {
+			let hashed = if preferred || std_path || temp_path {
 				None
 			} else {
 				match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
@@ -2059,7 +2102,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		// A hashed name ran without a search (its target is set).
 		let found = if sc.io.as_ref().is_some_and(|io| io.search.is_some()) {
 			let mut tcx = Context::from_waker(&k.waker);
-			Some(probe::path_search(&mut tcx, cx, &mut sc))
+			Some(probe::path_search(&mut tcx, cx, &mut sc, preferred))
 		} else {
 			None
 		};
@@ -2070,7 +2113,8 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// bash hashes every command it finds in PATH (not with a
 				// temporary PATH).
 				// zsh `pathdirs` names (with a slash) are not hashed.
-				if !temp_path
+				if !preferred
+					&& !temp_path
 					&& (vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !name.contains(&b'/'))
 					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
 						.unwrap_or(true)
@@ -2092,10 +2136,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// The host's stand-in for a missing tool, unless a not-found
 				// hook handles it; `exec` keeps its not-found handling (a
 				// process image cannot be a native).
-				let exec = sc.exec.as_ref().expect("exec");
+				let exec = sc.exec.as_mut().expect("exec");
 				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
-				let target = if exec.exec_as.is_none()
-					&& cx.host.defers_to_path(BStr::new(&name), &exec.argv)
+				let target = if let Some(original) = fallback {
+					original
+				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
 				{
 					// A deferred command whose shadowed program `PATH` lacks:
 					// the host's own command after all.
@@ -2116,7 +2161,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				} else {
 					Target::NotFound
 				};
-				sc.exec.as_mut().expect("exec").target = Some(target);
+				exec.target = Some(target);
 				None
 			},
 			Some(Search::Pending(key)) => Some(Flow::Block(key)),
@@ -2265,7 +2310,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			exec_failed(k, cx, vp);
 			None
 		},
-		Target::NotFound | Target::Search => {
+		Target::NotFound | Target::Search | Target::SearchNative(_) | Target::SearchTool(_) => {
 			if let Some(flow) = not_found_hook(k, vp, cx, line) {
 				return Some(flow);
 			}
@@ -2301,6 +2346,14 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				let s = st(vp);
 				(s.argv.clone(), s.tag)
 			};
+			let source_snapshot = match argv.as_slice() {
+				[name, subcommand]
+					if name.as_slice() == b"direnv" && subcommand.as_slice() == b"dotenv-snapshot" =>
+				{
+					vp.source_snapshot.clone()
+				},
+				_ => None,
+			};
 			let call = ToolCall {
 				tool,
 				argv,
@@ -2311,6 +2364,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				extra_fds: extra_fds(vp),
 				env,
 				umask,
+				source_snapshot,
 			};
 			k.emit_op(cx, vp, op.node, EventData::Call { id, argv: &call.argv });
 			k.calls_out.push_back((id, call));
@@ -2331,6 +2385,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let extra = extra_fds(vp);
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
+			let jobs = job_pids(vp, &argv);
 			let inv = Invocation {
 				argv: &argv,
 				env: &env,
@@ -2340,6 +2395,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				tag,
 				vpid: vp.vpid,
 				umask,
+				jobs: &jobs,
 			};
 			match cx.host.start(&native, inv) {
 				Ok(task) => {
@@ -2464,7 +2520,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				umask,
 				sigmask_ign,
 				rlimits: &vp.rlimits,
-				lineage: vp.lineage,
+				lineage: *vp.lineage,
 				redirs,
 				ctty: vp
 					.zsh
@@ -2592,7 +2648,8 @@ fn spawned_external(
 		Err(err)
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
 				&& !interp
-				&& (is_enoexec(&err) || err.kind() == std::io::ErrorKind::NotFound)
+				&& (is_enoexec(&err, k.engine.config().platform)
+					|| err.kind() == std::io::ErrorKind::NotFound)
 				&& err.raw_os_error().is_some() =>
 		{
 			// zsh `zexecve` looks at the file (`#!` line): retried as
@@ -2600,7 +2657,7 @@ fn spawned_external(
 			let code = err.raw_os_error().unwrap_or_default();
 			st(vp).target = Some(Target::Refused { path, code });
 		},
-		Err(err) if is_enoexec(&err) && !interp => {
+		Err(err) if is_enoexec(&err, k.engine.config().platform) && !interp => {
 			// Retried as `Target::Script` (stage stays `Dispatch`).
 			st(vp).target = Some(Target::Script(path));
 		},
@@ -2611,7 +2668,9 @@ fn spawned_external(
 			let msg = format!("{}: {name}", super::redir::zsh_errno(&err)).into();
 			k.diag(cx, vp, line, Diag::Usage { msg });
 			let s = st(vp);
-			s.status = if err.kind() == std::io::ErrorKind::PermissionDenied || is_enoexec(&err) {
+			s.status = if err.kind() == std::io::ErrorKind::PermissionDenied
+				|| is_enoexec(&err, k.engine.config().platform)
+			{
 				126
 			} else {
 				127
@@ -3859,6 +3918,11 @@ pub fn call_record(
 	matches!(push_call(k, vp, cx, callee, call), Flow::Call)
 }
 
+/// Input parts one step of a builtin answers before it gives the turn
+/// back, so a read whose parts never wait (`read -n 1 x < /dev/zero`)
+/// still reaches the engine's safepoint.
+const INPUT_PARTS_PER_STEP: u32 = 16;
+
 /// Run a builtin, answering its probes; queue its output.
 fn run_builtin(
 	k: &mut Kernel,
@@ -3910,6 +3974,7 @@ fn run_builtin(
 	if id == IntrinsicId::Exec {
 		return exec_builtin(k, vp, cx, line);
 	}
+	let mut parts = 0;
 	loop {
 		let mut sc = exec::take_scratch(vp);
 		// A substitution the builtin started is done: its output joins the
@@ -3947,6 +4012,13 @@ fn run_builtin(
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
+				}
+				if let Probe::Input { fd, .. } = p {
+					parts += 1;
+					if parts == INPUT_PARTS_PER_STEP {
+						k.waker.wake_by_ref();
+						return Some(Flow::Block(WaitKey::Read { fd }));
+					}
 				}
 			},
 			Err(Need::Store(err)) => {
@@ -4249,13 +4321,15 @@ fn bang_dispatch(k: &mut Kernel, vpid: crate::bash::ids::Vpid, target: &Target, 
 	let Some(bang) = k.bangs.iter_mut().find(|b| b.vproc == vpid) else {
 		return;
 	};
-	match (target, bang.stage) {
+	let stage = bang.stage;
+	match target {
 		// A refused spawn is retried (`Refused`, `Script`): that decides.
-		(Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. }, _)
-		| (Target::External(_) | Target::Interp(_), BangStage::Lone) => {},
-		(Target::External(_) | Target::Interp(_), _) if exec => {},
-		(Target::Function(_), BangStage::Lone | BangStage::Exec) => bang.stage = BangStage::Exec,
-		(Target::Tool(_), BangStage::Lone) if !exec => bang.stage = BangStage::Callout,
+		Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. } => {},
+		Target::External(_) | Target::Interp(_) if exec || stage.is_lone() => {},
+		Target::Function(_) if stage.is_lone() || stage == BangStage::Exec => {
+			bang.stage = BangStage::Exec;
+		},
+		Target::Tool(_) if !exec && stage.is_lone() => bang.stage = BangStage::Callout,
 		_ => k.settle_bang(vpid, None),
 	}
 }
@@ -4531,6 +4605,14 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					Poll::Pending => return Some(Flow::Block(WaitKey::Ext { pid })),
 				}
 			};
+			// Reaped now, before the drop below: what `time` reports.
+			let usage = match &mut scratch(vp).live {
+				Live::Ext(child) if exit.is_some() => child.usage(),
+				_ => None,
+			};
+			if let Some(usage) = usage {
+				vp.count_usage(&usage);
+			}
 			let killed = match exit {
 				Some(ExitStatus::Signaled(sig)) => Some(sig),
 				_ => None,
@@ -4808,11 +4890,35 @@ fn lost(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32, what
 	137
 }
 
+/// Maximum prefix bytes read when inspecting `#!` interpreters or binary
+/// headers on failed/non-native execution.
+pub(super) const EXEC_HEADER_PROBE_BYTES: usize = 1024;
+
 /// The OS refused to execute a file without `#!` (`ENOEXEC`; Windows
 /// `ERROR_BAD_EXE_FORMAT`).
-fn is_enoexec(err: &std::io::Error) -> bool {
-	let code = if cfg!(windows) { 193 } else { 8 };
+fn is_enoexec(err: &std::io::Error, platform: crate::bash::ids::Platform) -> bool {
+	let code = if platform == crate::bash::ids::Platform::Windows {
+		193
+	} else {
+		8
+	};
 	err.raw_os_error() == Some(code)
+}
+
+/// Whether `err` is an OS out-of-memory or commit-limit spawn refusal.
+///
+/// Rust maps Unix `ENOMEM` to [`std::io::ErrorKind::OutOfMemory`], while
+/// Windows `CreateProcessW` surfaces `ERROR_NOT_ENOUGH_MEMORY` (8),
+/// `ERROR_OUTOFMEMORY` (14) and `ERROR_COMMITMENT_LIMIT` (1455) as
+/// uncategorized raw OS errors.
+fn is_spawn_oom(err: &std::io::Error, platform: crate::bash::ids::Platform) -> bool {
+	if matches!(err.kind(), std::io::ErrorKind::OutOfMemory) {
+		return true;
+	}
+	matches!(
+		(platform, err.raw_os_error()),
+		(crate::bash::ids::Platform::Windows, Some(8 | 14 | 1455))
+	)
 }
 
 /// bash `check_binary_file`: a NUL before the first newline in the first
@@ -4836,16 +4942,10 @@ fn run_script_file(
 	line: u32,
 	path: BString,
 ) -> Option<Flow> {
-	let probe_req = Probe::Read { path: path.clone() };
-	let mut sc = exec::take_scratch(vp);
-	let answer = match probe::cached(&sc, &probe_req) {
-		Some(r) => Ok(r.clone()),
-		None => probe::perform(k, cx, vp, &mut sc, &probe_req),
-	};
-	vp.frames.last_mut().expect("frame").scratch = Some(sc);
-	let text = match answer {
+	let head_req = Probe::ReadHead { path: path.clone(), max: EXEC_HEADER_PROBE_BYTES };
+	let head = match command_probe(k, cx, vp, &head_req) {
 		Err(key) => return Some(Flow::Block(key)),
-		Ok(ProbeResult::Bytes(Ok(text))) => text,
+		Ok(ProbeResult::Bytes(Ok(head))) => head,
 		Ok(ProbeResult::Bytes(Err(msg))) => {
 			let name = st(vp).argv[0].clone();
 			k.diag(cx, vp, line, Diag::Usage { msg: format!("{name}: {msg}").into() });
@@ -4857,7 +4957,7 @@ fn run_script_file(
 		},
 		Ok(_) => BString::default(),
 	};
-	if looks_binary(&text) {
+	if looks_binary(&head) {
 		let name = st(vp).argv[0].clone();
 		k.diag(cx, vp, line, Diag::BinaryFile { name });
 		let s = st(vp);
@@ -4866,6 +4966,24 @@ fn run_script_file(
 		exec_failed(k, cx, vp);
 		return None;
 	}
+	let text = if head.len() < EXEC_HEADER_PROBE_BYTES || probe::dev_fd(&path).is_some() {
+		head
+	} else {
+		match command_probe(k, cx, vp, &Probe::Read { path: path.clone() }) {
+			Err(key) => return Some(Flow::Block(key)),
+			Ok(ProbeResult::Bytes(Ok(text))) => text,
+			Ok(ProbeResult::Bytes(Err(msg))) => {
+				let name = st(vp).argv[0].clone();
+				k.diag(cx, vp, line, Diag::Usage { msg: format!("{name}: {msg}").into() });
+				let s = st(vp);
+				s.status = 126;
+				s.stage = Stage::Finish;
+				exec_failed(k, cx, vp);
+				return None;
+			},
+			Ok(_) => BString::default(),
+		}
+	};
 	// The environment the program would have been given (`exec -c`: none).
 	let env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
 		EnvView::new(Vec::new())
@@ -4983,7 +5101,7 @@ fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 	text.push(b'\n');
 	let child = vp.child_text(k, cx.store, &text, line, vp.fds.clone());
 	let vpid = child.vpid;
-	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	k.spawned.push(Box::new(child));
 	let s = st(vp);
 	s.wait_for = vec![vpid];
@@ -5061,11 +5179,13 @@ fn refused(
 				Ok(_) => false,
 			};
 		if !executable
-			|| matches!(err.kind(), ErrorKind::ArgumentListTooLong | ErrorKind::OutOfMemory)
+			|| matches!(err.kind(), ErrorKind::ArgumentListTooLong)
+			|| is_spawn_oom(&err, k.engine.config().platform)
 		{
 			Diag::Refused { name, err }
 		} else {
-			let text = match command_probe(k, cx, vp, &Probe::Read { path: path.clone() }) {
+			let head_req = Probe::ReadHead { path: path.clone(), max: EXEC_HEADER_PROBE_BYTES };
+			let text = match command_probe(k, cx, vp, &head_req) {
 				Err(key) => return Some(Flow::Block(key)),
 				Ok(ProbeResult::Bytes(Ok(text))) => text,
 				Ok(_) => BString::default(),
@@ -5106,7 +5226,7 @@ fn zsh_refused(
 	code: i32,
 ) -> Option<Flow> {
 	let err = std::io::Error::from_raw_os_error(code);
-	let enoexec = is_enoexec(&err);
+	let enoexec = is_enoexec(&err, k.engine.config().platform);
 	let status = if enoexec { 126 } else { 127 };
 	let name = st(vp).argv[0].clone();
 	let pth = if names_path(k, &name) {
@@ -5114,7 +5234,8 @@ fn zsh_refused(
 	} else {
 		path.clone()
 	};
-	let text = match command_probe(k, cx, vp, &Probe::Read { path: path.clone() }) {
+	let head_req = Probe::ReadHead { path: path.clone(), max: EXEC_HEADER_PROBE_BYTES };
+	let text = match command_probe(k, cx, vp, &head_req) {
 		Err(key) => return Some(Flow::Block(key)),
 		Ok(ProbeResult::Bytes(Ok(text))) => text,
 		Ok(_) => BString::default(),
@@ -5219,8 +5340,9 @@ fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {
 
 /// The environment of a command: exported variables as the vproc sees them
 /// (prefix assignments are in its innermost scope), plus exported
-/// functions as `BASH_FUNC_name%%`. Built per external (and nested shell
-/// or tool call): only the exported entries are read and copied.
+/// functions as `BASH_FUNC_name%%` and `BASH_FUNC_name()` spellings.
+/// Built per external (and nested shell or tool call): only the
+/// exported entries are read and copied.
 fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreError> {
 	let mut pairs: Vec<(BString, BString)> = Vec::new();
 	state::exported(&k.root, cx.store, vp, &mut pairs)?;
@@ -5238,18 +5360,22 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 	}
 	let vars = pairs.len();
 	state::exported_funcs(cx.store, vp, &mut pairs)?;
-	for (name, source) in &mut pairs[vars..] {
+	let funcs = pairs.split_off(vars);
+	for (name, source) in funcs {
 		let body = source
 			.strip_prefix(name.as_slice())
 			.and_then(|s| s.strip_prefix(b" () \n"))
 			.unwrap_or(source.as_slice());
 		let mut value = BString::from("() ");
 		value.extend_from_slice(body);
-		let mut key = BString::from("BASH_FUNC_");
-		key.extend_from_slice(name.as_slice());
-		key.extend_from_slice(b"%%");
-		*name = key;
-		*source = value;
+		let mut prefix = BString::from("BASH_FUNC_");
+		prefix.extend_from_slice(name.as_slice());
+		// Readers differ in which spelling they import, so emit both.
+		for suffix in [b"%%".as_slice(), b"()".as_slice()] {
+			let mut key = prefix.clone();
+			key.extend_from_slice(suffix);
+			pairs.push((key, value.clone()));
+		}
 	}
 	// Prefix assignments of the current command shadow everything else.
 	if let Some(e) = vp

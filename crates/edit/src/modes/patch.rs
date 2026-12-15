@@ -19,12 +19,12 @@ use crate::{
 		SequenceSearchResult, find_closest_sequence_match, find_context_line, find_match,
 		seek_sequence,
 	},
-	notebook::is_notebook_path,
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
 	text::{
 		adjust_indentation, convert_leading_tabs_to_spaces, count_leading_whitespace,
-		get_leading_whitespace, js_trim, js_trim_end, normalize_for_fuzzy, normalize_unicode,
+		get_leading_whitespace, js_trim, js_trim_end, normalize_for_fuzzy, normalize_to_lf,
+		normalize_unicode,
 	},
 };
 
@@ -1457,10 +1457,10 @@ fn validate_rename(
 		return Ok(None);
 	};
 	let destination = files.resolve(rename, false)?;
-	if destination.absolute == source.absolute {
+	if destination.location == source.location {
 		return Err(EditError::apply("rename path is the same as source path"));
 	}
-	if files.exists(&destination.absolute) {
+	if files.exists(&destination.location) {
 		return Err(EditError::apply(format!(
 			"Cannot rename {} to {rename}: destination already exists.",
 			input.path
@@ -1506,7 +1506,7 @@ fn stage_from_parts(
 		Some(text) => Some(read.as_ref().unwrap().persist(text)?),
 		None => None,
 	};
-	let mut staged = StagedFile::new(resolved.display.clone(), resolved.absolute, op);
+	let mut staged = StagedFile::new(resolved.display.clone(), resolved.location, op);
 	staged.move_to = move_to;
 	staged.existed = read.is_some();
 	staged.before_raw = read.as_ref().map(|value| value.raw.clone());
@@ -1712,7 +1712,7 @@ fn preview_entry(
 				}
 			},
 			_ => {
-				if is_notebook_path(&entry.resolved.absolute) {
+				if entry.resolved.location.is_notebook() {
 					persist_new(&entry.resolved, text)?;
 				}
 			},
@@ -1842,10 +1842,10 @@ impl ModeEngine for PatchEngine {
 			let input = entry_input(path, entry, self.first_match)?;
 			if let Some(rename) = input.rename {
 				let destination = files.resolve(rename, false)?;
-				if destination.absolute == initial_resolved.absolute {
+				if destination.location == initial_resolved.location {
 					return Err(EditError::apply("rename path is the same as source path"));
 				}
-				if files.exists(&destination.absolute) {
+				if files.exists(&destination.location) {
 					return Err(EditError::apply(format!(
 						"Cannot rename {path} to {rename}: destination already exists."
 					)));
@@ -1951,10 +1951,13 @@ impl ModeEngine for PatchEngine {
 		for entry in &args.edits {
 			if let Some(diff) = &entry.diff {
 				// Create bodies may omit `+` prefixes; their digest is then the
-				// whole text.
+				// whole text. The digest describes the lines the file will hold,
+				// so it reads the same LF-normalized text the engines apply.
+				let normalized = normalize_to_lf(diff);
+				let diff = normalized.as_ref();
 				let added = super::added_lines(diff.split('\n')).unwrap_or_else(|| {
 					if entry.op.as_deref() == Some("create") {
-						diff.clone()
+						diff.to_owned()
 					} else {
 						String::new()
 					}

@@ -16,7 +16,7 @@ import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	COPILOT_API_HEADERS,
 	COPILOT_CHAT_INTEGRATION_ID,
-	discoverGitHubCopilotApiEndpoint,
+	discoverGitHubCopilotAccount,
 	getGitHubCopilotBaseUrl,
 	isPublicGitHubHost,
 	normalizeCopilotIntegrationId,
@@ -29,6 +29,7 @@ import {
 } from "../../providers/github-copilot-headers";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
+import { fetchOkJson } from "../../utils/fetch-json";
 import type { OAuthController, OAuthCredentials, OAuthPrompt } from "./types";
 
 const OPENCODE_CLIENT_ID = "Ov23li8tweQw6odWQebz";
@@ -93,29 +94,16 @@ function getUrls(domain: string): {
 	};
 }
 
-async function fetchJson(url: string, init: RequestInit, fetchImpl: FetchImpl): Promise<unknown> {
-	const response = await fetchImpl(url, init);
-	if (!response.ok) {
-		const text = await response.text();
-		throw new AIError.ProviderHttpError(`${response.status} ${response.statusText}: ${text}`, response.status);
-	}
-	return response.json();
-}
-
 async function startDeviceFlow(domain: string, fetchImpl: FetchImpl): Promise<DeviceCodeResponse> {
 	const urls = getUrls(domain);
-	const data = await fetchJson(
-		urls.deviceCodeUrl,
-		{
-			method: "POST",
-			headers: OAUTH_HEADERS,
-			body: new URLSearchParams({
-				client_id: resolveOAuthClientId(domain),
-				scope: OAUTH_SCOPE,
-			}),
-		},
-		fetchImpl,
-	);
+	const data = await fetchOkJson(fetchImpl, urls.deviceCodeUrl, {
+		method: "POST",
+		headers: OAUTH_HEADERS,
+		body: new URLSearchParams({
+			client_id: resolveOAuthClientId(domain),
+			scope: OAUTH_SCOPE,
+		}),
+	});
 
 	if (!data || typeof data !== "object") {
 		throw new AIError.OAuthError("Invalid device code response", { kind: "validation", provider: "github-copilot" });
@@ -178,19 +166,15 @@ async function pollForGitHubAccessToken(
 			throw new AIError.LoginCancelledError();
 		}
 
-		const raw = await fetchJson(
-			urls.accessTokenUrl,
-			{
-				method: "POST",
-				headers: OAUTH_HEADERS,
-				body: new URLSearchParams({
-					client_id: resolveOAuthClientId(domain),
-					device_code: deviceCode,
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-				}),
-			},
-			fetchImpl,
-		);
+		const raw = await fetchOkJson(fetchImpl, urls.accessTokenUrl, {
+			method: "POST",
+			headers: OAUTH_HEADERS,
+			body: new URLSearchParams({
+				client_id: resolveOAuthClientId(domain),
+				device_code: deviceCode,
+				grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			}),
+		});
 
 		if (raw && typeof raw === "object" && typeof (raw as DeviceTokenSuccessResponse).access_token === "string") {
 			return (raw as DeviceTokenSuccessResponse).access_token;
@@ -371,7 +355,8 @@ export async function loginGitHubCopilot(options: GitHubCopilotLoginOptions): Pr
 		options.pollIntervalScaleMs,
 	);
 
-	const apiEndpoint = await discoverGitHubCopilotApiEndpoint(githubAccessToken, fetchImpl);
+	const account = await discoverGitHubCopilotAccount(githubAccessToken, fetchImpl);
+	const apiEndpoint = account.apiEndpoint;
 
 	// Keep storing the GitHub token directly so credentials minted by the
 	// Copilot CLI OAuth app remain valid alongside new OpenCode app logins.
@@ -381,6 +366,7 @@ export async function loginGitHubCopilot(options: GitHubCopilotLoginOptions): Pr
 		expires: FAR_FUTURE_MS,
 		enterpriseUrl: enterpriseDomain ?? undefined,
 		apiEndpoint,
+		...(account.tokenBasedBilling === undefined ? {} : { tokenBasedBilling: account.tokenBasedBilling }),
 	};
 
 	// Enable all models after successful login

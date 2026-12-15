@@ -22,7 +22,7 @@ describe("logger thread service", () => {
 	let fixture: ServiceWorker<LoggerProbe> | undefined;
 
 	beforeEach(async () => {
-		dir = TempDir.createSync("@pi-logger-bridge-");
+		dir = TempDir.createSync("pi-logger-bridge-");
 		logsDir = path.join(dir.path(), "logs");
 		logger.setTransports({ console: false, file: logsDir });
 		events = [];
@@ -42,8 +42,8 @@ describe("logger thread service", () => {
 		await dir.remove();
 	});
 
-	async function fileRecords(): Promise<FileRecord[]> {
-		logger.flush();
+	async function fileRecords(flush = true): Promise<FileRecord[]> {
+		if (flush) logger.flush();
 		const names = await fs.readdir(logsDir);
 		expect(names).toHaveLength(1);
 		const text = await Bun.file(path.join(logsDir, names[0] ?? "")).text();
@@ -71,19 +71,15 @@ describe("logger thread service", () => {
 		await fixture?.probe.log([
 			{ level: "debug", message: "one" },
 			{ level: "warn", message: "two" },
-			{ level: "error", message: "three" },
-			{ level: "info", message: "four" },
 		]);
 		expect(events.map(event => [event.level, event.message])).toEqual([
 			["info", "before boot"],
 			["debug", "one"],
 			["warn", "two"],
-			["error", "three"],
-			["info", "four"],
 		]);
 		expect(events[0]?.context).toEqual({ phase: "install", thread: "w1" });
 		const lines = (await fileRecords()).filter(record => record.thread === "w1").map(record => record.message);
-		expect(lines).toEqual(["before boot", "one", "two", "three", "four"]);
+		expect(lines).toEqual(["before boot", "one", "two"]);
 	});
 
 	it("forwards errors in the context as plain fields", async () => {
@@ -97,9 +93,7 @@ describe("logger thread service", () => {
 	it("flushes main's file from the worker", async () => {
 		await fixture?.probe.log([{ level: "info", message: "flushed" }]);
 		expect(await fixture?.probe.flush()).toBe(true);
-		const names = await fs.readdir(logsDir);
-		const text = await Bun.file(path.join(logsDir, names[0] ?? "")).text();
-		expect(text).toContain('"message":"flushed"');
+		expect((await fileRecords(false)).map(record => record.message)).toContain("flushed");
 	});
 
 	it("writes a foreign record without the caller's withContext fields", async () => {

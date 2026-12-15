@@ -6,6 +6,8 @@ import {
 	type FetchInput,
 } from "../src/blob-broker/uploader-runtime";
 import { createImageHostUploader } from "../src/blob-broker/uploaders-image-hosts";
+import { formBody, requiredUploader } from "./helpers/ucodingagen8";
+import { createHmac } from "node:crypto";
 
 const IMGUR_UPLOAD_URL = "https://api.imgur.com/3/upload";
 const IMAGESHACK_UPLOAD_URL = "https://api.imageshack.com/v2/images";
@@ -22,11 +24,6 @@ const UPLOAD_REQUEST: BlobUploadRequest = {
 
 function inputUrl(input: FetchInput): string {
 	return input instanceof Request ? input.url : String(input);
-}
-
-function formDataBody(init: RequestInit | undefined): FormData {
-	expect(init?.body).toBeInstanceOf(FormData);
-	return init?.body as FormData;
 }
 
 function stringFields(form: FormData): Record<string, string> {
@@ -50,13 +47,13 @@ function oauthEncode(value: string): string {
 	);
 }
 
-async function expectedOAuthSignature(
+function expectedOAuthSignature(
 	method: "GET" | "POST",
 	url: string,
 	parameters: Readonly<Record<string, string>>,
 	consumerSecret: string,
 	tokenSecret: string,
-): Promise<string> {
+): string {
 	const normalized = Object.entries(parameters)
 		.map(([key, value]) => [oauthEncode(key), oauthEncode(value)] as const)
 		.sort(([leftKey, leftValue], [rightKey, rightValue]) => {
@@ -71,10 +68,9 @@ async function expectedOAuthSignature(
 	const parsedUrl = new URL(url);
 	const baseUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
 	const signatureBase = `${method}&${oauthEncode(baseUrl)}&${oauthEncode(normalized)}`;
-	const keyBytes = new TextEncoder().encode(`${oauthEncode(consumerSecret)}&${oauthEncode(tokenSecret)}`);
-	const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
-	const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signatureBase));
-	return Buffer.from(signature).toString("base64");
+	return createHmac("sha1", `${oauthEncode(consumerSecret)}&${oauthEncode(tokenSecret)}`)
+		.update(signatureBase)
+		.digest("base64");
 }
 
 function config(
@@ -111,15 +107,13 @@ describe("built-in image host uploaders", () => {
 					expect(inputUrl(input)).toBe(IMGUR_UPLOAD_URL);
 					expect(init?.method).toBe("POST");
 					expect(init?.headers).toEqual({ Authorization: scenario.authorization });
-					const form = formDataBody(init);
+					const form = formBody(init);
 					expect(stringFields(form)).toEqual({ album: "album-42" });
 					expectUploadedFile(form, "image");
 					return Response.json({ success: true, data: scenario.response });
 				}),
 			);
-
-			expect(uploader).not.toBeNull();
-			const publication = await uploader!.upload(UPLOAD_REQUEST);
+			const publication = await requiredUploader(uploader).upload(UPLOAD_REQUEST);
 
 			expect(calls).toBe(1);
 			expect(publication).toEqual({
@@ -142,7 +136,7 @@ describe("built-in image host uploaders", () => {
 			config({ apiKey: "imageshack-key", authToken: "imageshack-token" }, { public: true }, async (input, init) => {
 				expect(inputUrl(input)).toBe(IMAGESHACK_UPLOAD_URL);
 				expect(init?.method).toBe("POST");
-				const form = formDataBody(init);
+				const form = formBody(init);
 				expect(stringFields(form)).toEqual({
 					api_key: "imageshack-key",
 					auth_token: "imageshack-token",
@@ -155,9 +149,7 @@ describe("built-in image host uploaders", () => {
 				});
 			}),
 		);
-
-		expect(uploader).not.toBeNull();
-		expect(await uploader!.upload(UPLOAD_REQUEST)).toEqual({
+		expect(await requiredUploader(uploader).upload(UPLOAD_REQUEST)).toEqual({
 			url: "https://imagizer.imageshack.com/a/img924/v2/proof.png",
 			destination: "imageshack",
 			bytes: UPLOAD_REQUEST.bytes.byteLength,
@@ -172,7 +164,7 @@ describe("built-in image host uploaders", () => {
 			config({ apiKey: "chevereto-key" }, { endpoint }, async (input, init) => {
 				expect(inputUrl(input)).toBe(endpoint);
 				expect(init?.method).toBe("POST");
-				const form = formDataBody(init);
+				const form = formBody(init);
 				expect(stringFields(form)).toEqual({ key: "chevereto-key", format: "json" });
 				expectUploadedFile(form, "source");
 				return Response.json({
@@ -184,9 +176,7 @@ describe("built-in image host uploaders", () => {
 				});
 			}),
 		);
-
-		expect(uploader).not.toBeNull();
-		expect(await uploader!.upload(UPLOAD_REQUEST)).toEqual({
+		expect(await requiredUploader(uploader).upload(UPLOAD_REQUEST)).toEqual({
 			url: "https://cdn.example.test/images/proof.png",
 			destination: "chevereto",
 			bytes: UPLOAD_REQUEST.bytes.byteLength,
@@ -200,7 +190,7 @@ describe("built-in image host uploaders", () => {
 			config({ userKey: "vgy-user-key" }, {}, async (input, init) => {
 				expect(inputUrl(input)).toBe(VGYME_UPLOAD_URL);
 				expect(init?.method).toBe("POST");
-				const form = formDataBody(init);
+				const form = formBody(init);
 				expect(stringFields(form)).toEqual({ userkey: "vgy-user-key" });
 				expectUploadedFile(form, "file");
 				return Response.json({
@@ -211,9 +201,7 @@ describe("built-in image host uploaders", () => {
 				});
 			}),
 		);
-
-		expect(uploader).not.toBeNull();
-		expect(await uploader!.upload(UPLOAD_REQUEST)).toEqual({
+		expect(await requiredUploader(uploader).upload(UPLOAD_REQUEST)).toEqual({
 			url: "https://i.vgy.me/proof.png",
 			destination: "vgyme",
 			bytes: UPLOAD_REQUEST.bytes.byteLength,
@@ -237,7 +225,7 @@ describe("built-in image host uploaders", () => {
 				if (call === 1) {
 					expect(inputUrl(input)).toBe(FLICKR_UPLOAD_URL);
 					expect(init?.method).toBe("POST");
-					const form = formDataBody(init);
+					const form = formBody(init);
 					expectUploadedFile(form, "photo");
 					const fields = stringFields(form);
 					expect(fields).toMatchObject({
@@ -254,7 +242,7 @@ describe("built-in image host uploaders", () => {
 					const signature = fields.oauth_signature;
 					delete fields.oauth_signature;
 					expect(signature).toBe(
-						await expectedOAuthSignature(
+						expectedOAuthSignature(
 							"POST",
 							FLICKR_UPLOAD_URL,
 							fields,
@@ -282,7 +270,7 @@ describe("built-in image host uploaders", () => {
 				const signature = fields.oauth_signature;
 				delete fields.oauth_signature;
 				expect(signature).toBe(
-					await expectedOAuthSignature(
+					expectedOAuthSignature(
 						"GET",
 						FLICKR_REST_URL,
 						fields,
@@ -302,9 +290,7 @@ describe("built-in image host uploaders", () => {
 				});
 			}),
 		);
-
-		expect(uploader).not.toBeNull();
-		expect(await uploader!.upload(UPLOAD_REQUEST)).toEqual({
+		expect(await requiredUploader(uploader).upload(UPLOAD_REQUEST)).toEqual({
 			url: "https://live.staticflickr.com/photo_original.png",
 			destination: "flickr",
 			bytes: UPLOAD_REQUEST.bytes.byteLength,
@@ -345,11 +331,9 @@ describe("built-in image host uploaders", () => {
 				async () => new Response("provider diagnostic body", { status: 401, statusText: "Unauthorized" }),
 			),
 		);
-
-		expect(uploader).not.toBeNull();
 		let error: unknown;
 		try {
-			await uploader!.upload(UPLOAD_REQUEST);
+			await requiredUploader(uploader).upload(UPLOAD_REQUEST);
 		} catch (caught) {
 			error = caught;
 		}

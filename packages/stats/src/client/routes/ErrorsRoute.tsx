@@ -3,14 +3,7 @@ import { useMemo, useState } from "react";
 import { getRecentErrors } from "../api";
 import { BarList } from "../charts";
 import { modelKey } from "../data/colors";
-import {
-	formatCompact,
-	formatFolder,
-	formatInteger,
-	formatMessageCost,
-	formatRelativeTime,
-	formatTimestamp,
-} from "../data/formatters";
+import { formatCompact, formatFolder, formatInteger, formatRelativeTime, formatTimestamp } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
 import { type ErrorGroupView, errorSignature, groupErrorsBySignature } from "../data/view-models";
@@ -30,6 +23,7 @@ import {
 	Table,
 	TableSkeleton,
 } from "../ui";
+import { REQUEST_COST_COLUMN, RequestTable } from "../ui/RequestTable";
 import "./errors.css";
 
 export interface ErrorsRouteProps {
@@ -275,15 +269,12 @@ export function ErrorsRoute({ active, range, onRequestClick }: ErrorsRouteProps)
 					empty={<EmptyState title={`No failures in ${meta.windowLabel}`} />}
 				>
 					{() => (
-						<Table
+						<RequestTable
 							rows={filtered}
-							rowKey={row => row.id ?? `${row.sessionFile}:${row.entryId}`}
-							onRowClick={row => row.id !== undefined && onRequestClick(row.id)}
 							columns={FAILURE_COLUMNS}
-							initialSort={{ key: "time", dir: "desc" }}
 							limit={50}
-							dense
 							empty={<EmptyState title="No failures match" hint="Clear the search or the selected filters." />}
+							onRequestClick={onRequestClick}
 						/>
 					)}
 				</QueryView>
@@ -412,12 +403,5 @@ const FAILURE_COLUMNS: readonly Column<MessageStats>[] = [
 		sort: row => row.usage.totalTokens,
 		render: row => <span className="num">{formatInteger(row.usage.totalTokens)}</span>,
 	},
-	{
-		key: "cost",
-		header: "Cost",
-		title: "API-equivalent estimate",
-		align: "right",
-		sort: row => row.usage.cost.total,
-		render: row => <span className="num">{formatMessageCost(row, 4)}</span>,
-	},
+	REQUEST_COST_COLUMN,
 ];

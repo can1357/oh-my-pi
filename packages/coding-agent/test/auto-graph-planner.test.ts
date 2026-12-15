@@ -8,9 +8,9 @@ import {
 	readingQuestions,
 } from "@oh-my-pi/pi-coding-agent/auto-graph/planner";
 import type { ChainJudge, JudgeKind } from "@oh-my-pi/pi-coding-agent/judgment";
-import { planChart } from "@oh-my-pi/pi-tui/charts/chart-plan";
-import { analyzeTable } from "@oh-my-pi/pi-tui/charts/table-data";
-import type { TableChartRequest } from "@oh-my-pi/pi-tui/chat/table-chart";
+import { buildChart, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
+import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
+import type { TableChartRequest } from "@oh-my-pi/pi-coding-agent/session/transcript/table-chart";
 
 /** A smart-mode request for a table given as rows of cells, header first. */
 function request(rows: string[][]): TableChartRequest {
@@ -22,13 +22,129 @@ function request(rows: string[][]): TableChartRequest {
 	return { markdown, table, guess };
 }
 
+describe("local guess", () => {
+	it("compares two rows named as conditions, not two rows whose prose mentions one", () => {
+		const conditions = analyzeTable(
+			["Mode", "Peak RSS"],
+			[
+				["Collect (old)", "4.5 GiB"],
+				["Stream (new)", "105 MiB"],
+			],
+		);
+		expect(planChart(conditions)?.kind).toBe("stat");
+		const commits = analyzeTable(
+			["Commit", "Subject", "Files"],
+			[
+				["`eb4d58dabc`", "fix(browser-relay): stopped repeating a running step in the working row", "3"],
+				["`b732a6617d`", "feat(browser-relay): added previous chats and new chat tab handover", "16"],
+			],
+		);
+		expect(planChart(commits)).toBeUndefined();
+	});
+
+	it("does not turn a commit subject ending in ‘default’ into a baseline", () => {
+		const commits = analyzeTable(
+			["Commit", "Subject", "Files"],
+			[
+				["9884a76", "`fix: rejected uncommitted edits`", "8"],
+				["95d1c50", "`feat: served files live by default`", "20"],
+			],
+		);
+		expect(planChart(commits)).toBeUndefined();
+	});
+
+	it("preserves two complete before/after metrics as stat tiles", () => {
+		const table = analyzeTable(
+			["Metric", "Before", "After"],
+			[
+				["Wall time", "12 s", "5 s"],
+				["Peak memory", "3 GiB", "1 GiB"],
+			],
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("stat");
+		expect(plan && buildChart(table, plan)?.series.map(series => series.name)).toEqual(["Wall time", "Peak memory"]);
+	});
+
+	it("does not sum a bound on one item into a whole", () => {
+		const table = analyzeTable(
+			["Item", "Disk space freed"],
+			[
+				["Cache", "≤35 GB"],
+				["Rust toolchains", "~10 GB"],
+				["Package cache", "10.7 GB"],
+				["Container images", "9.2 GB"],
+			],
+		);
+		expect(planChart(table)?.kind).toBe("bar");
+	});
+
+	it("omits a single series with only two plotted deltas", () => {
+		const deltas = analyzeTable(
+			["Arm", "Exploration tokens", "Steps"],
+			[
+				["Targeted folding", "−4%", "+11%"],
+				["Fold everything", "−8%", "+26%"],
+			],
+		);
+		expect(planChart(deltas)).toBeUndefined();
+	});
+
+	it("omits incomparable checks where the current results are prose", () => {
+		const checks = analyzeTable(
+			["Check", "Before", "Now"],
+			[
+				["Trivial invocation", "282 s", "Image already cached"],
+				["Start the full server", "326–381 s", "Waiting for a cold server"],
+			],
+		);
+		expect(planChart(checks)).toBeUndefined();
+	});
+
+	it("compares short before/after ranges with both bounds measured", () => {
+		const intervals = analyzeTable(
+			["Build", "First frame"],
+			[
+				["Original", "1.0–1.4 ms"],
+				["New", "2.3–3.5 ms"],
+			],
+		);
+		expect(planChart(intervals)?.kind).toBe("range");
+	});
+
+	it("preserves before/after factors for repeat measurements of the same quantity", () => {
+		const table = analyzeTable(
+			["Case", "Before", "Now"],
+			[
+				["Bulk replace", "5939 / 5172", "4190 / 2380"],
+				["Search and replace", "1883 / 767", "505 / 383"],
+				["Backreference", "106 / 17", "132 / 2"],
+			],
+		);
+		const spec = buildChart(table, { kind: "change", label: 0, series: [1, 2], transpose: false });
+		expect(spec?.series[0]?.points.map(point => point?.value)).toEqual([4190 / 5939, 505 / 1883, 132 / 106]);
+	});
+
+	it("omits a change chart if most rows have no comparable pair and only two changes can be plotted", () => {
+		const targets = analyzeTable(
+			["Target", "Before", "After"],
+			[
+				["Index memory", "228 MiB", "92 MiB"],
+				["CPU", "4 s", "Skipped; waiting for a cold server"],
+				["Latency", "8 ms", "3 ms"],
+				["Configuration", "Must be set by hand", "Bounded by default"],
+			],
+		);
+		expect(planChart(targets)).toBeUndefined();
+	});
+});
+
 function choice(label: string, odds: number, rest: Record<string, number> = {}): Answer {
 	return { type: "choice", choice: label, probabilities: { [label]: odds, ...rest }, confidence: odds };
 }
 
-function yes(odds: number): Answer {
-	return { type: "noul", noul: odds };
-}
+const yes = (noul: number): Answer => ({ type: "noul", noul });
+const has = (charts: string[], prefix: string) => charts.some(chart => chart.startsWith(prefix));
 
 /** What each candidate draws, as the judge reads it. */
 function drawn(req: TableChartRequest, answers: Record<string, Answer>): string[] {
@@ -50,16 +166,10 @@ const LANES = request([
 	["steps", "7", "6", "3/7", "0.42", "8.7 min", "$0.63", "5.7M"],
 	["jev", "3", "2", "1/3", "0.68", "8.8 min", "$0.82", "7.0M"],
 ]);
-/** The judge's reading of {@link LANES}: every column a result but the sample size and the p-value. */
-const LANE_RESULTS = {
-	c1: yes(0.1),
-	c2: yes(0.9),
-	c3: yes(0.8),
-	c4: yes(0.2),
-	c5: yes(0.9),
-	c6: yes(0.9),
-	c7: yes(0.9),
-};
+// Every column is a result except sample size and the p-value.
+const LANE_RESULTS = Object.fromEntries(
+	[0.1, 0.9, 0.8, 0.2, 0.9, 0.9, 0.9].map((score, i) => [`c${i + 1}`, yes(score)]),
+);
 
 /** Rows that are metrics of their own, compared across three builds. */
 const BUILDS = request([
@@ -86,16 +196,115 @@ describe("readingQuestions", () => {
 });
 
 describe("candidateCharts", () => {
-	it("leads with every result on its own scale and never divides unlike columns", () => {
+	it("offers the calendar when only one daily count is a result", () => {
+		const activity = request([
+			["Day", "Commits", "Sessions"],
+			...Array.from({ length: 63 }, (_, day) => [
+				new Date(Date.UTC(2026, 1, day + 1)).toISOString().slice(0, 10),
+				String(day % 13),
+				String(5 + (day % 7)),
+			]),
+		]);
+		expect(has(drawn(activity, {}), "Calendar heatmap:")).toBe(false);
+		expect(
+			has(drawn(activity, { c1: yes(0.9), c2: yes(0.1) }), 'Calendar heatmap: one cell per day for "Commits"'),
+		).toBe(true);
+	});
+
+	it("offers the flow network along with a chart of additional selected results", () => {
+		const moves = request([
+			["From", "To", "Requests", "Retries"],
+			["Gateway", "API", "135", "20"],
+			["Gateway", "Cache", "90", "4"],
+			["API", "Cache", "15", "2"],
+			["API", "Worker", "70", "10"],
+		]);
+		expect(moves.guess.kind).toBe("sankey");
+		const charts = drawn(moves, { c3: yes(0.9) });
+		expect(
+			charts.some(chart =>
+				chart.startsWith('Sankey chart: ribbons from "From" states to "To" states, each sized by "Requests"'),
+			),
+		).toBe(true);
+		expect(charts.some(chart => chart.startsWith('Bar chart: one bar per From for "Retries"'))).toBe(true);
+	});
+
+	it.each([
+		[
+			"disconnected routes",
+			["Transition", "Jobs", "Latency"],
+			[
+				["Queued → Running", "46", "50 ms"],
+				["Paused → Failed", "22", "35 ms"],
+				["Ready → Finished", "13", "21 ms"],
+			],
+		],
+		[
+			"code-like routes",
+			["Conversion", "Bytes"],
+			[
+				["UTF-16 → ASCII", "6 MB"],
+				["UTF-16 → UTF-8", "4 MB"],
+				["Latin → ASCII", "7 MB"],
+			],
+		],
+		[
+			"durations",
+			["Transition", "Latency"],
+			[
+				["Queued → Running", "46 ms"],
+				["Queued → Failed", "22 ms"],
+				["Running → Finished", "13 ms"],
+			],
+		],
+		[
+			"unitless scores",
+			["Transition", "Score"],
+			[
+				["Queued → Running", "46"],
+				["Queued → Failed", "22"],
+				["Running → Finished", "13"],
+			],
+		],
+	] satisfies [string, string[], string[][]][])("does not offer a Sankey for %s", (_reason, header, rows) => {
+		const table = request([header, ...rows]);
+		expect(table.guess.kind).not.toBe("sankey");
+		expect(has(drawn(table, {}), "Sankey chart:")).toBe(false);
+	});
+
+	it("does not offer a chart over only two populated cells of one result", () => {
+		const runs = request([
+			["Run", "Timeouts", "Duration"],
+			["Large", "105", "4 s"],
+			["Small", "17", "2 s"],
+			["Retry", "not tried", "9 s"],
+		]);
+		expect(has(drawn(runs, { c1: yes(0.9), c2: yes(0.1) }), 'Bar chart: one bar per Run for "Timeouts"')).toBe(false);
+	});
+
+	it("leads with a scorecard of the mixed-unit results and never divides unlike columns", () => {
 		// Median, Median tokens and the p-value share a unit (bare numbers) but not a quantity.
 		const charts = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.2) });
 		expect(charts[0]).toStartWith(
-			'Small multiples: one panel per column ("Median", "Runs with ≥10", "Median wall", "Median cost", "Median tokens")',
+			'Scorecard: one named row per Lane, with columns for "Median", "Runs with ≥10", "Median wall", "Median cost", "Median tokens".',
 		);
-		expect(charts.some(chart => chart.startsWith("Factors of change"))).toBe(false);
+		expect(has(charts, "Factors of change")).toBe(false);
 		// Only the judge reading them as one quantity under several conditions offers their factors.
 		const alike = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.9) });
 		expect(alike.some(chart => chart.startsWith("Factors of change") && chart.includes('than "Median"'))).toBe(true);
+	});
+
+	it("offers a scorecard of mixed-unit results even when an ordered table suggests a line", () => {
+		const days = request([
+			["Date", "Time", "Peak RSS"],
+			["2026-07-01", "40 ms", "22 MiB"],
+			["2026-07-02", "22 ms", "16 MiB"],
+			["2026-07-03", "62 ms", "18 MiB"],
+			["2026-07-04", "18 ms", "20 MiB"],
+		]);
+		const charts = drawn(days, { c1: yes(0.9), c2: yes(0.9) });
+		expect(charts[0]).toStartWith("Line chart");
+		expect(has(charts, 'Scorecard: one named row per Date, with columns for "Time", "Peak RSS".')).toBe(true);
 	});
 
 	it("offers no chart once the judge sees none helping", () => {
@@ -115,14 +324,20 @@ describe("candidateCharts", () => {
 		expect(candidateCharts(threads, { label: choice("Thread", 0.9) })).toEqual([]);
 	});
 
-	it("sets metric rows on no shared axis, and rows on one scale in no panel each", () => {
-		const metrics = drawn(BUILDS, { metrics: yes(0.95), k1: yes(0.9) });
-		expect(metrics.some(chart => chart.startsWith("Small multiples: one panel per row of the table"))).toBe(true);
-		expect(metrics.some(chart => chart.startsWith("Factors of change"))).toBe(true);
-		expect(metrics.some(chart => chart.startsWith("Grouped bars"))).toBe(false);
-		const items = drawn(BUILDS, { metrics: yes(0.1), k1: yes(0.9) });
-		expect(items.some(chart => chart.startsWith("Small multiples: one panel per row"))).toBe(false);
-		expect(items.some(chart => chart.startsWith("Grouped bars"))).toBe(true);
+	it.each([
+		[0.95, true],
+		[0.1, false],
+	] as const)("separates metric rows from shared-scale items (%s)", (score, metricRows) => {
+		const charts = drawn(BUILDS, { metrics: yes(score), k1: yes(0.9) });
+		expect(has(charts, "Small multiples: one panel per row")).toBe(metricRows);
+		expect(has(charts, "Grouped bars")).toBe(!metricRows);
+		if (metricRows) expect(has(charts, "Factors of change")).toBe(true);
+	});
+
+	it("gives no row a panel across columns the judge reads as different quantities", () => {
+		expect(has(drawn(BUILDS, { metrics: yes(0.95), k1: yes(0.1) }), "Small multiples: one panel per row")).toBe(
+			false,
+		);
 	});
 
 	it("pairs two same-unit columns only as one quantity under two conditions", () => {
@@ -133,8 +348,8 @@ describe("candidateCharts", () => {
 			["arrays", "153 ms", "2.8 s"],
 			["pipes", "7 ms", "1.15 s"],
 		]);
-		expect(drawn(shells, { k1: yes(0.9) }).some(chart => chart.startsWith("Dumbbell chart"))).toBe(true);
-		expect(drawn(shells, { k1: yes(0.2) }).some(chart => chart.startsWith("Dumbbell chart"))).toBe(false);
+		expect(has(drawn(shells, { k1: yes(0.9) }), "Dumbbell chart")).toBe(true);
+		expect(has(drawn(shells, { k1: yes(0.2) }), "Dumbbell chart")).toBe(false);
 	});
 
 	it("takes a measure's polarity from the judge only when it is sure, else from the unit", () => {
@@ -143,6 +358,86 @@ describe("candidateCharts", () => {
 		expect(unsure?.plan.polarity?.[latency]).toBe("lower");
 		const [sure] = candidateCharts(ARMS, { [`p${latency}`]: choice("higher", 0.9) });
 		expect(sure?.plan.polarity?.[latency]).toBe("higher");
+	});
+});
+
+describe("tradeoff candidates", () => {
+	it.each([
+		[
+			"a rounded share of one result",
+			["Mode", "Cost", "Success share"],
+			[
+				["Fast", "~$1.11", "11%"],
+				["Slow", "~$1.27", "13%"],
+				["Thorough", "~$1.40", "14%"],
+			],
+		],
+		[
+			"unrelated quantities",
+			["Type", "Disk usage", "Files"],
+			[
+				["Images", "59 GB", "207"],
+				["Executables", "19 GB", "143"],
+				["Dumps", "9 GB", "18"],
+			],
+		],
+		[
+			"parent and child rows",
+			["Path", "Time", "Throughput"],
+			[
+				["Local", "2 ms", "630 req/s"],
+				["↳ cold connection", "5 ms", "440 req/s"],
+				["Remote", "9 ms", "370 req/s"],
+			],
+		],
+		[
+			"indented child rows",
+			["Path", "Time", "Throughput"],
+			[
+				["Local", "2 ms", "630 req/s"],
+				["&nbsp;&nbsp;cold connection", "5 ms", "440 req/s"],
+				["Remote", "9 ms", "370 req/s"],
+			],
+		],
+	] satisfies [string, string[], string[][]][])(
+		"compares %s in separate columns, not on scatter axes",
+		(_reason, header, rows) => {
+			const table = request([header, ...rows]);
+			expect(table.guess.kind).toBe("scorecard");
+			expect(has(drawn(table, {}), "Scatter plot:")).toBe(false);
+		},
+	);
+
+	it("offers a real tradeoff between latency and throughput under separate loads", () => {
+		const scorer = request([
+			["Scorer", "Sequential p50", "Throughput at concurrency 16"],
+			["Native", "72.2 ms", "11.8 req/s"],
+			["Python", "99.5 ms", "8.2 req/s"],
+			["Optimized Python", "82.1 ms", "9.6 req/s"],
+		]);
+		expect(scorer.guess.kind).toBe("scatter");
+		expect(
+			has(drawn(scorer, {}), 'Scatter plot: one point per Scorer, placed by "Sequential p50" horizontally'),
+		).toBe(true);
+	});
+});
+
+describe("treemap candidates", () => {
+	it("offers the judge an area chart for a token spend breakdown, using the original amounts", () => {
+		const spend = request([
+			["Agent", "Tokens spent", "Share"],
+			["Explore", "31k", "31%"],
+			["Review", "20k", "20%"],
+			["Plan", "16k", "16%"],
+			["Code", "12k", "12%"],
+			["Docs", "10k", "10%"],
+			["Check", "7k", "7%"],
+			["Other", "4k", "4%"],
+		]);
+		const candidates = candidateCharts(spend, {});
+		expect(candidates[0]?.plan.kind).toBe("treemap");
+		const { chart } = chartQuestions(candidates);
+		expect(chart?.type === "choice" && chart.criteria.A).toContain('share of the total of "Tokens spent"');
 	});
 });
 
@@ -175,15 +470,15 @@ describe("chosenChart", () => {
 		expect(options).toEqual([..."ABCDEFGHIJ".slice(0, charts.length), "none"]);
 	});
 
-	it("keeps the first candidate unless another clearly leads it", () => {
-		expect(chosenChart(charts, { chart: choice("B", 0.41, { A: 0.4 }) })?.series).toEqual(charts[0]!.plan.series);
-		expect(chosenChart(charts, { chart: choice("B", 0.6, { A: 0.3 }) })?.series).toEqual(charts[1]!.plan.series);
-	});
-
-	it("draws no chart on none, unless the first round was sure one helps", () => {
-		const none = { chart: choice("none", 0.6, { A: 0.3 }) };
-		expect(chosenChart(charts, none)).toBeNull();
-		expect(chosenChart(charts, none, { worth: yes(0.5) })).toBeNull();
-		expect(chosenChart(charts, none, { worth: yes(0.8) })?.series).toEqual(charts[0]!.plan.series);
+	it.each([
+		["near tie", choice("B", 0.41, { A: 0.4 }), undefined, 0],
+		["clear leader", choice("B", 0.6, { A: 0.3 }), undefined, 1],
+		["reject", choice("none", 0.6, { A: 0.3 }), undefined, null],
+		["reject with earlier uncertainty", choice("none", 0.6, { A: 0.3 }), { worth: yes(0.5) }, null],
+		["reject despite earlier confidence", choice("none", 0.6, { A: 0.3 }), { worth: yes(0.8) }, 0],
+	] as const)("selects a chart only when warranted: %s", (_name, chart, reading, index) => {
+		const plan = chosenChart(charts, { chart }, reading);
+		if (index === null) expect(plan).toBeNull();
+		else expect(plan?.series).toEqual(charts[index].plan.series);
 	});
 });

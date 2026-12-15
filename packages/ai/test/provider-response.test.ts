@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl, Model, ProviderResponseMetadata } from "@oh-my-pi/pi-ai/types";
+import type { Model, ProviderResponseMetadata } from "@oh-my-pi/pi-ai/types";
 import { normalizeProviderResponse, notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { sseResponse, userContext } from "./helpers/uai9";
 
 describe("provider response metadata", () => {
 	it("normalizes response status, headers, and request id", () => {
@@ -54,59 +55,32 @@ describe("provider response metadata", () => {
 	});
 });
 
-function createSseResponse(events: unknown[], headers: Record<string, string> = {}): Response {
-	const payload = `${events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}`).join("\n\n")}\n\n`;
-	return new Response(payload, {
-		status: 200,
-		headers: { "content-type": "text/event-stream", ...headers },
-	});
-}
+it("invokes onResponse for the default openai-completions path through streamSimple", async () => {
+	const model: Model<"openai-completions"> = {
+		...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">),
+		api: "openai-completions",
+	};
 
-describe("streamSimple onResponse propagation", () => {
-	it("invokes onResponse for the default openai-completions path through streamSimple", async () => {
-		const model: Model<"openai-completions"> = {
-			...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">),
-			api: "openai-completions",
-		};
-
-		const fetchMock: FetchImpl = Object.assign(
-			async (_input: string | URL | Request, _init?: RequestInit): Promise<Response> =>
-				createSseResponse(
-					[
-						{
-							id: "chatcmpl-onresponse",
-							object: "chat.completion.chunk",
-							created: 0,
-							model: model.id,
-							choices: [{ index: 0, delta: { content: "ok" } }],
-						},
-						{
-							id: "chatcmpl-onresponse",
-							object: "chat.completion.chunk",
-							created: 0,
-							model: model.id,
-							choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-						},
-						"[DONE]",
-					],
-					{ "x-request-id": "req_stream_simple" },
-				),
-			{ preconnect: fetch.preconnect },
+	const fetchMock = async () =>
+		sseResponse(
+			[
+				{ id: "chatcmpl-onresponse", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+				"[DONE]",
+			],
+			{ "x-request-id": "req_stream_simple" },
 		);
 
-		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: Date.now() }] };
-		const seen: ProviderResponseMetadata[] = [];
-		const result = await streamSimple(model, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			onResponse: response => {
-				seen.push(response);
-			},
-		}).result();
+	const seen: ProviderResponseMetadata[] = [];
+	const result = await streamSimple(model, userContext("hello"), {
+		apiKey: "test-key",
+		fetch: fetchMock,
+		onResponse: response => {
+			seen.push(response);
+		},
+	}).result();
 
-		expect(result.stopReason).toBe("stop");
-		expect(seen).toHaveLength(1);
-		expect(seen[0]?.status).toBe(200);
-		expect(seen[0]?.headers["x-request-id"]).toBe("req_stream_simple");
-	});
+	expect(result.stopReason).toBe("stop");
+	expect(seen).toHaveLength(1);
+	expect(seen[0]?.status).toBe(200);
+	expect(seen[0]?.headers["x-request-id"]).toBe("req_stream_simple");
 });

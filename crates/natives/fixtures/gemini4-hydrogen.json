@@ -1,0 +1,694 @@
+{
+  "model": "google/gemini-4-hydrogen",
+  "endpoint": "google-vertex/global",
+  "provider": "Google",
+  "request": {
+    "messages": "one user message containing the unmodified text",
+    "max_tokens": 1,
+    "allow_fallbacks": false
+  },
+  "emptyStatus": 400,
+  "comparisonModel": "google/gemini-4-argon",
+  "description": "prompt is raw OpenRouter usage.prompt_tokens. comparisonPrompt is the same request on the comparison model, including framing. Paired diagnostics overlap the Argon measurement/calibration fixtures; selection contains new probes used to compare existing counters. Holdout was collected after selecting the unchanged Argon estimate; no Hydrogen rows were used for fitting. Boundary controls are not holdout.",
+  "rows": [
+    {
+      "name": "anchor",
+      "text": "a",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969253,
+      "comparisonPrompt": 32
+    },
+    {
+      "split": "paired",
+      "name": "openrouter-code",
+      "text": "def token_ids(data: bytes) -> list[int]:\n    return [0xFF & n for n in data]\n\nconst key = `session/${id}:v2`;\n",
+      "prompt": 71,
+      "completion": 1,
+      "cost": 0.000114,
+      "created": 1795969253,
+      "comparisonPrompt": 71
+    },
+    {
+      "split": "paired",
+      "name": "openrouter-cjk",
+      "text": "東京都内の小さな図書館で新しい本を探しています。 서울에서 출발하는 기차의 도착 시간을 알려 주세요. 汉字和假名要分开计算。",
+      "prompt": 62,
+      "completion": 1,
+      "cost": 0.0001005,
+      "created": 1795969253,
+      "comparisonPrompt": 62
+    },
+    {
+      "split": "paired",
+      "name": "openrouter-indic",
+      "text": "आज का मौसम कैसा रहेगा? வணக்கம், அடுத்த ரயில் எப்போது வரும்? ಬೆಂಗಳೂರಿನಿಂದ ಮೈಸೂರಿಗೆ ಹೇಗೆ ಹೋಗಬೇಕು?",
+      "prompt": 64,
+      "completion": 1,
+      "cost": 0.0001035,
+      "created": 1795969254,
+      "comparisonPrompt": 64
+    },
+    {
+      "split": "paired",
+      "name": "openrouter-boundaries",
+      "text": "  a\t\tfoo_bar42\r\n<bos><eos><|turn>user\n▁ 東京 🧑🏿‍🔬 é é\n\n",
+      "prompt": 62,
+      "completion": 1,
+      "cost": 0.0001005,
+      "created": 1795969254,
+      "comparisonPrompt": 62
+    },
+    {
+      "split": "paired",
+      "name": "calibration-indic",
+      "text": "कल सुबह पहाड़ के छोटे गाँव से बस चलेगी। सड़क की मरम्मत के कारण रास्ता बदल सकता है।\nபுதிய பாலத்தின் கீழ் தண்ணீர் மெதுவாக ஓடுகிறது. பயணிகள் காலை நேரத்தில் சந்தைக்கு வந்தார்கள்.\nಹಳೆಯ ನಿಲ್ದಾಣದ ಪಕ್ಕದಲ್ಲಿ ಹೊಸ ಅಂಗಡಿಯನ್ನು ತೆರೆಯಲಾಗಿದೆ. മഴ തുടങ്ങിയപ്പോൾ കുട്ടികൾ വീട്ടിലേക്ക് മടങ്ങി. আগামী সপ্তাহে নদীর পাশে আমরা গাছ লাগাব।",
+      "prompt": 124,
+      "completion": 1,
+      "cost": 0.0001935,
+      "created": 1795969254,
+      "comparisonPrompt": 124
+    },
+    {
+      "split": "paired",
+      "name": "calibration-cjk",
+      "text": "桌上的茶杯已经凉了，窗外的雨却还没有停。请把今天的会议安排写在白板上。\n春になると公園の桜が咲き、近所の子どもたちが集まります。時刻表を確認してから、乗り換えが少ない道を選びました。\n老师问大家为什么轮船能浮在水面上，又用纸做了一个小实验。昨日買ったパンを少し温めて、みんなで分けました。",
+      "prompt": 115,
+      "completion": 1,
+      "cost": 0.00018,
+      "created": 1795969254,
+      "comparisonPrompt": 115
+    },
+    {
+      "split": "paired",
+      "name": "calibration-hangul",
+      "text": "오늘 아침에는 평소보다 일찍 일어나 강가를 걸었습니다. 오래된 다리 아래에서 작은 새들이 물고기를 기다리고 있었습니다.\n박물관 안내문을 읽고 가장 조용한 전시실부터 천천히 둘러보세요. 버스가 정류장에 도착하면 기사님께 다음 환승 장소를 물어보기로 했습니다.\n마을 사람들이 함께 심은 나무에 어느새 연둣빛 새잎이 돋았습니다.",
+      "prompt": 119,
+      "completion": 1,
+      "cost": 0.000186,
+      "created": 1795969255,
+      "comparisonPrompt": 119
+    },
+    {
+      "split": "paired",
+      "name": "calibration-arabic",
+      "text": "في الصباح الباكر فتح الخباز باب المخبز ووضع الأرغفة على الرف الخشبي. كانت الشوارع هادئة قبل أن تصل الحافلة الأولى إلى المحطة.\nلطفاً نام ایستگاه و زمان حرکت قطار بعدی را روی کاغذ بنویسید. بچه‌ها در حیاط مدرسه یک باغچه کوچک درست کردند و هر هفته به آن آب می‌دهند.\nمسافر نے نقشہ دیکھا اور دریا کے کنارے والی سڑک اختیار کی۔",
+      "prompt": 137,
+      "completion": 1,
+      "cost": 0.000213,
+      "created": 1795969255,
+      "comparisonPrompt": 137
+    },
+    {
+      "split": "paired",
+      "name": "calibration-latin",
+      "text": "The instrument records the pressure before the valve opens; compare the two readings after ten minutes.\nUn pêcheur a préparé le dîner près du vieux phare. Mañana tomaremos el último tren para llegar al pueblo más pequeño de la región.\nDie Schlüssel liegen auf dem Küchentisch, neben der halb geöffneten Zeitung. Bij het station kocht ze een kaartje en vroeg hoe laat de volgende trein vertrok.\nPóźnym wieczorem wiatr ucichł, więc wyszliśmy na krótki spacer wzdłuż brzegu.",
+      "prompt": 145,
+      "completion": 1,
+      "cost": 0.000225,
+      "created": 1795969255,
+      "comparisonPrompt": 145
+    },
+    {
+      "split": "paired",
+      "name": "calibration-control",
+      "text": "fn update(queue: &mut Vec<Job>, limit: usize) -> bool {\n    // bounded work, no locks held during I/O\n    while queue.len() > limit { queue.pop(); }\n    queue.is_empty()\n}\n{\"id\":\"2f77e451-8f3a-4e89-8996-f91ae8e019c1\",\"ok\":true,\"n\":12345}\nPOST /v1/objects/123?offset=512 HTTP/1.1\r\nAccept: application/json\r\n\r\n",
+      "prompt": 167,
+      "completion": 1,
+      "cost": 0.000258,
+      "created": 1795969255,
+      "comparisonPrompt": 167
+    },
+    {
+      "split": "selection",
+      "name": "english",
+      "text": "The train left before sunrise. By noon, the station clock was still seven minutes slow.",
+      "prompt": 49,
+      "completion": 1,
+      "cost": 8.1e-05,
+      "created": 1795969256,
+      "comparisonPrompt": 49
+    },
+    {
+      "split": "selection",
+      "name": "latin",
+      "text": "¿Cuánto costó el envío? São Luís anotou três números; übermorgen prüfen wir sie erneut.",
+      "prompt": 53,
+      "completion": 1,
+      "cost": 8.7e-05,
+      "created": 1795969256,
+      "comparisonPrompt": 53
+    },
+    {
+      "split": "selection",
+      "name": "arabic",
+      "text": "أرسل سامي نسخةً ثانية من تقرير الطقس لأن الجدول لم يتضمن قراءة المساء.",
+      "prompt": 54,
+      "completion": 1,
+      "cost": 8.85e-05,
+      "created": 1795969256,
+      "comparisonPrompt": 54
+    },
+    {
+      "split": "selection",
+      "name": "hebrew",
+      "text": "לפני שסוגרים את החלון, כדאי לבדוק אם השינויים נשמרו בקובץ.",
+      "prompt": 60,
+      "completion": 1,
+      "cost": 9.75e-05,
+      "created": 1795969256,
+      "comparisonPrompt": 60
+    },
+    {
+      "split": "selection",
+      "name": "hindi",
+      "text": "कृपया पुरानी रसीद में लिखी तारीख़ की जाँच करें और सही समय बताएँ।",
+      "prompt": 51,
+      "completion": 1,
+      "cost": 8.4e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 51
+    },
+    {
+      "split": "selection",
+      "name": "bengali",
+      "text": "বৃষ্টির পরে নদীর জল কতটা বেড়েছে তা মাপতে আমরা আবার সেতুতে গেলাম।",
+      "prompt": 52,
+      "completion": 1,
+      "cost": 8.55e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 52
+    },
+    {
+      "split": "selection",
+      "name": "kannada",
+      "text": "ಮಧ್ಯಾಹ್ನದ ರೈಲು ಹೊರಡುವ ಮೊದಲು ಹೊಸ ವೇಳಾಪಟ್ಟಿಯನ್ನು ಪರಿಶೀಲಿಸಿ.",
+      "prompt": 57,
+      "completion": 1,
+      "cost": 9.3e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 57
+    },
+    {
+      "split": "selection",
+      "name": "korean",
+      "text": "다음 역에서 내려 오른쪽 출구로 나오면 작은 서점이 있습니다.",
+      "prompt": 46,
+      "completion": 1,
+      "cost": 7.65e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 46
+    },
+    {
+      "split": "selection",
+      "name": "japanese",
+      "text": "棚から古い時計を取り出し、針がどちらを向いているか記録した。",
+      "prompt": 48,
+      "completion": 1,
+      "cost": 7.95e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 48
+    },
+    {
+      "split": "selection",
+      "name": "chinese",
+      "text": "把第七页的三张收据按日期排好，核对运费后再寄出。",
+      "prompt": 50,
+      "completion": 1,
+      "cost": 8.25e-05,
+      "created": 1795969257,
+      "comparisonPrompt": 50
+    },
+    {
+      "split": "selection",
+      "name": "russian",
+      "text": "Поезд задержался на сорок минут, но касса осталась открытой до полуночи.",
+      "prompt": 52,
+      "completion": 1,
+      "cost": 8.55e-05,
+      "created": 1795969258,
+      "comparisonPrompt": 52
+    },
+    {
+      "split": "selection",
+      "name": "georgian",
+      "text": "ხვალ დილით პირველად რომელი ავტობუსი მივა ბიბლიოთეკასთან?",
+      "prompt": 58,
+      "completion": 1,
+      "cost": 9.45e-05,
+      "created": 1795969258,
+      "comparisonPrompt": 58
+    },
+    {
+      "split": "selection",
+      "name": "greek",
+      "text": "Η βροχή σταμάτησε, αλλά το ποτάμι δεν είχε επιστρέψει στην παλιά του κοίτη.",
+      "prompt": 57,
+      "completion": 1,
+      "cost": 9.3e-05,
+      "created": 1795969258,
+      "comparisonPrompt": 57
+    },
+    {
+      "split": "selection",
+      "name": "lao",
+      "text": "ມື້ນີ້ພວກເຮົາຈະໄປຕະຫຼາດເພື່ອຊື້ໝາກໄມ້.",
+      "prompt": 60,
+      "completion": 1,
+      "cost": 9.75e-05,
+      "created": 1795969258,
+      "comparisonPrompt": 60
+    },
+    {
+      "split": "selection",
+      "name": "swahili",
+      "text": "Wakati taa ilipozimika, niliandika muda kwenye daftari la zamu.",
+      "prompt": 54,
+      "completion": 1,
+      "cost": 8.85e-05,
+      "created": 1795969259,
+      "comparisonPrompt": 54
+    },
+    {
+      "split": "selection",
+      "name": "code",
+      "text": "fn split_at(xs: &[u8], n: usize) -> Option<&[u8]> {\n    xs.get(..n)\n}\n",
+      "prompt": 64,
+      "completion": 1,
+      "cost": 0.0001035,
+      "created": 1795969259,
+      "comparisonPrompt": 64
+    },
+    {
+      "split": "selection",
+      "name": "json",
+      "text": "{\"phase\":\"pre-flight\",\"offset\":-0.125,\"ids\":[127,128,4096],\"ok\":true}",
+      "prompt": 65,
+      "completion": 1,
+      "cost": 0.000105,
+      "created": 1795969259,
+      "comparisonPrompt": 65
+    },
+    {
+      "split": "selection",
+      "name": "punct",
+      "text": "src/lib.rs:44:19\n\tlet z = (x..=y).rev(); // keep CRLF\r\n\t}\r\n",
+      "prompt": 62,
+      "completion": 1,
+      "cost": 0.0001005,
+      "created": 1795969259,
+      "comparisonPrompt": 62
+    },
+    {
+      "split": "selection",
+      "name": "digits",
+      "text": "001/002/003; 00000011; 3141592653589793238462643383279502884",
+      "prompt": 91,
+      "completion": 1,
+      "cost": 0.000144,
+      "created": 1795969260,
+      "comparisonPrompt": 91
+    },
+    {
+      "split": "selection",
+      "name": "emoji",
+      "text": "👩🏾‍🌾🍊 🧑🏻‍🚒🇲🇰 1️⃣ ✍︎ ✍️ 👨‍👩‍👧‍👦",
+      "prompt": 55,
+      "completion": 1,
+      "cost": 9e-05,
+      "created": 1795969260,
+      "comparisonPrompt": 55
+    },
+    {
+      "split": "selection",
+      "name": "edges",
+      "text": "  \t  lead  and trail \n\n   ",
+      "prompt": 42,
+      "completion": 1,
+      "cost": 7.05e-05,
+      "created": 1795969260,
+      "comparisonPrompt": 42
+    },
+    {
+      "split": "selection",
+      "name": "long-ascii",
+      "text": "qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.qwertyZ9_.end",
+      "prompt": 447,
+      "completion": 1,
+      "cost": 0.000678,
+      "created": 1795969260,
+      "comparisonPrompt": 447
+    },
+    {
+      "split": "selection",
+      "name": "long-mixed",
+      "text": "水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. 水面に風が立つ。공기가 차가웠다. Fin.",
+      "prompt": 440,
+      "completion": 1,
+      "cost": 0.0006675,
+      "created": 1795969261,
+      "comparisonPrompt": 440
+    },
+    {
+      "split": "selection",
+      "name": "symbols",
+      "text": "<start_of_turn>user\n▁▁ Hello\n<end_of_turn>\n",
+      "prompt": 55,
+      "completion": 1,
+      "cost": 9e-05,
+      "created": 1795969261,
+      "comparisonPrompt": 55
+    },
+    {
+      "split": "selection",
+      "name": "bytes",
+      "text": "𠀀񎔊𑁍͏🧊",
+      "prompt": 45,
+      "completion": 1,
+      "cost": 7.5e-05,
+      "created": 1795969261,
+      "comparisonPrompt": 45
+    },
+    {
+      "split": "selection",
+      "name": "word-isolated",
+      "text": "token",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969261,
+      "comparisonPrompt": 32
+    },
+    {
+      "split": "selection",
+      "name": "word-embedded",
+      "text": "tokenize",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969261,
+      "comparisonPrompt": 32
+    },
+    {
+      "split": "selection",
+      "name": "pad-word",
+      "text": "世token世",
+      "prompt": 34,
+      "completion": 1,
+      "cost": 5.85e-05,
+      "created": 1795969262,
+      "comparisonPrompt": 34
+    },
+    {
+      "split": "selection",
+      "name": "composed",
+      "text": "précipité déjà révélé",
+      "prompt": 38,
+      "completion": 1,
+      "cost": 6.45e-05,
+      "created": 1795969262,
+      "comparisonPrompt": 38
+    },
+    {
+      "split": "selection",
+      "name": "decomposed",
+      "text": "précipité déjà révélé",
+      "prompt": 46,
+      "completion": 1,
+      "cost": 7.65e-05,
+      "created": 1795969262,
+      "comparisonPrompt": 46
+    },
+    {
+      "name": "accent",
+      "text": "é",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969362,
+      "split": "boundary"
+    },
+    {
+      "name": "marks",
+      "text": "é",
+      "prompt": 33,
+      "completion": 1,
+      "cost": 5.7e-05,
+      "created": 1795969362,
+      "split": "boundary"
+    },
+    {
+      "name": "edge-left",
+      "text": " a",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969362,
+      "split": "boundary"
+    },
+    {
+      "name": "edge-right",
+      "text": "a ",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969363,
+      "split": "boundary"
+    },
+    {
+      "name": "edge-both",
+      "text": " a ",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969363,
+      "split": "boundary"
+    },
+    {
+      "name": "weather",
+      "text": "After the frost melted, we found three small footprints under the garden gate.",
+      "prompt": 46,
+      "completion": 1,
+      "cost": 7.65e-05,
+      "created": 1795969442,
+      "split": "holdout"
+    },
+    {
+      "name": "polish",
+      "text": "Przed wyjazdem sprawdź rozkład jazdy i zapisz numer peronu na bilecie.",
+      "prompt": 50,
+      "completion": 1,
+      "cost": 8.25e-05,
+      "created": 1795969442,
+      "split": "holdout"
+    },
+    {
+      "name": "ukrainian",
+      "text": "Коли відкрили скриньку, всередині лежали ключ, дві листівки та старий квиток.",
+      "prompt": 57,
+      "completion": 1,
+      "cost": 9.3e-05,
+      "created": 1795969442,
+      "split": "holdout"
+    },
+    {
+      "name": "farsi",
+      "text": "بعد از بسته شدن کتابخانه، چراغ راهرو تا نیمه‌شب روشن ماند.",
+      "prompt": 49,
+      "completion": 1,
+      "cost": 8.1e-05,
+      "created": 1795969442,
+      "split": "holdout"
+    },
+    {
+      "name": "amharic",
+      "text": "ነገ ጠዋት የባቡሩን ሰዓት እንደገና እናረጋግጣለን።",
+      "prompt": 56,
+      "completion": 1,
+      "cost": 9.15e-05,
+      "created": 1795969443,
+      "split": "holdout"
+    },
+    {
+      "name": "tamil",
+      "text": "கடிகாரத்தின் சிறிய முள் நின்றபோது மழை இன்னும் பெய்துகொண்டிருந்தது.",
+      "prompt": 52,
+      "completion": 1,
+      "cost": 8.55e-05,
+      "created": 1795969443,
+      "split": "holdout"
+    },
+    {
+      "name": "thai",
+      "text": "เมื่อเปิดประตูไม้เก่าออกมา เราพบแผนที่วางอยู่บนโต๊ะ",
+      "prompt": 45,
+      "completion": 1,
+      "cost": 7.5e-05,
+      "created": 1795969443,
+      "split": "holdout"
+    },
+    {
+      "name": "burmese",
+      "text": "မနက်ဖြန် မိုးရွာရင် ဘူတာရုံမှာ ပြန်ဆုံကြမယ်။",
+      "prompt": 58,
+      "completion": 1,
+      "cost": 9.45e-05,
+      "created": 1795969443,
+      "split": "holdout"
+    },
+    {
+      "name": "spanish",
+      "text": "El técnico escribió «válvula nº 3» y dejó la caja junto a la báscula.",
+      "prompt": 52,
+      "completion": 1,
+      "cost": 8.55e-05,
+      "created": 1795969444,
+      "split": "holdout"
+    },
+    {
+      "name": "vietnamese",
+      "text": "Chuyến tàu khởi hành lúc bảy giờ; người gác ga vẫn giữ chiếc vé cuối.",
+      "prompt": 51,
+      "completion": 1,
+      "cost": 8.4e-05,
+      "created": 1795969444,
+      "split": "holdout"
+    },
+    {
+      "name": "mixed-prose",
+      "text": "서울—大阪間の時刻表を見直した。 다음 편은 오후 두 시 출발입니다.",
+      "prompt": 50,
+      "completion": 1,
+      "cost": 8.25e-05,
+      "created": 1795969444,
+      "split": "holdout"
+    },
+    {
+      "name": "sql",
+      "text": "SELECT t.id, SUM(x.n) FROM trips AS t\nLEFT JOIN stops AS x ON x.id=t.id GROUP BY t.id;",
+      "prompt": 66,
+      "completion": 1,
+      "cost": 0.0001065,
+      "created": 1795969444,
+      "split": "holdout"
+    },
+    {
+      "name": "diff",
+      "text": "@@ -14,2 +14,3 @@\n-  path = s.strip()\n+  path = s.rstrip(\"\\r\\n\")\n+  emit(path)\n",
+      "prompt": 72,
+      "completion": 1,
+      "cost": 0.0001155,
+      "created": 1795969445,
+      "split": "holdout"
+    },
+    {
+      "name": "csv",
+      "text": "date,zone,pH\r\n2024-03-14,北,6.98\r\n2024-03-15,南,7.15\r\n",
+      "prompt": 73,
+      "completion": 1,
+      "cost": 0.000117,
+      "created": 1795969445,
+      "split": "holdout"
+    },
+    {
+      "name": "url",
+      "text": "https://example.org/caf%C3%A9?q=a%2Bb&lang=pt-BR#parte_2",
+      "prompt": 61,
+      "completion": 1,
+      "cost": 9.9e-05,
+      "created": 1795969445,
+      "split": "holdout"
+    },
+    {
+      "name": "log",
+      "text": "[08:49:04.019Z] lease=43fe12c9 attempts=3/5 elapsed_ms=17.25\n",
+      "prompt": 69,
+      "completion": 1,
+      "cost": 0.000111,
+      "created": 1795969446,
+      "split": "holdout"
+    },
+    {
+      "name": "combining",
+      "text": "Äther / Äther; ह़ / ह; 밤 / 밤; ​soft­hyphen",
+      "prompt": 54,
+      "completion": 1,
+      "cost": 8.85e-05,
+      "created": 1795969446,
+      "split": "holdout"
+    },
+    {
+      "name": "markers",
+      "text": "Quoted literally: `<start_of_turn>`, `<|turn>user`, and `[INST]`.",
+      "prompt": 52,
+      "completion": 1,
+      "cost": 8.55e-05,
+      "created": 1795969446,
+      "split": "holdout"
+    },
+    {
+      "name": "non-bmp",
+      "text": "🌗🧑🏼‍🎨📐 𐐀𐑊 ꙮ 𝟠 𝒜 🇳🇿 ✈️",
+      "prompt": 60,
+      "completion": 1,
+      "cost": 9.75e-05,
+      "created": 1795969446,
+      "split": "holdout"
+    },
+    {
+      "name": "long-code",
+      "text": "readings[0] = offset + 0;\nreadings[1] = offset + 1;\nreadings[2] = offset + 4;\nreadings[3] = offset + 9;\nreadings[4] = offset + 16;\nreadings[5] = offset + 25;\nreadings[6] = offset + 36;\nreadings[7] = offset + 49;\nreadings[8] = offset + 64;\nreadings[9] = offset + 81;\nreadings[10] = offset + 100;\nreadings[11] = offset + 121;\nreadings[12] = offset + 144;\nreadings[13] = offset + 169;\nreadings[14] = offset + 196;\nreadings[15] = offset + 225;\nreadings[16] = offset + 256;\nreadings[17] = offset + 289;\nreadings[18] = offset + 324;\nreadings[19] = offset + 361;\nreadings[20] = offset + 400;\nreadings[21] = offset + 441;\nreadings[22] = offset + 484;\nreadings[23] = offset + 529;\nreadings[24] = offset + 576;\nreadings[25] = offset + 625;\nreadings[26] = offset + 676;\nreadings[27] = offset + 729;\n",
+      "prompt": 398,
+      "completion": 1,
+      "cost": 0.0006045,
+      "created": 1795969447,
+      "split": "holdout"
+    },
+    {
+      "name": "long-prose",
+      "text": "प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। प्रतिदिन सुबह पानी का स्तर दर्ज किया जाता है। आज की प्रविष्टि पूरी है।",
+      "prompt": 226,
+      "completion": 1,
+      "cost": 0.0003465,
+      "created": 1795969447,
+      "split": "holdout"
+    },
+    {
+      "name": "long-cjk",
+      "text": "산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。산책을 마치고 작은 지도에 날짜를 적었다。倉庫の扉を確認した。 끝.",
+      "prompt": 303,
+      "completion": 1,
+      "cost": 0.000462,
+      "created": 1795969447,
+      "split": "holdout"
+    },
+    {
+      "name": "indent",
+      "text": "\t\tfor x in xs:\n\t\t\tpass  \r\n",
+      "prompt": 40,
+      "completion": 1,
+      "cost": 6.75e-05,
+      "created": 1795969447,
+      "split": "holdout"
+    },
+    {
+      "name": "ordinal",
+      "text": "0009 → 0010 → 0100; 1_048_576; 9.999e-07; v3.17.002-rc.4",
+      "prompt": 83,
+      "completion": 1,
+      "cost": 0.000132,
+      "created": 1795969448,
+      "split": "holdout"
+    },
+    {
+      "name": "final-anchor",
+      "text": "a",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 5.55e-05,
+      "created": 1795969449,
+      "split": "boundary"
+    }
+  ]
+}

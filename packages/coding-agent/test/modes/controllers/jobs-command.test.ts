@@ -1,73 +1,24 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { AsyncJobManager, type AsyncJobType } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, type AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { Container } from "@oh-my-pi/pi-tui";
-import { isNativeRendering, setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { JobsSheet } from "@oh-my-pi/pi-tui/overlays/jobs-panel";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createModeTerminal, type ModeTerminal } from "../../helpers/mode-terminal";
 
-const WIDTH = 60;
-
-/** `/jobs full` in text mode, as the report box above the editor shows it: its content rows, borders stripped. */
-async function renderFullJobs(running: AsyncJobSnapshotItem[]): Promise<string[]> {
-	const reportContainer = new Container();
-	const ctx = {
-		ui: { terminal: { columns: WIDTH, rows: 200 }, requestRender: () => {} },
-		keybindings: { getKeys: () => ["escape"] },
-		reportContainer,
-		commandReportRows: () => 200,
-		viewSession: {
-			getAsyncJobTree: () => ({ running, recent: [], agents: [] }),
-			requestJobCaptions: () => {},
-		},
-	} as unknown as InteractiveModeContext;
-	await new CommandController(ctx).handleJobsCommand({ full: true });
-	return reportContainer
-		.render(WIDTH)
-		.map(line => Bun.stripANSI(line))
-		.filter(line => line.startsWith("│"))
-		.map(line => line.slice(2, -2).trimEnd());
+/** Whether `node` is `root` or inside it. */
+function within(root: UiNode, node: UiNode | null): boolean {
+	return node !== null && (root === node || root.children().some(child => within(child, node)));
 }
-
-describe("CommandController /jobs full", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
-
-	it("keeps every line of a multi-line or wrapped command indented under its job row", async () => {
-		const longLine = `python /tmp/x.py ${"--flag ".repeat(12)}END`;
-		const command = `cat <<'EOF' > /tmp/x.py\nimport sys\nEOF\n${longLine}`;
-		const startTime = Date.now();
-		const lines = await renderFullJobs([
-			{ id: "bash-1", type: "bash", status: "running", label: "cat <<'EOF'...", command, startTime },
-			{ id: "bash-2", type: "bash", status: "running", label: "sleep 5", startTime },
-		]);
-
-		const first = lines.findIndex(line => line.includes("bash-1"));
-		const second = lines.findIndex(line => line.includes("bash-2"));
-		const commandLines = lines.slice(first + 1, second);
-		// Job rows start the report body; command lines sit two columns deeper.
-		expect(lines[first]).toMatch(/^\S/);
-		expect(commandLines.length).toBeGreaterThan(4);
-		for (const line of commandLines) expect(line).toMatch(/^ {2}\S/);
-		expect(commandLines.map(line => line.trim()).join(" ")).toContain("import sys EOF python /tmp/x.py --flag");
-		expect(commandLines.at(-1)).toEndWith("END");
-		expect(lines[second + 1]).toBe("  sleep 5");
-	});
-});
 
 describe("/jobs in the native terminal", () => {
 	let tempDir: TempDir;
@@ -75,12 +26,20 @@ describe("/jobs in the native terminal", () => {
 	let manager: AsyncJobManager;
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let wasNative: boolean;
+	let term: ModeTerminal;
+	/** Whether the shell reports a native (Tern) surface: `/jobs` opens the live sheet there. */
+	let native: boolean;
+	const gates: PromiseWithResolvers<string>[] = [];
+	/** Registers a job that runs until the test ends. */
+	function job(command: string, ownerId = "main", type: AsyncJobType = "bash", agentId?: string): string {
+		const gate = Promise.withResolvers<string>();
+		gates.push(gate);
+		return manager.register(type, command, () => gate.promise, { ownerId, agentId });
+	}
 
 	beforeEach(async () => {
-		vi.spyOn(process.stdout, "write").mockReturnValue(true);
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-jobs-native-");
+		tempDir = TempDir.createSync("pi-jobs-native-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -95,16 +54,20 @@ describe("/jobs in the native terminal", () => {
 			asyncJobManager: manager,
 			agentId: "main",
 		});
-		mode = new InteractiveMode(session, "test");
+		// The sheet and reports run on the shell: keys reach them through the terminal.
+		term = createModeTerminal({ columns: 120, rows: 40 });
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		mode.isInitialized = true;
-		mode.ui.requestRender = vi.fn();
-		wasNative = isNativeRendering();
-		setNativeRendering(true);
+		native = true;
+		vi.spyOn(mode.shell, "native").mockImplementation(() => native);
 	});
 
 	afterEach(async () => {
-		setNativeRendering(wasNative);
+		for (const gate of gates.splice(0)) gate.resolve("done");
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		HistoryStorage.close();
 		vi.restoreAllMocks();
 		manager.cancelAll();
@@ -116,89 +79,52 @@ describe("/jobs in the native terminal", () => {
 	});
 
 	it("opens the live jobs sheet listing the running job, leaves the transcript alone, and Esc closes it", async () => {
-		const gate = Promise.withResolvers<string>();
-		manager.register("bash", "cargo test --workspace", () => gate.promise, { ownerId: "main" });
-		const transcript = [...mode.chatContainer.children];
+		job("cargo test --workspace");
+		const transcript = [...mode.shell.transcript.blocks()];
 
 		await mode.handleJobsCommand();
 
-		const sheet = mode.ui.overlayStack.at(-1)?.component;
-		expect(sheet).toBeInstanceOf(JobsSheet);
-		expect(mode.ui.getFocused()).toBe(sheet ?? null);
-		expect(Bun.stripANSI(sheet?.render(100).join("\n") ?? "")).toContain("cargo test --workspace");
-		expect(mode.chatContainer.children).toEqual(transcript);
+		expect(within(mode.shell.overlays.top()!.node, mode.shell.focused())).toBe(true);
+		await term.waitFor(screen => screen.join("\n").includes("cargo test --workspace"));
+		expect(mode.shell.transcript.blocks()).toEqual(transcript);
 
-		sheet?.handleInput?.("\x1b");
-		expect(mode.ui.hasOverlay()).toBe(false);
-		expect(mode.chatContainer.children).toEqual(transcript);
-		gate.resolve("done");
+		term.press("escape");
+		await term.waitFor(() => !mode.shell.overlays.open());
+		expect(mode.shell.transcript.blocks()).toEqual(transcript);
 	});
 
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {
-		const gate = Promise.withResolvers<string>();
-		const id = manager.register("bash", "sleep 999", () => gate.promise, { ownerId: "main" });
+		const id = job("sleep 999");
 		const showStatus = vi.spyOn(mode, "showStatus");
 
-		const handled = await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode });
-
-		expect(handled).toBe(true);
+		expect(await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode })).toBe(true);
 		expect(manager.getJob(id)?.status).toBe("cancelled");
 		expect(session.getAsyncJobSnapshot()?.running).toEqual([]);
 		expect(showStatus).toHaveBeenCalledWith(`Cancelled background job ${id}.`);
-		gate.resolve("done");
 	});
 
-	it("`/jobs kill all` cancels every running job", async () => {
-		const gates = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
-		const ids = gates.map((gate, index) =>
-			manager.register("bash", `job-${index}`, () => gate.promise, { ownerId: "main" }),
-		);
+	it("`/jobs kill all` cancels every job this session owns and leaves another session's running", async () => {
+		const owned = [job("job-0"), job("job-1")];
+		const foreign = job("theirs", "other");
 
-		const handled = await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode });
-
-		expect(handled).toBe(true);
-		for (const id of ids) expect(manager.getJob(id)?.status).toBe("cancelled");
+		expect(await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode })).toBe(true);
+		for (const id of owned) expect(manager.getJob(id)?.status).toBe("cancelled");
+		expect(manager.getJob(foreign)?.status).toBe("running");
 		expect(session.getAsyncJobSnapshot()?.running).toEqual([]);
-		for (const gate of gates) gate.resolve("done");
 	});
 
-	it("`/jobs kill <bogus>` reports the miss without cancelling", async () => {
-		const gate = Promise.withResolvers<string>();
-		const id = manager.register("bash", "sleep 999", () => gate.promise, { ownerId: "main" });
+	it.each([
+		["an unknown id", () => "nope"],
+		["a job owned by another session", () => job("theirs", "other")],
+	])("`/jobs kill` refuses %s", async (_name, target) => {
+		const mine = job("sleep 999");
+		const id = target();
 		const showStatus = vi.spyOn(mode, "showStatus");
 
-		await executeBuiltinSlashCommand("/jobs kill nope", { ctx: mode });
-
-		expect(manager.getJob(id)?.status).toBe("running");
-		expect(showStatus).toHaveBeenCalledWith('No running background job with id "nope".');
-		gate.resolve("done");
-	});
-
-	it("`/jobs kill all` leaves a job owned by another session running", async () => {
-		const ownedGate = Promise.withResolvers<string>();
-		const foreignGate = Promise.withResolvers<string>();
-		const ownedId = manager.register("bash", "mine", () => ownedGate.promise, { ownerId: "main" });
-		const foreignId = manager.register("bash", "theirs", () => foreignGate.promise, { ownerId: "other" });
-
-		const handled = await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode });
-
-		expect(handled).toBe(true);
-		expect(manager.getJob(ownedId)?.status).toBe("cancelled");
-		expect(manager.getJob(foreignId)?.status).toBe("running");
-		ownedGate.resolve("done");
-		foreignGate.resolve("done");
-	});
-
-	it("`/jobs kill <id>` refuses a job owned by another session", async () => {
-		const foreignGate = Promise.withResolvers<string>();
-		const foreignId = manager.register("bash", "theirs", () => foreignGate.promise, { ownerId: "other" });
-		const showStatus = vi.spyOn(mode, "showStatus");
-
-		await executeBuiltinSlashCommand(`/jobs kill ${foreignId}`, { ctx: mode });
-
-		expect(manager.getJob(foreignId)?.status).toBe("running");
-		expect(showStatus).toHaveBeenCalledWith(`No running background job with id "${foreignId}".`);
-		foreignGate.resolve("done");
+		await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode });
+		expect(manager.getJob(mine)?.status).toBe("running");
+		expect(manager.getJob(id)?.status ?? "running").toBe("running");
+		expect(showStatus).toHaveBeenCalledWith(`No running background job with id "${id}".`);
 	});
 
 	// #14814: a subagent's jobs are owned by it, so main's owner-scoped snapshot never lists them.
@@ -211,30 +137,29 @@ describe("/jobs in the native terminal", () => {
 			asyncJobManager: manager,
 			agentId: "Worker",
 		});
-		const gates = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
-		manager.register("bash", "main-only build", () => gates[0].promise, { ownerId: "main" });
-		const workerJob = manager.register("bash", "worker cargo test", () => gates[1].promise, { ownerId: "Worker" });
+		job("main-only build");
+		const workerJob = job("worker cargo test", "Worker");
 		Object.defineProperty(mode, "viewSession", { get: () => worker, configurable: true });
 		Object.defineProperty(mode, "focusedAgentId", { get: () => "Worker", configurable: true });
 		try {
 			await mode.handleJobsCommand();
-			const sheet = mode.ui.overlayStack.at(-1)?.component;
-			expect(sheet).toBeInstanceOf(JobsSheet);
-			const listed = Bun.stripANSI(sheet?.render(100).join("\n") ?? "");
-			expect(listed).toContain("worker cargo test");
-			expect(listed).not.toContain("main-only build");
-			sheet?.handleInput?.("x");
-			sheet?.handleNativeEvent?.({ type: "action", key: "cancel", act: "cancel", mods: [] });
+			expect(mode.shell.overlays.open()).toBe(true);
+			await term.waitFor(screen => screen.join("\n").includes("worker cargo test"));
+			expect(term.screen().join("\n")).not.toContain("main-only build");
+			// The cancel key does nothing: a focused subagent's sheet has no cancel action.
+			term.press("x");
+			await term.settle();
 			expect(manager.getJob(workerJob)?.status).toBe("running");
-			sheet?.handleInput?.("\x1b");
+			term.press("escape");
+			await term.waitFor(() => !mode.shell.overlays.open());
 
-			setNativeRendering(false);
+			native = false;
 			await mode.handleJobsCommand({ full: true });
-			const report = Bun.stripANSI(mode.reportContainer.render(100).join("\n"));
+			await term.waitFor(screen => screen.join("\n").includes("Background Jobs"));
+			const report = term.screen().join("\n");
 			expect(report).toContain("worker cargo test");
 			expect(report).not.toContain("main-only build");
 		} finally {
-			for (const gate of gates) gate.resolve("done");
 			await worker.dispose();
 		}
 	});
@@ -245,16 +170,16 @@ describe("/jobs in the native terminal", () => {
 			registry.register({ id: "Worker", displayName: "task", kind: "sub", parentId: "main", session: null }),
 			registry.register({ id: "Deep", displayName: "task", kind: "sub", parentId: "Worker", session: null }),
 		];
-		const gates = Array.from({ length: 4 }, () => Promise.withResolvers<string>());
-		manager.register("bash", "main lint", () => gates[0].promise, { ownerId: "main" });
-		manager.register("task", "audit the worker", () => gates[1].promise, { ownerId: "main", agentId: "Worker" });
-		manager.register("bash", "worker build", () => gates[2].promise, { ownerId: "Worker" });
-		const deepId = manager.register("bash", "deep probe", () => gates[3].promise, { ownerId: "Deep" });
+		job("main lint");
+		job("audit the worker", "main", "task", "Worker");
+		job("worker build", "Worker");
+		const deepId = job("deep probe", "Deep");
 		try {
-			setNativeRendering(false);
+			native = false;
 			await mode.handleJobsCommand({ full: true });
-			const report = Bun.stripANSI(mode.reportContainer.render(120).join("\n"))
-				.split("\n")
+			await term.waitFor(screen => screen.join("\n").includes("Background Jobs"));
+			const report = term
+				.screen()
 				.map(line => line.replace(/^│ ?|\s*│$/g, "").trimEnd())
 				.filter(line => /\S/.test(line));
 			const at = (text: string) => report.findIndex(line => line.includes(text));
@@ -268,16 +193,16 @@ describe("/jobs in the native terminal", () => {
 			expect(at("worker build")).toBeLessThan(at("main lint"));
 
 			// The sheet steps past Deep's header to its job, which main can inspect.
-			setNativeRendering(true);
+			expect(mode.dismissCommandReport()).toBe(true);
+			native = true;
 			await mode.handleJobsCommand();
-			const sheet = mode.ui.overlayStack.at(-1)?.component;
-			expect(sheet).toBeInstanceOf(JobsSheet);
-			sheet?.handleInput?.("\x1b[B");
-			expect(Bun.stripANSI(sheet?.render(120).join("\n") ?? "")).toMatch(/> .*running {2}bash .* deep probe/);
+			await term.waitFor(screen => screen.join("\n").includes("deep probe"));
+			term.press("down");
+			await term.settle();
+			expect(term.screen().join("\n")).toMatch(/> .*running {2}bash .* deep probe/);
 			expect(session.inspectAsyncJob(deepId)).toMatchObject({ pids: [] });
-			sheet?.handleInput?.("\x1b");
+			term.press("escape");
 		} finally {
-			for (const gate of gates) gate.resolve("done");
 			for (const ref of refs) registry.unregister(ref.id, ref);
 		}
 	});

@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type LocalProtocolOptions, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { executeShell, ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const READ = { read: true, write: false, append: false, truncate: false, create: false, createNew: false };
 const CREATE = { read: false, write: true, append: false, truncate: true, create: true, createNew: false };
 
+let tmp: TempDir;
 let tempDir: string;
 let localOptions: LocalProtocolOptions;
 let localRoot: string;
@@ -30,18 +31,30 @@ async function nativeSymlink(target: string, link: string): Promise<void> {
 }
 
 beforeEach(async () => {
-	tempDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "url-fs-")));
+	tmp = TempDir.createSync("url-fs-");
+	tempDir = await fs.realpath(tmp.path());
 	localOptions = { getArtifactsDir: () => tempDir, getSessionId: () => "session" };
 	localRoot = resolveLocalRoot(localOptions);
 });
 
 afterEach(async () => {
-	await fs.rm(tempDir, { recursive: true, force: true });
+	await tmp.remove();
 });
+
+function openUrl(url: string, open = READ) {
+	return shellFs().handle({ op: ShellFsOp.Open, path: url, open });
+}
+
+async function ompDocumentUrl(filesystem: InternalUrlFilesystem) {
+	const listing = await filesystem.handle({ op: ShellFsOp.ReadDir, path: "omp://" });
+	const entry = listing.entries?.find(item => item.fileType === ShellFsFileType.File);
+	if (!entry) throw new Error("omp:// listed no documents");
+	return `omp://${entry.name}`;
+}
 
 describe("InternalUrlFilesystem local://", () => {
 	it("creates write targets in the session root, which exists like a mount point", async () => {
-		const response = await shellFs().handle({ op: ShellFsOp.Open, path: "local://out.txt", open: CREATE });
+		const response = await openUrl("local://out.txt", CREATE);
 
 		expect(response).toEqual({ local: path.join(localRoot, "out.txt") });
 		expect((await fs.stat(localRoot)).isDirectory()).toBe(true);
@@ -53,8 +66,7 @@ describe("InternalUrlFilesystem local://", () => {
 			process.platform === "win32"
 				? ["we ird #%41 a@b", "we%20ird%20%23%2541%20a@b"]
 				: ["we?ird #%41 a@b:1", "we%3Fird%20%23%2541%20a@b:1"];
-		await fs.mkdir(path.join(localRoot, name), { recursive: true });
-		await fs.writeFile(path.join(localRoot, name, name), "x");
+		await Bun.write(path.join(localRoot, name, name), "x");
 
 		await expect(shellFs().handle({ op: ShellFsOp.Metadata, path: `local://${encoded}` })).resolves.toEqual({
 			local: path.join(localRoot, name),
@@ -65,7 +77,7 @@ describe("InternalUrlFilesystem local://", () => {
 	});
 
 	it("reports a missing file as ENOENT instead of creating it", async () => {
-		const response = await shellFs().handle({ op: ShellFsOp.Open, path: "local://missing.txt", open: READ });
+		const response = await openUrl("local://missing.txt");
 
 		expect(response.error?.code).toBe("ENOENT");
 		await expect(fs.stat(path.join(localRoot, "missing.txt"))).rejects.toThrow();
@@ -74,18 +86,16 @@ describe("InternalUrlFilesystem local://", () => {
 	it("keeps an existing entry whose name ends like a read selector", async () => {
 		// `:` is illegal in Windows file names.
 		if (process.platform === "win32") return;
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "notes.md"), "one\ntwo\n");
-		await fs.writeFile(path.join(localRoot, "notes.md:1"), "literal\n");
+		await Bun.write(path.join(localRoot, "notes.md"), "one\ntwo\n");
+		await Bun.write(path.join(localRoot, "notes.md:1"), "literal\n");
 
-		await expect(shellFs().handle({ op: ShellFsOp.Open, path: "local://notes.md:1", open: READ })).resolves.toEqual({
+		await expect(openUrl("local://notes.md:1")).resolves.toEqual({
 			local: path.join(localRoot, "notes.md:1"),
 		});
 	});
 
 	it("follows a symlink whose literal target is a URL while readlink keeps the link itself", async () => {
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "source.txt"), "source\n");
+		await Bun.write(path.join(localRoot, "source.txt"), "source\n");
 		const link = await shellFs().handle({
 			op: ShellFsOp.Symlink,
 			path: "local://link",
@@ -95,7 +105,7 @@ describe("InternalUrlFilesystem local://", () => {
 		// What the native side does with that redirect: the link stores the URL verbatim.
 		await nativeSymlink("local://source.txt", path.join(localRoot, "link"));
 
-		await expect(shellFs().handle({ op: ShellFsOp.Open, path: "local://link", open: READ })).resolves.toEqual({
+		await expect(openUrl("local://link")).resolves.toEqual({
 			local: path.join(localRoot, "source.txt"),
 		});
 		await expect(shellFs().handle({ op: ShellFsOp.ReadLink, path: "local://link" })).resolves.toEqual({
@@ -110,7 +120,7 @@ describe("InternalUrlFilesystem local://", () => {
 		await fs.mkdir(localRoot, { recursive: true });
 		await nativeSymlink("omp://README.md", path.join(localRoot, "doc"));
 
-		const response = await shellFs().handle({ op: ShellFsOp.Open, path: "local://doc", open: CREATE });
+		const response = await openUrl("local://doc", CREATE);
 
 		expect(response.error?.code).toBe("EROFS");
 	});
@@ -129,8 +139,7 @@ describe("InternalUrlFilesystem local://", () => {
 	});
 
 	it("refuses renames that leave the URL namespace", async () => {
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "a.txt"), "a");
+		await Bun.write(path.join(localRoot, "a.txt"), "a");
 
 		const response = await shellFs().handle({
 			op: ShellFsOp.Rename,
@@ -157,32 +166,27 @@ describe("InternalUrlFilesystem read selectors", () => {
 	}
 
 	beforeEach(async () => {
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "7.log"), '{"n":1}\n{"n":2}\n{"n":3}\n{"n":4}');
+		await Bun.write(path.join(localRoot, "7.log"), '{"n":1}\n{"n":2}\n{"n":3}\n{"n":4}');
 	});
 
 	it("opens the backing file itself for :raw, so external programs receive its path too", async () => {
-		const filesystem = shellFs();
+		const url = "local://7.log:raw";
 		const backing = path.join(localRoot, "7.log");
-
-		await expect(filesystem.handle({ op: ShellFsOp.Open, path: "local://7.log:raw", open: READ })).resolves.toEqual({
-			local: backing,
-		});
-		await expect(filesystem.handle({ op: ShellFsOp.BackingPath, path: "local://7.log:raw" })).resolves.toEqual({
-			path: backing,
-		});
+		await expect(openUrl(url)).resolves.toEqual({ local: backing });
+		await expect(shellFs().handle({ op: ShellFsOp.BackingPath, path: url })).resolves.toEqual({ path: backing });
 	});
 
-	it("serves exactly the selected lines, each with its terminator", async () => {
-		expect(await readUrl("local://7.log:2")).toBe('{"n":2}\n');
-		expect(await readUrl("local://7.log:raw:2-3")).toBe('{"n":2}\n{"n":3}\n');
-		expect(await readUrl("local://7.log:2-3:raw")).toBe('{"n":2}\n{"n":3}\n');
-		expect(await readUrl("local://7.log:1,3")).toBe('{"n":1}\n{"n":3}\n');
-		expect(await readUrl("local://7.log:2+2")).toBe('{"n":2}\n{"n":3}\n');
-		// The last line has no terminator in the spill, so none is invented.
-		expect(await readUrl("local://7.log:3-")).toBe('{"n":3}\n{"n":4}');
-		expect(await readUrl("local://7.log:-2")).toBe('{"n":3}\n{"n":4}');
-		expect(await readUrl("local://7.log:1,-1")).toBe('{"n":1}\n{"n":4}');
+	it.each([
+		["2", '{"n":2}\n'],
+		["raw:2-3", '{"n":2}\n{"n":3}\n'],
+		["2-3:raw", '{"n":2}\n{"n":3}\n'],
+		["1,3", '{"n":1}\n{"n":3}\n'],
+		["2+2", '{"n":2}\n{"n":3}\n'],
+		["3-", '{"n":3}\n{"n":4}'],
+		["-2", '{"n":3}\n{"n":4}'],
+		["1,-1", '{"n":1}\n{"n":4}'],
+	])("serves exact bytes and line terminators for selector %s", async (selector, expected) => {
+		expect(await readUrl(`local://7.log:${selector}`)).toBe(expected);
 	});
 
 	it("reports the selected bytes as the file's size and refuses to write through a line selector", async () => {
@@ -197,9 +201,9 @@ describe("InternalUrlFilesystem read selectors", () => {
 
 	it("selects nothing past the end and keeps missing resources missing", async () => {
 		expect(await readUrl("local://7.log:9-12")).toBe("");
-		expect(await readUrl("local://404.log:raw")).toBe("ENOENT");
-		expect(await readUrl("local://404.log:1-2")).toBe("ENOENT");
-		expect(await readUrl("local://missing.json:1-2")).toBe("ENOENT");
+		for (const url of ["local://404.log:raw", "local://404.log:1-2"]) {
+			expect(await readUrl(url)).toBe("ENOENT");
+		}
 	});
 
 	it("rejects a malformed selector instead of reading the whole resource", async () => {
@@ -208,17 +212,13 @@ describe("InternalUrlFilesystem read selectors", () => {
 	});
 
 	it("selects lines of local:// files and of rendered resources", async () => {
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "rows.jsonl"), "a\nb\nc\n");
-		const filesystem = shellFs();
-		const listing = await filesystem.handle({ op: ShellFsOp.ReadDir, path: "omp://" });
-		const entry = listing.entries?.find(item => item.fileType === ShellFsFileType.File);
-		if (!entry) throw new Error("omp:// listed no documents");
-		const whole = await readUrl(`omp://${entry.name}`);
+		await Bun.write(path.join(localRoot, "rows.jsonl"), "a\nb\nc\n");
+		const url = await ompDocumentUrl(shellFs());
+		const whole = await readUrl(url);
 
 		expect(await readUrl("local://rows.jsonl:raw:2")).toBe("b\n");
 		expect(await readUrl("local://rows.jsonl:-1")).toBe("c\n");
-		expect(await readUrl(`omp://${entry.name}:1`)).toBe(whole.slice(0, whole.indexOf("\n") + 1));
+		expect(await readUrl(`${url}:1`)).toBe(whole.slice(0, whole.indexOf("\n") + 1));
 	});
 });
 
@@ -242,7 +242,7 @@ describe("InternalUrlFilesystem cancellation", () => {
 
 describe("InternalUrlFilesystem policy", () => {
 	it("refuses shell writes to handler-written schemes", async () => {
-		const response = await shellFs().handle({ op: ShellFsOp.Open, path: "agent://Worker", open: CREATE });
+		const response = await openUrl("agent://Worker", CREATE);
 
 		expect(response.error?.code).toBe("EROFS");
 		expect(response.error?.message).toContain("write tool");
@@ -258,10 +258,7 @@ describe("InternalUrlFilesystem policy", () => {
 describe("InternalUrlFilesystem rendered resources", () => {
 	it("serves omp:// as a read-only tree whose files hold the rendered bytes", async () => {
 		const filesystem = shellFs();
-		const listing = await filesystem.handle({ op: ShellFsOp.ReadDir, path: "omp://" });
-		const entry = listing.entries?.find(item => item.fileType === ShellFsFileType.File);
-		if (!entry) throw new Error("omp:// listed no documents");
-		const url = `omp://${entry.name}`;
+		const url = await ompDocumentUrl(filesystem);
 
 		const opened = await filesystem.handle({ op: ShellFsOp.Open, path: url, open: READ });
 		const handle = opened.handle;

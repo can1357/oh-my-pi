@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { isThenable } from "../utils/ipc";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 const browserRunRejections = new WeakMap<object, object>();
 
@@ -23,10 +24,16 @@ export function isBrowserRunRejection(reason: unknown, owner: object): boolean {
 	);
 }
 
-/** Returns whether a rejection belongs to the marked browser run or its evaluated source file. */
+/**
+ * Returns whether a rejection belongs to the marked browser run or its evaluated source file.
+ * Callers ask only while the run is active. A non-`Error` value has no stack to attribute, and
+ * library code rejects with `Error`s, so the active run claims it; left unclaimed, it would kill
+ * the tab worker or the host process.
+ */
 export function isBrowserRunOwnedRejection(reason: unknown, owner: object, filename: string): boolean {
 	if (isBrowserRunRejection(reason, owner)) return true;
-	return reason instanceof Error && typeof reason.stack === "string" && reason.stack.includes(filename);
+	if (!(reason instanceof Error)) return true;
+	return typeof reason.stack === "string" && reason.stack.includes(filename);
 }
 
 type FloatingRejectionHandler = (reason: unknown) => void;
@@ -48,6 +55,7 @@ type PromiseCombinator = (this: PromiseConstructor, values: Iterable<unknown>) =
 interface PromiseCombinatorTrackingContext {
 	owner: object;
 	onFloatingRejection: FloatingRejectionHandler;
+	promise: PromiseConstructor;
 }
 
 const PROMISE_COMBINATORS: readonly PromiseCombinatorName[] = ["all", "race", "allSettled", "any"];
@@ -75,7 +83,8 @@ export async function withBrowserPromiseCombinatorTracking<T>(
 ): Promise<T> {
 	installPromiseCombinatorTracking();
 	try {
-		return await promiseCombinatorTracking.run({ owner, onFloatingRejection }, run);
+		const scope = { owner, onFloatingRejection, promise: createTrackedPromiseConstructor() };
+		return await promiseCombinatorTracking.run(scope, run);
 	} finally {
 		restorePromiseCombinatorTracking();
 	}
@@ -88,8 +97,28 @@ function installPromiseCombinatorTracking(): void {
 	}
 	const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Promise");
 	if (!descriptor) throw new Error("Global Promise descriptor is unavailable");
-	const trackedPromise = createTrackedPromiseConstructor();
-	Object.defineProperty(globalThis, "Promise", { ...descriptor, value: trackedPromise });
+	// Only evaluated browser code gets the tracking constructor. A sibling model request
+	// must still recognize the intrinsic promise returned by an async stream factory.
+	Object.defineProperty(globalThis, "Promise", {
+		configurable: descriptor.configurable,
+		enumerable: descriptor.enumerable,
+		get() {
+			const scope = promiseCombinatorTracking.getStore();
+			return scope ? scope.promise : descriptor.value;
+		},
+		set(this: unknown, value: PromiseConstructor) {
+			// JavaScriptCore calls this setter without a receiver for a bare `Promise = …` and with the global for
+			// `globalThis.Promise = …`. Any other receiver inherits from the global, and the data property this
+			// accessor stands in for would have given that object its own `Promise`.
+			if (this !== undefined && this !== globalThis) {
+				Object.defineProperty(this, "Promise", { value, writable: true, enumerable: true, configurable: true });
+				return;
+			}
+			const scope = promiseCombinatorTracking.getStore();
+			if (scope) scope.promise = value;
+			else descriptor.value = value;
+		},
+	});
 	previousPromiseDescriptor = descriptor;
 	promiseCombinatorTrackingScopes = 1;
 }
@@ -110,7 +139,11 @@ function restorePromiseCombinatorTracking(): void {
 }
 
 function createTrackedPromiseConstructor(): PromiseConstructor {
-	class TrackedPromise<T> extends NativePromise<T> {}
+	class TrackedPromise<T> extends NativePromise<T> {
+		static override [Symbol.hasInstance](value: unknown): boolean {
+			return this === TrackedPromise ? value instanceof NativePromise : super[Symbol.hasInstance](value);
+		}
+	}
 	for (const name of PROMISE_COMBINATORS) {
 		const original = nativePromiseCombinators[name];
 		Object.defineProperty(TrackedPromise, name, {
@@ -255,11 +288,6 @@ function recordContinuationFailure<TArgs extends unknown[], R>(
 			throw reason;
 		}
 	};
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-	if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
-	return typeof Reflect.get(value, "then") === "function";
 }
 
 function trackBrowserRunPromise<T>(

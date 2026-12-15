@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { InteractiveModeContext, ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../../../src/ui/theme/service";
 
 beforeAll(() => {
 	initTheme();
@@ -17,7 +18,10 @@ const prompt = (text: string, timestamp: number) => ({ role: "user", content: te
 const answer = (timestamp: number) =>
 	({ role: "assistant", content: [{ type: "text", text: "ok" }], timestamp }) as unknown as AgentMessage;
 
-/** u1 (t=10) → a1 (t=11) → u2 (t=20) → a2 (t=21), the leaf at a2; each rewind lands where omp's navigateTree would. */
+/** In-place navigation a rewind asks for: picker/turn-action defaults, never a summary. */
+const REWIND = { summarize: false, customInstructions: undefined, allowAskReopen: true, requireIdle: true };
+
+/** u1 (t=10) → a1 (t=11) → u2 (t=20) → a2 (t=21), the leaf at a2. */
 function harness(draft = "") {
 	const branch = [
 		entry("u1", null, prompt("first prompt", 10)),
@@ -29,18 +33,36 @@ function harness(draft = "") {
 	const editor = { text: draft, submitted: [] as string[] };
 	const statuses: [string, ShowStatusOptions | undefined][] = [];
 	const undone = Promise.withResolvers<void>();
-	const navigateTree = vi.fn(async (id: string) => ({ cancelled: false, editorText: prompts[id] }));
+	let leaf = "a2";
+	// A user prompt rewinds past itself and hands its draft back; any other entry becomes the leaf.
+	const navigateTree = vi.fn(async (id: string, _options?: object) => {
+		const target = branch.find(e => e.id === id)!;
+		leaf = id in prompts ? (target.parentId ?? "") : id;
+		return { cancelled: false, editorText: prompts[id] };
+	});
 	const ctx = {
 		sessionManager: {
 			getBranch: () => branch,
 			getEntry: (id: string) => branch.find(e => e.id === id),
-			getLeafId: () => "a2",
+			getLeafId: () => leaf,
 		},
-		session: { navigateTree },
-		editor: {
-			getText: () => editor.text,
-			get pendingImages() {
-				return [];
+		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {} },
+		eventController: { resetTranscriptAnchors: () => {} },
+		statusLine: { refresh: () => {} },
+		cancelGoalContinuation: () => {},
+		cancelPendingSubmission: () => false,
+		updatePendingMessagesDisplay: () => {},
+		clearTransientSessionUi: () => {},
+		composer: {
+			text: () => editor.text,
+			richText: () => [editor.text],
+			pendingImages: [],
+			pendingImageLinks: [],
+			setRichText: (rich: unknown[]) => {
+				editor.text = rich
+					.flat(Infinity)
+					.filter(part => typeof part === "string")
+					.join("");
 			},
 			setDraft: (text: string) => {
 				editor.text = text;
@@ -50,7 +72,6 @@ function harness(draft = "") {
 				editor.text = "";
 			},
 		},
-		ui: { requestRender: vi.fn() },
 		truncateTranscriptFromMessage: () => false,
 		renderInitialMessages: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
@@ -69,7 +90,7 @@ describe("SelectorController turn actions", () => {
 
 		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
 
-		expect(h.navigateTree).toHaveBeenCalledWith("u2", { summarize: false });
+		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
 	});
@@ -83,12 +104,12 @@ describe("SelectorController turn actions", () => {
 		expect(h.editor).toMatchObject({ text: "half-typed", submitted: [] });
 	});
 
-	it("edits a prompt into the editor, and the toast's Undo restores the turns and the draft", async () => {
+	it("edits a prompt into the editor in place, and the toast's Undo moves back to the old leaf with the draft", async () => {
 		const h = harness("half-typed");
 
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
 
-		expect(h.navigateTree).toHaveBeenCalledWith("u1", { summarize: false });
+		expect(h.navigateTree).toHaveBeenCalledWith("u1", REWIND);
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		const [message, options] = h.statuses.at(-1)!;
 		expect(message).toBe("Rewound 2 turns");
@@ -96,7 +117,7 @@ describe("SelectorController turn actions", () => {
 
 		options!.action!.run();
 		await h.undone;
-		expect(h.navigateTree).toHaveBeenLastCalledWith("a2", { summarize: false });
+		expect(h.navigateTree).toHaveBeenLastCalledWith("a2", { requireIdle: true });
 		expect(h.editor.text).toBe("half-typed");
 	});
 });

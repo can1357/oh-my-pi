@@ -2,10 +2,10 @@ import type {
 	MCPAudioContent,
 	MCPContent,
 	MCPImageContent,
-	MCPProgress,
 	MCPResourceContent,
 	MCPTextContent,
-} from "@oh-my-pi/pi-tui/tools/mcp";
+} from "../tools/details/mcp";
+import type { MCPProgress } from "../tools/mcp-progress";
 /**
  * MCP (Model Context Protocol) type definitions.
  *
@@ -18,6 +18,7 @@ import type {
 // =============================================================================
 
 import type { SourceMeta } from "../capability/types";
+import type { MCPElicitRequest, MCPElicitResult } from "./protocol";
 
 export interface JsonRpcRequest {
 	jsonrpc: "2.0";
@@ -94,6 +95,12 @@ interface MCPServerConfigBase {
 	 * parse this option; providers for other tools' formats ignore it.
 	 */
 	instructions?: boolean;
+	/**
+	 * `process.platform` values the server runs on (default: every platform). On any
+	 * other platform discovery skips it, unless enabled by name for the session.
+	 * OMP-specific, parsed by the same providers as `instructions`.
+	 */
+	platforms?: NodeJS.Platform[];
 	/** Authentication configuration (optional) */
 	auth?: MCPAuthConfig;
 	/** OAuth configuration for servers requiring explicit client credentials */
@@ -168,19 +175,6 @@ export interface MCPConfigFile {
 // MCP Protocol Types
 // =============================================================================
 
-/**
- * Latest MCP protocol revision this client negotiates.
- *
- * Sent as `protocolVersion` in the `initialize` request and, for Streamable
- * HTTP, echoed back to the server in the `MCP-Protocol-Version` header on every
- * subsequent request (per the MCP HTTP transport spec). Must track the current
- * stable revision: AWS Bedrock AgentCore Gateway refuses tool calls on an
- * outbound per-user OAuth (`AUTHORIZATION_CODE`) target below `2025-11-25`, and
- * it checks the version *before* consulting its token vault, so an older client
- * is refused even for a caller whose consent is already stored.
- */
-export const MCP_PROTOCOL_VERSION = "2025-11-25";
-
 /** Optionally-sized icon for MCP UI metadata (implementation, tools, resources). */
 export interface MCPIcon {
 	src: string;
@@ -203,6 +197,8 @@ export interface MCPImplementation {
 export interface MCPClientCapabilities {
 	roots?: { listChanged?: boolean };
 	sampling?: Record<string, never>;
+	/** Elicitation modes the client can show the user; see {@link MCPElicitHandler}. */
+	elicitation?: { form?: Record<string, never>; url?: Record<string, never> };
 	experimental?: Record<string, unknown>;
 }
 
@@ -274,9 +270,9 @@ export interface MCPToolCallParams {
 	arguments?: Record<string, unknown>;
 }
 
-/** Structured authentication challenge returned in a tool result. */
+/** Authentication challenge a tool call was refused with. */
 export interface MCPAuthChallenge {
-	/** Values from `_meta["mcp/www_authenticate"]`. */
+	/** Values from the result's `_meta["mcp/www_authenticate"]`, or the HTTP refusal's `WWW-Authenticate` header. */
 	readonly wwwAuthenticate: readonly string[];
 }
 
@@ -287,9 +283,10 @@ export interface MCPToolCallResult {
 	/**
 	 * Machine-readable payload channel (MCP spec 2025-06-18, Tools → Structured
 	 * Content). Servers may return their data here while keeping `content`
-	 * minimal; the bridge surfaces it so it reaches the model.
+	 * minimal; the bridge surfaces it so it reaches the model. Any JSON value,
+	 * `null` included.
 	 */
-	structuredContent?: Record<string, unknown>;
+	structuredContent?: unknown;
 	_meta?: Record<string, unknown>;
 }
 
@@ -305,6 +302,34 @@ export interface MCPRequestOptions {
 	 * `notifications/progress` while pending; each one restarts a default tool-call deadline (never a configured one).
 	 */
 	onProgress?: (progress: MCPProgress) => void;
+	/**
+	 * Receives the JSON-RPC id the transport allocated, before the request is
+	 * written. A `subscriptions/listen` caller needs it: the stream's
+	 * notifications are tagged with that id.
+	 */
+	onRequestId?: (id: string | number) => void;
+	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
+	capabilities?: MCPClientCapabilities;
+}
+
+/**
+ * Asks the user server `serverName`'s form-mode `elicitation/create` and
+ * resolves with their answer. Rejects with the abort reason when `signal` aborts.
+ */
+export type MCPElicitHandler = (
+	serverName: string,
+	request: MCPElicitRequest,
+	signal: AbortSignal | undefined,
+) => Promise<MCPElicitResult>;
+
+/** Options of a request a server may answer with `input_required` (`tools/call`, `prompts/get`, `resources/read`). */
+export interface MCPInputRequestOptions extends MCPRequestOptions {
+	/**
+	 * Answers the server's elicitations. When set the request declares
+	 * form-mode elicitation, so a server may ask the user mid-call; when
+	 * absent nothing is declared and a server must not ask.
+	 */
+	elicit?: MCPElicitHandler;
 }
 
 /** Transport interface - abstracts stdio/http */
@@ -344,6 +369,12 @@ export type TransportFactory = (config: MCPServerConfig) => Promise<MCPTransport
 // MCP Client Types
 // =============================================================================
 
+/** A filesystem root a session exposes to MCP servers. */
+export interface MCPRoot {
+	uri: string;
+	name?: string;
+}
+
 /** Connected MCP server state */
 export interface MCPServerConnection {
 	/** Server name from config */
@@ -368,6 +399,16 @@ export interface MCPServerConnection {
 	instructions?: string;
 	/** Cached prompts (populated on demand) */
 	prompts?: MCPPrompt[];
+	/**
+	 * Roots answered when the server asks `roots/list` through an
+	 * `input_required` result, read at each ask; the project directory when absent.
+	 */
+	roots?: () => MCPRoot[];
+	/**
+	 * Discovery and lists are asked of the server itself and never stored by
+	 * the host: set for connection tests and authentication probes.
+	 */
+	live?: boolean;
 }
 
 /** MCP tool with server context */

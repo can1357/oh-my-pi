@@ -1,5 +1,6 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionPersistenceNotice } from "../session/session-manager";
 
@@ -23,6 +24,27 @@ export function formatPersistenceFailure(message: string): string {
 export function formatPersistenceDurabilityFailure(message: string): string {
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence is still failing at shutdown: ${detail}. The session transcript is not durable; unsaved entries are lost.`;
+}
+
+/**
+ * Write one persistence diagnostic line to stderr and resolve once it is handed off: `process.stderr.write` is
+ * fire-and-forget, so a line buffered behind a backpressured pipe would otherwise be lost when the process exits.
+ * Rejects when the write itself throws (EPIPE).
+ */
+export async function writeStderrLineFlushed(line: string): Promise<void> {
+	if (process.stderr.write(`${line}\n`)) return;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	// A closed stream never emits `drain`; resolve on error/close too so an undeliverable line cannot strand the caller.
+	const settle = (): void => {
+		process.stderr.off("drain", settle);
+		process.stderr.off("error", settle);
+		process.stderr.off("close", settle);
+		resolve();
+	};
+	process.stderr.on("drain", settle);
+	process.stderr.on("error", settle);
+	process.stderr.on("close", settle);
+	await promise;
 }
 
 /**

@@ -5,12 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import {
-	acquireBrowser,
-	type BrowserHandle,
-	type BrowserKind,
-	releaseBrowser,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { acquireBrowser, type BrowserKind, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import {
@@ -21,10 +16,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
+import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
 
 const session = {
 	cwd: process.cwd(),
@@ -38,7 +33,9 @@ const site = Bun.serve({
 	fetch(request) {
 		const html =
 			new URL(request.url).pathname === "/target"
-				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>`
+				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>
+<input id="entry" value="old"><input id="blocked" onbeforeinput="event.preventDefault()">
+<input id="checkbox" type="checkbox" onclick="event.preventDefault()">`
 				: "<title>Human</title><h1>Keep me</h1>";
 		return new Response(html, { headers: { "Content-Type": "text/html" } });
 	},
@@ -65,25 +62,52 @@ async function waitHidden(target: Page): Promise<void> {
 	await target.waitForFunction(() => document.visibilityState === "hidden", { polling: 50, timeout: 5_000 });
 }
 
+/** Acquires `kind` and opens each `[name, target]` tab in order, runs `run`, then releases everything. */
+async function withTabs(kind: BrowserKind, tabs: [string, string][], run: () => Promise<void>): Promise<void> {
+	const handle = await acquireBrowser(kind, { cwd: process.cwd() });
+	try {
+		for (const [name, target] of tabs) await acquireTab(name, handle, { target, timeoutMs: 15_000 });
+		await run();
+	} finally {
+		for (const [name] of tabs) await releaseTab(name).catch(() => undefined);
+		await releaseBrowser(handle, { kill: false });
+	}
+}
+
+const runCode = async (name: string, code: string) =>
+	(await runInTab(name, { code, timeoutMs: 10_000, session })).returnValue;
+
 /** Hovers and clicks the background page through omp, then releases it; hover needs a rendered frame, which a hidden tab never produces. */
 async function driveAndRelease(kind: BrowserKind, target: Page): Promise<void> {
-	const handle: BrowserHandle = await acquireBrowser(kind, { cwd: process.cwd() });
 	const name = `background-${kind.kind}-${process.pid}`;
-	try {
-		await acquireTab(name, handle, { target: "Target", timeoutMs: 15_000 });
-		const result = await runInTab(name, {
-			code: "await tab.hover('#hover'); await tab.click('button'); return [await tab.text('#hover'), await tab.text('button')];",
-			timeoutMs: 10_000,
-			session,
-		});
-		expect(result.returnValue).toEqual(["hovered", "clicked"]);
+	await withTabs(kind, [[name, "Target"]], async () => {
+		expect(
+			await runCode(
+				name,
+				`await tab.hover("#hover");
+await tab.click("button");
+await tab.fill("#entry", "new");
+await tab.type("#entry", "!");
+const refusal = op => op().then(() => "", error => error.message);
+return [
+  await tab.text("#hover"), await tab.text("button"), await tab.value("#entry"),
+  await refusal(() => tab.fill("#blocked", "lost")),
+  await refusal(() => tab.type("#blocked", "lost")),
+  await refusal(() => tab.check("#checkbox")),
+];`,
+			),
+		).toEqual([
+			"hovered",
+			"clicked",
+			"new!",
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not become checked"),
+		]);
 		await releaseTab(name);
 		// The page must not stay focus-emulated once omp lets it go.
 		await waitHidden(target);
-	} finally {
-		await releaseTab(name).catch(() => undefined);
-		await releaseBrowser(handle, { kill: false });
-	}
+	});
 }
 
 interface RelayFixture {
@@ -96,41 +120,49 @@ interface RelayFixture {
 
 /** Headless Chromium running the real relay extension against a relay on a free port, with the tabs of {@link openTabs}. */
 async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise<void> {
-	const port = await findFreeCdpPort();
-	const server = startRelayServer({ port, group: false });
-	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+	const server = startRelayServer({
+		port: 0,
+		group: false,
+		installRegistryFile: path.join(root, "omp", "installs.json"),
+	});
 	let browser: Browser | undefined;
+	let install: FixtureRelayExtension | undefined;
 	try {
-		for (const file of ["manifest.json", "options.html", "options.js"]) {
-			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionDir, file));
-		}
-		const background = await Bun.file(path.join(ASSETS, "background.js.txt")).text();
-		// Point the disposable extension at this relay before its code can dial a user's default relay.
-		await Bun.write(
-			path.join(extensionDir, "background.js"),
-			`chrome.storage.local.set({ port: ${port} }).then(() => {\n${background}\n});`,
-		);
+		install = await prepareRelayExtension(root, server.port);
+		const userDataDir = path.join(root, "profile");
+		await install.configureProfile(userDataDir);
 		browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
 			pipe: true,
-			enableExtensions: [extensionDir],
+			enableExtensions: true,
+			userDataDir,
+			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
 			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
 		});
+		await browser.installExtension(install.dir);
+		const workerUrl = `chrome-extension://${install.id}/background.js`;
 		const extension = await (
-			await browser.waitForTarget(target => target.type() === "service_worker", { timeout: 15_000 })
+			await browser.waitForTarget(target => target.type() === "service_worker" && target.url() === workerUrl, {
+				timeout: 15_000,
+			})
 		).worker();
 		if (!extension) throw new Error("Missing relay extension worker");
-		const cdpUrl = `http://127.0.0.1:${port}`;
+		const cdpUrl = `http://127.0.0.1:${server.port}`;
 		expect(await waitForRelayExtension(cdpUrl)).toBe("ready");
 		const target = await openTabs(browser, url =>
 			extension.evaluate(`chrome.tabs.create({ url: ${JSON.stringify(url)}, active: false })`),
 		);
 		await run({ cdpUrl, extension, target });
 	} finally {
-		await browser?.close();
-		server.stop();
-		await fs.rm(extensionDir, { recursive: true, force: true });
+		try {
+			await browser?.close();
+		} finally {
+			server.stop();
+			await install?.dispose();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -149,45 +181,41 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("background tab input", () => {
 
 	it("keeps a relay page driveable through a second named tab after the first is released", async () => {
 		await withRelay(async ({ cdpUrl, target }) => {
-			const handle = await acquireBrowser({ kind: "relay", cdpUrl }, { cwd: process.cwd() });
-			const names = [`background-first-${process.pid}`, `background-second-${process.pid}`];
-			try {
-				for (const name of names) await acquireTab(name, handle, { target: "Target", timeoutMs: 15_000 });
-				await releaseTab(names[0]!);
-				const result = await runInTab(names[1]!, {
-					code: "await tab.hover('#hover'); return await tab.text('#hover');",
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toBe("hovered");
-				await releaseTab(names[1]!);
-				await waitHidden(target);
-			} finally {
-				for (const name of names) await releaseTab(name).catch(() => undefined);
-				await releaseBrowser(handle, { kill: false });
-			}
+			const [first, second] = [`background-first-${process.pid}`, `background-second-${process.pid}`];
+			await withTabs(
+				{ kind: "relay", cdpUrl },
+				[
+					[first, "Target"],
+					[second, "Target"],
+				],
+				async () => {
+					await releaseTab(first);
+					expect(await runCode(second, "await tab.hover('#hover'); return await tab.text('#hover');")).toBe(
+						"hovered",
+					);
+					await releaseTab(second);
+					await waitHidden(target);
+				},
+			);
 		});
 	}, 60_000);
 
 	it("ends a relay page's emulation when its tab worker dies without closing", async () => {
 		await withRelay(async ({ cdpUrl, target }) => {
-			const handle = await acquireBrowser({ kind: "relay", cdpUrl }, { cwd: process.cwd() });
 			const name = `background-killed-${process.pid}`;
 			// Another live tab keeps omp's relay connection, and with it the page's debugger session, attached.
-			const other = `background-other-${process.pid}`;
-			try {
-				await acquireTab(other, handle, { target: "Human", timeoutMs: 15_000 });
-				await acquireTab(name, handle, { target: "Target", timeoutMs: 15_000 });
+			const tabs: [string, string][] = [
+				[`background-other-${process.pid}`, "Human"],
+				[name, "Target"],
+			];
+			await withTabs({ kind: "relay", cdpUrl }, tabs, async () => {
 				expect(await target.evaluate(() => document.visibilityState)).toBe("visible");
 				const tab = getTabsMapForTest().get(name);
 				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
 				await tab.worker.terminate();
 				await releaseTab(name);
 				await waitHidden(target);
-			} finally {
-				for (const tab of [name, other]) await releaseTab(tab).catch(() => undefined);
-				await releaseBrowser(handle, { kill: false });
-			}
+			});
 		});
 	}, 60_000);
 

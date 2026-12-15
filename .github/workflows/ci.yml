@@ -23,6 +23,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          # A root dependency change (lockfile/catalog/patches) affects every
          # job; without these a lockfile-only push shipped untested — and a
          # release retagged onto such a commit never triggered its run.
@@ -53,6 +57,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          - "bun.lock"
          - "bunfig.toml"
          - "package.json"
@@ -64,6 +72,13 @@ on:
             description: "Skip npm publish"
             type: boolean
             default: false
+         # A main push takes the mode from its release commit's `Signing:`
+         # line (scripts/release.ts --signing), else required.
+         signing:
+            description: "Release signing: best-effort ships a file unsigned when signing it fails, required fails the release, skip signs nothing"
+            type: choice
+            options: [best-effort, required, skip]
+            default: required
 
 # Release runs publish a `v*` tag pushed atomically with main HEAD; sharing
 # the cheap branch-wide `CI-refs/heads/main` group meant a later main push
@@ -79,11 +94,11 @@ concurrency:
 
 env:
    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-   # native_addons builds the pair TS jobs need; native_addons_cross builds the
-   # rest. Together they must equal //:natives-all (checked in the cross job),
-   # so a filegroup addition cannot silently skip both.
-   NATIVES_X64_TARGETS: natives-linux-x64-baseline natives-linux-x64-modern
-   NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64-baseline natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64-baseline natives-win32-arm64 natives-win32-x64-baseline
+   # native_addons builds the linux-x64 addon TS jobs need; native_addons_cross
+   # builds the rest. Together they must equal //:natives-all (checked in the
+   # cross job), so a filegroup addition cannot silently skip both.
+   NATIVES_X64_TARGETS: natives-linux-x64
+   NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64 natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64 natives-win32-arm64 natives-win32-x64
    # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. The
    # SQLite/subprocess-heavy coding-agent suites ran 1.5-2x slower on the
    # previous self-hosted microVM runners, which put several cases
@@ -117,19 +132,32 @@ jobs:
          # Canary tags publish to npm's canary dist-tag (derived script-side), mark
          # the GitHub release prerelease, and skip the stable-only brew tap.
          channel: ${{ steps.detect.outputs.channel }}
+         # best-effort, required or skip: the run's `signing` input, else the
+         # release commit's `Signing:` line, else required. The build manifest
+         # updaters verify is signed in release_build whatever the mode.
+         signing: ${{ steps.detect.outputs.signing }}
       steps:
          # Only a main-branch run needs tags fetched, so `git tag --points-at
          # HEAD` can see the freshly-pushed `v*`. A tag-ref dispatch reads the
          # tag straight from `github.ref_name`, and fetching `--tags` while
          # checkout uses an explicit tag refspec makes git refuse — so scope
          # fetch-tags to main refs.
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
            with:
               fetch-tags: ${{ github.ref == 'refs/heads/main' }}
          - name: Detect release tag at HEAD
            id: detect
            shell: bash
+           env:
+              SIGNING: ${{ inputs.signing }}
            run: |
+              signing=${SIGNING:-$(git log -1 --format=%B | sed -n 's/^Signing: //p' | tail -n 1)}
+              signing=${signing:-required}
+              case $signing in
+                best-effort | required | skip) ;;
+                *) echo "::error::unknown signing mode $signing"; exit 1 ;;
+              esac
+              echo "signing=$signing" >> "$GITHUB_OUTPUT"
               is_release=false
               release_tag=""
               channel=stable
@@ -160,7 +188,7 @@ jobs:
       name: Lint, type check & web build
       runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'vmon-large/from=omp-ci' }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - name: Verify Rust license compliance (cargo-deny 0.20.2)
            run: |
@@ -217,10 +245,10 @@ jobs:
       name: Check MODULE.bazel.lock freshness
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
          - name: Refresh MODULE.bazel.lock
@@ -243,7 +271,7 @@ jobs:
       if: github.event_name != 'pull_request'
       runs-on: vmon-large/from=omp-ci
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - id: cache
            uses: ./.github/actions/bazel-cache
@@ -274,9 +302,9 @@ jobs:
          - name: Rustfmt
            run: bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=rustfmt //crates/...
 
-   # Provides the linux-x64 addon pair every downstream TS job installs.
+   # Provides the linux-x64 addon every downstream TS job installs.
    #
-   # PRs never build. They restore the pair main built for the same native
+   # PRs never build. They restore the addon main built for the same native
    # sources from actions/cache (key = hash of every native build input:
    # toolchain and build settings plus crates/** and BUILD.bazel). With no
    # exact entry (the PR changes native inputs, or main has not built this
@@ -288,7 +316,7 @@ jobs:
    # (a merged grep fix plus its TS test failed 75 PR runs against the
    # 18.3.1 addon). Only main saves; see the save step for why.
    #
-   # Main (vmon, node Bazel cache) builds only the pair here so the TS
+   # Main (vmon, node Bazel cache) builds only linux-x64 here so the TS
    # fan-out starts as soon as it links; native_addons_cross builds every
    # other target in parallel. Job name says "bazel" for continuity
    # with required checks.
@@ -300,7 +328,7 @@ jobs:
          contents: read
          actions: write
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - name: Compute native addon cache key
            id: natives-key
            shell: bash
@@ -309,8 +337,8 @@ jobs:
               # saved for the same inputs.
               NATIVE_INPUTS_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', 'MODULE.bazel', 'MODULE.bazel.lock', 'rust-toolchain.toml', 'rustfmt.toml', '.bazelrc', '.bazelignore', '.bazelversion', 'bazel/**', 'crates/**', 'BUILD.bazel') }}
            run: |
-              echo "prefix=natives-linux-x64-v1-" >> "$GITHUB_OUTPUT"
-              echo "key=natives-linux-x64-v1-$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"
+              echo "prefix=natives-linux-x64-v2-" >> "$GITHUB_OUTPUT"
+              echo "key=natives-linux-x64-v2-$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"
 
          # ---- PR path: main-built addons from actions/cache, else npm ----
          # `ci-natives` is a plain workspace-relative path on purpose: the
@@ -334,9 +362,14 @@ jobs:
               tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"
               echo "Fetching $tarball"
               curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
-              mkdir -p ci-natives/natives-linux-x64-baseline ci-natives/natives-linux-x64-modern
-              cp "$RUNNER_TEMP/package/pi_natives.linux-x64-baseline.node" ci-natives/natives-linux-x64-baseline/
-              cp "$RUNNER_TEMP/package/pi_natives.linux-x64-modern.node" ci-natives/natives-linux-x64-modern/
+              mkdir -p ci-natives/natives-linux-x64
+              # Leaves through 19.4.x named the addon pi_natives.linux-x64-baseline.node.
+              for addon in pi_natives.linux-x64.node pi_natives.linux-x64-baseline.node; do
+                if [ -f "$RUNNER_TEMP/package/$addon" ]; then
+                  cp "$RUNNER_TEMP/package/$addon" ci-natives/natives-linux-x64/pi_natives.linux-x64.node
+                  break
+                fi
+              done
          # Make the addon source visible whenever it is not source-matched,
          # instead of leaving a reviewer to wonder which addons the tests ran.
          - name: Report native addon source
@@ -354,7 +387,7 @@ jobs:
                 echo "::notice title=Native addons from npm::No main-built addon cache entry is available; testing against the latest npm release addons."
               fi
 
-         # ---- main path: bazel build of the linux-x64 pair ----
+         # ---- main path: bazel build of the linux-x64 addon ----
          - id: cache
            if: github.event_name != 'pull_request'
            uses: ./.github/actions/bazel-cache
@@ -413,8 +446,7 @@ jobs:
               loader=node
               if command -v bun >/dev/null 2>&1; then loader=bun; fi
               "$loader" "$RUNNER_TEMP/smoke-addons.js" \
-                "$PWD/ci-natives/natives-linux-x64-baseline/pi_natives.linux-x64-baseline.node" \
-                "$PWD/ci-natives/natives-linux-x64-modern/pi_natives.linux-x64-modern.node"
+                "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
          # whose LRU eviction has already cost the darwin release archives.
@@ -473,13 +505,15 @@ jobs:
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: natives-linux-x64
-              path: ci-natives/natives-linux-x64-*/*.node
+              # The wildcard directory keeps `natives-linux-x64/` in the
+              # artifact; bazel-natives.ts --source expects natives-<target>/.
+              path: ci-natives/natives-*/*.node
               if-no-files-found: error
               retention-days: 1
 
    # The remaining targets (darwin, arm64, musl and win32 cross builds). Only
    # release jobs consume them, so they build beside the TS fan-out instead of
-   # ahead of it: serially after the pair they held every test job back ~10
+   # ahead of it: serially after linux-x64 they held every test job back ~10
    # min on native-changing main pushes. Non-PR only, like rust_validate;
    # the build also keeps the remote cache warm for release runs.
    native_addons_cross:
@@ -487,7 +521,7 @@ jobs:
       if: github.event_name != 'pull_request'
       runs-on: vmon-large/from=omp-ci
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - id: cache
            uses: ./.github/actions/bazel-cache
          - name: Build cross-target native addons
@@ -536,7 +570,7 @@ jobs:
            run: |
               summary=$(sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/bazel-build.log" | grep -E '[0-9]+ processes:' | tail -1 || true)
               echo "::notice title=Bazel build summary::${summary:-no process summary found}"
-         # Everything except the linux-x64 pair, which native_addons ships as
+         # Everything except linux-x64, which native_addons ships as
          # its own small `natives-linux-x64` artifact.
          - name: Upload remaining native addon artifacts
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -544,7 +578,7 @@ jobs:
               name: native-addons
               path: |
                  bazel-bin/natives-*/*.node
-                 !bazel-bin/natives-linux-x64-*/*.node
+                 !bazel-bin/natives-linux-x64/*.node
               if-no-files-found: error
               retention-days: 1
 
@@ -568,11 +602,11 @@ jobs:
          matrix:
             shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent native/unit bucket
            env:
               OMP_TEST_CONCURRENCY: "4"
@@ -586,11 +620,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test workspace packages (TS)
            env:
               OMP_TEST_CONCURRENCY: "4"
@@ -603,11 +637,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent singleton/global-state bucket
            # Keep global Settings/env/fake-timer tests serial; native addon
            # artifacts are still available like every other coding-agent bucket.
@@ -620,11 +654,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Install project-local TUI debug tool dependencies
            run: bun install --cwd .omp/tools --frozen-lockfile
          - name: Test native/TUI/browser-ish packages (TS)
@@ -639,11 +673,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent UI/TUI bucket
            env:
               OMP_TEST_CONCURRENCY: "2"
@@ -656,11 +690,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent runtime bucket
            # Runtime/session tests import native-backed barrels too; keep this
            # separate for concurrency, not as a native-free guardrail.
@@ -675,11 +709,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 15
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: CLI smoke test
            run: bun run ci:test:smoke
 
@@ -689,11 +723,11 @@ jobs:
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Install method smoke tests
            env:
               OMP_INSTALL_TEST_SKIP_NATIVE_BUILD: "1"
@@ -719,7 +753,7 @@ jobs:
       needs: [release_metadata, check, rust_validate, native_addons, native_addons_cross, test_workspace, test_coding_agent_singleton, test_ts_native, test_coding_agent_ui, test_coding_agent_runtime, test_coding_agent_native, test_smoke, install_methods]
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          # Generated-config drift gate: bazel/clippy.bazelrc is maintained by
          # scripts/release.ts (like the lockfiles); a stale file only blocks
@@ -732,7 +766,11 @@ jobs:
    # parallel with the test fan-out; the needs are the two native_addons jobs,
    # whose artifacts supply their addons. bun cross-compiles every target;
    # macOS binaries are Developer ID signed and notarized here too
-   # (rcodesign). release_smoke then runs each binary on its own platform.
+   # (rcodesign). Windows legs Authenticode-sign their addon before embedding
+   # it, then the executable (scripts/codesign.ts); that addon is also
+   # what the npm leaf ships. Windows signing follows the release's signing
+   # mode (required unless relaxed). release_smoke then runs each binary on its own
+   # platform.
    # Publishing (npm leaves, GitHub release, build.stencil.so, core npm) is gated on
    # release_gate downstream.
    release_binary:
@@ -751,7 +789,7 @@ jobs:
                     platform: darwin,
                     target_id: darwin-x64,
                     binary_path: packages/coding-agent/binaries/omp-darwin-x64,
-                    native_targets: darwin-x64-baseline,
+                    native_targets: darwin-x64,
                  }
                - {
                     platform: darwin,
@@ -763,13 +801,13 @@ jobs:
                     platform: linux,
                     target_id: linux-x64,
                     binary_path: packages/coding-agent/binaries/omp-linux-x64,
-                    native_targets: linux-x64-baseline linux-x64-modern,
+                    native_targets: linux-x64,
                  }
                - {
                     platform: linux,
                     target_id: linux-musl-x64,
                     binary_path: packages/coding-agent/binaries/omp-linux-musl-x64,
-                    native_targets: linux-musl-x64-baseline,
+                    native_targets: linux-musl-x64,
                  }
                - {
                     platform: linux,
@@ -787,7 +825,7 @@ jobs:
                     platform: win32,
                     target_id: win32-x64,
                     binary_path: packages/coding-agent/binaries/omp-windows-x64.exe,
-                    native_targets: win32-x64-baseline,
+                    native_targets: win32-x64,
                  }
                # Addon cross-built by Bazel (clang-cl + xwin arm64 splat) in
                # native_addons_cross.
@@ -800,11 +838,13 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
+         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -818,10 +858,34 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: ${{ matrix.native_targets }}
+         # The standalone binary writes its embedded addon to disk and loads it,
+         # where Windows judges the DLL on its own signature. Signed after the
+         # version stamp, which leaves an already stamped addon untouched.
+         # Every signing step follows the release's signing mode: required (the
+         # default) fails the release when Cloud KMS or the timestamp authority
+         # fails it, best-effort leaves the file unsigned, skip signs nothing.
+         # codesign.ts replaces a file only after checking its signature.
+         - name: Sign Windows native addon
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         - name: Upload embedded Windows native addon
+           if: matrix.platform == 'win32'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: natives-release-${{ matrix.target_id }}
+              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
+              if-no-files-found: error
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
            run: bun run ci:release:build-binaries
+         - name: Sign Windows release binary
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           env:
+              BINARY: ${{ matrix.binary_path }}
+           run: bun scripts/codesign.ts sign "$BINARY"
          - name: Sign macOS binary
            # Replaces bun's signature with a Developer ID + hardened-runtime one
            # carrying the required JIT, Apple Events, and library-validation
@@ -840,14 +904,18 @@ jobs:
            with:
               name: omp-binary-${{ matrix.target_id }}
               path: ${{ matrix.binary_path }}
-         # All targets pin the committed viewer manifest. Publish the exact
-         # generated bytes from one binary build rather than rebuilding them.
+         # Every leg generates the viewer from the same commit and pins it into
+         # its binary; bundling is deterministic, so all legs pin identical bytes.
+         # Publish this leg's exact bytes and manifest rather than rebuilding them.
          - name: Upload shared export viewer artifact
            if: matrix.target_id == 'linux-x64'
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: omp-export-viewer
-              path: packages/coding-agent/export-assets/*.js
+              # Common root packages/coding-agent keeps both relative paths.
+              path: |
+                 packages/coding-agent/export-assets/*.js
+                 packages/coding-agent/src/export/html/viewer.generated.json
               if-no-files-found: error
          # Main-only save, after the build so it is off the leg's critical
          # path: caches saved on a tag or branch are readable only by that ref
@@ -944,7 +1012,25 @@ jobs:
            shell: pwsh
            env:
               BINARY: binaries/${{ matrix.binary }}
+              SIGNING: ${{ needs.release_metadata.outputs.signing }}
            run: |
+              # An unsigned file fails only when the release requires signing,
+              # else passes with a warning; a broken or foreign signature fails.
+              function Assert-StencilSigned([string] $Path) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+                if ($signature.Status -eq 'NotSigned') {
+                  if ($env:SIGNING -eq 'required') { throw "$Path is not Authenticode-signed" }
+                  Write-Output "::warning::$Path is not Authenticode-signed"
+                  return
+                }
+                if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+                  throw "Invalid embedded Authenticode signature on ${Path}: $($signature.Status)"
+                }
+                $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+                if ($publisher -cne 'Stencil Labs, Inc.') { throw "Unexpected publisher on ${Path}: $publisher" }
+                if ($null -eq $signature.TimeStamperCertificate) { throw "Missing Authenticode timestamp on $Path" }
+              }
+              Assert-StencilSigned $env:BINARY
               $runtimeDir = Join-Path $env:RUNNER_TEMP "omp-smoke"
               $env:HOME = Join-Path $runtimeDir "home"
               $env:USERPROFILE = $env:HOME
@@ -955,6 +1041,13 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $env:BINARY --smoke-test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # The addon the binary wrote under the smoke HOME and loaded.
+              $addons = @(Get-ChildItem -LiteralPath $runtimeDir -Recurse -File -Filter 'pi_natives.*.node')
+              if ($addons.Count -eq 0) {
+                if ($env:SIGNING -eq 'required') { throw "--smoke-test left no native addon under $runtimeDir to check" }
+                Write-Output "::warning::--smoke-test left no native addon under $runtimeDir to check"
+              }
+              foreach ($addon in $addons) { Assert-StencilSigned $addon.FullName }
 
    # Publishes the six @oh-my-pi/pi-natives-<tag> leaf packages once
    # validation passes and every binary built. Runs on one linux runner: leaf
@@ -978,15 +1071,19 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
               registry-url: "https://registry.npmjs.org"
-         # npm runs under Bun when invoked by the release script; npm 12
-         # requires a newer emulated Node version than Bun 1.3 provides.
-         - name: Ensure npm supports trusted publishing
-           run: npm install -g npm@11.17.0
+         # Trusted publishing needs npm >= 11.5.1; the pin keeps releases off
+         # whatever npm setup-node bundles. OMP_NPM_NODE is resolved here,
+         # before `bun run` puts its node → Bun shim first on PATH: npm under
+         # Bun ran out of memory publishing the 141 MB linux-x64 leaf (v19.4.0).
+         - name: Install npm and pin its Node runtime
+           run: |
+              npm install -g npm@11.17.0
+              echo "OMP_NPM_NODE=$(command -v node)" >> "$GITHUB_ENV"
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -1009,13 +1106,22 @@ jobs:
          - name: Install native addons
            uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern linux-arm64 darwin-x64-baseline darwin-arm64 win32-x64-baseline win32-arm64
+              targets: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
+         # The exact addons release_binary's Windows legs embedded: signed there
+         # after the same stamp, when signing succeeded.
+         - name: Install the embedded Windows native addons
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              pattern: natives-release-win32-*
+              path: packages/natives/native
+              merge-multiple: true
          - name: Publish native leaf packages
            env:
               # Fallback auth: setup-node wrote an .npmrc referencing
               # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
               # publisher for the package (or on a first publish).
               NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+              NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            # The six leaves are independent: each process generates its own
            # packages/natives/npm/<tag> dir and packs into a private temp dir,
            # and the legal payload is tracked in packages/natives, so nothing
@@ -1049,6 +1155,15 @@ jobs:
                 echo "::error title=Native leaf publish::failed: ${failed[*]}"
                 exit 1
               fi
+         # npm prints only the error message; its debug log holds the stack.
+         - name: Upload npm debug logs
+           if: failure()
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: npm-logs-native-leaves
+              path: ${{ runner.temp }}/npm-logs
+              if-no-files-found: ignore
+              retention-days: 7
 
    release_github:
       name: Publish GitHub release
@@ -1060,11 +1175,13 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: write
+         id-token: write
+         attestations: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Generate release notes from CHANGELOGs
            env:
               # `gh release list` (used to find the latest published GitHub
@@ -1080,8 +1197,7 @@ jobs:
               pattern: omp-binary-*
               path: packages/coding-agent/binaries
               merge-multiple: true
-         # Dependency-free build (bun APIs + zip only), so no `bun install`
-         # is needed on this runner.
+         - run: bun install --frozen-lockfile
          - name: Build browser relay artifacts
            run: bun run --cwd packages/browser-relay build
          # Generated after every other release asset is in place and before
@@ -1093,6 +1209,17 @@ jobs:
                 packages/coding-agent/binaries/omp-* \
                 packages/browser-relay/dist/omp-browser-relay-extension.zip \
                 LICENSE
+         # SHA256SUMS.txt.p7s: a detached, timestamped CMS signature from the
+         # Stencil Labs, Inc. code signing certificate, for checks without gh.
+         # Without it (best-effort or skip) the release ships the attestation alone.
+         - name: Sign checksum manifest
+           if: needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign-detached SHA256SUMS.txt
+         - name: Attest checksum manifest
+           uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+           with:
+              subject-path: SHA256SUMS.txt
          - name: Create GitHub Release
            uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
            with:
@@ -1103,6 +1230,7 @@ jobs:
                  packages/browser-relay/dist/omp-browser-relay-extension.zip
                  LICENSE
                  SHA256SUMS.txt
+                 SHA256SUMS.txt.p7s
               body_path: release-notes.md
               generate_release_notes: true
 
@@ -1122,7 +1250,8 @@ jobs:
       needs: [release_metadata, release_gate, release_binary, release_smoke, release_github]
       runs-on: ubuntu-22.04
       # `id-token: write` lets the upload mint the GitHub OIDC token (audience
-      # build.stencil.so) the service authenticates the publisher with.
+      # build.stencil.so) the service authenticates the publisher with, and the
+      # one scripts/codesign.ts reaches Cloud KMS with to sign the build manifest.
       permissions:
          id-token: write
          contents: read
@@ -1130,7 +1259,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Download release binaries
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
@@ -1141,8 +1270,9 @@ jobs:
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
               name: omp-export-viewer
-              path: packages/coding-agent/export-assets
-         # Dependency-free script (bun APIs + curl), so no `bun install`.
+              path: packages/coding-agent
+         # Dependency-free script (bun APIs + curl), so no `bun install`. It signs
+         # the manifest updaters trust, whatever the signing mode, before uploading.
          - name: Publish to build.stencil.so
            run: bun scripts/ci-build-upload.ts "${{ needs.release_metadata.outputs.release-tag }}" packages/coding-agent/binaries/omp-*
 
@@ -1172,15 +1302,16 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
               registry-url: "https://registry.npmjs.org"
-         # npm runs under Bun when invoked by the release script; npm 12
-         # requires a newer emulated Node version than Bun 1.3 provides.
-         - name: Ensure npm supports trusted publishing
-           run: npm install -g npm@11.17.0
+         # See release_native_leaves for the pin and OMP_NPM_NODE.
+         - name: Install npm and pin its Node runtime
+           run: |
+              npm install -g npm@11.17.0
+              echo "OMP_NPM_NODE=$(command -v node)" >> "$GITHUB_ENV"
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -1203,14 +1334,24 @@ jobs:
          - name: Install prebuilt native addons
            uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Publish to npm
            env:
               # Fallback auth: setup-node wrote an .npmrc referencing
               # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
               # publisher for the package (or on a first publish).
               NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+              NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            run: bun run ci:release:publish
+         # npm prints only the error message; its debug log holds the stack.
+         - name: Upload npm debug logs
+           if: failure()
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: npm-logs
+              path: ${{ runner.temp }}/npm-logs
+              if-no-files-found: ignore
+              retention-days: 7
 
    # Regenerate the Homebrew tap formula (can1357/homebrew-tap) from the build
    # release_build just published to build.stencil.so and push it; the formula
@@ -1231,7 +1372,7 @@ jobs:
            if: env.HAS_TAP_KEY == 'true'
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
            if: env.HAS_TAP_KEY == 'true'
          - name: Check out the Homebrew tap
            if: env.HAS_TAP_KEY == 'true'

@@ -1,11 +1,3 @@
-/**
- * Contract (issue #10363): print mode is single-shot by default — it disposes
- * after its prompts, so a background job the run started never reaches the
- * model. With `async.printWake` print mode waits for the run to end: each job
- * result resumes the same run for another loop (a loop may start further jobs),
- * the session ends the run once nothing can resume it, and the text output is
- * the answer of the last loop.
- */
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -25,18 +17,11 @@ function assistant(text: string): AssistantMessage {
 	return { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } as unknown as AssistantMessage;
 }
 
-/**
- * Session whose first prompt starts `jobs` background jobs; the run stays open while any
- * is pending. Once print mode waits for the run's end, each job finishes one macrotask
- * (or `settleMs`) later and resumes the run for a loop answering `result <n>`; the first
- * resumed loop starts `jobsStartedByFirstWake` more jobs. `retryBackoff` puts the prompt
- * loop or the first resumed loop into a retry backoff that, as in the real session, keeps
- * `waitForIdle()` and so `waitForRunEnd()` pending until dispose cancels the retry.
- */
 function sessionWithJobs(
 	settings: Settings,
 	jobs: number,
 	options: {
+		initialPending?: number;
 		jobsNeverFinish?: boolean;
 		jobsStartedByFirstWake?: number;
 		settleMs?: number;
@@ -44,7 +29,7 @@ function sessionWithJobs(
 	} = {},
 ) {
 	const events: string[] = [];
-	let pending = 0;
+	let pending = options.initialPending ?? 0;
 	let last: AssistantMessage | undefined;
 	let delivered = 0;
 	let retrying = false;
@@ -111,155 +96,69 @@ function sessionWithJobs(
 	return { session: session as unknown as AgentSession, events };
 }
 
-function captureStdout(): { lines: string[] } {
+function captureOutput() {
 	const lines: string[] = [];
-	vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, cb?: (err?: Error) => void) => {
+	const errors: string[] = [];
+	vi.spyOn(process.stdout, "write").mockImplementation((chunk, callback) => {
 		lines.push(String(chunk));
-		cb?.();
+		if (typeof callback === "function") callback(null);
 		return true;
-	}) as never);
-	vi.spyOn(process.stderr, "write").mockImplementation((() => true) as never);
-	return { lines };
+	});
+	vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+		errors.push(String(chunk));
+		return true;
+	});
+	return { lines, errors };
 }
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe("print mode async-result wake", () => {
-	test("by default exits after the prompt and disposes with the job still pending", async () => {
-		const { lines } = captureStdout();
-		const { session, events } = sessionWithJobs(Settings.isolated(), 1);
+describe("print mode async-result wake (#10363, #20971)", () => {
+	const messages = ["go"];
 
-		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
-
-		expect(events).toEqual(["prompt:go", "advisor-drain", "advisor-catchup", "dispose(pending=1)"]);
-		expect(lines.join("")).toBe("started\n");
-	});
-
-	test("with async.printWake, every job result resumes the run before the advisor drain and exit", async () => {
-		const { lines } = captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 2);
-
-		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
-
-		expect(events).toEqual([
-			"prompt:go",
-			"wake:1",
-			"wake:2",
-			"advisor-drain",
-			"advisor-catchup",
-			"dispose(pending=0)",
-		]);
-		expect(lines.join("")).toBe("result 2\n");
-	});
-
-	test("with async.printWake, a job started by a resumed loop is waited for and answers last", async () => {
-		const { lines } = captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1, { jobsStartedByFirstWake: 1 });
-
-		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
-
-		expect(events).toEqual([
-			"prompt:go",
-			"wake:1",
-			"wake:2",
-			"advisor-drain",
-			"advisor-catchup",
-			"dispose(pending=0)",
-		]);
-		expect(lines.join("")).toBe("result 2\n");
-	});
-
-	test("with async.printWake, a --max-time beyond the 32-bit timer range does not expire early", async () => {
-		const { lines } = captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1, { settleMs: 30 });
-
-		const code = await runPrintMode(session, {
-			mode: "text",
-			messages: ["go"],
-			deadline: Date.now() + 600 * 60 * 60 * 1000,
+	test.each([
+		{ label: "initial jobs", count: 2, extra: 0, delay: 0, budget: undefined },
+		{ label: "work started by a wake", count: 1, extra: 1, delay: 0, budget: undefined },
+		{ label: "deadline beyond the 32-bit timer range", count: 1, extra: 0, delay: 30, budget: 600 * 60 * 60 * 1000 },
+	])("drains $label before advisor catch-up and prints the last answer", async ({ count, extra, delay, budget }) => {
+		const { lines } = captureOutput();
+		const { session, events } = sessionWithJobs(Settings.isolated(), count, {
+			jobsStartedByFirstWake: extra,
+			settleMs: delay,
 		});
-
-		expect(code).toBe(0);
-		expect(events).toEqual(["prompt:go", "wake:1", "advisor-drain", "advisor-catchup", "dispose(pending=0)"]);
-		expect(lines.join("")).toBe("result 1\n");
+		const deadline = budget === undefined ? undefined : Date.now() + budget;
+		expect(await runPrintMode(session, { mode: "text", messages, deadline })).toBe(0);
+		const wakes = Array.from({ length: count + extra }, (_, index) => `wake:${index + 1}`);
+		expect(events).toEqual(["prompt:go", ...wakes, "advisor-drain", "advisor-catchup", "dispose(pending=0)"]);
+		expect(lines.join("")).toBe(`result ${count + extra}\n`);
 	});
 
-	test("with async.printWake, a run that never reached the model does not wait on background work", async () => {
-		captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1);
-
+	test("does not wait on jobs when no turn was admitted", async () => {
+		captureOutput();
+		const { session, events } = sessionWithJobs(Settings.isolated(), 1, { initialPending: 1, jobsNeverFinish: true });
 		expect(await runPrintMode(session, { mode: "text", messages: [] })).toBe(0);
-
-		expect(events).toEqual(["advisor-drain", "advisor-catchup", "dispose(pending=0)"]);
+		expect(events).toEqual(["advisor-drain", "advisor-catchup", "dispose(pending=1)"]);
 	});
 
-	test("with async.printWake, reaching --max-time while a job runs cancels it at once and fails the run", async () => {
-		const { lines } = captureStdout();
-		const stderr: string[] = [];
-		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-			stderr.push(String(chunk));
-			return true;
-		}) as never);
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1, { jobsNeverFinish: true });
-
-		const code = await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() + 50 });
-
-		expect(code).toBe(1);
-		// no advisor catch-up: the jobs stay live until dispose cancels them
-		expect(events).toEqual(["prompt:go", "advisor-drain", "dispose(pending=1)"]);
-		expect(lines.join("")).toBe("");
-		expect(stderr.join("")).toContain("--max-time reached before the run ended");
-	});
-
-	test("with async.printWake, a deadline already past fails the run without waiting for it", async () => {
-		const { lines } = captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1);
-
-		const code = await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() - 1 });
-
-		expect(code).toBe(1);
-		expect(events).toEqual(["prompt:go", "advisor-drain", "dispose(pending=1)"]);
-		expect(lines.join("")).toBe("");
-	});
-
-	test("with async.printWake, --max-time during a resumed loop's retry backoff still disposes and fails the run", async () => {
-		const { lines } = captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1, { retryBackoff: "follow-up" });
-
-		const code = await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() + 50 });
-
-		expect(code).toBe(1);
-		expect(events).toEqual(["prompt:go", "wake:1", "advisor-drain", "dispose(pending=0)"]);
-		expect(lines.join("")).toBe("");
-	});
-
-	test("with async.printWake, --max-time during the prompt turn's retry backoff with a job pending still disposes", async () => {
-		captureStdout();
-		const settings = Settings.isolated();
-		cfgAsyncPrintWake.override(settings, true);
-		const { session, events } = sessionWithJobs(settings, 1, { retryBackoff: "prompt" });
-
-		const code = await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() + 50 });
-
-		expect(code).toBe(1);
-		expect(events).toEqual(["prompt:go", "advisor-drain", "dispose(pending=1)"]);
-	});
+	test.each([
+		{ label: "job never finishes", budget: 50, pending: 1, options: { jobsNeverFinish: true } },
+		{ label: "already expired", budget: -1, pending: 1, options: {} },
+		{ label: "resumed retry backoff", budget: 50, pending: 0, options: { retryBackoff: "follow-up" } },
+		{ label: "prompt retry backoff", budget: 50, pending: 1, options: { retryBackoff: "prompt" } },
+	] as const)(
+		"cancels at --max-time ($label) without advisor catch-up or an answer",
+		async ({ budget, options, pending }) => {
+			const { lines, errors } = captureOutput();
+			const { session, events } = sessionWithJobs(Settings.isolated(), 1, options);
+			expect(await runPrintMode(session, { mode: "text", messages, deadline: Date.now() + budget })).toBe(1);
+			const wakes = pending === 0 ? ["wake:1"] : [];
+			expect(events).toEqual(["prompt:go", ...wakes, "advisor-drain", `dispose(pending=${pending})`]);
+			expect(lines.join("")).toBe("");
+			expect(errors.join("")).toContain("--max-time reached before the run ended");
+		},
+	);
 });
 
 /** A real AgentSession and AsyncJobManager: the first turn starts a background job and answers STARTED. */
@@ -271,13 +170,13 @@ describe("print mode async-result wake with a real session", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	async function realSession(printWake: boolean) {
+	async function realSession(printWake: boolean, holdsRun?: boolean, settleBeforeAnswer = false) {
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
 		// The job finishes only once print mode waits for the run's end, so only that wait can deliver it.
 		const firstRunIdle = Promise.withResolvers<void>();
 		const mock = createMockModel({
-			handler: context => {
+			handler: async context => {
 				const resultDelivered = context.messages.some(message =>
 					typeof message.content === "string"
 						? message.content.includes("JOB_DONE_42")
@@ -291,8 +190,17 @@ describe("print mode async-result wake with a real session", () => {
 						await firstRunIdle.promise;
 						return "JOB_DONE_42";
 					},
-					{ id: "print-job", ownerId: "Main" },
+					{
+						id: "print-job",
+						ownerId: "Main",
+						origin: holdsRun === undefined ? "command" : "shellChild",
+						holdsRun,
+					},
 				);
+				if (settleBeforeAnswer) {
+					firstRunIdle.resolve();
+					await manager.getJob("print-job")!.promise;
+				}
 				return { content: ["STARTED"] };
 			},
 		});
@@ -306,7 +214,7 @@ describe("print mode async-result wake with a real session", () => {
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const settings = Settings.isolated();
-		if (printWake) cfgAsyncPrintWake.override(settings, true);
+		if (!printWake) cfgAsyncPrintWake.override(settings, false);
 		const session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -316,34 +224,54 @@ describe("print mode async-result wake with a real session", () => {
 			asyncJobManager: manager,
 		});
 		// Without the wake the job must still be running at dispose: keep its gate shut.
-		if (printWake) {
+		if (printWake && holdsRun !== false) {
 			const waitForRunEnd = session.waitForRunEnd.bind(session);
 			vi.spyOn(session, "waitForRunEnd").mockImplementation(async () => {
 				firstRunIdle.resolve();
 				await waitForRunEnd();
 			});
 		}
-		return { session, mock, manager };
+		return { session, mock, manager, finish: firstRunIdle.resolve };
 	}
 
-	test("by default prints the first answer and cancels the job at dispose", async () => {
-		const { lines } = captureStdout();
-		const { session, mock, manager } = await realSession(false);
-
-		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
-
-		expect(lines.join("")).toBe("STARTED\n");
-		expect(mock.calls).toHaveLength(1);
-		expect(manager.getJob("print-job")?.status).toBe("cancelled");
+	test("a passive result racing the final answer cannot start another print turn", async () => {
+		const { lines } = captureOutput();
+		const { session, manager, mock } = await realSession(true, false, true);
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
+			expect(lines.join("")).toBe("STARTED\n");
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			await manager.dispose();
+		}
 	});
 
-	test("with async.printWake, the job result resumes the same run and its answer is printed", async () => {
-		const { lines } = captureStdout();
-		const { session, mock } = await realSession(true);
+	test.each([false, true])("drains only a shell child that holds the run (holdsRun=%s)", async holds => {
+		const { lines } = captureOutput();
+		const { session, manager, mock, finish } = await realSession(true, holds);
+		let aborted = false;
+		const off = manager.onJobsChanged(() => {
+			const row = manager.getJob("print-job");
+			if (row?.abortController.signal.aborted) aborted = true;
+		});
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() + 3000 })).toBe(0);
+			expect(lines.join("")).toBe(holds ? "JOB_DONE_42\n" : "STARTED\n");
+			expect(mock.calls).toHaveLength(holds ? 2 : 1);
+			expect(aborted).toBe(false);
+		} finally {
+			finish();
+			off();
+			await manager.dispose();
+		}
+	});
 
+	test.each([false, true])("delivers job answers only when the wake is enabled (%s)", async wake => {
+		const { lines } = captureOutput();
+		const { session, mock, manager } = await realSession(wake);
 		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
-
-		expect(lines.join("")).toBe("JOB_DONE_42\n");
-		expect(mock.calls).toHaveLength(2);
+		expect(lines.join("")).toBe(wake ? "JOB_DONE_42\n" : "STARTED\n");
+		expect(mock.calls).toHaveLength(wake ? 2 : 1);
+		if (!wake) expect(manager.getJob("print-job")?.status).toBe("cancelled");
 	});
 });

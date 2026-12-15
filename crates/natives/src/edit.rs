@@ -41,8 +41,8 @@ use napi::{
 };
 use napi_derive::napi;
 use omp_edit::{
-	EditError, EditMode, EditResult, PathPolicy, Resolved, Session, UrlResolution,
-	diff_string::{BlockContextSource, generate_diff_string},
+	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
+	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
 	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
@@ -250,6 +250,10 @@ pub struct EditApplyOutcome {
 // Store
 // ═══════════════════════════════════════════════════════════════════════════
 
+fn store_key(path: &str) -> Location {
+	Location::Disk(canonical_key(Path::new(path)))
+}
+
 /// Session-scoped snapshots, clipboard registers, and the no-op loop guard.
 #[napi]
 #[derive(Default)]
@@ -273,7 +277,7 @@ impl EditStore {
 		text: String,
 		seen_lines: Option<Vec<u32>>,
 	) -> String {
-		let key = canonical_key(Path::new(&absolute_path));
+		let key = store_key(&absolute_path);
 		let (_, body) = omp_edit::text::strip_bom(&text);
 		self
 			.inner
@@ -281,8 +285,8 @@ impl EditStore {
 	}
 
 	/// Read `absolutePath` from disk and record it; null when the file is
-	/// unreadable or larger than 64 MiB. Past 4 MiB only the tag is returned:
-	/// no snapshot is retained.
+	/// unreadable or larger than 64 MiB, or the store is closed. Past 4 MiB
+	/// only the tag is returned: no snapshot is retained.
 	#[napi]
 	pub fn record_snapshot_file(
 		&self,
@@ -299,7 +303,7 @@ impl EditStore {
 	pub fn record_seen_lines(&self, absolute_path: String, tag: String, lines: Vec<u32>) {
 		self
 			.inner
-			.record_seen_lines(&canonical_key(Path::new(&absolute_path)), &tag, &lines);
+			.record_seen_lines(&store_key(&absolute_path), &tag, &lines);
 	}
 
 	/// Merge the lines a hashline-formatted `body` displays into the
@@ -310,7 +314,7 @@ impl EditStore {
 		if !lines.is_empty() {
 			self
 				.inner
-				.record_seen_lines(&canonical_key(Path::new(&absolute_path)), &tag, &lines);
+				.record_seen_lines(&store_key(&absolute_path), &tag, &lines);
 		}
 	}
 
@@ -319,16 +323,14 @@ impl EditStore {
 	pub fn head_text(&self, absolute_path: String) -> Option<String> {
 		self
 			.inner
-			.head(&canonical_key(Path::new(&absolute_path)))
+			.head(&store_key(&absolute_path))
 			.map(|s| s.text.to_string())
 	}
 
 	/// Latest recorded tag for `absolutePath`.
 	#[napi]
 	pub fn head_hash(&self, absolute_path: String) -> Option<String> {
-		self
-			.inner
-			.head_hash(&canonical_key(Path::new(&absolute_path)))
+		self.inner.head_hash(&store_key(&absolute_path))
 	}
 
 	/// Recorded text of `absolutePath` tagged `hash`.
@@ -336,7 +338,7 @@ impl EditStore {
 	pub fn by_hash_text(&self, absolute_path: String, hash: String) -> Option<String> {
 		self
 			.inner
-			.by_hash(&canonical_key(Path::new(&absolute_path)), &hash)
+			.by_hash(&store_key(&absolute_path), &hash)
 			.map(|s| s.text.to_string())
 	}
 
@@ -346,27 +348,29 @@ impl EditStore {
 	pub fn seen_lines(&self, absolute_path: String, hash: String) -> Option<Vec<u32>> {
 		self
 			.inner
-			.by_hash(&canonical_key(Path::new(&absolute_path)), &hash)
+			.by_hash(&store_key(&absolute_path), &hash)
 			.and_then(|s| s.seen_lines.map(|set| set.iter().copied().collect()))
 	}
 
 	#[napi]
 	pub fn invalidate(&self, absolute_path: String) {
-		self
-			.inner
-			.invalidate(&canonical_key(Path::new(&absolute_path)));
+		self.inner.invalidate(&store_key(&absolute_path));
 	}
 
 	#[napi]
 	pub fn relocate(&self, from: String, to: String) {
-		self
-			.inner
-			.relocate(&canonical_key(Path::new(&from)), &canonical_key(Path::new(&to)));
+		self.inner.relocate(&store_key(&from), &store_key(&to));
 	}
 
 	#[napi]
 	pub fn clear(&self) {
 		self.inner.clear();
+	}
+
+	/// Empty the store and drop every later write: its owner released it.
+	#[napi]
+	pub fn close(&self) {
+		self.inner.close();
 	}
 }
 
@@ -377,9 +381,10 @@ impl EditStore {
 type PreviewCallback = ThreadsafeFunction<EditPreviewBatch, UnknownReturnValue>;
 type WriterCallback = ThreadsafeFunction<EditWriteRequest, Promise<EditWriteResponse>>;
 
-/// Weak so a session awaiting GC never keeps the event loop alive: every call
+/// Weak so an open session never keeps the event loop alive: every call
 /// happens while the pump's preview callback or `apply`'s pending promise
-/// holds it.
+/// holds it. The host still roots the JS function for as long as this exists,
+/// so the session drops it once closed or applied (`Shared::release_resolver`).
 type ResolverCallback =
 	ThreadsafeFunction<String, Promise<EditUrlResolution>, String, Status, true, true>;
 
@@ -416,13 +421,29 @@ struct Shared {
 	applying:    AtomicBool,
 	wake:        flume::Sender<()>,
 	/// Host internal-URL resolver; without one, misses surface as errors.
-	resolve_url: Option<ResolverCallback>,
+	/// Taken when the session ends: the JS function it roots captures the
+	/// caller's tool and session, which must not wait for this wrapper's
+	/// finalizer (the function itself reaches the wrapper).
+	resolve_url: parking_lot::Mutex<Option<Arc<ResolverCallback>>>,
 }
 
 impl Shared {
 	fn enqueue(&self, op: ArgOp) {
 		self.queue.lock().push(op);
 		let _ = self.wake.try_send(());
+	}
+
+	/// The resolver while the session is live; a pass keeps its clone for its
+	/// own duration.
+	fn resolver(&self) -> Option<Arc<ResolverCallback>> {
+		self.resolve_url.lock().clone()
+	}
+
+	/// Stop rooting the host's resolver function. Passes already running
+	/// finish with their clone.
+	fn release_resolver(&self) {
+		let resolver = self.resolve_url.lock().take();
+		drop(resolver);
 	}
 
 	/// Drop the session's cached file reads, URL answers, and argument buffer
@@ -519,22 +540,19 @@ impl EditWriter for TsfnWriter {
 /// One host round trip for `url`, awaited on the async side (never blocking
 /// a thread on JS). A resolver or promise failure becomes a refusal carrying
 /// the failure message.
-async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlResolution {
+async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 	let answer = match resolver.call_async(Ok(url.to_owned())).await {
 		Ok(promise) => promise.await,
 		Err(err) => Err(err),
 	};
 	match answer {
-		Ok(answer) => UrlResolution {
-			absolute:      answer.path.map(PathBuf::from),
-			error:         answer.error,
-			plan_writable: answer.plan_writable,
-		},
-		Err(err) => UrlResolution {
-			absolute:      None,
-			error:         Some(err.reason),
-			plan_writable: false,
-		},
+		Ok(answer) => UrlAnswer::from_host(
+			url,
+			answer.path.map(PathBuf::from),
+			answer.error,
+			answer.plan_writable,
+		),
+		Err(err) => UrlAnswer::Refused(err.reason),
 	}
 }
 
@@ -587,7 +605,7 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 		return None;
 	}
 	let display = found.iter().next()?.path_lossy().into_owned();
-	Some(Resolved { absolute: cwd.join(&display), display })
+	Some(Resolved { location: cwd.join(&display).into(), display })
 }
 
 /// [`recover_one`] for every path, paired with its answer.
@@ -655,7 +673,7 @@ impl EditSession {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url,
+			resolve_url: parking_lot::Mutex::new(resolve_url.map(Arc::new)),
 		});
 		if let Some(on_preview) = on_preview {
 			napi::bindgen_prelude::spawn(preview_pump(Arc::clone(&shared), rx, on_preview));
@@ -703,7 +721,8 @@ impl EditSession {
 		// without this call's abort signal): every URL target the payload names
 		// is asked again, in one pass, before the first stage.
 		let mut resolved = HashSet::new();
-		if let Some(resolver) = &shared.resolve_url {
+		let resolver = shared.resolver();
+		if let Some(resolver) = &resolver {
 			for url in session.begin_apply_url_targets() {
 				let resolution = resolve_one(resolver, &url).await;
 				resolved.insert(url.clone());
@@ -727,7 +746,7 @@ impl EditSession {
 			}
 			let outcome = session.apply(request.clone(), &writer).await;
 			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &shared.resolve_url
+				&& let Some(resolver) = &resolver
 				&& resolve_misses(&mut session, resolver, &mut resolved).await
 			{
 				continue;
@@ -736,6 +755,8 @@ impl EditSession {
 		};
 		Shared::release(&mut session);
 		drop(session);
+		drop(resolver);
+		shared.release_resolver();
 		Ok(match outcome {
 			Ok(outcome) => EditApplyOutcome {
 				text:       outcome.text,
@@ -775,12 +796,14 @@ impl EditSession {
 	pub fn close(&self) {
 		self.shared.closed.store(true, Ordering::Release);
 		let _ = self.shared.wake.try_send(());
-		// While `apply` runs it owns the buffers and releases them itself. A
+		// While `apply` runs it owns the buffers and the resolver, and releases
+		// them itself. A
 		// busy lock otherwise belongs to a preview pass, which releases on its
 		// way out once it observes `closed`.
 		if self.shared.applying.load(Ordering::Acquire) {
 			return;
 		}
+		self.shared.release_resolver();
 		if let Ok(mut session) = self.shared.session.try_lock() {
 			self.shared.queue.lock().clear();
 			Shared::release(&mut session);
@@ -850,7 +873,8 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 		let Ok(Some(Pass { batch, mut urls, mut paths })) = pass else {
 			return None;
 		};
-		if shared.resolve_url.is_some() {
+		let resolver = shared.resolver();
+		if resolver.is_some() {
 			urls.retain(|url| resolved.insert(url.clone()));
 		} else {
 			urls.clear();
@@ -860,7 +884,7 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 			return Some(batch);
 		}
 		let mut url_answers = Vec::with_capacity(urls.len());
-		if let Some(resolver) = &shared.resolve_url {
+		if let Some(resolver) = &resolver {
 			for url in urls {
 				let resolution = resolve_one(resolver, &url).await;
 				url_answers.push((url, resolution));
@@ -961,6 +985,29 @@ pub fn edit_diff_string(
 	EditDiffResult { diff: output.diff, first_changed_line: output.first_changed_line }
 }
 
+/// Render a numbered diff on the blocking pool, or `null` if it exceeds the
+/// line edit budget.
+#[napi]
+pub async fn edit_diff_preview(
+	old_text: String,
+	new_text: String,
+	path: String,
+	max_edits: u32,
+) -> Result<Option<EditDiffResult>> {
+	napi::bindgen_prelude::spawn_blocking(move || {
+		let _work = native_work();
+		let diff = LineDiff::within(&old_text, &new_text, max_edits as usize)?;
+		let output =
+			diff.numbered(None, &BlockContextSource { path: Some(&path), ..Default::default() });
+		Some(EditDiffResult {
+			diff:               output.diff,
+			first_changed_line: output.first_changed_line,
+		})
+	})
+	.await
+	.map_err(reason)
+}
+
 /// Tool description markdown for `mode`.
 #[napi]
 pub fn edit_description(mode: String) -> Result<String> {
@@ -1025,7 +1072,7 @@ pub struct InlineSloppyRegion {
 	pub payload: String,
 }
 
-/// Locate `*** Edit File: path` payloads the model emitted as plain text.
+/// Locate `@@:open path` payloads the model emitted as plain text.
 #[napi]
 pub fn extract_inline_sloppy_regions(text: String) -> Vec<InlineSloppyRegion> {
 	sloppy::parse::extract_inline_sloppy_regions(&text)
@@ -1138,7 +1185,7 @@ mod tests {
 		tree.write("deep/src/other.ts", "");
 		let recovered = recover_one(&tree.0, "src/a.ts").await.unwrap();
 		assert_eq!(recovered.display, "deep/src/a.ts");
-		assert_eq!(recovered.absolute, tree.0.join("deep/src/a.ts"));
+		assert_eq!(recovered.location, Location::Disk(tree.0.join("deep/src/a.ts")));
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1274,7 +1321,7 @@ mod tests {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url: None,
+			resolve_url: parking_lot::Mutex::new(None),
 		};
 		let args = serde_json::json!({
 			"input": patch,

@@ -7,20 +7,21 @@ import { closeDb, getFileOffset, initDb } from "@oh-my-pi/omp-stats/db";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-reply-links-");
+installStatsTestIsolation("pi-stats-reply-links-");
 
 const timestamp = "2026-11-10T12:00:00.000Z";
 
-function user(id: string, parentId: string | null): object {
-	return { type: "message", id, parentId, timestamp, message: { role: "user", content: "why is this still broken" } };
-}
-
-function assistant(id: string, parentId: string): object {
-	return {
-		type: "message",
-		id,
-		parentId,
-		timestamp,
+const entry = (type: string, id: string, parentId: string | null, fields: Record<string, unknown>) => ({
+	type,
+	id,
+	parentId,
+	timestamp,
+	...fields,
+});
+const user = (id: string, parentId: string | null) =>
+	entry("message", id, parentId, { message: { role: "user", content: "why is this still broken" } });
+const assistant = (id: string, parentId: string) =>
+	entry("message", id, parentId, {
 		message: {
 			role: "assistant",
 			content: [{ type: "text", text: "ok" }],
@@ -38,69 +39,41 @@ function assistant(id: string, parentId: string): object {
 			stopReason: "stop",
 			timestamp: 0,
 		},
-	};
-}
-
+	});
 /** The entries the agent writes between a user message and its reply. */
-function digest(id: string, parentId: string): object {
-	return { type: "custom", id, parentId, timestamp, customType: "system-prompt-digest", data: {} };
-}
-
-function notice(id: string, parentId: string): object {
-	return {
-		type: "custom_message",
-		id,
-		parentId,
-		timestamp,
-		customType: "fleet-moment",
-		content: "load is fine",
-		display: false,
-	};
-}
-
+const digest = (id: string, parentId: string) =>
+	entry("custom", id, parentId, { customType: "system-prompt-digest", data: {} });
+const notice = (id: string, parentId: string) =>
+	entry("custom_message", id, parentId, { customType: "fleet-moment", content: "load is fine", display: false });
 /** Entries that start a new request below a user message: an invoked skill and a `/clear`. */
-function skill(id: string, parentId: string): object {
-	return {
-		type: "custom_message",
-		id,
-		parentId,
-		timestamp,
+const skill = (id: string, parentId: string) =>
+	entry("custom_message", id, parentId, {
 		customType: "skill-prompt",
 		content: "run the skill",
 		display: true,
 		attribution: "user",
-	};
-}
+	});
+const reset = (id: string, parentId: string) => entry("reset_boundary", id, parentId, {});
+const bash = (id: string, parentId: string) =>
+	entry("message", id, parentId, { message: { role: "bashExecution", command: "ls", output: "" } });
 
-function reset(id: string, parentId: string): object {
-	return { type: "reset_boundary", id, parentId, timestamp };
-}
-
-function bash(id: string, parentId: string): object {
-	return { type: "message", id, parentId, timestamp, message: { role: "bashExecution", command: "ls", output: "" } };
-}
-
-function lines(entries: object[]): string {
+function lines(entries: unknown[]): string {
 	return entries.map(entry => `${JSON.stringify(entry)}\n`).join("");
 }
 
-async function writeSession(name: string, entries: object[]): Promise<string> {
+async function writeSession(name: string, entries: unknown[]): Promise<string> {
 	const file = path.join(getSessionsDir(), "--tmp--reply-links", `${name}.jsonl`);
 	await Bun.write(file, lines(entries));
 	return file;
 }
 
-function models(): Record<string, string | null> {
-	const database = new Database(getStatsDbPath(), { readonly: true });
-	try {
-		const rows = database.query("SELECT entry_id, model FROM user_messages ORDER BY entry_id").all() as {
-			entry_id: string;
-			model: string | null;
-		}[];
-		return Object.fromEntries(rows.map(row => [row.entry_id, row.model]));
-	} finally {
-		database.close();
-	}
+async function models(): Promise<Record<string, string | null>> {
+	const rows = (await initDb())
+		.query<{ entry_id: string; model: string | null }, []>(
+			"SELECT entry_id, model FROM user_messages ORDER BY entry_id",
+		)
+		.all();
+	return Object.fromEntries(rows.map(row => [row.entry_id, row.model]));
 }
 
 describe("user message reply links", () => {
@@ -128,14 +101,14 @@ describe("user message reply links", () => {
 		]);
 		await syncAllSessions({ workers: 1 });
 
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: null, u3: "gpt-5.4", u4: null, u5: null });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: null, u3: "gpt-5.4", u4: null, u5: null });
 	});
 
 	it("links a reply that a later sync pass reads, also from a cursor written before replies were tracked", async () => {
 		const file = await writeSession("session", [user("u1", null), digest("d1", "u1")]);
 		const legacy = await writeSession("legacy", [user("u2", null)]);
 		await syncAllSessions({ workers: 1 });
-		expect(models()).toEqual({ u1: null, u2: null });
+		expect(await models()).toEqual({ u1: null, u2: null });
 		expect(getFileOffset(file)?.parserState?.pendingReplies).toEqual({ u1: "u1", d1: "u1" });
 		closeDb();
 
@@ -149,7 +122,7 @@ describe("user message reply links", () => {
 		await fs.appendFile(legacy, lines([assistant("a2", "u2")]));
 		await syncAllSessions({ workers: 1 });
 
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4" });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4" });
 		expect(getFileOffset(file)?.parserState?.pendingReplies).toEqual({});
 	});
 
@@ -176,7 +149,7 @@ describe("user message reply links", () => {
 		expect(getFileOffset(linked)).not.toBeNull();
 
 		await syncAllSessions({ workers: 1 });
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4", u3: null });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4", u3: null });
 		closeDb();
 
 		await initDb();

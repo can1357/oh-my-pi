@@ -33,95 +33,83 @@ async function expectQuarantinedDamage(dbPath: string, damaged: Uint8Array<Array
 	expect(await Bun.file(path.join(path.dirname(dbPath), backupNames[0]!)).bytes()).toEqual(damaged);
 }
 
-test("agent startup quarantines corruption and persists new usage", async () => {
-	await using tempDir = await TempDir.create("@omp-storage-errors-");
-	const dbPath = tempDir.join("agent.db");
-
-	AgentStorage.close();
-	const original = await AgentStorage.open(dbPath);
-	original.recordModelUsage("openai/damaged");
-	AgentStorage.close();
+async function recover<T>(
+	file: string,
+	open: (path: string) => T | Promise<T>,
+	close: (storage: T) => void,
+	seed: (storage: T, recovered: boolean) => unknown | Promise<unknown>,
+	verifyEmpty: (storage: T) => void,
+	verifyReopened: (storage: T) => void,
+): Promise<void> {
+	await using temp = await TempDir.create("omp-storage-errors-");
+	const dbPath = temp.join(file);
+	async function withOpen(run: (storage: T) => unknown | Promise<unknown>) {
+		const storage = await open(dbPath);
+		try {
+			await run(storage);
+		} finally {
+			close(storage);
+		}
+	}
+	await withOpen(storage => seed(storage, false));
 	const damaged = await corruptDatabase(dbPath);
-
-	try {
-		const storage = await AgentStorage.open(dbPath);
-		expect(storage.getModelUsageOrder()).toEqual([]);
-		storage.recordModelUsage("openai/recovered");
-	} finally {
-		AgentStorage.close();
-	}
-
-	const reopened = await AgentStorage.open(dbPath);
-	try {
-		expect(reopened.getModelUsageOrder()).toEqual(["openai/recovered"]);
-	} finally {
-		AgentStorage.close();
-	}
+	await withOpen(async storage => {
+		verifyEmpty(storage);
+		await seed(storage, true);
+	});
+	await withOpen(verifyReopened);
 	await expectQuarantinedDamage(dbPath, damaged);
+}
+
+test("agent startup quarantines corruption and persists new usage", async () => {
+	AgentStorage.close();
+	await recover(
+		"agent.db",
+		path => AgentStorage.open(path),
+		() => AgentStorage.close(),
+		(storage, recovered) => storage.recordModelUsage(recovered ? "openai/recovered" : "openai/damaged"),
+		storage => expect(storage.getModelUsageOrder()).toEqual([]),
+		storage => expect(storage.getModelUsageOrder()).toEqual(["openai/recovered"]),
+	);
 });
 
 test("history startup quarantines corruption and persists searchable prompts", async () => {
-	await using tempDir = await TempDir.create("@omp-storage-errors-");
-	const dbPath = tempDir.join("history.db");
-
 	HistoryStorage.close();
-	const original = HistoryStorage.open(dbPath);
-	await original.add("damaged history prompt", "/damaged", "damaged-session");
-	HistoryStorage.close();
-	const damaged = await corruptDatabase(dbPath);
-
-	try {
-		const storage = HistoryStorage.open(dbPath);
-		expect(storage.getRecent(10)).toEqual([]);
-		await storage.add("recovered searchable prompt", "/recovered", "recovered-session");
-	} finally {
-		HistoryStorage.close();
-	}
-
-	const reopened = HistoryStorage.open(dbPath);
-	try {
-		expect(reopened.search("searchable", 10)).toMatchObject([
-			{
-				prompt: "recovered searchable prompt",
-				cwd: "/recovered",
-				sessionId: "recovered-session",
-			},
-		]);
-	} finally {
-		HistoryStorage.close();
-	}
-	await expectQuarantinedDamage(dbPath, damaged);
+	await recover(
+		"history.db",
+		path => HistoryStorage.open(path),
+		() => HistoryStorage.close(),
+		(storage, recovered) =>
+			recovered
+				? storage.add("recovered searchable prompt", "/recovered", "recovered-session")
+				: storage.add("damaged history prompt", "/damaged", "damaged-session"),
+		storage => expect(storage.getRecent(10)).toEqual([]),
+		storage =>
+			expect(storage.search("searchable", 10)).toMatchObject([
+				{ prompt: "recovered searchable prompt", cwd: "/recovered", sessionId: "recovered-session" },
+			]),
+	);
 });
 
 test("auth startup quarantines corruption and persists new credentials", async () => {
-	await using tempDir = await TempDir.create("@omp-storage-errors-");
-	const dbPath = tempDir.join("auth.db");
-
-	const original = await SqliteAuthCredentialStore.open(dbPath);
-	await original.saveApiKey("damaged-provider", "damaged-secret");
-	original.close();
-	const damaged = await corruptDatabase(dbPath);
-
-	const storage = await SqliteAuthCredentialStore.open(dbPath);
-	try {
-		expect(storage.listProviders()).toEqual([]);
-		expect(storage.getApiKey("damaged-provider")).toBeNull();
-		await storage.saveApiKey("recovered-provider", "recovered-secret");
-	} finally {
-		storage.close();
-	}
-
-	const reopened = await SqliteAuthCredentialStore.open(dbPath);
-	try {
-		expect(reopened.getApiKey("recovered-provider")).toBe("recovered-secret");
-	} finally {
-		reopened.close();
-	}
-	await expectQuarantinedDamage(dbPath, damaged);
+	await recover(
+		"auth.db",
+		path => SqliteAuthCredentialStore.open(path),
+		storage => storage.close(),
+		(storage, recovered) =>
+			recovered
+				? storage.saveApiKey("recovered-provider", "recovered-secret")
+				: storage.saveApiKey("damaged-provider", "damaged-secret"),
+		storage => {
+			expect(storage.listProviders()).toEqual([]);
+			expect(storage.getApiKey("damaged-provider")).toBeNull();
+		},
+		storage => expect(storage.getApiKey("recovered-provider")).toBe("recovered-secret"),
+	);
 });
 
 test("concurrent agent and auth startup share one private recovered database", async () => {
-	await using tempDir = await TempDir.create("@omp-storage-errors-");
+	await using tempDir = await TempDir.create("omp-storage-errors-");
 	const dbPath = tempDir.join("agent.db");
 	const damaged = await corruptDatabase(dbPath);
 
@@ -136,7 +124,7 @@ test("concurrent agent and auth startup share one private recovered database", a
 		agent.recordModelUsage("openai/concurrent-recovery");
 		await auth.saveApiKey("concurrent-provider", "concurrent-secret");
 		expect(agent.getModelUsageOrder()).toEqual(["openai/concurrent-recovery"]);
-		expect(agent.listAuthCredentials("concurrent-provider")).toMatchObject([
+		expect(await agent.listAuthCredentials("concurrent-provider")).toMatchObject([
 			{ credential: { type: "api_key", key: "concurrent-secret" } },
 		]);
 		if (process.platform !== "win32") {
