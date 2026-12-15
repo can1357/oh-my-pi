@@ -29,6 +29,7 @@
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
 - MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
+- In the terminal, the `@` palette's category tabs sit inside a dim rule above the list, so they no longer read as a list row
 - Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
 - In Tern, the paste menu, secret detection, confirmations and extension selectors and prompts appear right above the composer instead of replacing it: the composer folds to one row with your draft under the question (click it to keep typing) and opens again once you answer. Selectors are a card with Cancel and Select, and yes/no questions a single row with their answers as buttons
 - Confirmations you trigger yourself (clearing the prompt, exiting, stopping a turn, deleting a session, forking, dropping a goal, leaving plan mode) no longer post a "waiting for you" notification
