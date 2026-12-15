@@ -4669,7 +4669,7 @@ export class SessionManager {
 	 */
 	#persistUnpublishedRefusedRewrite(): void {
 		if (!this.#unpublishedRefusedRewrite || !this.#sessionFile) {
-			if (this.#diskFailure) throw this.#diskFailure;
+			if (this.#diskFailure && !this.#storage.defersSyncPublish) throw this.#diskFailure;
 			return;
 		}
 		if (!this.#released) {
