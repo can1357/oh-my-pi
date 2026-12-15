@@ -83,7 +83,19 @@ class LiveSignalingError extends Error {
 /** Callbacks emitted by the live WebRTC transport. */
 export interface LiveTransportCallbacks {
 	onEvent(event: LiveServerEvent): void;
-	onOutputLevel(level: number): void;
+	/** The native peer's microphone (after processing) and speaker RMS levels in [0, 1]. */
+	onLevels(input: number, output: number): void;
+}
+
+/** The native peer's devices and microphone processing (all processing on unless turned off). */
+export interface LiveHostAudio {
+	/** Microphone id from `listAudioDevices().inputs`; unset captures from the system default. */
+	inputDeviceId?: string;
+	/** Speaker id from `listAudioDevices().outputs`; unset plays through the system default. */
+	outputDeviceId?: string;
+	echoCancellation?: boolean;
+	noiseSuppression?: boolean;
+	autoGain?: boolean;
 }
 
 /** Configuration required to establish a live call. */
@@ -100,8 +112,8 @@ export interface LiveTransportOptions {
 	voice?: string;
 	/** Earlier conversation the session starts with. */
 	initialItems?: readonly LiveInitialItem[];
-	/** Speaker of the native peer (no {@link sdpOffer}); unset plays through the system default. */
-	outputDeviceId?: string;
+	/** Devices and microphone processing of the native peer (no {@link sdpOffer}), which owns the microphone. */
+	hostAudio?: LiveHostAudio;
 	callbacks: LiveTransportCallbacks;
 	signal?: AbortSignal;
 	/**
@@ -321,16 +333,16 @@ export class LiveTransport {
 					this.#handleServerEvent(payload);
 				}
 			},
-			(error, level) => {
+			(error, levels) => {
 				if (error) {
 					this.#reportFailure(error.message);
 				} else {
-					this.#handleOutputLevel(level);
+					this.#handleLevels(levels.input, levels.output);
 				}
 			},
 			(error, message) => this.#reportFailure(error?.message ?? message),
-			// Diagnostic WAV dumps (decoded + rendered speaker audio) per call.
-			{ audioDumpDir: $env.PI_LIVE_AUDIO_DUMP || undefined, outputDeviceId: this.#options.outputDeviceId },
+			// Diagnostic WAV dumps (decoded + rendered speaker audio, raw + processed microphone) per call.
+			{ ...this.#options.hostAudio, audioDumpDir: $env.PI_LIVE_AUDIO_DUMP || undefined },
 		);
 	}
 
@@ -606,10 +618,11 @@ export class LiveTransport {
 		} catch {}
 	}
 
-	#handleOutputLevel(level: number): void {
-		if (this.#state !== "connected" || !Number.isFinite(level)) return;
+	#handleLevels(input: number, output: number): void {
+		if (this.#state !== "connected") return;
+		const clamp = (level: number): number => (Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0);
 		try {
-			this.#options.callbacks.onOutputLevel(Math.min(1, Math.max(0, level)));
+			this.#options.callbacks.onLevels(clamp(input), clamp(output));
 		} catch {}
 	}
 
@@ -637,13 +650,7 @@ export class LiveTransport {
 		return operation;
 	}
 
-	/** Queue 16 kHz mono Float32 PCM for native Opus transmission. */
-	pushAudio(samples: Float32Array): void {
-		if (this.#state !== "connected" || this.#muted || samples.length === 0) return;
-		this.#peer?.pushAudio(samples);
-	}
-
-	/** Enable or disable the native audio source and discard partial input when muted. */
+	/** Silence or restore the native peer's microphone (it sends silence frames while muted). */
 	async setMuted(muted: boolean): Promise<void> {
 		this.#muted = muted;
 		if (this.#state === "connected") this.#peer?.setMuted(muted);

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type AudioCapture, PowerAssertion } from "@oh-my-pi/pi-natives";
+import { PowerAssertion } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
@@ -11,7 +11,6 @@ import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import * as microphone from "@oh-my-pi/pi-coding-agent/utils/microphone";
 import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
@@ -375,46 +374,5 @@ describe("LiveSessionController with a caller-owned peer", () => {
 			["d2", expect.stringContaining("All five are done.")],
 		]);
 		await session.stop();
-	});
-});
-
-describe("LiveSessionController with the host microphone", () => {
-	it("ends `/live` cleanly when stopped while the microphone is still opening, and closes a late recorder", async () => {
-		const transport = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
-			mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
-		};
-		transport.mockImplementation(function () {
-			return { connect: async () => {}, setMuted: async () => {}, send: async () => {}, close: async () => {} };
-		});
-		const opening = Promise.withResolvers<AbortSignal>();
-		const late = Promise.withResolvers<AudioCapture>();
-		const recorder = { stop: vi.fn() };
-		vi.spyOn(microphone, "openMicrophone").mockImplementation((_onAudio, openSignal) => {
-			opening.resolve(openSignal);
-			return late.promise;
-		});
-		const { ctx, dialogs } = createContext();
-		Object.assign(ctx, {
-			session: {
-				modelRegistry: { authStorage: {} },
-				settings: Settings.isolated(),
-				sessionId: "s1",
-				messages: [],
-				sessionManager: { appendCustomEntry: () => "" },
-				subscribe: () => () => {},
-			},
-		});
-		const controller = new LiveCommandController(ctx);
-		const command = controller.handleCommand();
-		const openSignal = await opening.promise;
-		await controller.stop();
-		expect(openSignal.aborted).toBe(true);
-		expect(dialogs[0]?.closed).toBe(true);
-		// The OS answers the open only after the call ended.
-		late.resolve(recorder as unknown as AudioCapture);
-		await command;
-		expect(recorder.stop).toHaveBeenCalledTimes(1);
-		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(controller.active).toBe(false);
 	});
 });

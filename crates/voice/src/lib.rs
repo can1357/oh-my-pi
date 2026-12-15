@@ -28,6 +28,7 @@ pub mod device;
 pub mod dump;
 pub mod live;
 pub mod loopback;
+pub mod processing;
 
 /// Engine-level result: a human-readable failure message the N-API layer maps
 /// to a JS error verbatim.

@@ -12,7 +12,8 @@
 //!   the requested rate to a realtime callback.
 //! - [`PlaybackStream::start`] / [`PlaybackStream::start_with`] open a speaker
 //!   and accept PCM through [`PlaybackWriter`]; [`PlaybackOptions`] picks the
-//!   device, the jitter reserve, and an optional output dump.
+//!   device, the jitter reserve, and taps of the rendered output (dumps, the
+//!   echo canceller's reference).
 
 use std::sync::{
 	Arc,
@@ -232,7 +233,7 @@ pub struct PlaybackOptions {
 	pub reserve: JitterReserve,
 	/// Receives exactly the samples handed to the device, inserted silence
 	/// and fades included.
-	pub dump:    Option<SampleTap>,
+	pub taps:    Vec<SampleTap>,
 	/// Output device id from [`crate::device::list_outputs`]; `None` plays
 	/// to the system default.
 	pub device:  Option<String>,
@@ -292,9 +293,10 @@ fn is_quiet(samples: &[f32]) -> bool {
 
 /// Running mono playback stream shared by N-API playback and native WebRTC.
 pub struct PlaybackStream {
-	device: Option<PlaybackDevice>,
-	writer: Option<PlaybackWriter>,
-	state:  Arc<PlaybackState>,
+	device:     Option<PlaybackDevice>,
+	writer:     Option<PlaybackWriter>,
+	state:      Arc<PlaybackState>,
+	latency_ms: u32,
 }
 
 impl PlaybackStream {
@@ -310,7 +312,7 @@ impl PlaybackStream {
 	pub fn start(sample_rate: u32, jitter_buffer_ms: u32) -> VoiceResult<Self> {
 		Self::start_with(sample_rate, PlaybackOptions {
 			reserve: JitterReserve::Fixed { ms: jitter_buffer_ms },
-			dump:    None,
+			taps:    Vec::new(),
 			device:  None,
 		})
 	}
@@ -328,7 +330,7 @@ impl PlaybackStream {
 			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
 			Reserve::new(options.reserve, sample_rate),
 			sample_rate as usize * PLAYBACK_FADE_MS / 1000,
-			options.dump,
+			options.taps,
 		);
 		let device = PlaybackDevice::start(
 			config,
@@ -343,8 +345,15 @@ impl PlaybackStream {
 		Ok(Self {
 			device: Some(device),
 			writer: Some(PlaybackWriter { tx, state: Arc::clone(&state) }),
+			latency_ms: playback_drain_periods(config) * PLAYBACK_PERIOD_MS,
 			state,
 		})
+	}
+
+	/// Audio the OS holds between a renderer callback and the speaker, in
+	/// ms: how long after a tap sees samples they are heard.
+	pub const fn device_latency_ms(&self) -> u32 {
+		self.latency_ms
 	}
 
 	/// Clone the producer endpoint used by the remote-audio decoder.
@@ -435,7 +444,8 @@ struct Renderer {
 	/// Level the running fade-out decays from, and samples it has left.
 	tail_level:          f32,
 	tail_left:           usize,
-	dump:                Option<SampleTap>,
+	/// Each receives exactly what the device is handed.
+	taps:                Vec<SampleTap>,
 }
 
 impl Renderer {
@@ -445,7 +455,7 @@ impl Renderer {
 		drain_callbacks: usize,
 		reserve: Reserve,
 		fade: usize,
-		dump: Option<SampleTap>,
+		taps: Vec<SampleTap>,
 	) -> Self {
 		let buffering = match &reserve {
 			Reserve::Fixed(samples) => *samples > 0,
@@ -469,7 +479,7 @@ impl Renderer {
 			fade_in: 0,
 			tail_level: 0.0,
 			tail_left: 0,
-			dump,
+			taps,
 		}
 	}
 
@@ -574,8 +584,8 @@ impl Renderer {
 			}
 		}
 		self.last = output[output.len() - 1];
-		if let Some(dump) = &self.dump {
-			dump.push(output);
+		for tap in &self.taps {
+			tap.push(output);
 		}
 	}
 
@@ -727,7 +737,8 @@ impl Drop for Renderer {
 /// chunks to its callback. Wraps the platform device so N-API callers never
 /// see backend types.
 pub struct CaptureStream {
-	device: Option<CaptureDevice>,
+	device:     Option<CaptureDevice>,
+	latency_ms: u32,
 }
 
 impl CaptureStream {
@@ -756,7 +767,12 @@ impl CaptureStream {
 			Some(id) => format!("Failed to open the microphone \"{id}\": {error}"),
 			None => format!("Failed to open the default microphone: {error}"),
 		})?;
-		Ok(Self { device: Some(device) })
+		Ok(Self { device: Some(device), latency_ms: CAPTURE_PERIOD_MS })
+	}
+
+	/// Audio the OS buffers between the microphone and `on_audio`, in ms.
+	pub const fn device_latency_ms(&self) -> u32 {
+		self.latency_ms
 	}
 
 	/// Stop capture immediately and release the microphone.
@@ -798,7 +814,7 @@ mod tests {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
 		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
-		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, None))
+		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, Vec::new()))
 	}
 
 	/// Live stream at 48 kHz with 20 ms device periods and 20 ms frames.
@@ -814,7 +830,7 @@ mod tests {
 		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
 		let target = DepthTarget::new(48 * target_ms);
 		let reserve = Reserve::new(JitterReserve::Target(target.clone()), 48_000);
-		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, None), target)
+		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, Vec::new()), target)
 	}
 
 	/// Steady live stream: one frame of `level` arrives per device period.
@@ -1250,7 +1266,7 @@ mod tests {
 			CaptureStream::start(16_000, CaptureOptions { device: Some(ID.to_owned()) }, |_| {});
 		let playback = PlaybackStream::start_with(16_000, PlaybackOptions {
 			reserve: JitterReserve::Fixed { ms: 0 },
-			dump:    None,
+			taps:    Vec::new(),
 			device:  Some(ID.to_owned()),
 		});
 		for error in [capture.err(), playback.err()] {

@@ -1,7 +1,8 @@
 //! Native WebRTC media transport for Codex live conversations.
 //!
-//! The TypeScript host owns authenticated signaling and the sideband protocol;
-//! this module owns the realtime WebRTC peer, Opus media, and speaker
+//! The host (omp's TypeScript, or Tern) owns signaling and the sideband
+//! protocol; this module owns the realtime WebRTC peer, the microphone and
+//! its voice processing ([`AudioProcessing`]), Opus media, and speaker
 //! playback. The N-API class in omp-natives is a thin adapter over
 //! [`LivePeerCore`].
 //!
@@ -14,13 +15,13 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		Arc, OnceLock, Weak,
-		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
-use opus::{Application, Channels, Decoder, Encoder};
+use opus::{Channels, Decoder};
 use parking_lot::Mutex;
 use rtc::{
 	media::Sample,
@@ -33,7 +34,10 @@ use rtc::{
 		},
 	},
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+	sync::{oneshot, watch},
+	task::JoinHandle,
+};
 use webrtc::{
 	data_channel::{DataChannel, DataChannelEvent},
 	media_stream::{
@@ -51,20 +55,25 @@ use webrtc::{
 use crate::{
 	VoiceResult,
 	audio::{
-		DepthTarget, JitterReserve, PlaybackOptions, PlaybackState, PlaybackStream, PlaybackWriter,
+		CaptureOptions, CaptureStream, DepthTarget, JitterReserve, PlaybackOptions, PlaybackState,
+		PlaybackStream, PlaybackWriter,
 	},
-	dump::{SampleTap, WavDump},
+	dump::{SampleTap, WavDump, sample_channel},
+	processing::PROCESSING_SAMPLE_RATE,
 };
 
+mod microphone;
+
+use microphone::{MicDumps, MicPipeline, MicStats, MicWorker};
+
+pub use crate::processing::AudioProcessing;
+
 const DATA_CHANNEL_LABEL: &str = "oai-events";
-const INPUT_SAMPLE_RATE: u32 = 16_000;
-const INPUT_FRAME_SAMPLES: usize = 320;
-const INPUT_FRAME_DURATION: Duration = Duration::from_millis(20);
+/// Duration of one encoded microphone packet.
+const MIC_PACKET_DURATION: Duration = Duration::from_millis(20);
 const MAX_ENCODED_OPUS_BYTES: usize = 1_275;
-const MAX_QUEUED_INPUT_SAMPLES: usize = 32_000;
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 const MAX_DECODED_OPUS_SAMPLES: usize = 5_760;
-const OUTPUT_LEVEL_SAMPLES: usize = 2_400;
 const OUTPUT_FRAME_SAMPLES: usize = 960;
 /// Playback depth target, and (re)buffer level, before arrival history
 /// says otherwise.
@@ -100,22 +109,23 @@ enum PeerSignal {
 }
 
 enum InputCommand {
-	Audio(Vec<f32>),
-	Muted(bool),
 	/// The peer connected: resolve the negotiated payload type and start
 	/// sending encoded frames.
 	Connected,
 	Close,
 }
 
-/// Host callbacks for peer lifecycle and media events. Every callback is
-/// invoked from tokio worker threads and must not block (the N-API adapter
-/// forwards through non-blocking threadsafe functions).
+/// Host callbacks for peer lifecycle and media events.
+///
+/// Every callback is invoked from tokio worker or media threads and must not
+/// block (the N-API adapter forwards through non-blocking threadsafe
+/// functions).
 pub struct LiveCallbacks {
 	/// One `oai-events` data-channel text payload.
 	pub event:   Box<dyn Fn(String) + Send + Sync>,
-	/// RMS output level in `[0, 1]`, one report per level window.
-	pub level:   Box<dyn Fn(f64) + Send + Sync>,
+	/// Microphone (after processing) and speaker RMS in `[0, 1]`, one report
+	/// per 50 ms level window.
+	pub levels:  Box<dyn Fn(f64, f64) + Send + Sync>,
 	/// Terminal transport failure; reported at most once per peer.
 	pub failure: Box<dyn Fn(String) + Send + Sync>,
 }
@@ -173,16 +183,25 @@ pub struct LiveAudioStats {
 	pub silence_stretched_ms: f64,
 	/// Queued pause audio skipped to cut latency, in ms.
 	pub silence_dropped_ms: f64,
-	/// 20 ms microphone frames sent to the peer.
+	/// 20 ms microphone packets sent to the peer.
 	pub mic_frames_sent: u64,
-	/// Sent unmuted frames that were pure silence because no captured audio
-	/// was pending.
-	pub mic_silent_frames: u64,
-	/// Sent unmuted frames padded with silence because less than a frame of
-	/// captured audio was pending.
-	pub mic_partial_frames: u64,
-	/// Sent frames silenced by mute.
+	/// Sent packets silenced by mute.
 	pub mic_muted_frames: u64,
+	/// RMS of the captured microphone over the call, before processing.
+	pub mic_input_rms: f64,
+	/// RMS of the microphone over the call, after processing (before mute).
+	pub mic_processed_rms: f64,
+	/// AEC3's latest echo return loss enhancement, in dB; `None` while echo
+	/// cancellation is off or has no estimate yet.
+	pub echo_return_loss_enhancement_db: Option<f64>,
+	/// Capture discontinuities (gaps, overflows, device changes) that reset
+	/// the voice processing.
+	pub mic_discontinuities: u64,
+	/// Speaker reference samples the echo canceller missed because its
+	/// thread fell behind.
+	pub echo_reference_dropped_samples: u64,
+	/// The processing stages this call runs.
+	pub processing: AudioProcessing,
 	/// Samples missing from the audio dump because its writer fell behind or
 	/// failed; zero when dumping is off.
 	pub dump_dropped_samples: u64,
@@ -192,13 +211,21 @@ pub struct LiveAudioStats {
 #[derive(Clone, Debug, Default)]
 pub struct LiveOptions {
 	/// Directory for per-call diagnostic WAV dumps; `None` disables them.
-	/// Each call writes `<unix-ms>-decoded.wav` (decoder output) and
-	/// `<unix-ms>-rendered.wav` (what the speaker received, inserted silence
-	/// and fades included), both 16-bit mono 48 kHz.
+	/// Each call writes, all 16-bit mono 48 kHz:
+	/// - `<unix-ms>-decoded.wav`: the remote decoder's output;
+	/// - `<unix-ms>-rendered.wav`: what the speaker received, inserted silence
+	///   and fades included;
+	/// - `<unix-ms>-mic-raw.wav`: the microphone before processing;
+	/// - `<unix-ms>-mic-processed.wav`: the microphone after processing.
 	pub audio_dump_dir: Option<PathBuf>,
+	/// Microphone device id from [`crate::device::list_inputs`]; `None`
+	/// captures from the system default.
+	pub input_device:   Option<String>,
 	/// Speaker device id from [`crate::device::list_outputs`]; `None` plays
 	/// to the system default.
 	pub output_device:  Option<String>,
+	/// Microphone processing stages; all on by default.
+	pub processing:     AudioProcessing,
 }
 
 /// Per-packet Opus TOC histograms (RFC 6716 §3.1) of the remote stream.
@@ -347,16 +374,16 @@ impl DepthTargetTracker {
 /// Stats shared between the peer and its media tasks.
 #[derive(Default)]
 struct LiveStatsShared {
-	receive:            Mutex<ReceiveStats>,
-	mic_frames_sent:    AtomicU64,
-	mic_silent_frames:  AtomicU64,
-	mic_partial_frames: AtomicU64,
-	mic_muted_frames:   AtomicU64,
+	receive:           Mutex<ReceiveStats>,
+	mic_frames_sent:   AtomicU64,
+	/// Published by the microphone thread.
+	mic:               Mutex<MicStats>,
 	/// Speaker state, retained past close for its underrun counters.
-	playback:           OnceLock<Arc<PlaybackState>>,
-	dump_dropped:       Arc<AtomicU64>,
+	playback:          OnceLock<Arc<PlaybackState>>,
+	dump_dropped:      Arc<AtomicU64>,
+	reference_dropped: Arc<AtomicU64>,
 	/// Playback depth target, set by the decoder task.
-	target:             DepthTarget,
+	target:            DepthTarget,
 }
 
 struct LiveResources {
@@ -365,6 +392,9 @@ struct LiveResources {
 	input_task:        JoinHandle<()>,
 	data_channel_task: JoinHandle<()>,
 	playback:          PlaybackStream,
+	microphone:        CaptureStream,
+	mic_thread:        std::thread::JoinHandle<()>,
+	mic_stop:          Arc<AtomicBool>,
 	dumps:             Vec<WavDump>,
 }
 
@@ -374,11 +404,12 @@ struct OutputSink {
 	dump:     Option<SampleTap>,
 }
 
-/// Decoded and rendered WAV dumps for one call.
+/// The WAV dumps of one call.
 struct CallDumps {
-	decoded:  SampleTap,
-	rendered: SampleTap,
-	writers:  Vec<WavDump>,
+	decoded:    SampleTap,
+	rendered:   SampleTap,
+	microphone: MicDumps,
+	writers:    Vec<WavDump>,
 }
 
 impl CallDumps {
@@ -390,37 +421,42 @@ impl CallDumps {
 		let stamp = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_millis());
-		let (decoded, decoded_writer) = WavDump::create(
-			&dir.join(format!("{stamp}-decoded.wav")),
-			OUTPUT_SAMPLE_RATE,
-			Arc::clone(dropped),
-		)
-		.map_err(fail)?;
-		let (rendered, rendered_writer) = WavDump::create(
-			&dir.join(format!("{stamp}-rendered.wav")),
-			OUTPUT_SAMPLE_RATE,
-			Arc::clone(dropped),
-		)
-		.map_err(fail)?;
-		Ok(Self { decoded, rendered, writers: vec![decoded_writer, rendered_writer] })
+		let mut writers = Vec::with_capacity(4);
+		let mut create = |suffix: &str| {
+			let (tap, writer) = WavDump::create(
+				&dir.join(format!("{stamp}-{suffix}.wav")),
+				OUTPUT_SAMPLE_RATE,
+				Arc::clone(dropped),
+			)
+			.map_err(fail)?;
+			writers.push(writer);
+			Ok::<_, String>(tap)
+		};
+		let decoded = create("decoded")?;
+		let rendered = create("rendered")?;
+		let microphone = MicDumps {
+			raw:       Some(create("mic-raw")?),
+			processed: Some(create("mic-processed")?),
+		};
+		Ok(Self { decoded, rendered, microphone, writers })
 	}
 }
 
-/// WebRTC live-conversation peer: accepts 16 kHz mono PCM input and renders
-/// remote Opus audio to the default speaker. Owned as an `Arc` by the N-API
-/// `LiveWebRtcPeer` wrapper.
+/// WebRTC live-conversation peer: microphone in, remote Opus to the speaker.
+///
+/// The peer owns the call's microphone, processed by [`AudioProcessing`]
+/// against the speaker's echo. Owned as an `Arc` by the N-API
+/// `LiveWebRtcPeer` wrapper and by hosts such as Tern.
 pub struct LivePeerCore {
 	callbacks:        LiveCallbacks,
 	resources:        Mutex<Option<LiveResources>>,
 	signal_tx:        watch::Sender<PeerSignal>,
 	started:          AtomicBool,
 	closing:          AtomicBool,
-	muted:            AtomicBool,
+	muted:            Arc<AtomicBool>,
 	failure_reported: AtomicBool,
-	queued_samples:   AtomicUsize,
 	stats:            Arc<LiveStatsShared>,
-	audio_dump_dir:   Option<PathBuf>,
-	output_device:    Option<String>,
+	options:          LiveOptions,
 }
 
 impl LivePeerCore {
@@ -433,17 +469,15 @@ impl LivePeerCore {
 			signal_tx,
 			started: AtomicBool::new(false),
 			closing: AtomicBool::new(false),
-			muted: AtomicBool::new(false),
+			muted: Arc::new(AtomicBool::new(false)),
 			failure_reported: AtomicBool::new(false),
-			queued_samples: AtomicUsize::new(0),
 			stats: Arc::new(LiveStatsShared {
 				target: DepthTarget::new(
 					OUTPUT_SAMPLE_RATE as usize * OUTPUT_DEPTH_INITIAL_MS as usize / 1000,
 				),
 				..LiveStatsShared::default()
 			}),
-			audio_dump_dir: options.audio_dump_dir,
-			output_device: options.output_device,
+			options,
 		}
 	}
 
@@ -457,6 +491,7 @@ impl LivePeerCore {
 		let playback_max_queued_samples = playback_stat(|state| state.max_queued_samples() as u64);
 		let stretched_samples = playback_stat(PlaybackState::stretched_samples);
 		let trimmed_samples = playback_stat(PlaybackState::trimmed_samples);
+		let mic = *self.stats.mic.lock();
 		let timestamp_units_per_ms = f64::from(OUTPUT_SAMPLE_RATE) / 1000.0;
 		let average_bitrate_bps = if receive.decoded_samples == 0 {
 			0.0
@@ -488,17 +523,23 @@ impl LivePeerCore {
 			playback_underruns,
 			playback_max_queued_samples,
 			mic_frames_sent: self.stats.mic_frames_sent.load(Ordering::Relaxed),
-			mic_silent_frames: self.stats.mic_silent_frames.load(Ordering::Relaxed),
-			mic_partial_frames: self.stats.mic_partial_frames.load(Ordering::Relaxed),
-			mic_muted_frames: self.stats.mic_muted_frames.load(Ordering::Relaxed),
+			mic_muted_frames: mic.muted_frames,
+			mic_input_rms: mic.input_rms(),
+			mic_processed_rms: mic.processed_rms(),
+			echo_return_loss_enhancement_db: mic.echo_return_loss_enhancement_db,
+			mic_discontinuities: mic.discontinuities,
+			echo_reference_dropped_samples: self.stats.reference_dropped.load(Ordering::Relaxed),
+			processing: self.options.processing,
 			dump_dropped_samples: self.stats.dump_dropped.load(Ordering::Relaxed),
 		}
 	}
 
-	/// Start the native media peer and return its SDP offer.
+	/// Open the speaker and the microphone, start the native media peer, and
+	/// return its SDP offer. Waits for the microphone, which the OS may hold
+	/// behind a permission prompt; [`close`](Self::close) cancels that wait.
 	///
-	/// Fails when called twice, after close, or when the speaker, codec,
-	/// peer, track, or data channel cannot be set up.
+	/// Fails when called twice, after close, or when a device, the codec,
+	/// the peer, the track, or the data channel cannot be set up.
 	pub async fn create_offer(self: &Arc<Self>) -> VoiceResult<String> {
 		if self.started.swap(true, Ordering::AcqRel) {
 			return Err("Native live WebRTC peer has already started".to_owned());
@@ -508,19 +549,29 @@ impl LivePeerCore {
 		}
 
 		let dumps = self
+			.options
 			.audio_dump_dir
 			.as_deref()
 			.map(|dir| CallDumps::create(dir, &self.stats.dump_dropped))
 			.transpose()?;
-		let (decoded_dump, rendered_dump, dump_writers) = match dumps {
-			Some(dumps) => (Some(dumps.decoded), Some(dumps.rendered), dumps.writers),
-			None => (None, None, Vec::new()),
+		let (decoded_dump, mut speaker_taps, mic_dumps, dump_writers) = match dumps {
+			Some(dumps) => {
+				(Some(dumps.decoded), vec![dumps.rendered], dumps.microphone, dumps.writers)
+			},
+			None => (None, Vec::new(), MicDumps::default(), Vec::new()),
 		};
+		let capture_dropped = Arc::new(AtomicU64::new(0));
+		let (capture_tap, capture_source) = sample_channel(Arc::clone(&capture_dropped));
+		let microphone = open_microphone(self.options.input_device.clone(), capture_tap);
+		let (reference_tap, reference_source) =
+			sample_channel(Arc::clone(&self.stats.reference_dropped));
+		speaker_taps.push(reference_tap);
 		let playback = PlaybackStream::start_with(OUTPUT_SAMPLE_RATE, PlaybackOptions {
 			reserve: JitterReserve::Target(self.stats.target.clone()),
-			dump:    rendered_dump,
-			device:  self.output_device.clone(),
+			taps:    speaker_taps,
+			device:  self.options.output_device.clone(),
 		})?;
+		let pipeline = MicPipeline::new(self.options.processing, Arc::clone(&self.muted), mic_dumps)?;
 		let playback_tx = playback.writer()?;
 		let _ = self.stats.playback.set(playback.state());
 		let mut media_engine = MediaEngine::default();
@@ -609,6 +660,36 @@ impl LivePeerCore {
 			let _ = peer.close().await;
 			return Err(format!("Failed to install the live SDP offer: {error}"));
 		}
+		let microphone = match self.await_microphone(microphone).await {
+			Ok(microphone) => microphone,
+			Err(error) => {
+				let _ = peer.close().await;
+				return Err(error);
+			},
+		};
+		let (packet_tx, packet_rx) = flume::unbounded();
+		let mic_stop = Arc::new(AtomicBool::new(false));
+		let worker = MicWorker {
+			pipeline,
+			capture: capture_source,
+			capture_dropped,
+			reference: reference_source,
+			delay_ms: (playback.device_latency_ms() + microphone.device_latency_ms()) as i32,
+			packets: packet_tx,
+			core: Arc::downgrade(self),
+			stats: Arc::clone(&self.stats),
+			stop: Arc::clone(&mic_stop),
+		};
+		let mic_thread = match std::thread::Builder::new()
+			.name("omp-live-mic".to_owned())
+			.spawn(move || worker.run())
+		{
+			Ok(thread) => thread,
+			Err(error) => {
+				let _ = peer.close().await;
+				return Err(format!("Failed to start the live microphone thread: {error}"));
+			},
+		};
 		let mut resources_slot = self.resources.lock();
 		if self.closing.load(Ordering::Acquire) {
 			drop(resources_slot);
@@ -621,6 +702,7 @@ impl LivePeerCore {
 			ssrc,
 			sender,
 			input_rx,
+			packet_rx,
 			Arc::downgrade(self),
 			Arc::clone(&self.stats),
 		));
@@ -631,10 +713,34 @@ impl LivePeerCore {
 			input_task,
 			data_channel_task,
 			playback,
+			microphone,
+			mic_thread,
+			mic_stop,
 			dumps: dump_writers,
 		};
 		*resources_slot = Some(resources);
 		Ok(sdp)
+	}
+
+	/// Wait for the microphone to open, giving up when the peer closes.
+	async fn await_microphone(
+		&self,
+		opening: oneshot::Receiver<VoiceResult<CaptureStream>>,
+	) -> VoiceResult<CaptureStream> {
+		let mut signal_rx = self.signal_tx.subscribe();
+		let closed = async {
+			while !matches!(*signal_rx.borrow_and_update(), PeerSignal::Closed) {
+				if signal_rx.changed().await.is_err() {
+					break;
+				}
+			}
+		};
+		tokio::select! {
+			opened = opening => {
+				opened.map_err(|_| "The live microphone opener stopped".to_owned())?
+			},
+			() = closed => Err("Native live WebRTC peer was closed while opening the microphone".to_owned()),
+		}
 	}
 
 	/// Apply the remote SDP answer returned by Codex signaling.
@@ -679,56 +785,10 @@ impl LivePeerCore {
 			.map_err(|_| "Timed out waiting for the live data channel to open".to_owned())?
 	}
 
-	/// Queue 16 kHz mono PCM for Opus transmission. Silently drops audio while
-	/// muted or when the bounded input queue is full.
-	pub fn push_audio(&self, samples: &[f32]) -> VoiceResult<()> {
-		if samples.is_empty() || self.muted.load(Ordering::Acquire) {
-			return Ok(());
-		}
-		let input_tx = self
-			.resources
-			.lock()
-			.as_ref()
-			.map(|resources| resources.input_tx.clone())
-			.ok_or_else(|| "Native live WebRTC peer has not started".to_owned())?;
-		let sample_count = samples.len().min(MAX_QUEUED_INPUT_SAMPLES);
-		let retained = &samples[samples.len() - sample_count..];
-		let queued = self
-			.queued_samples
-			.fetch_add(sample_count, Ordering::AcqRel);
-		if queued.saturating_add(sample_count) > MAX_QUEUED_INPUT_SAMPLES {
-			self
-				.queued_samples
-				.fetch_sub(sample_count, Ordering::AcqRel);
-			return Ok(());
-		}
-		if input_tx
-			.send(InputCommand::Audio(retained.to_vec()))
-			.is_err()
-		{
-			self
-				.queued_samples
-				.fetch_sub(sample_count, Ordering::AcqRel);
-			return Err("Native live audio input is closed".to_owned());
-		}
-		Ok(())
-	}
-
-	/// Enable or disable microphone transmission, discarding partial muted
-	/// frames.
-	pub fn set_muted(&self, muted: bool) -> VoiceResult<()> {
+	/// Send silence instead of the microphone while `muted`; capture and
+	/// echo cancellation keep running so unmuting needs no re-adaptation.
+	pub fn set_muted(&self, muted: bool) {
 		self.muted.store(muted, Ordering::Release);
-		let input_tx = self
-			.resources
-			.lock()
-			.as_ref()
-			.map(|resources| resources.input_tx.clone());
-		if let Some(input_tx) = input_tx {
-			input_tx
-				.send(InputCommand::Muted(muted))
-				.map_err(|_| "Native live audio input is closed".to_owned())?;
-		}
-		Ok(())
 	}
 
 	/// Whether close has begun; lets the adapter's `Drop` skip spawning a
@@ -741,8 +801,8 @@ impl LivePeerCore {
 		(self.callbacks.event)(payload);
 	}
 
-	fn report_level(&self, level: f64) {
-		(self.callbacks.level)(level.clamp(0.0, 1.0));
+	fn report_levels(&self, input: f64, output: f64) {
+		(self.callbacks.levels)(input.clamp(0.0, 1.0), output.clamp(0.0, 1.0));
 	}
 
 	fn mark_open(&self) {
@@ -779,7 +839,14 @@ impl LivePeerCore {
 		if let Some(mut resources) = resources {
 			let _ = resources.input_tx.send(InputCommand::Close);
 			let _ = resources.peer.close().await;
+			let _ = resources.microphone.stop();
 			let _ = resources.playback.stop();
+			resources.mic_stop.store(true, Ordering::Release);
+			let mic_thread = resources.mic_thread;
+			let joined = tokio::task::spawn_blocking(move || {
+				let _ = mic_thread.join();
+			});
+			let _ = tokio::time::timeout(CLOSE_TASK_TIMEOUT, joined).await;
 			let dumps = std::mem::take(&mut resources.dumps);
 			if !dumps.is_empty() {
 				let finish =
@@ -790,7 +857,6 @@ impl LivePeerCore {
 			resources.data_channel_task.abort();
 			let _ = resources.data_channel_task.await;
 		}
-		self.queued_samples.store(0, Ordering::Release);
 		self.signal_tx.send_replace(PeerSignal::Closed);
 	}
 }
@@ -890,121 +956,76 @@ async fn run_data_channel(data_channel: Arc<dyn DataChannel>, core: Weak<LivePee
 	}
 }
 
+/// Open the microphone on its own thread: the OS may hold the open behind a
+/// permission prompt. A stream that opens after its receiver gave up (the
+/// peer closed) is stopped at once.
+fn open_microphone(
+	device: Option<String>,
+	tap: SampleTap,
+) -> oneshot::Receiver<VoiceResult<CaptureStream>> {
+	let (opened_tx, opened_rx) = oneshot::channel();
+	let spawned = std::thread::Builder::new()
+		.name("omp-live-mic-open".to_owned())
+		.spawn(move || {
+			let opened = CaptureStream::start(
+				PROCESSING_SAMPLE_RATE,
+				CaptureOptions { device },
+				move |samples| tap.push(samples),
+			);
+			if let Err(Ok(mut stream)) = opened_tx.send(opened) {
+				let _ = stream.stop();
+			}
+		});
+	if let Err(error) = spawned {
+		let (failed_tx, failed_rx) = oneshot::channel();
+		let _ = failed_tx.send(Err(format!("Failed to start the live microphone opener: {error}")));
+		return failed_rx;
+	}
+	opened_rx
+}
+
+/// Forward encoded microphone packets to the peer once it connects; packets
+/// before that are dropped.
 async fn run_input_audio(
 	track: Arc<TrackLocalStaticSample>,
 	ssrc: SSRC,
 	sender: Arc<dyn RtpSender>,
-	input_rx: flume::Receiver<InputCommand>,
+	commands: flume::Receiver<InputCommand>,
+	packets: flume::Receiver<Bytes>,
 	core: Weak<LivePeerCore>,
 	stats: Arc<LiveStatsShared>,
 ) {
-	let mut encoder = match Encoder::new(INPUT_SAMPLE_RATE, Channels::Mono, Application::Voip) {
-		Ok(encoder) => encoder,
-		Err(error) => {
-			if let Some(core) = core.upgrade() {
-				core.report_failure(format!("Failed to initialize the live Opus encoder: {error}"));
-			}
-			return;
-		},
-	};
-	if let Err(error) = encoder.set_inband_fec(true) {
-		if let Some(core) = core.upgrade() {
-			core.report_failure(format!("Failed to configure the live Opus encoder: {error}"));
-		}
-		return;
-	}
-
-	let mut muted = false;
-	// Encoded frames are discarded until the peer connects and the sender's
-	// negotiated payload type is known.
 	let mut payload_type = None;
-	let mut pending = Vec::with_capacity(INPUT_FRAME_SAMPLES * 2);
-	let mut encoded = [0u8; MAX_ENCODED_OPUS_BYTES];
-	let mut ticker = tokio::time::interval(INPUT_FRAME_DURATION);
-	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-	ticker.tick().await;
 	loop {
 		tokio::select! {
 			biased;
-			command = input_rx.recv_async() => {
-				let Ok(command) = command else {
-					break;
-				};
-				match command {
-					InputCommand::Audio(samples) => {
-						if let Some(core) = core.upgrade() {
-							core.queued_samples.fetch_sub(samples.len(), Ordering::AcqRel);
-						}
-						if muted {
-							continue;
-						}
-						if samples.len() >= MAX_QUEUED_INPUT_SAMPLES {
-							pending.clear();
-							pending.extend_from_slice(&samples[samples.len() - MAX_QUEUED_INPUT_SAMPLES..]);
-							continue;
-						}
-						let overflow = pending
-							.len()
-							.saturating_add(samples.len())
-							.saturating_sub(MAX_QUEUED_INPUT_SAMPLES);
-						if overflow > 0 {
-							pending.drain(..overflow);
-						}
-						pending.extend_from_slice(&samples);
-					},
-					InputCommand::Muted(next_muted) => {
-						muted = next_muted;
-						pending.clear();
-					},
-					InputCommand::Connected => {
-						if payload_type.is_some() {
-							continue;
-						}
-						match negotiated_payload_type(sender.as_ref()).await {
-							Ok(negotiated) => payload_type = Some(negotiated),
-							Err(error) => {
-								if let Some(core) = core.upgrade() {
-									core.report_failure(error);
-								}
-								return;
-							},
-						}
-					},
-					InputCommand::Close => break,
-				}
+			command = commands.recv_async() => match command {
+				Ok(InputCommand::Connected) => {
+					if payload_type.is_some() {
+						continue;
+					}
+					match negotiated_payload_type(sender.as_ref()).await {
+						Ok(negotiated) => payload_type = Some(negotiated),
+						Err(error) => {
+							if let Some(core) = core.upgrade() {
+								core.report_failure(error);
+							}
+							return;
+						},
+					}
+				},
+				Ok(InputCommand::Close) | Err(_) => return,
 			},
-			_ = ticker.tick() => {
-				let mut frame = [0.0f32; INPUT_FRAME_SAMPLES];
-				let fill_counter = if muted {
-					Some(&stats.mic_muted_frames)
-				} else {
-					let consumed = pending.len().min(INPUT_FRAME_SAMPLES);
-					frame[..consumed].copy_from_slice(&pending[..consumed]);
-					if consumed > 0 {
-						pending.copy_within(consumed.., 0);
-						pending.truncate(pending.len() - consumed);
-					}
-					match consumed {
-						0 => Some(&stats.mic_silent_frames),
-						INPUT_FRAME_SAMPLES => None,
-						_ => Some(&stats.mic_partial_frames),
-					}
-				};
-				let encoded_len = match encoder.encode_float(&frame, &mut encoded) {
-					Ok(encoded_len) => encoded_len,
-					Err(error) => {
-						if let Some(core) = core.upgrade() {
-							core.report_failure(format!("Failed to encode live microphone audio: {error}"));
-						}
-						return;
-					},
+			packet = packets.recv_async() => {
+				let Ok(packet) = packet else {
+					return;
 				};
 				let Some(payload_type) = payload_type else {
 					continue;
 				};
 				let sample = Sample {
-					data: Bytes::copy_from_slice(&encoded[..encoded_len]),
-					duration: INPUT_FRAME_DURATION,
+					data: packet,
+					duration: MIC_PACKET_DURATION,
 					..Sample::new(Instant::now())
 				};
 				if let Err(error) = track.write_sample(ssrc, payload_type, &sample, &[]).await {
@@ -1014,9 +1035,6 @@ async fn run_input_audio(
 					return;
 				}
 				stats.mic_frames_sent.fetch_add(1, Ordering::Relaxed);
-				if let Some(counter) = fill_counter {
-					counter.fetch_add(1, Ordering::Relaxed);
-				}
 			},
 		}
 	}
@@ -1068,7 +1086,6 @@ async fn receive_output_audio(
 			return;
 		},
 	};
-	let mut level = OutputLevel::default();
 	let mut depth = DepthTargetTracker::new(stats.target.clone(), Instant::now());
 
 	loop {
@@ -1098,11 +1115,7 @@ async fn receive_output_audio(
 			if let Some(dump) = &output.dump {
 				dump.push(samples);
 			}
-			if !write_output(&output.playback, samples, &core) {
-				return false;
-			}
-			level.observe(samples, &core);
-			true
+			write_output(&output.playback, samples, &core)
 		});
 		*stats.receive.lock() = decoder.stats;
 		match decoded {
@@ -1243,36 +1256,10 @@ fn write_output(playback_tx: &PlaybackWriter, samples: &[f32], core: &Weak<LiveP
 	}
 }
 
-#[derive(Default)]
-struct OutputLevel {
-	sum_squares: f64,
-	samples:     usize,
-}
-
-impl OutputLevel {
-	fn observe(&mut self, decoded: &[f32], core: &Weak<LivePeerCore>) {
-		let mut offset = 0;
-		while offset < decoded.len() {
-			let take = (OUTPUT_LEVEL_SAMPLES - self.samples).min(decoded.len() - offset);
-			for &sample in &decoded[offset..offset + take] {
-				let sample = f64::from(sample);
-				self.sum_squares = sample.mul_add(sample, self.sum_squares);
-			}
-			self.samples += take;
-			offset += take;
-			if self.samples == OUTPUT_LEVEL_SAMPLES {
-				if let Some(core) = core.upgrade() {
-					core.report_level((self.sum_squares / self.samples as f64).sqrt());
-				}
-				self.sum_squares = 0.0;
-				self.samples = 0;
-			}
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
+	use opus::{Application, Encoder};
+
 	use super::*;
 
 	/// Regression guard for #17114: each lost 20 ms frame must be concealed

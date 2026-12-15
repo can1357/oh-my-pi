@@ -628,24 +628,25 @@ export declare class LineMatcher {
   matchLines(text: string): LineMatches
 }
 
-/** WebRTC peer that accepts 16 kHz mono PCM and renders remote Opus audio. */
+/**
+ * WebRTC peer that captures and processes the microphone itself (echo
+ * cancellation, noise suppression, auto gain) and renders remote Opus audio.
+ */
 export declare class LiveWebRtcPeer {
   /**
-   * Create an idle peer and register its event, output-level, and failure
-   * callbacks, plus optional diagnostics.
+   * Create an idle peer and register its event, levels, and failure
+   * callbacks, plus devices, microphone processing, and diagnostics.
    */
-  constructor(onEvent: (error: Error | null, payload: string) => void, onLevel: (error: Error | null, level: number) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveWebRtcPeerOptions | undefined | null)
+  constructor(onEvent: (error: Error | null, payload: string) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveWebRtcPeerOptions | undefined | null)
   /** Start the native media peer and return its SDP offer. */
   createOffer(): Promise<string>
   /** Apply the remote SDP answer returned by Codex signaling. */
   acceptAnswer(sdp: string): Promise<void>
   /** Wait until the `oai-events` data channel is open. */
   waitForOpen(timeoutMs?: number | undefined | null): Promise<void>
-  /** Queue 16 kHz mono floating-point PCM for Opus transmission. */
-  pushAudio(samples: Float32Array): void
   /**
-   * Enable or disable microphone transmission, discarding partial muted
-   * frames.
+   * Send silence instead of the microphone while `muted`; capture and
+   * echo cancellation keep running.
    */
   setMuted(muted: boolean): void
   /**
@@ -3945,6 +3946,16 @@ export interface ListWorkspaceResult {
   unreadableDirectories: Array<WorkspaceDirectoryError>
 }
 
+/** Microphone processing stages a call runs. */
+export interface LiveAudioProcessing {
+  /** AEC3 echo cancellation against the speaker output. */
+  echoCancellation: boolean
+  /** Stationary noise suppression. */
+  noiseSuppression: boolean
+  /** AGC2 adaptive digital gain. */
+  autoGain: boolean
+}
+
 /**
  * Per-call audio diagnostics for a [`LiveWebRtcPeer`].
  *
@@ -4022,25 +4033,44 @@ export interface LiveAudioStats {
    * 80 ms, in ms. Speech is never dropped.
    */
   silenceDroppedMs: number
-  /** 20 ms microphone frames sent to the peer. */
+  /** 20 ms Opus packets (48 kHz mono) sent from the microphone. */
   micFramesSent: number
-  /**
-   * Sent unmuted frames that were pure silence because no captured audio
-   * was pending.
-   */
-  micSilentFrames: number
-  /**
-   * Sent unmuted frames padded with silence because less than 20 ms of
-   * captured audio was pending.
-   */
-  micPartialFrames: number
-  /** Sent frames silenced by mute. */
+  /** RMS of the microphone over the call, before processing (48 kHz). */
+  micInputRms: number
+  /** RMS of the microphone over the call, after processing (before mute). */
+  micProcessedRms: number
+  /** Sent packets silenced by mute. */
   micMutedFrames: number
+  /**
+   * AEC3's latest echo return loss enhancement in dB; absent while echo
+   * cancellation is off or has no estimate yet.
+   */
+  echoReturnLossEnhancementDb?: number
+  /**
+   * Capture discontinuities (gaps, overflows, device changes) that reset
+   * the microphone processing.
+   */
+  micDiscontinuities: number
+  /**
+   * Speaker reference samples the echo canceller missed because its
+   * thread fell behind.
+   */
+  echoReferenceDroppedSamples: number
+  /** Processing stages this call runs. */
+  processing: LiveAudioProcessing
   /**
    * Samples missing from the audio dump (writer behind or failed); zero
    * when dumping is off.
    */
   dumpDroppedSamples: number
+}
+
+/** One level report: RMS in `[0, 1]` over a 50 ms window. */
+export interface LiveLevels {
+  /** Microphone after processing (before mute). */
+  input: number
+  /** What the speaker played. */
+  output: number
 }
 
 /** Remote Opus packets per coded audio bandwidth. */
@@ -4099,6 +4129,21 @@ export interface LiveWebRtcPeerOptions {
    * it.
    */
   outputDeviceId?: string
+  /**
+   * Microphone id from `listAudioDevices().inputs`; unset captures from
+   * the system default. An unknown id fails `createOffer` with an error
+   * naming it.
+   */
+  inputDeviceId?: string
+  /** Cancel the speaker's echo in the microphone (AEC3). Default true. */
+  echoCancellation?: boolean
+  /** Suppress stationary background noise. Default true. */
+  noiseSuppression?: boolean
+  /**
+   * Adapt the microphone's digital gain toward a speech target (AGC2).
+   * Default true.
+   */
+  autoGain?: boolean
 }
 
 /**

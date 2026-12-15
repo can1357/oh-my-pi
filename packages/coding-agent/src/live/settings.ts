@@ -46,6 +46,42 @@ export const cfgLiveOutputDevice = register({
 	},
 });
 
+export const cfgLiveEchoCancellation = register({
+	id: "live.echoCancellation",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Echo Cancellation",
+		description: "Remove the call's own voice from this machine's microphone, so speakers work without headphones",
+	},
+});
+
+export const cfgLiveNoiseSuppression = register({
+	id: "live.noiseSuppression",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Noise Suppression",
+		description: "Suppress steady background noise in this machine's microphone during live calls",
+	},
+});
+
+export const cfgLiveAutoGain = register({
+	id: "live.autoGain",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Auto Gain",
+		description: "Level this machine's microphone volume automatically during live calls",
+	},
+});
+
 function validateLiveEndpoint(raw: unknown): void {
 	if (typeof raw !== "string" || !raw.trim()) return;
 	let protocol: string;
@@ -114,6 +150,21 @@ export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
 	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();
 	const outputDevice = cfgLiveOutputDevice.get(scope)?.trim();
 	return { ...(inputDevice ? { inputDevice } : {}), ...(outputDevice ? { outputDevice } : {}) };
+}
+
+/** Microphone processing of host-route live calls (`live.echoCancellation`, `live.noiseSuppression`, `live.autoGain`). */
+export interface LiveAudioProcessing {
+	readonly echoCancellation: boolean;
+	readonly noiseSuppression: boolean;
+	readonly autoGain: boolean;
+}
+
+export function liveAudioProcessing(scope: ScopeLike): LiveAudioProcessing {
+	return {
+		echoCancellation: cfgLiveEchoCancellation.get(scope),
+		noiseSuppression: cfgLiveNoiseSuppression.get(scope),
+		autoGain: cfgLiveAutoGain.get(scope),
+	};
 }
 
 /** The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's voice. */

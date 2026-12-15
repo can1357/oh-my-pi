@@ -1,10 +1,11 @@
-//! Opt-in WAV dumps of live audio for diagnosis.
+//! Realtime-safe sample hand-off, and opt-in WAV dumps built on it.
 //!
-//! A [`SampleTap`] hands samples from a realtime thread to a dedicated writer
-//! thread without blocking or allocating: it fills recycled fixed-capacity
-//! buffers from a bounded pool and drops (and counts) samples when the writer
-//! falls behind. The writer thread streams 16-bit mono PCM and finalizes the
-//! WAV header when it stops.
+//! [`sample_channel`] connects a realtime producer ([`SampleTap`]) to a
+//! consumer thread ([`SampleSource`]) without blocking or allocating on the
+//! producer: the tap fills recycled fixed-capacity buffers from a bounded
+//! pool and drops (and counts) samples when the consumer falls behind.
+//! [`WavDump`] is one such consumer, streaming 16-bit mono PCM to a file and
+//! finalizing its header when it stops.
 
 use std::{
 	fs::File,
@@ -26,7 +27,7 @@ const TAP_BUFFERS: usize = 32;
 const WRITER_POLL: Duration = Duration::from_millis(50);
 const WAV_HEADER_BYTES: u32 = 44;
 
-/// Realtime-safe producer end of a [`WavDump`].
+/// Realtime-safe producer end of a [`sample_channel`].
 pub struct SampleTap {
 	free:    flume::Receiver<Vec<f32>>,
 	filled:  flume::Sender<Vec<f32>>,
@@ -34,8 +35,8 @@ pub struct SampleTap {
 }
 
 impl SampleTap {
-	/// Queue samples for the writer thread. Never blocks or allocates;
-	/// samples that find no free buffer are dropped and counted.
+	/// Queue samples for the consumer. Never blocks or allocates; samples
+	/// that find no free buffer are dropped and counted.
 	pub fn push(&self, samples: &[f32]) {
 		for chunk in samples.chunks(TAP_BUFFER_SAMPLES) {
 			let Ok(mut buffer) = self.free.try_recv() else {
@@ -55,6 +56,66 @@ impl SampleTap {
 	}
 }
 
+/// Consumer end of a [`sample_channel`]; buffers return to the tap's pool
+/// once handled.
+pub struct SampleSource {
+	filled: flume::Receiver<Vec<f32>>,
+	free:   flume::Sender<Vec<f32>>,
+}
+
+/// Why [`SampleSource::recv_timeout`] returned without samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleWait {
+	/// Nothing arrived in time.
+	Timeout,
+	/// Every tap is gone.
+	Closed,
+}
+
+impl SampleSource {
+	/// Hand the next queued buffer to `handle`, waiting up to `timeout`.
+	pub fn recv_timeout(
+		&self,
+		timeout: Duration,
+		handle: impl FnOnce(&[f32]),
+	) -> Result<(), SampleWait> {
+		match self.filled.recv_timeout(timeout) {
+			Ok(buffer) => {
+				handle(&buffer);
+				let _ = self.free.try_send(buffer);
+				Ok(())
+			},
+			Err(flume::RecvTimeoutError::Timeout) => Err(SampleWait::Timeout),
+			Err(flume::RecvTimeoutError::Disconnected) => Err(SampleWait::Closed),
+		}
+	}
+
+	/// Hand every buffer queued right now to `handle`, oldest first; stops
+	/// after one pool's worth so a running producer cannot keep it busy.
+	pub fn drain(&self, mut handle: impl FnMut(&[f32])) {
+		for _ in 0..TAP_BUFFERS {
+			let Ok(buffer) = self.filled.try_recv() else {
+				return;
+			};
+			handle(&buffer);
+			let _ = self.free.try_send(buffer);
+		}
+	}
+}
+
+/// A tap and its source. `dropped` counts samples the tap had no room for.
+pub fn sample_channel(dropped: Arc<AtomicU64>) -> (SampleTap, SampleSource) {
+	let (free_tx, free_rx) = flume::bounded(TAP_BUFFERS);
+	for _ in 0..TAP_BUFFERS {
+		let _ = free_tx.send(Vec::with_capacity(TAP_BUFFER_SAMPLES));
+	}
+	let (filled_tx, filled_rx) = flume::bounded(TAP_BUFFERS);
+	(SampleTap { free: free_rx, filled: filled_tx, dropped }, SampleSource {
+		filled: filled_rx,
+		free:   free_tx,
+	})
+}
+
 /// Writer thread for one 16-bit mono WAV file. Dropping it asks the thread to
 /// drain and finalize without waiting; [`WavDump::finish`] also waits.
 pub struct WavDump {
@@ -72,29 +133,22 @@ impl WavDump {
 	) -> io::Result<(SampleTap, Self)> {
 		let mut file = BufWriter::new(File::create(path)?);
 		write_header(&mut file, sample_rate, 0)?;
-		let (free_tx, free_rx) = flume::bounded(TAP_BUFFERS);
-		for _ in 0..TAP_BUFFERS {
-			let _ = free_tx.send(Vec::with_capacity(TAP_BUFFER_SAMPLES));
-		}
-		let (filled_tx, filled_rx) = flume::bounded(TAP_BUFFERS);
+		let (tap, source) = sample_channel(Arc::clone(&dropped));
 		let stop = Arc::new(AtomicBool::new(false));
 		let writer = DumpWriter {
 			file,
 			sample_rate,
-			filled: filled_rx,
-			free: free_tx,
+			source,
 			stop: Arc::clone(&stop),
-			dropped: Arc::clone(&dropped),
+			dropped,
 			data_bytes: 0,
 			failed: false,
+			bytes: Vec::with_capacity(TAP_BUFFER_SAMPLES * 2),
 		};
 		let thread = std::thread::Builder::new()
 			.name("omp-live-audio-dump".to_owned())
 			.spawn(move || writer.run())?;
-		Ok((SampleTap { free: free_rx, filled: filled_tx, dropped }, Self {
-			stop,
-			thread: Some(thread),
-		}))
+		Ok((tap, Self { stop, thread: Some(thread) }))
 	}
 
 	/// Stop the writer, wait for it to drain queued samples and finalize the
@@ -116,31 +170,39 @@ impl Drop for WavDump {
 struct DumpWriter {
 	file:        BufWriter<File>,
 	sample_rate: u32,
-	filled:      flume::Receiver<Vec<f32>>,
-	free:        flume::Sender<Vec<f32>>,
+	source:      SampleSource,
 	stop:        Arc<AtomicBool>,
 	dropped:     Arc<AtomicU64>,
 	data_bytes:  u32,
 	failed:      bool,
+	bytes:       Vec<u8>,
 }
 
 impl DumpWriter {
 	fn run(mut self) {
-		let mut bytes = Vec::with_capacity(TAP_BUFFER_SAMPLES * 2);
 		while !self.stop.load(Ordering::Acquire) {
-			match self.filled.recv_timeout(WRITER_POLL) {
-				Ok(buffer) => self.write(buffer, &mut bytes),
-				Err(flume::RecvTimeoutError::Timeout) => {},
-				Err(flume::RecvTimeoutError::Disconnected) => break,
+			let mut received = None;
+			let bytes = &mut self.bytes;
+			match self
+				.source
+				.recv_timeout(WRITER_POLL, |samples| received = Some(encode_pcm(bytes, samples)))
+			{
+				Ok(()) => {
+					if let Some(len) = received {
+						self.append(len);
+					}
+				},
+				Err(SampleWait::Timeout) => {},
+				Err(SampleWait::Closed) => break,
 			}
 		}
 		// Only what was queued at stop: a still-running producer refills
 		// recycled buffers and would keep the drain going forever.
-		for _ in 0..TAP_BUFFERS {
-			let Ok(buffer) = self.filled.try_recv() else {
-				break;
-			};
-			self.write(buffer, &mut bytes);
+		let mut pending = Vec::new();
+		self.source.drain(|samples| pending.push(samples.to_vec()));
+		for samples in pending {
+			let len = encode_pcm(&mut self.bytes, &samples);
+			self.append(len);
 		}
 		if !self.failed {
 			let _ = self
@@ -152,27 +214,30 @@ impl DumpWriter {
 		}
 	}
 
-	/// Append `buffer` as 16-bit PCM, then recycle it to the tap.
-	fn write(&mut self, buffer: Vec<f32>, bytes: &mut Vec<u8>) {
-		let len = buffer.len();
-		let room = (u32::MAX - WAV_HEADER_BYTES - self.data_bytes) as usize / 2;
-		if self.failed || len > room {
+	/// Append the encoded bytes, counting them dropped once the file fails
+	/// or would outgrow the WAV size limit.
+	fn append(&mut self, len: usize) {
+		let room = (u32::MAX - WAV_HEADER_BYTES - self.data_bytes) as usize;
+		if self.failed || self.bytes.len() > room {
 			self.dropped.fetch_add(len as u64, Ordering::Relaxed);
+		} else if self.file.write_all(&self.bytes).is_ok() {
+			self.data_bytes += self.bytes.len() as u32;
 		} else {
-			bytes.clear();
-			for &sample in &buffer {
-				let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-				bytes.extend_from_slice(&pcm.to_le_bytes());
-			}
-			if self.file.write_all(bytes).is_ok() {
-				self.data_bytes += bytes.len() as u32;
-			} else {
-				self.failed = true;
-				self.dropped.fetch_add(len as u64, Ordering::Relaxed);
-			}
+			self.failed = true;
+			self.dropped.fetch_add(len as u64, Ordering::Relaxed);
 		}
-		let _ = self.free.try_send(buffer);
 	}
+}
+
+/// Convert `samples` to 16-bit little-endian PCM in `bytes`; returns the
+/// sample count.
+fn encode_pcm(bytes: &mut Vec<u8>, samples: &[f32]) -> usize {
+	bytes.clear();
+	for &sample in samples {
+		let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+		bytes.extend_from_slice(&pcm.to_le_bytes());
+	}
+	samples.len()
 }
 
 fn write_header(file: &mut impl Write, sample_rate: u32, data_bytes: u32) -> io::Result<()> {

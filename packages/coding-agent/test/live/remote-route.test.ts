@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { AudioCapture } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { LiveClientMessage, LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
@@ -22,7 +21,6 @@ import {
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import * as microphone from "@oh-my-pi/pi-coding-agent/utils/microphone";
 import type { TspEvent, TspQuery, TspReply } from "@oh-my-pi/pi-wire";
 
 afterEach(() => {
@@ -241,7 +239,7 @@ function assistant(text: string): AssistantMessage {
 	};
 }
 
-/** A call whose transports, remote viewer and host microphone are fakes; each transport records its options and sends. */
+/** A call whose transports and remote viewer are fakes; each transport records its options and sends. */
 async function startRoutedCall(host: HostAudioDevices, history: AgentMessage[] = []) {
 	const call = routedCall(host, history);
 	await call.controller.start();
@@ -277,12 +275,10 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 				first.resolve();
 			},
 			close: async () => {},
-			pushAudio: () => {},
 			sdpAnswer: options.sdpOffer === undefined ? undefined : `answer to ${options.sdpOffer}`,
 			voice: undefined,
 		};
 	});
-	vi.spyOn(microphone, "openMicrophone").mockResolvedValue({ stop: () => {} } as unknown as AudioCapture);
 	const remoteCalls: { call: string; handlers: RemoteAudioHandlers }[] = [];
 	const closed: string[] = [];
 	const answered: string[] = [];

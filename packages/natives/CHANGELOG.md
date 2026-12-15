@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- `LiveWebRtcPeer.pushAudio()` is removed: the peer captures the microphone itself, and its second callback reports `{ input, output }` levels instead of one output level
 - `DesktopSession.axQuery` is replaced by `axFind`, which returns `{ nodes, complete, visited, truncated, unread }` so an empty result from a partial walk is distinguishable from absence
 - `AudioCapture` opens with `AudioCapture.open(sampleRate, onAudio)`, whose `wait()` resolves with the capture and whose `cancel()` stops waiting, instead of its constructor: the microphone opens off the JS thread, one open at a time, and a cancelled open releases `onAudio` and closes a microphone the OS opens later ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko))
 
@@ -11,7 +12,8 @@
 
 - `LiveWebRtcPeer.stats()` reports per-call audio diagnostics: packet loss, concealed frames, Opus mode and bandwidth, bitrate, jitter, arrival gaps, playback depth and underruns
 - `listAudioDevices()` lists microphones and speakers; `AudioCapture.open(rate, onAudio, { deviceId })` and `new LiveWebRtcPeer(…, { outputDeviceId })` open a specific one
-- `PI_LIVE_AUDIO_DUMP=<dir>` makes `LiveWebRtcPeer` write each call's decoded and played audio there as WAV files, for diagnosing playback
+- `PI_LIVE_AUDIO_DUMP=<dir>` makes `LiveWebRtcPeer` write each call's decoded and played audio, and its raw and processed microphone, there as WAV files
+- `LiveWebRtcPeer` opens the microphone itself (`inputDeviceId`) and runs it through echo cancellation, noise suppression and auto gain (`echoCancellation`, `noiseSuppression`, `autoGain`, on by default) before sending 48 kHz Opus; `onLevels` reports `{ input, output }`
 - `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
 - A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
 - Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.

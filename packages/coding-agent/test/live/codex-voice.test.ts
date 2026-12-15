@@ -44,7 +44,7 @@ async function signalCodex(options: { voice?: string; initialItems?: LiveSession
 		sessionId: "s1",
 		instructions: "Be brief.",
 		sdpOffer: "v=0 offer",
-		callbacks: { onEvent: () => {}, onOutputLevel: () => {} },
+		callbacks: { onEvent: () => {}, onLevels: () => {} },
 		...options,
 	});
 	const outcome = await transport.connect().then(

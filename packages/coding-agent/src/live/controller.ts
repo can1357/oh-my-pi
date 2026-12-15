@@ -1,8 +1,6 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { AudioCapture } from "@oh-my-pi/pi-natives";
-import { openMicrophone } from "../utils/microphone";
 import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
@@ -28,17 +26,14 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
-import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
+import { OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
-import { liveHostDeviceChoice } from "./settings";
+import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
 import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
-import { rmsLevel } from "../stt/wav";
 
-const MIN_BARGE_IN_LEVEL = 0.04;
-const OUTPUT_ECHO_RATIO = 0.65;
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
 const DELEGATION_CONTEXT_MAX_TURNS = 12;
 const DELEGATION_CONTEXT_MAX_CHARS = 2000;
@@ -186,12 +181,11 @@ export class LiveSessionController {
 	#endpoint: LiveEndpoint | undefined;
 	readonly #transportAbort = new AbortController();
 	/**
-	 * Aborts media opening still in flight when the call stops: a microphone open (the OS may hold it
-	 * indefinitely behind an unanswered permission prompt) or a remote viewer's pending `live-offer`.
+	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
+	 * microphone open, which macOS can hold behind a permission prompt, ends with its transport.)
 	 */
 	readonly #connectAbort = new AbortController();
 	readonly #callId = Symbol("live voice call");
-	#recorder: AudioCapture | undefined;
 	readonly #remoteAudio: RemoteAudioEndpoints;
 	readonly #hostDevices: () => HostAudioDevices;
 	readonly #requestedRoute: LiveRoute | undefined;
@@ -436,7 +430,7 @@ export class LiveSessionController {
 					{
 						onLevels: (input, output) =>
 							this.#guardEvent(() => {
-								if (this.#remoteCall === call) this.#handleRemoteLevels(input, output);
+								if (this.#remoteCall === call) this.#handleLevels(input, output);
 							}),
 						onEnded: error => this.#guardEvent(() => this.#handleRemoteEnded(call, route, error)),
 					},
@@ -463,7 +457,15 @@ export class LiveSessionController {
 			voice: this.#voice,
 			initialItems,
 			sdpOffer,
-			outputDeviceId: route?.kind === "host" ? route.outputDevice : undefined,
+			// The native peer owns the host microphone: its echo cancellation needs the speaker's output.
+			hostAudio:
+				route?.kind === "host"
+					? {
+							inputDeviceId: route.inputDevice,
+							outputDeviceId: route.outputDevice,
+							...liveAudioProcessing(this.#session.settings),
+						}
+					: undefined,
 			signal: this.#transportAbort.signal,
 			callbacks: {
 				// A replaced call's late events belong to no media of this session.
@@ -471,9 +473,9 @@ export class LiveSessionController {
 					this.#guardEvent(() => {
 						if (this.#transport === transport) this.#handleLiveEvent(event);
 					}),
-				onOutputLevel: level =>
+				onLevels: (input, output) =>
 					this.#guardEvent(() => {
-						if (this.#transport === transport) this.#handleOutputLevel(level);
+						if (this.#transport === transport) this.#handleLevels(input, output);
 					}),
 			},
 		});
@@ -490,49 +492,16 @@ export class LiveSessionController {
 		} else if (this.#muted) {
 			await transport.setMuted(true);
 		}
-		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped before recording began.");
-		if (route?.kind !== "host") return;
-		const recorder = await openMicrophone(
-			(error, samples) => {
-				if (error) {
-					this.#reportFailure(error);
-					return;
-				}
-				if (this.#transport === transport) this.#handleMicrophoneAudio(samples);
-			},
-			this.#connectAbort.signal,
-			route.inputDevice,
-		).catch((cause: unknown) => {
-			// Ending the call aborts a pending open: surface the stop, not the AbortError.
-			throw this.#stopped ? (this.#failure ?? new Error("The live session stopped while recording began.")) : cause;
-		});
-		if (this.#stopped || this.#transport !== transport) {
-			try {
-				recorder.stop();
-			} catch {
-				// Preserve the failure that stopped startup.
-			}
-			throw this.#failure ?? new Error("The live session stopped while recording began.");
-		}
-		this.#recorder = recorder;
+		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped before its audio started.");
 	}
 
 	/**
-	 * Closes the current media: the host microphone, the remote viewer's peer, then the Codex call
+	 * Closes the current media: the remote viewer's peer, then the Codex call and its native peer
 	 * (sending `session.close` when `sendClose`; `beforeClose` runs just before the transport closes).
 	 * Returns the first failure; a remote close that fails is only logged (its owner may be gone).
 	 */
 	async #closeMedia(sendClose: boolean, beforeClose?: () => void): Promise<Error | undefined> {
 		let failure: Error | undefined;
-		const recorder = this.#recorder;
-		this.#recorder = undefined;
-		if (recorder) {
-			try {
-				recorder.stop();
-			} catch (cause) {
-				failure = toError(cause);
-			}
-		}
 		const remoteCall = this.#remoteCall;
 		this.#remoteCall = undefined;
 		if (remoteCall) {
@@ -574,7 +543,8 @@ export class LiveSessionController {
 		this.#callbacks.onRoute?.(route);
 	}
 
-	#handleRemoteLevels(input: number, output: number): void {
+	/** Microphone (after processing) and speaker levels from the native peer or the remote viewer. */
+	#handleLevels(input: number, output: number): void {
 		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
@@ -920,34 +890,6 @@ export class LiveSessionController {
 		const index = this.#pendingDelegations.findIndex(entry => entry.id === delegationId);
 		this.#pendingDelegations.splice(0, index + 1);
 		this.#refreshAudioPhase();
-	}
-
-	#handleOutputLevel(level: number): void {
-		this.#outputLevel = clampLevel(level);
-		this.#outputActivity.observe(this.#outputLevel);
-		this.#emitLevels();
-		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
-	}
-
-	#handleMicrophoneAudio(samples: Float32Array): void {
-		if (this.#stopped || !this.#transport) return;
-		try {
-			this.#assertProviderAllowed();
-		} catch (cause) {
-			this.#reportFailure(toError(cause));
-			return;
-		}
-		if (this.#muted) return;
-		this.#inputLevel = rmsLevel(samples);
-		this.#emitLevels();
-		const outputActive = this.#outputLevel > OUTPUT_ACTIVE_LEVEL;
-		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);
-		if (outputActive && this.#inputLevel < echoThreshold) return;
-		try {
-			this.#transport.pushAudio(samples);
-		} catch (cause) {
-			this.#reportFailure(toError(cause));
-		}
 	}
 
 	#addTranscript(role: LiveTranscript["role"], text: string): void {

@@ -8,6 +8,7 @@
 - Starting `/live` partway through a session gives the voice the recent conversation, so it knows what you were discussing
 - `/live` keeps talking while the agent works: you can start another request or chat about something else, a request made while the agent is busy gets a short spoken reply right away, and results of background work are spoken when they finish
 - `/live` has Mic and Speaker buttons (`i`/`o`) that pick this machine's devices (`live.inputDevice`, `live.outputDevice`) or, in a remote Tern session, move the call's audio to a viewer (`Remote: <viewer>`); the viewer who typed `/live` gets its own audio by default
+- `/live` cancels the speaker's echo, suppresses background noise and evens out your mic level, so the voice no longer hears itself on speakers; `live.echoCancellation`, `live.noiseSuppression` and `live.autoGain` turn each off
 - In Tern, clicking a pasted-text chip or its inline label in the composer opens its text to edit in place on the chip
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
