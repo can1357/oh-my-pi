@@ -221,7 +221,12 @@ export class LiveSessionController {
 					return;
 				}
 				this.#handleMicrophoneAudio(samples);
-			}, this.#captureAbort.signal);
+			}, this.#captureAbort.signal).catch((cause: unknown) => {
+				// Ending the call aborts a pending open: surface the stop, not the AbortError.
+				throw this.#stopped
+					? (this.#failure ?? new Error("The live session stopped while recording began."))
+					: cause;
+			});
 			if (this.#stopped) {
 				try {
 					recorder.stop();
