@@ -445,6 +445,28 @@
 - Binary bash output no longer produces spurious image attachments ([#22744](https://github.com/can1357/oh-my-pi/issues/22744)).
 - `/precise` checks for changes to sessions, services, user data, and version history before acting on a predicted follow-up.
 - A `/tan` transcript no longer ends with a duplicate card for the tangent itself.
+- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
+
+- `/live` no longer marks the window ready or sends a completion notification after every delegated turn
+- In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
+- In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
+- `/live` no longer plays 120 ms of synthesized noise when the server sends an empty audio packet
+- `/live` speech no longer has short pauses mid-sentence on Wi-Fi: playback buffers more when the network gets jumpy, adjusting only in the pauses between sentences
+- An unavailable `live.voice` (such as `marin`) fails right away with the list of available voices instead of timing out after 20 s
+- Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
+- In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
+- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
+- Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
+- Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held
+- With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
+- A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
+- Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
+- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
+- In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
+- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
+- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
+- `@` completion no longer lists a running session twice, once as a peer and once from history
+- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 ### Removed
 
