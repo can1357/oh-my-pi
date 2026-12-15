@@ -14,6 +14,10 @@ def _make_computer():
             if value.flags & re.DOTALL:
                 flags += "s"
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
+        if isinstance(value, dict):
+            return {key: _encode_arg(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_encode_arg(item) for item in value]
         return value
 
     def _arguments(args, kwargs):
@@ -279,7 +283,44 @@ def _make_computer():
         async def holdMouse(self, x, y, options=None, **kwargs):
             return await self._method("holdMouse", (x, y, options), kwargs)
 
-    class _Display(_InputTarget):
+    class _SystemAudio(_Namespace):
+        async def backend(self):
+            return await self._method("backend", (), {})
+
+        async def record(self, options=None, **kwargs):
+            return await self._method("record", (options,) if options is not None else (), kwargs)
+
+        async def stop(self):
+            return await self._method("stop", (), {})
+
+    class _ObservedTarget(_InputTarget):
+        __slots__ = ()
+
+        async def observe(self, options=None, **kwargs):
+            sent = options if options is not None else {k: v for k, v in kwargs.items() if v is not None}
+            silent = isinstance(sent, dict) and bool(sent.get("silent"))
+            observation = await self._method("observe", (options,), kwargs)
+            return observation if silent or not isinstance(observation, dict) else _Observation(observation)
+
+        async def captureScoped(self, *args, **kwargs):
+            return await self._method("captureScoped", args, kwargs)
+
+        async def frames(self, observation_id, *args, **kwargs):
+            return await self._method("frames", (observation_id, *args), kwargs)
+
+        async def canvas(self, observation_id, command):
+            return await self._method("canvas", (observation_id, command), {})
+
+        async def canvases(self, observation_id):
+            return await self._method("canvases", (observation_id,), {})
+
+        async def renderCanvas(self, observation_id, canvas, *args, **kwargs):
+            return await self._method("renderCanvas", (observation_id, canvas, *args), kwargs)
+
+        async def presentCanvas(self, observation_id, canvas, *args, **kwargs):
+            return await self._method("presentCanvas", (observation_id, canvas, *args), kwargs)
+
+    class _Display(_ObservedTarget):
         __slots__ = ("id",)
 
         def __init__(self, snapshot):
@@ -288,7 +329,7 @@ def _make_computer():
         async def _method(self, method, args, kwargs):
             return await _call([_step("display", (self.id,), {}), _step(method, args, kwargs)])
 
-    class _Window(_InputTarget):
+    class _Window(_ObservedTarget):
         __slots__ = ("id", "app", "title", "pid", "bounds", "focused", "menu")
 
         def __init__(self, snapshot):
@@ -296,15 +337,34 @@ def _make_computer():
                 setattr(self, field, snapshot.get(field))
             self.menu = _Menu(self, "menu")
 
-        async def observe(self, options=None, **kwargs):
-            # The worker reads only the first options object: `options`, or the
-            # keywords when it is omitted. Read `silent` from it before awaiting.
-            sent = options if options is not None else {k: v for k, v in kwargs.items() if v is not None}
-            silent = isinstance(sent, dict) and bool(sent.get("silent"))
-            observation = await self._method("observe", (options,), kwargs)
-            if silent or not isinstance(observation, dict):
-                return observation
-            return _Observation(observation)
+        async def canvasBasis(self):
+            owner = {"windowId": self.id, "pid": self.pid, "app": self.app, "title": self.title}
+            return await self._method("canvasBasis", (owner,), {})
+
+        async def ax_delta(self, baseline=None, options=None, **kwargs):
+            settings = options if options is not None else kwargs
+            return await self._method("axDelta", (baseline, settings), {})
+
+        async def gesture(self, observation_id, *args, **kwargs):
+            return await self._method("gesture", (observation_id, *args), kwargs)
+
+        async def startGesture(self, observation_id, *args, **kwargs):
+            return await self._method("startGesture", (observation_id, *args), kwargs)
+
+        async def advanceGesture(self, handle):
+            return await self._method("advanceGesture", (handle,), {})
+
+        async def refreshGesture(self, handle, *args, **kwargs):
+            return await self._method("refreshGesture", (handle, *args), kwargs)
+
+        async def finishGesture(self, handle):
+            return await self._method("finishGesture", (handle,), {})
+
+        async def paste(self, observation_id, *args, **kwargs):
+            return await self._method("paste", (observation_id, *args), kwargs)
+
+        async def viewerScreenshot(self, observation_id, *args, **kwargs):
+            return await self._method("viewerScreenshot", (observation_id, *args), kwargs)
 
         async def bringToCurrentSpace(self):
             return await self._method("bringToCurrentSpace", (), {})
@@ -362,12 +422,19 @@ def _make_computer():
             return await _call([_step("clipboard.write", (text,), {})])
 
     class _Computer(_InputTarget):
-        __slots__ = ("clipboard", "apps", "control")
+        __slots__ = ("clipboard", "apps", "control", "systemAudio")
 
         def __init__(self):
             self.clipboard = _Clipboard()
             self.apps = _Apps(self, "apps")
             self.control = _Control(self, "control")
+            self.systemAudio = _SystemAudio(self, "systemAudio")
+
+        async def features(self):
+            return await self._method("features", (), {})
+
+        async def dismissCanvas(self):
+            return await self._method("dismissCanvas", (), {})
 
         async def display(self, selector):
             return _Display(await self._method("display", (selector,), {}))

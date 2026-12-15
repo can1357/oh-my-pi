@@ -946,7 +946,16 @@ export function AgentHub<T extends AgentRecordLike>(
 			dot: STATUS_DOT[ref.status],
 			detail: task ? taskSummary(task) : undefined,
 			chips: model
-				? [{ text: model.fallback ? `fallback → ${model.text}` : model.text, dot: model.levelColor }]
+				? [
+						{
+							text: model.fallback
+								? `fallback → ${model.text}`
+								: model.was === undefined
+									? model.text
+									: `${model.text} (was ${model.was})`,
+							dot: model.levelColor,
+						},
+					]
 				: undefined,
 			badges: badges.length > 0 ? badges.slice(0, 3) : undefined,
 		};
@@ -1047,6 +1056,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			if (model.fallback) value.push(span("fallback → ", "warning"));
 			value.push(span(model.text, "mono"));
 			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(model.level, model.levelColor));
+			if (model.was !== undefined) value.push(span(` (was ${model.was})`, "dim"));
 			const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 			if (role && props.getRoleInfo) {
 				const badge = roleBadge(role, props.getRoleInfo(role));
