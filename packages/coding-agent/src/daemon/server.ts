@@ -124,6 +124,30 @@ class DaemonConnection implements UnitConnection {
 	}
 }
 
+/** Whether a thrown lookup error means the uid has no user record (libuv `uv_os_get_passwd` surfaces a missing uid as ENOENT). Code wins when present; the message is the fallback for runtimes that omit it. */
+function isMissingUserError(error: unknown): boolean {
+	const code =
+		typeof error === "object" && error !== null && "code" in error
+			? (error as NodeJS.ErrnoException).code
+			: undefined;
+	if (typeof code === "string" && code !== "") return code === "ENOENT";
+	return /ENOENT|no user exists/i.test(errorMessage(error));
+}
+
+/** The error proving the login session stale, or `undefined` when the session is live (or the failure is not a missing user). */
+function macLoginSessionStaleError(
+	platform: string = process.platform,
+	userInfo: () => unknown = lookupCurrentUserPasswd,
+): unknown {
+	if (platform !== "darwin") return undefined;
+	try {
+		userInfo();
+		return undefined;
+	} catch (error) {
+		return isMissingUserError(error) ? error : undefined;
+	}
+}
+
 /**
  * Whether the passwd database has an entry for `uid`, asked of `getpwuid_r(3)` directly.
  *
@@ -187,23 +211,18 @@ function lookupCurrentUserPasswd(): void {
 /**
  * Whether a macOS broker's login session has ended: after GUI logout the daemon outlives its audit
  * session and the passwd lookup for its uid fails (`No user exists for uid 501`), so jobs it spawns
- * run in a dead session. Only darwin, and only a throwing lookup, counts; every other platform and a
- * live session keep serving. The lookup is a parameter so the failing case is provable without a
- * real logout. The default lookup goes straight to `getpwuid_r` (see {@link darwinPasswdEntryExists}):
+ * run in a dead session. Only darwin, and only a not-found lookup, counts; every other platform, a
+ * live session, and any other lookup failure keep serving. The lookup is a parameter so the failing
+ * case is provable without a real logout. The default lookup goes straight to `getpwuid_r` (see
+ * {@link darwinPasswdEntryExists}) and throws only on rc 0 with a null result (no passwd entry):
  * under Bun, `os.userInfo()` may never throw for a stale daemon because it answers from the env
- * snapshot the daemon started with.
+ * snapshot the daemon started with, and any other `getpwuid_r` rc fails open.
  */
 export function macLoginSessionStale(
 	platform: string = process.platform,
 	userInfo: () => unknown = lookupCurrentUserPasswd,
 ): boolean {
-	if (platform !== "darwin") return false;
-	try {
-		userInfo();
-		return false;
-	} catch {
-		return true;
-	}
+	return macLoginSessionStaleError(platform, userInfo) !== undefined;
 }
 
 function parseHello(line: string): DaemonHello {
@@ -346,8 +365,17 @@ class Daemon {
 	 * teardown is an invariant (see client.ts breakaway spawn), only a dead login session ends it.
 	 */
 	#exitIfSessionStale(): boolean {
-		if (!macLoginSessionStale()) return false;
-		logger.warn("Daemon exiting: macOS login session has ended", { pid: process.pid });
+		const error = macLoginSessionStaleError();
+		if (error === undefined) return false;
+		const code =
+			typeof error === "object" && error !== null && "code" in error
+				? (error as NodeJS.ErrnoException).code
+				: undefined;
+		logger.warn("Daemon exiting: macOS login session has ended", {
+			pid: process.pid,
+			error: errorMessage(error),
+			...(code !== undefined ? { code } : {}),
+		});
 		void this.shutdown();
 		return true;
 	}
@@ -378,7 +406,9 @@ class Daemon {
 
 	async #onLine(state: DaemonConnection, line: string): Promise<void> {
 		if (state.tunnel) return;
-		if (this.#exitIfSessionStale()) return;
+		// No return on stale: shutdown() sets #closing synchronously, so the line falls through to
+		// the correlated shutting-down/restarting replies instead of being dropped unanswered.
+		this.#exitIfSessionStale();
 		if (!state.hello) {
 			try {
 				const hello = parseHello(line);
