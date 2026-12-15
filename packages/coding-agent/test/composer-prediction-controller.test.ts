@@ -294,6 +294,21 @@ describe("ComposerPredictionController", () => {
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
+	it("does not fire early for a timeout above the setTimeout limit", async () => {
+		// 2^31 ms: past setTimeout's range, where a single timer would overflow and fire ~1 ms.
+		const { controller, turns } = harness({ predictionTimeoutMs: 2_147_483_648 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+
+		await Bun.sleep(50);
+		expect(signal.aborted).toBe(false);
+
+		controller.cancel();
+		expect(signal.aborted).toBe(true);
+		expect((signal.reason as DOMException).name).toBe("AbortError");
+		expect(postmortem.isExpectedCleanupError(signal.reason)).toBe(true);
+	});
+
 	it("journals the request's usage on the branch it was made from, even when the reply is discarded", async () => {
 		const { controller, reply, usageEntries, firstLeafId, advance } = harness();
 		controller.request();
