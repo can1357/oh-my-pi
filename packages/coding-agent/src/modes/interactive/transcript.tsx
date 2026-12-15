@@ -124,6 +124,7 @@ export interface DisplayFlags {
 	readonly figureRows: Signal<number | undefined>;
 	/** Tables get charts (the main session's do, a focused subagent's do not). */
 	readonly tableCharts: Accessor<boolean>;
+	readonly requestWarnings: Signal<boolean>;
 	/** Show bash commands through the shell engine's presentation (`display.shellVisualization`). */
 	readonly shellVisualization: Signal<boolean>;
 	/** `mcp.renderMarkdownResults`. */
@@ -472,6 +473,7 @@ export class TranscriptPresenter {
 			wireRefs: this.#wireRefs,
 			transient: signals.transient,
 			finalized: signals.finalized,
+			showRequestWarnings: display.requestWarnings,
 			hideThinking: display.hideThinking,
 			expandThinking: display.expandThinkingBlocks,
 			proseOnlyThinking: display.proseOnlyThinking.peek(),

@@ -1101,6 +1101,18 @@ export const cfgDisplayCacheMissMarker = register({
 	},
 });
 
+export const cfgDisplayRequestWarnings = register({
+	id: "display.requestWarnings",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Request Warnings",
+		description: "Show retry, latency and model routing warnings below completed replies",
+	},
+});
+
 export const cfgDisplayShellVisualization = register({
 	id: "display.shellVisualization",
 	type: "boolean",

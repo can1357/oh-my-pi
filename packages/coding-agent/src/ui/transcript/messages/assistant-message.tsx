@@ -114,6 +114,7 @@ export interface AssistantMessageModel {
 	/** The block is settled: nothing streams any more. */
 	readonly finalized?: Reactive<boolean>;
 	/** Thinking hidden (Ctrl+T): only the live head shows. */
+	readonly showRequestWarnings?: Reactive<boolean>;
 	readonly hideThinking?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
@@ -666,6 +667,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const note = computed(() => {
 		const message = reply()?.raw;
 		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
+		if (!flag(model.showRequestWarnings, true)) return undefined;
 		return requestNote(message);
 	});
 	const rewound = (): boolean => flag(model.rewound, false);

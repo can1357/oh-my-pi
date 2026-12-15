@@ -332,6 +332,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
+	cfgDisplayRequestWarnings,
 	cfgDisplayShellVisualization,
 	cfgDisplayStepSummaries,
 	cfgDisplayUsageEnabled,
@@ -566,6 +567,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.modelThresholds": cfgCompactionModelThresholds,
 	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
+	"display.requestWarnings": cfgDisplayRequestWarnings,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
 	"terminal.programStatus": cfgTerminalProgramStatus,
@@ -849,6 +851,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Set with the terminal's rows (see `init`): a signal, so a resize that keeps the share redraws nothing.
 		figureRows: signal<number | undefined>(undefined),
 		tableCharts: () => this.tableChartsVisible,
+		requestWarnings: signal(true),
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
@@ -3800,6 +3803,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.showImages.set(cfgTerminalShowImages.get(this.settings));
 		display.renderSvg.set(cfgTuiRenderSvg.get(this.settings));
 		display.renderEmbeds.set(cfgTuiRenderEmbeds.get(this.settings));
+		display.requestWarnings.set(cfgDisplayRequestWarnings.get(this.settings));
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
@@ -3873,7 +3877,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization", "display.usage.enabled", "display.usage.items")) {
+		if (
+			any(
+				"terminal.showImages",
+				"display.requestWarnings",
+				"display.shellVisualization",
+				"display.usage.enabled",
+				"display.usage.items",
+			)
+		) {
 			this.#syncTranscriptDisplaySettings();
 		}
 		if (any("tui.autoGraph")) {
@@ -3898,6 +3910,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (
 			any(
 				"display.advisorCollapsedLines",
+				"display.requestWarnings",
 				"display.shellVisualization",
 				"display.cacheMissMarker",
 				"display.collapseCompacted",

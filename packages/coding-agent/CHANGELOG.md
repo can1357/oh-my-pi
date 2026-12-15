@@ -4,6 +4,7 @@
 
 ### Added
 
+- Set `display.requestWarnings: false` to hide warning dividers below completed replies while keeping request diagnostics in `/debug request` ([#22759](https://github.com/can1357/oh-my-pi/issues/22759)).
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
 - `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache

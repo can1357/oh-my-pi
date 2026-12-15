@@ -147,6 +147,9 @@ describe("the settled request note", () => {
 		expect(rows({ message: signal(retried), finalized: true })).toContain(
 			"1 provider retry (529) · stream silent 1m35s",
 		);
+		expect(rows({ message: signal(retried), finalized: true, showRequestWarnings: false })).not.toContain(
+			"1 provider retry",
+		);
 		expect(rows({ message: signal(healthy), finalized: true })).not.toMatch(
 			/provider retr|stream silent|first token/,
 		);
