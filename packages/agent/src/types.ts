@@ -287,6 +287,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onPauseChange?: (paused: boolean) => void;
 
 	/**
+	 * Reports a tool call starting and settling as the loop runs it; its `tool_execution_start`/`_end` events reach
+	 * listeners later, through the event stream. Calls that settle without running (skipped, invalid) never start.
+	 */
+	onToolCallRunning?: (toolCallId: string, running: boolean) => void;
+
+	/**
 	 * When to interrupt tool execution for steering messages.
 	 * - "immediate" = cut interruptible waits short and raise the cooperative
 	 *   `steeringSignal` for other running tools (default)
@@ -1008,6 +1014,7 @@ export interface AgentState {
 	messages: AgentMessage[]; // Can include attachments + custom message types
 	isStreaming: boolean;
 	streamMessage: AgentMessage | null;
+	/** Tool calls running right now, updated as the loop starts and settles them (see {@link AgentLoopConfig.onToolCallRunning}). */
 	pendingToolCalls: Set<string>;
 	error?: string;
 }

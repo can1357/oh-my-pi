@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentLoopConfig.onToolCallRunning` reports each tool call as the loop starts and settles it
+
+### Changed
+
+- `AgentState.pendingToolCalls` now tracks running tool calls as the loop starts and settles them, instead of when listeners receive their `tool_execution_start`/`_end` events
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
