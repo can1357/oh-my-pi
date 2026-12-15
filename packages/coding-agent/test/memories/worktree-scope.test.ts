@@ -165,6 +165,15 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	// A path on another drive has no relative spelling on Windows.
+	it.skipIf(process.platform === "win32")("keeps a relative cwd as it is", () => {
+		// Discovery would read it against the process cwd, which changes: the key must not depend on it.
+		const relative = path.relative(process.cwd(), worktree);
+		expect(path.isAbsolute(relative)).toBe(false);
+
+		expect(scopeOf(relative)).toBe(relative);
+	});
+
 	it("gives a Windows cwd one key whichever separators spell it", () => {
 		// A session keeps the cwd it was created with (an embedding may hand over `C:/repos/app`); `encodeProjectPath` maps both
 		// separators to one memory root, so two spellings with two keys would split that root across two scopes.
@@ -212,6 +221,29 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	// A file symlink needs a privilege on Windows.
+	it.skipIf(process.platform === "win32")(
+		"keeps the cwd of a directory whose `.git` is a link to a worktree's pointer",
+		() => {
+			// Discovery follows the link and the repository lists the worktree, but the link resolves to the worktree's own pointer
+			// file: the directory is an alias of that file, not the checkout the repository's entry records.
+			const alias = path.join(root, "alias-of-feature-x");
+			fs.mkdirSync(path.join(alias, "src"), { recursive: true });
+			fs.symlinkSync(path.join(worktree, ".git"), path.join(alias, ".git"));
+
+			for (const cwd of [alias, path.join(alias, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+		},
+	);
+
+	it("maps a link to the worktree directory like the worktree", () => {
+		// A link to the checkout directory is the checkout the repository lists, spelled differently.
+		const link = path.join(root, "feature-x-link");
+		fs.symlinkSync(worktree, link, "junction");
+
+		expect(scopeOf(link)).toBe(keyOf(main));
+		expect(scopeOf(path.join(link, web))).toBe(keyOf(path.join(main, web)));
+	});
+
 	it("keeps the cwd of a folder where the primary checkout holds a nested repository", () => {
 		const moduleDir = path.join(main, ".git", "modules", "lib");
 		initRepository(moduleDir);
@@ -251,6 +283,37 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("keeps the cwd of a directory that is gone, also inside a worktree of another repository", () => {
+		// Another repository had a worktree at `<worktree>/service`: `git worktree remove` took the directory and that
+		// repository's entry for it. A path that is gone has no repository of its own. Discovery walks up from it to whatever
+		// encloses it, here this repository's worktree, which is no evidence that the directory ever belonged to it.
+		const other = path.join(root, "projects", "service");
+		initRepository(path.join(other, ".git"));
+		const gone = path.join(worktree, "service");
+		linkWorktree(path.join(other, ".git"), gone);
+		fs.rmSync(gone, { recursive: true });
+		fs.rmSync(path.join(other, ".git", "worktrees", "service"), { recursive: true });
+
+		for (const cwd of [gone, path.join(gone, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+
+		const db = openMemoryDb(":memory:");
+		try {
+			// The first scan of its rollout: no row is stored for the thread, so nothing says where it was filed before.
+			upsertThreads(db, [
+				{ id: "in-service", updatedAt: 1000, rolloutPath: "/s.jsonl", cwd: gone, sourceKind: "cli" },
+			]);
+			db.run(
+				"INSERT INTO stage1_outputs VALUES ('in-service', 1000, 'service memory', 'service summary', null, 999)",
+			);
+
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "in-service", cwd: keyOf(gone) }]);
+			// This repository's memory does not take it in.
+			expect(listStage1OutputsForGlobal(db, 100, path.join(main, "service"))).toEqual([]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("maps the worktrees of a bare repository onto the repository, even inside another checkout", () => {
 		const outer = path.join(root, "outer");
 		initRepository(path.join(outer, ".git"));
@@ -259,6 +322,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const [first, second] = [path.join(root, "bare-first"), path.join(root, "bare-second")];
 		linkWorktree(bare, first);
 		linkWorktree(bare, second);
+		fs.mkdirSync(path.join(second, "src"));
 
 		expect(scopeOf(first)).toBe(keyOf(bare));
 		expect(scopeOf(path.join(second, "src"))).toBe(keyOf(path.join(bare, "src")));

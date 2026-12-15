@@ -298,20 +298,30 @@ fn parse_gitdir_pointer(content: &str) -> Option<&str> {
 	(!target.is_empty()).then_some(target)
 }
 
+/// `path` with the directory that holds it resolved through symlinks and its
+/// last component left as spelled. A symlink named `.git` that points into
+/// another checkout is an alias of that checkout's file, not the file itself,
+/// so resolving the last component as well would make the two compare equal.
+fn resolve_parent(path: &Path) -> PathBuf {
+	path
+		.parent()
+		.zip(path.file_name())
+		.and_then(|(parent, name)| Some(std::fs::canonicalize(parent).ok()?.join(name)))
+		.unwrap_or_else(|| normalize_path(path))
+}
+
 /// Whether the worktree entry `admin` (`<common dir>/worktrees/<id>`) lists the
 /// checkout whose `.git` file is `git_entry`: the entry's `gitdir` file records
 /// that file. A relative `gitdir` (git writes one with
 /// `worktree.useRelativePaths`) is joined to the entry's directory, as git
-/// joins it.
+/// joins it. The two compare by the directory that holds each file, resolved
+/// through symlinks, so a link to the checkout directory is the checkout, and a
+/// link to its `.git` file is not.
 fn entry_lists_checkout(admin: &Path, git_entry: &Path) -> bool {
 	let Ok(recorded) = std::fs::read_to_string(admin.join("gitdir")) else {
 		return false;
 	};
-	let recorded = admin.join(recorded.trim());
-	let real_recorded =
-		std::fs::canonicalize(&recorded).unwrap_or_else(|_| normalize_path(&recorded));
-	let real_entry = std::fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
-	real_recorded == real_entry
+	resolve_parent(&admin.join(recorded.trim())) == resolve_parent(git_entry)
 }
 
 /// The worktree entry a checkout's `.git` file points to, when that entry
@@ -616,10 +626,12 @@ mod tests {
 		);
 	}
 
-	/// The repository lists a worktree it made, also after `git worktree move`
-	/// and when its entry records a relative `gitdir`. It does not list a copy
-	/// of a worktree, one moved without `git worktree move` (its entry still
-	/// records the old place), nor one whose entry records nothing.
+	/// The repository lists a worktree it made, also after `git worktree move`,
+	/// when its entry records a relative `gitdir`, and when the checkout is
+	/// reached through a symlink to its directory. It does not list a copy of
+	/// a worktree, one moved without `git worktree move` (its entry still
+	/// records the old place), one whose entry records nothing, nor a
+	/// directory whose `.git` is a symlink to a listed worktree's `.git` file.
 	/// `registered_admin` agrees with `linked_worktree().registered`.
 	#[test]
 	fn linked_worktree_reports_whether_the_repository_lists_it() {
@@ -662,6 +674,17 @@ mod tests {
 			fs::write(&record, format!("{}\n", link.join(".git").display())).unwrap();
 			assert!(registered(&by_git));
 			fs::write(&record, original).unwrap();
+		}
+
+		// A directory whose `.git` is a symlink to a listed worktree's `.git` is
+		// an alias of that file, not the checkout the entry records.
+		#[cfg(unix)]
+		{
+			let alias = temp.path().join("gitfile-alias");
+			fs::create_dir(&alias).unwrap();
+			std::os::unix::fs::symlink(by_git.join(".git"), alias.join(".git")).unwrap();
+			assert!(!registered(&alias));
+			assert!(registered_admin(&alias.join(".git")).unwrap().is_none());
 		}
 
 		// The entry is `main/.git/worktrees/relative`: four `..` reach the

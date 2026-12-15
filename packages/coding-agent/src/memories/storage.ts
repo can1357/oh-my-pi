@@ -50,10 +50,11 @@ const DEFAULT_RETRY_REMAINING = 3;
  * consolidate one memory, the way Hindsight names its project. A bare
  * repository's worktrees map under the bare repository itself. Everything else
  * keeps its cwd: plain checkouts, submodules, jj workspaces, other directories,
- * removed worktrees, and any directory the repository does not confirm as one
- * of its worktrees, or whose re-rooted path would not be a scope of its own
- * (a thread recorded while its worktree existed already carries the primary
- * path, and {@link upsertThreads} keeps it there once the worktree is gone).
+ * removed worktrees and any other directory that is gone, and any directory
+ * the repository does not confirm as one of its worktrees, or whose re-rooted
+ * path would not be a scope of its own (a thread recorded while its worktree
+ * existed already carries the primary path, and {@link upsertThreads} keeps it
+ * there once the worktree is gone).
  *
  * On win32 the key is also folded: separators to `\` and case to lower.
  *
@@ -89,6 +90,11 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
  * holds a worktree of its own.
  */
 function primaryCheckoutPath(cwd: string): string | undefined {
+	// Only an absolute path that exists is re-rooted. Discovery reads a relative path against the process cwd, and walks up
+	// from a directory that is gone to whatever encloses its path, which can be another repository's worktree: such a cwd
+	// keeps itself, an empty one too (a session file without a header cwd). Only the cwd has to exist: the check below asks
+	// what the re-rooted path would do if it were read back, whether or not the primary checkout has that folder.
+	if (!path.isAbsolute(cwd) || !fs.existsSync(cwd)) return undefined;
 	const scope = rerootedPath(cwd);
 	return scope !== undefined && rerootedPath(scope) === undefined ? scope : undefined;
 }
@@ -100,8 +106,6 @@ function primaryCheckoutPath(cwd: string): string | undefined {
  * belongs to its repository.
  */
 function rerootedPath(cwd: string): string | undefined {
-	// Discovery throws on "" (a session file without a header cwd) and reads a relative path against the process cwd.
-	if (!path.isAbsolute(cwd)) return undefined;
 	try {
 		const git = vcs.repo(cwd)?.asGit();
 		const linked = git?.linkedWorktree();

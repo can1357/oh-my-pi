@@ -4,7 +4,7 @@
 
 ### Added
 
-- `VcsGitRepo.linkedWorktree()` reports `registered`, whether the repository lists the checkout: the `gitdir` file of its worktree entry records the checkout's own `.git` file. A copy of a worktree, a worktree moved without `git worktree move`, and a `.git` pointer written at another checkout's entry are linked worktrees that are not registered ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+- `VcsGitRepo.linkedWorktree()` reports `registered`, whether the repository lists the checkout: the `gitdir` file of its worktree entry records the checkout's own `.git` file. A copy of a worktree, a worktree moved without `git worktree move`, a `.git` pointer written at another checkout's entry, and a directory whose `.git` is a symlink to a worktree's `.git` file are linked worktrees that are not registered; a symlink to the checkout directory is the checkout ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
 
 ### Fixed
 
