@@ -1983,7 +1983,7 @@ export class SessionManager {
 		return contested;
 	}
 
-	#queueArtifactCopy(from: string, to: string): void {
+	#queueArtifactCopy(from: string, to: string): Promise<void> {
 		this.#pendingArtifactCopy ??= {
 			sessionFile: to,
 			done: Promise.resolve(),
@@ -2002,6 +2002,7 @@ export class SessionManager {
 				if (queue.hops.size === 0 && this.#pendingArtifactCopy === queue) this.#pendingArtifactCopy = undefined;
 			}
 		});
+		return queue.done;
 	}
 
 	async #drainArtifactCopies(): Promise<void> {
@@ -2068,9 +2069,13 @@ export class SessionManager {
 		this.#expectedDiskSize = null;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
-		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
-		this.#queueArtifactCopy(from, to);
+		const ready = this.#queueArtifactCopy(from, to);
+		if (this.#artifactManager) {
+			const sessionDir = artifactsDirectoryFor(to);
+			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => id });
+			this.#artifactManager.adoptContinuation(root, sessionDir, ready);
+			this.#artifactManagerLocalRoot = root;
+		}
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
 		this.#notifyPersistenceNotice({ reason, from, to });
@@ -6160,7 +6165,7 @@ export class SessionManager {
 		}
 
 		this.#sessionFile = newSessionFile;
-		if (options?.copyArtifacts && sourceSessionFile) this.#queueArtifactCopy(sourceSessionFile, newSessionFile);
+		if (options?.copyArtifacts && sourceSessionFile) void this.#queueArtifactCopy(sourceSessionFile, newSessionFile);
 		this.#expectedDiskSize = null;
 		this.#rewriteSynchronously();
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);

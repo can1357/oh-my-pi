@@ -145,6 +145,62 @@ describe("continuation artifacts", () => {
 		}
 	}, 30_000);
 
+	it.each(["during copy", "after flush"])(
+		"keeps adopted child spills distinct %s",
+		async timing => {
+			using dir = TempDir.createSync("omp-adopted-spills-");
+			const { manager } = await openContested(dir);
+			const child = SessionManager.inMemory(dir.path());
+			const shared = manager.getArtifactManager();
+			child.adoptArtifactManager(shared);
+			const previous = shared.dir;
+			const inherited = await shared.save("inherited");
+			const release = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const cp = fs.promises.cp.bind(fs.promises);
+			const source = await fs.promises.realpath(dir.join("source"));
+			const copy = spyOn(fs.promises, "cp").mockImplementation(async (from, to, options) => {
+				if (from === source) {
+					started.resolve();
+					await release.promise;
+				}
+				return cp(from, to, options);
+			});
+			try {
+				await manager.rewriteEntries();
+				await started.promise;
+				if (timing === "after flush") {
+					release.resolve();
+					await manager.flush();
+				}
+				const saving = child.saveArtifact("child output");
+				if (timing === "during copy") await expectPending(saving);
+				release.resolve();
+				const [childId, parentId] = await Promise.all([saving, manager.saveArtifact("parent output")]);
+				if (!childId || !parentId) throw new Error("Missing spill ID");
+				expect(childId).not.toBe(parentId);
+				expect(child.getArtifactsDir()).toBe(manager.getArtifactsDir());
+				for (const [id, text] of [
+					[inherited, "inherited"],
+					[childId, "child output"],
+					[parentId, "parent output"],
+				]) {
+					const file = await manager.getArtifactPath(id);
+					if (!file) throw new Error(`Missing spill ${id}`);
+					expect(await child.getArtifactPath(id)).toBe(file);
+					expect(await Bun.file(file).text()).toBe(text);
+				}
+				expect(fs.existsSync(path.join(previous, `${childId}.log`))).toBe(false);
+			} finally {
+				release.resolve();
+				copy.mockRestore();
+				await child.close();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");
 		const { manager, id } = await openContested(dir);

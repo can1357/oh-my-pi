@@ -93,9 +93,8 @@ export class ArtifactManager implements ArtifactManagerApi {
 	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string;
 	#sessionDir: string | null;
-	#dirCreated = false;
 	#initPromise: Promise<void> | null = null;
-	readonly #ready: Promise<void> | undefined;
+	#ready: Promise<void> | undefined;
 
 	/**
 	 * @param dir The `local://` root that holds spill files. Created lazily on first save.
@@ -124,79 +123,74 @@ export class ArtifactManager implements ArtifactManagerApi {
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
 	}
 
-	async #ensureDir(): Promise<void> {
+	adoptContinuation(dir: string, sessionDir: string | null, ready: Promise<void>): void {
+		this.#dir = dir;
+		this.#sessionDir = sessionDir;
+		this.#ready = ready;
+		this.#initPromise = null;
+	}
+
+	async #initialize(dir: string): Promise<void> {
 		await this.#ready;
-		if (!this.#dirCreated) {
-			await fs.mkdir(this.#dir, { recursive: true });
-			this.#dirCreated = true;
-		}
-		// Memoize the first-use scan so it runs exactly once. Concurrent callers
-		// share the in-flight promise instead of each re-seeding #nextId across
-		// the readdir yield in #scanExistingIds (which would hand duplicate ids).
-		this.#initPromise ??= this.#scanExistingIds();
-		await this.#initPromise;
-	}
-
-	/** Start ids past every `<N>.log` already at the root, so a resumed session never reuses one. */
-	async #scanExistingIds(): Promise<void> {
-		let maxId = -1;
-		for (const file of await this.#listFiles()) {
+		if (dir !== this.#dir) return;
+		await fs.mkdir(dir, { recursive: true });
+		const files = await fs.readdir(dir);
+		if (dir !== this.#dir) return;
+		for (const file of files) {
 			const id = spillIdOfFileName(file);
-			if (id !== undefined && id > maxId) maxId = id;
+			if (id !== undefined && id >= this.#nextId) this.#nextId = id + 1;
 		}
-		this.#nextId = maxId + 1;
 	}
 
-	/**
-	 * Claim the next free spill id: create its file exclusively (`wx`), bumping
-	 * past any `<N>.log` that appeared since the scan. The empty placeholder is
-	 * replaced atomically by {@link writeArtifact}.
-	 */
 	async allocatePath(): Promise<{ id: string; path: string }> {
 		using _writer = this.projectMoveWriter.enter();
-		await this.#ensureDir();
 		for (;;) {
+			const dir = this.#dir;
+			this.#initPromise ??= this.#initialize(dir);
+			const initializing = this.#initPromise;
+			try {
+				await initializing;
+			} catch (error) {
+				if (this.#initPromise === initializing) this.#initPromise = null;
+				if (dir !== this.#dir) continue;
+				throw error;
+			}
+			if (dir !== this.#dir) continue;
 			const id = String(this.#nextId++);
-			const filePath = path.join(this.#dir, spillFileName(id));
+			const filePath = path.join(dir, spillFileName(id));
 			try {
 				const handle = await fs.open(filePath, "wx");
 				await handle.close();
-				return { id, path: filePath };
+				if (dir === this.#dir) return { id, path: filePath };
 			} catch (err) {
-				if (!isEexist(err)) throw err;
+				if (dir === this.#dir && !isEexist(err)) throw err;
 			}
 		}
 	}
 
-	/** Save content as a new spill and return its id. */
 	async save(content: string): Promise<string> {
 		using _writer = this.projectMoveWriter.enter();
-		const { id, path } = await this.allocatePath();
-		await writeArtifact(path, content);
-		return id;
+		for (;;) {
+			const allocation = await this.allocatePath();
+			const dir = this.#dir;
+			if (allocation.path !== path.join(dir, spillFileName(allocation.id))) continue;
+			await writeArtifact(allocation.path, content);
+			if (dir === this.#dir) return allocation.id;
+		}
 	}
 
 	async exists(id: string): Promise<boolean> {
 		return (await this.getPath(id)) !== null;
 	}
 
-	async #listFiles(): Promise<string[]> {
-		await this.#ready;
-		try {
-			return await fs.readdir(this.#dir);
-		} catch {
-			return [];
-		}
-	}
-
-	/** Full path of spill `id`, or null when its file does not exist. */
 	async getPath(id: string): Promise<string | null> {
-		await this.#ready;
-		const filePath = path.join(this.#dir, spillFileName(id));
-		try {
-			return (await fs.stat(filePath)).isFile() ? filePath : null;
-		} catch {
-			return null;
+		for (;;) {
+			const dir = this.#dir;
+			await this.#ready;
+			if (dir !== this.#dir) continue;
+			const filePath = path.join(dir, spillFileName(id));
+			const stat = await fs.stat(filePath).catch(() => undefined);
+			if (dir === this.#dir) return stat?.isFile() ? filePath : null;
 		}
 	}
 }
