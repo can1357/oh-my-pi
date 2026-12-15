@@ -18,14 +18,21 @@ export async function readTokenFile(file: string): Promise<string | null> {
 	}
 }
 
-/** Write a token file readable only by the current user. */
-async function writeTokenFile(file: string, token: string): Promise<void> {
+/** Write `token` to a new temp file next to `file`, readable only by the current user; returns its path. */
+async function writeTempToken(file: string, token: string): Promise<string> {
 	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	await fs.writeFile(file, token, { mode: 0o600 });
+	const temp = `${file}.${process.pid}.${crypto.randomUUID()}`;
+	await fs.writeFile(temp, token, { mode: 0o600, flag: "wx" });
+	return temp;
+}
+
+/** Replace the token file in one step, so a concurrent reader never sees it blank or half-written. */
+async function writeTokenFile(file: string, token: string): Promise<void> {
+	const temp = await writeTempToken(file, token);
 	try {
-		await fs.chmod(file, 0o600);
-	} catch {
-		// Best-effort (e.g. Windows).
+		await fs.rename(temp, file);
+	} finally {
+		await fs.rm(temp, { force: true });
 	}
 }
 
@@ -43,10 +50,8 @@ export async function ensureTokenFile(file: string): Promise<string> {
 	const existing = await readTokenFile(file);
 	if (existing) return existing;
 
-	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
 	const token = generateToken();
-	const temp = `${file}.${process.pid}.${crypto.randomUUID()}`;
-	await fs.writeFile(temp, token, { mode: 0o600, flag: "wx" });
+	const temp = await writeTempToken(file, token);
 	try {
 		try {
 			await fs.link(temp, file);
@@ -57,9 +62,9 @@ export async function ensureTokenFile(file: string): Promise<string> {
 		// Another process published its token first: use that one.
 		const winner = await readTokenFile(file);
 		if (winner) return winner;
-		// The existing file is blank: replace it whole.
+		// The existing file is blank: replace it, then return what is on disk in case another process replaced it too.
 		await fs.rename(temp, file);
-		return token;
+		return (await readTokenFile(file)) ?? token;
 	} finally {
 		await fs.rm(temp, { force: true });
 	}
