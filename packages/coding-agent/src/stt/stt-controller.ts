@@ -8,10 +8,11 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	type RoleChainCandidate,
 	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
 	resolveRoleChain,
 	rolePriorityDefaults,
 } from "../config/model-resolver";
-import { roleCandidatePool } from "../config/model-roles";
+import { formatModelRoleAlias, roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { cfgRetryFallbackChains } from "../session/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
@@ -195,27 +196,45 @@ export class STTController {
 
 	/**
 	 * The first configured selector a qualified miss may be waiting on, or undefined when the
-	 * configured chain holds no non-`local` qualified selector (`local/*` is bundled/static, so
-	 * discovery cannot change its outcome). Mirrors {@link resolveRoleChain}: the primary plus the
-	 * configured `retry.fallbackChains.dictation` entries when a chain is set, otherwise the
-	 * built-in defaults alone. `first` only shapes the empty-chain case: a resolved candidate puts
-	 * the miss on `first.replaces`; an empty resolution may have missed any chain entry, because
-	 * the resolver only records a miss on a candidate that resolved.
+	 * configured chain holds no non-`local` qualified miss from discovery (`local/*` is
+	 * bundled/static, so discovery cannot change its outcome). Mirrors
+	 * {@link resolveRoleChain}: the primary plus the configured
+	 * `retry.fallbackChains.dictation` entries when a chain is set, otherwise the built-in
+	 * defaults alone, each entry expanded and resolved against the dictation pool exactly as
+	 * the chain resolves it. `first.replaces` only records the FIRST qualified miss, so a
+	 * local miss there must not hide a later non-local one (e.g. a skipped `local/*` primary
+	 * ahead of a gateway fallback): scan every explicit entry up to the one that produced
+	 * `first` for a non-local qualified skip, and the whole chain when nothing resolved.
+	 * Non-explicit entries (the unconfigured `@dictation` primary, bundled defaults) cannot
+	 * be a miss the user configured, so their skips never count.
 	 */
 	#qualifiedMissSelector(first: RoleChainCandidate | undefined): string | undefined {
-		const patterns: string[] = [];
-		const push = (selector: string) =>
-			patterns.push(...(resolveConfiguredModelPatterns(selector, this.#settings) ?? [selector]));
-		if (first) {
-			if (first.replaces) push(first.replaces);
-		} else if (this.#registry) {
-			const role = this.#settings.getModelRole("dictation")?.trim();
-			if (role) push(role);
-			const configured = cfgRetryFallbackChains.get(this.#settings).dictation;
-			for (const selector of Array.isArray(configured) ? configured : rolePriorityDefaults("dictation"))
-				push(selector);
+		if (!this.#registry) return undefined;
+		const configuredRoles = this.#settings.getModelRoles();
+		const configured = cfgRetryFallbackChains.get(this.#settings).dictation;
+		const hasConfiguredFallbackChain = Array.isArray(configured);
+		const entries = [
+			{
+				selector: this.#settings.getModelRole("dictation")?.trim() || formatModelRoleAlias("dictation"),
+				explicit: Object.hasOwn(configuredRoles, "dictation"),
+			},
+			...(hasConfiguredFallbackChain ? configured : rolePriorityDefaults("dictation")).map(selector => ({
+				selector,
+				explicit: hasConfiguredFallbackChain,
+			})),
+		];
+		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
+		for (const { selector, explicit } of entries) {
+			const resolved = resolveModelRoleValue(selector, pool, { settings: this.#settings });
+			if (explicit) {
+				const patterns = resolveConfiguredModelPatterns(selector, this.#settings) ?? [selector];
+				const skipped = resolved.model ? patterns.slice(0, resolved.matchedPatternIndex ?? 0) : patterns;
+				const miss = skipped.find(pattern => pattern.includes("/") && !isLocalSelector(pattern));
+				if (miss) return miss;
+			}
+			if (first && resolved.model === first.model) break;
 		}
-		return patterns.find(pattern => pattern.includes("/") && !isLocalSelector(pattern));
+		return undefined;
 	}
 
 	/** Whether a qualified dictation miss should wait for background discovery to settle. */
@@ -305,7 +324,7 @@ export class STTController {
 		// background discovery has not settled yet; wait for it (abortably) and
 		// re-resolve once before warning and falling back.
 		if (this.#shouldAwaitDiscovery(first)) {
-			await this.#registry.awaitInitialBackgroundRefresh(signal);
+			await this.#registry?.awaitInitialBackgroundRefresh?.(signal);
 			if (signal.aborted) return;
 			first = this.#resolveCandidate();
 		}
