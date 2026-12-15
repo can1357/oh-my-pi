@@ -253,6 +253,14 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 	const harness = new Harness();
 	let prompts = 0;
 	let cancelled = false;
+	// Set only when cancel() lands while prompt 2 (the steer) is in flight: that
+	// steer is then the host's latest #turn, so its response must report "cancelled".
+	// A later retry prompt must not take that branch once `cancelled` is latched.
+	let steerCancelled = false;
+	// Resolved by cancel(): the cancelled prompt settles on the notification itself,
+	// because the host awaits that ack before settling the parked call — a prompt
+	// waiting on the parked call would deadlock the acknowledgement.
+	const cancelGate = Promise.withResolvers<void>();
 	let callPromise: Promise<McpToolOutput> | undefined;
 	const host = new AgyHost(harness.geminiDir, {
 		schedule: harness.schedule,
@@ -285,16 +293,22 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 						if (cancelled && out.isError) return { stopReason: "cancelled" };
 						return { stopReason: "end_turn" };
 					}
-					// The steering prompt waits for the parked call, like the prompt it steers.
-					await callPromise;
-					// A steer superseded by an abort is already the host's #turn and its
-					// cancellation is acknowledged off this response; never report cancelled
-					// for a superseded prompt, which #turnEnded would treat as a dead turn.
+					// The steering prompt waits for the parked call, like the prompt it steers,
+					// but a cancel settles it first: see cancelGate.
+					await Promise.race([callPromise!, cancelGate.promise]);
+					// When the abort cancelled this steer, it IS the host's #turn (#turn=
+					// the latest prompt), and #cancelTurn requires stopReason "cancelled"
+					// from it; returning end_turn would throw and close the transport.
+					// Gated to prompt 2 (not the latched `cancelled`) so the retry's
+					// prompt 3, whose settled callPromise is still an error, takes done path.
+					if (prompts === 2 && steerCancelled) return { stopReason: "cancelled" };
 					harness.emitText(options, params.sessionId, "done");
 					return { stopReason: "end_turn" };
 				},
 				cancel: async () => {
 					cancelled = true;
+					if (prompts === 2) steerCancelled = true;
+					cancelGate.resolve();
 				},
 			} as unknown as AgyConnection;
 			const transport = new FakeTransport(connection);
@@ -581,8 +595,12 @@ it("re-runs initialize after an abort during initialize instead of reusing an un
 		const retried = await harness.step([user("first request")], host);
 		expect(retried.output.stopReason).toBe("stop");
 		expect(initializes).toBeGreaterThan(1);
-		expect(harness.transports).toHaveLength(1);
-		expect(harness.transports[0]!.closed).toBe(false);
+		// The abort during initialize closes the first transport; the retry starts a
+		// second one and re-runs initialize on it. The contract is that the re-run
+		// succeeds, not that the half-initialized transport is reused.
+		expect(harness.transports).toHaveLength(2);
+		expect(harness.transports[0]!.closed).toBe(true);
+		expect(harness.transports[1]!.closed).toBe(false);
 	} finally {
 		initGate.resolve();
 		host.close();
