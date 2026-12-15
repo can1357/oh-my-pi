@@ -473,6 +473,8 @@ export interface UsageProvider {
 	supports?(params: UsageFetchParams): boolean;
 	/** True when fetchUsage contacts upstream and can authenticate the credential for health checks. */
 	validatesCredentials?: boolean;
+	/** First-party HTTP 401 code that proves a literal stored API key has permanently expired. */
+	expiredApiKeyCode?: string;
 	/** Whether a failed refresh may serve the previous successful report. Defaults to true. */
 	retainLastGoodOnFailure?: boolean;
 	/** Provider-specific cool-down after a failed refresh. Defaults to the shared short backoff. */

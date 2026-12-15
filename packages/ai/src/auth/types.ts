@@ -1415,6 +1415,8 @@ export interface UsageApi {
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
+	/** Probe stored API keys before an explicit catalog refresh, retiring only keys proven expired. */
+	retireExpiredApiKeys(provider: Provider, baseUrl?: string): Promise<void>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(
 		provider: Provider,

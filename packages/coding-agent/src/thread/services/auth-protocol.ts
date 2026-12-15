@@ -248,6 +248,7 @@ export type AuthStorageProtocol = {
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
+	"usage.retireExpiredApiKeys": RpcMethod<[provider: Provider, baseUrl?: string], void>;
 	"usage.ingestHeaders": RpcMethod<
 		[
 			provider: Provider,

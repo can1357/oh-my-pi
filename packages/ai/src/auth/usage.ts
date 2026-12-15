@@ -474,6 +474,26 @@ export class UsageService implements UsageApi {
 				error: String(error),
 			});
 			if (error instanceof AIError.ProviderHttpError && (error.status === 401 || error.status === 403)) {
+				if (
+					error.status === 401 &&
+					error.code !== undefined &&
+					error.code === providerImpl.expiredApiKeyCode &&
+					this.providerFor(request.provider) === providerImpl &&
+					request.credentialId !== undefined &&
+					request.credential.type === "api_key"
+				) {
+					const entry = this.#deps.pool.entries(request.provider).find(row => row.id === request.credentialId);
+					// A resolved reference may yield a new key later. Only retire the literal
+					// key that was sent, and only if a concurrent login hasn't replaced it.
+					if (entry?.credential.type === "api_key" && entry.credential.key === request.credential.apiKey) {
+						this.#deps.pool.disableIfMatches(
+							request.provider,
+							entry.id,
+							entry.credential,
+							"API key expired. Create a new key in the provider console and add it with /login.",
+						);
+					}
+				}
 				// Definitive auth failure (revoked key, lapsed subscription): purge
 				// the last-good report so #fetchUsageCached's failure branch can't
 				// keep rendering and ranking from stale quota the way it does for
@@ -1149,6 +1169,20 @@ export class UsageService implements UsageApi {
 		const reports = await this.#fetchReports(options);
 		const derived = this.#blockReports(reports, options?.provider);
 		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+	}
+
+	/** Recheck literal keys even if their last usage report is still fresh. */
+	async retireExpiredApiKeys(provider: Provider, baseUrl?: string): Promise<void> {
+		if (!this.providerFor(provider)?.expiredApiKeyCode) return;
+		await Promise.all(
+			this.#deps.pool.entries(provider).map(async ({ id, credential }) => {
+				if (credential.type !== "api_key") return;
+				const request = await this.#localUsageRequest(provider, credential, baseUrl);
+				if (!request || request.credential.apiKey !== credential.key) return;
+				request.credentialId = id;
+				await this.#fetchUsageUncached(request, this.requestTimeoutMs);
+			}),
+		);
 	}
 
 	/**

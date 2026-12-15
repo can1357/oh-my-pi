@@ -158,6 +158,7 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 		onDemandOnly: provider.onDemandOnly,
 		minRefreshIntervalMs: provider.minRefreshIntervalMs,
 		validatesCredentials: provider.validatesCredentials,
+		expiredApiKeyCode: provider.expiredApiKeyCode,
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
 		usesRequestKey: provider.usesRequestKey,
@@ -282,6 +283,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 				signal: options?.signal,
 				baseUrlResolver: tableResolver(options?.baseUrls),
 			}),
+		"usage.retireExpiredApiKeys": (storage, provider, baseUrl) =>
+			storage.usage.retireExpiredApiKeys(provider, baseUrl),
 		"usage.ingestHeaders": (storage, provider, headers, options) =>
 			storage.usage.ingestHeaders(provider, headers, options),
 		"usage.invalidate": (storage, provider, signal) => storage.usage.invalidate(provider, signal),

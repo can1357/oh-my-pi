@@ -4106,6 +4106,15 @@ export class ModelRegistry {
 	): Promise<string | undefined> {
 		const peekedKey = await this.#peekApiKeyForProvider(providerId);
 		if (isAuthenticated(peekedKey)) {
+			if (
+				strategy === "online" &&
+				cacheProviderId === undefined &&
+				this.authStorage.keys.source(providerId, { env: "aliases" })?.kind === "api_key" &&
+				this.authStorage.usage.providerFor(providerId)?.expiredApiKeyCode
+			) {
+				await this.authStorage.usage.retireExpiredApiKeys(providerId, this.#descriptorBaseUrl(providerId));
+				return this.#peekApiKeyForProvider(providerId);
+			}
 			return peekedKey;
 		}
 		if (strategy === "offline") {
