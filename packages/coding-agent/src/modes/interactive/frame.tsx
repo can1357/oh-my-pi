@@ -661,7 +661,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.occupied()}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));

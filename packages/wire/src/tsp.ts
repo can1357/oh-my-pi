@@ -182,6 +182,8 @@ export type TspMenuEntry =
 			detail?: string;
 			disabled?: boolean | string;
 			danger?: boolean;
+			/** Leaves the row out; `{ id: "copy", hidden: true }` leaves out the Copy Tern adds. */
+			hidden?: boolean;
 	  };
 
 /** Props every node accepts. */
