@@ -4,11 +4,11 @@
 
 ### Added
 
-- `stt.inputDevice` chooses which microphone dictation records from; the settings panel lists this machine's microphones, and empty keeps the system default.
+- `stt.inputDevice` chooses which microphone dictation records from; the settings panel lists this machine's microphones, and empty keeps the system default ([#23073](https://github.com/can1357/oh-my-pi/pull/23073) by [@mja00](https://github.com/mja00)).
 
 ### Fixed
 
-- The terminal settings panel shows microphone and speaker names instead of raw device ids, and "System default" when none is chosen.
+- The terminal settings panel shows microphone and speaker names instead of raw device ids, and "System default" when none is chosen ([#23073](https://github.com/can1357/oh-my-pi/pull/23073) by [@mja00](https://github.com/mja00)).
 
 ## [19.7.0] - 2026-12-15
 
