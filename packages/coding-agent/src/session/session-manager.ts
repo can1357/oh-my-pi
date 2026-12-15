@@ -1235,6 +1235,7 @@ interface SessionManagerStateSnapshot {
 	hasTitleSlot: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
+	unpublishedRefusedRewrite: boolean;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
@@ -3093,6 +3094,7 @@ export class SessionManager {
 						// rewriting, so a refused move can continue lease-lost.
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
+						this.#unpublishedRefusedRewrite = true;
 						return;
 					}
 				} catch (error) {
@@ -3394,6 +3396,7 @@ export class SessionManager {
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
+			unpublishedRefusedRewrite: this.#unpublishedRefusedRewrite,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
@@ -3422,6 +3425,7 @@ export class SessionManager {
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
+			clone.#unpublishedRefusedRewrite = false;
 			clone.#forceFileCreation = false;
 		}
 		return clone;
@@ -3440,6 +3444,7 @@ export class SessionManager {
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
+		this.#unpublishedRefusedRewrite = snapshot.unpublishedRefusedRewrite;
 		this.#forceFileCreation = snapshot.onDisk;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
@@ -3640,6 +3645,7 @@ export class SessionManager {
 		loadedSession?: SessionLoadResult,
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
+		this.#persistUnpublishedRefusedRewrite();
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
@@ -3742,6 +3748,7 @@ export class SessionManager {
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		using _writer = this.#moveWriter.enter();
+		this.#persistUnpublishedRefusedRewrite();
 		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
 		const origin =
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
@@ -4385,9 +4392,25 @@ export class SessionManager {
 		});
 	}
 
+	/**
+	 * Persist an ownership-refused rewrite synchronously, or throw the latched
+	 * persistence error. Session switches and flush must not succeed while
+	 * revised entries exist only in memory: the switch would discard them.
+	 */
+	#persistUnpublishedRefusedRewrite(): void {
+		if (!this.#unpublishedRefusedRewrite || !this.#sessionFile) return;
+		if (!this.#released) {
+			this.#fileIsCurrent = false;
+			this.#rewriteSynchronously();
+			if (!this.#unpublishedRefusedRewrite) return;
+		}
+		throw this.#noteDiskFailure(new Error("Session rewrite was refused and revised entries were not saved."));
+	}
+
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		this.#persistUnpublishedRefusedRewrite();
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
 		});
@@ -4398,6 +4421,7 @@ export class SessionManager {
 			await this.#storage.drain();
 		});
 		await this.#drainArtifactCopies();
+		this.#persistUnpublishedRefusedRewrite();
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 

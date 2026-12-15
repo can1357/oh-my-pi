@@ -1093,4 +1093,67 @@ describe("session leases after a daemon restart", () => {
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
+
+	it("persists a refused rewrite before flush succeeds", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-flush-refused-");
+		const storage = new PeerGuardStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "zzzzzz";
+			const original = await Bun.file(file).text();
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
+			storage.peerId = id;
+			storage.peerBody = peerBody;
+			storage.readyPath = path.join(dir.path(), "peer-ready");
+			storage.armed = true;
+
+			await manager.rewriteEntries();
+			await manager.flush();
+			expect(await Bun.file(file).text()).toBe(peerBody);
+			const sibling = manager.getSessionFile();
+			expect(sibling).not.toBe(file);
+			if (!sibling) throw new Error("Expected a continuation journal");
+			expect(await Bun.file(sibling).text()).toContain("zzzzzz");
+		} finally {
+			storage.child?.kill();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("carries a refused rewrite through a state snapshot into the restored close", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-snapshot-refused-");
+		const storage = new PeerGuardStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "zzzzzz";
+			const original = await Bun.file(file).text();
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
+			storage.peerId = id;
+			storage.peerBody = peerBody;
+			storage.readyPath = path.join(dir.path(), "peer-ready");
+			storage.armed = true;
+			await manager.rewriteEntries();
+
+			const restored = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+			restored.restoreState(manager.captureState());
+			restored.seal();
+			await expect(restored.close()).rejects.toThrow("were not saved");
+			expect(await Bun.file(file).text()).toBe(peerBody);
+		} finally {
+			storage.child?.kill();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
 });
