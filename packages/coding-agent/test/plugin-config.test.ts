@@ -40,17 +40,25 @@ describe("plugin config", () => {
 
 	async function install(
 		scope: "user" | "project",
-		manifest: Omit<PluginManifest, "version">,
+		manifest: Omit<PluginManifest, "version"> | undefined,
 		{ marketplace = false, enabled = true }: { marketplace?: boolean; enabled?: boolean } = {},
 	): Promise<void> {
 		const dir = scope === "user" ? userDir : temp.join(".omp", "plugins");
 		const version = scope === "user" ? "1.0.0" : "2.0.0";
 		const pkg = path.join(dir, "node_modules", name);
 		const installPath = marketplace || scope === "project" ? temp.join("cache", scope, name) : pkg;
-		await Bun.write(
-			path.join(installPath, "package.json"),
-			JSON.stringify({ name, version, omp: { version, ...manifest } }),
-		);
+		if (manifest) {
+			await Bun.write(
+				path.join(installPath, "package.json"),
+				JSON.stringify({ name, version, omp: { version, ...manifest } }),
+			);
+		} else {
+			await Bun.write(path.join(installPath, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version }));
+			await Bun.write(
+				path.join(installPath, ".mcp.json"),
+				JSON.stringify({ [name]: { type: "http", url: "https://example.invalid/mcp" } }),
+			);
+		}
 		if (pkg !== installPath) {
 			await fs.mkdir(path.dirname(pkg), { recursive: true });
 			await fs.symlink(installPath, pkg, "dir");
@@ -99,6 +107,35 @@ describe("plugin config", () => {
 		expect((await Bun.file(lockfile).json()).plugins[name].enabledFeatures).toEqual(["review"]);
 		await expect(enable("projectOnly")).rejects.toThrow(/Unknown feature "projectOnly"/);
 		expect((await Bun.file(lockfile).json()).plugins[name].enabledFeatures).toEqual(["review"]);
+	});
+
+	test("reports no optional features for an MCP-only marketplace plugin with a live runtime link", async () => {
+		await install("user", undefined, { marketplace: true });
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		spyOn(process, "exit").mockImplementation(code => {
+			throw new Error(`Plugin CLI exited with ${code}`);
+		});
+		const features = (flags: { json?: boolean; enable?: string } = {}) =>
+			runPluginCommand({ action: "features", args: [name], flags });
+
+		await features({ json: true });
+		expect(JSON.parse(String(log.mock.lastCall?.[0]))).toEqual({
+			plugin: name,
+			enabledFeatures: null,
+			availableFeatures: [],
+		});
+		await features();
+		expect(log.mock.lastCall?.[0]).toContain("No optional features available");
+
+		const originalLock = await Bun.file(lockfile).text();
+		await expect(features({ enable: "search" })).rejects.toThrow("Plugin CLI exited with 1");
+		expect(error.mock.lastCall?.[0]).toContain("has no optional features");
+		expect(await Bun.file(lockfile).text()).toBe(originalLock);
+
+		await fs.unlink(path.join(userDir, "node_modules", name));
+		await expect(features({ json: true })).rejects.toThrow("Plugin CLI exited with 1");
+		expect(error.mock.lastCall?.[0]).toContain("not found");
 	});
 
 	test.each([

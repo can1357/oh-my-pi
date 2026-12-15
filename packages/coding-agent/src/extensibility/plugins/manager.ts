@@ -855,6 +855,15 @@ export class PluginManager {
 		return userPlugin;
 	}
 
+	/** Check whether a user marketplace install owns the runtime link, even without an npm manifest. */
+	async hasUserMarketplacePlugin(name: string): Promise<boolean> {
+		const [deps, marketplace] = await Promise.all([
+			this.#readDeps(getPluginsPackageJson()),
+			this.#collectMarketplaceTargets(),
+		]);
+		return this.#isMarketplaceRuntimeLink(name, deps, marketplace.byName, path.join(getPluginsNodeModules(), name));
+	}
+
 	/**
 	 * Resolve a plugin from the active project plugin root
 	 * (`<anchor>/.omp/plugins`). Project npm/link/marketplace installs all record
