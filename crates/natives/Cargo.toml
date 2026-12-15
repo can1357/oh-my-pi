@@ -31,6 +31,8 @@ image = { workspace = true, features = ["bmp"] }
 # Already in the graph via omp-shell; transcript timestamps and local days for archive scans.
 jiff.workspace = true
 resvg.workspace = true
+# Match the bidi levels usvg uses when shaping an SVG text chunk.
+unicode-bidi = "=0.3.18"
 # Feature activation only (see workspace manifest): zune-jpeg needs `log` to compile.
 zune-jpeg.workspace = true
 napi.workspace = true
@@ -94,7 +96,6 @@ objc2-core-graphics = "=0.3.2"
 objc2-foundation = "=0.3.2"
 objc2-application-services = { version = "=0.3.2", default-features = true }
 objc2-core-foundation = "=0.3.2"
-unicode-bidi = "=0.3.18"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

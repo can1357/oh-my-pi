@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed SVG previews and chart labels turning into rows of question marks when emoji or missing characters appear alongside other text ([#22859](https://github.com/can1357/oh-my-pi/pull/22859) by [@AbyssSkb](https://github.com/AbyssSkb))
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
