@@ -6,7 +6,13 @@ import { appSuite, paintAppRows } from "../harness";
 
 test("the live visualizer shows ASCII key names for mute and end", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
-	const view = () => LiveVisualizer({ model: createLiveCallModel(), onStop: () => {}, onToggleMute: () => {} });
+	const view = () =>
+		LiveVisualizer({
+			model: createLiveCallModel(),
+			onStop: () => {},
+			onToggleMute: () => {},
+			onPickDevice: () => {},
+		});
 	const rows = paintAppRows(view, env, 100);
 	expect(rows.find(row => row.includes("mute"))).toContain("Space mute · Esc end");
 });
@@ -19,7 +25,8 @@ appSuite({
 		const model = createLiveCallModel();
 		const noop = () => {};
 		return {
-			view: () => LiveVisualizer({ model, onStop: noop, onToggleMute: noop, stopKeys: ["ctrl+l"] }),
+			view: () =>
+				LiveVisualizer({ model, onStop: noop, onToggleMute: noop, onPickDevice: noop, stopKeys: ["ctrl+l"] }),
 			steps: {
 				"phase listening": () => model.setPhase("listening"),
 				"input level 0.4": () => model.setInputLevel(0.4),

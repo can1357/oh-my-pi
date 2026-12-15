@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/live/transport";
 
 /** Headers only Codex calls carry besides {@link OPENAI_HEADERS}; a custom endpoint must never see any. */
-const CODEX_ONLY_HEADERS = ["x-oai-attestation", "openai-alpha", "x-session-id"];
+const CODEX_ONLY_HEADERS = ["x-oai-attestation", "openai-alpha", "x-session-id", "voice-session-id"];
 
 /** Auth storage that fails the test if a custom-endpoint call asks for a Codex login. */
 const noCodexLogin = {
@@ -28,7 +28,7 @@ const noCodexLogin = {
 	},
 } as unknown as AuthStorage;
 
-const callbacks = { onEvent: () => {}, onOutputLevel: () => {} };
+const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
 function realtimeServer() {
@@ -154,7 +154,7 @@ describe("live transport on a custom endpoint", () => {
 				expect(request.headers.get("authorization")).toBe(apiKey ? `Bearer ${apiKey}` : null);
 				expectNoCodexHeaders(request);
 			}
-			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", "marin"));
+			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", { voice: "marin" }));
 		} finally {
 			await transport.close();
 			local.server.stop(true);
@@ -230,6 +230,8 @@ describe("live session offline mode", () => {
 			model: { provider: "anthropic" },
 			settings,
 			sessionId: "s1",
+			messages: [],
+			sessionManager: { appendCustomEntry: () => "" },
 			subscribe: () => () => {},
 			sendCustomMessage: async () => {},
 		} as unknown as LiveSessionControllerOptions["session"];

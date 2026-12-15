@@ -3,7 +3,7 @@ import { getProxyForUrl, wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
-import { toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { generateCodexAttestation } from "./attestation";
@@ -11,12 +11,16 @@ import {
 	buildLiveSessionPayload,
 	buildLiveSessionUpdate,
 	type LiveClientMessage,
+	type LiveInitialItem,
 	type LiveServerEvent,
 	parseLiveServerEvent,
 } from "./protocol";
 import { cfgLiveApiKey, cfgLiveEndpoint } from "./settings";
+import { type LiveVoice, matchLiveVoice } from "./voices";
 
 const SIGNALING_URL = `${CODEX_BASE_URL}/codex/realtime/calls?intent=quicksilver&architecture=avas`;
+/** The account's live voices, as the Codex voice picker lists them. */
+const VOICES_URL = `${CODEX_BASE_URL}/settings/voices?voice_mode=wingman`;
 const MAX_ERROR_BODY_LENGTH = 2_048;
 const SIDEBAND_CONNECT_ATTEMPTS = 5;
 const SIDEBAND_CONNECT_TIMEOUT_MS = 15_000;
@@ -79,7 +83,19 @@ class LiveSignalingError extends Error {
 /** Callbacks emitted by the live WebRTC transport. */
 export interface LiveTransportCallbacks {
 	onEvent(event: LiveServerEvent): void;
-	onOutputLevel(level: number): void;
+	/** The native peer's microphone (after processing) and speaker RMS levels in [0, 1]. */
+	onLevels(input: number, output: number): void;
+}
+
+/** The native peer's devices and microphone processing (all processing on unless turned off). */
+export interface LiveHostAudio {
+	/** Microphone id from `listAudioDevices().inputs`; unset captures from the system default. */
+	inputDeviceId?: string;
+	/** Speaker id from `listAudioDevices().outputs`; unset plays through the system default. */
+	outputDeviceId?: string;
+	echoCancellation?: boolean;
+	noiseSuppression?: boolean;
+	autoGain?: boolean;
 }
 
 /** Configuration required to establish a live call. */
@@ -89,7 +105,15 @@ export interface LiveTransportOptions {
 	endpoint?: LiveEndpoint;
 	sessionId: string;
 	instructions: string;
-	voice: string;
+	/**
+	 * Voice id or display name; unset uses the account's selected voice. Codex resolves it against the
+	 * account's voice list, failing the connect when it names no voice there; a custom endpoint gets it as is.
+	 */
+	voice?: string;
+	/** Earlier conversation the session starts with. */
+	initialItems?: readonly LiveInitialItem[];
+	/** Devices and microphone processing of the native peer (no {@link sdpOffer}), which owns the microphone. */
+	hostAudio?: LiveHostAudio;
 	callbacks: LiveTransportCallbacks;
 	signal?: AbortSignal;
 	/**
@@ -157,26 +181,45 @@ export function liveEndpointHeaders(endpoint: LiveEndpoint): Record<string, stri
 	return endpoint.apiKey ? { Authorization: `Bearer ${endpoint.apiKey}` } : {};
 }
 
+/** The account's ChatGPT bearer and, when known, its account id. */
+function codexAccountHeaders(access: OAuthAccess): Record<string, string> {
+	const headers: Record<string, string> = { Authorization: `Bearer ${access.accessToken}` };
+	const accountId = access.accountId ?? getCodexAccountId(access.accessToken);
+	if (accountId) headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
+	return headers;
+}
+
 function liveSessionHeaders(
 	access: OAuthAccess,
 	sessionId: string,
 	realtimeSessionId: string,
+	voiceSessionId: string,
 	attestation: string | undefined,
 ): Record<string, string> {
 	const headers: Record<string, string> = {
-		Authorization: `Bearer ${access.accessToken}`,
+		...codexAccountHeaders(access),
 		"OpenAI-Alpha": "quicksilver=v2",
 		"User-Agent": `Codex Desktop/${getCodexClientVersion()}`,
 		"x-session-id": realtimeSessionId,
+		"voice-session-id": voiceSessionId,
 		[OPENAI_HEADERS.ORIGINATOR]: LIVE_ORIGINATOR,
 		[OPENAI_HEADERS.VERSION]: getCodexClientVersion(),
 		[OPENAI_HEADERS.SESSION_ID]: sessionId,
 		[OPENAI_HEADERS.THREAD_ID]: sessionId,
 	};
-	const accountId = access.accountId ?? getCodexAccountId(access.accessToken);
-	if (accountId) headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
 	if (attestation) headers["x-oai-attestation"] = attestation;
 	return headers;
+}
+
+/** Voices of a `/settings/voices` response, skipping malformed entries. */
+function parseLiveVoices(body: unknown): LiveVoice[] {
+	const voices: LiveVoice[] = [];
+	if (!isRecord(body) || !Array.isArray(body.voices)) return voices;
+	for (const entry of body.voices) {
+		if (!isRecord(entry) || typeof entry.voice !== "string") continue;
+		voices.push({ voice: entry.voice, name: typeof entry.name === "string" ? entry.name : entry.voice });
+	}
+	return voices;
 }
 
 function boundedErrorBody(body: string, statusText: string): string {
@@ -202,6 +245,10 @@ export class LiveTransport {
 	#peer: LiveWebRtcPeer | undefined;
 	#sdpAnswer: string | undefined;
 	readonly #realtimeSessionId = crypto.randomUUID();
+	/** Codex's per-call voice session id, sent on signaling and the sideband. */
+	readonly #voiceSessionId = crypto.randomUUID();
+	/** Voice id the session was opened with; unset leaves the account's selected voice. */
+	#voice: string | undefined;
 	#sideband: Bun.WebSocket | undefined;
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
@@ -223,6 +270,11 @@ export class LiveTransport {
 	/** SDP answer for the caller's peer once a {@link LiveTransportOptions.sdpOffer} call has been signaled. */
 	get sdpAnswer(): string | undefined {
 		return this.#sdpAnswer;
+	}
+
+	/** Voice id the call was opened with, once signaled; unset when the account's selected voice is used. */
+	get voice(): string | undefined {
+		return this.#voice;
 	}
 
 	/** Establish the media peer, signal the call, and wait for the data channel or sideband. */
@@ -263,7 +315,10 @@ export class LiveTransport {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		// A custom endpoint got the bare SDP: the session configuration follows on the sideband.
 		if (this.#options.endpoint) {
-			const update = buildLiveSessionUpdate(this.#options.instructions, this.#options.voice);
+			const update = buildLiveSessionUpdate(this.#options.instructions, {
+				voice: this.#voice,
+				initialItems: this.#options.initialItems,
+			});
 			this.#sideband?.send(JSON.stringify(update));
 		}
 		this.#state = "connected";
@@ -278,24 +333,34 @@ export class LiveTransport {
 					this.#handleServerEvent(payload);
 				}
 			},
-			(error, level) => {
+			(error, levels) => {
 				if (error) {
 					this.#reportFailure(error.message);
 				} else {
-					this.#handleOutputLevel(level);
+					this.#handleLevels(levels.input, levels.output);
 				}
 			},
 			(error, message) => this.#reportFailure(error?.message ?? message),
+			// Diagnostic WAV dumps (decoded + rendered speaker audio, raw + processed microphone) per call.
+			{ ...this.#options.hostAudio, audioDumpDir: $env.PI_LIVE_AUDIO_DUMP || undefined },
 		);
 	}
 
 	async #signal(offer: string): Promise<LiveSignalingResult> {
-		if (this.#options.endpoint) return await this.#signalEndpoint(offer, this.#options.endpoint);
-		const attestation = await generateCodexAttestation();
+		const requestedVoice = this.#options.voice?.trim() || undefined;
+		if (this.#options.endpoint) {
+			this.#voice = requestedVoice;
+			return await this.#signalEndpoint(offer, this.#options.endpoint);
+		}
+		const attestation = generateCodexAttestation();
 		return await withOAuthAccess(
 			this.#options.authStorage,
 			LIVE_PROVIDER,
-			access => this.#signalWithAccess(offer, access, attestation),
+			async access => {
+				// Only a configured voice costs the voice-list round trip, overlapping the attestation.
+				if (requestedVoice) this.#voice = matchLiveVoice(requestedVoice, await this.#fetchVoices(access));
+				return await this.#signalWithAccess(offer, access, await attestation);
+			},
 			{
 				sessionId: this.#options.sessionId,
 				signal: this.#options.signal,
@@ -304,13 +369,39 @@ export class LiveTransport {
 		);
 	}
 
+	async #fetchVoices(access: OAuthAccess): Promise<LiveVoice[]> {
+		const fetchImpl = wrapFetchForProxy(fetch, LIVE_PROVIDER);
+		const response = await fetchImpl(VOICES_URL, {
+			headers: { ...codexAccountHeaders(access), Accept: "application/json" },
+			signal: this.#options.signal,
+		});
+		const body = await response.text();
+		if (!response.ok) {
+			const detail = boundedErrorBody(body, response.statusText);
+			throw new LiveSignalingError(response.status, `Codex live voice list failed (${response.status}): ${detail}`);
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			throw new LiveSignalingError(response.status, "Codex live voice list returned invalid JSON");
+		}
+		return parseLiveVoices(parsed);
+	}
+
 	async #signalWithAccess(
 		offer: string,
 		access: OAuthAccess,
 		attestation: string | undefined,
 	): Promise<LiveSignalingResult> {
 		const headers = new Headers({
-			...liveSessionHeaders(access, this.#options.sessionId, this.#realtimeSessionId, attestation),
+			...liveSessionHeaders(
+				access,
+				this.#options.sessionId,
+				this.#realtimeSessionId,
+				this.#voiceSessionId,
+				attestation,
+			),
 			Accept: "*/*",
 			"Content-Type": "application/json",
 		});
@@ -321,7 +412,10 @@ export class LiveTransport {
 			headers,
 			body: JSON.stringify({
 				sdp: offer,
-				session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
+				session: buildLiveSessionPayload(this.#options.instructions, {
+					voice: this.#voice,
+					initialItems: this.#options.initialItems,
+				}),
 			}),
 			signal: this.#options.signal,
 		});
@@ -337,9 +431,16 @@ export class LiveTransport {
 		if (!callId) {
 			throw new LiveSignalingError(response.status, "Codex live signaling returned no valid call ID");
 		}
+		logger.debug("Live signaling succeeded", { callId, server: SIGNALING_URL });
 		const sideband = {
 			url: buildLiveSidebandUrl(callId),
-			headers: liveSessionHeaders(access, this.#options.sessionId, this.#realtimeSessionId, attestation),
+			headers: liveSessionHeaders(
+				access,
+				this.#options.sessionId,
+				this.#realtimeSessionId,
+				this.#voiceSessionId,
+				attestation,
+			),
 			proxyScope: LIVE_PROVIDER,
 		};
 		return { answer, sideband };
@@ -393,6 +494,7 @@ export class LiveTransport {
 			if (!callId) {
 				throw new LiveSignalingError(response.status, "Live endpoint signaling returned no call ID in Location");
 			}
+			logger.debug("Live signaling succeeded", { callId, server: url.origin });
 			const sideband = {
 				url: liveEndpointSidebandUrl(endpoint.baseUrl, callId),
 				headers: credentials,
@@ -516,10 +618,11 @@ export class LiveTransport {
 		} catch {}
 	}
 
-	#handleOutputLevel(level: number): void {
-		if (this.#state !== "connected" || !Number.isFinite(level)) return;
+	#handleLevels(input: number, output: number): void {
+		if (this.#state !== "connected") return;
+		const clamp = (level: number): number => (Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0);
 		try {
-			this.#options.callbacks.onOutputLevel(Math.min(1, Math.max(0, level)));
+			this.#options.callbacks.onLevels(clamp(input), clamp(output));
 		} catch {}
 	}
 
@@ -547,13 +650,7 @@ export class LiveTransport {
 		return operation;
 	}
 
-	/** Queue 16 kHz mono Float32 PCM for native Opus transmission. */
-	pushAudio(samples: Float32Array): void {
-		if (this.#state !== "connected" || this.#muted || samples.length === 0) return;
-		this.#peer?.pushAudio(samples);
-	}
-
-	/** Enable or disable the native audio source and discard partial input when muted. */
+	/** Silence or restore the native peer's microphone (it sends silence frames while muted). */
 	async setMuted(muted: boolean): Promise<void> {
 		this.#muted = muted;
 		if (this.#state === "connected") this.#peer?.setMuted(muted);
@@ -581,6 +678,7 @@ export class LiveTransport {
 			try {
 				await peer.close();
 			} catch {}
+			logger.info("Live audio stats", { ...peer.stats() });
 		}
 		this.#state = "closed";
 	}

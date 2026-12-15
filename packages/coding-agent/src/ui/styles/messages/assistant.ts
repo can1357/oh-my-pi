@@ -2,6 +2,8 @@
  * `omp.assistant` / `omp.assistant.rewound` columns: the assistant's reply
  * as transcript rows.
  *
+ * - The label badge (`omp.assistant.label`): bold in the block's tone, then
+ *   the reply.
  * - Text: Markdown with the standard inset, code fences drawn literally at column 0;
  *   prose in the block's `tone` when set (`/live`'s spoken reply), else in
  *   `assistantMessageText` when the theme sets it.
@@ -19,8 +21,8 @@
  * - The live connection line (`omp.assistant.request`): a spinner frame and
  *   its `term` head, then its details, each span in its theme color, after a
  *   blank row.
- * - The turn's usage footer (`omp.turn.usage`): its text, dim, after a blank
- *   row; the copy action stays native.
+ * - The turn's usage footer (`omp.turn.usage`): an accent clock, then its
+ *   text dim, right under the reply; the copy action stays native.
  * - Markers draw as dividers; the rewound tag is native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
@@ -250,7 +252,12 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	for (const child of node.children()) {
 		const role = propsOf<{ role: string }>(child).role ?? "";
 		const key = child.key() ?? "";
-		if (role === "omp.figure.chart.pending") {
+		if (role === "omp.assistant.label") {
+			const label = propsOf<{ text: string; tone: string }>(child);
+			if (label.text) {
+				rows.push(...paddedText(theme.fg(label.tone ?? "muted", `\x1b[1m${label.text}\x1b[22m`), cx.width));
+			}
+		} else if (role === "omp.figure.chart.pending") {
 			// A late chart goes here, not after prose already committed to scrollback.
 			deferredAt = Math.min(deferredAt, rows.length);
 			afterFigure = rendered;
@@ -331,7 +338,13 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			pulse();
 			const label = child.children().find(c => c.key() === "text");
 			const text = label ? propsOf<{ text: string }>(label).text : undefined;
-			if (text) rows.push("", ...paddedText(theme.fg("dim", text), cx.width));
+			if (text)
+				rows.push(
+					...paddedText(
+						`${theme.fg("accent", theme.symbols.symbol("icon.time"))} ${theme.fg("dim", text)}`,
+						cx.width,
+					),
+				);
 		} else if (role.startsWith("omp.marker.")) {
 			pulse();
 			rows.push(...cx.paint(child, cx.width).rows);

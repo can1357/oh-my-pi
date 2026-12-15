@@ -12,12 +12,30 @@ export type LiveContextChannel = "speakable" | "commentary";
 /** Text content item accepted by Frameless Bidi context appends. */
 export type LiveInputTextContent = { type: "input_text"; text: string };
 
+/**
+ * Earlier conversation seeding a live session (`initial_items`), shaped as Codex sends it: user text is
+ * `input_text`, assistant text `output_text`. Codex accepts at most 128 items and ~8192 tokens.
+ */
+export type LiveInitialItem = {
+	type: "message";
+	role: "user" | "assistant";
+	content: [{ type: "input_text" | "output_text"; text: string }];
+};
+
+/** Session settings beyond the instructions; unset fields are left to the server. */
+export interface LiveSessionOptions {
+	/** Voice id; unset uses the account's selected voice. */
+	voice?: string;
+	initialItems?: readonly LiveInitialItem[];
+}
+
 /** Session object posted alongside the SDP when opening a live call. */
 export type LiveSessionPayload = {
 	model: typeof LIVE_MODEL;
 	instructions: string;
-	audio: { output: { voice: string } };
+	audio?: { output: { voice: string } };
 	delegation: { type: "client" };
+	initial_items?: LiveInitialItem[];
 };
 
 /**
@@ -27,8 +45,9 @@ export type LiveSessionPayload = {
 export type LiveSessionUpdate = {
 	type: "realtime";
 	instructions: string;
-	audio: { output: { voice: string } };
+	audio?: { output: { voice: string } };
 	delegation: { type: "client" };
+	initial_items?: LiveInitialItem[];
 };
 
 /** Messages sent by the client over the Frameless Bidi data channel. */
@@ -172,22 +191,33 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 	}
 }
 
-/** Build the session object posted in the multipart WebRTC call request. */
-export function buildLiveSessionPayload(instructions: string, voice: string): LiveSessionPayload {
+/** Seed items for earlier conversation turns, oldest first. */
+export function buildLiveInitialItems(
+	turns: readonly { role: "user" | "assistant"; text: string }[],
+): LiveInitialItem[] {
+	return turns.map(({ role, text }) => ({
+		type: "message",
+		role,
+		content: [{ type: role === "assistant" ? "output_text" : "input_text", text }],
+	}));
+}
+
+function sessionSettings({ voice, initialItems }: LiveSessionOptions) {
 	return {
-		model: LIVE_MODEL,
-		instructions,
-		audio: { output: { voice } },
-		delegation: { type: "client" },
+		...(voice ? { audio: { output: { voice } } } : {}),
+		delegation: { type: "client" } as const,
+		...(initialItems?.length ? { initial_items: [...initialItems] } : {}),
 	};
 }
 
+/** Build the session object posted in the multipart WebRTC call request. */
+export function buildLiveSessionPayload(instructions: string, options: LiveSessionOptions = {}): LiveSessionPayload {
+	return { model: LIVE_MODEL, instructions, ...sessionSettings(options) };
+}
+
 /** Build the `session.update` that configures a custom endpoint's call. */
-export function buildLiveSessionUpdate(instructions: string, voice: string): LiveClientMessage {
-	return {
-		type: "session.update",
-		session: { type: "realtime", instructions, audio: { output: { voice } }, delegation: { type: "client" } },
-	};
+export function buildLiveSessionUpdate(instructions: string, options: LiveSessionOptions = {}): LiveClientMessage {
+	return { type: "session.update", session: { type: "realtime", instructions, ...sessionSettings(options) } };
 }
 
 /** Build a context append associated with a server-created delegation. */
