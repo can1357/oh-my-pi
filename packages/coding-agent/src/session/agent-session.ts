@@ -14218,11 +14218,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.queuedMessageCount > 0 || this.agent.peekLiveSteeredMessages().some(isDisplayableQueuedMessage);
 	}
 
-	/** Chip texts for the queue display. Input the agent already took stays listed, first in its
-	 *  queue, until the transcript records it: steering live steering took for the streaming
-	 *  response (the model switches to it then), and messages on their way into the next request
-	 *  (recorded once it opens). `liveSteered` counts the steering among them. */
-	getQueuedMessages(): QueueSnapshot {
+	/** The user input listed as queued, in display order; `liveSteered` counts the steering the agent already took. */
+	#queuedUserMessages(): { steering: AgentMessage[]; followUp: AgentMessage[]; liveSteered: number } {
 		const sent = [...this.agent.peekLiveSteeredMessages(), ...this.agent.peekDeliveringMessages("steering")].filter(
 			isUserAuthoredQueuedMessage,
 		);
@@ -14230,12 +14227,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUp = [...this.agent.peekDeliveringMessages("followUp"), ...this.agent.peekFollowUpQueue()].filter(
 			isUserAuthoredQueuedMessage,
 		);
+		return { steering, followUp, liveSteered: sent.length };
+	}
+
+	/** Chip texts for the queue display. Input the agent already took stays listed, first in its
+	 *  queue, until the transcript records it: steering live steering took for the streaming
+	 *  response (the model switches to it then), and messages on their way into the next request
+	 *  (recorded once it opens). `liveSteered` counts the steering among them. */
+	getQueuedMessages(): QueueSnapshot {
+		const { steering, followUp, liveSteered } = this.#queuedUserMessages();
 		return {
 			steering: steering.map(queueChipText),
 			followUp: followUp.map(queueChipText),
-			liveSteered: sent.length,
+			liveSteered,
 			richText: { steering: steering.map(queueChipRichText), followUp: followUp.map(queueChipRichText) },
 		};
+	}
+
+	/** {@link getQueuedMessages} without the rich text behind each chip, for a caller that only shows or ships the texts. */
+	getQueuedMessageTexts(): Omit<QueueSnapshot, "richText"> {
+		const { steering, followUp, liveSteered } = this.#queuedUserMessages();
+		return { steering: steering.map(queueChipText), followUp: followUp.map(queueChipText), liveSteered };
 	}
 
 	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event.

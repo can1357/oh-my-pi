@@ -1,12 +1,16 @@
 /**
  * Contract: the host's `state` frame (and the welcome's, which carries one) lists the steering and follow-up
  * messages waiting behind the running turn, so a guest sees what the host's terminal shows: a change reaches every
- * guest, a guest joining mid-queue starts from the current list, a long pasted text arrives clipped, and a queue
- * too large for one frame is cut short.
+ * guest, a guest joining mid-queue starts from the current list, and the list encodes to no more than
+ * MAX_QUEUED_MESSAGES_BYTES however many messages are queued and however long or empty their texts are. The host
+ * reads the queue from its session once per change, not once per state update.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
-import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
+import {
+	MAX_QUEUED_MESSAGES_BYTES,
+	MAX_REPLICATED_PAYLOAD_BYTES,
+} from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
@@ -15,6 +19,11 @@ import { waitFor } from "./helpers/throttled-host";
 type Queue = { steering: string[]; followUp: string[]; liveSteered: number };
 
 const EMPTY: Queue = { steering: [], followUp: [], liveSteered: 0 };
+
+/** What a list ends with when it was cut for size. */
+const CUT_MARKER = /^…\[\d+ items elided for collab session\]$/;
+
+const encoded = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 
 beforeEach(() => {
 	installInMemoryRelay();
@@ -32,10 +41,15 @@ afterEach(async () => {
 const queues = (frames: CollabFrame[]) =>
 	frames.flatMap(frame => (frame.t === "welcome" || frame.t === "state" ? [frame.state.queuedMessages] : []));
 
-/** A started host whose session holds the queue set by `setQueue` and forwards the events `emit` sends it. */
+/**
+ * A started host whose session holds the queue set by `setQueue` and forwards the events `emit` sends it. `reads`
+ * counts the host's reads of the session's queue, `builds` the states it built.
+ */
 async function startQueueHost(initial: Queue) {
 	let queue = initial;
 	let listener: ((event: AgentSessionEvent) => void) | undefined;
+	let reads = 0;
+	let builds = 0;
 	const host = await startHost(
 		hostContext({
 			session: {
@@ -43,13 +57,27 @@ async function startQueueHost(initial: Queue) {
 					listener = next;
 					return () => {};
 				},
-				// The session's own snapshot also carries `richText`, which is not part of the wire state.
-				getQueuedMessages: () => ({ ...queue, richText: { steering: [], followUp: [] } }),
+				getQueuedMessageTexts: () => {
+					reads++;
+					return queue;
+				},
+				// The wire has no use for the rich text this builds, a copy of every queued paste.
+				getQueuedMessages: () => {
+					throw new Error("the host built rich-text chips for the wire");
+				},
+				// Every state the host builds reads this once.
+				get queuedMessageCount() {
+					builds++;
+					return 0;
+				},
 			},
 		}),
 	);
 	return {
 		host,
+		reads: () => reads,
+		builds: () => builds,
+		emit: (event: AgentSessionEvent) => listener?.(event),
 		setQueue: (next: Queue) => {
 			queue = next;
 			listener?.({ type: "queue_update", ...next });
@@ -62,6 +90,25 @@ async function join(link: string, name: string): Promise<CollabFrame[]> {
 	const frames: CollabFrame[] = [];
 	await joinRawGuest(link, { name, onFrame: frame => frames.push(frame) });
 	return frames;
+}
+
+/** The queue a guest that just joined was welcomed with. */
+async function welcomedWith(link: string, name: string) {
+	const frames = await join(link, name);
+	await waitFor(() => queues(frames).length > 0, "the guest got no welcome");
+	return { welcome: frames.find(frame => frame.t === "welcome"), queue: queues(frames)[0]! };
+}
+
+/** Texts of 2000 characters over both lists, the last one padded, that encode to exactly `bytes` (a text is clipped at 4096). */
+function queueEncodingTo(bytes: number): Queue {
+	const queue: Queue = { steering: [], followUp: [], liveSteered: 0 };
+	let last = queue.steering;
+	for (let i = 0; encoded(queue) + 2003 <= bytes; i++) {
+		last = i % 2 === 0 ? queue.steering : queue.followUp;
+		last.push("x".repeat(2000));
+	}
+	last[last.length - 1] += "x".repeat(bytes - encoded(queue));
+	return queue;
 }
 
 it("sends a changed queue to read-only and writer guests alike", async () => {
@@ -83,22 +130,43 @@ it("gives a guest joining mid-queue the current queue in its welcome, and one jo
 	const held = { steering: ["queued before join"], followUp: ["later"], liveSteered: 1 };
 	const { host, setQueue } = await startQueueHost(held);
 
-	const early = await join(host.link, "early");
-	await waitFor(() => queues(early).length > 0, "the guest got no welcome");
-	expect(queues(early)[0]).toEqual(held);
+	expect((await welcomedWith(host.link, "early")).queue).toEqual(held);
 
 	setQueue(EMPTY);
-	const late = await join(host.viewLink, "late");
-	await waitFor(() => queues(late).length > 0, "the guest got no welcome");
-	expect(queues(late)[0]).toEqual(EMPTY);
+	expect((await welcomedWith(host.viewLink, "late")).queue).toEqual(EMPTY);
+});
+
+it("reads the session's queue once for state updates that do not touch it, and again after a queue_update", async () => {
+	const { host, setQueue, emit, reads, builds } = await startQueueHost({
+		steering: ["stays"],
+		followUp: [],
+		liveSteered: 0,
+	});
+	const guest = await join(host.link, "reader");
+	// The welcome builds a state, and the join schedules a second one that finds nothing new to send; count from after it.
+	await waitFor(() => builds() >= 2, "the join's own state update never ran");
+	expect(reads()).toBe(1);
+
+	// Each unrelated event schedules a state: the host builds it and finds nothing new to send.
+	for (let i = 0; i < 3; i++) {
+		const before = builds();
+		emit({ type: "thinking_level_changed", thinkingLevel: undefined });
+		await waitFor(() => builds() > before, "the host never built a state for the event");
+	}
+	expect(reads()).toBe(1);
+
+	const changed = { steering: ["stays", "arrives"], followUp: [], liveSteered: 0 };
+	setQueue(changed);
+	await waitFor(() => queues(guest).at(-1)?.steering.length === 2, "the guest never saw the change");
+	expect(queues(guest).at(-1)).toEqual(changed);
+	expect(reads()).toBe(2);
 });
 
 it("clips a long pasted text to the wire limit and leaves a short one alone", async () => {
 	const { host } = await startQueueHost({ steering: ["short", "x".repeat(100_000)], followUp: [], liveSteered: 0 });
-	const guest = await join(host.link, "reader");
-	await waitFor(() => queues(guest).length > 0, "the guest got no welcome");
+	const { queue } = await welcomedWith(host.link, "reader");
 
-	const [short, clipped = ""] = queues(guest)[0]?.steering ?? [];
+	const [short, clipped = ""] = queue.steering;
 	expect(short).toBe("short");
 	expect(clipped.length).toBeLessThanOrEqual(4096);
 	expect(clipped).toStartWith("xxxx");
@@ -108,15 +176,40 @@ it("clips a long pasted text to the wire limit and leaves a short one alone", as
 it("cuts a queue too large for one frame, ending each cut list with how many entries it dropped", async () => {
 	const pastes = Array.from({ length: 300 }, () => "x".repeat(10_000));
 	const { host } = await startQueueHost({ steering: pastes, followUp: [...pastes], liveSteered: 250 });
-	const guest = await join(host.link, "reader");
-	await waitFor(() => queues(guest).length > 0, "the guest got no welcome");
+	const { welcome, queue } = await welcomedWith(host.link, "reader");
 
-	expect(Buffer.byteLength(JSON.stringify(guest.find(frame => frame.t === "welcome")))).toBeLessThanOrEqual(
-		MAX_REPLICATED_PAYLOAD_BYTES,
-	);
-	const { steering = [], followUp = [], liveSteered = 0 } = queues(guest)[0] ?? {};
-	const marker = /^…\[\d+ items elided for collab session\]$/;
-	expect(steering.at(-1)).toMatch(marker);
-	expect(followUp.at(-1)).toMatch(marker);
-	expect(liveSteered).toBeLessThan(steering.length);
+	expect(Buffer.byteLength(JSON.stringify(welcome))).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
+	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect(queue.steering.at(-1)).toMatch(CUT_MARKER);
+	// Steering is served first and leaves no room for a follow-up text, only for the marker.
+	expect(queue.followUp).toEqual([expect.stringMatching(CUT_MARKER)]);
+	// Every steering entry kept was live-steered.
+	expect(queue.liveSteered).toBe(queue.steering.length - 1);
+});
+
+it("cuts a queue of empty chips, which attachment-only prompts leave, instead of sending one entry for each", async () => {
+	const empties = Array.from({ length: 100_000 }, () => "");
+	const { host } = await startQueueHost({ steering: empties, followUp: [...empties], liveSteered: 0 });
+	const { welcome, queue } = await welcomedWith(host.link, "reader");
+
+	expect(Buffer.byteLength(JSON.stringify(welcome))).toBeLessThan(64 * 1024);
+	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect(queue.steering.slice(0, -1).every(text => text === "")).toBe(true);
+	expect(queue.steering.at(-1)).toMatch(CUT_MARKER);
+	expect(queue.followUp).toEqual([expect.stringMatching(CUT_MARKER)]);
+});
+
+it("sends a queue that encodes to exactly the limit as it is, and cuts one a byte over", async () => {
+	const exact = queueEncodingTo(MAX_QUEUED_MESSAGES_BYTES);
+	const over = queueEncodingTo(MAX_QUEUED_MESSAGES_BYTES + 1);
+	expect([encoded(exact), encoded(over)]).toEqual([MAX_QUEUED_MESSAGES_BYTES, MAX_QUEUED_MESSAGES_BYTES + 1]);
+	const { host, setQueue } = await startQueueHost(exact);
+
+	expect((await welcomedWith(host.link, "at the limit")).queue).toEqual(exact);
+
+	setQueue(over);
+	const { queue } = await welcomedWith(host.viewLink, "over the limit");
+	expect(queue).not.toEqual(over);
+	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect([...queue.steering, ...queue.followUp].some(text => CUT_MARKER.test(text))).toBe(true);
 });
