@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -25,7 +25,7 @@ afterEach(() => {
 	resetSettingsForTest();
 });
 
-const userMessage = (text: string): AgentMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+const userMessage = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
 const assistantMessage = (text: string, input: number) =>
 	({
 		role: "assistant",
@@ -87,6 +87,20 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		expect(ctx.transcriptBlocks.has(messages.user2)).toBe(false);
 		expect(ctx.transcriptBlocks.has(messages.assistant2)).toBe(false);
 		expect(ctx.lastAssistantUsage?.input).toBe(42);
+	});
+
+	it("keeps the live /btw anchor when the transcript strips an unpaired tool call", () => {
+		const { ctx, helpers, messages, remainingMessages } = createHarness();
+		const { assistant1, user2 } = messages;
+		assistant1.content.push({ type: "toolCall", id: "unpaired", name: "read", arguments: {} });
+		ctx.sessionManager.appendMessage(messages.user1);
+		ctx.sessionManager.appendMessage(assistant1);
+		const rebuilt = ctx.sessionManager.buildSessionContext({ transcript: true });
+		expect(rebuilt.messages[1]).toMatchObject({ role: "assistant", strippedToolCalls: 1 });
+		remainingMessages.splice(0, remainingMessages.length, ...rebuilt.messages);
+
+		expect(helpers.truncateTranscriptFromMessage(user2)).toBe(true);
+		expect(ctx.transcriptBlocks.get(assistant1)).toBe(ctx.shell.transcript.blocks()[1]);
 	});
 });
 

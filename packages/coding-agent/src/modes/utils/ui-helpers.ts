@@ -1173,12 +1173,21 @@ export class UiHelpers {
 		const cut = ctx.transcriptBlocks.get(message);
 		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
 		if (!ctx.shell.transcript.truncate(cut, { replay: false })) return false;
-		// The session tree still owns the old branch's messages, so weak keys alone keep
-		// the disposed tail alive. A fork can also copy the surviving messages.
+		// The session tree keeps discarded messages alive. Preserve live entry keys for
+		// /btw anchors even when the transcript rewrites an assistant's unpaired calls.
+		const live = new Set(ctx.shell.transcript.blocks());
 		const kept = new WeakMap<AgentMessage, TranscriptBlock>();
+		for (const entry of ctx.sessionManager.getBranchView()) {
+			if (entry.type !== "message") continue;
+			const block = ctx.transcriptBlocks.get(entry.message);
+			if (block && live.has(block)) kept.set(entry.message, block);
+		}
+		// A fork can copy the surviving messages. Keep their new identities too.
 		for (let i = 0; i < context.messages.length && i < shown.length; i++) {
+			const current = context.messages[i]!;
+			if (kept.has(current)) continue;
 			const block = ctx.transcriptBlocks.get(shown[i]!);
-			if (block && !block.node.disposed) kept.set(context.messages[i]!, block);
+			if (block && live.has(block)) kept.set(current, block);
 		}
 		ctx.transcriptBlocks = kept;
 		// Reseed the cache-invalidation baseline from the surviving transcript
