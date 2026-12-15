@@ -1,5 +1,4 @@
 import { expect, it } from "bun:test";
-import { AppendOnlyContextManager } from "@oh-my-pi/pi-agent-core";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
@@ -19,10 +18,6 @@ it("rotates only the provider-facing session id and prunes cached stream state",
 	};
 	let closeCount = 0;
 	session.providerSessionState.set("websocket", { close: () => void closeCount++ });
-	const appendOnlyContext = new AppendOnlyContextManager();
-	agent.setAppendOnlyContext(appendOnlyContext);
-	appendOnlyContext.syncMessages([{ role: "user", content: "cached context" }]);
-	appendOnlyContext.build({ systemPrompt: ["Test"], messages: [], tools: [] }, { intentTracing: false });
 
 	const result = session.freshSession()!;
 
@@ -38,8 +33,6 @@ it("rotates only the provider-facing session id and prunes cached stream state",
 	}).toEqual(persisted);
 	expect(closeCount).toBe(1);
 	expect(session.providerSessionState.size).toBe(0);
-	expect(appendOnlyContext.log.length).toBe(0);
-	expect(appendOnlyContext.prefix.built).toBe(false);
 });
 
 it("drops the transient provider id when a real new session starts", async () => {

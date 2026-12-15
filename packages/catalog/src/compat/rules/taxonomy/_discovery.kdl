@@ -67,4 +67,7 @@ discovery {
 	// during canonical candidate expansion.
 	wrapper-prefix "duo-chat-"
 	synthetic-prefix "hf:"
+	// Brand spellings display names enforce over upstream casing: catalogs
+	// title-case ids (`Glm 5.3`) or echo them as names (`glm-4.6`).
+	display-token "GLM" "DeepSeek" "MiniMax"
 }

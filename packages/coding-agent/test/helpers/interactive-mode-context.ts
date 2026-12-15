@@ -373,6 +373,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get viewSession() {
 			return viewSession ?? this.session;
 		},
+		commandSession: () => viewSession ?? session,
 		sessionManager,
 		focusedAgentId: undefined,
 		settings: contextSettings,
