@@ -530,7 +530,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (!args) return ctx.handleNewCommand();
 			const placement = args === "pane" ? "pane" : args === "window" || args === "tab" ? "window" : undefined;
 			if (placement) await ctx.handleNewTerminalCommand(placement);
-			else ctx.showError("Usage: /new [pane|window|tab]");
+			else ctx.showWarning("Usage: /new [pane|window|tab]");
 		}),
 	},
 	{

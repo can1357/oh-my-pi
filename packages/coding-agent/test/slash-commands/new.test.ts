@@ -31,6 +31,7 @@ describe("/new slash command", () => {
 		expect(await h.run("/new pane extra")).toBe(true);
 		expect(h.handleNewCommand).not.toHaveBeenCalled();
 		expect(h.handleNewTerminalCommand).not.toHaveBeenCalled();
-		expect(h.showError).toHaveBeenCalledTimes(1);
+		expect(h.showWarning).toHaveBeenCalledTimes(1);
+		expect(h.showError).not.toHaveBeenCalled();
 	});
 });
