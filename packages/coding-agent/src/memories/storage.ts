@@ -1,4 +1,6 @@
 import { Database } from "bun:sqlite";
+import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
@@ -38,8 +40,18 @@ const GLOBAL_KIND = "memory_consolidate_global";
 const DEFAULT_RETRY_REMAINING = 3;
 
 /**
- * Case-fold a project cwd into a stable memory scope key on case-insensitive
- * filesystems.
+ * Fold a project cwd into its memory scope key.
+ *
+ * Memory belongs to the repository, not to one checkout: a linked git worktree
+ * (or secondary jj workspace) and every directory inside it map to the same
+ * path under the repository's primary checkout, so all checkouts of one
+ * repository read, feed and consolidate one memory, the way Hindsight names its
+ * project. A bare repository's worktrees map under the bare repository itself.
+ * Plain checkouts, submodules, other directories and removed worktrees keep
+ * their cwd (a thread recorded while its worktree existed already carries the
+ * primary path).
+ *
+ * On win32 the key is also case-folded.
  *
  * Windows reports the same directory with drifting casing across launches
  * (`C:\Users\me\Documents\proj` vs `...\documents\proj`). The on-disk memory
@@ -54,7 +66,21 @@ const DEFAULT_RETRY_REMAINING = 3;
  * scope key, matching the filesystem's own case-insensitivity.
  */
 export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = process.platform): string {
-	return platform === "win32" ? cwd.toLowerCase() : cwd;
+	const scope = primaryCheckoutPath(cwd) ?? cwd;
+	return platform === "win32" ? scope.toLowerCase() : scope;
+}
+
+/** `cwd` re-rooted under its repository's primary checkout, or `undefined` when that is the directory `cwd` already names. */
+function primaryCheckoutPath(cwd: string): string | undefined {
+	// Discovery throws on "" (a session file without a header cwd) and reads a relative path against the process cwd.
+	if (!path.isAbsolute(cwd)) return undefined;
+	const repo = vcs.repo(cwd);
+	if (!repo) return undefined;
+	// No prefix when cwd was reached through a symlink out of the checkout's own path.
+	const prefix = repo.prefixOf(cwd);
+	if (prefix === null) return undefined;
+	const scope = path.resolve(repo.primaryRoot(), prefix);
+	return scope === path.resolve(cwd) ? undefined : scope;
 }
 
 /**
@@ -153,9 +179,16 @@ ON CONFLICT(id) DO UPDATE SET
 	cwd = excluded.cwd,
 	source_kind = excluded.source_kind
 `);
+	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
+	const scopes = new Map<string, string>();
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, normalizeScopeCwd(row.cwd), row.sourceKind);
+			let scope = scopes.get(row.cwd);
+			if (scope === undefined) {
+				scope = normalizeScopeCwd(row.cwd);
+				scopes.set(row.cwd, scope);
+			}
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, scope, row.sourceKind);
 		}
 	});
 	tx(threads);

@@ -29,6 +29,10 @@ If startup consolidation finishes after the first prompt build, the active sessi
 - Cite the memory artifact path when memory changes the plan, and pair it with current-repo evidence before acting.
 - Prefer repo state and user instruction when they conflict with memory; treat conflicting memory as stale.
 
+### Project scope
+
+The local backend keeps one memory per project directory. For a linked git worktree (or a secondary jj workspace) that is the same directory in the repository's primary checkout, so sessions in a worktree read, feed and consolidate the same memory as the main checkout, and `/memory clear` clears it for both. The worktrees of a bare repository share one memory under the bare repository. Worktrees of a submodule or of a checkout made with `git init --separate-git-dir` resolve to that checkout's git directory instead, so they share with each other but not with the checkout. Anywhere else (a plain checkout, a submodule, a folder outside any repository) the project directory is the session's working directory.
+
 ### Reading memory artifacts
 
 The agent can read memory files directly using `memory://` URLs with the `read` tool:
