@@ -5,6 +5,14 @@
 ### Fixed
 
 - vLLM login asks for the endpoint URL and stores it with the key, so requests use the configured server ([#18263](https://github.com/can1357/oh-my-pi/issues/18263), [#21543](https://github.com/can1357/oh-my-pi/pull/21543) by [@JamieJ5926](https://github.com/JamieJ5926))
+### Changed
+
+- Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
+
+### Fixed
+
+- A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

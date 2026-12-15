@@ -5,6 +5,9 @@
 ### Fixed
 
 - vLLM login asks for the endpoint URL and stores it with the key, so requests and model discovery use the configured server. An empty key stores the no-auth marker, which is never sent as a bearer token.
+### Added
+
+- Added the `streamFunctionCallArguments` compat flag, on for Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API.
 
 ## [19.6.1] - 2026-12-14
 
