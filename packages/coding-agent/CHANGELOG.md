@@ -123,6 +123,7 @@
 - `edit` hunks written with diff-style `-`/`+` row prefixes apply as intended instead of writing the prefixes into the file
 - A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
 - `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
+- Tern's wait consoles show a running pipeline whole (`cargo build 2>&1 | head -30`) instead of only its last filter (`head -30`)
 
 ## [19.6.1] - 2026-12-14
 
