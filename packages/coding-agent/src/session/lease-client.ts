@@ -135,6 +135,10 @@ class LeaseBridge {
 	}
 }
 
+// A wedged endpoint must not freeze the main thread on every retry. Cap the attempts a
+// lost connection costs each lease before it fences the profile like any refused claim.
+const MAX_LOST_ENROLLMENTS = 3;
+
 const bridges = new Map<string, LeaseBridge>();
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
@@ -188,12 +192,14 @@ const offline = new Map<HeldLease, string>();
 // A refused enrollment must also stop that descriptor from writing unlocked.
 const failedProfiles = new Map<string, Set<HeldLease>>();
 let retry: Timer | undefined;
+let lostEnrollments = 0;
 
 function stopEmptyRetry(): void {
 	if (!offline.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
 	}
+	lostEnrollments = 0;
 }
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
@@ -216,12 +222,23 @@ function enrollOffline(client: LeaseBridge): void {
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 		} catch (error) {
-			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
-			if (client.lost) return;
+			// A lost connection refused nothing, and the daemon dropped any claim it made. The
+			// retry timer enrolls the lease through a new connection.
+			if (client.lost) {
+				if (++lostEnrollments >= MAX_LOST_ENROLLMENTS) {
+					logger.error(
+						`Session lease enrollment lost its daemon connection ${lostEnrollments} times; fencing ${lease.profile}`,
+					);
+					failEnrollment(lease, error);
+					offline.delete(lease);
+				}
+				return;
+			}
 			failEnrollment(lease, error);
 		}
 		offline.delete(lease);
 	}
+	lostEnrollments = 0;
 	stopEmptyRetry();
 }
 
