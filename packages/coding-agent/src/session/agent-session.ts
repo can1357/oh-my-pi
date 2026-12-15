@@ -5355,7 +5355,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Revoke before the first await: delayed end-of-turn maintenance must
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
-			event.type === "agent_end" ? revokeComputerControlForOwner(this.#eval.getKernelOwnerId()) : undefined;
+			event.type === "agent_end"
+				? revokeComputerControlForOwner(this.#eval.getKernelOwnerId(), { preserveCanvas: true })
+				: undefined;
 		// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
 		// synthetic continues and agent-sent messages (subagent budget steers) never do.
 		if (

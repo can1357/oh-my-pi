@@ -623,8 +623,9 @@ function jsRealm(prelude: HostEvalPreludeDefinition, session: ToolSession, hooks
 	const context = { session, toolCallId: crypto.randomUUID() };
 	const realm = createContext({
 		__omp_log__: (_level: string, text: string) => hooks.log?.(text),
+		// Production eval runs in a Worker: parameters cross postMessage as host-realm plain data.
 		__omp_prelude__: async (_name: string, parameters: unknown) => {
-			const result = await prelude.invoke(parameters, context);
+			const result = await prelude.invoke(structuredClone(parameters), context);
 			hooks.onResult?.(result);
 			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 			return { text, details: result.details };
@@ -2352,7 +2353,7 @@ describe("expanded computer APIs", () => {
 		expect(native.acquireCount).toBe(0);
 	});
 
-	it("does not accept geometry on another window, in observation-only helpers, or after replacement/release", async () => {
+	it("does not accept geometry on another window, in observation-only helpers, or after replacement", async () => {
 		const native = withCanvasBasis(new FakeNativeSession());
 		native.listWindows = async () => [windowFixture, { ...windowFixture, id: "43" }];
 		const { error } = worker(native);
@@ -2364,7 +2365,6 @@ describe("expanded computer APIs", () => {
 			'return w.paste(basisId,{purpose:"Paste",reference:"e3",format:"text",content:"hi"})',
 			'return w.viewerScreenshot(basisId,{purpose:"Review"})',
 			"await w.canvasBasis(); return w.canvases(basisId)",
-			"await desktop.control.release(); return w.canvases(basisId)",
 		]) {
 			expect((await error(`${basis} ${use}`)).message).toContain("StaleObservation");
 		}
@@ -2413,6 +2413,32 @@ describe("expanded computer APIs", () => {
 		expect(deny).toHaveBeenCalledTimes(2);
 	});
 
+	it("releases task control without cancelling a completed turn's canvas, but honours explicit revocation", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.overlay = true;
+		native.presentCanvas = async () => undefined;
+		native.canvasScene = async () => ({ canvases: [], ids: [] });
+		const host = supervisor(() => liveWorker(native));
+		native.controlActive = true;
+		const { returnValue: basis } = await host.run(
+			`const w = await desktop.window(42);
+			const {basisId} = await w.canvasBasis();
+			await w.presentCanvas(basisId, 7);
+			return basisId`,
+			2000,
+			snapshot(),
+		);
+		const list = () =>
+			host.run(`return await (await desktop.window(42)).canvases(${JSON.stringify(basis)})`, 2000, snapshot());
+		await host.revokeControl({ preserveCanvas: true });
+		expect(native.controlActive).toBe(false);
+		expect(native.cancelCount).toBe(0);
+		expect((await list()).returnValue).toEqual({ canvases: [], ids: [] });
+		await host.revokeControl();
+		expect(native.cancelCount).toBe(1);
+		await expect(list()).rejects.toThrow("StaleObservation");
+	});
+
 	it("keeps a live presentation editable and dismisses it before any local confirmation", async () => {
 		const native = withCanvasBasis(new FakeNativeSession());
 		native.features.overlay = true;
@@ -2438,7 +2464,7 @@ describe("expanded computer APIs", () => {
 			host.run(
 				`const w=await desktop.window(42); const {basisId}=await w.canvasBasis();
 				await w.presentCanvas(basisId,7);
-				await w.canvas(basisId,{op:"add",canvas:7,mark:{kind:"box",x:1,y:1,width:4,height:4}});
+				await w.canvas(basisId,{op:"addMany",canvas:7,marks:[{kind:"box",x:1,y:1,width:4,height:4}]});
 				await w.captureScoped({purpose:"Review",silent:true})`,
 				2000,
 				snapshot(),
@@ -3261,6 +3287,8 @@ describe("expanded computer APIs", () => {
 	it("routes Python nested handles and new methods through the actual kernel and worker", async () => {
 		const native = withCanvasBasis(new ZoomNativeSession());
 		const result = await pyWorker(native)([
+			"import re",
+			"print('regex window:', (await computer.window({'app': 'Code', 'title': re.compile('^ed', re.I)})).id)",
 			"win = await computer.window(42)",
 			"items = await win.menu.items('File')",
 			"await win.menu.select(items[0]['path'])",
@@ -3281,6 +3309,7 @@ describe("expanded computer APIs", () => {
 		]);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("1 display-1 False Editor <computer.Window id='42' app='Code'>");
+		expect(result.output).toContain("regex window: 42");
 		expect(result.output).toContain("canvas basis: 40 False");
 		expect(result.output).toContain("['File', 'Save']");
 		expect(result.output).toContain("select-none: menu.select requires a menu path");
@@ -3301,6 +3330,27 @@ describe("expanded computer APIs", () => {
 		expect(native.canvasBasis).toHaveBeenCalledTimes(1);
 		const older = jsWorker(new FakeNativeSession());
 		await expect(older("computer.window(42).then(w => w.canvasBasis())")).rejects.toThrow("Unsupported");
+	});
+
+	it("keeps a JS canvas basis through a failed edit, a control release and a retitled window", async () => {
+		const native = withCanvasBasis(new FakeNativeSession());
+		native.features.canvas = true;
+		native.canvasScene = vi.fn<NativeDesktopSession["canvasScene"]>(async (_window, _id, command) => {
+			if (command.includes('"wave"')) throw new Error("InvalidCoordinateFrame: unknown variant `wave`");
+			return { canvases: [], ids: [7] };
+		});
+		const run = jsWorker(native);
+		await run(
+			"computer.window({ app: 'Code', title: /^ed/i }).then(async win => { globalThis.w = win; globalThis.basis = (await win.canvasBasis()).basisId; })",
+		);
+		await expect(run("w.canvas(basis, { op: 'add', canvas: 7, mark: { kind: 'wave' } })")).rejects.toThrow(
+			"unknown variant",
+		);
+		await run("computer.control.release()");
+		native.listWindows = async () => [{ ...windowFixture, title: "⠙ Editor" }];
+		expect(await run("w.canvas(basis, { op: 'create' })")).toEqual({ canvases: [], ids: [7] });
+		expect(native.canvasBasis).toHaveBeenCalledTimes(1);
+		await expect(run("computer.window({ title: /^Ed/ })")).rejects.toThrow('no window matches {"title":"/^Ed/"}');
 	});
 
 	it("takes a menu path as one title, an array, or separate titles, and names those forms when it is malformed", async () => {

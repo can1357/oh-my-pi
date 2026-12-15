@@ -8,7 +8,7 @@
 - `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
 - `images.evictionStep` sets how much of the provider's image limit is dropped at once when a conversation goes over it (default 25%; `0` drops exactly the excess and breaks the cache on every new image)
 - Computer use shows its own animated cursor gliding to where it clicks, drags and scrolls, separate from your pointer and left out of screenshots (macOS, Windows, X11 with a compositor). Turn it off with `computer.agentCursor`.
-- Computer use can draw annotations on a window-sized canvas and show them over that window as a click-through layer, without reading the screen or asking for capture or control. While shown, new strokes draw on, labels type in and marks fade or glide live.
+- Computer use can draw annotations on a window-sized canvas and show them over that window as a click-through layer, without reading the screen or asking for capture or control. While shown (60 s by default, across later calls), new strokes draw on, labels type in and marks fade or glide live. A window retitle, a failed canvas call or releasing control keeps the drawing.
 - Computer use can read one window's private pixels with `win.captureScoped()` or sample a short live frame feed with `win.frames()`, each after you confirm the exact window.
 - `win.axDelta()` reports what changed in a window's accessibility tree since the last read.
 - On macOS, accessibility trees show where links, web areas and file rows lead (`url="…"`), and `win.axDelta()` reports a page navigation as a changed web area.
@@ -33,6 +33,9 @@
 ### Fixed
 
 - Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
+- `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.
+- Computer-use drawings scale to thousands of marks: `{op:"addMany", marks}` adds a batch in one call, canvases hold 16,384 marks, `strokeWidth: 0` draws fill-only shapes, and canvas errors name the limit or the valid ops.
+- On macOS, computer-use element clicks no longer hit whatever covers a control's center, and accessibility reads cope better with busy apps, huge tables and freshly opened Chromium/Electron windows.
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { types } from "node:util";
 
 import type {
 	Application,
@@ -168,7 +169,13 @@ export type NativeDesktopSessionFactory = (
 	options: DesktopSessionOptions,
 ) => NativeDesktopSession | Promise<NativeDesktopSession>;
 
-type WindowFilter = { id?: string | number; app?: string; title?: string; wait?: number };
+/** Window selector; `title` is a case-insensitive substring or a RegExp tested against the live title. */
+type WindowFilter = { id?: string | number; app?: string; title?: string | RegExp; wait?: number };
+
+/** Shows a window selector in errors, keeping RegExp titles readable. */
+function describeFilter(selector: unknown): string {
+	return JSON.stringify(selector, (_key, value) => (types.isRegExp(value) ? String(value) : value));
+}
 const MAX_WINDOW_WAIT_MS = 10_000;
 const WINDOW_WAIT_INTERVAL_MS = 100;
 /** Window listings are session-transcript payload; `window()` lookups search the whole native list. */
@@ -245,12 +252,33 @@ type CanvasMark = { color?: Rgba } & (
 			padding?: number;
 	  }
 );
+/** Ops `canvas()` forwards; listing and rendering have their own read-only helpers. */
+const CANVAS_EDITS: readonly string[] = [
+	"create",
+	"drop",
+	"clear",
+	"add",
+	"addMany",
+	"preview",
+	"commit",
+	"cancel",
+	"copy",
+	"cut",
+	"select",
+	"erase",
+	"pick",
+	"eraseAt",
+	"paste",
+	"move",
+];
+
 /** Wire shapes only; native owns validation and painting. Listing and rendering have read-only helpers. */
 type CanvasEdit =
 	| { op: "create" }
 	| ({ canvas: number } & (
 			| { op: "drop" | "clear" | "commit" | "cancel" | "copy" | "cut" }
 			| { op: "add" | "preview"; mark: CanvasMark }
+			| { op: "addMany"; marks: CanvasMark[] }
 			| { op: "select" | "erase"; ids: number[] }
 			| { op: "pick" | "eraseAt"; at: CanvasPoint }
 			| { op: "move" | "paste"; dx: number; dy: number }
@@ -1441,15 +1469,9 @@ class Win extends WindowAccess {
 		return nativeCall(context.signal, () => this.#session.axSnapshotDelta(this.id, baseline ?? undefined, options));
 	}
 
+	/** Same window: id, process and app. A retitle (a terminal spinner, an editor's dirty mark) keeps identity. */
 	#ownsFrame(owner: DesktopCapture["observationOwner"]): boolean {
-		return (
-			!!owner &&
-			!!this.pid &&
-			owner.windowId === this.id &&
-			owner.pid === this.pid &&
-			owner.app === this.app &&
-			owner.title === this.title
-		);
+		return !!owner && !!this.pid && owner.windowId === this.id && owner.pid === this.pid && owner.app === this.app;
 	}
 
 	async #scopedCapture(context: ComputerRunContext, signal = context.signal) {
@@ -1761,28 +1783,12 @@ class Win extends WindowAccess {
 
 	async canvas(observationId: string, command: CanvasEdit) {
 		const context = await this.#canvasContext(observationId, "canvas", "canvas");
+		const op: unknown = typeof command === "object" && command !== null ? command.op : undefined;
+		if (typeof op !== "string" || !CANVAS_EDITS.includes(op))
+			throw new ToolError(
+				`canvas got op ${JSON.stringify(op) ?? "undefined"}; edits are ${CANVAS_EDITS.join(", ")}. Use canvases() to list or renderCanvas() to render annotations`,
+			);
 		const json = JSON.stringify(command);
-		const op = JSON.parse(json)?.op;
-		if (
-			![
-				"create",
-				"drop",
-				"clear",
-				"add",
-				"preview",
-				"commit",
-				"cancel",
-				"copy",
-				"cut",
-				"select",
-				"erase",
-				"pick",
-				"eraseAt",
-				"paste",
-				"move",
-			].includes(op)
-		)
-			throw new ToolError("canvas expects an edit; use canvases() to list or renderCanvas() to render annotations");
 		return nativeCall(context.signal, () => this.#session.canvasScene(this.id, observationId, json));
 	}
 
@@ -1816,8 +1822,9 @@ class Win extends WindowAccess {
 
 	/**
 	 * Shows a scene as a live click-through layer directly above this window and returns once it is placed. Later
-	 * `canvas` edits on that scene animate in place; it closes after `durationMs`, on `dismissCanvas()`, on a new
-	 * presentation, or when the run ends. It reads no pixels and sends no input, so it needs neither control nor a
+	 * `canvas` edits on that scene animate in place, from this run or later ones; it closes after `durationMs`
+	 * (default 60 s), on `dismissCanvas()`, on a new presentation, when the window moves or closes, or on an interrupt.
+	 * A failing call leaves it up. It reads no pixels and sends no input, so it needs neither control nor a
 	 * confirmation; read-only runs still refuse it.
 	 */
 	async presentCanvas(observationId: string, canvas: number, options?: CanvasPresentOptions) {
@@ -2145,11 +2152,15 @@ export class ComputerWorkerCore {
 				return;
 			case "revoke-control":
 				this.#observations.clear();
-				this.#canvasBases.clear();
 				this.#resources.gesture = undefined;
-				this.#resources.presentation = undefined;
-				this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
-				this.#session?.cancel();
+				if (message.preserveCanvas && !this.#active) {
+					this.#session?.releaseControl();
+				} else {
+					this.#canvasBases.clear();
+					this.#resources.presentation = undefined;
+					this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
+					this.#session?.cancel();
+				}
 				this.#transport.send({ type: "control-revoked", id: message.id });
 				return;
 			case "release-display":
@@ -2345,11 +2356,11 @@ export class ComputerWorkerCore {
 			signal.removeEventListener("abort", onNativeCancel);
 			if (failure === undefined && !signal.aborted && !this.#resources.gesture?.busy) this.#session?.retire();
 			else if (!nativeCancelled) {
+				// A failure revokes input authority. Canvas bases and the presentation grant none and show the drawing
+				// so far, so a bad edit keeps them; an interrupt (`onNativeCancel`) closes them.
 				this.#observations.clear();
-				this.#canvasBases.clear();
 				this.#resources.gesture = undefined;
-				this.#resources.presentation = undefined;
-				this.#session?.cancel();
+				this.#session?.releaseControl();
 			}
 			const ended = postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended"));
 			runAc.abort(ended);
@@ -2561,14 +2572,21 @@ export class ComputerWorkerCore {
 					}
 				}
 			}
-			const title = filter?.title?.toLocaleLowerCase();
+			const title = filter?.title;
+			// Rendered calls build the RegExp in the run's realm, so `instanceof` would miss it.
+			if (title !== undefined && typeof title !== "string" && !types.isRegExp(title))
+				throw new ToolError("window title filter must be a string (case-insensitive substring) or a RegExp");
+			const needle = typeof title === "string" ? title.toLocaleLowerCase() : title;
 			const matches = windows.filter(
 				window =>
 					!filter ||
 					((filter.id === undefined || window.id === String(filter.id)) &&
 						(!app ||
 							(exactApp ? window.app.toLocaleLowerCase() === app : matchesWindowApp(window, app, appPids))) &&
-						(!title || window.title.toLocaleLowerCase().includes(title))),
+						(!needle ||
+							(typeof needle !== "string"
+								? window.title.search(needle) >= 0
+								: window.title.toLocaleLowerCase().includes(needle)))),
 			);
 			return { windows, appPids, matches };
 		};
@@ -2778,7 +2796,6 @@ export class ComputerWorkerCore {
 					const context = getContext();
 					guardRun(context, "control.release");
 					this.#observations.clear();
-					this.#canvasBases.clear();
 					this.#resources.gesture = undefined;
 					this.#resources.authority.abort(new ToolAbortError("Computer control released"));
 					this.#resources.authority = new AbortController();
@@ -2821,7 +2838,7 @@ export class ComputerWorkerCore {
 					const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
 					const lead = unfiltered
 						? `${unfiltered}, and none is open`
-						: `no window matches ${JSON.stringify(selector)}`;
+						: `no window matches ${describeFilter(selector)}`;
 					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids)}`);
 				}
 				if (matches.length > 1) {
@@ -2833,7 +2850,7 @@ export class ComputerWorkerCore {
 					const more = omitted > 0 ? `\n… ${omitted} more` : "";
 					const lead = unfiltered
 						? `${unfiltered}; pass a window id or filter to pick one`
-						: `multiple windows match ${JSON.stringify(selector)}`;
+						: `multiple windows match ${describeFilter(selector)}`;
 					throw new ToolError(`${lead}:\n${candidates}${more}`);
 				}
 				return makeWin(matches[0]!);

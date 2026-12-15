@@ -80,7 +80,7 @@ export type ComputerWorkerInbound =
 	  }
 	| { type: "capabilities"; id: string; session: ComputerSessionSnapshot; escape: ComputerEscapeScope }
 	| { type: "abort"; id: string }
-	| { type: "revoke-control"; id: string }
+	| { type: "revoke-control"; id: string; preserveCanvas: boolean }
 	/** Agent turn `turn` ended: let the display sleep now, keeping every other piece of session state. */
 	| { type: "release-display"; turn: number }
 	/**

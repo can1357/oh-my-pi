@@ -6,7 +6,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - Prefer AX for semantic controls: `el.press()`, `el.setValue(v)`, `el.type(text)`. Use `win.press("cmd+f")` and `win.type(text)` for keys.
 - Use `win.screenshot()` for canvases and custom-drawn controls. Click `x,y` are pixels of the latest full screenshot of the same target; `zoom` never changes that frame, and AX coordinates are global, never mix them.
 - Verify every UI change with a fresh `ax()` or screenshot. A `StaleRef` means re-read the tree, never guess a ref.
-- To draw from scratch, use `win.canvasBasis()` for window dimensions without reading the screen. Use `win.captureScoped({purpose})` when you need an exact pixel observation for frame feeds, gestures, paste or viewer inspection. Sensitive scopes need fresh local approval; a task grant cannot authorize recording machine-wide audio or remote input.
+- To draw from scratch, use `win.canvasBasis()` for window dimensions, `win.canvas()` to build the scene, and `win.presentCanvas()` to show it. No screen read or sleep is needed; see the full reference for mark shapes and limits. Use `win.captureScoped({purpose})` for an exact pixel observation for frame feeds, gestures, paste or viewer inspection. Sensitive scopes need fresh local approval; a task grant cannot authorize recording machine-wide audio or remote input.
 {% if takeover == "always" %}
 - omp takes over every window and element input call, real pointer and keyboard that the user's Escape stops. Input helpers take no `takeover` option.
 {% elif takeover == "foreground" %}
