@@ -8,9 +8,11 @@ import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
+import * as microphoneModule from "@oh-my-pi/pi-coding-agent/utils/microphone";
+import type { AudioCapture } from "@oh-my-pi/pi-natives";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { cfgSttInputDevice, cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 
 import { dictationEditor, dictationOptions } from "./helpers/Ucodingagen26";
 
@@ -79,6 +81,26 @@ describe("STTController cloud transcription", () => {
 		expect(microphone).not.toHaveBeenCalled();
 		expect(transcribe).not.toHaveBeenCalled();
 		expect(options.showWarning).toHaveBeenCalled();
+	});
+
+	it("opens the stt.inputDevice microphone, and the system default when it is blank", async () => {
+		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({ text: "", usage: ZERO_USAGE });
+		const open = vi
+			.spyOn(microphoneModule, "openMicrophone")
+			.mockResolvedValue({ stop: vi.fn() } as unknown as AudioCapture);
+		controller = new STTController({ settings, registry: registryFor(cloud) });
+		const editor = dictationEditor();
+		const options = dictationOptions();
+
+		cfgSttInputDevice.set(settings, " pulse:brio ");
+		await controller.toggle(editor, options);
+		await controller.toggle(editor, options);
+		expect(open).toHaveBeenLastCalledWith(expect.any(Function), expect.any(AbortSignal), "pulse:brio");
+
+		cfgSttInputDevice.set(settings, "");
+		await controller.toggle(editor, options);
+		await controller.toggle(editor, options);
+		expect(open).toHaveBeenLastCalledWith(expect.any(Function), expect.any(AbortSignal), undefined);
 	});
 
 	it("buffers microphone PCM into a valid mono 16-bit WAV and commits the cloud transcript", async () => {

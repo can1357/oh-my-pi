@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `stt.inputDevice` chooses which microphone dictation records from; the settings panel lists this machine's microphones, and empty keeps the system default.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

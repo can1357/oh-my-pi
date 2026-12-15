@@ -102,7 +102,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
-import { liveDeviceSettingOptions } from "../../live/devices";
+import { audioDeviceSettingOptions } from "../../live/devices";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
@@ -524,7 +524,7 @@ export class SelectorController {
 								availableThemes,
 								runtimeOptions: new Map([
 									[cfgTodoBackend.id, this.#todoBackendOptions()],
-									...liveDeviceSettingOptions(),
+									...audioDeviceSettingOptions(),
 								]),
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
