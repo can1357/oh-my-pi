@@ -32,9 +32,10 @@
 //! column is still listed. So does an answer drawn inside the element's frame
 //! that takes no click of its own (a group or text that offers none of
 //! [`CLICK_ACTIONS`]), since nothing else would act on the click. A different
-//! control that covers the element is refused, naming it; an element whose
-//! center alone is covered passes when another point of it reaches it, or when
-//! it is scrolled out of view. A hit-test does not refuse web content: an
+//! control that covers the element is refused, naming it. A mouse click uses
+//! a point that actually reached the control when its center was covered,
+//! and refuses a clipped center without such a point. A semantic press can
+//! reach an off-screen control. It does not refuse web content: an
 //! element hidden there leaves the tree, while Chromium answers a hit-test
 //! from a cache that lags behind the page (a visible dialog button hit-tested
 //! to the web area once), clips the frame of an element scrolled out of view
@@ -104,8 +105,31 @@ pub(super) fn require_shown<P: Placement>(
 	element: &P::Element,
 	hit_test: bool,
 ) -> CoreResult<()> {
-	let Some(window) = app.window(element) else {
+	let Some(window) = shown_window(app, element)? else {
 		return Ok(());
+	};
+	if hit_test && let Some(bounds) = app.bounds(element) {
+		choose_point(app, element, &window, bounds, Route::Action)?;
+	}
+	Ok(())
+}
+
+/// A semantic action reaches the element itself; a mouse event must use
+/// the point that passed the hit test, which need not be its center.
+pub(super) fn click_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<(f64, f64)> {
+	let Some(window) = shown_window(app, element)? else {
+		return Ok(bounds.center());
+	};
+	choose_point(app, element, &window, bounds, Route::Pointer)
+}
+
+fn shown_window<P: Placement>(app: &P, element: &P::Element) -> CoreResult<Option<P::Element>> {
+	let Some(window) = app.window(element) else {
+		return Ok(None);
 	};
 	if behind_sheet(app, element, &window) && !app.chromium() {
 		return Err(DesktopError::ax_failed(
@@ -114,29 +138,53 @@ pub(super) fn require_shown<P: Placement>(
 			 the sheet or close it first",
 		));
 	}
-	if !hit_test {
-		return Ok(());
-	}
-	let Some(bounds) = app.bounds(element) else {
-		return Ok(());
-	};
-	let center = (bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+	Ok(Some(window))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+	Action,
+	Pointer,
+}
+
+fn choose_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	window: &P::Element,
+	bounds: AxBounds,
+	route: Route,
+) -> CoreResult<(f64, f64)> {
+	let center = bounds.center();
 	let Some(hit) = app.hit(center.0, center.1) else {
-		return Ok(());
+		return Ok(center);
 	};
-	if app.window(&hit).is_none_or(|of| of != window) || reaches(app, &hit, element) {
-		return Ok(());
+	if &hit == element || app.window(&hit).is_none_or(|of| &of != window) {
+		return Ok(center);
 	}
-	// A column's cell; something inside the element that takes no click of
-	// its own; an element scrolled out of its view, which the press may
-	// scroll to; a part of the element away from its center; or web content.
-	if ((in_column(app, &hit, element) || (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
-		&& listed_under(app, &window, element))
-		|| clipped(app, element, center)
-		|| samples(&bounds).any(|(x, y)| app.hit(x, y).is_some_and(|hit| reaches(app, &hit, element)))
-		|| app.web_content(element)
+	// An ancestor (including the whole window) can list an off-screen
+	// control. That authorizes a semantic press but not clicking the view
+	// that happens to occupy its old position.
+	if route == Route::Pointer && clipped(app, element, center) {
+		return sample_hit(app, element, &bounds).ok_or_else(|| {
+			DesktopError::ax_failed(
+				"the element is scrolled out of view; nothing was clicked. Scroll it into view \
+				 (el.perform(\"scrolltovisible\") if offered) and read it again",
+			)
+		});
+	}
+	if reaches(app, &hit, element)
+		|| ((in_column(app, &hit, element)
+			|| (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
+			&& listed_under(app, window, element))
+		|| (route == Route::Action && clipped(app, element, center))
 	{
-		return Ok(());
+		return Ok(center);
+	}
+	if let Some(point) = sample_hit(app, element, &bounds) {
+		return Ok(point);
+	}
+	if app.web_content(element) && (route == Route::Action || !takes_clicks(app, &hit)) {
+		return Ok(center);
 	}
 	let role = app
 		.role(&hit)
@@ -152,6 +200,20 @@ pub(super) fn require_shown<P: Placement>(
 		 takeover: true }})",
 		center.0, center.1
 	)))
+}
+
+/// An alternate point must reach the control or one of its own parts,
+/// not just the containing window or scroll view.
+fn sample_hit<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: &AxBounds,
+) -> Option<(f64, f64)> {
+	samples(bounds).find(|&(x, y)| {
+		app.hit(x, y).is_some_and(|hit| {
+			&hit == element || ancestors(app, &hit).any(|ancestor| &ancestor == element)
+		})
+	})
 }
 
 /// Whether `window` shows a sheet that `element` is not part of: the window
@@ -506,6 +568,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_pointer_click_uses_the_exposed_part_not_the_button_covering_the_center() {
+		let (mut app, window, button) = App::window_with_button();
+		let cover = app.add(Some(window), "AXButton", "Delete", rect(130.0, 100.0, 20.0, 20.0));
+		app.hittable.push(cover);
+		let bounds = app.bounds(&button).unwrap();
+		let (x, y) = super::click_point(&app, &button, bounds).unwrap();
+		assert_eq!(app.hit(x, y), Some(button));
+		app.nodes[cover].bounds = Some(bounds);
+		assert!(super::click_point(&app, &button, bounds).is_err());
+	}
+
+	#[test]
 	fn a_column_passes_through_a_cell_of_its_own_only() {
 		let (mut app, window, _) = App::window_with_button();
 		let table = app.add(Some(window), "AXTable", "", rect(0.0, 180.0, 400.0, 120.0));
@@ -721,5 +795,11 @@ mod tests {
 		app.hittable.push(scroll);
 		assert_eq!(app.hit(140.0, 115.0), Some(button));
 		assert_eq!(app.check(deep), Ok(()));
+		let bounds = app.bounds(&deep).unwrap();
+		let error = super::click_point(&app, &deep, bounds).unwrap_err();
+		assert!(error.message.contains("scrolled out of view"));
+		// Even the containing window itself isn't a hit on a clipped child.
+		app.hittable.retain(|&node| node != button);
+		assert!(super::click_point(&app, &deep, bounds).is_err());
 	}
 }

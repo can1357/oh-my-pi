@@ -147,6 +147,13 @@ pub struct AxBounds {
 	pub height: f64,
 }
 
+impl AxBounds {
+	/// The usual click point, in the platform's desktop coordinates.
+	pub(super) fn center(self) -> (f64, f64) {
+		(self.x + self.width / 2.0, self.y + self.height / 2.0)
+	}
+}
+
 /// Whether a tree walk reads each element's bounds: `ax()` renders none,
 /// while `find()` returns them on its nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,7 +794,6 @@ enum Writable {
 	ReadOnly,
 }
 
-#[derive(Clone)]
 struct WalkNode {
 	handle:   AxHandle,
 	props:    AxProps,
@@ -809,8 +815,6 @@ struct WalkState {
 	/// Children left unread under elements with too many to read whole.
 	unread:      u32,
 	bounds:      WalkBounds,
-	/// Whether the walk stops when the current operation is cancelled.
-	cancellable: bool,
 	/// Whether the walk reads the states only `ax()` lines print.
 	line_states: bool,
 }
@@ -827,15 +831,8 @@ impl WalkState {
 			truncated: false,
 			unread: 0,
 			bounds,
-			cancellable: false,
 			line_states: false,
 		}
-	}
-
-	/// Stops the walk between nodes once the current operation is cancelled.
-	const fn cancellable(mut self) -> Self {
-		self.cancellable = true;
-		self
 	}
 
 	/// Reads the states only `ax()` lines print.
@@ -889,9 +886,7 @@ fn walk_raw_with(
 		state.truncated = true;
 		return Ok(None);
 	}
-	if state.cancellable {
-		control::check()?;
-	}
+	control::check()?;
 	state.visited += 1;
 	// Children past the depth limit are never visited, so none is read.
 	let max_children = if depth < state.max_depth {
@@ -1471,7 +1466,7 @@ pub(super) fn snapshot(
 	let root = &window.element;
 	let mut state = WalkState::new(
 		options.max_nodes.unwrap_or(800).max(1),
-		options.max_depth.unwrap_or(24),
+		options.max_depth.unwrap_or(FIND_MAX_DEPTH),
 		WalkBounds::Skip,
 	)
 	.line_states();
@@ -1531,13 +1526,13 @@ pub(super) fn structural_read(
 	use super::ax_delta::AxDeltaNode;
 
 	let max_nodes = options.max_nodes.unwrap_or(800).max(1);
-	let max_depth = options.max_depth.unwrap_or(24);
+	let max_depth = options.max_depth.unwrap_or(FIND_MAX_DEPTH);
 	if max_nodes > FIND_MAX_NODES || max_depth > FIND_MAX_DEPTH {
 		return Err(DesktopError::invalid_target(format!(
 			"structural AX reads support at most {FIND_MAX_NODES} nodes and {FIND_MAX_DEPTH} levels"
 		)));
 	}
-	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip).cancellable();
+	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip);
 	#[cfg(target_os = "windows")]
 	let condition = if matches!(window.element, AxHandle::Uia(_, _)) {
 		Some(
@@ -1662,8 +1657,8 @@ pub(super) fn structural_read(
 
 /// How many elements `find()` reads; bounds its work.
 const FIND_MAX_NODES: u32 = 5_000;
-/// How many levels below the window `find()` reads; bounds `walk_raw`'s
-/// recursion, deep enough for the levels Electron nests its content in.
+/// How many levels below the window `find()` reads, and the default for
+/// snapshots and deltas. Electron can nest content behind dozens of groups.
 const FIND_MAX_DEPTH: u32 = 64;
 
 /// Accepts printed substrings, compact printed substrings, exact compact native
@@ -1711,7 +1706,7 @@ pub(super) fn query(
 	let mut focus = AppFocus::default();
 	let mut stack = vec![tree];
 	while let Some(node) = stack.pop() {
-		stack.extend(node.children.iter().rev().cloned());
+		stack.extend(node.children.into_iter().rev());
 		let contains = |actual: Option<&str>, expected: Option<&String>| {
 			expected
 				.is_none_or(|needle| actual.is_some_and(|text| text.to_lowercase().contains(needle)))
@@ -1995,8 +1990,7 @@ fn read_whole(
 		bounds.max_nodes.max(FIND_MAX_NODES),
 		bounds.max_depth.max(FIND_MAX_DEPTH),
 		WalkBounds::Skip,
-	)
-	.cancellable();
+	);
 	let tree = walk_raw(backend, root.clone(), 0, false, &mut state)?;
 	// A copy in a part the walk could not read would make a match ambiguous.
 	Ok(state
@@ -2140,7 +2134,7 @@ pub fn find_read_as(
 		(entry.fingerprint, entry.handle.clone(), entry.target_key.clone());
 	control::check()?;
 	let root = backend.window_root(window)?;
-	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Skip).cancellable();
+	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Skip);
 	let tree = walk_raw(backend, root, 0, false, &mut state)?;
 	let mut matches = Vec::new();
 	let mut stack: Vec<_> = tree.into_iter().collect();
@@ -3327,10 +3321,17 @@ mod tests {
 		m.children.insert(u64::from(depth), vec![new]);
 	}
 	#[test]
-	fn find_reaches_content_as_deep_as_electron_nests_it() {
-		// Deeper than `ax()` reads by default, as Electron nests its content.
+	fn snapshots_and_find_reach_content_as_deep_as_electron_nests_it() {
 		let mut m = deep_go(31);
 		let mut registry = AxRegistry::default();
+		let shallow = snapshot(&mut m, &mut registry, &window(), &AxSnapshotOptions {
+			max_depth: Some(12),
+			..Default::default()
+		})
+		.unwrap();
+		assert!(shallow.truncated && !shallow.text.contains("\"Go\""));
+		let full = snapshot(&mut m, &mut registry, &window(), &Default::default()).unwrap();
+		assert!(!full.truncated && full.text.contains("button \"Go\""), "{}", full.text);
 		let buttons = AxQuery { role: Some("button".into()), ..Default::default() };
 		let found = query(&mut m, &mut registry, &window(), &buttons).unwrap();
 		assert_eq!(
@@ -4058,6 +4059,28 @@ mod tests {
 		assert_eq!(nodes.len(), 1);
 		assert_eq!(nodes[0].title.as_deref(), Some("Ready"));
 	}
+	#[test]
+	fn cancelling_an_ordinary_read_stops_before_the_next_provider_call() {
+		let source = control::CancellationSource::default();
+		let mut provider = Mock::default();
+		let mut state = WalkState::new(800, 24, WalkBounds::Skip);
+		let result = control::with_token_for_test(&source.token(), || {
+			walk_raw_with(
+				&mut provider,
+				AxHandle::Test(1),
+				0,
+				false,
+				&mut state,
+				&mut |_, handle, _, _| {
+					assert_eq!(node(handle), 1, "the cancelled walk queried another element");
+					source.cancel();
+					Ok((p("window", Some("Title")), vec![AxHandle::Test(2)]))
+				},
+			)
+		});
+		assert_eq!(result.err().map(|error| error.code), Some(ErrorCode::Cancelled));
+	}
+
 	#[test]
 	fn an_app_that_stops_answering_fails_the_read_instead_of_skipping_each_node() {
 		let mut m = Mock {
