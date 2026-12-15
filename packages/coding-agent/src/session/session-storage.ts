@@ -1126,15 +1126,11 @@ export class FileSessionStorage implements SessionStorage {
 				return;
 			}
 			try {
-				this.renameSync(backupPath, targetPath);
-			} catch (renameErr) {
-				logger.warn("Failed to restore backup after commitGuard refusal", {
-					sessionFile: targetPath,
-					backupPath,
-					error: toError(renameErr).message,
-				});
+				fs.copyFileSync(backupPath, targetPath, fs.constants.COPYFILE_EXCL);
+			} catch (copyError) {
+				if (hasFsCode(copyError, "EEXIST")) return;
+				throw copyError;
 			}
-			return;
 		}
 		try {
 			fs.unlinkSync(backupPath);
@@ -1170,7 +1166,14 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			this.renameSync(tempPath, targetPath);
 		} catch (err) {
-			this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
+			try {
+				this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
+			} catch (rollbackError) {
+				throw new Error(
+					`Failed to replace session file after EPERM (retry: ${toError(err).message}; rollback: ${toError(rollbackError).message})`,
+					{ cause: toError(renameError) },
+				);
+			}
 			throw toError(err);
 		}
 		try {

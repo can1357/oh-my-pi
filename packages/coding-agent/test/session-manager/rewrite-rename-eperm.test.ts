@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,12 +11,11 @@ const isTempReplace = (source: string, target: string) => source.includes(".tmp"
 
 /**
  * Injects Windows-style rename failures at the sync layer used by FileSessionStorage.writeTextAtomic.
- * `tempFailures` temp→jsonl renames throw EPERM; `failRollback` makes bak→jsonl throw EIO.
+ * `tempFailures` temp→jsonl renames throw EPERM.
  */
 class FailingRenameStorage extends FileSessionStorage {
 	tempFailures = 0;
 	tempAttempts = 0;
-	failRollback = false;
 	backupPath: string | undefined;
 
 	override renameSync(source: string, target: string): void {
@@ -27,9 +26,6 @@ class FailingRenameStorage extends FileSessionStorage {
 				"EPERM",
 				`EPERM ${this.tempAttempts === 1 ? "original" : "retry"}: rename '${source}' -> '${target}'`,
 			);
-		}
-		if (this.failRollback && source.endsWith(".bak") && target.endsWith(".jsonl")) {
-			throw fsError("EIO", `EIO rollback: rename '${source}' -> '${target}'`);
 		}
 		if (source.endsWith(".jsonl") && target.endsWith(".bak")) this.backupPath = target;
 		super.renameSync(source, target);
@@ -68,9 +64,20 @@ describe("SessionManager rewrite EPERM fallback", () => {
 		const storage = new FailingRenameStorage();
 		const { session } = await diskSession(storage);
 		storage.tempFailures = Number.POSITIVE_INFINITY;
-		storage.failRollback = true;
 
-		const thrown = (await session.rewriteEntries().catch((err: unknown) => err)) as Error;
+		const link = spyOn(fs, "linkSync").mockImplementationOnce(() => {
+			throw fsError("EPERM", "No hard links");
+		});
+		const copy = spyOn(fs, "copyFileSync").mockImplementationOnce(() => {
+			throw fsError("EIO", "EIO rollback");
+		});
+		const thrown = (await session
+			.rewriteEntries()
+			.catch((err: unknown) => err)
+			.finally(() => {
+				link.mockRestore();
+				copy.mockRestore();
+			})) as Error;
 		expect(thrown).toBeInstanceOf(Error);
 		expect(thrown.message).toContain("EIO rollback");
 		expect(thrown.message).toContain("EPERM retry");
@@ -96,11 +103,16 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		storage.tempFailures = 1;
 		const target = path.join(dir, "session.jsonl");
 		if (seed) fs.writeFileSync(target, seed);
-		let guardCalls = 0;
-		await storage.writeTextAtomic(target, "next\n", { commitGuard: () => ++guardCalls <= 2 });
+		await storage.writeTextAtomic(target, "next\n", { commitGuard: () => storage.tempAttempts === 0 });
 
 		expect(storage.tempAttempts).toBe(1);
-		expect(guardCalls).toBe(3);
+		expect(fs.existsSync(target)).toBe(false);
+		expect(leftovers().filter(name => name.endsWith(".tmp"))).toEqual([]);
+		if (seed) {
+			expect(storage.backupPath).toBeString();
+			expect(fs.readFileSync(storage.backupPath!, "utf8")).toBe(seed);
+			await recoverOrphanedBackups(dir, storage);
+		}
 		expect(leftovers()).toEqual([]);
 		expect(fs.existsSync(target) ? fs.readFileSync(target, "utf8") : undefined).toBe(expected);
 	});
