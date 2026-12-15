@@ -224,6 +224,30 @@ describe("SessionManager JSONL software-crash durability", () => {
 		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
 	});
 
+	it.each(["flushSync", "flush", "switch", "close", "switch with an open journal"] as const)(
+		"rejects %s after a cold write lost its directory",
+		async operation => {
+			const { manager, sessionDir, sessionFile } = createFileSession();
+			manager.appendMessage(user("unpublished turn"));
+			if (operation === "switch with an open journal") await manager.ensureOnDisk();
+			fs.rmSync(sessionDir, { recursive: true, force: true });
+			manager.appendMessage(assistant("unpublished response"));
+			try {
+				if (operation === "flushSync") expect(() => manager.flushSync()).toThrow();
+				else if (operation === "close") await expect(manager.close()).rejects.toThrow();
+				else if (operation === "flush") await expect(manager.flush()).rejects.toThrow();
+				else await expect(manager.newSession()).rejects.toThrow();
+				expect(manager.getSessionFile()).toBe(sessionFile);
+				expect(fs.existsSync(sessionDir)).toBe(false);
+				expect(manager.getEntries()).toContainEqual(
+					expect.objectContaining({ message: expect.objectContaining({ content: "unpublished turn" }) }),
+				);
+			} finally {
+				await manager.close().catch(() => undefined);
+			}
+		},
+	);
+
 	it("alerts once and retries all in-memory entries after a transient write failure", () => {
 		const { manager, sessionFile } = createFileSession();
 		manager.appendMessage(assistant("seed"));

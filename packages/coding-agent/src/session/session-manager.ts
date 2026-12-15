@@ -2631,6 +2631,7 @@ export class SessionManager {
 			// journal in a kept directory still republishes below.
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			this.#noteDiskFailure(new SessionFileMissingError(targetPath));
 			return;
 		}
 
@@ -4580,7 +4581,10 @@ export class SessionManager {
 	 * revised entries exist only in memory: the switch would discard them.
 	 */
 	#persistUnpublishedRefusedRewrite(): void {
-		if (!this.#unpublishedRefusedRewrite || !this.#sessionFile) return;
+		if (!this.#unpublishedRefusedRewrite || !this.#sessionFile) {
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		if (!this.#released) {
 			this.#fileIsCurrent = false;
 			this.#rewriteSynchronously();

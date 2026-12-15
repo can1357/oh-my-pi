@@ -1180,7 +1180,7 @@ describe("session leases after a daemon restart", () => {
 			).toBe(true);
 
 			manager.appendMessage({ role: "user", content: "after-the-delete", timestamp: 2 });
-			manager.flushSync();
+			expect(() => manager.flushSync()).toThrow("deleted while open");
 			// The lease-lost continuation must not resurrect the deleted
 			// directory as a sibling journal.
 			expect(
