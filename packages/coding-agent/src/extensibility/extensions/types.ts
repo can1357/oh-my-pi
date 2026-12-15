@@ -1487,6 +1487,12 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
 	reason: "prompt" | "revive";
+	/**
+	 * How a `reason: "prompt"` delivery arrived: `"direct"` for a prompt submitted while idle (including explicit
+	 * synthetic prompts), `"queued"` for a steering or follow-up batch dequeued while the agent runs. Absent for
+	 * `reason: "revive"`. Handlers doing per-prompt classification can skip `"queued"` batches, as auto thinking does.
+	 */
+	origin?: "direct" | "queued";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
