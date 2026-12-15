@@ -2811,6 +2811,7 @@ export class SessionManager {
 		// recorded before the caller marks the file current appends after them.
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = false;
+		this.#unpublishedRefusedRewrite = false;
 		if (recorded.length > 0) this.#appendEntriesToWriter(recorded);
 		return this.#fileIsCurrent;
 	}
@@ -2995,6 +2996,7 @@ export class SessionManager {
 				this.#recordDurableAppend(text);
 				this.#fileIsCurrent = true;
 				this.#rewriteRequired = false;
+				this.#unpublishedRefusedRewrite = false;
 				return;
 			}
 			this.#noteDiskFailure(err);
@@ -3171,6 +3173,7 @@ export class SessionManager {
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
+		this.#unpublishedRefusedRewrite = false;
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -3714,6 +3717,7 @@ export class SessionManager {
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		this.#unpublishedRefusedRewrite = false;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
@@ -3876,6 +3880,7 @@ export class SessionManager {
 		this.#hasTitleSlot = true;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
+		this.#unpublishedRefusedRewrite = false;
 		this.#forceFileCreation = true;
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;

@@ -1061,4 +1061,36 @@ describe("session leases after a daemon restart", () => {
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
+
+	it("does not carry a refused rewrite into the next adopted file at close", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-stale-refused-");
+		const storage = new PeerGuardStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "zzzzzz";
+			const original = await Bun.file(file).text();
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
+			storage.peerId = id;
+			storage.peerBody = peerBody;
+			storage.readyPath = path.join(dir.path(), "peer-ready");
+			storage.armed = true;
+			await manager.rewriteEntries();
+
+			const adopted = SessionManager.createEmptySessionFile(dir.path());
+			const adoptedOriginal = await Bun.file(adopted).text();
+			await manager.setSessionFile(adopted);
+			manager.seal();
+			await manager.close();
+			expect(await Bun.file(adopted).text()).toBe(adoptedOriginal);
+		} finally {
+			storage.child?.kill();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
 });
