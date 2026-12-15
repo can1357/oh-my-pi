@@ -2,9 +2,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Gemini 3+ on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated (the `streamFunctionCallArguments` stream option, off by default), so large tool calls show progress instead of going silent until the whole call is written. It stays off unless asked for because Gemini fails long streamed calls as malformed far more often.
+### Added
+
+- On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
+
 ### Fixed
 
-- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+- A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
+- Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
+- Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.
+- When an Anthropic API key runs out of credit, omp can switch to another key or a configured usage-limit fallback instead of stopping on HTTP 400 ([#22952](https://github.com/can1357/oh-my-pi/issues/22952)).
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
 
 ## [19.6.0] - 2026-12-12
 
@@ -2298,19 +2314,4 @@
 
 - Fixed an issue where Ollama requests without a user-role message would fail to generate output or silently fail with a misleading error.
 
-## [17.2.5] - 2026-08-03
-
-### Changed
-
-- Standardized tool-call examples in `renderToolExamples` and `renderToolInventory` to use Python keyword-argument syntax (`name(key="value")`) across all models, removing the model-specific dialect parameter and the `DialectRenderOptions.example` flag.
-- Updated `renderToolInventory` to render the tool catalog as a unified OpenAI-Harmony-style `## functions` block using TypeScript type declarations and comments, replacing the previous per-tool Markdown sections.
-- Added a `style: "harmony"` option to `jsonSchemaToTypeScript` for generating compact, comma-delimited TypeScript definitions.
-
-### Fixed
-
-- Fixed a session-blocking issue where unescaped Harmony control tokens in replayed assistant responses and tool inputs caused subsequent requests to be rejected with `invalid_prompt` errors.
-- Fixed an issue where Codex Responses dropped native image-generation results from assistant content and replays due to stale `generating` statuses.
-- Fixed Anthropic stream truncation handling where unexpected connection closures were incorrectly treated as clean stops, causing the agent loop to halt silently mid-sentence.
-- Optimized Anthropic prompt caching to prevent unnecessary cache invalidation of the entire system prefix when volatile project footer details (such as current working directory, date, or workspace tree) change.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@806879e4da60](https://github.com/can1357/oh-my-pi/blob/806879e4da606ed7b83b854a33b9694b0c238550/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@0759d4c4a1cf](https://github.com/can1357/oh-my-pi/blob/0759d4c4a1cfa9061c158bea26fe73bdbe05b39b/packages/ai/CHANGELOG.md).

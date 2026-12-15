@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- TSP `diff` props take `stream` while the diff is still arriving, so Tern keeps an auto layout unified until it is complete.
+- TSP `tool` props take `expired` for a call that ran out its time with nothing to show, so Tern strikes its icon through.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

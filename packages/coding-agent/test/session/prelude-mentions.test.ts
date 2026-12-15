@@ -26,7 +26,7 @@ const model = buildModel({
 });
 const PRELUDES = [
 	{ name: "computer", label: "Computer use", setting: cfgComputerEnabled },
-	{ name: "browser", label: "Browser", setting: cfgBrowserEnabled },
+	{ name: "browser", label: "Browser use", setting: cfgBrowserEnabled },
 ] as const;
 const definition = (name: string): EvalPreludeDefinition => ({
 	name,

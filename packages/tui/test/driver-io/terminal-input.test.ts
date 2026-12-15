@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
+import { kittyQueryFile } from "../../src/driver/images/kitty";
 import { FakeClock } from "./fake-clock";
 
 class FakeStdin extends EventEmitter {
@@ -1140,5 +1141,41 @@ describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
 		await drainMicrotasks();
 		expect(reads).toBe(2);
 		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
+});
+
+describe("ProcessTerminalInput kitty file query", () => {
+	const PROBE = "/tmp/probe.png";
+	const query = () => kittyQueryFile(PROBE, 1)!;
+
+	it.each([
+		["OK", true],
+		["ENOENT:no such file", false],
+	])("answers %s with file transfer %p", async (message, expected) => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		expect(h.out()).toEndWith(`${query()}\x1b[c`);
+		h.feed(`\x1b_Gi=1;${message}\x1b\\`, DA1);
+		expect(await answer).toBe(expected);
+	});
+
+	it("is off as soon as DA1 arrives without an answer", async () => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		// The clock never advances: only the DA1 sentinel can settle the query.
+		h.feed(DA1);
+		expect(await answer).toBe(false);
+	});
+
+	it.each([
+		["over SSH", { ...KITTY, SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" }],
+		["inside tmux", { ...KITTY, ...TMUX, PI_FORCE_IMAGE_PROTOCOL: "kitty" }],
+		["with PI_NO_KITTY_FILES=1", { ...KITTY, PI_NO_KITTY_FILES: "1" }],
+		["without kitty graphics", {}],
+	])("is not asked %s", async (_name, env) => {
+		const h = await started({ env });
+		const before = h.out().length;
+		expect(await h.input.queryKittyFile(PROBE)).toBe(false);
+		expect(h.out().slice(before)).toBe("");
 	});
 });

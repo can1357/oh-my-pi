@@ -43,11 +43,10 @@ import {
 	steeringQueueState,
 	unpairedToolCallTail,
 } from "./agent-loop";
-import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
 import { filterProviderReplayMessages } from "./replay-policy";
-import { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { SentToolDefinitions } from "./sent-tool-definitions";
+import { sameToolSchemas, type WireTools, wireModelKey } from "./wire-tools";
 import { Tokenizer } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
@@ -343,11 +342,6 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * {@link AgentLoopConfig.telemetry} for the full surface.
 	 */
 	telemetry?: AgentLoopConfig["telemetry"];
-	/**
-	 * Immutable context mode — stabilizes system prompt + tool spec bytes
-	 * across turns so DeepSeek/Anthropic prefix caches hit at maximum rate.
-	 */
-	appendOnlyContext?: AppendOnlyContextManager;
 }
 
 export interface AgentPromptOptions {
@@ -490,7 +484,7 @@ export class Agent {
 	#intentTracing: boolean;
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
-	#inheritedToolDescriptions?: InheritedToolDescriptions;
+	#wireTools?: WireTools;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	#abortOnFabricatedToolResult?: boolean;
@@ -506,11 +500,11 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelCallDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
-	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
 
@@ -627,7 +621,6 @@ export class Agent {
 		this.transformAssistantMessage = opts.transformAssistantMessage;
 		this.transformAssistantMessagePreservesToolCalls = opts.transformAssistantMessagePreservesToolCalls;
 		this.#telemetry = opts.telemetry;
-		this.#appendOnlyContext = opts.appendOnlyContext;
 		this.#transformProviderContext = opts.transformProviderContext;
 	}
 
@@ -670,31 +663,128 @@ export class Agent {
 
 	/**
 	 * Provider-bound specs of the tools the next request to the active model declares, before the
-	 * provider-context transform; empty without a model or under an owned dialect. A fork passes
-	 * its owner's to {@link inheritToolDescriptions}.
+	 * provider-context transform: the committed {@link wireTools} when they were normalized for the
+	 * active model, else the live tools. Empty without a model or under an owned dialect.
 	 */
 	normalizedTools(): Tool[] {
 		const model = this.#state.model;
-		if (!model || this.#ownedDialect(model)) return [];
+		if (!model) return [];
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.dialect ? [] : [...wire.tools];
+		if (this.#ownedDialect(model)) return [];
 		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
 	}
 
-	/**
-	 * Send `owner`'s wording for every current tool that differs from it only in description, so
-	 * this fork's requests open with the owner's cached prefix. Call once the fork's tool set is
-	 * final; see {@link InheritedToolDescriptions}.
-	 */
-	inheritToolDescriptions(owner: readonly Tool[]): void {
-		this.#inheritedToolDescriptions = undefined;
-		this.#inheritedToolDescriptions = new InheritedToolDescriptions(this.normalizedTools(), owner);
+	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
+	get wireTools(): WireTools | undefined {
+		return this.#wireTools;
 	}
 
-	#toolOptions(model: Model | undefined = this.#state.model): NormalizeToolsOptions {
+	/**
+	 * Pins the live tools, standby tools, dialect and intent mode, normalized for the active model,
+	 * as the tool head every later request to that model sends until the next commit. Live getter
+	 * changes after this call do not reach the wire. Returns the pinned head; undefined without a model.
+	 */
+	commitWireTools(): WireTools | undefined {
+		try {
+			this.#wireTools = this.liveWireTools();
+		} catch (error) {
+			// A tool whose schema cannot be serialized (e.g. cyclic): leave nothing pinned so the
+			// request normalizes live and reports the failure there, as an unpinned agent would.
+			logger.warn("Tool specs could not be pinned", { error: String(error) });
+			this.#wireTools = undefined;
+		}
+		return this.#wireTools;
+	}
+
+	/** The tool head {@link commitWireTools} would pin now, without pinning it. Throws on an unserializable schema. */
+	liveWireTools(): WireTools | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const dialect = this.#ownedDialect(model);
+		const options = this.#toolOptions(dialect);
+		return {
+			modelKey: wireModelKey(model),
+			tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
+			standby: normalizeTools(this.#standbyTools, options) ?? [],
+			dialect,
+			intentTracing: this.#intentTracing,
+			pruned: options.pruneDescriptions === true,
+		};
+	}
+
+	/**
+	 * Moves the pinned head to the live roster without re-declaring any tool it already declared:
+	 * tools it pinned (active or standby) keep their pinned specs, new names take fresh specs, and
+	 * withdrawn ones (including those an earlier carry withdrew) stay declared as standby until a
+	 * full commit. For APIs that carry mid-conversation tool changes
+	 * after the cached prefix. Without a head for the current model this is {@link commitWireTools}.
+	 */
+	carryWireTools(): WireTools | undefined {
+		const pinned = this.#wireTools;
+		const model = this.#state.model;
+		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
+		const options = this.#toolOptions(pinned.dialect);
+		const known = new Map<string, Tool>();
+		for (const tool of pinned.standby) known.set(tool.name, tool);
+		for (const tool of pinned.tools) known.set(tool.name, tool);
+		const keep = (tool: Tool): Tool => known.get(tool.name) ?? tool;
+		let fresh: { tools: Tool[]; standby: Tool[] };
+		try {
+			fresh = {
+				tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
+				standby: normalizeTools(this.#standbyTools, options) ?? [],
+			};
+		} catch {
+			return this.commitWireTools();
+		}
+		const tools = fresh.tools.map(keep);
+		const active = new Set(tools.map(tool => tool.name));
+		const standby = fresh.standby.map(keep);
+		const declared = new Set(standby.map(tool => tool.name));
+		for (const tool of [...pinned.tools, ...pinned.standby]) {
+			if (active.has(tool.name) || declared.has(tool.name)) continue;
+			declared.add(tool.name);
+			standby.push(tool);
+		}
+		this.#wireTools = { ...pinned, tools, standby };
+		return this.#wireTools;
+	}
+
+	/** Restores a tool head committed earlier (another model's, when switching back), or unpins with `undefined`. */
+	setWireTools(wire: WireTools | undefined): void {
+		this.#wireTools = wire;
+	}
+
+	/**
+	 * Pins the live tool head with `owner`'s spec for every tool whose wire schema matches it, so a
+	 * fork's requests open with the owner's cached prefix where the tools allow. Call once the fork's
+	 * tool set is final.
+	 */
+	adoptWireTools(owner: WireTools): void {
+		const own = this.commitWireTools();
+		if (!own || own.modelKey !== owner.modelKey || own.dialect !== owner.dialect) return;
+		const ownerByName = new Map(owner.tools.map(tool => [tool.name, tool]));
+		this.#wireTools = {
+			...own,
+			tools: own.tools.map(tool => {
+				const candidate = ownerByName.get(tool.name);
+				return candidate && sameToolSchemas([tool], [candidate]) ? candidate : tool;
+			}),
+		};
+	}
+
+	/** {@link wireTools} when they were normalized for `model`. */
+	#wireToolsFor(model: Model): WireTools | undefined {
+		const wire = this.#wireTools;
+		return wire && wire.modelKey === wireModelKey(model) ? wire : undefined;
+	}
+
+	#toolOptions(dialect?: Dialect, model: Model | undefined = this.#state.model): NormalizeToolsOptions {
 		return {
 			injectIntent: this.#intentTracing,
 			intentDescription: this.#intentDescription,
-			pruneDescriptions: this.#pruneToolDescriptions,
-			inheritedDescriptions: this.#inheritedToolDescriptions,
+			pruneDescriptions: this.#pruneToolDescriptions && !dialect,
 			supportsVideoRead:
 				model?.compat !== undefined &&
 				"supportsVideoRead" in model.compat &&
@@ -891,7 +981,10 @@ export class Agent {
 	 * Context accounting reads this instead of the raw setting.
 	 */
 	prunesToolDescriptions(model: Model | undefined): boolean {
-		return this.#pruneToolDescriptions && model !== undefined && !this.#ownedDialect(model);
+		if (!model) return false;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.pruned;
+		return this.#pruneToolDescriptions && !this.#ownedDialect(model);
 	}
 
 	#ownedDialect(model: Model): Dialect | undefined {
@@ -972,14 +1065,6 @@ export class Agent {
 		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
 	}
 
-	get appendOnlyContext(): AppendOnlyContextManager | undefined {
-		return this.#appendOnlyContext;
-	}
-
-	setAppendOnlyContext(manager?: AppendOnlyContextManager): void {
-		this.#appendOnlyContext = manager;
-	}
-
 	#toolsForModel(model: Model): AgentTool[] {
 		const supportsVideoRead =
 			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
@@ -1043,11 +1128,21 @@ export class Agent {
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
-		const ownedDialect = this.#ownedDialect(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
-		const toolOptions = this.#toolOptions();
-		const tools = ownedDialect ? [] : (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
-		const standby = ownedDialect ? undefined : normalizeTools(this.#standbyTools, toolOptions);
+		// The committed head, like the main loop's next request, so the side request reads its cached prefix.
+		const wire = this.#wireToolsFor(model);
+		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
+		const toolOptions = this.#toolOptions(ownedDialect);
+		const tools = ownedDialect
+			? []
+			: wire
+				? [...wire.tools]
+				: (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
+		const standby = ownedDialect
+			? undefined
+			: wire
+				? [...wire.standby]
+				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
@@ -1313,6 +1408,11 @@ export class Agent {
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
+	setOnModelCallDispatch(fn: (() => void) | undefined): void {
+		this.#onModelCallDispatch = fn;
 	}
 
 	/**
@@ -2106,6 +2206,9 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		// The wire head taken with the system prompt and executable roster before each model call, so a
+		// roster change during the request's awaited preparation cannot pair a new declaration with them.
+		let requestWire: { wire: WireTools | undefined } | undefined;
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const config: AgentLoopConfig = {
@@ -2137,8 +2240,10 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
-				context.tools = this.#toolsForModel(this.#state.model ?? model);
+				const syncModel = this.#state.model ?? model;
+				context.tools = this.#toolsForModel(syncModel);
 				context.standbyTools = this.#standbyTools;
+				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
@@ -2164,15 +2269,21 @@ export class Agent {
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
-			intentTracing: this.#intentTracing,
+			// The executor strips a harness `i` whether the pinned head declared it or live tracing is on:
+			// a model can send it either way, and it is never a tool argument unless a schema owns it.
+			intentTracing: this.#wireTools?.intentTracing === true || this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			inheritedToolDescriptions: this.#inheritedToolDescriptions,
+			onModelCallDispatch: () => this.#onModelCallDispatch?.(),
+			getWireTools: requested => {
+				if (!requestWire) return this.#wireToolsFor(requested);
+				const wire = requestWire.wire;
+				return wire && wire.modelKey === wireModelKey(requested) ? wire : undefined;
+			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
-			appendOnlyContext: this.#appendOnlyContext,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
 			transformAssistantMessage: this.transformAssistantMessage

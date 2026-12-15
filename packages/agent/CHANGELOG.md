@@ -2,10 +2,25 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AppendOnlyContextManager` and `InheritedToolDescriptions` have been removed; pin tool specs with `Agent.commitWireTools()` instead.
+
+### Added
+
+- `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
+- `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
+- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
+
 ### Fixed
 
-- Append-only context syncing now compares messages and prefix snapshots directly instead of relying on 32-bit digests, preventing hash collisions from reusing stale request content ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Append-only context now resends tool specs when a tool's `deferLoading` or `native` setting changes ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ## [19.6.0] - 2026-12-12
 

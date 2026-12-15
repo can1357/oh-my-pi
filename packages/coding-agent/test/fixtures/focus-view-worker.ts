@@ -3,8 +3,8 @@
  * `subagent-worker-entry` with the identity, agents and auth services, plus a
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker. Sessions are built over the main thread's model
- * registry (its worker mirror); a turn prompted with `[hold]` streams its
- * reply in two deltas, holding between them until the test opens the gate.
+ * registry (its worker mirror); `[hold]` streams one delta, waits for the test
+ * to open the gate, then sends a burst of two more.
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -45,7 +45,7 @@ export interface FocusProbe {
 	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
 	prompt(id: string, text: string): Promise<void>;
-	/** Release the reply held between its two deltas. */
+	/** Release the reply's remaining deltas. */
 	release(): Promise<void>;
 	report(id: string): Promise<FocusSessionReport>;
 	/** Drop every queued follow-up for good, as queue editing does. */
@@ -82,7 +82,7 @@ function zeroUsage(): AssistantMessage["usage"] {
 	};
 }
 
-/** A turn whose newest user message says `[hold]` streams "Hel", holds for the gate, then "lo"; others answer "ok". */
+/** `[hold]` streams "Hel", waits for the gate, then emits two deltas together; others answer "ok". */
 function heldStream(model: Model<Api>, context: Context, _options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	const lastUser = context.messages.findLast(message => message.role === "user");
@@ -106,8 +106,14 @@ function heldStream(model: Model<Api>, context: Context, _options?: SimpleStream
 			text.text = "Hel";
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "Hel", partial });
 			await gate.promise;
+			stream.push({
+				type: "text_delta",
+				contentIndex: 0,
+				delta: "l",
+				partial: { ...partial, content: [{ type: "text", text: "Hell" }] },
+			});
 			text.text = "Hello";
-			stream.push({ type: "text_delta", contentIndex: 0, delta: "lo", partial });
+			stream.push({ type: "text_delta", contentIndex: 0, delta: "o", partial });
 		} else {
 			text.text = "ok";
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial });

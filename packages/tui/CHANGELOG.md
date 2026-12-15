@@ -2,21 +2,39 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
-- Fixed resuming a session in Tern uploading images Tern already holds.
-- Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
 ### Added
 
-- Markdown replies now render rich blocks: `:::note`/`:::tip`/`:::warning` and other callouts (also written as GitHub `> [!WARNING] Title` alerts), `:::details` and `<details>` folds shown expanded, `:::tabs` shown as labelled panels in order, `:::columns` side by side when the terminal is wide enough, and `[INFERENCE]` drawn as a badge.
-- Markdown replies render `:::steps` as a numbered checklist with ✓/✗/○ status, `:::stats` as a row of before → after tiles with the percent change, `:::tree` with box connectors, and `:::cards` as boxes two per row on wide terminals.
-- File locations such as `src/foo.ts:42` in replies are drawn as file chips and link to the file when it exists.
-- ```` ```diff ```` blocks color added, removed and hunk lines and show the changed file's path in the code frame.
+- Commit hashes written as code spans draw as commit chips: the `icon.commit` glyph, then the hash, in link color
+- `SurfaceTemplate.holdDock`: while it reads false, an inline dock rises under content that shrank instead of being held at the screen bottom over blank rows.
+- Kitty images can be sent as file paths (`t=f`) instead of base64 data: install `BlobFiles` with `setBlobFiles` (`@oh-my-pi/pi-tui/native/blobs`) and the driver asks the terminal at startup whether it reads them. `PI_NO_KITTY_FILES=1` turns it off.
 
 ### Changed
 
-- Markdown headings from level 3 to 6 no longer show `###` marks; each level gets its own style instead.
+- The ASCII symbol set draws the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+
+### Fixed
+
+- Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
+- Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
+- Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.
+- Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.6.1] - 2026-12-14
+
+### Added
+
+- Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
+- File references such as `src/foo.ts:42` appear as compact labels and link to the file when it exists.
+- Diff blocks highlight additions, deletions, and hunk headers and show the changed file’s path.
+
+### Changed
+
+- Markdown headings at levels 3–6 now use distinct styles instead of displaying hash marks.
+
+### Fixed
+
+- Tern no longer resends unchanged transcript content when forking or rebuilding long sessions, or reuploads images it already has when resuming a session.
+- Fixed stray text at startup and images appearing as rows of boxes in terminals launched from a Tern shell, including editor terminals that use xterm.js.
 
 ## [19.6.0] - 2026-12-12
 

@@ -49,7 +49,7 @@ import { messageBlock, readTranscriptPresentation } from "../../session/transcri
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
-import { isWaitingPollDetails } from "../../tools/details/wait";
+import { isOpenWaitDetails } from "../../tools/details/wait";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -153,7 +153,7 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
-	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
@@ -719,7 +719,7 @@ export class TranscriptPresenter {
 				return !(
 					call.facts.sealed() &&
 					!result.isError &&
-					((call.name === "wait" && isWaitingPollDetails(result.details)) ||
+					((call.name === "wait" && isOpenWaitDetails(result.details)) ||
 						(call.name === "todo" && isRecord(result.details) && Array.isArray(result.details.phases)))
 				);
 			});
@@ -888,7 +888,7 @@ export class TranscriptPresenter {
 		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
-			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
+			if (spec.name === "wait" && result.isError !== true && isOpenWaitDetails(result.details)) return;
 			this.#settle(block);
 		};
 		return {
