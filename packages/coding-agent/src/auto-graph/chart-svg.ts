@@ -57,6 +57,7 @@ import {
 	referenceFactors,
 	targetStanding,
 } from "./chart-plan";
+import { DEJAVU_ADVANCE } from "./dejavu-advance";
 import { cellStatus, type Dimension, type Status } from "./table-data";
 
 const WIDTH = 720;
@@ -140,7 +141,8 @@ const MAX_GROUP_CHARS = 20;
 const GROUP_GAP = 8;
 /**
  * Bound on how much wider semibold text sets than {@link measure} estimates for regular text: DejaVu Sans
- * Bold over the Book advances {@link ASCII_ADVANCE} holds reaches 1.24 (`I`, `J`), so no bold label outgrows it.
+ * Bold over the Book advances reaches 1.24 in ASCII (`I`, `J`), and {@link DEJAVU_ADVANCE} raises the
+ * letters past it to the Bold advance over this factor, so no bold label outgrows it.
  */
 const SEMIBOLD_WIDTH = 1.25;
 /** Opacity of marks beside an emphasized one. */
@@ -5656,28 +5658,15 @@ function trim(value: number): string {
 }
 
 /**
- * Advance per em of each printable ASCII character, space through `~`, in DejaVu Sans: the widest face
- * {@link FONT} lists, and the one Linux hosts without the faces before it set the chart in. Estimating
- * from it keeps text inside the room {@link measure} sizes for it on every face of the stack.
- */
-const ASCII_ADVANCE = [
-	0.32, 0.41, 0.46, 0.84, 0.64, 0.96, 0.78, 0.28, 0.4, 0.4, 0.5, 0.84, 0.32, 0.37, 0.32, 0.34, 0.64, 0.64, 0.64, 0.64,
-	0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.34, 0.34, 0.84, 0.84, 0.84, 0.54, 1, 0.69, 0.69, 0.7, 0.78, 0.64, 0.58, 0.78,
-	0.76, 0.3, 0.3, 0.66, 0.56, 0.87, 0.75, 0.79, 0.61, 0.79, 0.7, 0.64, 0.62, 0.74, 0.69, 0.99, 0.69, 0.62, 0.69, 0.4,
-	0.34, 0.4, 0.84, 0.5, 0.5, 0.62, 0.64, 0.55, 0.64, 0.62, 0.36, 0.64, 0.64, 0.28, 0.28, 0.58, 0.28, 0.98, 0.64, 0.62,
-	0.64, 0.64, 0.42, 0.53, 0.4, 0.64, 0.6, 0.82, 0.6, 0.6, 0.53, 0.64, 0.34, 0.64, 0.84,
-];
-
-/**
- * Estimated width of `content` set in the chart's sans at `size`: ASCII at DejaVu Sans' advances
- * ({@link ASCII_ADVANCE}), wide characters (CJK, arrows, dashes) at a full em, other letters
- * (accented, Greek, Cyrillic) at a capital's.
+ * Estimated width of `content` set in the chart's sans at `size`: characters through U+04FF (Latin,
+ * Greek, Cyrillic) at DejaVu Sans' advances ({@link DEJAVU_ADVANCE}), wide characters (CJK, arrows,
+ * dashes) at a full em, others at 0.7 em.
  */
 function measure(content: string, size: number): number {
 	let em = 0;
 	for (const char of content) {
 		const code = char.codePointAt(0)!;
-		em += ASCII_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
+		em += DEJAVU_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
 	}
 	return em * size;
 }
