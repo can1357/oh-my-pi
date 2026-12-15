@@ -67,6 +67,7 @@
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
 - An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
 - Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
+- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
 
 ## [19.6.1] - 2026-12-14
 
