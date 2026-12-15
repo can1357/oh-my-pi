@@ -2400,13 +2400,18 @@ export class SessionManager {
 	 * publish can queue behind the unconfirmed one.
 	 */
 	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
+		const generation = ++this.#deferredPublishGen;
+		const entries = this.#entries;
+		const current = () =>
+			generation === this.#deferredPublishGen && entries === this.#entries && sessionFile === this.#sessionFile;
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
 		if (!confirmed) return;
 		void confirmed
 			.then(() => {
-				onConfirm?.();
+				if (current()) onConfirm?.();
 			})
 			.catch(err => {
+				if (!current()) return;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				try {
@@ -2663,13 +2668,9 @@ export class SessionManager {
 				// landing a bare append on a body the backend may still reject.
 				// The success handler below is the single place the replacement
 				// becomes durable state.
-				const generation = ++this.#deferredPublishGen;
 				const { bytes, stamp } = body;
 				const publishedPath = targetPath;
 				this.#confirmDeferredPublish(publishedPath, () => {
-					// A newer deferred publish owns the durability record now;
-					// this body is no longer on the backend, so record nothing.
-					if (generation !== this.#deferredPublishGen) return;
 					this.#recordFullRewrite(publishedPath, bytes, stamp);
 					const bodyIsCurrent = this.#entriesRecordedSince(stamp)?.length === 0;
 					if (!bodyIsCurrent) {

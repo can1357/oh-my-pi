@@ -102,6 +102,21 @@ async function setup(materialize: boolean) {
 }
 
 describe("SessionManager + indexed backend durability", () => {
+	it("does not apply an old deferred acknowledgement to a new session", async () => {
+		const { backend, manager, assistant, sessionFile } = await setup(false);
+		const gate = Promise.withResolvers<void>();
+		backend.holdNextWrite = gate;
+		assistant("outgoing body");
+		await backend.writeHeld.promise;
+		const successor = await manager.newSession().finally(() => gate.resolve());
+		if (!successor) throw new Error("Missing successor");
+		await manager.flush();
+		await manager.rewriteEntries();
+		await manager.close();
+		expect(backend.files.get(sessionFile)).toContain("outgoing body");
+		expect(backend.files.get(successor)).not.toContain("outgoing body");
+	});
+
 	it("counts an append durable only once the backend confirms it, recovering a failed one", async () => {
 		const { backend, user, settle, durableSize, expectDurable } = await setup(true);
 		const before = durableSize();
