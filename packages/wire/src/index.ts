@@ -188,6 +188,8 @@ export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
 	from?: string;
+	/** The `clientId` of the guest's `prompt` frame, when it sent a valid one. */
+	clientId?: string;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -409,8 +411,12 @@ export type GuestFrame =
 			 */
 			writeToken?: string;
 	  }
-	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
-	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	/**
+	 * `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter).
+	 * `clientId`: 1-128 characters the guest picks; the host stores it as `details.clientId` on the `collab-prompt`
+	 * entry (see {@link CollabPromptDetails}), so the guest can recognize its own prompt there. Any other value is dropped.
+	 */
+	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true; clientId?: string }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The guest `prompt` frame takes an optional `clientId`, and `CollabPromptDetails` has the `clientId` the host stored for it ([#22983](https://github.com/can1357/oh-my-pi/pull/22983) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

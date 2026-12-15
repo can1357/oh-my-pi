@@ -229,14 +229,20 @@ export class GuestClient {
 
 	/**
 	 * Prompts the host; `images` ride in the same `prompt` frame (omitted when empty). `followUp` waits for the
-	 * running turn instead of steering it.
+	 * running turn instead of steering it. `clientId` (1-128 characters) comes back as `details.clientId` on the
+	 * stored `collab-prompt` entry, so the caller can match its own prompt there.
 	 */
-	sendPrompt(text: string, images?: readonly ImageContent[], options?: { followUp?: boolean }): void {
+	sendPrompt(
+		text: string,
+		images?: readonly ImageContent[],
+		options?: { followUp?: boolean; clientId?: string },
+	): void {
 		this.#socket.send({
 			t: "prompt",
 			text,
 			...(images && images.length > 0 ? { images: [...images] } : {}),
 			...(options?.followUp ? { followUp: true } : {}),
+			...(options?.clientId ? { clientId: options.clientId } : {}),
 		});
 	}
 

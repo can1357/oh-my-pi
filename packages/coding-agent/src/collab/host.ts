@@ -199,6 +199,8 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
 const MAX_PENDING_UI_REQUESTS = 64;
+/** Longest guest `clientId` (`String.length`) stored on a `collab-prompt` entry; a longer or empty one is dropped. */
+const MAX_CLIENT_ID_LENGTH = 128;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
@@ -947,7 +949,7 @@ export class CollabHost {
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
-				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
+				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, frame.clientId, fromPeer);
 				break;
 			case "abort":
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
@@ -1256,7 +1258,13 @@ export class CollabHost {
 		}
 	}
 
-	#handlePrompt(text: string, images: ImageContent[] | undefined, followUp: boolean, fromPeer: number): void {
+	#handlePrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		followUp: boolean,
+		clientId: string | undefined,
+		fromPeer: number,
+	): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
 			this.#rejectReadOnly("prompting", fromPeer);
@@ -1266,6 +1274,10 @@ export class CollabHost {
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
 		const details: CollabPromptDetails = { from: name };
+		// The guest picks the id and frames are not validated on receipt: only a bounded non-empty string is an id.
+		if (typeof clientId === "string" && clientId.length > 0 && clientId.length <= MAX_CLIENT_ID_LENGTH) {
+			details.clientId = clientId;
+		}
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
 			this.#scheduleStateBroadcast();
