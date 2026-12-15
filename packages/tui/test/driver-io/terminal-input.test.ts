@@ -581,19 +581,21 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 });
 
 describe("ProcessTerminalInput terminal quirks", () => {
-	it("re-asserts bracketed paste before reads inside tmux, never mid-paste", async () => {
+	it("rearms paste for input in tmux without marking the pane active on focus loss", async () => {
 		const h = await started({ env: TMUX });
-		expect(h.input.rearmsPaste).toBe(true);
 		h.writes.length = 0;
-		h.feed("a");
+		h.feed("\x1b[", "O", DA1);
+		expect(h.received).toEqual([{ type: "focus", focused: false }]);
+		expect(h.out()).toBe("");
+		h.feed("ab");
 		expect(h.out()).toBe("\x1b[?2004h");
 		h.writes.length = 0;
 		h.feed("\x1b[200~one");
 		h.feed(" two");
-		expect(h.out()).toBe("\x1b[?2004h");
+		expect(h.out()).toBe("");
 		h.feed("\x1b[201~");
-		await h.input.stop();
-		expect(h.input.rearmsPaste).toBe(false);
+		expect(h.received.at(-1)).toEqual({ type: "paste", paste: { text: "one two" } });
+		h.input.stop();
 	});
 
 	it("re-asserts bracketed paste once the terminal confirms it, outside multiplexers too", async () => {

@@ -304,6 +304,9 @@ export class FrameWriter {
 	#fullscreen = false;
 	/** Rows on the alternate screen, null to repaint all. */
 	#altShown: string[] | null = null;
+	/** Visible cursor position on the alternate screen (row -1 when hidden). */
+	#altCursorRow = -1;
+	#altCursorCol = 0;
 	/** Deletes for direct Kitty bands on alt. Resizing invalidates row diffs but need not discard placements. */
 	#altPlacements?: Set<string>;
 	#altAnchors = false;
@@ -1342,7 +1345,18 @@ export class FrameWriter {
 		}
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
-		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
+		let park = "";
+		if (show) {
+			const col = Math.min(cursor.col, width - 1);
+			if (body || lead || cursor.row !== this.#altCursorRow || col !== this.#altCursorCol) {
+				park = position(cursor.row, col);
+			}
+			this.#altCursorRow = cursor.row;
+			this.#altCursorCol = col;
+		} else {
+			if (body) park = position(height - 1, 0);
+			this.#altCursorRow = -1;
+		}
 		this.#write(body, park, show, lead, next);
 	}
 
