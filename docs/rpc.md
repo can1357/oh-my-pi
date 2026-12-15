@@ -858,8 +858,9 @@ The response payload is:
 These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
-enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+enabled state of surviving host tools. Names must be unique, cannot conflict
+with an existing non-host tool, and cannot start with `mcp__` (reserved for MCP
+tools); a violating request fails without changing the registered set.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.
