@@ -232,12 +232,13 @@ WHERE t.id = ?
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, scope, row.sourceKind);
 			// An extracted output that moves into another scope (a worktree's rows re-keyed onto the primary checkout)
 			// now belongs to that scope's consolidation, which nothing else marks dirty: the output is not re-extracted.
-			if (before && before.cwd !== scope) {
-				enqueueGlobalWatermark(db, before.sourceUpdatedAt, scope, { forceDirtyWhenNotAdvanced: true });
-			}
+			if (before && before.cwd !== scope) markMovedOutput(db, scope, before.sourceUpdatedAt);
 		}
 	});
-	tx(threads);
+	// The transaction reads before it writes. A deferred one already holds a read lock when it reaches the write, and SQLite
+	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
+	// since the read (SQLITE_BUSY_SNAPSHOT). IMMEDIATE takes the write lock first and waits for it like any other write.
+	tx.immediate(threads);
 }
 
 function ensureStage1Job(db: Database, threadId: string): void {
@@ -414,6 +415,18 @@ WHERE kind = ? AND job_key = ?
 		GLOBAL_KIND,
 		globalJobKey(cwd),
 	);
+}
+
+/**
+ * An extracted output has moved into `cwd`'s scope, so that scope's consolidation has to run again. An idle one is marked
+ * dirty the way any new output marks it. One that is running marks success at the watermark it claimed, whatever moved in
+ * after it listed its outputs: an older output, which does not raise the input watermark, also steps it past that.
+ */
+function markMovedOutput(db: Database, cwd: string, sourceUpdatedAt: number): void {
+	enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
+	db.prepare(
+		"UPDATE jobs SET input_watermark = input_watermark + 1 WHERE kind = ? AND job_key = ? AND status = 'running'",
+	).run(GLOBAL_KIND, globalJobKey(cwd));
 }
 
 /**

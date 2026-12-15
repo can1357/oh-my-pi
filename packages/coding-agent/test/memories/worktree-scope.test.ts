@@ -18,7 +18,7 @@ import {
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
 
@@ -47,6 +47,33 @@ function linkWorktree(commonDir: string, worktree: string): void {
 
 const claimKind = (db: Database, cwd: string, nowSec: number) =>
 	tryClaimGlobalPhase2Job(db, { workerId: "test", leaseSeconds: 60, nowSec, cwd }).kind;
+
+/**
+ * Run `hook` once, right after the lookup of a thread's previous scope returns inside `upsertThreads`: the moment a
+ * session on another connection could commit between that read and the write that follows it.
+ */
+function afterScopeLookup(db: Database, hook: () => void): void {
+	const prepare = db.prepare.bind(db);
+	let armed = true;
+	Object.defineProperty(db, "prepare", {
+		value: (sql: string) => {
+			const statement = prepare(sql);
+			if (!sql.includes("JOIN stage1_outputs")) return statement;
+			const get = statement.get.bind(statement);
+			Object.defineProperty(statement, "get", {
+				value: (...params: never[]) => {
+					const row = get(...params);
+					if (armed) {
+						armed = false;
+						hook();
+					}
+					return row;
+				},
+			});
+			return statement;
+		},
+	});
+}
 
 /** Run the consolidation of `cwd` to completion, as the startup pipeline does. */
 function consolidate(db: Database, cwd: string, nowSec: number): void {
@@ -300,6 +327,72 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			}
 		},
 	);
+
+	it("keeps a consolidation that is running dirty when an older output moves into its scope", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			upsertThreads(db, [{ id: "in-main", updatedAt: 2000, rolloutPath: "/m.jsonl", cwd: main, sourceKind: "cli" }]);
+			db.run("INSERT INTO stage1_outputs VALUES ('in-main', 2000, 'main memory', 'main summary', null, 999)");
+			// A thread an earlier version filed under the worktree's own path: its output is older than the one above.
+			db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+			db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
+			enqueueGlobalWatermark(db, 2000, main);
+
+			// The primary checkout's consolidation starts and lists the outputs its scope has now.
+			const run = tryClaimGlobalPhase2Job(db, { workerId: "test", leaseSeconds: 60, nowSec: 6000, cwd: main });
+			if (run.kind !== "claimed") throw new Error(`Expected to claim the consolidation, got ${run.kind}`);
+			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory)).toEqual(["main memory"]);
+
+			// A startup in the worktree records its threads again while it runs, and the old output moves in.
+			upsertThreads(db, [
+				{ id: "old", updatedAt: 1000, rolloutPath: "/old.jsonl", cwd: worktree, sourceKind: "cli" },
+			]);
+			// The run ends with what it listed: its watermark is the claimed one (the newest output it listed is not above it).
+			markGlobalPhase2Succeeded(db, {
+				ownershipToken: run.claim.ownershipToken,
+				newWatermark: run.claim.inputWatermark,
+				nowSec: 6001,
+				cwd: main,
+			});
+
+			expect(claimKind(db, main, 6002)).toBe("claimed");
+			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory)).toEqual([
+				"main memory",
+				"worktree memory",
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("records the threads of a startup when another session commits while it looks up their previous scope", () => {
+		const file = temp.join("agent.db");
+		const db = openMemoryDb(file);
+		const other = openMemoryDb(file);
+		// The other session gives up at once instead of waiting for the write lock, so a lock the upsert holds shows.
+		other.exec("PRAGMA busy_timeout = 0");
+		let otherWrite = "not attempted";
+		afterScopeLookup(db, () => {
+			try {
+				other.run("INSERT INTO threads VALUES ('other', 1, '/other.jsonl', '/elsewhere', 'cli')");
+				otherWrite = "committed";
+			} catch (error) {
+				otherWrite = isSqliteBusyError(error) ? "refused" : `failed: ${error}`;
+			}
+		});
+		try {
+			upsertThreads(db, [
+				{ id: "in-worktree", updatedAt: 1000, rolloutPath: "/w.jsonl", cwd: worktree, sourceKind: "cli" },
+			]);
+
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "in-worktree", cwd: keyOf(main) }]);
+			// The upsert held the write lock when it looked the thread up, so the other session had to wait.
+			expect(otherWrite).toBe("refused");
+		} finally {
+			closeMemoryDb(other);
+			closeMemoryDb(db);
+		}
+	});
 
 	it("leaves a consolidation clean when a startup records threads that stayed in their scope", () => {
 		const db = openMemoryDb(":memory:");
