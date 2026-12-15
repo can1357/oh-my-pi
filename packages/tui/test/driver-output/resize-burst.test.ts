@@ -174,6 +174,45 @@ describe("resize quirks", () => {
 		expect(probes).toBe(2);
 	});
 
+	it("discards a delayed reply that arrives after a second resize but before it settles", async () => {
+		const first = Promise.withResolvers<void>();
+		let inFlight: Promise<{ row: number; col: number }> | undefined;
+		let probes = 0;
+		const vt: Vt = new Vt({
+			columns: 20,
+			rows: 8,
+			sync: true,
+			queryCursor: () => {
+				if (inFlight) return inFlight;
+				const position = { row: vt.term.cursor.y, col: vt.term.cursor.x };
+				probes++;
+				inFlight = (probes === 1 ? first.promise : Promise.resolve()).then(() => {
+					inFlight = undefined;
+					return position;
+				});
+				return inFlight;
+			},
+		});
+		const live = { viewport: ["work", "dock"], cursor: null };
+		const history = lines("history-", 1, 15).map(row => row.padEnd(14, "."));
+		vt.present({ ...live, history: { id: 1, rows: history } });
+		vt.resize(20, 7);
+		vt.present(live);
+		const older = vt.settle();
+		expect(probes).toBe(1);
+		vt.resize(10, 11);
+		vt.present(live);
+		const invalidationsBefore = vt.invalidations.length;
+		first.resolve();
+		await older;
+		expect(vt.invalidations.length).toBe(invalidationsBefore);
+		await vt.settle();
+		vt.present({ viewport: ["working", "tool", "dock"], cursor: null });
+		vt.present({ history: { id: 2, rows: ["done", "tool"] }, viewport: ["dock"], cursor: null });
+		expect(vt.transcript().join("")).toEqual([...history, "done", "tool", "dock"].join(""));
+		expect(probes).toBe(2);
+	});
+
 	it("re-probes the anchor when Warp's toggle echo lands while a cursor report is in flight", async () => {
 		// Like the input half: one report in flight at a time, asked for again only once it answered.
 		let probes = 0;
