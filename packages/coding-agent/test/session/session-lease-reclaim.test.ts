@@ -151,6 +151,34 @@ class PeerClaimStorage extends FileSessionStorage {
 	}
 }
 
+class ReboundAppendStorage extends FileSessionStorage {
+	armed = false;
+	peerTookOver = false;
+
+	override hasSessionClaim(...args: Parameters<FileSessionStorage["hasSessionClaim"]>) {
+		return this.peerTookOver ? false : super.hasSessionClaim(...args);
+	}
+
+	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
+		const writer = super.openWriter(...args);
+		const appendSync = writer.appendSync?.bind(writer);
+		const bindingGeneration = writer.bindingGeneration?.bind(writer);
+		if (appendSync && bindingGeneration) {
+			const before = bindingGeneration() ?? 0;
+			writer.bindingGeneration = () => (this.peerTookOver ? before + 1 : bindingGeneration());
+			writer.appendSync = (line: string) => {
+				const result = appendSync(line);
+				if (this.armed) {
+					this.armed = false;
+					this.peerTookOver = true;
+				}
+				return result;
+			};
+		}
+		return writer;
+	}
+}
+
 describe("session leases after a daemon restart", () => {
 	it.each(["append", "rewrite"])(
 		"keeps the original journal and reclaims its lease on an uncontested %s",
@@ -787,6 +815,25 @@ describe("session leases after a daemon restart", () => {
 			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
 		} finally {
 			storage.child?.kill();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("does not acknowledge an append that lands after its publish lease rebinds to a peer-owned session", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-rebound-append-");
+		const storage = new ReboundAppendStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file } = await openJournal(manager);
+			storage.armed = true;
+
+			manager.appendMessage({ role: "user", content: "during peer claim", timestamp: 2 });
+			expect(manager.getSessionFile()).not.toBe(file);
+			const files = storage.listFilesSync(dir.path(), "*.jsonl");
+			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
+			expect(texts.some(t => t.includes("during peer claim"))).toBe(true);
+		} finally {
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);

@@ -2911,7 +2911,18 @@ export class SessionManager {
 			let text = "";
 			for (const entry of entries) text += this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
+				const generationBefore = writer.bindingGeneration?.();
 				writer.appendSync(text);
+				if (
+					generationBefore !== undefined &&
+					writer.bindingGeneration?.() !== generationBefore &&
+					this.#continuationReason()
+				) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#rewriteSynchronously();
+					return;
+				}
 				this.#recordDurableAppend(text);
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous

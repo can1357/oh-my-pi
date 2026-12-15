@@ -53,3 +53,32 @@ it("discards the staged file when the post-staging commit guard throws", async (
 	).rejects.toThrow("enrollment refused");
 	expect(fs.readdirSync(dir.path())).toEqual([]);
 }, 15_000);
+
+it("restores the EPERM backup when the ownership guard throws after move-aside", async () => {
+	using dir = TempDir.createSync("omp-eperm-guard-");
+	const file = dir.join("session.jsonl");
+	const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+	class EpermStorage extends FileSessionStorage {
+		armed = false;
+
+		override renameSync(from: string, to: string): void {
+			if (this.armed && from.endsWith(".tmp") && to === file) throw eperm;
+			super.renameSync(from, to);
+		}
+	}
+	const storage = new EpermStorage();
+	storage.writeTextSync(file, "original\n");
+	storage.armed = true;
+	let calls = 0;
+	await expect(
+		storage.writeTextAtomic(file, "replacement\n", {
+			commitGuard: () => {
+				calls++;
+				if (calls === 3) throw new Error("enrollment refused");
+				return true;
+			},
+		}),
+	).rejects.toThrow("enrollment refused");
+	expect(fs.readFileSync(file, "utf8")).toBe("original\n");
+	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
+}, 15_000);

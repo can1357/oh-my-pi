@@ -106,6 +106,8 @@ export interface SessionStorageWriter {
 	isOpen(): boolean;
 	close(): Promise<void>;
 	getError(): Error | undefined;
+	/** Broker binding generation of the writer lease, bumped on every rebind; undefined without a broker lease. */
+	bindingGeneration?(): number | undefined;
 }
 
 /** Optimistic precondition for replacing a session file. */
@@ -655,6 +657,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	getError(): Error | undefined {
 		return this.#error;
 	}
+
+	bindingGeneration(): number | undefined {
+		return this.#lease?.bindingGeneration();
+	}
 }
 
 /** All cooperating publishers of a file, including its managed append descriptor, use this key. */
@@ -1094,7 +1100,18 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			throw toError(renameError);
 		}
-		if (commitGuard && !commitGuard()) {
+		let publish = true;
+		try {
+			publish = !(commitGuard && !commitGuard());
+		} catch (err) {
+			try {
+				this.renameSync(backupPath, targetPath);
+			} catch {
+				// Keep the original guard failure as the propagated error.
+			}
+			throw toError(err);
+		}
+		if (!publish) {
 			// A concurrent synchronous rewrite published a fresh body between the
 			// move-aside and this point. Restore the moved-aside file so we do
 			// not overwrite it with our staged (stale) body, and drop the temp
