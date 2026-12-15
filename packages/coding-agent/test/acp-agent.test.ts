@@ -8,7 +8,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -689,6 +689,121 @@ async function storeSession(harness: AgentHarness, messages: StoredMessage[]): P
 	await stored.sessionManager.flush();
 	return stored;
 }
+
+describe("ACP session titles", () => {
+	afterEach(disposeTestSessions);
+
+	it("renames an unloaded session without starting it and reports the stored title in session/list", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		await stored.dispose();
+		const before = harness.sessionFactoryOptions.length;
+		expect(
+			await harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "  Check\n\tthe parser  " }),
+		).toEqual({
+			title: "Check the parser",
+		});
+		expect(harness.sessionFactoryOptions).toHaveLength(before);
+		const listed = (await harness.agent.listSessions({})).sessions.find(
+			session => session.sessionId === stored.sessionId,
+		);
+		expect(listed?.title).toBe("Check the parser");
+		await loadSession(harness, stored.sessionId);
+		const manager = harness.sessions.at(-1)!.sessionManager;
+		expect(manager.getSessionName()).toBe("Check the parser");
+		expect(await manager.setSessionName("New generated title", "auto")).toBe(false);
+	});
+
+	it.each([
+		{ name: "publishes a generated title once after the prompt returns", rename: false },
+		{ name: "preserves the client title when an in-flight generated title returns", rename: true },
+	])("$name", async ({ rename }) => {
+		const { cwdA: cwd } = await createHarness();
+		const titleStarted = Promise.withResolvers<void>();
+		const titleReply = Promise.withResolvers<MockResponse>();
+		const titleUpdate = Promise.withResolvers<void>();
+		const generated = "🧪 FLAKY: Fix flaky park tests";
+		const expected = rename ? "My park tests" : generated;
+		const side = createMockModel({
+			handler: () => {
+				titleStarted.resolve();
+				return titleReply.promise;
+			},
+		});
+		const { session, sessionManager } = createTestSession({
+			responses: [{ content: ["I found the flaky test."] }],
+			sessionManager: SessionManager.create(cwd),
+			settings: { "title.icons": "emoji" },
+			config: { autoTitle: true, sideStreamFn: side.stream },
+		});
+		const fork = spyOn(session, "runEphemeralTurn");
+		const titles: UpdateOf<"session_info_update">[] = [];
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+				sessionUpdate: async ({ update }) => {
+					if (update.sessionUpdate === "session_info_update" && update.title) titles.push(update);
+					if (update.sessionUpdate === "session_info_update" && update.title === expected) titleUpdate.resolve();
+				},
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async () => session,
+		);
+		const previous = Bun.env.PI_NO_TITLE;
+		delete Bun.env.PI_NO_TITLE;
+		try {
+			await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+			const turn = client.prompt({ sessionId, prompt: [{ type: "text", text: "Fix the flaky park tests." }] });
+			expect((await turn).stopReason).toBe("end_turn");
+			await titleStarted.promise;
+
+			if (rename) {
+				await expect(client.setSessionTitle({ sessionId: "missing", title: "Title" })).rejects.toMatchObject({
+					code: -32002,
+				});
+				await expect(client.setSessionTitle({ sessionId, title: " \r\n\t " })).rejects.toMatchObject({
+					code: -32602,
+				});
+				await expect(client.setSessionTitle({ sessionId, title: "🧪".repeat(256) })).rejects.toMatchObject({
+					code: -32602,
+				});
+				expect(await client.setSessionTitle({ sessionId, title: "  My\npark tests  " })).toEqual({
+					title: expected,
+				});
+			}
+			titleReply.resolve({
+				content: ['<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky park tests</title>'],
+			});
+			await fork.mock.results[0]?.value;
+			await titleUpdate.promise;
+			// Let the bootstrap snapshot and any deferred title delivery finish before looking for duplicates.
+			await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS);
+			expect(titles).toEqual([
+				{ sessionUpdate: "session_info_update", title: expected, updatedAt: expect.any(String) },
+			]);
+			expect((await client.listSessions({})).sessions).toContainEqual(
+				expect.objectContaining({ sessionId, title: expected }),
+			);
+			expect(sessionManager.getSessionName()).toBe(expected);
+			await client.closeSession({ sessionId });
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_NO_TITLE;
+			else Bun.env.PI_NO_TITLE = previous;
+			titleReply.resolve({ content: ["<title/>"] });
+			fork.mockRestore();
+			await clientToAgent.writable.close();
+			await server.closed;
+			await agentToClient.writable.close();
+			await client.closed;
+		}
+	});
+});
 
 /** Stores `messages`, loads them over ACP and returns that session's replayed updates. */
 async function replay(messages: StoredMessage[]): Promise<{ harness: AgentHarness; updates: SessionUpdate[] }> {
@@ -2455,11 +2570,13 @@ describe("ACP agent", () => {
 			inferences[1]!.title.resolve("Rename cancellation isolation");
 			expect((await secondPrompt).stopReason).toBe("end_turn");
 			expect(session.sessionManager.getSessionName()).toBe("Rename cancellation isolation");
-			expect(updatesOf(harness, "session_info_update", sessionId, before)).toContainEqual({
-				sessionUpdate: "session_info_update",
-				title: "Rename cancellation isolation",
-				updatedAt: expect.any(String),
-			});
+			expect(updatesOf(harness, "session_info_update", sessionId, before).filter(update => update.title)).toEqual([
+				{
+					sessionUpdate: "session_info_update",
+					title: "Rename cancellation isolation",
+					updatedAt: expect.any(String),
+				},
+			]);
 		} finally {
 			for (const inference of inferences) {
 				inference.started.resolve();

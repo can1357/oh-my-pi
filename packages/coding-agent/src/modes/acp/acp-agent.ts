@@ -4,7 +4,16 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	type postmortem,
+	prompt,
+	Serial,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -44,6 +53,8 @@ import {
 	type SetSessionConfigOptionResponse,
 	type SetSessionModeRequest,
 	type SetSessionModeResponse,
+	type SetSessionTitleRequest,
+	type SetSessionTitleResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
@@ -82,6 +93,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { titleFitsSessionSlot } from "../../session/session-title-slot";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -433,6 +445,7 @@ type ManagedSessionRecord = {
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
 	lifetimeUnsubscribe: (() => void) | undefined;
+	lastPublishedTitle: string | null | undefined;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
@@ -1058,6 +1071,8 @@ export class AcpAgent implements Agent {
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
+	// Unloaded renames open independent managers. Serialize them so they never append from the same leaf.
+	#storedTitleWrites = new Serial();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1118,6 +1133,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					title: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1222,6 +1238,54 @@ export class AcpAgent implements Agent {
 		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
+	}
+
+	async setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
+		if (typeof params?.sessionId !== "string") {
+			throw RequestError.invalidParams(undefined, "Session ID must be a string.");
+		}
+		if (typeof params.title !== "string") {
+			throw RequestError.invalidParams(undefined, "Title must be a string.");
+		}
+		const title = SessionManager.normalizeSessionTitle(params.title);
+		if (!title) throw RequestError.invalidParams(undefined, "Title must not be empty.");
+		if (!titleFitsSessionSlot(title, "user", new Date().toISOString())) {
+			throw RequestError.invalidParams(undefined, "Title is too long to store in session metadata.");
+		}
+
+		const record = this.#findLoadedTitleTarget(params.sessionId);
+		if (record) return await this.#setLoadedSessionTitle(record, title);
+		return await this.#storedTitleWrites.run(async () => {
+			const stored = await this.#lookupHandleSession(params.sessionId);
+			// The session may have loaded while the lookup was running. Use its live writer.
+			const loaded = this.#findLoadedTitleTarget(params.sessionId) ?? this.#findLoadedTitleTarget(stored?.id);
+			if (loaded) return await this.#setLoadedSessionTitle(loaded, title);
+			if (!stored) throw RequestError.resourceNotFound(params.sessionId);
+			const renamed = await SessionManager.renameSessionTitle(stored.path, title, { cwd: stored.cwd });
+			if (renamed === null) throw RequestError.internalError(undefined, "Session title could not be safely saved.");
+			return { title: renamed };
+		});
+	}
+
+	#findLoadedTitleTarget(sessionId: string | undefined): ManagedSessionRecord | undefined {
+		if (sessionId === undefined) return undefined;
+		// session/list uses durable IDs, which can differ from the ACP handle after a switch.
+		return (
+			this.#sessions.get(sessionId) ??
+			Array.from(this.#sessions.values()).find(record => record.session.sessionId === sessionId)
+		);
+	}
+
+	async #setLoadedSessionTitle(record: ManagedSessionRecord, title: string): Promise<SetSessionTitleResponse> {
+		const manager = record.session.sessionManager;
+		if (!manager.isSessionConfirmedOnDisk() || manager.isOwnedElsewhere()) {
+			throw RequestError.internalError(undefined, "Session title could not be safely saved.");
+		}
+		this.#activateLifetimeUpdates(record);
+		if (!(await manager.setSessionName(title, "user"))) {
+			throw RequestError.internalError(undefined, "Session title could not be safely saved.");
+		}
+		return { title };
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -1530,18 +1594,6 @@ export class AcpAgent implements Agent {
 				// path below.
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
-			notifyTitleChanged: async () => {
-				await this.#trackCommandDelivery(promptTurn, () =>
-					this.#connection.sessionUpdate({
-						sessionId: record.protocolSessionId,
-						update: {
-							sessionUpdate: "session_info_update",
-							title: record.session.sessionName,
-							updatedAt: new Date().toISOString(),
-						},
-					}),
-				);
-			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
@@ -1570,6 +1622,8 @@ export class AcpAgent implements Agent {
 				}
 				return;
 			}
+			await this.#waitForPromptEventHandlers(promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
@@ -1987,13 +2041,15 @@ export class AcpAgent implements Agent {
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
 	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
-		await this.#handleWrites;
-		const moved = (await readAcpSessionHandles())[handle];
-		const stored =
-			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
-			(await this.#findStoredSession(handle, cwd));
+		const stored = await this.#lookupHandleSession(handle, cwd);
 		if (!stored) throw new Error(`ACP session not found: ${handle}`);
 		return stored;
+	}
+
+	async #lookupHandleSession(handle: string, cwd?: string): Promise<StoredSessionInfo | undefined> {
+		await this.#handleWrites;
+		const moved = (await readAcpSessionHandles())[handle];
+		return (moved ? await this.#findStoredSession(moved, cwd) : undefined) ?? this.#findStoredSession(handle, cwd);
 	}
 
 	/** Persist which durable session `record`'s handle now stands for. */
@@ -2067,7 +2123,13 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
-		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
+		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => {
+			this.#rememberHandleSession(record);
+			this.#publishLiveTitle(record, session.sessionName, new Date().toISOString());
+		});
+		const unsubscribeTitle = session.sessionManager.onSessionNameChanged(({ title, updatedAt }) => {
+			this.#publishLiveTitle(record, title, updatedAt);
+		});
 		session.setClientBridge({
 			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
 			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
@@ -2092,7 +2154,11 @@ export class AcpAgent implements Agent {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
 			});
-			record.lifetimeUnsubscribe = unsubscribeEvents;
+			record.lifetimeUnsubscribe = () => {
+				unsubscribeTitle();
+				unsubscribeSessionChange();
+				unsubscribeEvents();
+			};
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2128,6 +2194,7 @@ export class AcpAgent implements Agent {
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
+			lastPublishedTitle: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
@@ -3146,13 +3213,22 @@ export class AcpAgent implements Agent {
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
+		if (this.#sessions.get(sessionId) !== record) return;
+		await this.#emitSessionTitle(record, record.session.sessionName, record.session.sessionManager.titleUpdatedAt);
+	}
+
+	#publishLiveTitle(record: ManagedSessionRecord, title: string | undefined, updatedAt: string): void {
+		if (!record.lifetimeUpdatesReady || record.closedError) return;
+		this.#trackLifetimeDelivery(record, "session_info_update", this.#emitSessionTitle(record, title, updatedAt));
+	}
+
+	async #emitSessionTitle(record: ManagedSessionRecord, title: string | undefined, updatedAt: string): Promise<void> {
+		const value = title ?? null;
+		if (record.lastPublishedTitle === value) return;
+		record.lastPublishedTitle = value;
 		await this.#connection.sessionUpdate({
-			sessionId,
-			update: {
-				sessionUpdate: "session_info_update",
-				title: record.session.sessionName,
-				updatedAt: record.session.sessionManager.getHeader()?.timestamp,
-			},
+			sessionId: record.protocolSessionId,
+			update: { sessionUpdate: "session_info_update", title: value, updatedAt },
 		});
 	}
 
@@ -3205,7 +3281,6 @@ export class AcpAgent implements Agent {
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
-				title: record.session.sessionName,
 				updatedAt: new Date().toISOString(),
 			},
 		});
@@ -3272,7 +3347,8 @@ export class AcpAgent implements Agent {
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
-	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
+	async #findStoredSession(sessionId: string, cwd?: string): Promise<StoredSessionInfo | undefined> {
+		if (cwd === undefined) return this.#findStoredSessionById(sessionId);
 		const sessions = await this.#listStoredSessions(cwd);
 		const scoped = sessions.find(session => session.id === sessionId);
 		if (scoped) {
