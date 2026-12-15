@@ -812,13 +812,17 @@ async function handleFeatures(
 	const pluginName = args[0];
 	const plugin = await manager.getPlugin(pluginName, { path: path.join(getPluginsNodeModules(), pluginName) });
 
-	if (!plugin) {
+	if (!plugin && !(await manager.hasUserMarketplacePlugin(pluginName))) {
 		console.error(chalk.red(`Plugin "${pluginName}" not found`));
 		process.exit(1);
 	}
 
 	// Handle modifications
 	if (flags.enable || flags.disable || flags.set) {
+		if (!plugin) {
+			console.error(chalk.red(`Plugin "${pluginName}" has no optional features`));
+			process.exit(1);
+		}
 		let currentFeatures = new Set((await manager.getEnabledFeatures(pluginName)) ?? []);
 
 		if (flags.set) {
@@ -854,6 +858,7 @@ async function handleFeatures(
 	}
 
 	// Display current state
+	const features = plugin?.manifest.features;
 	const updatedFeatures = await manager.getEnabledFeatures(pluginName);
 
 	if (flags.json) {
@@ -862,7 +867,7 @@ async function handleFeatures(
 				{
 					plugin: pluginName,
 					enabledFeatures: updatedFeatures,
-					availableFeatures: plugin.manifest.features ? Object.keys(plugin.manifest.features) : [],
+					availableFeatures: features ? Object.keys(features) : [],
 				},
 				null,
 				2,
@@ -873,13 +878,14 @@ async function handleFeatures(
 
 	console.log(chalk.bold(`Features for ${pluginName}:\n`));
 
-	if (!plugin.manifest.features || Object.keys(plugin.manifest.features).length === 0) {
+	if (!features || Object.keys(features).length === 0) {
 		console.log(chalk.dim("  No optional features available"));
 		return;
 	}
 
 	const enabledSet = new Set(updatedFeatures ?? []);
-	for (const [name, feat] of Object.entries(plugin.manifest.features)) {
+	for (const name in features) {
+		const feat = features[name];
 		const enabled = enabledSet.has(name);
 		const icon = enabled
 			? chalk.green(currentTheme().symbols.symbol("status.enabled"))
