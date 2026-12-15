@@ -105,13 +105,14 @@ type RpcFrame = Record<string, unknown>;
 
 /**
  * One RPC-mode CLI over its stdin/stdout. `next` resolves with the next command response;
- * unsolicited frames (ready, available_commands_update, widget state, etc.) are skipped so
- * they cannot steal another command's correlation slot.
+ * unsolicited frames (ready, available_commands_update, widget state, etc.) are kept in `pushed`,
+ * in arrival order, so they cannot steal another command's correlation slot.
  */
 interface RpcServer {
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
+	pushed: RpcFrame[];
 	close(): Promise<void>;
 }
 
@@ -158,6 +159,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 	);
 	const stderr = new Response(child.stderr).text().catch(() => "");
 	const frames = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
+	const pushed: RpcFrame[] = [];
 	const sendRaw = (line: string): void => {
 		child.stdin.write(`${line}\n`);
 		void child.stdin.flush();
@@ -165,11 +167,14 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 	return {
 		send: frame => sendRaw(JSON.stringify(frame)),
 		sendRaw,
+		pushed,
 		next: async () => {
 			for (;;) {
 				const { value, done } = await frames.next();
 				if (done) throw new Error(`RPC stream ended early: ${await stderr}`);
-				if (isRecord(value) && value.type === "response") return value;
+				if (!isRecord(value)) continue;
+				if (value.type === "response") return value;
+				pushed.push(value);
 			}
 		},
 		close: async () => {
@@ -360,12 +365,35 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		expect(await request({ type: "get_commands", id: "cmds-b" })).toMatchObject(failed("cmds-b", "get_commands"));
 	}, 60000);
 
-	test("get_available_commands carries the terminal's icon name on every command", async () => {
+	test("get_available_commands and the startup available_commands_update carry the terminal's icon names", async () => {
+		/** Each command's `icon` by name, read from a `commands` array the server sent. */
+		const iconsByName = (commands: unknown): Map<string, unknown> => {
+			if (!Array.isArray(commands)) throw new Error(`commands is not an array: ${JSON.stringify(commands)}`);
+			const icons = new Map<string, unknown>();
+			for (const command of commands) {
+				if (!isRecord(command) || typeof command.name !== "string") {
+					throw new Error(`not a command: ${JSON.stringify(command)}`);
+				}
+				icons.set(command.name, command.icon);
+			}
+			return icons;
+		};
+
 		const response = await request({ type: "get_available_commands", id: "cmd-icons" });
-		const { commands } = response.data as { commands: Array<{ name: string; icon?: unknown }> };
-		expect(commands.find(command => command.name === "rename")?.icon).toBe("pencil");
+		expect(response.success).toBe(true);
+		if (!isRecord(response.data)) throw new Error(`get_available_commands sent no data: ${JSON.stringify(response)}`);
+		const queried = iconsByName(response.data.commands);
+		expect(queried.get("rename")).toBe("pencil");
 		// A builtin with no icon of its own gets the terminal's generic `action`: none is left without one.
-		expect(commands.filter(command => typeof command.icon !== "string").map(command => command.name)).toEqual([]);
+		expect(queried.get("dirs")).toBe("action");
+		expect([...queried].filter(([, icon]) => typeof icon !== "string").map(([name]) => name)).toEqual([]);
+
+		// The catalog pushed at startup names the same icons as the one just queried.
+		const startup = server.pushed.find(frame => frame.type === "available_commands_update");
+		if (!startup) throw new Error("the server pushed no available_commands_update frame");
+		const pushed = iconsByName(startup.commands);
+		expect(pushed.size).toBeGreaterThan(0);
+		expect([...pushed].filter(([name, icon]) => icon !== queried.get(name)).map(([name]) => name)).toEqual([]);
 	}, 60000);
 
 	test("ordinary failures preserve ids; malformed JSON stays uncorrelated", async () => {
