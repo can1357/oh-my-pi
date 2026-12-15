@@ -125,7 +125,14 @@ interface RecordedRequest {
 }
 
 /** Runs `AGENT_ID` to a finished keep-alive state with `registersAtFirstTurn` loaded, then parks it. */
-async function spawnAndPark(options: { agentTools?: string[]; factory?: ExtensionFactory; wakeTool?: string } = {}) {
+async function spawnAndPark(
+	options: {
+		agentTools?: string[];
+		factory?: ExtensionFactory;
+		wakeTool?: string;
+		settingsOverrides?: Record<string, unknown>;
+	} = {},
+) {
 	turnStartReasons.length = 0;
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
@@ -156,6 +163,7 @@ async function spawnAndPark(options: { agentTools?: string[]; factory?: Extensio
 	const settings = quietWorkerSettings({
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
+		...options.settingsOverrides,
 	});
 	const preparedExtensions = [
 		{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: options.factory ?? registersAtFirstTurn, error: null },
@@ -346,6 +354,25 @@ it("cold-revives a named before_agent_start tool without widening the unnamed on
 
 		expect(wake.tools).toContain("late_x");
 		expect(wake.tools).not.toContain("demo_x");
+	} finally {
+		await revived?.dispose();
+		run.close();
+	}
+}, 30_000);
+
+it("does not re-expose the parent-owned todo on cold revival when the grant named it", async () => {
+	// todo.enabled so the tool exists at spawn: the grant names it, the spawn strips it as
+	// parent-owned, and the persisted named grant must not carry it back in on cold revival.
+	const run = await spawnAndPark({
+		agentTools: ["read", "todo"],
+		factory: namedSessionStartTools,
+		settingsOverrides: { "todo.enabled": true },
+	});
+	let revived: AgentSession | undefined;
+	try {
+		expect(run.parked.tools).not.toContain("todo");
+		revived = await run.coldRevive();
+		expect(revived.getEnabledToolNames()).not.toContain("todo");
 	} finally {
 		await revived?.dispose();
 		run.close();

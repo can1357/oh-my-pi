@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { cfgSpeechgenEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -83,7 +83,7 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 	let modelRegistry!: ModelRegistry;
 	let authDir: string;
 
-	let originalAgentDir: string;
+	let restoreDirs: () => void;
 	let isolatedHome: string;
 
 	beforeAll(async () => {
@@ -94,7 +94,9 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 		// point both at an empty home so only the per-test `.mcp.json` fixture is discovered.
 		isolatedHome = path.join(os.tmpdir(), `pi-tools-list-ext-home-${Snowflake.next()}`);
 		fs.mkdirSync(path.join(isolatedHome, ".omp", "agent"), { recursive: true });
-		originalAgentDir = getAgentDir();
+		// Full snapshot: setAgentDir drops the active profile and PI_CODING_AGENT_DIR, so a plain
+		// setAgentDir(original) restore would leave getActiveProfile() undefined and wrong env behind.
+		restoreDirs = __saveDirsForTests();
 		setAgentDir(path.join(isolatedHome, ".omp", "agent"));
 		vi.spyOn(os, "homedir").mockReturnValue(isolatedHome);
 	});
@@ -108,7 +110,7 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 	afterAll(() => {
 		modelRegistry.authStorage.close();
 		closeModelCache();
-		setAgentDir(originalAgentDir);
+		restoreDirs();
 		removeSyncWithRetries(authDir);
 		removeSyncWithRetries(isolatedHome);
 	});

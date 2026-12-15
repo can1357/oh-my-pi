@@ -329,13 +329,14 @@ describe("collectSubSessions", () => {
 		]);
 	});
 
-	test("validates archived headers and keeps corruption diagnostics through the central parser", async () => {
+	test("reports corrupt archived transcripts but not the change journal", async () => {
 		await writeSubs({
 			"Partial.jsonl.gz": `${sessionJsonl("partial", ["p1"])}{bad\n`,
 			"NoHeader.jsonl.gz": '{"type":"message","id":"orphan"}\n',
 			"Empty.jsonl.gz": "",
 			"Current.jsonl": sessionJsonl("current", ["c1"]),
 			"Current.jsonl.gz": sessionJsonl("old", ["old1"]),
+			"changes.jsonl": '{"type":"change","agent":"Main","tool":"write"}\n',
 		});
 		const unreadable: string[] = [];
 
