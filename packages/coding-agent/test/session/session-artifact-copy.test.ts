@@ -580,6 +580,28 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
+	it("keeps a destination that appears during a failed exclusive copy", async () => {
+		using dir = TempDir.createSync("omp-raced-copy-");
+		const destination = dir.join("dest", "result.log");
+		await Bun.write(dir.join("source", "result.log"), "source");
+		const link = spyOn(fs, "linkSync").mockImplementation(() => {
+			throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+		});
+		const copy = fs.copyFileSync.bind(fs);
+		const copying = spyOn(fs, "copyFileSync").mockImplementation((from, to, flags) => {
+			if (String(to) !== destination) return copy(from, to, flags);
+			fs.writeFileSync(destination, "peer", { flag: "wx" });
+			throw Object.assign(new Error("copy failed"), { code: "EIO" });
+		});
+		try {
+			await copySessionArtifacts(dir.join("source.jsonl"), dir.join("dest.jsonl"));
+			expect(await Bun.file(destination).text()).toBe("peer");
+		} finally {
+			copying.mockRestore();
+			link.mockRestore();
+		}
+	});
+
 	it("copies artifacts when hard links are unsupported", async () => {
 		using dir = TempDir.createSync("omp-artifacts-nolink-");
 		const source = dir.join("source.jsonl");

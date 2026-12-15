@@ -236,14 +236,10 @@ function publishStagedFileSync(from: string, to: string): void {
 		fs.linkSync(from, to);
 	} catch (linkError) {
 		if (isFsError(linkError) && linkError.code === "EEXIST") return;
-		// Filesystems without hard links (exFAT, some SMB mounts) fail the link
-		// itself; fall back to an exclusive copy like moveEntryWithoutReplacing,
-		// removing any partial destination on failure.
 		try {
 			fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
 		} catch (copyError) {
 			if (isFsError(copyError) && copyError.code === "EEXIST") return;
-			fs.rmSync(to, { force: true });
 			throw copyError;
 		}
 	}
