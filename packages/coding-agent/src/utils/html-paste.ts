@@ -172,8 +172,7 @@ function startsLine(node: TurndownNode): boolean {
 }
 
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
-function verbatim(node: TurndownNode, images: ImageContent[]): string {
-	let out = "";
+function verbatim(node: TurndownNode, images: ImageContent[], out = ""): string {
 	for (const child of Array.from(node.childNodes)) {
 		if (child.nodeType === 3) {
 			out += child.textContent ?? "";
@@ -191,7 +190,8 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 			if (out && !out.endsWith("\n")) out += "\n";
 			out += `${line}\n`;
 		} else {
-			out += verbatim(child, images);
+			// Inline wrappers share the current line with their children, including any nested blocks.
+			out = verbatim(child, images, out);
 		}
 	}
 	return out;

@@ -25,6 +25,12 @@ describe("htmlToPaste", () => {
 			["Done  UI-01 from develop.\nNext line\nLast line"],
 		],
 		[
+			"preformatted HTML with block breaks inside inline wrappers",
+			'<div style="white-space:pre">first<div style="display:inline"><div>second</div></div>last<br>' +
+				'<div style="display:inline"><div>after break</div></div>end</div>',
+			["first\nsecond\nlast\nafter break\nend"],
+		],
+		[
 			"mixed HTML with an inline preformatted run and a real preformatted block",
 			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div> next; ' +
 				'<div style="display:inline;white-space:pre">UI-02</div>-beta.</section>' +
