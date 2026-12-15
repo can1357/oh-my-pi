@@ -2060,12 +2060,23 @@ export class RelayBridge {
 				this.#reply(conn, msg, { success: true });
 				return;
 			}
+			case "OMP.activateLoadedTab":
 			case "Target.activateTarget": {
+				const loadedOnly = msg.method === "OMP.activateLoadedTab";
 				const parsed = typeof msg.params?.targetId === "string" ? parseTargetId(msg.params.targetId) : null;
 				const activatedTab = parsed ? this.#tabs.get(parsed.key) : undefined;
-				if (parsed && activatedTab) {
-					await this.#rpc({ op: "activateTab", tabId: activatedTab.tabId }, this.#instanceFor(activatedTab));
-				} else if (near) {
+				if (activatedTab) {
+					const op = loadedOnly ? "activateLoadedTab" : "activateTab";
+					const result = await this.#rpc({ op, tabId: activatedTab.tabId }, this.#instanceFor(activatedTab));
+					if (loadedOnly && (!isRecord(result) || result.activated !== true)) {
+						this.#replyError(
+							conn,
+							msg,
+							"The Chrome Relay extension does not support safe tab activation; update it and retry",
+						);
+						return;
+					}
+				} else if (loadedOnly || near) {
 					// Raw, a page session's activate failed; don't turn an unknown id into success there.
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
 					return;

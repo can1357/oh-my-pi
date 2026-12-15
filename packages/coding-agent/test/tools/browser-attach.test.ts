@@ -1302,7 +1302,7 @@ describe("pickElectronTargetId relay path", () => {
 				await expect(result).resolves.toBe(selected.id);
 			}
 			expect(send.mock.calls.map(([method, params]) => [method, params])).toEqual(
-				!active && stalled ? [["Target.activateTarget", { targetId: selected.id }]] : [],
+				!active && stalled ? [["OMP.activateLoadedTab", { targetId: selected.id }]] : [],
 			);
 		},
 	);

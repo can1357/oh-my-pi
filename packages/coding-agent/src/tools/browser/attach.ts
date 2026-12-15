@@ -817,7 +817,7 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 				if (canActivate) {
 					await abortable(options.signal, () =>
 						browserConnection(browser).send(
-							"Target.activateTarget",
+							"OMP.activateLoadedTab",
 							{ targetId: selected.id },
 							{ timeout: RELAY_JSON_TIMEOUT_MS },
 						),
