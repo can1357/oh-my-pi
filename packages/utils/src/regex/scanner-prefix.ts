@@ -278,33 +278,89 @@ export function scanPrefix(root: RegexNode, classes: CharClasses, flags: Flags):
 	return prefix;
 }
 
-/** Rejects a search only when a mandatory consuming fragment is absent. */
-export type RequiredProbe = (text: string, from: number) => boolean;
+/** Lower bound on the match start, or -1 if a mandatory consuming fragment is absent. */
+export type RequiredProbe = (text: string, from: number) => number;
+
+const MIN_RUN_PROBE_SEARCH = 128;
+
+function escapeAscii(unit: number): string {
+	return `\\x${unit.toString(16).padStart(2, "0")}`;
+}
 
 /**
- * A required fragment can rule out a long miss without scanning the automata.
- * Restrict this extra search to loops that cannot use a scanner or to wide
- * alphabets, where each DFA step pays for the larger transition table.
+ * Find a mandatory repeated narrow ASCII class with a bounded native search.
+ * Even a class like `[a-fA-F0-9]` may be common one unit at a time; a run of
+ * them is not. Use actual alphabet membership, including any case folding.
  */
+function compileRequiredRunProbe(items: readonly RegexNode[], classes: CharClasses): RequiredProbe | undefined {
+	const { alphabet, sets } = classes;
+	let best: { members: Uint8Array; width: number; leading: boolean } | undefined;
+	let bestScore = 0;
+	let leading = true;
+	for (const item of items) {
+		if (item.type === "assert" || item.type === "look") continue;
+		if (item.type === "repeat" && item.min >= 2 && item.body.type === "unit") {
+			const members = sets[classes.setOf(item.body)]!;
+			let count = 0;
+			for (let id = 0; id < members.length; id++) {
+				if (!members[id]) continue;
+				const ranges = alphabet.runs[id]!;
+				if (ranges[ranges.length - 1]! >= 128) {
+					count = Infinity;
+					break;
+				}
+				for (let i = 0; i < ranges.length; i += 2) count += ranges[i + 1]! - ranges[i]! + 1;
+			}
+			if (count > 0 && count <= 32) {
+				const width = Math.min(item.min, MAX_WIDTH);
+				// Favor longer runs of smaller classes.
+				const score = width * Math.log2(128 / count);
+				if (score > bestScore) {
+					best = { members, width, leading };
+					bestScore = score;
+				}
+			}
+		}
+		leading = false;
+	}
+	if (!best) return undefined;
+
+	const { members, width, leading: atStart } = best;
+	let source = "";
+	for (let unit = 0; unit < 128; unit++) {
+		if (!members[alphabet.classOf(unit)]) continue;
+		const start = unit;
+		while (unit < 127 && members[alphabet.classOf(unit + 1)]) unit++;
+		source += unit === start ? escapeAscii(unit) : `${escapeAscii(start)}-${escapeAscii(unit)}`;
+	}
+	// A single class with a small fixed repeat is bounded work at every position.
+	const probe = new RegExp(`[${source}]{${width}}`, "g");
+	return (text, from) => {
+		if (text.length - from < MIN_RUN_PROBE_SEARCH) return from;
+		probe.lastIndex = from;
+		if (!probe.test(text)) return -1;
+		// If another atom may consume before the run, the match could start earlier.
+		return atStart ? probe.lastIndex - width : from;
+	};
+}
+
+/** Rule out long misses or rule out starts before a required leading run. */
 export function compileRequiredProbe(root: RegexNode, classes: CharClasses): RequiredProbe | undefined {
 	const wide = classes.alphabet.size > 128;
-	if (!wide && root.type !== "seq" && root.type !== "group") return undefined;
 	const items: RegexNode[] = [];
 	flatten(root, items);
-	if (!wide && !items.some(item => item.type === "repeat" && item.max === Infinity && item.body.type !== "unit")) {
-		return undefined;
+	if (wide || items.some(item => item.type === "repeat" && item.max === Infinity && item.body.type !== "unit")) {
+		let literal = "";
+		let longest = "";
+		for (const item of items) {
+			const unit = item.type === "unit" ? singleton(item, classes) : undefined;
+			literal = unit === undefined ? "" : literal + unit;
+			if (literal.length > longest.length) longest = literal;
+			if (longest.length === MAX_WIDTH) break;
+		}
+		if (longest.length > 1) return (text, from) => (text.indexOf(longest, from) < 0 ? -1 : from);
 	}
-
-	let literal = "";
-	let longest = "";
-	for (const item of items) {
-		const unit = item.type === "unit" ? singleton(item, classes) : undefined;
-		literal = unit === undefined ? "" : literal + unit;
-		if (literal.length > longest.length) longest = literal;
-		if (longest.length === MAX_WIDTH) break;
-	}
-	if (longest.length > 1) return (text, from) => text.indexOf(longest, from) >= 0;
-	if (!wide) return undefined;
+	if (!wide) return compileRequiredRunProbe(items, classes);
 
 	// A small ASCII interval is a cheap native scan, even with thousands of
 	// unrelated classes. The containing interval need not be exact.
@@ -330,13 +386,12 @@ export function compileRequiredProbe(root: RegexNode, classes: CharClasses): Req
 	}
 	if (bestLow === bestHigh) {
 		const char = String.fromCharCode(bestLow);
-		return (text, from) => text.indexOf(char, from) >= 0;
+		return (text, from) => (text.indexOf(char, from) < 0 ? -1 : from);
 	}
-	if (bestHigh - bestLow >= 16) return undefined;
-	const escape = (unit: number) => `\\x${unit.toString(16).padStart(2, "0")}`;
-	const probe = new RegExp(`[${escape(bestLow)}-${escape(bestHigh)}]`, "g");
+	if (bestHigh - bestLow >= 16) return compileRequiredRunProbe(items, classes);
+	const probe = new RegExp(`[${escapeAscii(bestLow)}-${escapeAscii(bestHigh)}]`, "g");
 	return (text, from) => {
 		probe.lastIndex = from;
-		return probe.test(text);
+		return probe.test(text) ? from : -1;
 	};
 }

@@ -64,9 +64,12 @@ const NOTE_ACTIONS: ReadonlySet<string> = new Set<BtwNoteAction>([
 	"btw-focus",
 	"btw-blur",
 	"btw-expand",
+	"btw-reply",
 	"btw-fold",
 	"btw-copy",
+	"btw-copy-conversation",
 	"btw-inject",
+	"btw-steer",
 	"btw-branch",
 	"btw-stop",
 	"btw-history",
@@ -121,6 +124,10 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						<text role="omp.btw.note.tag" spans={[{ s: "accent", t: "btw" }]} />
 						<md role="omp.btw.note.question" text={topic} />
 						<row role="omp.btw.note.tools" align="center" gap="xs">
+							{!active &&
+								latest.status !== "running" &&
+								tool("reply", "corner-down-right", "Follow up in this note")}
+							{props.host.canSteer(record) && tool("steer", "send", "Steer with this")}
 							{getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer")}
 							{tool("fold", "x", "Fold to one line")}
 						</row>
