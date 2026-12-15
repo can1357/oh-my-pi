@@ -857,12 +857,8 @@ export class TermBackend {
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
 		const written = this.#driver.present(plan);
-		// Remember only what was accepted on the normal screen, even for a viewport-only frame.
-		if (
-			!plan.fullscreen &&
-			(!plan.history || written === plan.history.id) &&
-			this.#driver.inlineFrameAccepted?.() !== false
-		)
+		// Remember only what was accepted for output, even for a viewport-only frame.
+		if ((!plan.history || written === plan.history.id) && this.#driver.inlineFrameAccepted?.() !== false)
 			this.#pin = this.#nextPin;
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {

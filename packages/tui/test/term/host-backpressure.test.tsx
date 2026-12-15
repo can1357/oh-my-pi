@@ -7,7 +7,7 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { KittyTerminal } from "kitty-vt-wasm";
 
-it("does not pin the dock to a full-screen live frame the terminal never drew", async () => {
+it("does not pin the dock to a full-height inline frame held for backpressure", async () => {
 	const vt = KittyTerminal.createSync({ columns: 40, rows: 6, scrollback: 100 });
 	const tool = signal(["working"]);
 	const surface = createSurface(() => ({ main: <rows lines={tool} />, dock: <rows lines={["dock"]} /> }));

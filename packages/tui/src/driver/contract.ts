@@ -130,7 +130,7 @@ export interface TerminalDriver {
 	stop(): Promise<void>;
 	/** Show a frame; returns the history id it wrote, if any (the acknowledgement). */
 	present(frame: FramePlan): number | undefined;
-	/** After presenting an inline frame, false when its viewport was deferred or borrowed for resize. */
+	/** After presenting an inline frame, false when it was held back for terminal backpressure. */
 	inlineFrameAccepted?(): boolean;
 	/** Screen row mapped into the displayed viewport; null outside it or when its anchor is unknown. Omitted by screen-origin drivers. */
 	viewportRow?(screenRow: number): number | null;
