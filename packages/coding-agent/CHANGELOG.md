@@ -43,6 +43,9 @@
 
 ### Added
 
+- Set `statusLine.segmentOptions.path.collapseDirs` to `true` to collapse every directory component in the `path` segment to its first character, fish-style (`~/p/s/torchtitan`). The leaf, the leading `~`, drive letters, and UNC server and share keep their spelling ([#22577](https://github.com/can1357/oh-my-pi/pull/22577) by [@saforem2](https://github.com/saforem2)).
+- Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
+- Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Use `/modelpreset clear` or choose “no preset” in the picker to return to the configured role models and start new sessions without a preset ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Replies now support callouts, collapsible details, tabs, columns, card grids, timelines, stat tiles, and trees. Inference markers stand out, file-and-line references are clickable, and diff blocks highlight changes line by line.
 - `/precise` now follows up on suspected anomalies with measurements or diagnosis, checking whether a proposed action would affect running sessions, services, user data, or version history before proceeding.
