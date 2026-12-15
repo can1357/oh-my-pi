@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
-- Fixed an inline anchored (SIXEL) image leaving stale pixels after shifting up a row: every destination row is now erased and redrawn, like the alternate-screen path ([#22800](https://github.com/can1357/oh-my-pi/issues/22800) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed an inline anchored (SIXEL) image leaving stale pixels after shifting up a row: every destination row is now erased and redrawn, like the alternate-screen path ([#22800](https://github.com/can1357/oh-my-pi/issues/22800), [#22922](https://github.com/can1357/oh-my-pi/pull/22922) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.6.1] - 2026-12-14
 
