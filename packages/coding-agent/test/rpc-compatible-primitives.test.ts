@@ -360,6 +360,14 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		expect(await request({ type: "get_commands", id: "cmds-b" })).toMatchObject(failed("cmds-b", "get_commands"));
 	}, 60000);
 
+	test("get_available_commands carries the terminal's icon name on every command", async () => {
+		const response = await request({ type: "get_available_commands", id: "cmd-icons" });
+		const { commands } = response.data as { commands: Array<{ name: string; icon?: unknown }> };
+		expect(commands.find(command => command.name === "rename")?.icon).toBe("pencil");
+		// A builtin with no icon of its own gets the terminal's generic `action`: none is left without one.
+		expect(commands.filter(command => typeof command.icon !== "string").map(command => command.name)).toEqual([]);
+	}, 60000);
+
 	test("ordinary failures preserve ids; malformed JSON stays uncorrelated", async () => {
 		for (const frame of [
 			{ type: "definitely_not_a_command", id: "unknown-1" },
