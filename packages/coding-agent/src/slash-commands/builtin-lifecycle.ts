@@ -36,7 +36,7 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { resolveToCwd } from "../tools/path-utils";
-import { commandConsumed, usage } from "./helpers/parse";
+import { commandConsumed, parseTerminalPlacement, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import { DEBUG_TOOLS } from "../debug/menu";
@@ -526,9 +526,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		subcommandOptional: true,
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
-			const args = command.args.trim().toLowerCase();
+			const args = command.args.trim();
 			if (!args) return ctx.handleNewCommand();
-			const placement = args === "pane" ? "pane" : args === "window" || args === "tab" ? "window" : undefined;
+			const placement = parseTerminalPlacement(args);
 			if (placement) await ctx.handleNewTerminalCommand(placement);
 			else ctx.showWarning("Usage: /new [pane|window|tab]");
 		}),
