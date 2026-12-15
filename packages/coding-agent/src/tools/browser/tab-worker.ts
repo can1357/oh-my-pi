@@ -233,7 +233,7 @@ import {
 	wheel,
 	withLiveElement,
 } from "./interactions";
-import { capturePageElementGeometry, type PageElementGeometry } from "./element-geometry";
+import { batchBoundingBoxes, batchCheckInViewport } from "./element-geometry";
 import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
@@ -1872,18 +1872,20 @@ function waitForQuietDom(quietMs: number, timeoutMs: number): Promise<boolean> {
 	return promise;
 }
 
-function collectObservationEntries(
-	core: WorkerCore,
+interface ObservationCandidate {
+	readonly observed: ObservedElement;
+	readonly node: SerializedAXNode;
+	readonly underMenu: boolean;
+}
+
+function collectObservationCandidates(
 	frame: Frame,
 	node: SerializedAXNode,
-	entries: ObservationEntry[],
+	candidates: ObservationCandidate[],
 	options: {
-		geometry?: PageElementGeometry;
 		includeAll: boolean;
 		compact: boolean;
 		interactiveAncestors: Set<SerializedAXNode>;
-		/** Ids of entries listed inside a `menu` or `menubar`. */
-		inMenu: Set<number>;
 	},
 	underMenu = false,
 ): void {
@@ -1896,40 +1898,40 @@ function collectObservationEntries(
 		(options.includeAll || isInteractiveNode(node)) &&
 		!(options.compact && emptyStructural)
 	) {
-		const inViewport = options.geometry
-			? options.geometry.lookup(frame, node.backendNodeId)?.inViewport === true
-			: true;
-		if (inViewport) {
-			const observed: ObservedElement = { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId };
-			const id = core.observeElement(observed);
-			const states: string[] = [];
-			if (node.disabled) states.push("disabled");
-			if (node.checked !== undefined) states.push(`checked=${String(node.checked)}`);
-			if (node.pressed !== undefined) states.push(`pressed=${String(node.pressed)}`);
-			if (node.selected !== undefined) states.push(`selected=${String(node.selected)}`);
-			if (node.expanded !== undefined) states.push(`expanded=${String(node.expanded)}`);
-			if (node.required) states.push("required");
-			if (node.readonly) states.push("readonly");
-			if (node.multiselectable) states.push("multiselectable");
-			if (node.multiline) states.push("multiline");
-			if (node.modal) states.push("modal");
-			if (underMenu) options.inMenu.add(id);
-			if (node.focused) states.push("focused");
-			entries.push({
-				id,
-				role: node.role,
-				name: node.name,
-				value: node.value,
-				description: node.description,
-				keyshortcuts: node.keyshortcuts,
-				states,
-			});
-		}
+		candidates.push({
+			observed: { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId },
+			node,
+			underMenu,
+		});
 	}
 	const childrenUnderMenu = underMenu || node.role === "menu" || node.role === "menubar";
 	for (const child of node.children ?? []) {
-		collectObservationEntries(core, frame, child, entries, options, childrenUnderMenu);
+		collectObservationCandidates(frame, child, candidates, options, childrenUnderMenu);
 	}
+}
+
+function buildObservationEntry(id: number, node: SerializedAXNode): ObservationEntry {
+	const states: string[] = [];
+	if (node.disabled) states.push("disabled");
+	if (node.checked !== undefined) states.push(`checked=${String(node.checked)}`);
+	if (node.pressed !== undefined) states.push(`pressed=${String(node.pressed)}`);
+	if (node.selected !== undefined) states.push(`selected=${String(node.selected)}`);
+	if (node.expanded !== undefined) states.push(`expanded=${String(node.expanded)}`);
+	if (node.required) states.push("required");
+	if (node.readonly) states.push("readonly");
+	if (node.multiselectable) states.push("multiselectable");
+	if (node.multiline) states.push("multiline");
+	if (node.modal) states.push("modal");
+	if (node.focused) states.push("focused");
+	return {
+		id,
+		role: node.role,
+		name: node.name,
+		value: node.value,
+		description: node.description,
+		keyshortcuts: node.keyshortcuts,
+		states,
+	};
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
@@ -4103,22 +4105,27 @@ export class WorkerCore {
 		const interactiveAncestors = new Set<SerializedAXNode>();
 		const inMenu = new Set<number>();
 		const trees: FrameSnapshot[] = [{ frame: page.mainFrame(), snapshot }, ...frameSnapshots];
-		const geometry = viewportOnly
-			? await capturePageElementGeometry(
-					page,
-					trees.map(tree => tree.frame),
+		const candidates: ObservationCandidate[] = [];
+		for (const tree of trees) {
+			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
+			collectObservationCandidates(tree.frame, tree.snapshot, candidates, {
+				includeAll,
+				compact: options.compact ?? false,
+				interactiveAncestors,
+			});
+		}
+		const visibility = viewportOnly
+			? await batchCheckInViewport(
+					candidates.map(candidate => candidate.observed),
 					options.signal,
 				)
 			: undefined;
-		for (const tree of trees) {
-			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
-			collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
-				includeAll,
-				geometry,
-				compact: options.compact ?? false,
-				interactiveAncestors,
-				inMenu,
-			});
+		for (let i = 0; i < candidates.length; i++) {
+			if (visibility && !visibility[i]) continue;
+			const candidate = candidates[i]!;
+			const id = this.observeElement(candidate.observed);
+			if (candidate.underMenu) inMenu.add(id);
+			entries.push(buildObservationEntry(id, candidate.node));
 		}
 		await this.#addObservationPaths(entries, inMenu, options.signal);
 		const scroll = (await untilAborted(options.signal, () =>
@@ -4202,17 +4209,19 @@ export class WorkerCore {
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
 		if (opts.annotate) {
 			const observation = await this.#collectObservation({ signal });
-			const observedFrames = new Set<Frame>();
+			const targets: Array<{ entry: ObservationEntry; observed: ObservedElement }> = [];
 			for (const entry of observation.elements) {
 				const observed = this.#observedElements.get(entry.id);
-				if (observed) observedFrames.add(observed.frame);
+				if (observed) targets.push({ entry, observed });
 			}
-			const geometry = await capturePageElementGeometry(page, [...observedFrames], signal);
-			for (const entry of observation.elements) {
-				const observed = this.#observedElements.get(entry.id);
-				if (!observed) continue;
-				const box = geometry.lookup(observed.frame, observed.backendNodeId);
+			const boxes = await batchBoundingBoxes(
+				targets.map(target => target.observed),
+				signal,
+			);
+			for (let i = 0; i < targets.length; i++) {
+				const box = boxes[i];
 				if (!box || box.width <= 0 || box.height <= 0) continue;
+				const { entry } = targets[i]!;
 				annotationTargets.push({
 					id: entry.id,
 					role: entry.role,

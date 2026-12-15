@@ -1,11 +1,12 @@
+import * as fs from "node:fs/promises";
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BrowserNetworkManager } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
-
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 const BUTTONS = 200;
@@ -41,6 +42,20 @@ const server = Bun.serve({
 				<div style="height:400px"></div>
 				<button id="if-off" style="width:90px;height:30px">${label}Offscreen</button>
 			</body></html>`,
+			"/scaled-child": `<!doctype html><html><body style="margin:0">
+				<div style="height:200px"></div>
+				<button style="width:120px;height:40px">ScaledIframeVisible</button>
+				<div style="height:210px"></div>
+				<button style="width:120px;height:40px">ScaledIframeOffscreen</button>
+			</body></html>`,
+			"/annotate-child": `<!doctype html><html><body style="margin:0;background:white">
+				<button style="position:absolute;left:40px;top:40px;width:160px;height:60px;background:white;border:1px solid #ccc">ScaledTarget</button>
+			</body></html>`,
+			"/annotate": `<!doctype html><html><body style="margin:0;background:white;width:800px;height:600px;overflow:hidden">
+				<button id="target" onclick="document.title='annotated-target'" style="position:absolute;left:100px;top:120px;width:140px;height:40px;background:white;border:1px solid #ccc">MainTarget</button>
+				<iframe src="/annotate-child" style="position:absolute;left:360px;top:120px;width:300px;height:200px;border:0;transform:scale(0.5);transform-origin:top left"></iframe>
+				<div style="position:absolute;left:0;top:360px">${buttons(120, "filler")}</div>
+			</body></html>`,
 			"/geometry": `<!doctype html><html><body style="margin:0;height:2000px">
 				<button id="top-off" style="width:100px;height:40px">TopOffscreen</button>
 				<button id="hidden" style="display:none;width:100px;height:40px">DisplayNone</button>
@@ -54,9 +69,14 @@ const server = Bun.serve({
 				<div style="width:200px;height:60px;overflow:hidden">
 					<button id="fixed-escape" style="position:fixed;top:65px;left:25px;width:110px;height:35px">FixedEscapesClip</button>
 				</div>
+				<div style="position:fixed;left:220px;top:15px;width:400px;height:50px;clip-path:inset(0 90% 0 0)">
+					<button style="position:absolute;left:5px;top:5px;width:30px;height:30px">ClipPathVisible</button>
+					<button style="position:absolute;left:200px;top:5px;width:100px;height:30px">ClipPathHidden</button>
+				</div>
 				<div id="shadow-host"></div>
 				<iframe src="/iframe-child?label=SameOrigin" style="margin-left:40px;border:10px solid #000;padding:5px;width:200px;height:100px"></iframe>
 				<iframe src="http://localhost:${port}/iframe-child?label=Oopif" style="margin-left:40px;border:6px solid #333;width:200px;height:100px"></iframe>
+				<iframe src="/scaled-child" style="position:absolute;left:40px;top:570px;width:300px;height:300px;border:0;transform:scale(0.5);transform-origin:top left"></iframe>
 				<div style="height:1200px"></div>
 				<button id="bottom-off" style="width:100px;height:40px">BottomOffscreen</button>
 				<script>
@@ -67,7 +87,13 @@ const server = Bun.serve({
 		};
 		const body = pages[pathname];
 		if (body === undefined) return new Response("not found", { status: 404 });
-		if (pathname === "/geometry" || pathname === "/iframe-child") {
+		if (
+			pathname === "/geometry" ||
+			pathname === "/iframe-child" ||
+			pathname === "/scaled-child" ||
+			pathname === "/annotate" ||
+			pathname === "/annotate-child"
+		) {
 			return new Response(body, { headers: { "content-type": "text/html" } });
 		}
 		const restored = `<script>addEventListener("pageshow", e => { if (e.persisted) document.title = "restored"; })</script>`;
@@ -200,27 +226,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 		expect(result).toEqual({ role: "RootWebArea", nodeType: 9, title: "clicked 7" });
 	}, 45_000);
 
-	it("filters viewportOnly via batch DOMSnapshot without resolving nodes across scroll, overflow clips, Shadow DOM, and iframes", async () => {
+	it("batches viewportOnly via Chromium IntersectionObserver across scroll, clip-path, transformed iframes, Shadow DOM, and OOPIFs", async () => {
 		const result = (await runOnPage(
 			`http://127.0.0.1:${server.port}/geometry`,
 			`
 					await page.setViewport({ width: 800, height: 600 });
 					await page.evaluate(() => window.scrollTo(0, 120));
-					// Warm up Puppeteer's lazy frame-world acquisition before counting element resolutions.
-					for (const frame of page.mainFrame().childFrames()) {
-						await frame.evaluate(() => 0);
-					}
 					const mainClient = page.mainFrame().client;
 					const oopifFrame = page.mainFrame().childFrames().find(f => f.url().includes("localhost"));
 					const clients = [mainClient, ...(oopifFrame && oopifFrame.client !== mainClient ? [oopifFrame.client] : [])];
 					const originals = clients.map(c => c.send);
-					let resolved = 0;
-					let snapshots = 0;
+					let callFunctionOn = 0;
 					for (let i = 0; i < clients.length; i++) {
 						const orig = originals[i];
 						clients[i].send = function (method, ...args) {
-							if (method === "DOM.resolveNode") resolved++;
-							if (method === "DOMSnapshot.captureSnapshot") snapshots++;
+							if (method === "Runtime.callFunctionOn") callFunctionOn++;
 							return orig.call(this, method, ...args);
 						};
 					}
@@ -232,13 +252,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 					}
 					const names = observation.elements.map(e => e.name);
 					const oopifBtn = observation.elements.find(e => e.name === "OopifVisible");
-					// Verify lazy click resolution still works on the cross-origin OOPIF button.
 					await (await tab.id(oopifBtn.id)).click();
 					const oopifTitle = oopifFrame ? await oopifFrame.title() : null;
 					const rootObs = await tab.observe({ includeAll: true, viewportOnly: true });
 					return {
-						resolved,
-						snapshots,
+						callFunctionOn,
 						names,
 						oopifPresent: Boolean(oopifFrame),
 						oopifTitle,
@@ -246,62 +264,130 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 					};
 				`,
 		)) as {
-			resolved: number;
-			snapshots: number;
+			callFunctionOn: number;
 			names: string[];
 			oopifPresent: boolean;
 			oopifTitle: string | null;
 			rootRole: string | undefined;
 		};
 		expect(result.oopifPresent).toBe(true);
-		expect(result.resolved).toBe(0);
-		expect(result.snapshots).toBe(2);
+		// Batched per frame (4 frames), not one call per element.
+		expect(result.callFunctionOn).toBeLessThanOrEqual(12);
 		expect(result.names).toContain("FixedVisible");
 		expect(result.names).toContain("StickyVisible");
 		expect(result.names).toContain("FixedEscapesClip");
+		expect(result.names).toContain("ClipPathVisible");
 		expect(result.names).toContain("ShadowVisible");
 		expect(result.names).toContain("SameOriginVisible");
 		expect(result.names).toContain("OopifVisible");
+		expect(result.names).toContain("ScaledIframeVisible");
 		expect(result.names).not.toContain("TopOffscreen");
 		expect(result.names).not.toContain("DisplayNone");
 		expect(result.names).not.toContain("OverflowClipped");
+		expect(result.names).not.toContain("ClipPathHidden");
 		expect(result.names).not.toContain("SameOriginOffscreen");
 		expect(result.names).not.toContain("OopifOffscreen");
+		expect(result.names).not.toContain("ScaledIframeOffscreen");
 		expect(result.names).not.toContain("BottomOffscreen");
 		expect(result.oopifTitle).toBe("Oopif-clicked");
 		expect(result.rootRole).toBe("RootWebArea");
 	}, 45_000);
 
-	it("annotates screenshots via batch DOMSnapshot without per-element resolve or boundingBox CDP round-trips", async () => {
+	it("rejects stale batch geometry when a cross-renderer navigation commits between the AX snapshot and geometry pass", async () => {
 		const result = (await runOnPage(
-			PAGE,
+			`http://127.0.0.1:${server.port}/first`,
 			`
+					const secondUrl = "http://localhost:${server.port}/second";
+					const acc = page.mainFrame().accessibility;
+					const origSnap = acc.snapshot.bind(acc);
+					let navigated = false;
+					acc.snapshot = async function (...args) {
+						const snap = await origSnap(...args);
+						if (!navigated) {
+							navigated = true;
+							await page.goto(secondUrl, { waitUntil: "load" });
+						}
+						return snap;
+					};
+					let obsAfterNav;
+					try {
+						obsAfterNav = await tab.observe({ viewportOnly: true });
+					} finally {
+						acc.snapshot = origSnap;
+					}
+
+					// Repeat for screenshot({ annotate: true }): commit a new renderer between AX snapshot and box batch.
+					await page.goto("http://127.0.0.1:${server.port}/first", { waitUntil: "load" });
+					let navigatedForShot = false;
+					acc.snapshot = async function (...args) {
+						const snap = await origSnap(...args);
+						if (!navigatedForShot) {
+							navigatedForShot = true;
+							await page.goto(secondUrl, { waitUntil: "load" });
+						}
+						return snap;
+					};
+					let shotPath;
+					try {
+						shotPath = await tab.screenshot({ annotate: true, silent: true, format: "png" });
+					} finally {
+						acc.snapshot = origSnap;
+					}
+					return { obsCount: obsAfterNav.elements.length, shotPath };
+				`,
+		)) as { obsCount: number; shotPath: string };
+		expect(result.obsCount).toBe(0);
+		const image = await decodePng(new Uint8Array(await fs.readFile(result.shotPath)));
+		let magentaPixels = 0;
+		for (let i = 0; i < image.pixels.length; i += 4) {
+			if (image.pixels[i]! > 230 && image.pixels[i + 1]! < 70 && image.pixels[i + 2]! > 190) magentaPixels++;
+		}
+		expect(magentaPixels).toBe(0);
+	}, 45_000);
+
+	it("batches screenshot annotation in CSS pixels and draws outlines over both main-frame and scaled-iframe targets", async () => {
+		const result = (await runOnPage(
+			`http://127.0.0.1:${server.port}/annotate`,
+			`
+					await page.setViewport({ width: 800, height: 600 });
 					const client = page.mainFrame().client;
 					const orig = client.send;
-					let resolved = 0;
-					let boxCalls = 0;
-					let snapshots = 0;
+					let callFunctionOn = 0;
 					client.send = function (method, ...args) {
-						if (method === "DOM.resolveNode") resolved++;
-						if (method === "DOM.getBoxModel" || method === "DOM.getContentQuads") boxCalls++;
-						if (method === "DOMSnapshot.captureSnapshot") snapshots++;
+						if (method === "Runtime.callFunctionOn") callFunctionOn++;
 						return orig.call(this, method, ...args);
 					};
+					let shotPath;
 					try {
-						await tab.screenshot({ annotate: true, silent: true });
+						shotPath = await tab.screenshot({ annotate: true, silent: true, format: "png" });
 					} finally {
 						client.send = orig;
 					}
-					await (await tab.id(12)).click();
-					return { resolved, boxCalls, snapshots, title: await tab.title() };
+					await (await tab.id(1)).click();
+					return { callFunctionOn, shotPath, title: await tab.title() };
 				`,
-		)) as { resolved: number; boxCalls: number; snapshots: number; title: string };
-		expect(result).toEqual({
-			resolved: 0,
-			boxCalls: 0,
-			snapshots: 1,
-			title: "clicked 11",
-		});
+		)) as { callFunctionOn: number; shotPath: string; title: string };
+		// Batched across 122 controls (main + scaled iframe), not 122+ per-element boundingBox() calls.
+		expect(result.callFunctionOn).toBeLessThan(25);
+		expect(result.title).toBe("annotated-target");
+
+		const image = await decodePng(new Uint8Array(await fs.readFile(result.shotPath)));
+		const countMagenta = (x0: number, y0: number, x1: number, y1: number): number => {
+			let hits = 0;
+			for (let y = Math.max(0, y0); y <= Math.min(image.height - 1, y1); y++) {
+				for (let x = Math.max(0, x0); x <= Math.min(image.width - 1, x1); x++) {
+					const idx = (y * image.width + x) * 4;
+					if (image.pixels[idx]! > 230 && image.pixels[idx + 1]! < 70 && image.pixels[idx + 2]! > 190) hits++;
+				}
+			}
+			return hits;
+		};
+		// MainTarget sits at (100, 120) 140x40 -> top outline border runs along x=100..240, y=120..122.
+		expect(countMagenta(100, 119, 240, 123)).toBeGreaterThan(80);
+		// ScaledTarget sits at child (40, 40) 160x60 inside scale(0.5) iframe at (360, 120) -> main-frame (380, 140) 80x30.
+		expect(countMagenta(380, 139, 460, 143)).toBeGreaterThan(40);
+		// Confirm outline did NOT land at the unscaled child top-edge y=160..162 inside x=400..520 (outside scaled box bottom y=170).
+		expect(countMagenta(470, 159, 550, 163)).toBe(0);
 	}, 45_000);
 });
 
