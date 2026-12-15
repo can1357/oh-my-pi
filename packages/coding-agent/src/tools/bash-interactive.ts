@@ -12,7 +12,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
-import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
+import { CONSOLE_SHEET, PtyConsole, PtyConsoleBar, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
 
 export interface BashInteractiveResult extends OutputSummary {
@@ -47,6 +47,8 @@ const INPUT_WAIT_POLLS = 2;
 const PROMPT_QUIET_MS = 2000;
 /** Keys sent this recently mean the user is at the console: a new wait sends no notification. */
 const USER_PRESENT_MS = 10_000;
+/** The widget key of a minimized console's bar. */
+const CONSOLE_BAR = "omp.console";
 
 /**
  * Shows the run as blocked on the user (title `!`, OSC 7501 `blocked`) while the console's program waits on
@@ -93,7 +95,7 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 
 /** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
-	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom" | "setWidget">,
 	options: {
 		command: string;
 		application: string;
@@ -152,12 +154,40 @@ export async function runInteractiveBashPty(
 					return dispose;
 				});
 				const inputWatch = watchInputWait(options.command, settings, session, model);
+				let finished = false;
+				// Tern minimizes the sheet: the program runs on behind a bar above the composer, which
+				// shows it again (as a sheet of its own) or force-kills the program.
+				const native = nativeRendering();
+				let sheet: { close(): void } | undefined;
+				let minimized = false;
+				const consoleSheet = () =>
+					sheetView(native, CONSOLE_SHEET, PtyConsole({ model, onMinimize: native ? minimize : undefined }));
+				const minimize = (): void => {
+					if (finished || minimized) return;
+					minimized = true;
+					sheet?.close();
+					sheet = undefined;
+					ui.setWidget(CONSOLE_BAR, () => PtyConsoleBar({ model, onShow: show }));
+				};
+				const show = (): void => {
+					if (finished || !minimized) return;
+					minimized = false;
+					ui.setWidget(CONSOLE_BAR, undefined);
+					void ui.custom<void>(
+						(_host, _theme, _keybindings, close) => {
+							sheet = { close: () => close(undefined) };
+							return consoleSheet();
+						},
+						{ overlay: true },
+					);
+				};
 				teardown = () => {
 					inputWatch.stop();
 					stopFitting();
 					model.dispose();
+					if (minimized) ui.setWidget(CONSOLE_BAR, undefined);
+					sheet?.close();
 				};
-				let finished = false;
 				const finalize = ({ exitCode, cancelled, timedOut }: PtyRunResult): void => {
 					if (finished) return;
 					finished = true;
@@ -207,9 +237,14 @@ export async function runInteractiveBashPty(
 						sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
 						finalize({ exitCode: undefined, cancelled: false, timedOut: false });
 					});
-				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
+				return consoleSheet();
 			},
-			{ overlay: true },
+			{
+				overlay: true,
+				onHandle: handle => {
+					sheet = handle;
+				},
+			},
 		);
 	} finally {
 		teardown?.();

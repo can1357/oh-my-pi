@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { types } from "node:util";
 
 import type {
 	Application,
@@ -11,6 +12,7 @@ import type {
 	DesktopObservation as NativeObservation,
 	DesktopControlState,
 	HoldOptions as NativeHoldOptions,
+	AxFindResult,
 	AxNode,
 	AxQuery,
 	AxSelectTextOptions,
@@ -25,6 +27,10 @@ import type {
 	DesktopKeyboardReturn,
 	DesktopPoint,
 	DesktopScreenState,
+	DesktopSession,
+	DesktopGestureStep,
+	DesktopRawFrame,
+	DesktopFeatureCapabilities,
 	DesktopSessionOptions,
 	DesktopTypeResult,
 	DesktopWindow,
@@ -52,6 +58,7 @@ import {
 import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
 import { unknownOptionsMessage } from "./option-errors";
 import {
+	type ComputerConsent,
 	type ComputerEscapeScope,
 	type ComputerRunOk,
 	type ComputerScreenshot,
@@ -69,7 +76,7 @@ import {
 	screenStateNotice,
 	type ToolReply,
 } from "./protocol";
-import { describeWindowMiss, matchesWindowApp } from "./window-miss";
+import { describeWindowMiss, matchesRunningApp, matchesWindowApp } from "./window-miss";
 
 /** A native input call; resolves to its takeover focus report when it took over. */
 type InputCall = Promise<DesktopFocusReturn | null | void>;
@@ -77,7 +84,26 @@ type InputCall = Promise<DesktopFocusReturn | null | void>;
 type TypeCall = Promise<DesktopTypeResult | null | void>;
 
 /** Native desktop operations consumed by the script runtime. */
-export interface NativeDesktopSession {
+type NativeFeatureSurface = Pick<
+	DesktopSession,
+	| "featureCapabilities"
+	| "captureScoped"
+	| "openFrameFeed"
+	| "axSnapshotDelta"
+	| "gesture"
+	| "paste"
+	| "canvasScene"
+	| "presentCanvas"
+	| "dismissCanvas"
+	| "bindViewer"
+	| "captureViewer"
+	| "revokeViewer"
+	| "systemAudioBackend"
+	| "systemAudioRecord"
+	| "systemAudioStop"
+>;
+
+export interface NativeDesktopSession extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis">> {
 	readonly capabilities: DesktopCapabilities;
 	/** Lock and display-sleep state, read without waiting behind queued native work. */
 	readonly screenState: DesktopScreenState;
@@ -122,7 +148,7 @@ export interface NativeDesktopSession {
 	keyChord(target: string, keys: string[], opts?: PointerOptions | null): InputCall;
 	raiseWindow(windowId: string): Promise<void>;
 	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }>;
-	axQuery(target: string, query: AxQuery): Promise<AxNode[]>;
+	axFind(target: string, query: AxQuery): Promise<AxFindResult>;
 	axElementAt(target: string, x: number, y: number): Promise<AxNode | null | undefined>;
 	axFocused(): Promise<AxNode | null | undefined>;
 	axNode(ref: string): Promise<AxNode>;
@@ -144,7 +170,15 @@ export type NativeDesktopSessionFactory = (
 	options: DesktopSessionOptions,
 ) => NativeDesktopSession | Promise<NativeDesktopSession>;
 
-type WindowFilter = { id?: string | number; app?: string; title?: string; wait?: number };
+/** Window selector; `title` is a case-insensitive substring or a RegExp tested against the live title. */
+type WindowFilter = { id?: string | number; app?: string; title?: string | RegExp; wait?: number };
+
+/** Shows a window selector in errors, keeping RegExp titles readable. */
+function describeFilter(selector: unknown): string {
+	return JSON.stringify(selector, (_key, value) => (types.isRegExp(value) ? String(value) : value));
+}
+/** How long native keeps a presentation up when `presentCanvas` names no `durationMs`. */
+const DEFAULT_PRESENTATION_MS = 60_000;
 const MAX_WINDOW_WAIT_MS = 10_000;
 const WINDOW_WAIT_INTERVAL_MS = 100;
 /** Window listings are session-transcript payload; `window()` lookups search the whole native list. */
@@ -158,7 +192,19 @@ type InputOptions = { takeover?: boolean };
 type ScreenshotOptions = { silent?: boolean };
 type ScreenshotResult = Pick<
 	ComputerScreenshot,
-	"path" | "width" | "height" | "coordinateWidth" | "coordinateHeight" | "region" | "screenLocked" | "covered"
+	| "path"
+	| "width"
+	| "height"
+	| "coordinateWidth"
+	| "coordinateHeight"
+	| "region"
+	| "screenLocked"
+	| "covered"
+	| "observationId"
+	| "observationOwner"
+	| "acquiredMs"
+	| "timestampKind"
+	| "windowIsolated"
 >;
 type MenuOptions = { menu?: string[] };
 type ClickOptions = InputOptions & MenuOptions & { button?: string; count?: number; modifiers?: string[] };
@@ -169,8 +215,115 @@ type HoldOptions = Pick<NativeHoldOptions, "duration" | "takeover">;
 type HoldMouseOptions = Pick<NativeHoldOptions, "duration" | "button" | "keys" | "takeover">;
 type ControlAcquireOptions = { reason: string };
 type ObservationResult = ScreenshotResult & { ax: string; nodeCount: number; truncated: boolean };
+type FrameSamplesOptions = {
+	purpose: string;
+	count: number;
+	durationMs?: number;
+	fps?: number;
+	maxWidth?: number;
+	maxHeight?: number;
+	includePixels?: boolean;
+};
+type SystemAudioOptions = { purpose: string; durationMs: number; maxBytes: number; saveTo?: string };
+type PasteOptions = { purpose: string; reference: string; format: "text" | "markdown" | "html"; content: string };
+type CanvasRenderOptions = { preview?: boolean; format?: "png" | "rgba"; includePixels?: boolean };
+type CanvasPresentOptions = { preview?: boolean; durationMs?: number };
+type GestureOptions = { purpose: string; steps: Omit<DesktopGestureStep, "handle">[] };
+type CanvasPoint = [number, number];
+type Rgba = [number, number, number, number];
+type CanvasMark = { color?: Rgba } & (
+	| {
+			kind: "box" | "rect" | "fill";
+			x: number;
+			y: number;
+			width: number;
+			height: number;
+			fillColor?: Rgba;
+			strokeWidth?: number;
+	  }
+	| { kind: "line" | "polyline" | "freehand" | "marker" | "angle"; points: CanvasPoint[]; strokeWidth?: number }
+	| { kind: "circle"; center: CanvasPoint; radius: number; fillColor?: Rgba; strokeWidth?: number }
+	| { kind: "arc"; center: CanvasPoint; radius: number; start: number; sweep: number; strokeWidth?: number }
+	| {
+			kind: "label" | "platter" | "text";
+			at: CanvasPoint;
+			text: string;
+			size?: number;
+			bold?: boolean;
+			italic?: boolean;
+			background?: Rgba;
+			padding?: number;
+	  }
+);
+/** Ops `canvas()` forwards; listing and rendering have their own read-only helpers. */
+const CANVAS_EDITS: readonly string[] = [
+	"create",
+	"drop",
+	"clear",
+	"add",
+	"addMany",
+	"preview",
+	"commit",
+	"cancel",
+	"copy",
+	"cut",
+	"select",
+	"erase",
+	"pick",
+	"eraseAt",
+	"paste",
+	"move",
+];
+
+/** Wire shapes only; native owns validation and painting. Listing and rendering have read-only helpers. */
+type CanvasEdit =
+	| { op: "create" }
+	| ({ canvas: number } & (
+			| { op: "drop" | "clear" | "commit" | "cancel" | "copy" | "cut" }
+			| { op: "add" | "preview"; mark: CanvasMark }
+			| { op: "addMany"; marks: CanvasMark[] }
+			| { op: "select" | "erase"; ids: number[] }
+			| { op: "pick" | "eraseAt"; at: CanvasPoint }
+			| { op: "move" | "paste"; dx: number; dy: number }
+	  ));
+
+interface GesturePlan {
+	target: string;
+	observation: string;
+	handle: string;
+	steps: DesktopGestureStep[];
+	next: number;
+	busy: boolean;
+	frames: number;
+	expires: number;
+	idle: number;
+}
+interface DeliveredFrame {
+	id: string;
+	owner?: DesktopCapture["observationOwner"];
+}
+
+interface CanvasBinding {
+	basisId: string;
+	owner: NonNullable<DesktopCapture["observationOwner"]>;
+}
+
+interface ScopedResources {
+	authority: AbortController;
+	gesture?: GesturePlan;
+	presentation?: symbol;
+}
 type Bounds = { x: number; y: number; width: number; height: number };
-type WindowListing = { windows: DesktopWindow[]; matches: DesktopWindow[]; appPids?: ReadonlySet<number> };
+/**
+ * One window listing and what matched; `running` is set when the app filter named no window's app and the running-app
+ * inventory was read, holding the running apps the filter names (see {@link matchesRunningApp}).
+ */
+type WindowListing = {
+	windows: DesktopWindow[];
+	matches: DesktopWindow[];
+	appPids?: ReadonlySet<number>;
+	running?: Application[];
+};
 
 // Option names each helper accepts, in the order its unknown-option error lists them.
 const inputKeys = ["takeover"] satisfies Array<keyof InputOptions>;
@@ -190,7 +343,7 @@ const applicationQueryKeys = ["query", "runningOnly"] satisfies Array<keyof Appl
 const applicationOpenKeys = ["activate", "reveal", "app"] satisfies Array<keyof ApplicationOpenOptions>;
 const axQueryKeys = ["role", "title", "value", "limit"] satisfies Array<keyof AxQuery>;
 const axSelectTextKeys = ["prefix", "suffix", "select"] satisfies Array<keyof AxSelectTextOptions>;
-const waitPredicateKeys = ["timeout", "interval"] satisfies Array<keyof WaitPredicateOptions>;
+const waitPredicateKeys = ["timeout", "interval", "label"] satisfies Array<keyof WaitPredicateOptions>;
 const controlAcquireKeys = ["reason"] satisfies Array<keyof ControlAcquireOptions>;
 
 type PendingTool = { resolve(value: unknown): void; reject(reason?: unknown): void };
@@ -214,7 +367,10 @@ interface ComputerRunContext {
 	output: RunOutput;
 	/** Whether this run's output holds the background-move note, spent for the session only if the run succeeds. */
 	backgroundMoveNote: boolean;
-	confirmControl(reason: string): Promise<ControlVerdict>;
+	confirm(operation: ComputerConsent, reason: string): Promise<ControlVerdict>;
+	observations: Map<string, DeliveredFrame>;
+	canvasBases: Map<string, CanvasBinding>;
+	resources: ScopedResources;
 	screenshots: ComputerScreenshot[];
 }
 
@@ -239,8 +395,16 @@ function replyError(payload: RunErrorPayload): Error {
 	return error;
 }
 
+const USER_INTERVENED = "UserIntervened: ";
+/** What to do after the user's activity stopped a call; native refusals that already say how to read again keep theirs. */
+const USER_INTERVENED_NEXT =
+	"omp does not retry it: wait for the user to pause, take one fresh read of this app (win.ax(), win.observe() or win.screenshot()), and reconsider the intent before sending input again";
+
 function nativeError(error: unknown): ToolError {
-	return new ToolError(error instanceof Error ? error.message : String(error));
+	const message = error instanceof Error ? error.message : String(error);
+	if (message.startsWith(USER_INTERVENED) && !message.includes("win.ax()"))
+		return new ToolError(`${message}; ${USER_INTERVENED_NEXT}`);
+	return new ToolError(message);
 }
 
 async function nativeCall<T>(signal: AbortSignal, call: () => T | Promise<T>): Promise<T> {
@@ -254,6 +418,61 @@ async function nativeCall<T>(signal: AbortSignal, call: () => T | Promise<T>): P
 		if (error instanceof ToolAbortError) throw error;
 		throw nativeError(error);
 	}
+}
+
+function nativeFeatures(session: NativeDesktopSession, signal: AbortSignal) {
+	if (typeof session.featureCapabilities !== "function")
+		throw new ToolError("Unsupported: update the native desktop addon to use observation-bound helpers");
+	return nativeCall(signal, () => session.featureCapabilities());
+}
+
+type DesktopFeature = keyof DesktopFeatureCapabilities;
+
+async function requireFeature(
+	session: NativeDesktopSession,
+	signal: AbortSignal,
+	feature: DesktopFeature,
+	pasteFormat?: string,
+): Promise<void> {
+	const features = await nativeFeatures(session, signal);
+	if (pasteFormat !== undefined) {
+		// A plain-text destination need not have any rich markup route.
+		if (!features.pasteFormats.includes(pasteFormat))
+			throw new ToolError(`Unsupported: ${pasteFormat} paste is unavailable on this host`);
+	} else if (features[feature] !== true) {
+		throw new ToolError(`Unsupported: native desktop feature '${feature}' is unavailable on this host`);
+	}
+}
+
+/** Quote user/app data literally in the trusted host dialog, including invisible controls and text direction. */
+function quoted(value: unknown): string {
+	return JSON.stringify(value).replace(
+		/[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu,
+		c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
+async function approved(
+	context: ComputerRunContext,
+	operation: ComputerConsent,
+	details: string,
+): Promise<AbortSignal> {
+	const scope = AbortSignal.any([context.signal, context.resources.authority.signal]);
+	throwIfAborted(scope);
+	const verdict = await context.confirm(operation, details);
+	throwIfAborted(scope);
+	if (verdict !== "approved") throw new ToolError(`PermissionDenied: ${operation}: ${verdict}; nothing started`);
+	return scope;
+}
+
+function bounded(value: number, min: number, max: number, label: string): number {
+	if (!Number.isSafeInteger(value) || value < min || value > max)
+		throw new ToolError(`${label} must be a whole number from ${min} to ${max}`);
+	return value;
+}
+
+function base64(bytes: Uint8Array): string {
+	return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
 /** `nativeCall` under the current run's signal. */
@@ -419,6 +638,20 @@ type InputTarget = { window: string; pid?: number } | "element" | "screen";
 const BACKGROUND_UNAVAILABLE = "BackgroundUnavailable: ";
 /** A refusal's closing "nothing was sent", true of the refused background attempt only. */
 const UNSENT_CLAUSE = /(?:;|,? so) (?:nothing|no input) was sent$/;
+/** A refusal that says it sent nothing, or that sent only part of its input. */
+const SENT_NOTHING = /\b(?:nothing|no (?:further )?input) was sent\b|\bno takeover started\b/;
+const SENT_PART = /\bpart of the (?:text|input) was sent\b|\bwas sent before\b/;
+/** Where a background refusal that reaches the model leaves it: never the same call again. */
+const BACKGROUND_NEXT =
+	"Repeating the call takes the same route: use an accessibility route that addresses this exact window (el.press(), el.perform(), win.menu.select()) if one fits, or stop";
+
+/** What a failed takeover rerun may have delivered, read from its native message, and what to do about it. */
+function takeoverDelivery(failed: string): string {
+	if (SENT_NOTHING.test(failed)) return "The takeover sent nothing either.";
+	if (SENT_PART.test(failed))
+		return "Part of the input was sent before the takeover failed: read the window to see what took effect, and never resend the whole input.";
+	return "The takeover may have delivered some or all of the input: read the window to see what took effect before sending more.";
+}
 const RAISE_ROUTE =
 	"Background input and screenshots reach a covered window, so no raise is needed (on X11 its screenshot needs a compositing manager; win.ax() reads it either way).";
 const OPEN_ROUTE = "Use press() on a button that does the same, or tell the user the step needs their screen.";
@@ -718,15 +951,24 @@ async function sendInput<O extends InputOptions>(
 				"open its menu, which takes the user's keyboard while it is open",
 				MENU_CONTROL_ROUTE,
 			);
+		if (takeover === false) {
+			const fallback =
+				refuse || !session.capabilities.takeover
+					? ""
+					: "; without takeover: false, omp would have rerun it in takeover under the user's setting";
+			throw new ToolError(`${error.message}${fallback}. ${BACKGROUND_NEXT}`);
+		}
 		if (takeover !== undefined) throw error;
 		const why = error.message.slice(BACKGROUND_UNAVAILABLE.length).replace(UNSENT_CLAUSE, "");
 		if (refuse) {
 			throw new ToolError(
-				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened`,
+				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened. ${BACKGROUND_NEXT}`,
 			);
 		}
 		if (!session.capabilities.takeover) {
-			throw new ToolError(`${error.message}; this desktop backend has no takeover, so no takeover happened`);
+			throw new ToolError(
+				`${error.message}; this desktop backend has no takeover, so no takeover happened. ${BACKGROUND_NEXT}`,
+			);
 		}
 		let report: DesktopFocusReturn | null | void;
 		try {
@@ -736,9 +978,9 @@ async function sendInput<O extends InputOptions>(
 			const message = rerun instanceof Error ? rerun.message : String(rerun);
 			// Keep the rerun's error code in front, as every computer error has it.
 			const [, code, detail] = /^(\w+): ([\s\S]*)$/.exec(message) ?? [];
-			const failed = code === undefined ? message : detail;
+			const failed = code === undefined ? message : detail!;
 			throw new ToolError(
-				`${code === undefined ? "" : `${code}: `}${method} fell back to takeover because ${why}, and the takeover failed: ${failed}`,
+				`${code === undefined ? "" : `${code}: `}${method} failed on both routes and omp does not retry it. Background: ${why}; nothing was sent. Takeover fallback: ${failed}. ${takeoverDelivery(failed)}`,
 			);
 		}
 		const pid = typeof target === "object" ? target.pid : undefined;
@@ -787,9 +1029,19 @@ async function emitScreenshot(
 		coordinateWidth: frame.coordinateWidth,
 		coordinateHeight: frame.coordinateHeight,
 		...(frame.region ? { region: frame.region } : {}),
+		...(frame.observationId ? { observationId: frame.observationId } : {}),
+		...(frame.observationOwner ? { observationOwner: Object.freeze(frame.observationOwner) } : {}),
+		acquiredMs: frame.acquiredMs,
+		timestampKind: frame.timestampKind,
+		...(frame.windowIsolated !== undefined ? { windowIsolated: frame.windowIsolated } : {}),
 	};
 	if (frame.screenLocked) result.screenLocked = true;
 	if (frame.covered) result.covered = true;
+	if (!frame.region) {
+		if (frame.observationId && !frame.screenLocked && !frame.covered)
+			context.observations.set(frame.target, { id: frame.observationId, owner: frame.observationOwner });
+		else context.observations.delete(frame.target);
+	}
 	context.screenshots.push({
 		...result,
 		sourceWidth: frame.sourceWidth,
@@ -810,7 +1062,7 @@ async function emitScreenshot(
 		context.output.push({ type: "text", text: [captured, ...notes].join("\n") });
 		context.output.push({
 			type: "image",
-			data: Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength).toString("base64"),
+			data: base64(frame.data),
 			mimeType: "image/png",
 			detail: "original",
 		});
@@ -1173,8 +1425,22 @@ class WindowAccess {
 
 	async find(query: AxQuery): Promise<El[]> {
 		strictOptions(query, axQueryKeys, "find");
-		const nodes = await nativeRead(this.#getContext, () => this.#session.axQuery(this.id, query));
-		return foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
+		const context = this.#getContext();
+		const { nodes, complete, visited, unread } = await nativeCall(context.signal, () =>
+			this.#session.axFind(this.id, query),
+		);
+		const found = foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
+		// An empty result proves absence only after a whole-window read; the array stays the return value, so the
+		// note goes to the run's output and `complete` rides along unenumerated for run code.
+		Object.defineProperty(found, "complete", { value: complete });
+		if (nodes.length === 0 && !complete) {
+			const missed = unread > 0 ? `, ${unread} left unread` : "";
+			context.output.push({
+				type: "text",
+				text: `find() matched nothing on window ${this.id}, but the search was partial (read ${visited} elements${missed}), so the match may be in the unread part: scroll the list or table to it, or read a narrower part with win.ax(), before concluding it is absent.`,
+			});
+		}
+		return found;
 	}
 }
 
@@ -1211,6 +1477,465 @@ class Win extends WindowAccess {
 		this.pid = window.pid;
 		this.bounds = { x: window.x, y: window.y, width: window.width, height: window.height };
 		this.focused = window.focused;
+		// Labels and IDs form part of privileged confirmations; evaluated code cannot rewrite them.
+		Object.freeze(this);
+	}
+
+	/** Only a delivered exact window or named display can supply an observation-bound operation. */
+	async #observation(observationId: string, feature: DesktopFeature, mutation?: string, pasteFormat?: string) {
+		const context = this.#getContext();
+		if (mutation) guardRun(context, mutation);
+		else throwIfAborted(context.signal);
+		const basis = context.observations.get(this.id);
+		if (
+			this.id === "desktop" ||
+			this.id === "display:active" ||
+			this.id === "display:all" ||
+			typeof observationId !== "string" ||
+			basis?.id !== observationId ||
+			(!this.#screen && !this.#ownsFrame(basis.owner))
+		)
+			throw new ToolError(
+				!this.#screen && (feature === "canvas" || feature === "overlay")
+					? "StaleObservation: use the basisId returned by this window's canvasBasis() or its delivered full observation ID"
+					: "StaleObservation: take an isolated full capture of this exact window or named display first",
+			);
+		await requireFeature(this.#session, context.signal, feature, pasteFormat);
+		return context;
+	}
+
+	#scope(id: string, purpose: string): string {
+		validateString(purpose, "purpose", { nonEmpty: true });
+		return `Target: ${quoted({ id: this.id, app: this.app, pid: this.pid, title: this.title })}\nObservation: ${quoted(id)}\nPurpose: ${quoted(purpose)}`;
+	}
+
+	#taskControl(): void {
+		if (!this.#session.controlState().active)
+			throw new ToolError(
+				"PermissionDenied: this operation requires an active, interactively approved control grant",
+			);
+	}
+
+	async axDelta(baseline?: string | null, options?: AxSnapshotOptions) {
+		const context = this.#getContext();
+		throwIfAborted(context.signal);
+		await requireFeature(this.#session, context.signal, "axDelta");
+		if (this.#screen) throw new ToolError("axDelta requires an exact window");
+		if (baseline != null) validateString(baseline, "baseline", { nonEmpty: true });
+		strictOptions(options, [...axKeys, "maxNodes"], "axDelta");
+		return nativeCall(context.signal, () => this.#session.axSnapshotDelta(this.id, baseline ?? undefined, options));
+	}
+
+	/** Same window: id, process and app. A retitle (a terminal spinner, an editor's dirty mark) keeps identity. */
+	#ownsFrame(owner: DesktopCapture["observationOwner"]): boolean {
+		return !!owner && !!this.pid && owner.windowId === this.id && owner.pid === this.pid && owner.app === this.app;
+	}
+
+	async #scopedCapture(context: ComputerRunContext, signal = context.signal) {
+		const { captureMaxWidth: maxWidth, captureMaxHeight: maxHeight } = context.snapshot;
+		if (!this.#screen && !this.pid) throw new ToolError("A known window owner is required for isolated capture");
+		const owner = this.#screen ? undefined : { windowId: this.id, pid: this.pid!, app: this.app, title: this.title };
+		const frame = await nativeCall(signal, () =>
+			this.#session.captureScoped(this.id, { maxWidth, maxHeight }, owner),
+		);
+		if (
+			!frame.observationId ||
+			frame.target !== this.id ||
+			frame.screenLocked ||
+			frame.covered ||
+			frame.region ||
+			(!this.#screen && (frame.windowIsolated !== true || !this.#ownsFrame(frame.observationOwner)))
+		)
+			throw new ToolError("Unavailable: native capture did not deliver an isolated usable full frame");
+		return { frame, observationId: frame.observationId };
+	}
+
+	#deliverScopedFrame(context: ComputerRunContext, frame: DesktopCapture, observationId: string, silent: boolean) {
+		context.observations.set(this.id, { id: observationId, owner: frame.observationOwner });
+		if (!silent) {
+			context.output.push({
+				type: "text",
+				text: `Isolated raw screen capture of ${quoted(this.id)}, observation ${quoted(observationId)}; ${frame.width}×${frame.height}.`,
+			});
+			context.output.push({ type: "image", mimeType: "image/png", data: base64(frame.data), detail: "original" });
+		}
+		return {
+			target: this.id,
+			observationId,
+			...(frame.observationOwner ? { observationOwner: Object.freeze(frame.observationOwner) } : {}),
+			acquiredMs: frame.acquiredMs,
+			timestampKind: frame.timestampKind,
+			windowIsolated: frame.windowIsolated,
+			width: frame.width,
+			height: frame.height,
+			coordinateWidth: frame.coordinateWidth,
+			coordinateHeight: frame.coordinateHeight,
+		};
+	}
+
+	async captureScoped(options: { purpose: string; silent?: boolean }) {
+		const context = this.#getContext();
+		throwIfAborted(context.signal);
+		if (["desktop", "display:active", "display:all"].includes(this.id))
+			throw new ToolError("captureScoped requires one exact window or named display");
+		strictObject(options, ["purpose", "silent"], "captureScoped");
+		const { purpose, silent = false } = options;
+		validateString(purpose, "purpose", { nonEmpty: true });
+		if (typeof silent !== "boolean") throw new ToolError("silent must be boolean");
+		if (typeof this.#session.captureScoped !== "function")
+			throw new ToolError("Unsupported: native scoped capture is unavailable");
+		const signal = await approved(
+			context,
+			"captureScoped",
+			`Target: ${quoted({ id: this.id, title: this.title, app: this.app, pid: this.pid })}\nPurpose: ${quoted(purpose)}\nRead one isolated full frame from this target${silent ? "; return metadata only" : " into the transcript"}. No input or remote connection changes.`,
+		);
+		const { frame, observationId } = await this.#scopedCapture(context, signal);
+		return this.#deliverScopedFrame(context, frame, observationId, silent);
+	}
+
+	async frames(observationId: string, options: FrameSamplesOptions, onFrame?: (frame: DesktopRawFrame) => unknown) {
+		const context = await this.#observation(observationId, this.#screen ? "rawDisplayFeed" : "rawWindowFeed");
+		strictObject(
+			options,
+			["purpose", "count", "durationMs", "maxWidth", "maxHeight", "fps", "includePixels"],
+			"frames",
+		);
+		const {
+			purpose,
+			count,
+			maxWidth = 1280,
+			maxHeight = 720,
+			fps = 5,
+			includePixels = false,
+			durationMs = Math.min(120_000, Math.ceil((1000 * count) / fps) + 1000),
+		} = options;
+		bounded(count, 1, 120, "count");
+		bounded(maxWidth, 1, 2048, "maxWidth");
+		bounded(maxHeight, 1, 2048, "maxHeight");
+		bounded(fps, 1, 15, "fps");
+		bounded(durationMs, 1, 120_000, "durationMs");
+		if (typeof includePixels !== "boolean" || (includePixels && maxWidth * maxHeight * 4 * count > 8 * 1024 * 1024))
+			throw new ToolError("includePixels must be boolean; explicit RGBA output is limited to 8 MiB per call");
+		if (onFrame !== undefined && (typeof onFrame !== "function" || includePixels))
+			throw new ToolError("onFrame must be a function and cannot be combined with includePixels");
+		const delivery = onFrame
+			? "Deliver each raw RGBA frame to the running Eval callback; printed or retained pixels can enter the transcript."
+			: includePixels
+				? "Return raw RGBA pixels to Eval; returned or printed pixels can enter the transcript."
+				: "Return frame metadata only.";
+		const signal = await approved(
+			context,
+			"frames",
+			`${this.#scope(observationId, purpose)}\nAfter the first frame, continuous capture for at most ${durationMs} ms, ${maxWidth}×${maxHeight} at ${fps} fps; deliver up to ${count} samples. ${delivery}`,
+		);
+		throwIfAborted(signal);
+		const feed = await this.#session.openFrameFeed(this.id, observationId, { maxWidth, maxHeight, fps });
+		const scope = AbortSignal.any([signal, AbortSignal.timeout(durationMs)]);
+		const close = () => feed.close();
+		scope.addEventListener("abort", close, { once: true });
+		try {
+			const samples = [];
+			for (let i = 0; i < count; i++) {
+				const sample = await nativeCall(scope, () => feed.next());
+				const { data, ...frame } = sample;
+				if (onFrame) {
+					await onFrame(sample);
+					throwIfAborted(scope);
+				}
+				samples.push(includePixels ? { ...frame, dataBase64: base64(data) } : frame);
+			}
+			return samples;
+		} finally {
+			scope.removeEventListener("abort", close);
+			close();
+		}
+	}
+
+	async #beginGesture(observationId: string, options: GestureOptions, retained: boolean) {
+		const context = await this.#observation(observationId, "gestures", "gesture");
+		this.#taskControl();
+		strictObject(options, ["purpose", "steps"], "gesture");
+		const { purpose, steps: input } = options;
+		if (!Array.isArray(input) || input.length < 1 || input.length > 128)
+			throw new ToolError("gesture requires 1..128 steps starting with start or startDrag");
+		// Materialize the exact data shown before the dialog; neither getters nor a racing script can swap a step.
+		const steps: DesktopGestureStep[] = JSON.parse(JSON.stringify(input));
+		for (const [index, step] of steps.entries()) {
+			strictObject(step, ["op", "x", "y", "key", "button", "reference", "pages"], "gesture step");
+			const allowed =
+				index === 0
+					? ["start", "startDrag"]
+					: [
+							"advance",
+							"moveRelative",
+							"holdKey",
+							"releaseKey",
+							"holdButton",
+							"releaseButton",
+							"scrollPage",
+							"scrollElement",
+						];
+			if (!allowed.includes(step.op))
+				throw new ToolError("gesture must open once and use only input steps; the helper sends finish");
+		}
+		const previous = context.resources.gesture;
+		const now = performance.now();
+		if (previous && (previous.busy || now < Math.min(previous.expires, previous.idle)))
+			throw new ToolError("Finish the current gesture before starting another");
+		const plan: GesturePlan = {
+			target: this.id,
+			observation: observationId,
+			handle: "",
+			next: 1,
+			steps,
+			busy: true,
+			frames: retained ? steps.length : 0,
+			expires: 0,
+			idle: 0,
+		};
+		context.resources.gesture = plan;
+		try {
+			const signal = await approved(
+				context,
+				"gesture",
+				`${this.#scope(observationId, purpose)}\nExact input steps: ${quoted(steps)}\n${retained ? `Retain this plan across calls: up to ${plan.frames} isolated follow-up images of this same window may enter the transcript. 10 s idle / 60 s maximum. No additional input steps.` : "Send once, then release held input."}`,
+			);
+			this.#taskControl();
+			const start = performance.now();
+			const receipt = await nativeCall(signal, () => this.#session.gesture(this.id, observationId, steps[0]!));
+			plan.handle = receipt.handle;
+			plan.expires = start + 60_000;
+			plan.idle = start + 10_000;
+			plan.busy = false;
+			return receipt;
+		} catch (error) {
+			if (context.resources.gesture === plan) context.resources.gesture = undefined;
+			throw error;
+		}
+	}
+
+	async startGesture(observationId: string, options: GestureOptions) {
+		return this.#beginGesture(observationId, options, true);
+	}
+
+	async #gestureOperation(handle: string, op: "advance" | "refresh" | "finish", silent = false) {
+		const context = this.#getContext();
+		guardRun(context, `${op}Gesture`);
+		const plan = context.resources.gesture;
+		if (!plan || !handle || plan.handle !== handle || this.id !== plan.target || plan.busy)
+			throw new ToolError("InvalidGesture: no matching idle gesture on this window");
+		if (performance.now() >= Math.min(plan.idle, plan.expires)) {
+			context.resources.gesture = undefined;
+			throw new ToolError("InvalidGesture: the approved gesture expired");
+		}
+		this.#taskControl();
+		if (op === "advance" && plan.next >= plan.steps.length)
+			throw new ToolError("No approved input steps remain; finish the gesture");
+		if (op === "refresh" && !plan.frames) throw new ToolError("No approved follow-up frames remain");
+		plan.busy = true;
+		try {
+			if (op === "refresh") {
+				const { frame, observationId } = await this.#scopedCapture(context);
+				const receipt = await nativeCall(context.signal, () =>
+					this.#session.gesture(this.id, observationId, { op: "rebindObservation", handle }),
+				);
+				plan.observation = observationId;
+				plan.frames--;
+				return { ...this.#deliverScopedFrame(context, frame, observationId, silent), ...receipt };
+			}
+			const step = op === "finish" ? { op: "finish" } : plan.steps[plan.next++]!;
+			const receipt = await nativeCall(context.signal, () =>
+				this.#session.gesture(this.id, plan.observation, { ...step, handle }),
+			);
+			if (op === "finish") context.resources.gesture = undefined;
+			return receipt;
+		} catch (error) {
+			// A failed refresh can occur before native rebind; do not leave the old held input armed.
+			if (context.resources.gesture === plan) {
+				context.resources.gesture = undefined;
+				this.#session.cancel();
+			}
+			throw error;
+		} finally {
+			plan.idle = performance.now() + 10_000;
+			plan.busy = false;
+		}
+	}
+
+	async advanceGesture(handle: string) {
+		return this.#gestureOperation(handle, "advance");
+	}
+
+	async refreshGesture(handle: string, options?: ScreenshotOptions) {
+		strictOptions(options, screenshotKeys, "refreshGesture");
+		const silent = options?.silent ?? false;
+		if (typeof silent !== "boolean") throw new ToolError("silent must be boolean");
+		return this.#gestureOperation(handle, "refresh", silent);
+	}
+
+	async finishGesture(handle: string) {
+		return this.#gestureOperation(handle, "finish");
+	}
+
+	async gesture(observationId: string, options: GestureOptions) {
+		const receipt = await this.#beginGesture(observationId, options, false);
+		const receipts = [receipt];
+		const plan = this.#getContext().resources.gesture!;
+		while (plan.next < plan.steps.length) receipts.push(await this.#gestureOperation(receipt.handle, "advance"));
+		receipts.push(await this.#gestureOperation(receipt.handle, "finish"));
+		return receipts;
+	}
+
+	async paste(observationId: string, options: PasteOptions) {
+		strictObject(options, ["purpose", "reference", "format", "content"], "paste");
+		const { purpose, reference, format, content } = options;
+		const context = await this.#observation(observationId, "richPaste", "paste", format);
+		this.#taskControl();
+		validateString(reference, "reference", { nonEmpty: true });
+		validateString(content, "content", { nonEmpty: true });
+		if (content.includes("\0") || Buffer.byteLength(content) > 1024 * 1024)
+			throw new ToolError("Paste accepts at most 1 MiB of NUL-free UTF-8");
+		if (!["text", "markdown", "html"].includes(format))
+			throw new ToolError("paste format must be text, markdown or html");
+		const signal = await approved(
+			context,
+			"paste",
+			`${this.#scope(observationId, purpose)}\nAX field: ${quoted(reference)}\nFormat: ${format}\nExact contents: ${quoted(content)}`,
+		);
+		this.#taskControl();
+		return nativeCall(signal, () => this.#session.paste(this.id, observationId, reference, format, content));
+	}
+
+	/** The preludes also send their retained public identity: rediscovering an ID must not select a new owner. */
+	async canvasBasis(expected?: CanvasBinding["owner"]) {
+		const context = this.#getContext();
+		const signal = AbortSignal.any([context.signal, context.resources.authority.signal]);
+		throwIfAborted(signal);
+		if (typeof this.#session.canvasBasis !== "function")
+			throw new ToolError("Unsupported: update the native desktop addon to use window canvasBasis()");
+		if (this.#screen || !this.pid) throw new ToolError("canvasBasis requires an exact window with a known owner");
+		if (expected !== undefined && !this.#ownsFrame(expected))
+			throw new ToolError("StaleObservation: the window identity changed before canvasBasis()");
+		const owner = { windowId: this.id, pid: this.pid, app: this.app, title: this.title };
+		const basis = await nativeCall(signal, () => this.#session.canvasBasis!(this.id, owner));
+		throwIfAborted(signal);
+		context.canvasBases.set(this.id, { basisId: basis.basisId, owner });
+		return basis;
+	}
+
+	/** Geometry-only IDs are consulted here, never by a capture, input, viewer or feed operation. */
+	async #canvasContext(id: string, feature: "canvas" | "overlay", mutation?: string) {
+		const context = this.#getContext();
+		const binding = context.canvasBases.get(this.id);
+		if (!binding || binding.basisId !== id) return this.#observation(id, feature, mutation);
+		if (mutation) guardRun(context, mutation);
+		else throwIfAborted(context.signal);
+		if (!this.#ownsFrame(binding.owner)) {
+			context.canvasBases.delete(this.id);
+			throw new ToolError("StaleObservation: the canvas basis no longer belongs to this window");
+		}
+		if (feature === "overlay") await requireFeature(this.#session, context.signal, feature);
+		return context;
+	}
+
+	async canvas(observationId: string, command: CanvasEdit) {
+		const context = await this.#canvasContext(observationId, "canvas", "canvas");
+		const op: unknown = typeof command === "object" && command !== null ? command.op : undefined;
+		if (typeof op !== "string" || !CANVAS_EDITS.includes(op))
+			throw new ToolError(
+				`canvas got op ${JSON.stringify(op) ?? "undefined"}; edits are ${CANVAS_EDITS.join(", ")}. Use canvases() to list or renderCanvas() to render annotations`,
+			);
+		const json = JSON.stringify(command);
+		return nativeCall(context.signal, () => this.#session.canvasScene(this.id, observationId, json));
+	}
+
+	async canvases(observationId: string) {
+		const context = await this.#canvasContext(observationId, "canvas");
+		return nativeCall(context.signal, () => this.#session.canvasScene(this.id, observationId, '{"op":"list"}'));
+	}
+
+	async renderCanvas(observationId: string, canvas: number, options?: CanvasRenderOptions) {
+		const context = await this.#canvasContext(observationId, "canvas");
+		strictOptions(options, ["preview", "format", "includePixels"], "renderCanvas");
+		const { preview = false, format = "png", includePixels = false } = options ?? {};
+		bounded(canvas, 1, 0xffff_ffff, "canvas");
+		if (typeof preview !== "boolean" || typeof includePixels !== "boolean" || (format !== "png" && format !== "rgba"))
+			throw new ToolError("renderCanvas takes boolean preview/includePixels and a png or rgba format");
+		if (format === "rgba" && !includePixels)
+			throw new ToolError("Request includePixels: true for RGBA annotation data");
+		const command = JSON.stringify({ op: "render", canvas, preview, format });
+		const { pixels, ...result } = await nativeCall(context.signal, () =>
+			this.#session.canvasScene(this.id, observationId, command),
+		);
+		if (!pixels) throw new ToolError("Native annotation renderer returned no pixels");
+		if (includePixels) return { ...result, dataBase64: base64(pixels) };
+		context.output.push({
+			type: "text",
+			text: `Annotation layer for ${this.id}, canvas ${canvas}; not a screenshot.`,
+		});
+		context.output.push({ type: "image", mimeType: "image/png", data: base64(pixels) });
+		return result;
+	}
+
+	/**
+	 * Shows a scene as a live click-through layer directly above this window and returns once it is placed. Later
+	 * `canvas` edits on that scene animate in place, from this run or later ones; it closes after `durationMs`
+	 * (default 60 s), on `dismissCanvas()`, on a new presentation, when the window moves or closes, or on an interrupt.
+	 * A failing call leaves it up. It reads no pixels and sends no input, so it needs neither control nor a
+	 * confirmation; read-only runs still refuse it. Resolves to a receipt naming the scene and how long it stays up.
+	 */
+	async presentCanvas(
+		observationId: string,
+		canvas: number,
+		options?: CanvasPresentOptions,
+	): Promise<{ canvas: number; presented: true; durationMs: number }> {
+		const context = await this.#canvasContext(observationId, "overlay", "presentCanvas");
+		strictOptions(options, ["durationMs", "preview"], "presentCanvas");
+		const { durationMs, preview = false } = options ?? {};
+		bounded(canvas, 1, 0xffff_ffff, "canvas");
+		if (durationMs !== undefined) bounded(durationMs, 1, 600_000, "durationMs");
+		if (typeof preview !== "boolean") throw new ToolError("preview must be boolean");
+		await nativeCall(context.signal, () =>
+			this.#session.presentCanvas(this.id, observationId, canvas, preview, durationMs),
+		);
+		context.resources.presentation = Symbol("presentation");
+		return { canvas, presented: true, durationMs: durationMs ?? DEFAULT_PRESENTATION_MS };
+	}
+
+	async viewerScreenshot(observationId: string, options: { purpose: string }) {
+		const context = await this.#observation(observationId, "viewer");
+		strictObject(options, ["purpose"], "viewerScreenshot");
+		if (!this.pid || !this.title) throw new ToolError("A named viewer window with a known owner PID is required");
+		const signal = await approved(
+			context,
+			"viewer",
+			`${this.#scope(observationId, options.purpose)}\nRead one image from this already-connected OS viewer into the transcript. No remote input or connection changes.`,
+		);
+		throwIfAborted(signal);
+		const binding = await this.#session.bindViewer(this.id, observationId, this.pid, this.title);
+		try {
+			const { captureMaxWidth: maxWidth, captureMaxHeight: maxHeight } = context.snapshot;
+			const frame = await nativeCall(signal, () =>
+				this.#session.captureViewer(binding.bindingId, this.id, observationId, { maxWidth, maxHeight }),
+			);
+			context.observations.delete(this.id);
+			context.output.push({
+				type: "text",
+				text: `Read-only remote viewer ${quoted(binding.title)}; ${frame.width}×${frame.height}, no input authority.`,
+			});
+			context.output.push({ type: "image", mimeType: "image/png", data: base64(frame.data), detail: "original" });
+			return {
+				viewer: binding.viewer,
+				target: binding.target,
+				ownerPid: binding.ownerPid,
+				title: binding.title,
+				width: frame.width,
+				height: frame.height,
+				acquiredMs: frame.acquiredMs,
+			};
+		} finally {
+			await this.#session.revokeViewer(binding.bindingId);
+		}
 	}
 
 	/** This handle's screen helpers, bound for a desktop or display facade. */
@@ -1456,6 +2181,11 @@ export class ComputerWorkerCore {
 	 * promises) keeps that run's aborted context instead of borrowing the next run's signal and read-only policy.
 	 */
 	readonly #runContexts = new AsyncLocalStorage<ComputerRunContext>();
+	/** Only full observations delivered through this worker (never a caller-invented ID or a zoom). */
+	readonly #observations = new Map<string, DeliveredFrame>();
+	/** One native-issued, annotation-only geometry binding per exact window in this session. */
+	readonly #canvasBases = new Map<string, CanvasBinding>();
+	readonly #resources: ScopedResources = { authority: new AbortController() };
 	#closed = false;
 	/** The latest agent turn whose end was sent here; a run of that turn or earlier, arriving late, holds nothing. */
 	#releasedTurn = 0;
@@ -1483,8 +2213,16 @@ export class ComputerWorkerCore {
 				if (this.#active?.id === message.id) this.#active.ac.abort(new ToolAbortError());
 				return;
 			case "revoke-control":
-				this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
-				this.#session?.cancel();
+				this.#observations.clear();
+				this.#resources.gesture = undefined;
+				if (message.preserveCanvas && !this.#active) {
+					this.#session?.releaseControl();
+				} else {
+					this.#canvasBases.clear();
+					this.#resources.presentation = undefined;
+					this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
+					this.#session?.cancel();
+				}
 				this.#transport.send({ type: "control-revoked", id: message.id });
 				return;
 			case "release-display":
@@ -1525,6 +2263,7 @@ export class ComputerWorkerCore {
 					display: snapshot.display,
 					escapeStopKey: escape.key,
 					agentId: snapshot.agentId,
+					agentCursor: snapshot.agentCursor,
 				});
 				this.#guarded = this.#guard(session);
 				this.#session = session;
@@ -1571,6 +2310,10 @@ export class ComputerWorkerCore {
 		let nativeCancelled = false;
 		const onNativeCancel = (): void => {
 			if (this.#active === active && this.#session) {
+				this.#observations.clear();
+				this.#canvasBases.clear();
+				this.#resources.gesture = undefined;
+				this.#resources.presentation = undefined;
 				this.#session.cancel();
 				nativeCancelled = true;
 			}
@@ -1585,8 +2328,16 @@ export class ComputerWorkerCore {
 			output,
 			backgroundMoveNote: false,
 			screenshots,
-			confirmControl: reason =>
-				this.#confirmControl(active, reason, deadline - Math.min(CONTROL_ANSWER_RESERVE_MS, message.timeoutMs / 4)),
+			observations: this.#observations,
+			canvasBases: this.#canvasBases,
+			resources: this.#resources,
+			confirm: (operation, reason) =>
+				this.#confirm(
+					active,
+					operation,
+					reason,
+					deadline - Math.min(CONTROL_ANSWER_RESERVE_MS, message.timeoutMs / 4),
+				),
 		};
 		let returnValue: unknown;
 		let failure: { error: unknown } | undefined;
@@ -1607,18 +2358,25 @@ export class ComputerWorkerCore {
 			this.#runtime ??= new JsRuntime({ initialCwd: message.session.cwd, sessionId: message.session.sessionId });
 			const runtime = this.#runtime;
 			runtime.setCwd(message.session.cwd);
+			const desktop = bindRunFacade(this.#createDesktopScope(session), signal);
 			runtime.setRunScope({
-				desktop: bindRunFacade(this.#createDesktopScope(session), signal),
+				desktop,
+				// Run code is often written against the eval global `computer`; inside a run that name is this
+				// run's `desktop`, with the same helpers and policy, rather than an unbound identifier.
+				computer: desktop,
 				assert: (condition: unknown, text?: string): void => {
 					if (!condition) throw new ToolError(text ?? "Assertion failed");
 				},
 				wait: (msOrPredicate: number | (() => unknown), options?: WaitPredicateOptions): Promise<unknown> => {
 					const predicate = typeof msOrPredicate !== "number";
 					strictOptions(options, predicate ? waitPredicateKeys : [], "wait");
+					if (options?.label !== undefined && typeof options.label !== "string")
+						throw new ToolError("wait label must be a string naming the awaited condition");
 					const resolved = predicate
 						? {
 								timeout: resolvePredicateTimeout(message.timeoutMs, options?.timeout),
 								interval: options?.interval,
+								label: options?.label,
 							}
 						: undefined;
 					return markHandled(waitForRun(msOrPredicate, signal, resolved));
@@ -1665,9 +2423,18 @@ export class ComputerWorkerCore {
 			// Successful helper completion invalidates outstanding native work but
 			// preserves an explicitly acquired task grant. Errors revoke it.
 			signal.removeEventListener("abort", onNativeCancel);
-			if (failure === undefined && !signal.aborted) this.#session?.retire();
-			else if (!nativeCancelled) this.#session?.cancel();
-			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended")));
+			if (failure === undefined && !signal.aborted && !this.#resources.gesture?.busy) this.#session?.retire();
+			else if (!nativeCancelled) {
+				// A failure revokes input authority. Canvas bases and the presentation grant none and show the drawing
+				// so far, so a bad edit keeps them; an interrupt (`onNativeCancel`) closes them.
+				this.#observations.clear();
+				this.#resources.gesture = undefined;
+				this.#session?.releaseControl();
+			}
+			const ended = postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended"));
+			runAc.abort(ended);
+			for (const pending of active.pendingTools.values()) pending.reject(ended);
+			active.pendingTools.clear();
 			if (this.#active?.id === message.id) this.#active = null;
 		}
 		const partial = (): ComputerRunOk => ({ displays: output.finish(), screenshots, returnValue: undefined });
@@ -1805,13 +2572,24 @@ export class ComputerWorkerCore {
 		return pending.promise;
 	}
 
-	async #confirmControl(active: ActiveRun, reason: string, answerDeadline: number): Promise<ControlVerdict> {
+	async #confirm(
+		active: ActiveRun,
+		operation: ComputerConsent,
+		reason: string,
+		answerDeadline: number,
+	): Promise<ControlVerdict> {
 		throwIfAborted(active.signal);
+		// A local confirmation must never appear beside agent-drawn marks that could frame or mislead it.
+		if (this.#resources.presentation && this.#session) {
+			this.#resources.presentation = undefined;
+			await this.#session.dismissCanvas();
+		}
 		const timeoutMs = Math.max(0, Math.floor(answerDeadline - performance.now()));
 		const verdict = await this.#request(active, "computer-control", id => ({
 			type: "control-request",
 			id,
 			runId: active.id,
+			operation,
 			reason,
 			timeoutMs,
 		}));
@@ -1843,6 +2621,7 @@ export class ComputerWorkerCore {
 		const listWindows = async (filter: WindowFilter | undefined, signal: AbortSignal): Promise<WindowListing> => {
 			const windows = await nativeCall(signal, () => session.listWindows());
 			let appPids: Set<number> | undefined;
+			let running: Application[] | undefined;
 			const app = filter?.app?.toLocaleLowerCase();
 			// Decide before title/id filtering, so another app cannot substitute for the named app.
 			const exactApp = !!app && windows.some(window => window.app.toLocaleLowerCase() === app);
@@ -1853,6 +2632,7 @@ export class ComputerWorkerCore {
 				!windows.some(window => matchesWindowApp(window, app))
 			) {
 				const applications = await nativeCall(signal, () => session.listApplications({ runningOnly: true }));
+				running = applications.filter(application => matchesRunningApp(application, app));
 				appPids = new Set<number>();
 				for (const application of applications) {
 					if (
@@ -1863,16 +2643,23 @@ export class ComputerWorkerCore {
 					}
 				}
 			}
-			const title = filter?.title?.toLocaleLowerCase();
+			const title = filter?.title;
+			// Rendered calls build the RegExp in the run's realm, so `instanceof` would miss it.
+			if (title !== undefined && typeof title !== "string" && !types.isRegExp(title))
+				throw new ToolError("window title filter must be a string (case-insensitive substring) or a RegExp");
+			const needle = typeof title === "string" ? title.toLocaleLowerCase() : title;
 			const matches = windows.filter(
 				window =>
 					!filter ||
 					((filter.id === undefined || window.id === String(filter.id)) &&
 						(!app ||
 							(exactApp ? window.app.toLocaleLowerCase() === app : matchesWindowApp(window, app, appPids))) &&
-						(!title || window.title.toLocaleLowerCase().includes(title))),
+						(!needle ||
+							(typeof needle !== "string"
+								? window.title.search(needle) >= 0
+								: window.title.toLocaleLowerCase().includes(needle)))),
 			);
-			return { windows, appPids, matches };
+			return { windows, appPids, running, matches };
 		};
 		return {
 			// Direct helpers from both preludes already carry the id from a resolved handle.
@@ -1890,6 +2677,81 @@ export class ComputerWorkerCore {
 					throw nativeError(error);
 				}
 			},
+			features: () => nativeFeatures(session, getContext().signal),
+			dismissCanvas: async () => {
+				const context = getContext();
+				guardRun(context, "dismissCanvas");
+				context.resources.presentation = undefined;
+				await nativeCall(context.signal, () => session.dismissCanvas());
+			},
+			systemAudio: {
+				backend: () => nativeRead(getContext, () => session.systemAudioBackend()),
+				stop: () => {
+					const context = getContext();
+					guardRun(context, "systemAudio.stop");
+					return nativeCall(context.signal, () => session.systemAudioStop());
+				},
+				record: async (options: SystemAudioOptions) => {
+					const context = getContext();
+					guardRun(context, "systemAudio.record");
+					strictObject(options, ["purpose", "durationMs", "maxBytes", "saveTo"], "systemAudio.record");
+					const { purpose, durationMs, maxBytes, saveTo } = options;
+					validateString(purpose, "purpose", { nonEmpty: true });
+					bounded(durationMs, 1, 300_000, "durationMs");
+					bounded(maxBytes, 48, 57_600_044, "maxBytes");
+					await requireFeature(session, context.signal, "systemAudio");
+					let destination: string | undefined;
+					if (saveTo !== undefined) {
+						validateString(saveTo, "saveTo", { nonEmpty: true });
+						if (/^(?:[\\/]{2}|[a-z]+:\/\/)/i.test(saveTo) || path.extname(saveTo).toLowerCase() !== ".wav")
+							throw new ToolError("saveTo must name a new .wav file on this host, not a URL or share");
+						const absolute = path.resolve(context.snapshot.cwd, expandTilde(saveTo));
+						const dir = await fs.realpath(path.dirname(absolute));
+						if (/^[\\/]{2}/.test(dir)) throw new ToolError("saveTo must not resolve to a network share");
+						destination = path.join(dir, path.basename(absolute));
+						try {
+							await fs.lstat(destination);
+							throw new ToolError("saveTo already exists; recording never overwrites");
+						} catch (error) {
+							if (!isEnoent(error)) throw error;
+						}
+					}
+					const signal = await approved(
+						context,
+						"systemAudio",
+						`Scope: all system output from all apps, not one window or a microphone.\nDuration: up to ${durationMs} ms\nMaximum WAV bytes: ${maxBytes}\nPurpose: ${quoted(purpose)}\n${destination ? `Save once to new file: ${quoted(destination)}` : "Discard WAV at completion; return metadata only."}`,
+					);
+					// There is deliberately no approval flag in the evaluated helper's arguments.
+					const wav = await nativeCall(signal, () =>
+						session.systemAudioRecord("system-output", durationMs, maxBytes, true),
+					);
+					try {
+						if (destination) {
+							const dir = path.dirname(destination);
+							if ((await fs.realpath(dir)) !== dir) throw new ToolError("saveTo parent changed after approval");
+							const temp = await fs.mkdtemp(path.join(dir, ".omp-wav-"));
+							const part = path.join(temp, "clip.wav");
+							try {
+								await fs.writeFile(part, wav, { flag: "wx", mode: 0o600, signal });
+								throwIfAborted(signal);
+								// Atomic exclusive publication: an existing/racing file is never replaced, even a symlink.
+								await fs.link(part, destination);
+							} finally {
+								await fs.rm(part, { force: true });
+								await fs.rmdir(temp);
+							}
+						}
+						return {
+							scope: "system-output",
+							mimeType: "audio/wav",
+							byteLength: wav.byteLength,
+							...(destination ? { path: destination } : {}),
+						};
+					} finally {
+						wav.fill(0);
+					}
+				},
+			},
 			displays: (): Promise<DesktopDisplay[]> => nativeRead(getContext, () => session.listDisplays()),
 			display: async (selector: string): Promise<object> => {
 				const { signal } = getContext();
@@ -1900,7 +2762,32 @@ export class ComputerWorkerCore {
 					if (!displays.some(display => display.id === selector))
 						throw new ToolError(`Unknown display: ${selector}`);
 				}
-				return { id: selector, ...screen(`display:${selector}`, "").screenHelpers() };
+				const target = screen(`display:${selector}`, selector);
+				return {
+					id: selector,
+					...target.screenHelpers(),
+					observe: async (options: AxOptions & ScreenshotOptions & { purpose: string }) => {
+						if (selector === "active" || selector === "all")
+							throw new ToolError("display.observe requires a named display");
+						strictObject(options, ["purpose", ...observeKeys], "display.observe");
+						const { purpose, silent, all, maxDepth } = options;
+						validateString(purpose, "purpose", { nonEmpty: true });
+						const context = getContext();
+						const signal = await approved(
+							context,
+							"captureScoped",
+							`Display: ${quoted(selector)}\nPurpose: ${quoted(purpose)}\nRead screen pixels and the accessibility tree of the focused window if fully on this display. The screenshot is saved as a local temporary PNG${silent ? "." : " and emitted with the tree."}`,
+						);
+						throwIfAborted(signal);
+						return target.observe({ silent, all, maxDepth });
+					},
+					captureScoped: target.captureScoped.bind(target),
+					frames: target.frames.bind(target),
+					canvas: target.canvas.bind(target),
+					canvases: target.canvases.bind(target),
+					renderCanvas: target.renderCanvas.bind(target),
+					presentCanvas: target.presentCanvas.bind(target),
+				};
 			},
 			apps: {
 				list: async (options?: ApplicationQuery): Promise<Application[]> => {
@@ -1969,14 +2856,20 @@ export class ComputerWorkerCore {
 					if (typeof options.reason !== "string" || !options.reason.trim())
 						throw new ToolError("control.acquire requires a non-empty reason");
 					if (session.controlState().active) return { active: true };
-					const verdict = await context.confirmControl(options.reason);
+					const authority = context.resources.authority.signal;
+					const verdict = await context.confirm("control", `Purpose: ${quoted(options.reason)}`);
 					throwIfAborted(context.signal);
+					if (authority.aborted) return { active: false, reason: "denied" };
 					if (verdict !== "approved") return { active: false, reason: verdict };
 					return await nativeCall(context.signal, () => session.acquireControl());
 				},
 				release: async (): Promise<void> => {
 					const context = getContext();
 					guardRun(context, "control.release");
+					this.#observations.clear();
+					this.#resources.gesture = undefined;
+					this.#resources.authority.abort(new ToolAbortError("Computer control released"));
+					this.#resources.authority = new AbortController();
 					await nativeCall(context.signal, () => session.releaseControl());
 				},
 				state: async (): Promise<{ active: boolean }> => {
@@ -2004,7 +2897,7 @@ export class ComputerWorkerCore {
 					if (listed.matches.length > 0 || remaining <= 0) break;
 					await waitForRun(Math.min(WINDOW_WAIT_INTERVAL_MS, remaining), signal);
 				}
-				const { windows, matches, appPids } = listed;
+				const { windows, matches, appPids, running } = listed;
 				// Untyped scripts may pass nothing or `null`, which the filter accepts as no filter: a desktop with one
 				// window returns it, and otherwise the error names the missing selector.
 				const unfiltered =
@@ -2014,10 +2907,13 @@ export class ComputerWorkerCore {
 				if (matches.length === 0) {
 					const app = typeof selector === "object" ? selector?.app : undefined;
 					const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
+					// A retained handle re-resolves by its id, so this is how a window that closed under it reads.
 					const lead = unfiltered
 						? `${unfiltered}, and none is open`
-						: `no window matches ${JSON.stringify(selector)}`;
-					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids)}`);
+						: id === undefined
+							? `no window matches ${describeFilter(selector)}`
+							: `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
+					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids, running)}`);
 				}
 				if (matches.length > 1) {
 					const candidates = matches
@@ -2028,7 +2924,7 @@ export class ComputerWorkerCore {
 					const more = omitted > 0 ? `\n… ${omitted} more` : "";
 					const lead = unfiltered
 						? `${unfiltered}; pass a window id or filter to pick one`
-						: `multiple windows match ${JSON.stringify(selector)}`;
+						: `multiple windows match ${describeFilter(selector)}`;
 					throw new ToolError(`${lead}:\n${candidates}${more}`);
 				}
 				return makeWin(matches[0]!);
@@ -2086,6 +2982,7 @@ export class ComputerWorkerCore {
 		} catch {
 			// Closing is best-effort; the worker is exiting and has no request to report this against.
 		} finally {
+			this.#canvasBases.clear();
 			this.#session = undefined;
 			this.#guarded = undefined;
 			this.#sessionInit = undefined;

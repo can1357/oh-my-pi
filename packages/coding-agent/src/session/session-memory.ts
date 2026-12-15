@@ -65,7 +65,7 @@ export interface SessionMemoryHost {
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
-	refreshBaseSystemPrompt(): Promise<void>;
+	proposeHeadRefresh(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
 
@@ -278,7 +278,7 @@ export class SessionMemory {
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
 		if (resetHindsight || resetMnemopi || resetCognee || hadPromotedMemoryPrompt) {
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		}
 	}
 
@@ -415,7 +415,7 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {

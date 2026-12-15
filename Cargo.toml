@@ -359,6 +359,7 @@ webrtc = "0.21.1"
 # System & Platform
 # ──────────────────────────────────────────────────────────────────────────────
 libc = "0.2.191"
+windows = "=0.62.2"
 windows-sys = { version = "0.61", features = [
    "Win32_Foundation",
    "Win32_Globalization",

@@ -56,7 +56,6 @@ import {
 	wordEndAfter,
 	wordStartBefore,
 } from "@oh-my-pi/pi-tui/term/widgets/editor";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
@@ -68,6 +67,7 @@ import {
 	type RichTextPart,
 	type TspEditorDecoration,
 	type TspEffect,
+	type TspHostChip,
 	type TspPickerLevel,
 	type TspSpan,
 	type TspText,
@@ -105,7 +105,8 @@ import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser"
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
-import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
+import type { MentionPopupTerm, PopupTerm } from "../styles/composer/popup";
+import { CompletionPopup, plainLine } from "./completion-popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
 	type AttachmentLoad,
@@ -234,6 +235,8 @@ export interface ComposerSlots {
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
 	readonly dictation?: JSXNode;
+	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
+	readonly hostChips?: () => readonly TspHostChip[];
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -352,6 +355,8 @@ export interface ComposerOptions {
 	readonly disableSubmit?: boolean;
 	/** Recording or transcription still owns the draft. Its own submit trigger may send; the user may not. */
 	readonly dictating?: Accessor<boolean>;
+	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
+	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -419,11 +424,6 @@ const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
 	python: "python",
 	btw: "question",
 };
-
-/** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
-function plainLine(text: string): string {
-	return flattenLine(stripControl(text));
-}
 
 /** A draft's structure and the image slots it refers to. */
 interface DraftState {
@@ -576,6 +576,7 @@ export class Composer {
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
 	readonly #caret: Signal<"drawn" | "terminal">;
+	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
 
@@ -1348,6 +1349,11 @@ export class Composer {
 	 */
 	#hiddenSigil(): number {
 		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
+	}
+
+	/** The completion source dialog fields share for their `@` paths. */
+	autocomplete(): AutocompleteProvider | undefined {
+		return this.#autocomplete;
 	}
 
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
@@ -2835,6 +2841,14 @@ export class Composer {
 		return this.#caret();
 	}
 
+	/** Show the terminal caret on the draft while `node` holds focus and forwards its input here; returns the release. */
+	lendCaretFocus(node: UiNode): () => void {
+		this.#caretFocus.set(node);
+		return () => {
+			if (this.#caretFocus.peek() === node) this.#caretFocus.set(undefined);
+		};
+	}
+
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	setImeSafeCursor(enabled: boolean): void {
 		this.#imeSafeCursor.set(enabled);
@@ -2980,6 +2994,7 @@ export class Composer {
 			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
 			const glyph = this.#caretGlyph();
 			const terminal = this.#caret() === "terminal" && glyph === undefined;
+			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
@@ -2990,6 +3005,7 @@ export class Composer {
 					: glyph !== undefined || m === null || m === "insert" || m === "replace"
 						? "bar"
 						: "block",
+				...(caretFocus ? { caretFocus } : {}),
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
@@ -3340,56 +3356,27 @@ export class Composer {
 				open.items[0]?.inlineAction?.accept === "pick"
 					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
 					: this.#completionMark(open.prefix);
-			const pick = (value: string) => {
-				const index = open.items.findIndex(item => item.value === value);
-				if (index !== -1) this.#accept(open, "complete", index);
-			};
 			const popupTerm: PopupTerm = open.prefix.startsWith("/")
 				? { columns: [12, 32], descriptionRows: 2 }
 				: { columns: [32, 32] };
 			return (
-				<overlay key="complete" role="omp.autocomplete" anchor={{ caret: "line/input" }} term={popupTerm}>
-					<col role="omp.select">
-						<list
-							key="list"
-							empty="No items"
-							max={{ lines: this.#autocompleteMaxVisible() }}
-							selected={open.items[open.selected]?.value}
-							onSelect={pick}
-							onActivate={pick}
-						>
-							{open.items.map(item => {
-								const rowLabel = item.label ?? item.value;
-								const label = plainLine(rowLabel);
-								const glyph = item.icon && plainLine(item.icon);
-								// The terminal look keeps the row as listed; Tern gets a live `Label: state`
-								// description split into the static detail and the state as the item's value.
-								const term: PopupItemTerm = {
-									...(glyph ? { glyph } : {}),
-									label: rowLabel,
-									detail: item.description ?? "",
-								};
-								const marked = mark !== "" && label.toLowerCase().startsWith(mark) ? mark.length : 0;
-								const spans: TspSpan[] =
-									marked === 0 ? [{ t: label }] : [{ s: "mark", t: label.slice(0, marked) }];
-								if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
-								if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
-								const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-								const state = item.state ? plainLine(item.state) : "";
-								return (
-									<item
-										key={item.value}
-										icon={item.iconName || undefined}
-										label={spans}
-										term={term}
-										detail={detail ? [{ s: "muted", t: detail }] : undefined}
-										value={state ? [{ s: "muted", t: state }] : undefined}
-									/>
-								);
-							})}
-						</list>
-					</col>
-				</overlay>
+				<CompletionPopup
+					items={open.items}
+					selected={open.selected}
+					mark={mark}
+					caret="line/input"
+					maxLines={this.#autocompleteMaxVisible()}
+					term={popupTerm}
+					onPick={index => this.#accept(open, "complete", index)}
+					onRun={index => {
+						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
+						// before an edit run nothing (Enter would send the draft as typed).
+						if (open.revision !== this.#revision) return;
+						const chosen: Completion = { ...open, selected: index, chosen: true };
+						this.#completion.set(chosen);
+						this.#accept(chosen, "enter", index);
+					}}
+				/>
 			);
 		};
 
@@ -3450,14 +3437,16 @@ export class Composer {
 		);
 
 		const view = (
+			// Keyed: a dialog or an approval drawn before it in the dock leaves its wire id (Tern's element) as it is.
 			<col
+				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
 					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
-				folded={() => (this.#faint() ? true : undefined)}
+				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
 					if (act === "submit") {
@@ -3477,7 +3466,13 @@ export class Composer {
 					{modeChip}
 					{field}
 				</row>
-				<row key="bar" role="omp.composer.bar" align="center" gap="sm">
+				<row
+					key="bar"
+					role="omp.composer.bar"
+					align="center"
+					gap="sm"
+					hostChips={() => this.#slots().hostChips?.()}
+				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}

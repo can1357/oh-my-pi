@@ -27,10 +27,11 @@ const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /**
  * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
  * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
- * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p`. Short mixed-case groups and digits between
- * letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p` or `580xx`. Short mixed-case groups and digits
+ * between letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that
+ * shape.
  */
-const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}[a-zA-Z])$/;
+const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}(?:[a-z]{1,2}|[A-Z]{1,2}))$/;
 // A readable name has at least one part with lowercase words in it.
 const NAME_WORD_RE = /[a-z]{3}/;
 const NAME_SEPARATOR_RE = /[-_.,()<>[\]{}&]+|::/;

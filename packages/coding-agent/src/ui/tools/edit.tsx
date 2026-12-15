@@ -380,9 +380,9 @@ function editHead(facts: HeadFacts): ToolHead {
 	};
 }
 
-/** A file's diff: hunks for Tern, the compact text for the terminal. */
-function DiffNode(props: { readonly diff: string; readonly path: string }): JSXNode {
-	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} />;
+/** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
+function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
+	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
 }
 
 /** A file's section in a multi-file view: path and its `+a −r` head. */
@@ -568,7 +568,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 					) : preview.notice ? (
 						<NoteText message={preview.notice} />
 					) : (
-						<DiffNode diff={preview.diff ?? ""} path={preview.path} />
+						<DiffNode diff={preview.diff ?? ""} path={preview.path} stream={spinning} />
 					)}
 				</FileSection>,
 			);
@@ -583,7 +583,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		const text = diff ?? str(args.newText) ?? str(args.new_string) ?? str(args.patch);
 		if (previewDiff || (diff && args.op)) {
 			diffText = previewDiff ?? diff ?? "";
-			body.push(<DiffNode diff={diffText} path={facts.rawPath} />);
+			body.push(<DiffNode diff={diffText} path={facts.rawPath} stream={spinning} />);
 		} else if (text) {
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (context.editDiffPreview) {
@@ -593,7 +593,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			else if (preview.diff) {
 				diffText = preview.diff;
 				line = preview.firstChangedLine;
-				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} />);
+				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} stream={spinning} />);
 			}
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
@@ -636,7 +636,11 @@ function fileParts(
 	args?: EditArgs,
 ): FileParts {
 	const details = result.details;
-	const isError = Boolean(result.isError ?? (details && "isError" in details ? details.isError : false));
+	// Rejected operations beside applied ones: error-styled, but the diff landed.
+	const rejected = details?.rejected ? sanitizeText(details.rejected) : undefined;
+	const isError =
+		rejected !== undefined || Boolean(result.isError ?? (details && "isError" in details ? details.isError : false));
+	const failed = isError && rejected === undefined;
 	const first = args?.edits?.[0];
 	const mode = context.editMode;
 	const hashlineFirst =
@@ -656,10 +660,10 @@ function fileParts(
 	// Details that only class a failure leave the streamed preview to locate it.
 	const preview = details && !("errorKind" in details && details.errorKind) ? undefined : context.editDiffPreview;
 	const previewDiff = preview && !preview.error ? preview.diff : undefined;
-	const diffText = isError ? undefined : details?.diff || previewDiff;
+	const diffText = failed ? undefined : details?.diff || previewDiff;
 	const line =
 		(preview && !preview.error ? preview.firstChangedLine : undefined) ||
-		(details && !isError ? details.firstChangedLine : undefined);
+		(details && !failed ? details.firstChangedLine : undefined);
 	const shown = shownPath(detailPath ?? rawPath);
 	const diagnostics = details?.diagnostics as FileDiagnostics | undefined;
 	// The head shows the argument paths but links the files the edit resolved
@@ -676,7 +680,7 @@ function fileParts(
 			: undefined;
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
-	if (isError) {
+	if (failed) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
 		errorText =
 			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
@@ -686,6 +690,7 @@ function fileParts(
 	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
+	if (rejected) body.push(<ErrorText message={rejected} />);
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
@@ -711,8 +716,8 @@ function fileParts(
 	} else {
 		const parts: EditBodyPart[] = [];
 		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
-		const headerDiff = isError ? undefined : details?.diff || previewDiff;
-		if (isError) {
+		const headerDiff = failed ? undefined : details?.diff || previewDiff;
+		if (failed) {
 			if (errorText) parts.push({ k: "error", text: errorText });
 		} else if (details?.diff) parts.push({ k: "diff", diff: details.diff, path: rawPath });
 		else if (diffNotice) parts.push({ k: "note", text: diffNotice });
@@ -725,6 +730,7 @@ function fileParts(
 			if (preview.error) parts.push({ k: "error", text: preview.error });
 			else if (preview.diff) parts.push({ k: "diff", diff: preview.diff, path: rawPath });
 		}
+		if (rejected) parts.push({ k: "error", text: rejected });
 		if (diagnostics) parts.push({ k: "diagnostics", diagnostics });
 		card = {
 			kind: "card",
@@ -771,8 +777,10 @@ function resultView(
 		let removed = 0;
 		const cards: EditCard[] = [];
 		const done: string[] = [];
+		let failed = false;
 		const body: JSXNode[] = perFile.map(file => {
 			const parts = fileParts({ content: [], details: file, isError: file.isError }, state, context);
+			failed ||= parts.isError;
 			added += parts.head.added;
 			removed += parts.head.removed;
 			done.push(parts.head.path);
@@ -798,7 +806,7 @@ function resultView(
 				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
 			}),
 			body,
-			tone: perFile.some(file => file.isError) ? "error" : undefined,
+			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
 			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
 		};

@@ -882,7 +882,7 @@ describe("cogneeBackend", () => {
 				getMnemopiSessionState: () => undefined,
 				takeMnemopiSessionState: () => undefined,
 				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				replaceMemoryTools: async () => {},
 			} as unknown as SessionMemoryHost;
 			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
@@ -963,7 +963,7 @@ describe("cogneeBackend", () => {
 			getMnemopiSessionState: () => undefined,
 			takeMnemopiSessionState: () => undefined,
 			restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-			refreshBaseSystemPrompt: async () => {},
+			proposeHeadRefresh: async () => {},
 			replaceMemoryTools: async () => {},
 		} as unknown as SessionMemoryHost;
 		const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: "/tmp" });
@@ -1034,7 +1034,7 @@ describe("cogneeBackend", () => {
 				getMnemopiSessionState: () => undefined,
 				takeMnemopiSessionState: () => undefined,
 				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				replaceMemoryTools: async () => {},
 			} as unknown as SessionMemoryHost;
 			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
@@ -1099,7 +1099,7 @@ describe("cogneeBackend", () => {
 				getMnemopiSessionState: () => undefined,
 				takeMnemopiSessionState: () => undefined,
 				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				replaceMemoryTools: async () => {},
 			} as unknown as SessionMemoryHost;
 			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
@@ -1179,7 +1179,7 @@ describe("cogneeBackend", () => {
 				getMnemopiSessionState: () => undefined,
 				takeMnemopiSessionState: () => undefined,
 				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				replaceMemoryTools: async () => {},
 			} as unknown as SessionMemoryHost;
 			const memoryA = new SessionMemory(hostA, { memoryEnabled: true, memoryAgentDir: temp.path() });
@@ -1218,7 +1218,7 @@ describe("cogneeBackend", () => {
 				getMnemopiSessionState: () => undefined,
 				takeMnemopiSessionState: () => undefined,
 				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
-				refreshBaseSystemPrompt: async () => {},
+				proposeHeadRefresh: async () => {},
 				replaceMemoryTools: async () => {},
 			} as unknown as SessionMemoryHost;
 			const memoryB = new SessionMemory(hostB, { memoryEnabled: true, memoryAgentDir: temp.path() });
