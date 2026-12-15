@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `Host.nativePending?.()` to delay sending content to scrollback until Tern confirms native rendering or the host switches to terminal rows ([#22973](https://github.com/can1357/oh-my-pi/pull/22973) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
@@ -22,9 +26,6 @@
 ### Changed
 
 - The ASCII symbol set now displays the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
-- `SurfaceTemplate.holdDock`: while it reads false, an inline dock rises under content that shrank instead of being held at the screen bottom over blank rows.
-- Kitty images can be sent as file paths (`t=f`) instead of base64 data: install `BlobFiles` with `setBlobFiles` (`@oh-my-pi/pi-tui/native/blobs`) and the driver asks the terminal at startup whether it reads them. `PI_NO_KITTY_FILES=1` turns it off.
-- Use `Host.nativePending?.()` to delay sending content to scrollback until Tern confirms native rendering or the host switches to terminal rows.
 
 ### Fixed
 
