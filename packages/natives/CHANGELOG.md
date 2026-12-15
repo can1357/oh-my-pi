@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed X11 annotations disappearing when the agent cursor moved over their window, and `presentCanvas` failing with `WindowUnavailable` while the cursor was over it ([#22965](https://github.com/can1357/oh-my-pi/pull/22965) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
