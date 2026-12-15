@@ -1102,6 +1102,40 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Restore a moved-aside backup only when no peer recreated the target in
+	 * the meantime. The restore links instead of renaming so a peer journal
+	 * created after the move-aside keeps its path; the backup stays beside it.
+	 */
+	#restoreEpermBackupSync(backupPath: string, targetPath: string): void {
+		try {
+			fs.linkSync(backupPath, targetPath);
+		} catch (err) {
+			if (hasFsCode(err, "EEXIST") || fs.existsSync(targetPath)) {
+				logger.warn("Kept EPERM backup beside a recreated peer journal", {
+					sessionFile: targetPath,
+					backupPath,
+				});
+				return;
+			}
+			try {
+				this.renameSync(backupPath, targetPath);
+			} catch (renameErr) {
+				logger.warn("Failed to restore backup after commitGuard refusal", {
+					sessionFile: targetPath,
+					backupPath,
+					error: toError(renameErr).message,
+				});
+			}
+			return;
+		}
+		try {
+			fs.unlinkSync(backupPath);
+		} catch {
+			// Both paths now hold the journal; a leftover backup is harmless.
+		}
+	}
+
 	#replaceSessionFileAfterEpermSync(
 		tempPath: string,
 		targetPath: string,
@@ -1127,11 +1161,7 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			publish = !(commitGuard && !commitGuard());
 		} catch (err) {
-			try {
-				this.renameSync(backupPath, targetPath);
-			} catch {
-				// Keep the original guard failure as the propagated error.
-			}
+			this.#restoreEpermBackupSync(backupPath, targetPath);
 			throw toError(err);
 		}
 		if (!publish) {
@@ -1139,15 +1169,7 @@ export class FileSessionStorage implements SessionStorage {
 			// move-aside and this point. Restore the moved-aside file so we do
 			// not overwrite it with our staged (stale) body, and drop the temp
 			// so `writeTextAtomic`'s "discard on abandon" contract holds.
-			try {
-				this.renameSync(backupPath, targetPath);
-			} catch (restoreErr) {
-				logger.warn("Failed to restore backup after commitGuard rejection", {
-					sessionFile: targetPath,
-					backupPath,
-					error: toError(restoreErr).message,
-				});
-			}
+			this.#restoreEpermBackupSync(backupPath, targetPath);
 			this.#discardTemp(tempPath, targetPath);
 			return;
 		}

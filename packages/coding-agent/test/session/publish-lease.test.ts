@@ -96,6 +96,40 @@ it("restores the EPERM backup when the ownership guard throws after move-aside",
 	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
 }, 15_000);
 
+it("keeps a peer journal recreated after the EPERM move-aside when the guard throws", async () => {
+	using dir = TempDir.createSync("omp-eperm-peer-");
+	const file = dir.join("session.jsonl");
+	const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+	class PeerEpermStorage extends FileSessionStorage {
+		armed = false;
+
+		override renameSync(from: string, to: string): void {
+			if (this.armed && from.endsWith(".tmp") && to === file) throw eperm;
+			super.renameSync(from, to);
+		}
+	}
+	const storage = new PeerEpermStorage();
+	storage.writeTextSync(file, "original\n");
+	storage.armed = true;
+	let calls = 0;
+	await expect(
+		storage.writeTextAtomic(file, "replacement\n", {
+			commitGuard: () => {
+				calls++;
+				if (calls === 4) {
+					fs.writeFileSync(file, "peer\n");
+					throw new Error("enrollment refused");
+				}
+				return true;
+			},
+		}),
+	).rejects.toThrow("enrollment refused");
+	expect(fs.readFileSync(file, "utf8")).toBe("peer\n");
+	const names = fs.readdirSync(dir.path());
+	expect(names).toContain("session.jsonl");
+	expect(names.some(name => name.endsWith(".bak"))).toBe(true);
+}, 15_000);
+
 it("refuses a synchronous publish whose guard is lost during the EPERM fallback", async () => {
 	using dir = TempDir.createSync("omp-sync-eperm-guard-");
 	const file = dir.join("session.jsonl");
