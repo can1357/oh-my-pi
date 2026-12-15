@@ -24,6 +24,7 @@ const gatewayModel = (id: string): Model =>
 		maxTokens: 64_000,
 	});
 const ANTHROPIC_MODEL = gatewayModel("anthropic/claude-sonnet-4.5");
+const GOOGLE_MODEL = gatewayModel("google/gemini-4-neon");
 const OPENAI_MODEL = gatewayModel("openai/gpt-5.4");
 const WORKERS_MODEL = gatewayModel("workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct");
 const CREDENTIAL = serializeCloudflareCredential({
@@ -130,7 +131,8 @@ describe("Cloudflare AI Gateway", () => {
 	});
 
 	test.each([
-		// Workers AI keeps its provider namespace on the compat route.
+		// The compat route needs the full model id to choose the provider.
+		[GOOGLE_MODEL, `${GATEWAY}/compat/chat/completions`, "google/gemini-4-neon"],
 		[WORKERS_MODEL, `${GATEWAY}/compat/chat/completions`, "workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct"],
 		[OPENAI_MODEL, `${GATEWAY}/openai/chat/completions`, "gpt-5.4"],
 	])("streams %#: gateway auth only, no upstream bearer", async (model, url, wireModel) => {

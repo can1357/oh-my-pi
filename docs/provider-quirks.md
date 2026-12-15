@@ -892,7 +892,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/cere
 
 ## Cloudflare AI Gateway (`cloudflare-ai-gateway`)
 
-Cloudflare AI Gateway proxies requests through Cloudflare's edge infrastructure to model providers, utilizing the Anthropic Messages transport. Base URLs require substituting `<account>` and `<gateway>` path placeholders with the user's specific Cloudflare account ID and gateway slug in model configurations.
+Cloudflare AI Gateway routes `anthropic/` and `openai/` models to their native endpoints without the provider prefix. Google Gemini and Workers AI use `/compat/chat/completions` with the full model ID, such as `google/gemini-4-neon`.
 
 ### Special casings
 
@@ -912,7 +912,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/clou
 
 - **Authentication Prompt**: Declared in `packages/catalog/src/compat/rules/auth/cloudflare-ai-gateway.kdl` (`login "custom" hook="cloudflare-ai-gateway"`), implemented in `packages/ai/src/registry/oauth/cloudflare-ai-gateway.ts` (with transport in `packages/ai/src/registry/cloudflare-ai-gateway.ts`), prompting for a Cloudflare AI Gateway token/API key (`cf-aig-...`) and directing users to Cloudflare's authentication documentation.
 - **Environment Variable**: Reads API key credentials from `CLOUDFLARE_AI_GATEWAY_API_KEY` (`packages/catalog/src/compat/rules/providers/cloudflare-ai-gateway.kdl`).
-- **Account & Gateway Resolution**: Uses `https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic` as the base URL template where `<account>` and `<gateway>` placeholders are replaced with the user's Cloudflare account ID and gateway slug (`packages/catalog/src/provider-models/openai-compat.ts:cloudflareAiGatewayModelManagerOptions`).
+- **Account & Gateway Resolution**: OMP fills in the account ID and gateway slug in `https://gateway.ai.cloudflare.com/v1/<account>/<gateway>` from the stored login or environment variables.
 
 ### Catalog model handling
 
