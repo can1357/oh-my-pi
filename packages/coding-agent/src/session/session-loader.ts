@@ -523,7 +523,10 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		const stat = storage instanceof FileSessionStorage ? fs.statSync(filePath, { bigint: true }) : undefined;
+		const stat =
+			storage.statSync === FileSessionStorage.prototype.statSync
+				? fs.statSync(filePath, { bigint: true })
+				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		const loaded = await loadWithKnownSize(filePath, storage, size, options);
 		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
