@@ -13,7 +13,6 @@ describe("ensureTokenFile", () => {
 
 		const onDisk = (await fs.readFile(file, "utf8")).trim();
 		expect(new Set(tokens)).toEqual(new Set([onDisk]));
-		expect(await fs.readdir(path.dirname(file))).toEqual(["auth-broker.token"]);
 	});
 
 	test("replaces a blank token file", async () => {

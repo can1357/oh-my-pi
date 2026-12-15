@@ -4,7 +4,9 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { writeFileAtomically } from "../utils/atomic-file";
 
 /** Read a token file; `null` when it is missing or blank. */
 export async function readTokenFile(file: string): Promise<string | null> {
@@ -18,56 +20,37 @@ export async function readTokenFile(file: string): Promise<string | null> {
 	}
 }
 
-/** Write `token` to a new temp file next to `file`, readable only by the current user; returns its path. */
-async function writeTempToken(file: string, token: string): Promise<string> {
-	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	const temp = `${file}.${process.pid}.${crypto.randomUUID()}`;
-	await fs.writeFile(temp, token, { mode: 0o600, flag: "wx" });
-	return temp;
-}
-
-/** Replace the token file in one step, so a concurrent reader never sees it blank or half-written. */
-async function writeTokenFile(file: string, token: string): Promise<void> {
-	const temp = await writeTempToken(file, token);
-	try {
-		await fs.rename(temp, file);
-	} finally {
-		await fs.rm(temp, { force: true });
-	}
-}
-
 /** Generate a random URL-safe bearer token. */
 function generateToken(): string {
 	return crypto.randomBytes(32).toString("base64url");
 }
 
 /**
- * Read the token at `file`, creating it when missing. The token is written to a private temp file
- * and published with a hard link, which fails when the file exists, so concurrent first runs agree
- * on one token and never read a half-written file.
+ * Run `fn` while holding the cross-process lock for the token `file`. The parent folder is created
+ * first because the lock lives next to the file.
+ */
+async function withTokenFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	return withFileLock(file, fn);
+}
+
+/**
+ * Read the token at `file`, creating it when missing. Creation runs under a cross-process lock, so
+ * concurrent first runs agree on one token, and the file is replaced in one step, so a reader
+ * without the lock never sees it blank or half-written.
  */
 export async function ensureTokenFile(file: string): Promise<string> {
 	const existing = await readTokenFile(file);
 	if (existing) return existing;
 
-	const token = generateToken();
-	const temp = await writeTempToken(file, token);
-	try {
-		try {
-			await fs.link(temp, file);
-			return token;
-		} catch (err) {
-			if (!isEexist(err)) throw err;
-		}
-		// Another process published its token first: use that one.
+	return withTokenFileLock(file, async () => {
+		// Another process may have created the token while this one waited for the lock.
 		const winner = await readTokenFile(file);
 		if (winner) return winner;
-		// The existing file is blank: replace it, then return what is on disk in case another process replaced it too.
-		await fs.rename(temp, file);
-		return (await readTokenFile(file)) ?? token;
-	} finally {
-		await fs.rm(temp, { force: true });
-	}
+		const token = generateToken();
+		await writeFileAtomically(file, token);
+		return token;
+	});
 }
 
 /**
@@ -78,7 +61,7 @@ export async function printTokenFile(file: string, options: { regenerate?: boole
 	let token: string;
 	if (options.regenerate) {
 		token = generateToken();
-		await writeTokenFile(file, token);
+		await withTokenFileLock(file, () => writeFileAtomically(file, token));
 	} else {
 		token = await ensureTokenFile(file);
 	}
