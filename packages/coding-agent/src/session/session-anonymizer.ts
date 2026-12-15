@@ -111,6 +111,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"readSummarize",
 		"memory",
 		"isolated",
+		"ask",
 		"streamIndex",
 		"errorStatus",
 		"errorId",

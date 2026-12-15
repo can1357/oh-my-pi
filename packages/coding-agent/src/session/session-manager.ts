@@ -6156,6 +6156,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			mcpServers: entry.mcpServers,
 			readSummarize: entry.readSummarize,
 			memory: entry.memory,
+			...(entry.ask ? { ask: true } : undefined),
 			skills: entry.skills,
 			hiddenSkills: entry.hiddenSkills,
 			spawns: entry.spawns,

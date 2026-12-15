@@ -16,6 +16,9 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
+import type { ExtensionFormDialogResult } from "../../src/extensibility/extensions/types";
+import type { AskDialogHost } from "../../src/tools/ask-host";
+import { type ImageAttachmentSource, imageAttachmentSource } from "../../src/utils/image-source";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
 
@@ -70,6 +73,17 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	/** Exercise an AskDialogHost across the worker codec (isAvailable, notifyAsk, presentForm, AbortSignal). */
+	askHostRoundTrip(
+		host: AskDialogHost,
+		html: string,
+		waitForAbortTrigger?: () => Promise<void>,
+	): Promise<{
+		available: boolean;
+		answer?: ExtensionFormDialogResult;
+		imageSources?: Array<[string, Array<ImageAttachmentSource | undefined>]>;
+		aborted?: boolean;
+	}>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -242,6 +256,33 @@ function buildProbe(): IntegrationsProbe {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
 			};
+		},
+		askHostRoundTrip: async (host, html, waitForAbortTrigger) => {
+			const available = host.isAvailable();
+			host.notifyAsk();
+			const controller = new AbortController();
+			if (waitForAbortTrigger) {
+				void waitForAbortTrigger().then(() => controller.abort("worker-cancelled"));
+			}
+			try {
+				const answer = await host.presentForm(html, {
+					signal: controller.signal,
+					title: "Worker Title",
+					sourceAgentId: "Worker-1",
+				});
+				const imageSources: Array<[string, Array<ImageAttachmentSource | undefined>]> = [];
+				if (answer?.images) {
+					for (const [name, list] of answer.images.entries()) {
+						imageSources.push([name, list.map(image => imageAttachmentSource(image))]);
+					}
+				}
+				return { available, answer, ...(imageSources.length > 0 ? { imageSources } : undefined) };
+			} catch (error) {
+				if (error instanceof Error && error.name === "AbortError") {
+					return { available, aborted: true };
+				}
+				throw error;
+			}
 		},
 	};
 }

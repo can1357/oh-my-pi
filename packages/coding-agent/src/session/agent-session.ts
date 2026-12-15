@@ -160,6 +160,7 @@ import {
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
+import type { AskDialogHost } from "../tools/ask-host";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
@@ -1518,6 +1519,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	/** Manager of this session's root, used for its own job queries and deliveries. */
 	readonly #asyncJobManager: AsyncJobManagerApi | undefined;
+	/** Root session's raw-UI ask host, forwarded to cold-revived subagents. */
+	readonly #rootAskHost: AskDialogHost | undefined;
 	/** Clears this session's owner delivery sink registration; set when a manager + agent id exist. */
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
 	/**
@@ -2912,6 +2915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#ownedAsyncJobManager = config.ownedAsyncJobManager;
 		this.#asyncJobManager = config.asyncJobManager ?? config.ownedAsyncJobManager;
+		this.#rootAskHost = config.rootAskHost;
 		const modelControlsHost: ModelControlsHost = {
 			agent: this.agent,
 			settings: this.settings,
@@ -4143,6 +4147,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
 		return this.#asyncJobManager;
+	}
+
+	get rootAskHost(): AskDialogHost | undefined {
+		return this.#rootAskHost;
 	}
 
 	/**
@@ -17958,7 +17966,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const targetIsAskResult =
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask";
+			targetEntry.message.toolName === "ask" &&
+			!(isRecord(targetEntry.message.details) && typeof targetEntry.message.details.asyncJobId === "string");
 		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
 		const cutMessage =
 			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
@@ -18001,9 +18010,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			options.allowAskReopen &&
 			!options.reanswerAskResult &&
+			targetIsAskResult &&
 			targetEntry.type === "message" &&
-			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask"
+			targetEntry.message.role === "toolResult"
 		) {
 			const toolCallId = targetEntry.message.toolCallId;
 			const html = this.#recoverAskReanswerHtml(targetEntry.parentId, toolCallId);
