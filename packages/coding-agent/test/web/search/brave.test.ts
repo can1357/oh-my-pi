@@ -13,8 +13,7 @@ afterEach(() => {
 function captureQuery(): { fetch: FetchImpl; seen: { q?: string } } {
 	const seen: { q?: string } = {};
 	const fetch: FetchImpl = async (input, _init) => {
-		const url =
-			typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
+		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 		seen.q = new URL(url).searchParams.get("q") ?? undefined;
 		return Response.json({ web: { results: [] } });
 	};
@@ -46,10 +45,17 @@ describe("Brave site: query shaping", () => {
 		expect(q).not.toContain("/");
 	});
 
-	it("strips the path from an excluded path-scoped site: directive", async () => {
-		const q = await querySentToBrave("-site:huggingface.co/zai-org/GLM-5 GLM-5");
-		expect(q).toContain("-site:huggingface.co");
+	it("does not widen a path-scoped exclusion on the included host to a whole-domain exclusion", async () => {
+		const q = await querySentToBrave("site:huggingface.co -site:huggingface.co/zai-org/GLM-5 GLM-5");
+		expect(q).toContain("site:huggingface.co");
+		expect(q).not.toContain("-site:");
 		expect(q).not.toContain("zai-org");
+		expect(q).toContain("GLM-5");
+	});
+
+	it("keeps a host-only exclusion in the Brave query", async () => {
+		const q = await querySentToBrave("-site:example.com GLM-5");
+		expect(q).toContain("-site:example.com");
 		expect(q).toContain("GLM-5");
 	});
 });

@@ -119,8 +119,8 @@ async function callBraveSearch(
 ): Promise<{ response: BraveSearchResponse; requestId?: string }> {
 	const numResults = Math.floor(clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS));
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	/* Brave only filters by domain/subdomain; path-scoped site: is enforced centrally by the post-filter. */
-	const braveParsed = { ...parsed, sites: siteHosts(parsed.sites), excludedSites: siteHosts(parsed.excludedSites) };
+	/* Brave only filters by host; path-scoped site: values are enforced centrally by the post-filter. */
+	const braveParsed = { ...parsed, sites: siteHosts(parsed.sites), excludedSites: parsed.excludedSites.filter(site => !site.includes("/")) };
 	const query = parsed.hasDirectives ? formatQuery(braveParsed, BRAVE_QUERY_SYNTAX) : params.query;
 	if (query.length > MAX_QUERY_CHARACTERS) {
 		throw new SearchProviderError(
