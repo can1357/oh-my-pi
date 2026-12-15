@@ -368,7 +368,8 @@ function computerCaller(
 	};
 }
 
-const COMPUTER_RUN_SCOPE: readonly string[] = ["desktop", "wait", "assert"];
+/** Names a `computer.run(fn)` function receives; `computer` is the run's `desktop` under the name models also write. */
+const COMPUTER_RUN_SCOPE: readonly string[] = ["desktop", "computer", "wait", "assert"];
 
 function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams): string {
 	if (params.action === "call") return renderComputerCall(params.chain);

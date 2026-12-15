@@ -356,9 +356,13 @@ class FakeNativeSession implements NativeDesktopSession {
 	async axSnapshot(_target: string, _opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }> {
 		return { text: "- button [ref=e1]", covered: this.covered };
 	}
-	async axQuery(_target: string, _query: AxQuery): Promise<AxNode[]> {
-		return [axNode];
-	}
+	axFind: NativeDesktopSession["axFind"] = async (_target: string, _query: AxQuery) => ({
+		nodes: [axNode],
+		complete: true,
+		visited: 1,
+		truncated: false,
+		unread: 0,
+	});
 	async axElementAt(): Promise<AxNode | null> {
 		return axNode;
 	}
@@ -889,7 +893,7 @@ describe("computer prelude", () => {
 			{ action: "run", fn: "(_scope, count) => count", args: [7] },
 			context,
 		);
-		expect(calls[1]?.code).toBe("return await ((_scope, count) => count)({ desktop, wait, assert }, 7);");
+		expect(calls[1]?.code).toBe("return await ((_scope, count) => count)({ desktop, computer, wait, assert }, 7);");
 		expect(functionResult.details).toMatchObject({ value: { windows: 1 } });
 
 		await prelude.invoke(call(["window", "42"], ["ax", { maxDepth: 3 }]), context);
@@ -1834,6 +1838,43 @@ describe("computer worker round trips", () => {
 		expect(await value("await globalThis.retainedEl.bounds()")).toEqual({ x: 7, y: 8, width: 9, height: 10 });
 	});
 
+	it("names a predicate wait's condition, polls and elapsed time when it stays false", async () => {
+		const message = (
+			await worker().error('await wait(() => false, { timeout: 60, interval: 10, label: "Save sheet open" })')
+		).message;
+		expect(message).toStartWith(
+			'wait(predicate) timed out after 60ms waiting for "Save sheet open": the predicate stayed false through ',
+		);
+		expect(message).toMatch(/through \d+ polls over \d+ms\./);
+		expect(message).toContain("does not show earlier input failed");
+		expect((await worker().error("await wait(() => false, { label: 3 })")).message).toBe(
+			"wait label must be a string naming the awaited condition",
+		);
+	});
+
+	it("resolves `computer` inside a run to the run's desktop helpers", async () => {
+		expect(
+			await worker().value('return [computer === desktop, (await computer.window("42")).id]', { readOnly: true }),
+		).toEqual([true, "42"]);
+		const native = new FakeNativeSession();
+		await worker(native).error('await (await computer.window("42")).click(1, 2)', { readOnly: true });
+		expect(native.clickCount).toBe(0);
+	});
+
+	it("says an empty find on a partial walk does not prove absence, and keeps returning an array", async () => {
+		const native = new FakeNativeSession();
+		native.axFind = async () => ({ nodes: [], complete: false, visited: 5000, truncated: true, unread: 12 });
+		const result = await worker(native).run(
+			'const found = await (await desktop.window("42")).find({ title: "Row 9000" }); return [Array.isArray(found), found.length, found.complete, Object.keys(found)]',
+		);
+		expect(payloadOf(result).returnValue).toEqual([true, 0, false, []]);
+		const [note] = textsOf(result);
+		expect(note).toContain("search was partial (read 5000 elements, 12 left unread)");
+		expect(note).toContain("before concluding it is absent");
+		native.axFind = async () => ({ nodes: [], complete: true, visited: 40, truncated: false, unread: 0 });
+		expect(await worker(native).texts('await (await desktop.window("42")).find({ title: "Row 9000" })')).toEqual([]);
+	});
+
 	describe("window selector misses", () => {
 		const desktopWindows: DesktopWindow[] = [
 			windowFixture,
@@ -1876,11 +1917,46 @@ describe("computer worker round trips", () => {
 
 		it("says the app has no window and lists every app's windows, untitled ones included", async () => {
 			const lines = (await missMessage(desktopWindows, '{ app: "Calendar" }')).split("\n");
-			expect(lines).toContain('No open window belongs to an app matching "Calendar".');
+			expect(lines).toContain(
+				'No open window belongs to an app matching "Calendar", and no running app matches it.',
+			);
 			expect(lines).toContain('computer.apps.open("Calendar") launches it by that exact name or ID.');
 			expect(lines).toContain('- Code: 42 "Editor", 43 ""');
 			expect(lines).toContain('- Finder: 7 "Downloads"');
 			expect(lines).toContain('- TextEdit: 8 "notes.txt", 9 "draft.txt"');
+		});
+
+		it("says a running app has no listed window instead of calling it absent", async () => {
+			const native = new FakeNativeSession();
+			native.listApplications = async () => [
+				{
+					id: "com.apple.iCal",
+					name: "Calendar",
+					path: "/System/Applications/Calendar.app",
+					running: true,
+					pid: 77,
+				},
+			];
+			const [note] = (await missMessage(desktopWindows, '{ app: "calendar" }', { native })).split("\n").slice(1);
+			expect(note).toStartWith(
+				'No open window belongs to an app matching "calendar"; Calendar (pid 77) is running without a listed window',
+			);
+			expect(note).toContain('computer.window({ app: "calendar", wait: 3000 })');
+			expect(note).not.toContain("no running app");
+		});
+
+		it("says a retained handle's window is gone and how to pick it again, not a generic miss", async () => {
+			// A prelude handle's call re-resolves by id, as this rendered call does.
+			const native = new FakeNativeSession();
+			native.listWindows = async () => desktopWindows.filter(window => window.id !== "42");
+			const code = renderComputerCall([
+				{ method: "window", args: ["42"] },
+				{ method: "screenshot", args: [] },
+			]);
+			const [lead, ...rest] = (await worker(native).error(code)).message.split("\n");
+			expect(lead).toStartWith("window 42 is not listed: it closed");
+			expect(lead).toContain("computer.windows({ app })");
+			expect(rest).toContain('- Finder: 7 "Downloads"');
 		});
 
 		it("names apps.open on macOS as showing a running app's window, with no window open, and in read-only runs", async () => {
@@ -1991,7 +2067,9 @@ describe("computer worker round trips", () => {
 		expect(await value("(await desktop.window(42)).id")).toBe("42");
 		expect(await value("(await desktop.window({ id: 42 })).id")).toBe("42");
 		for (const id of [404, 99]) {
-			expect((await error(`await desktop.window(${id})`)).message.split("\n")[0]).toBe(`no window matches ${id}`);
+			expect((await error(`await desktop.window(${id})`)).message.split("\n")[0]).toStartWith(
+				`window ${id} is not listed`,
+			);
 		}
 	});
 
@@ -2406,10 +2484,13 @@ describe("expanded computer APIs", () => {
 			).rejects.toThrow("denied");
 		}
 		expect(native.captureScoped).not.toHaveBeenCalled();
-		const { returnValue: shownBasis } = await run(
-			`const {basisId}=await w.canvasBasis(); await w.presentCanvas(basisId,7,{durationMs:1}); return basisId`,
+		const { returnValue } = await run(
+			`const {basisId}=await w.canvasBasis(); const shown=await w.presentCanvas(basisId,7,{durationMs:1}); return [basisId, shown, await w.presentCanvas(basisId,7)]`,
 		);
+		const [shownBasis, shown, defaulted] = returnValue as [string, unknown, unknown];
 		expect(native.presentCanvas).toHaveBeenCalledWith("42", shownBasis, 7, false, 1);
+		expect(shown).toEqual({ canvas: 7, presented: true, durationMs: 1 });
+		expect(defaulted).toEqual({ canvas: 7, presented: true, durationMs: 60_000 });
 		expect(deny).toHaveBeenCalledTimes(2);
 	});
 
@@ -2502,11 +2583,12 @@ describe("expanded computer APIs", () => {
 			"w=await computer.window(42)",
 			`print([m for m in ${JSON.stringify(methods)} if not callable(getattr(w, m, None))])`,
 			"b=(await w.canvasBasis())['basisId']",
-			"await w.presentCanvas(b, 7, durationMs=1500, preview=True)",
+			"print(await w.presentCanvas(b, 7, durationMs=1500, preview=True))",
 			"await computer.dismissCanvas()",
 		]);
 		expect(py.exitCode).toBe(0);
 		expect(py.output).toContain("[]");
+		expect(py.output).toContain("{'canvas': 7, 'presented': True, 'durationMs': 1500}");
 		expect(native.presentCanvas).toHaveBeenCalledWith("42", expect.any(String), 7, true, 1500);
 	});
 
@@ -3837,7 +3919,13 @@ describe("retained window menu", () => {
 		await value(renderComputerCall(chain(root)));
 		native.listWindows = async () => [{ ...windowFixture, id: "43" }];
 		native.axSnapshot = async id => ({ text: `AX root ${id}` });
-		native.axQuery = async id => [{ ...axNode, title: `AX child ${id}` }];
+		native.axFind = async id => ({
+			nodes: [{ ...axNode, title: `AX child ${id}` }],
+			complete: true,
+			visited: 1,
+			truncated: false,
+			unread: 0,
+		});
 		const readOnly = { readOnly: true };
 		expect(await value(renderComputerCall(chain(root, ["ax"])), readOnly)).toBe("AX root 42");
 		// `computer.window` also takes the id as a number.
@@ -4344,9 +4432,56 @@ describe("computer background fallback", () => {
 			throw new Error(opts?.takeover === true ? "InputFailed: window 42 rejected the event" : failing.refusal);
 		};
 		expect(await failure(failing, clickTarget)).toBe(
-			`InputFailed: click fell back to takeover because ${reason}, and the takeover failed: window 42 rejected the event`,
+			`InputFailed: click failed on both routes and omp does not retry it. Background: ${reason}; nothing was sent. Takeover fallback: window 42 rejected the event. The takeover may have delivered some or all of the input: read the window to see what took effect before sending more.`,
 		);
 		expect(failing.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
+	});
+
+	it("says what a failed takeover fallback sent: nothing, or part of the input", async () => {
+		const outcome = async (rerun: string): Promise<string> => {
+			const native = new RefusingSession();
+			native.click = async (_target, _x, _y, opts) => {
+				native.sent.push(opts);
+				throw new Error(opts?.takeover === true ? rerun : native.refusal);
+			};
+			const message = await failure(native, clickTarget);
+			expect(native.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
+			return message;
+		};
+		const unsent = await outcome("InputFailed: window 42 could not be made key; no input was sent");
+		expect(unsent).toStartWith("InputFailed: click failed on both routes");
+		expect(unsent).toContain(`Background: ${reason}; nothing was sent.`);
+		expect(unsent).toEndWith("The takeover sent nothing either.");
+		const partial = await outcome("InputFailed: focus moved away; part of the text was sent before this error");
+		expect(partial).toContain("Part of the input was sent before the takeover failed");
+		expect(partial).toContain("never resend the whole input");
+	});
+
+	it("tells the model what to do after a background refusal it cannot fall back from", async () => {
+		const explicit = await failure(
+			new RefusingSession(),
+			'await (await desktop.window("42")).click(1, 2, { takeover: false })',
+		);
+		expect(explicit).toContain("without takeover: false, omp would have rerun it in takeover");
+		expect(explicit).toContain("Repeating the call takes the same route");
+		const refused = await failure(new RefusingSession(), clickTarget, "refuse");
+		expect(refused).toContain("no takeover happened. Repeating the call takes the same route");
+		expect(refused).not.toContain("without takeover: false");
+	});
+
+	it("tells the model to wait for the user and read again after an intervention, once", async () => {
+		const stepped = new RefusingSession();
+		stepped.refusal = "UserIntervened: the user was typing in Wish; nothing was sent";
+		const message = await failure(stepped, clickTarget);
+		expect(message).toStartWith(
+			"UserIntervened: the user was typing in Wish; nothing was sent; omp does not retry it",
+		);
+		expect(message).toContain("wait for the user to pause, take one fresh read of this app");
+		expect(stepped.sent).toEqual([{}]);
+		const guided = new RefusingSession();
+		guided.refusal =
+			"UserIntervened: the user was using Wish; nothing was sent; read the window again (win.ax(), win.observe() or win.screenshot()) before acting on it";
+		expect(await failure(guided, clickTarget)).toBe(guided.refusal);
 	});
 
 	describe("refuse beats the model's own foreground requests", () => {
