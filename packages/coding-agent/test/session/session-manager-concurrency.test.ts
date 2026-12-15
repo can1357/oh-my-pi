@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import { openJournal } from "../fixtures/open-journal";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -23,17 +24,6 @@ class GatedStorage extends FileSessionStorage {
 		};
 		return writer;
 	}
-}
-
-async function openJournal(manager: SessionManager) {
-	await manager.ensureOnDisk();
-	const file = manager.getSessionFile();
-	if (!file) throw new Error("Expected a session journal");
-	const id = manager.getSessionId();
-	manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
-	manager.flushSync();
-	const original = await Bun.file(file).text();
-	return { file, id, original };
 }
 
 describe("session manager ownership windows", () => {

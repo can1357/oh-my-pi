@@ -18,6 +18,7 @@ import type { DaemonClient } from "../../src/daemon/protocol";
 import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { openJournal } from "../fixtures/open-journal";
 
 async function expectPeerCanClaim(peer: DaemonClient, key: string, whileHeld?: () => Promise<void>) {
 	const claim = { profile: getSessionsDir(), key };
@@ -27,17 +28,6 @@ async function expectPeerCanClaim(peer: DaemonClient, key: string, whileHeld?: (
 	} finally {
 		await peer.call(SESSION_LEASES_KIND, "release", claim);
 	}
-}
-
-async function openJournal(manager: SessionManager, content = "before") {
-	await manager.ensureOnDisk();
-	const file = manager.getSessionFile();
-	if (!file) throw new Error("Expected a session journal");
-	const id = manager.getSessionId();
-	const entryId = manager.appendMessage({ role: "user", content, timestamp: 1 });
-	manager.flushSync();
-	const original = await Bun.file(file).text();
-	return { file, id, entryId, original };
 }
 
 async function restartWithForeignJournal(daemon: IsolatedDaemon, file: string, id: string) {
@@ -181,7 +171,7 @@ class ReboundAppendStorage extends FileSessionStorage {
 	}
 }
 
-const ORCHESTRATOR_SCRIPT = `import { existsSync } from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); new FileSessionStorage().writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
+const ORCHESTRATOR_SCRIPT = `import * as fs from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (fs.existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); new FileSessionStorage().writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
 
 class PeerGuardStorage extends FileSessionStorage {
 	armed = false;
