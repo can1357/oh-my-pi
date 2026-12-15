@@ -2898,12 +2898,11 @@ export class SessionMaintenance {
 
 	/**
 	 * Start a background speculative compaction when context has entered the
-	 * pre-threshold band `[threshold − lead, threshold)`. The produced summary
-	 * is held (armed) and committed instantly by the next real maintenance
-	 * pass, hiding summarization latency. Only LLM-backed methods
+	 * pre-threshold band `[threshold − lead, threshold)`. The result stays armed
+	 * for the real maintenance pass, which commits it without waiting only if
+	 * it still passes apply-time validation. Only LLM-backed methods
 	 * (remote/handoff/soft) are speculated — shake and snapcompact are local
-	 * and effectively instant. Never rewrites history itself; stale results are
-	 * discarded by apply-time branch validation in {@link #claimArmedSpeculation}.
+	 * and effectively instant. This method never rewrites history.
 	 * A turn that jumps past the threshold before a run armed is handled by
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
@@ -2927,8 +2926,8 @@ export class SessionMaintenance {
 		if (current) {
 			// One run at a time; a bridge result waits for the boundary that commits it.
 			if (!current.armed || current.bridge) return;
-			// Validate the snapshot here; the threshold pass checks whether a
-			// retained V2 history still leaves enough room to actually apply it.
+			// Allow growth over the whole lead band even when the kept tail budget
+			// is smaller. A threshold change can move the band beyond that budget.
 			const growth = contextTokens - current.armed.contextTokensAtStart;
 			const refreshBudget = Math.max(settings.keepRecentTokens, lead);
 			if (
@@ -3234,14 +3233,13 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * An armed result is committable only when the branch prefix it summarized
-	 * is still intact: its snapshot leaf is on the active path with no later
-	 * compaction or reset boundary, and any provider-native replay payload is
-	 * still readable by the active model.
+	 * Refresh and apply both require the summarized prefix to remain intact:
+	 * the snapshot leaf must still be on the active path with no later
+	 * compaction or reset, and the active model must still support native replay.
 	 *
-	 * When the branch has grown past the snapshot leaf, the speculation is only
-	 * valid if applying it would still create sufficient headroom under the
-	 * recovery band without net context expansion.
+	 * Applying must not expand context and must leave enough headroom after
+	 * branch growth. Refresh also checks these limits except for OpenAI native
+	 * results with retained messages, which defer sizing to the real pass.
 	 */
 	#armedSpeculationValid(
 		armed: ArmedSpeculation,
@@ -3266,11 +3264,19 @@ export class SessionMaintenance {
 			const keptIdx = branch.findIndex(entry => entry.id === armed.result.firstKeptEntryId);
 			if (keptIdx < 0 && !(nativeAnthropic && armed.result.firstKeptEntryId === "")) return false;
 		}
-		// V2 retains user text alongside the summary. Repeating the request
-		// after each small append pays to retain the same text again. Keep the
-		// snapshot until the real pass, which still runs all headroom checks.
-		const remote = armed.result.preserveData?.openaiRemoteCompaction;
-		if (purpose === "refresh" && isRecord(remote) && remote.version === "v2") return true;
+		if (
+			purpose === "refresh" &&
+			getOpenAiRemoteCompactionPayload(armed.result)?.items.some(
+				item =>
+					(item.type === "message" || item.type === undefined) &&
+					(item.role === "user" || item.role === "assistant"),
+			)
+		) {
+			// Repeating a request inside the growth budget would preserve much of
+			// the same text. Hold the result until the actual threshold, even if
+			// the apply-time checks then require a blocking compaction.
+			return true;
+		}
 		const projected = this.#projectCompactedContextTokens({
 			...armed.result,
 			method: armed.method,

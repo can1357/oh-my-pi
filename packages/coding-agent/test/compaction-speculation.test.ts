@@ -22,6 +22,7 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
+	cfgCompactionThresholdPercent,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -285,6 +286,59 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("arms again in the extended GPT-6.2 Sol window's speculative band", async () => {
+		const baseWindow = 500_000;
+		const extendedWindow = 922_000;
+		sessionManager = SessionManager.inMemory();
+		useModel("openai-codex", "gpt-5.6-sol");
+		model = { ...model, id: "gpt-6.2-sol", name: "GPT-6.2 Sol", contextWindow: baseWindow };
+		agent.setModel(model);
+		cfgCompactionThresholdPercent.clearOverride(maintenanceSettings);
+		cfgCompactionKeepRecentTokens.clearOverride(maintenanceSettings);
+		appendSummarizableConversation();
+		appendSummarizableConversation();
+		const compactSpy = stubCompact(n => ({
+			preserveData: {
+				openaiRemoteCompaction: {
+					version: "v2",
+					provider: model.provider,
+					usedTokens: n === 1 ? 393_000 : 658_000,
+					replacementHistory: [
+						{ role: "user", content: [{ type: "input_text", text: "Earlier request" }] },
+						{ type: "compaction", encrypted_content: "opaque-state" },
+					],
+				},
+			},
+		}));
+
+		// The default reserve leaves 425K, with a 32K lead.
+		maintenance.maybeStartSpeculativeCompaction(392_999, baseWindow);
+		expect(maintenance.speculationState).toBe("idle");
+		maintenance.maybeStartSpeculativeCompaction(393_000, baseWindow);
+		await waitForState("armed");
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+
+		model = { ...model, contextWindow: extendedWindow };
+		agent.setModel(model);
+		sessionManager.appendMessage(userMessage("Request after enabling extended context"));
+		// The old threshold no longer matters, and the new one is capped at 690K.
+		for (const contextTokens of [393_001, 425_001, 657_999]) {
+			maintenance.maybeStartSpeculativeCompaction(contextTokens, extendedWindow);
+			expect(maintenance.speculationState).toBe("armed");
+		}
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+
+		maintenance.maybeStartSpeculativeCompaction(658_000, extendedWindow);
+		await waitForState("armed");
+		expect(
+			compactSpy.mock.calls.map(([, candidate]) => [candidate.provider, candidate.id, candidate.contextWindow]),
+		).toEqual([
+			["openai-codex", "gpt-6.2-sol", baseWindow],
+			["openai-codex", "gpt-6.2-sol", extendedWindow],
+		]);
+		expect(compactions()).toHaveLength(0);
+	});
+
 	it("does not recall unused memory while arming native Codex compaction", async () => {
 		useModel("openai-codex", "gpt-5.6-sol");
 		cfgMemoryBackend.override(maintenanceSettings, "hindsight");
@@ -452,24 +506,24 @@ describe("async speculative compaction", () => {
 		expect(converted?.[0]).toMatchObject({ role: "user", content: "MARKED:probe" });
 	});
 
-	it("does not keep paying for V2 history above the recovery band before the threshold", async () => {
+	it.each(["V1", "V2"] as const)("keeps %s history above the recovery band until the threshold", async version => {
 		useModel("openai", "gpt-5");
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-state" };
 		const retained = { role: "user", content: [{ type: "input_text", text: "token 1 ".repeat(20_500) }] };
-		let belowThreshold = true;
-		const compactSpy = stubCompact(() =>
-			belowThreshold
+		const openaiRemoteCompaction =
+			version === "V1"
 				? {
-						preserveData: {
-							openaiRemoteCompaction: {
-								version: "v2",
-								provider: model.provider,
-								usedTokens: SPECULATION_BAND_START,
-								replacementHistory: [retained, { type: "compaction", encrypted_content: "opaque-state" }],
-							},
-						},
+						provider: model.provider,
+						replacementHistory: [{ type: "message", ...retained }, compactionItem],
+						compactionItem,
 					}
-				: {},
-		);
+				: {
+						version: "v2",
+						provider: model.provider,
+						usedTokens: SPECULATION_BAND_START,
+						replacementHistory: [retained, compactionItem],
+					};
+		const compactSpy = stubCompact(n => (n === 1 ? { preserveData: { openaiRemoteCompaction } } : {}));
 		await arm();
 		for (let i = 1; i <= 3; i++) {
 			sessionManager.appendMessage(userMessage(`follow-up ${i}`));
@@ -477,11 +531,30 @@ describe("async speculative compaction", () => {
 			await waitForState("armed");
 		}
 		expect(compactSpy).toHaveBeenCalledTimes(1);
-		belowThreshold = false;
 		expect(defer(THRESHOLD + 1)).toBe(false);
 		await runThreshold(THRESHOLD + 1);
 		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(lastCompaction()?.method).toBe("remote");
 		expect(lastCompaction()?.summary).toBe("summary 2");
+	});
+
+	it("refreshes a V2 compact-only result when the appended history no longer leaves headroom", async () => {
+		useModel("openai", "gpt-5");
+		const compactSpy = stubCompact(() => ({
+			preserveData: {
+				openaiRemoteCompaction: {
+					version: "v2",
+					provider: model.provider,
+					usedTokens: SPECULATION_BAND_START,
+					replacementHistory: [{ type: "compaction", encrypted_content: "opaque-state" }],
+				},
+			},
+		}));
+		await arm();
+		sessionManager.appendMessage(userMessage("late ".repeat(41_000)));
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START + 100, CONTEXT_WINDOW);
+		await waitForState("armed");
+		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it("discards stale remote speculation when visible native replacement history exceeds recovery headroom", async () => {
