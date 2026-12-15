@@ -71,7 +71,7 @@
 ### Fixed
 
 - Old Homebrew kegs on macOS are now cleaned up during updates when `lsof` only reports stat warnings for other mounts, such as an unreachable Time Machine share, instead of being kept because of those unrelated warnings
-- Brave web search no longer returns nothing for path-scoped `site:` queries such as `site:huggingface.co/zai-org/GLM-5`; only the host is sent to Brave and the path filter is applied to the results ([#22851](https://github.com/can1357/oh-my-pi/issues/22851) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Brave web search no longer returns nothing for path-scoped `site:` queries such as `site:huggingface.co/zai-org/GLM-5`; only the host is sent to Brave and the path filter is applied to the results ([#22946](https://github.com/can1357/oh-my-pi/pull/22946) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 - A keg is still kept when `lsof` warns about the mount that actually holds it
 - SVG images embedded in replies stay sharp when zoomed in Tern.
 - `/clear` now prevents earlier history from resurfacing during exit recovery, manual retries, or checkpoint restoration ([#22812](https://github.com/can1357/oh-my-pi/pull/22812) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
