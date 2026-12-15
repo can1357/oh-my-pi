@@ -30,7 +30,7 @@
 ### Changed
 
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
-- Task batches spend less time checking spawn policies when many agents have custom settings ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism))
+- Task batches spend less time checking spawn policies when many agents have custom settings ([#23013](https://github.com/can1357/oh-my-pi/pull/23013) by [@itskaism](https://github.com/itskaism))
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
 - In Tern, queued messages drop the "2 queued" count and show Edit once, on the first message
