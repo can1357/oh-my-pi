@@ -1365,7 +1365,7 @@ export async function discoverOpenAIModelsList(
 		const task: { kind: ModelKind; api: Api } | undefined = nativeMetadataForModel?.decision
 			? { kind: "judge", api: "openai-decisions" }
 			: liteLLM && kind !== undefined
-				? undefined
+				? { kind, api }
 				: extractOpenAIModelsListOutputTask(item);
 		if (task) {
 			specs.push({
