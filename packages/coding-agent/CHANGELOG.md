@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The collab `state` frame, which the welcome carries too, lists the host's queued steering and follow-up messages as `queuedMessages` (each text clipped to 4096 UTF-16 code units, 32768 in all), so a client can show the queue the host's terminal shows instead of only `queuedMessageCount` (view-only guests included) ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

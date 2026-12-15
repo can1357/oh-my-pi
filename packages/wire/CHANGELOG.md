@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `SessionState` includes `queuedMessages` (`steering`, `followUp`, `liveSteered`): the host's queued steering and follow-up messages, absent from hosts that predate it ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
