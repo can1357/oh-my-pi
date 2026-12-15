@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the embedded shell on Windows not exporting `HOME` to child processes (such as PowerShell) when the host environment has no `HOME`, only `USERPROFILE`; `HOME` is now seeded from `USERPROFILE` ([#22837](https://github.com/can1357/oh-my-pi/issues/22837) by [@JamieJ5926](https://github.com/JamieJ5926), [#22906](https://github.com/can1357/oh-my-pi/pull/22906) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
