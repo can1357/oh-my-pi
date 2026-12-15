@@ -234,13 +234,15 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "record-change": {
 			const artifacts = artifactManager(args[0]);
 			if (!artifacts.recordChange) throw new Error("Missing artifact journal");
-			artifacts.recordChange({
-				agent: "child",
-				tool: "write",
-				path: String(args[1]),
-				before: null,
-				after: "child change",
-			});
+			for (const path of args.slice(1)) {
+				artifacts.recordChange({
+					agent: "child",
+					tool: "write",
+					path: String(path),
+					before: null,
+					after: "child change",
+				});
+			}
 			return true;
 		}
 		case "allocate": {

@@ -349,6 +349,26 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(records.map(row => row.agent)).toEqual(["parent", "child"]);
 	});
 
+	it("does not let a failed main journal record fail the worker edit, and persists the next record", async () => {
+		const dir = path.join(tmp, "continued");
+		const artifacts = new ArtifactManager(path.join(dir, "local"), dir);
+		const recordChange = artifacts.recordChange.bind(artifacts);
+		let shouldFail = true;
+		artifacts.recordChange = (...args: Parameters<ArtifactManager["recordChange"]>) => {
+			if (shouldFail) {
+				shouldFail = false;
+				throw new Error("injected journal failure");
+			}
+			return recordChange(...args);
+		};
+		const worker = await startWorker();
+		const failedPath = path.join(tmp, "failed.ts");
+		const persistedPath = path.join(tmp, "persisted.ts");
+		await worker("record-change", artifacts, failedPath, persistedPath);
+		const records = await ChangeJournal.at(dir).read();
+		expect(records.map(row => row.path)).toEqual([persistedPath]);
+	});
+
 	it.each(["roots", "payload"])("follows a continuation during worker save: %s", async check => {
 		const original = path.join(tmp, "original");
 		const next = path.join(tmp, "next");

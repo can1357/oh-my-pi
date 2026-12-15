@@ -257,7 +257,11 @@ export class RemoteArtifactManager
 	}
 
 	recordChange(input: ChangeInput): void {
-		this.#remote.callSync("recordChange", input);
+		try {
+			this.#remote.callSync("recordChange", input);
+		} catch (error) {
+			logger.warn("Change journal record could not cross to the main thread", { error: String(error) });
+		}
 	}
 
 	async allocatePath(): Promise<SpillAllocation> {
