@@ -352,9 +352,9 @@ xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
 # Audio & Realtime Media
 # ──────────────────────────────────────────────────────────────────────────────
 opus = "0.4.0"
-rtc = { version = "0.21.1", default-features = false }
+rtc = { version = "0.21.4", default-features = false }
 sonora = "0.3"
-webrtc = "0.21.1"
+webrtc = "0.21.4"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # System & Platform
