@@ -25,6 +25,7 @@ use super::{
 	Anchor, CoreResult, DesktopError, Exclusion, Frame, Rect,
 	ui_thread::{UiThread, bgra},
 };
+use crate::desktop::cursor;
 
 fn xerr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("X11 annotation: {e}"))
@@ -67,7 +68,7 @@ impl Interrupt {
 }
 struct Session {
 	conn:         RustConnection,
-	server_pid:   Option<u32>,
+	server:       Option<cursor::ServerId>,
 	root:         u32,
 	visual:       u32,
 	manager:      u32,
@@ -158,8 +159,8 @@ impl Session {
 			.map_err(xerr)?
 			.reply()
 			.map_err(xerr)?;
-		let server_pid = crate::desktop::linux::peer_pid(conn.stream());
-		Ok(Self { conn, server_pid, root, visual, manager_atom, manager })
+		let server = cursor::ServerId::peer(conn.stream());
+		Ok(Self { conn, server, root, visual, manager_atom, manager })
 	}
 
 	fn property(&self, window: u32, name: &[u8], type_: AtomEnum) -> CoreResult<u32> {
@@ -312,7 +313,7 @@ impl Session {
 				continue;
 			}
 			let r = self.bounds(w)?;
-			if intersects(r, a.bounds) && !crate::desktop::cursor::owns_window(c, self.server_pid, w) {
+			if intersects(r, a.bounds) && !cursor::owns_window(c, self.server.as_ref(), w) {
 				return Err(changed());
 			}
 		}

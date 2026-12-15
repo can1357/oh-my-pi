@@ -3,7 +3,7 @@
 //! has no capture exclusion, so the session conceals it before captures.
 //! Wayland offers no global overlay placement: unsupported there.
 
-use std::{sync::LazyLock, time::Duration};
+use std::{mem::offset_of, os::fd::AsRawFd, sync::LazyLock, time::Duration};
 
 use x11rb::{
 	connection::Connection,
@@ -30,21 +30,52 @@ fn xerr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("X11 agent cursor: {e}"))
 }
 
-/// XIDs can repeat even for the same client process on two X servers.
-/// Identify the server from each live socket, not the current `$DISPLAY`.
+const PATH_BYTES: usize = size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path);
+
+/// An inherited listener reports its creator's PID, which can be the same
+/// for multiple X servers. Keep the kernel's address bytes and length too:
+/// abstract names start with NUL and can contain or end in NUL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::desktop) struct ServerId {
+	pid:  u32,
+	len:  libc::socklen_t,
+	path: [libc::c_char; PATH_BYTES],
+}
+
+impl ServerId {
+	pub(in crate::desktop) fn peer(socket: &impl AsRawFd) -> Option<Self> {
+		let mut addr = libc::sockaddr_un { sun_family: 0, sun_path: [0; PATH_BYTES] };
+		let mut len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+		// SAFETY: the borrowed socket stays live; len bounds the writable
+		// address.
+		if unsafe { libc::getpeername(socket.as_raw_fd(), (&raw mut addr).cast(), &raw mut len) } != 0
+			|| addr.sun_family != libc::AF_UNIX as libc::sa_family_t
+			|| len as usize <= offset_of!(libc::sockaddr_un, sun_path)
+			|| len as usize > size_of::<libc::sockaddr_un>()
+		{
+			return None;
+		}
+		Some(Self { pid: linux::peer_pid(socket)?, len, path: addr.sun_path })
+	}
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowId {
-	server: u32,
+	server: ServerId,
 	window: u32,
 }
 
 pub(in crate::desktop) fn owns_window(
 	conn: &RustConnection,
-	server: Option<u32>,
+	server: Option<&ServerId>,
 	window: u32,
 ) -> bool {
-	server.is_some_and(|server| WINDOWS.lock().contains(&WindowId { server, window }))
-		&& viewer::x11_client_owner(conn, window).is_ok_and(|(_, pid)| pid == std::process::id())
+	server.is_some_and(|server| {
+		WINDOWS
+			.lock()
+			.iter()
+			.any(|id| id.window == window && &id.server == server)
+	}) && viewer::x11_client_owner(conn, window).is_ok_and(|(_, pid)| pid == std::process::id())
 }
 
 fn x11_session() -> bool {
@@ -264,7 +295,7 @@ impl Surface for Overlay {
 	}
 
 	fn window(&self) -> Option<WindowId> {
-		Some(WindowId { server: linux::peer_pid(self.conn.stream())?, window: self.window })
+		Some(WindowId { server: ServerId::peer(self.conn.stream())?, window: self.window })
 	}
 }
 
@@ -281,6 +312,25 @@ impl Drop for Overlay {
 pub(super) mod tests {
 	use super::*;
 	use crate::desktop::cursor::Registered;
+
+	#[test]
+	fn same_creator_does_not_make_two_listeners_the_same_x_server() {
+		use std::os::{
+			linux::net::SocketAddrExt,
+			unix::net::{SocketAddr, UnixListener, UnixStream},
+		};
+
+		let peer = |name: &[u8]| {
+			let addr = SocketAddr::from_abstract_name(name).unwrap();
+			let _listener = UnixListener::bind_addr(&addr).unwrap();
+			ServerId::peer(&UnixStream::connect_addr(&addr).unwrap()).unwrap()
+		};
+		let mut name = format!("omp-x11-{}", std::process::id()).into_bytes();
+		let first = peer(&name);
+		name.push(0);
+		assert!(first != peer(&name));
+		assert!(ServerId::peer(&UnixStream::pair().unwrap().0).is_none());
+	}
 
 	pub(in crate::desktop) struct MappedCursor(Overlay);
 

@@ -41,7 +41,7 @@ mod platform;
 #[cfg(target_os = "linux")]
 use platform::WindowId;
 #[cfg(target_os = "linux")]
-pub(super) use platform::owns_window;
+pub(super) use platform::{ServerId, owns_window};
 #[cfg(not(target_os = "linux"))]
 type WindowId = u32;
 #[cfg(all(target_os = "linux", test))]
