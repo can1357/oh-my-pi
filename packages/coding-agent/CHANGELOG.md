@@ -37,6 +37,7 @@
 
 - In `/live`, requests handed to the agent read "delegated to agent", the voice's replies are labeled, and your finished spoken turns appear in the transcript
 - The `/live` voice speaks in a warmer, more natural style and asks the agent's questions one at a time
+- In Tern, `/live` has icon-only buttons for the microphone and speaker pickers; hover to see the current device and keyboard shortcut
 - `/live` uses the voice selected in your ChatGPT account unless `live.voice` names one; `live.voice` takes a voice's name or id (`sol` and `glimmer` are the same voice), and the RPC `live_start`/`live_connect` results carry `voice` only when one was chosen
 - `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
 - Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
