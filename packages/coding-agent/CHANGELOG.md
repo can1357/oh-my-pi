@@ -72,7 +72,7 @@
 
 ### Fixed
 
-- Pasting preformatted HTML no longer adds line breaks at `display: inline` elements, such as colored text copied from Ghostty ([#22966](https://github.com/can1357/oh-my-pi/pull/22966) by [@sincerefly](https://github.com/sincerefly)).
+- Pasting colored text from Ghostty no longer inserts line breaks between inline color runs inside preformatted text ([#22966](https://github.com/can1357/oh-my-pi/pull/22966) by [@sincerefly](https://github.com/sincerefly)).
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 

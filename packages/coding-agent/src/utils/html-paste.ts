@@ -32,6 +32,20 @@ const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
 const DISPLAY_DECLARATION = /(?:^|;)\s*display\s*:([^;]+)/gi;
 const IMPORTANT = /!\s*important$/i;
+const DISPLAY_STARTS_LINE: Readonly<Record<string, boolean>> = {
+	inline: false,
+	"inline-block": false,
+	"inline-flex": false,
+	"inline-grid": false,
+	"inline-table": false,
+	contents: false,
+	block: true,
+	flex: true,
+	grid: true,
+	table: true,
+	"list-item": true,
+	"flow-root": true,
+};
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
@@ -147,12 +161,11 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 	});
 	turndown.addRule("preformattedStyle", {
 		filter: node => node.nodeName !== "PRE" && PREFORMATTED_STYLE.test(node.getAttribute("style") ?? ""),
-		isInline: node => !startsLine(node),
 		skipContent: true,
-		replacement: (_content, node, _options, atLineStart) =>
-			startsLine(node)
-				? `\n\n${verbatim(node, images).replace(/\n+$/, "")}\n\n`
-				: verbatim(node, images, "", atLineStart),
+		replacement: (_content, node) => {
+			const text = verbatim(node, images);
+			return LINE_ELEMENTS[node.nodeName] ? `\n\n${text.replace(/\n+$/, "")}\n\n` : text;
+		},
 	});
 	// Google Docs wraps a whole copy in `<b style="font-weight:normal">`.
 	turndown.addRule("normalWeight", {
@@ -169,47 +182,63 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
  * keeps it on the current line, as with Ghostty's color runs.
  */
 function startsLine(node: TurndownNode): boolean {
-	if (LINE_ELEMENTS[node.nodeName] !== true) return false;
+	let block = LINE_ELEMENTS[node.nodeName] === true;
 	const style = node.getAttribute("style");
-	if (!style) return true;
+	if (!style) return block;
 
-	let inline = false;
 	let important = false;
 	for (const match of style.matchAll(DISPLAY_DECLARATION)) {
 		const declaration = match[1].trim();
 		const priority = IMPORTANT.exec(declaration);
-		const value = priority ? declaration.slice(0, priority.index).trimEnd() : declaration;
-		if (!value || (important && !priority)) continue;
-		// Later declarations win at equal priority.
-		inline = value.toLowerCase() === "inline";
+		if (important && !priority) continue;
+		const value = (priority ? declaration.slice(0, priority.index).trimEnd() : declaration).toLowerCase();
+		const display = DISPLAY_STARTS_LINE[value];
+		if (typeof display !== "boolean") continue;
+		block = display;
+		// Later recognized declarations win at equal priority.
 		important = priority !== null;
 	}
-	return !inline;
+	return block;
 }
 
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
-function verbatim(node: TurndownNode, images: ImageContent[], out = "", atLineStart = true): string {
-	for (const child of Array.from(node.childNodes)) {
-		if (child.nodeType === 3) {
-			out += child.textContent ?? "";
-		} else if (child.nodeType !== 1 || DROPPED.includes(child.nodeName.toLowerCase())) {
-			continue;
-		} else if (child.nodeName === "BR") {
-			out += "\n";
-		} else if (child.nodeName === "IMG") {
-			out += (child.getAttribute("src") ?? "").startsWith("data:")
-				? image(child, images)
-				: (child.getAttribute("alt") ?? "");
-		} else if (startsLine(child)) {
-			// A line's closing `<br>` ends it; it adds no line of its own.
-			const line = verbatim(child, images).replace(/\n$/, "");
-			if (out ? !out.endsWith("\n") : !atLineStart) out += "\n";
-			out += `${line}\n`;
-		} else {
-			// Inline wrappers share the current line with their children, including any nested blocks.
-			out = verbatim(child, images, out, atLineStart);
+function verbatim(node: TurndownNode, images: ImageContent[]): string {
+	let out = "";
+	let atLineStart = true;
+
+	function append(text: string): void {
+		if (!text) return;
+		out += text;
+		atLineStart = text.endsWith("\n");
+	}
+
+	function walk(parent: TurndownNode): void {
+		for (const child of Array.from(parent.childNodes)) {
+			if (child.nodeType === 3) {
+				append(child.textContent ?? "");
+			} else if (child.nodeType !== 1 || DROPPED.includes(child.nodeName.toLowerCase())) {
+				continue;
+			} else if (child.nodeName === "BR") {
+				append("\n");
+			} else if (child.nodeName === "IMG") {
+				append(
+					(child.getAttribute("src") ?? "").startsWith("data:")
+						? image(child, images)
+						: (child.getAttribute("alt") ?? ""),
+				);
+			} else if (startsLine(child)) {
+				if (!atLineStart) append("\n");
+				const before = out.length;
+				walk(child);
+				// Preserve empty lines, but don't double a closing <br>.
+				if (out.length === before || !atLineStart) append("\n");
+			} else {
+				walk(child);
+			}
 		}
 	}
+
+	walk(node);
 	return out;
 }
 

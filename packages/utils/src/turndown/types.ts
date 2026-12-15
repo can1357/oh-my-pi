@@ -65,13 +65,10 @@ export type ReplacementFunction = (content: string, node: TurndownNode, options:
 /** A named conversion rule accepted by `addRule`. */
 export interface TurndownRule {
 	filter: RuleFilter;
-	/** `atLineStart` reports whether the preceding converted output ends at a line boundary. */
-	replacement: (content: string, node: TurndownNode, options: ResolvedTurndownOptions, atLineStart: boolean) => string;
-	/** Treat a matched node as inline when tracking whitespace, regardless of its tag. */
-	isInline?: (node: TurndownNode) => boolean;
+	replacement: ReplacementFunction;
 	/**
-	 * Skip converting children before replacement. When `isInline` is also true,
-	 * the rule handles whitespace-only content instead of using the blank-node fallback.
+	 * Set when `replacement` ignores its `content` argument; the service then skips
+	 * converting the node's children before calling it.
 	 */
 	skipContent?: boolean;
 }

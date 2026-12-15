@@ -31,22 +31,20 @@ describe("htmlToPaste", () => {
 			["first\nsecond\nlast\nafter break\nend"],
 		],
 		[
-			"mixed HTML with a leading block inside an inline preformatted run",
-			'<section>first<div style="display:inline;white-space:pre"><div>second</div></div>last<br>' +
-				'<span><div style="display:inline;white-space:pre"><div>after break</div></div></span>end</section>',
-			["first\nsecond\nlast\nafter break\nend"],
+			"inline color runs inside a preformatted block between ordinary paragraphs",
+			'<p>Before</p><div style="white-space:pre">See <div style="display:inline">UI-01</div> next; ' +
+				'<div style="display:inline">UI-02</div>-beta.</div><p>After</p>',
+			["Before\n\nSee UI-01 next; UI-02-beta.\n\nAfter"],
 		],
 		[
-			"mixed HTML with a whitespace-only inline preformatted run",
-			'<section>a<div style="display:inline;white-space:pre">\n\n</div>b</section>',
+			"literal newlines in a whitespace-only inline run",
+			'<div style="white-space:pre">a<div style="display:inline">\n\n</div>b</div>',
 			["a\n\nb"],
 		],
 		[
-			"mixed HTML with an inline preformatted run and a real preformatted block",
-			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div> next; ' +
-				'<div style="display:inline;white-space:pre">UI-02</div>-beta.</section>' +
-				'<div style="white-space: pre">Next\nLast</div>',
-			["Before\n\nSee UI-01 next; UI-02-beta.\n\nNext\nLast"],
+			"explicit block spans, empty lines and closing breaks inside a transparent wrapper",
+			'<pre>a<div style="display:contents"><span style="display:block">b<br></span><div></div></div>c</pre>',
+			["a\nb\n\nc"],
 		],
 		["a lone code block as its code, not a fence", "<pre><code>x = [1, 2]\n  y</code></pre>", ["x = [1, 2]\n  y"]],
 		[
@@ -78,6 +76,12 @@ describe("htmlToPaste", () => {
 	});
 
 	it.each([
+		["display:inline-block", "firstsecondlast"],
+		["display:inline-flex", "firstsecondlast"],
+		["display:inline-grid", "firstsecondlast"],
+		["display:inline-table", "firstsecondlast"],
+		["display:contents", "firstsecondlast"],
+		["display:inline;display:inline bogus", "firstsecondlast"],
 		["display:inline;display:block", "first\nsecond\nlast"],
 		["display:block!important;display:inline", "first\nsecond\nlast"],
 		["display:inline!important;display:block!important", "first\nsecond\nlast"],
