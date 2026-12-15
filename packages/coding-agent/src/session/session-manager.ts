@@ -2400,15 +2400,15 @@ export class SessionManager {
 		return this.#forceFileCreation || this.#fileIsCurrent || this.#historyContainsAssistantMessage();
 	}
 
-	/** Refresh the recorded source identity after an own rewrite replaced the source inode. */
+	/** Refresh the tracked live-journal identity after an own rewrite replaced the source or destination inode. */
 	#refreshRelocationSourceIdentity(targetPath: string): void {
 		const relocating = this.#sessionFileRelocating;
-		if (!relocating || targetPath !== relocating.source) return;
+		if (!relocating || (targetPath !== relocating.source && targetPath !== relocating.dest)) return;
 		try {
-			const stat = fs.statSync(relocating.source, { bigint: true });
+			const stat = fs.statSync(targetPath, { bigint: true });
 			relocating.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 		} catch {
-			// Source vanished mid-rewrite: keep the recorded identity.
+			// Journal vanished mid-rewrite: keep the recorded identity.
 		}
 	}
 

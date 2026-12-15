@@ -567,6 +567,47 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("does not write to a recreated source after a destination rewrite in the rename acknowledgement window", async () => {
+		const { session, oldFile } = await customSession();
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destination = path.join(destinationDir, path.basename(oldFile));
+		const rename = fs.promises.rename.bind(fs.promises);
+		const renameStarted = Promise.withResolvers<void>();
+		const resumeRename = Promise.withResolvers<void>();
+		let paused = false;
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+			const result = await rename(from, to);
+			if (!paused && from.toString() === oldFile) {
+				paused = true;
+				renameStarted.resolve();
+				await resumeRename.promise;
+			}
+			return result;
+		});
+
+		const moving = session.moveTo(cwdB, destinationDir);
+		moving.catch(() => undefined);
+		let foreign = "";
+		try {
+			await renameStarted.promise;
+			session.appendMessage({ role: "user", content: "first during move", timestamp: 2 });
+			foreign = "foreign".padEnd(fs.statSync(destination).size, "x");
+			await Bun.write(oldFile, foreign);
+			session.appendMessage({ role: "user", content: "second during move", timestamp: 3 });
+			resumeRename.resolve();
+			await moving;
+		} finally {
+			resumeRename.resolve();
+			renameSpy.mockRestore();
+		}
+
+		expect(await Bun.file(oldFile).text()).toBe(foreign);
+		const entries = await loadEntriesFromFile(session.getSessionFile()!);
+		expect(hasUserMessage(entries, "first during move")).toBe(true);
+		expect(hasUserMessage(entries, "second during move")).toBe(true);
+		await session.close();
+	});
+
 	it.each([
 		{ failure: "publication finds an occupied destination", error: undefined },
 		{ failure: "its artifacts cannot be relocated", error: "artifact move denied" },
