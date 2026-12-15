@@ -263,14 +263,24 @@ export class ComposerPredictionController {
 		// Same routine-cancellation mark as cancel(): AbortSignal.timeout's own reason is
 		// unmarked, so drive the deadline from a controller with a marked TimeoutError.
 		const deadline = new AbortController();
-		const deadlineTimer = setTimeout(
-			() =>
+		// `setTimeout` overflows above 2^31-1 ms (fires ~1 ms with a warning), so a configured
+		// timeout past that limit is chunked: re-arm for at most that span, recomputing what
+		// remains from the absolute deadline, and abort only once nothing remains.
+		const deadlineAt =
+			performance.now() + (this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings));
+		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+		const armDeadline = () => {
+			const remaining = deadlineAt - performance.now();
+			if (remaining <= 0) {
 				deadline.abort(
 					postmortem.markExpectedCleanupError(new DOMException("Composer prediction timed out", "TimeoutError")),
-				),
-			this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings),
-		);
-		deadlineTimer.unref();
+				);
+				return;
+			}
+			deadlineTimer = setTimeout(armDeadline, Math.min(remaining, 2_147_483_647));
+			deadlineTimer.unref();
+		};
+		armDeadline();
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
 		let offeredReply: string | undefined;
@@ -306,7 +316,7 @@ export class ComposerPredictionController {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
-			clearTimeout(deadlineTimer);
+			if (deadlineTimer) clearTimeout(deadlineTimer);
 			if (this.#abort === abort) this.#abort = undefined;
 			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
