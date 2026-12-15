@@ -73,6 +73,7 @@
 - Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
 - An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
 - Hovering a background job under the working row shows its whole command
+- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
 
 ## [19.6.1] - 2026-12-14
 
