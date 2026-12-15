@@ -62,6 +62,8 @@ export interface TestSessionOptions {
 	/** Defaults to `SessionManager.inMemory()`; `"persisted"` creates one under the harness dir. Seeds `messages`. */
 	sessionManager?: SessionManager | "persisted";
 	agent?: Omit<AgentOptions, "initialState">;
+	/** Runs on the agent once it is built, before the session wraps it: an embedder's agent may arrive with queued messages. */
+	prepareAgent?: (agent: Agent) => void;
 	config?: Partial<AgentSessionConfig>;
 	/** Reuse an existing auth/registry pair instead of creating one. */
 	registry?: { authStorage: AuthStorage; modelRegistry: ModelRegistry };
@@ -89,6 +91,7 @@ export function createTestSession(options: TestSessionOptions = {}): TestSession
 		...options.agent,
 		initialState: { model, systemPrompt: ["Test"], tools: options.tools ?? [], messages },
 	});
+	options.prepareAgent?.(agent);
 	const { authStorage, modelRegistry } = options.registry ?? createTestRegistry(model.provider);
 	const settings =
 		options.settings instanceof Settings
