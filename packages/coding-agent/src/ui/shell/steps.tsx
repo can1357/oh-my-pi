@@ -16,6 +16,7 @@ import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UsageRowProps } from "../overlays/panels/usage-row";
+import { plainText } from "../styles/tools/agent-common";
 import { toolProps } from "../styles/tools/look";
 import type { TranscriptBlock } from "./transcript";
 import { mountNode } from "./views";
@@ -40,8 +41,7 @@ interface Section extends TranscriptBlock {
 }
 
 function line(text: TspText | undefined): string {
-	const plain = typeof text === "string" ? text : (text?.map(span => span.t).join("") ?? "");
-	return flattenLine(stripControl(plain)).trim();
+	return flattenLine(stripControl(plainText(text))).trim();
 }
 
 export type StepKind = "reply" | "tool" | undefined;

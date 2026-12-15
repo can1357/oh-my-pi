@@ -253,7 +253,9 @@ describe("extension transcript presenters", () => {
 	it.each(["bash", "eval"])("keeps %s file changes and their totals with the request across usage", async name => {
 		const { transcript } = mode.shell;
 		transcript.groupSteps.set(true);
-		const card = mode.presentToolCall({ name, id: "run", args: {}, tool: undefined, cwd: "/tmp" });
+		const id = name === "bash" ? "provisional" : "run";
+		const card = mode.presentToolCall({ name, id, args: {}, tool: undefined, cwd: "/tmp" });
+		if (id !== "run") card.rename!("run");
 		presentUsageRow(mode, {
 			usage: { ...USAGE, input: 100 },
 			items: new Set(["request.input"]),

@@ -920,7 +920,10 @@ export class TranscriptPresenter {
 				call.seal();
 				this.#settle(block);
 			},
-			rename: newId => call.rename(newId),
+			rename: newId => {
+				call.rename(newId);
+				block.stepCallId = call.id;
+			},
 		};
 	}
 
