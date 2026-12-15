@@ -204,7 +204,7 @@ export interface TspCommonProps {
 		dblclick?: TspAction;
 		menu?: readonly TspMenuEntry[];
 		hold?: readonly TspMenuEntry[];
-		/** Runs on every press starting outside the node (and outside the dock's composer). */
+		/** Runs on a press outside the node and the dock composer. Inputs and editors use a completed outside click, including in the composer. */
 		outside?: TspAction;
 		/**
 		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
