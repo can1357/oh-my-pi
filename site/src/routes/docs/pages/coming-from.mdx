@@ -9,14 +9,14 @@ If your repository already has instructions, skills, commands, or MCP configs wr
 
 ## What omp reads natively
 
-omp reads **project-level** configuration from Claude Code, Codex, and OpenCode, plus shared `.agent/` and `.agents/` directories. It does **not** read other agents' home-directory folders (`~/.claude`, `~/.codex`, `~/.config/opencode`, or `~/.pi`). User-level configuration in omp lives in `~/.omp/agent` (or `~/.omp/profiles/<name>/agent` when using profiles) and `~/.agent` / `~/.agents`.
+omp reads **project-level** configuration from Claude Code, Codex, and OpenCode, plus shared `.agent/` and `.agents/` directories. It does **not** read other agents' home-directory folders (`~/.claude`, `~/.codex`, `~/.config/opencode`, or `~/.pi`). User-level configuration in omp lives in `~/.omp/agent` (or `~/.omp/profiles/<name>/agent` when using profiles) and `$XDG_CONFIG_HOME/agents`, `~/.agent` / `~/.agents`.
 
 | Source | Project files omp reads | Scope and notes |
 |---|---|---|
 | **Claude Code** | `CLAUDE.md` (root and ancestors up to repo root), `<cwd>/.claude/CLAUDE.md`, `.claude/skills/*/SKILL.md` (walked up to repo root), `.claude/commands/*.md`, `.claude/.mcp.json` / `.claude/mcp.json`, root `.mcp.json` | `@path` imports inside `CLAUDE.md` are expanded recursively (up to 5 hops). Nested commands under `.claude/commands/dir/name.md` also register as `dir:name`. Claude-format `.claude-plugin/` packages load when installed via omp's marketplace or passed with `--plugin-dir`. |
 | **OpenAI Codex** | `AGENTS.md` (root and ancestors up to repo root), `<cwd>/.codex/config.toml` (`[mcp_servers.*]` sections), `<cwd>/.codex/skills/` | Only `[mcp_servers.*]` is read from `.codex/config.toml`; other Codex settings are ignored. |
 | **OpenCode** | `opencode.json` and `opencode.jsonc` at project root and in `.opencode/` (`mcp` servers), `.opencode/skills/`, `.opencode/commands/` | Supports OpenCode's `{env:VAR}` and `{file:path}` substitutions inside MCP configs, plus both flat `mcp` and nested `mcp.servers` layouts. |
-| **Shared `.agent/` & `.agents/`** | `AGENTS.md`, `SYSTEM.md`, `skills/`, `rules/`, `prompts/`, `commands/` | Read at both user level (`~/.agent`, `~/.agents`) and project level (walking up from `cwd` to repo root). |
+| **Shared `.agent/` & `.agents/` & `$XDG_CONFIG_HOME/agents`** | `AGENTS.md`, `SYSTEM.md`, `skills/`, `rules/`, `prompts/`, `commands/` | Read at both user level (`~/.agent`, `~/.agents`, `$XDG_CONFIG_HOME/agents`) and project level (`.agent`, `.agents`; walking up from `cwd` to repo root). |
 | **pi (pi-mono)** | Native omp paths are `.omp/` and `~/.omp/agent`, not `.pi/` or `~/.pi` | Extension packages with a `"pi"` field in `package.json` still load when placed in `.omp/extensions` or `~/.omp/agent/extensions`. `PI_CONFIG_DIR` and `PI_CODING_AGENT_DIR` continue to relocate omp's user config root. |
 
 To also load local gitignored files such as `AGENTS.local.md` or `CLAUDE.local.md`, add those filenames to `contextFiles.extra` in `~/.omp/agent/config.yml` or `/settings` → **Context** → **Extra Context Files**.
