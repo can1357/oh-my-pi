@@ -1239,11 +1239,18 @@ async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
 	workspace.write("a.txt", &a_text);
 	// Only rows 1-3 were displayed, so line 20 is unseen.
 	let a_tag = workspace.snapshot("a.txt", &a_text, Some(&[1, 2, 3]));
+	// The URL section carries the backing file's own tag, not a.txt's:
+	// snapshot keys by absolute path, so this registers the tag under the
+	// resolved location the resend will stage against.
+	let sandbox = tempfile::tempdir().expect("sandbox");
+	let backing = sandbox.path().join("b.md");
+	std::fs::write(&backing, "b\n").expect("write backing file");
+	let b_tag = workspace.snapshot(backing.to_str().expect("backing path"), "b\n", None);
 	// The quoted header is what inspection misses: preflight keeps the quotes
 	// around the path, staging strips them, so `begin_apply_url_targets`
 	// never asks for this URL and only staging meets it unresolved.
 	let input = format!(
-		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[{url}#{a_tag}]\nPUT 1.=1:\n+B\n",
+		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[{url}#{b_tag}]\nPUT 1.=1:\n+B\n",
 		url = "\"local://b.md\""
 	);
 	let writer = common::DiskWriter::default();
@@ -1277,9 +1284,6 @@ async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
 	// Nothing was credited invisibly: the reply already recorded the rows it
 	// showed, so resolving the URL and resending the identical payload now
 	// applies both sections — the unseen diagnostic reached the model first.
-	let sandbox = tempfile::tempdir().expect("sandbox");
-	let backing = sandbox.path().join("b.md");
-	std::fs::write(&backing, "b\n").expect("write backing file");
 	let mut retry = workspace.session();
 	retry.set_args_json(&json!({ "input": input }).to_string());
 	retry.finish();
