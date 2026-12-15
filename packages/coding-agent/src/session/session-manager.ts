@@ -742,15 +742,15 @@ export class SessionEntryIndex {
 		this.#leaf = nextLeaf;
 		const previousGeneration = this.#generation++;
 		const cache = this.#branchCache;
-		if (
+		const extended =
 			isNew &&
 			nextLeaf === entry.id &&
 			cache !== undefined &&
 			cache.generation === previousGeneration &&
 			cache.leaf === previousLeaf &&
 			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
+			entry.parentId !== null;
+		if (extended) {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
@@ -764,7 +764,7 @@ export class SessionEntryIndex {
 		// A child indexed before its parent (an out-of-order journal) already holds a user turn.
 		if (isUserRequestEntry(entry) || this.#children.get(entry.id)?.some(child => this.#withUserTurn.has(child.id))) {
 			this.#markUserTurn(entry);
-		} else if (!bucket && this.#branchCache && this.#treePositionMemo?.generation === previousGeneration) {
+		} else if (!bucket && extended && this.#treePositionMemo?.generation === previousGeneration) {
 			// The cached path grew by an only child. Neither tip has a turn ahead,
 			// and no fork on the path gained a user turn.
 			this.#treePositionMemo.generation = this.#generation;
