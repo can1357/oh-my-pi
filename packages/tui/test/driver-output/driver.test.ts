@@ -555,7 +555,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(delivered).not.toContain("<input-restore>");
 	});
 
-	it("uses syncWrites('drop') instead of dropQueued() when handBack() times out on a stalled stream", async () => {
+	it("prefers dropQueued() over syncWrites('drop') on a stalled stream, re-emits <restore>, and restarts cleanly", async () => {
 		vi.useFakeTimers();
 		try {
 			let delivered = "";
@@ -579,20 +579,25 @@ describe("createTerminalDriver terminal quirks", () => {
 				asyncWrites: () => {},
 			};
 
-			const { driver } = await setup({}, sink, {}, (_driver, fakeInput) => {
+			const { driver, input } = await setup({}, sink, {}, (_driver, fakeInput) => {
 				fakeInput.drainInput = async () => {};
 			});
 			driver.present({ viewport: ["inline"], cursor: null });
 			const stopping = driver.stop();
-			for (let i = 0; i < 18; i++) {
+			for (let i = 0; i < 20; i++) {
 				vi.advanceTimersByTime(200);
 				await Promise.resolve();
 			}
 			await stopping;
 
-			expect(syncDropCalls).toBe(1);
-			expect(dropQueuedCalls).toBe(0);
+			expect(dropQueuedCalls).toBe(1);
+			expect(syncDropCalls).toBe(0);
 			expect(delivered).toContain("<restore>");
+
+			await driver.start();
+			expect(input.log).toEqual(["start", "stop", "start"]);
+			driver.present({ viewport: ["restarted"], cursor: null });
+			expect(delivered).toContain("restarted");
 		} finally {
 			vi.useRealTimers();
 		}

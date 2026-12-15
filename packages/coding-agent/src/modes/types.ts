@@ -783,7 +783,7 @@ export interface InteractiveModeContext {
 	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
-	releaseTerminalChrome(): void;
+	releaseTerminalChrome(options?: { clearTernSession?: boolean; write?: boolean }): void;
 	checkShutdownRequested(): Promise<void>;
 
 	// Extension UI integration

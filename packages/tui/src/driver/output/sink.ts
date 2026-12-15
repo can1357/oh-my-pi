@@ -339,14 +339,19 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			fs.write(fd, buf, offset, len, null, (err, written) => {
 				inFlightBytes = 0;
 				if (gen !== queueGen) {
-					if (err && writeError === undefined) {
+					if (err) {
+						syncReplayTail = "";
 						const code = (err as NodeJS.ErrnoException).code;
-						if (code !== "EAGAIN" && code !== "EWOULDBLOCK" && code !== "EINTR") {
+						if (!completedAsyncWrite && (code === "EINVAL" || code === "ENOSYS")) {
+							fallbackToStreamWrite();
+							return;
+						}
+						if (writeError === undefined && code !== "EAGAIN" && code !== "EWOULDBLOCK" && code !== "EINTR") {
 							failAsync(err);
 							return;
 						}
 					}
-					if (syncMode && syncReplayTail !== "" && writeError === undefined) {
+					if (!err && syncMode && syncReplayTail !== "" && writeError === undefined) {
 						const replay = syncReplayTail;
 						syncReplayTail = "";
 						try {

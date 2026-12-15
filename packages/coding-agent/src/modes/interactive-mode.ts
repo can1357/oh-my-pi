@@ -2587,8 +2587,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#ownsTerminalChrome = true;
 		this.#chromeCleanupUnsubscribe?.();
 		this.#chromeCleanupUnsubscribe = postmortem.register("terminal-chrome", reason => {
+			if (postmortem.isTerminalDeclaredDead()) {
+				this.releaseTerminalChrome({ clearTernSession: false, write: false });
+				return;
+			}
 			if (reason === postmortem.Reason.EXIT) emergencyTerminalRestore();
-			this.#releaseTerminalChrome();
+			this.releaseTerminalChrome({ clearTernSession: false, write: true });
 		});
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
@@ -6691,18 +6695,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		return "deny";
 	}
 
-	releaseTerminalChrome(): void {
-		this.#releaseTerminalChrome();
-	}
-
-	#releaseTerminalChrome(): void {
+	releaseTerminalChrome(options?: { clearTernSession?: boolean; write?: boolean }): void {
 		if (!this.#ownsTerminalChrome) return;
 		this.#ownsTerminalChrome = false;
+		const clearTernSession = options?.clearTernSession ?? true;
+		const write = options?.write ?? true;
 		disposeProgramResume();
 		// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
-		disposeTerminalTitleState();
-		disposeProgramStatus();
-		popTerminalTitle();
+		disposeTerminalTitleState({ clearTernSession, write });
+		disposeProgramStatus({ write });
+		if (write) popTerminalTitle();
 	}
 
 	stop(): void {
@@ -6710,7 +6712,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
-		this.#releaseTerminalChrome();
+		this.releaseTerminalChrome();
 		this.#chromeCleanupUnsubscribe?.();
 		this.#chromeCleanupUnsubscribe = undefined;
 		this.#closeAttempt?.abort();

@@ -599,7 +599,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
-		suspend: run => (stopped ? run() : renderer.suspend(run)),
+		suspend: run => (stopped ? driver.stop().then(run) : renderer.suspend(run)),
 		requestFrame: () => renderer.requestFrame(),
 		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {

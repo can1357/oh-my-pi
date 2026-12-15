@@ -751,7 +751,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#kittyFlags !== null) {
 			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`);
-			// #kittyPendingMainPush pushes instead of setting after an emergency restore cleared the main frame.
+			// #kittyPendingMainPush pushes onto the main stack when a late Kitty probe reply landed on the alternate stack.
 			if (alternate) {
 				return { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` };
 			}

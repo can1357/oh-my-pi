@@ -287,6 +287,17 @@ describe("disposeTerminalTitleState", () => {
 		expect(writes).toEqual(["\x1b]0;\x07\x1b[23;2t"]);
 	});
 
+	it("latches without writing to stdout when write is false", () => {
+		setTerminalTitleState("working");
+		reset();
+		disposeTerminalTitleState({ write: false });
+		expect(writes).toEqual([]);
+		expect(windowsTitleMock.titles).toEqual([]);
+		setSessionTerminalTitle("after-dispose");
+		expect(titles()).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it("restores the initial Windows console title on teardown and does not overwrite it on pop", () => {
 		const originalPlatform = process.platform;
 		try {
@@ -363,4 +374,17 @@ describe("reporting the session to Tern", () => {
 		setSessionTerminalTitle("my-project");
 		expect(writes).not.toContain("\x1b]7;");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"preserves the Tern session variable and latches when clearTernSession is false",
+		() => {
+			setTerminalSessionSource({ file: () => "/work/session.jsonl", cwd: () => "/work" });
+			expect(writes).toContain("\x1b]1337;SetUserVar=omp_session_file=");
+			writes = "";
+			disposeTerminalTitleState({ clearTernSession: false });
+			expect(writes).not.toContain("\x1b]1337;SetUserVar=omp_session_file\x07");
+			setSessionTerminalTitle("after-dispose");
+			expect(writes).toBe("");
+		},
+	);
 });

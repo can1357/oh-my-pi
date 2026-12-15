@@ -256,8 +256,9 @@ export function settleStartupRun(): void {
  * terminal goes back to the shell. A `done` record would otherwise survive the
  * exit and advertise a result nobody is left to show.
  */
-export function disposeProgramStatus(): void {
-	clear();
+export function disposeProgramStatus(options?: { write?: boolean }): void {
+	if (options?.write ?? true) clear();
+	else runtime.reported = undefined;
 	runtime.disposed = true;
 	runtime.supported = false;
 	syncPromptZones();
