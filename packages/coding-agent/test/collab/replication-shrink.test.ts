@@ -29,6 +29,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
 import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
+import { queueEncodingTo } from "./helpers/queued-messages";
 
 /** Tighter than Bun's 16 MB default, like real proxies, so oversized frames hit the relay's close path. */
 const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
@@ -364,20 +365,6 @@ describe("boundQueuedMessages", () => {
 	const cutLists = (bounded: Queue) => [...bounded.steering, ...bounded.followUp].some(text => CUT_MARKER.test(text));
 	const MAX = MAX_QUEUED_MESSAGES_BYTES;
 
-	/**
-	 * Texts of 2000 characters, the last of `padded` extended, that encode to exactly `bytes`: split over both lists,
-	 * or all in steering beside the fixed `followUp`.
-	 */
-	function queueEncodingTo(bytes: number, padded: "steering" | "followUp", followUp?: string[]): Queue {
-		const queue: Queue = { steering: [], followUp: followUp ?? [], liveSteered: 0 };
-		for (let i = 0; encoded(queue) + 2003 <= bytes; i++) {
-			(followUp === undefined && i % 2 === 1 ? queue.followUp : queue.steering).push("x".repeat(2000));
-		}
-		const list = queue[padded];
-		list[list.length - 1] += "x".repeat(bytes - encoded(queue));
-		return queue;
-	}
-
 	it.each([
 		["ASCII pastes", "x".repeat(10_000)],
 		["CJK pastes, 3 bytes a code unit", "漢".repeat(10_000)],
@@ -400,7 +387,7 @@ describe("boundQueuedMessages", () => {
 	it("sends a queue as it is while its encoding fits the limit, and cuts it from the first byte over", () => {
 		for (const padded of ["steering", "followUp"] as const) {
 			for (let bytes = MAX - 3; bytes <= MAX + 3; bytes++) {
-				const queue = queueEncodingTo(bytes, padded);
+				const queue = queueEncodingTo(bytes, { padded });
 				expect(encoded(queue)).toBe(bytes);
 				const bounded = boundQueuedMessages(queue);
 				if (bytes <= MAX) {
@@ -417,7 +404,7 @@ describe("boundQueuedMessages", () => {
 		// The follow-up text cannot fit beside steering; the room for its marker has to come out of steering.
 		const followUp = ["follow up".repeat(20)];
 		for (let bytes = MAX - 150; bytes <= MAX + 3; bytes++) {
-			const queue = queueEncodingTo(bytes, "steering", followUp);
+			const queue = queueEncodingTo(bytes, { padded: "steering", followUp });
 			const bounded = boundQueuedMessages(queue);
 			expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
 			if (bytes <= MAX) expect(bounded).toEqual(queue);
