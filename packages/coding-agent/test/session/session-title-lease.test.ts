@@ -76,11 +76,9 @@ describe("queued session titles across lease loss", () => {
 						expect(parseSessionContent(inFlight).entries.at(-1)).toMatchObject(change);
 					}
 
-					process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-					await waitFor(() => storage.isSessionClaimLost(id), "session lease loss");
-					await closeDaemonClient();
-					await fs.rename(foreign, file);
-					daemon.track((await daemonClient()).welcome.daemon.pid);
+					await daemon.restart(async () => {
+						await fs.rename(foreign, file);
+					});
 				} finally {
 					storage.resume.resolve();
 					await pending;

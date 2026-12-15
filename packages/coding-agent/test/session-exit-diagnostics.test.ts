@@ -238,11 +238,7 @@ describe("session exit diagnostics", () => {
 		const writerReasons: string[] = [];
 		writer.onPersistenceNotice(notice => writerReasons.push(notice.reason));
 
-		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-		await waitFor(() => storage.isSessionClaimLost(id), "writer lease loss");
-		await closeDaemonClient();
-		const peer = await daemonClient();
-		daemon.track(peer.welcome.daemon.pid);
+		const peer = await daemon.restart();
 		const claim = { profile: getSessionsDir(), key: `session:${id}` };
 		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
 		try {
