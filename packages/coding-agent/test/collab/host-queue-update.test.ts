@@ -3,7 +3,8 @@
  * messages waiting behind the running turn, so a guest sees what the host's terminal shows: a change reaches every
  * guest, a guest joining mid-queue starts from the current list, and the list encodes to no more than
  * MAX_QUEUED_MESSAGES_BYTES however many messages are queued and however long or empty their texts are. The host
- * reads the queue from its session once per change, not once per state update.
+ * reads the queue from its session once per change, not once per state update, and never shows a prompt the host's
+ * own terminal took back during a foreground compaction after that compaction has ended.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -13,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
+import { createParkedCompactionSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { waitFor } from "./helpers/throttled-host";
 
@@ -34,6 +36,7 @@ afterEach(async () => {
 		await runDeferred();
 	} finally {
 		uninstallInMemoryRelay();
+		await disposeTestSessions();
 	}
 });
 
@@ -197,6 +200,29 @@ it("cuts a queue of empty chips, which attachment-only prompts leave, instead of
 	expect(queue.steering.slice(0, -1).every(text => text === "")).toBe(true);
 	expect(queue.steering.at(-1)).toMatch(CUT_MARKER);
 	expect(queue.followUp).toEqual([expect.stringMatching(CUT_MARKER)]);
+});
+
+it("drops a prompt the host took back during a foreground compaction from the state after it and from later welcomes", async () => {
+	const { session, sessionManager, parked, release } = await createParkedCompactionSession();
+	const host = await startHost(hostContext({ session, sessionManager }));
+	session.agent.followUp({ role: "user", content: "take me back", timestamp: Date.now() });
+	const guest = await join(host.link, "reader");
+	await waitFor(() => queues(guest).length > 0, "the guest got no welcome");
+	expect(queues(guest).at(-1)).toEqual({ steering: [], followUp: ["take me back"], liveSteered: 0 });
+
+	const compacting = session.compact();
+	await parked;
+	expect(session.popLastQueuedMessage()).toMatchObject({ text: "take me back", queue: "followUp" });
+	const seen = guest.length;
+	release();
+	await compacting;
+	await waitFor(
+		() => guest.slice(seen).some(frame => frame.t === "state" && frame.state.isCompacting === false),
+		"the guest never saw the compaction end",
+	);
+
+	expect(queues(guest).at(-1)).toEqual(EMPTY);
+	expect((await welcomedWith(host.viewLink, "late")).queue).toEqual(EMPTY);
 });
 
 it("sends a queue that encodes to exactly the limit as it is, and cuts one a byte over", async () => {

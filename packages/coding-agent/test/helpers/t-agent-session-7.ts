@@ -118,6 +118,50 @@ export async function createExtensionSession(
 	return createTestSession({ ...options, sessionManager, registry, config: { extensionRunner, ...options.config } });
 }
 
+export interface ParkedCompactionSession extends TestSession {
+	/** Resolves once a foreground `compact()` reaches its `session_before_compact` hook. */
+	parked: Promise<void>;
+	/** Lets the hook return a summary, so the parked compaction can commit. */
+	release(): void;
+}
+
+/**
+ * {@link createExtensionSession} over a branch with something to compact, whose `compact()` parks in its
+ * `session_before_compact` hook until `release()`: a foreground compaction held open with the agent detached.
+ */
+export async function createParkedCompactionSession(
+	options: TestSessionOptions = {},
+): Promise<ParkedCompactionSession> {
+	const parked = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	onDispose(() => gate.resolve());
+	const sessionManager = SessionManager.inMemory();
+	sessionManager.appendMessage({ role: "user", content: "first turn", timestamp: Date.now() });
+	const answer = createAssistantMessage("first answer");
+	sessionManager.appendMessage({ ...answer, usage: { ...answer.usage, input: 1_000, totalTokens: 1_000 } });
+	sessionManager.appendMessage({ role: "user", content: "second turn", timestamp: Date.now() });
+	const session = await createExtensionSession(
+		pi => {
+			pi.on("session_before_compact", async event => {
+				parked.resolve();
+				await gate.promise;
+				const { firstKeptEntryId, tokensBefore } = event.preparation;
+				return {
+					compaction: {
+						summary: "compacted",
+						shortSummary: undefined,
+						firstKeptEntryId,
+						tokensBefore,
+						details: {},
+					},
+				};
+			});
+		},
+		{ ...options, sessionManager, settings: { "compaction.keepRecentTokens": 1, ...options.settings } },
+	);
+	return { ...session, parked: parked.promise, release: () => gate.resolve() };
+}
+
 /** Hold every `getApiKey` call (prompt setup) until `release()`; `reached` resolves on the first call. */
 export function holdApiKey(registry: ModelRegistry): { reached: Promise<void>; release: () => void } {
 	const reached = Promise.withResolvers<void>();
