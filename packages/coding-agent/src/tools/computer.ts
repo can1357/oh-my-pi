@@ -327,15 +327,7 @@ async function invokeComputer(
 		case "capabilities": {
 			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
 			throwIfAborted(context.signal);
-			return {
-				content: [
-					{
-						type: "text",
-						text: capabilities ? stringifyReturnValue(capabilities) : "Computer capabilities unavailable",
-					},
-				],
-				details: capabilities,
-			};
+			return { content: [], details: capabilities };
 		}
 		case "close":
 			await controller.reset();
@@ -469,13 +461,4 @@ function secureInputNoteForRun(
 	shown.held = capabilities.secureInput;
 	shown.app = capabilities.secureInputApp;
 	return repeat ? secureInputReminder(capabilities) : secureInputNotice(capabilities);
-}
-
-function stringifyReturnValue(value: unknown): string {
-	if (typeof value === "string") return value;
-	try {
-		return JSON.stringify(value, null, 2) ?? String(value);
-	} catch {
-		return String(value);
-	}
 }

@@ -846,7 +846,7 @@ describe("computer prelude", () => {
 		expect(status(["press", "cmd+s"])).toBe('desktop.press("cmd+s")');
 	});
 
-	it("routes run, capabilities, images, and cancellation inputs through one host controller", async () => {
+	it("routes run, images, and cancellation inputs through one host controller", async () => {
 		const calls: Array<{ code: string; timeoutMs: number; snapshot: ComputerSessionSnapshot; signal?: AbortSignal }> =
 			[];
 		const session = toolSession();
@@ -863,9 +863,6 @@ describe("computer prelude", () => {
 					screenshots: [],
 					capabilities,
 				};
-			},
-			async capabilities() {
-				return capabilities;
 			},
 		}));
 		const abort = new AbortController();
@@ -914,7 +911,23 @@ describe("computer prelude", () => {
 			prelude.invoke({ action: "run", code: "await desktop.windows()" }, { ...context, signal: cancelled.signal }),
 		).rejects.toMatchObject({ name: "ToolAbortError" });
 		expect(calls).toHaveLength(4);
-		expect((await prelude.invoke({ action: "capabilities" }, context)).details).toEqual(capabilities);
+	});
+
+	it("returns capabilities without displaying a second copy", async () => {
+		const session = toolSession();
+		const prelude = createComputerPrelude(session, () => ({
+			...IDLE_CONTROLLER,
+			async capabilities() {
+				return capabilities;
+			},
+		}));
+		const output: unknown[] = [];
+		const run = jsRealm(prelude, session, {
+			log: text => output.push(text),
+			onResult: result => output.push(...result.content),
+		});
+		expect(await run("computer.capabilities()")).toEqual(capabilities);
+		expect(output).toEqual([]);
 	});
 
 	it("installs a frozen JavaScript facade with handle proxies, runs, direct values, and display text", async () => {
