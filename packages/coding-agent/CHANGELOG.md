@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- RPC dictation start waits for background model discovery to settle before resolving a provider-qualified `dictation` model, instead of falling back to the bundled local model while discovery is still in flight ([#22977](https://github.com/can1357/oh-my-pi/issues/22977)).
+- RPC dictation no longer fails a capture over advisory notices — a configured model replaced by a fallback, the built-in local model, or an accelerated-device fallback — which are recorded separately from failure errors ([#22974](https://github.com/can1357/oh-my-pi/issues/22974)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

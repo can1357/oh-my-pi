@@ -21,6 +21,8 @@ export type SttState = "idle" | "recording" | "transcribing";
 /** How a capture reports progress and state to its host. */
 export interface SttCallbacks {
 	showWarning(msg: string): void;
+	/** Advisory notice (a fallback was taken but dictation continues); hosts without it hear it as a warning. */
+	showAdvisory?(msg: string): void;
 	showStatus(msg: string): void;
 	/** Withdraw a stale dictation status (e.g. "No speech detected."): this capture's text landed. */
 	clearStatus(): void;
@@ -61,6 +63,7 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
+	awaitInitialBackgroundRefresh?(signal?: AbortSignal): Promise<void>;
 }
 
 export interface STTControllerDependencies {
@@ -178,6 +181,15 @@ export class STTController {
 		}
 	}
 
+	/** Whether resolution missed a configured provider-qualified selector (discovery may yet supply it). */
+	#isQualifiedMiss(first: RoleChainCandidate | undefined): boolean {
+		if (first?.replaces) return true;
+		if (first || !this.#registry) return false;
+		const role = this.#settings.getModelRole("dictation")?.trim();
+		if (!role) return false;
+		return (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).some(pattern => pattern.includes("/"));
+	}
+
 	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
 		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
@@ -244,22 +256,34 @@ export class STTController {
 	}
 
 	async #startWith(editor: SttTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
-		const first = this.#resolveCandidate();
+		let first = this.#resolveCandidate();
+		// A qualified selector that matched nothing may only be missing because
+		// background discovery has not settled yet; wait for it (abortably) and
+		// re-resolve once before warning and falling back.
+		if (this.#isQualifiedMiss(first) && this.#registry?.awaitInitialBackgroundRefresh) {
+			await this.#registry.awaitInitialBackgroundRefresh(signal);
+			if (signal.aborted) return;
+			first = this.#resolveCandidate();
+		}
 		if (cfgOffline.get(this.#settings) && !first) {
 			options.showWarning("No dictation model matches the active session provider in offline mode.");
 			return;
 		}
 		if (first?.replaces) {
-			options.showWarning(
-				`Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`,
-			);
+			const warning = `Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`;
+			if (options.showAdvisory) options.showAdvisory(warning);
+			else options.showWarning(warning);
 		} else if (!first && this.#registry) {
 			// Empty chain: nothing replaced the configured selector, so the built-in local model runs.
 			const role = this.#settings.getModelRole("dictation")?.trim();
 			const qualified = role
 				? (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).find(pattern => pattern.includes("/"))
 				: undefined;
-			if (qualified) options.showWarning(`Dictation model ${qualified} not found; using the built-in local model`);
+			if (qualified) {
+				const warning = `Dictation model ${qualified} not found; using the built-in local model`;
+				if (options.showAdvisory) options.showAdvisory(warning);
+				else options.showWarning(warning);
+			}
 		}
 		let model = first?.model;
 		if (model && isTranscriptionApi(model.api)) {
@@ -488,9 +512,9 @@ export class STTController {
 			onDeviceFallback: ({ device, fallbackDevice, error }) => {
 				if (this.#disposed || this.#deviceFallbackWarned) return;
 				this.#deviceFallbackWarned = true;
-				options.showWarning(
-					`Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`,
-				);
+				const warning = `Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`;
+				if (options.showAdvisory) options.showAdvisory(warning);
+				else options.showWarning(warning);
 			},
 			onSegment: text => {
 				if (this.#disposed) return;
