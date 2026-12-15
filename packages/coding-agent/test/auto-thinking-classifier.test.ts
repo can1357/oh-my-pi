@@ -298,6 +298,16 @@ describe("auto thinking classifier helpers", () => {
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
 	});
 
+	it("keeps med below a capped hi when there is an intermediate depth", () => {
+		const model = ladder(MAX_LADDER);
+		expect(resolveTaskEffortLevel(model, "med")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, "med", Effort.XHigh)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, "med", Effort.High)).toBe(Effort.Medium);
+		expect(resolveTaskEffortLevel(model, "hi", Effort.High)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, "med", Effort.Medium)).toBe(Effort.Medium);
+		expect(resolveTaskEffortLevel(undefined, "med", Effort.High)).toBe(Effort.Medium);
+	});
+
 	it("maps task effort selectors onto each model's supported thinking range", () => {
 		// hi = model ceiling; lo = floor; med = lower-middle of the supported range.
 		const xhigh = ladder(XHIGH_LADDER);
