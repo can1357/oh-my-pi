@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Kitty keyboard mode, mouse drag tracking, and focus reporting leaking into the shell after exiting or suspending, and prevented a stopped host from restarting the terminal on resume ([#23045](https://github.com/can1357/oh-my-pi/pull/23045)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

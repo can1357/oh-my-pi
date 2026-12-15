@@ -554,4 +554,57 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(delivered.split("<restore>").length - 1).toBe(1);
 		expect(delivered).not.toContain("<input-restore>");
 	});
+
+	it("prefers dropQueued() over syncWrites('drop') on a stalled stream, re-emits <restore>, and restarts cleanly", async () => {
+		vi.useFakeTimers();
+		let stalled = true;
+		let stopDriver: (() => Promise<void>) | undefined;
+		try {
+			let delivered = "";
+			let syncDropCalls = 0;
+			let dropQueuedCalls = 0;
+			const sink: StreamSink = {
+				write: data => {
+					delivered += data;
+				},
+				flush: () => (stalled ? new Promise(() => {}) : Promise.resolve()),
+				pending: () => (stalled ? 4096 : 0),
+				onDrain: () => {},
+				syncWrites: mode => {
+					if (mode === "drop") syncDropCalls++;
+					return "dropped";
+				},
+				dropQueued: () => {
+					dropQueuedCalls++;
+					return "dropped";
+				},
+				asyncWrites: () => {},
+			};
+
+			const { driver, input } = await setup({}, sink, {}, (_driver, fakeInput) => {
+				fakeInput.drainInput = async () => {};
+			});
+			stopDriver = () => driver.stop();
+			driver.present({ viewport: ["inline"], cursor: null });
+			const stopping = driver.stop();
+			for (let i = 0; i < 20; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			await stopping;
+
+			expect(dropQueuedCalls).toBe(1);
+			expect(syncDropCalls).toBe(0);
+			expect(delivered).toContain("<restore>");
+
+			await driver.start();
+			expect(input.log).toEqual(["start", "stop", "start"]);
+			driver.present({ viewport: ["restarted"], cursor: null });
+			expect(delivered).toContain("restarted");
+		} finally {
+			vi.useRealTimers();
+			stalled = false;
+			await stopDriver?.();
+		}
+	});
 });

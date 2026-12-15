@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Hard-abort Ctrl+C and signal/crash exits now restore the terminal title and status cleanly (while keeping Tern's session resume entry on signals and crashes), and suspending no longer re-enables enhanced paste after a stop ([#23045](https://github.com/can1357/oh-my-pi/pull/23045)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

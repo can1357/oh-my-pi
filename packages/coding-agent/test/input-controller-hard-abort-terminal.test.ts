@@ -24,7 +24,9 @@ describe("InputController hard-abort Ctrl+C", () => {
 			term.output.length = 0;
 
 			let atExit = "";
+			const events: string[] = [];
 			const exitSpy = vi.spyOn(postmortem, "exitProcess").mockImplementation(() => {
+				events.push("exit");
 				atExit = term.output.join("");
 				throw new ExitCalled();
 			});
@@ -32,9 +34,18 @@ describe("InputController hard-abort Ctrl+C", () => {
 			const ctx = {
 				isShuttingDown: true,
 				sessionManager: { flushSync: () => {} },
+				releaseTerminalChrome: () => {
+					const out = term.output.join("");
+					events.push(
+						out.includes("\x1b[<u") && out.includes("\x1b[?2004l") && !term.raw()
+							? "release-after-restore"
+							: "release-before-restore",
+					);
+				},
 			} as unknown as InteractiveModeContext;
 			expect(() => new InputController(ctx).handleCtrlC()).toThrow(ExitCalled);
 
+			expect(events).toEqual(["release-after-restore", "exit"]);
 			expect(exitSpy).toHaveBeenCalledWith(130);
 			expect(atExit).toContain("\x1b[<u");
 			expect(atExit).toContain("\x1b[?2004l");

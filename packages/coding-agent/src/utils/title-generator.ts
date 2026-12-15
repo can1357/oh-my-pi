@@ -1200,10 +1200,14 @@ export function initTerminalTitleState(): void {
  * window would otherwise re-arm the spinner and write `π ⠋ …` into the parent
  * shell's tab. Released only by {@link initTerminalTitleState}.
  */
-export function disposeTerminalTitleState(): void {
-	// The session ends with the UI: Tern must not resume it in this pane.
-	sessionSource = undefined;
-	reportTernSession();
+export function disposeTerminalTitleState(options?: { clearTernSession?: boolean; write?: boolean }): void {
+	const clearTernSession = options?.clearTernSession ?? true;
+	const write = options?.write ?? true;
+	if (clearTernSession && write) {
+		// The session ends with the UI: Tern must not resume it in this pane.
+		sessionSource = undefined;
+		reportTernSession();
+	}
 	terminalTitleRuntime.disposed = true;
 	terminalTitleRuntime.unwatchNative?.();
 	terminalTitleRuntime.unwatchNative = undefined;
@@ -1213,7 +1217,9 @@ export function disposeTerminalTitleState(): void {
 	stopTerminalTitleSpinner();
 	const initialTitle = terminalTitleRuntime.initialWindowsConsoleTitle;
 	if (initialTitle !== undefined) {
-		terminalTitleRuntime.nativeTitleRestored = setWindowsConsoleTitle(initialTitle);
+		if (write) {
+			terminalTitleRuntime.nativeTitleRestored = setWindowsConsoleTitle(initialTitle);
+		}
 		terminalTitleRuntime.initialWindowsConsoleTitle = undefined;
 	}
 	disposeWindowsConsoleTitleApi();

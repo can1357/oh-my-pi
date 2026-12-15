@@ -291,6 +291,16 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		}
 	};
 
+	type WriteErrorKind = "fallback" | "eintr" | "eagain" | "fatal";
+
+	const classifyWriteError = (err: NodeJS.ErrnoException, hasCompletedAsyncWrite: boolean): WriteErrorKind => {
+		const code = err.code;
+		if (!hasCompletedAsyncWrite && (code === "EINVAL" || code === "ENOSYS")) return "fallback";
+		if (code === "EINTR") return "eintr";
+		if (code === "EAGAIN" || code === "EWOULDBLOCK") return "eagain";
+		return "fatal";
+	};
+
 	const failAsync = (err: unknown): void => {
 		if (retryTimer !== undefined) {
 			clearTimeout(retryTimer);
@@ -339,7 +349,19 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			fs.write(fd, buf, offset, len, null, (err, written) => {
 				inFlightBytes = 0;
 				if (gen !== queueGen) {
-					if (syncMode && syncReplayTail !== "" && writeError === undefined) {
+					if (err) {
+						syncReplayTail = "";
+						const kind = classifyWriteError(err as NodeJS.ErrnoException, completedAsyncWrite);
+						if (kind === "fallback") {
+							fallbackToStreamWrite();
+							return;
+						}
+						if (writeError === undefined && kind === "fatal") {
+							failAsync(err);
+							return;
+						}
+					}
+					if (!err && syncMode && syncReplayTail !== "" && writeError === undefined) {
 						const replay = syncReplayTail;
 						syncReplayTail = "";
 						try {
@@ -359,24 +381,23 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 					return;
 				}
 				if (err) {
-					const code = (err as NodeJS.ErrnoException).code;
-					if (!completedAsyncWrite && (code === "EINVAL" || code === "ENOSYS")) {
-						fallbackToStreamWrite();
-						return;
-					}
-					if (code === "EINTR") {
-						pump();
-						return;
-					}
-					if (code === "EAGAIN" || code === "EWOULDBLOCK") {
-						retryTimer ??= setTimeout(() => {
-							retryTimer = undefined;
+					switch (classifyWriteError(err as NodeJS.ErrnoException, completedAsyncWrite)) {
+						case "fallback":
+							fallbackToStreamWrite();
+							return;
+						case "eintr":
 							pump();
-						}, EAGAIN_RETRY_MS);
-						return;
+							return;
+						case "eagain":
+							retryTimer ??= setTimeout(() => {
+								retryTimer = undefined;
+								pump();
+							}, EAGAIN_RETRY_MS);
+							return;
+						case "fatal":
+							failAsync(err);
+							return;
 					}
-					failAsync(err);
-					return;
 				}
 				if (written <= 0) {
 					failAsync(new Error("fs.write wrote 0 bytes"));

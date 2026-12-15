@@ -55,7 +55,7 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
-import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { emergencyTerminalRestore, notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -809,6 +809,7 @@ type PlanPreModelState = {
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	#ownsTerminalChrome = false;
+	#chromeCleanupUnsubscribe?: () => void;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -2584,6 +2585,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#bindShellHost();
 		pushTerminalTitle();
 		this.#ownsTerminalChrome = true;
+		this.#chromeCleanupUnsubscribe?.();
+		this.#chromeCleanupUnsubscribe = postmortem.register("terminal-chrome", reason => {
+			if (postmortem.isTerminalDeclaredDead()) {
+				this.releaseTerminalChrome({ clearTernSession: false, write: false });
+				return;
+			}
+			// `terminal-restore` in `driver/session.ts` also calls `emergencyTerminalRestore()` on EXIT; calling it here ensures restore precedes the title pop because postmortem runs callbacks in reverse registration order (`terminal-chrome` registers after `terminal-restore`).
+			if (reason === postmortem.Reason.EXIT) emergencyTerminalRestore();
+			this.releaseTerminalChrome({ clearTernSession: false, write: true });
+		});
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
@@ -6685,19 +6696,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		return "deny";
 	}
 
+	releaseTerminalChrome(options?: { clearTernSession?: boolean; write?: boolean }): void {
+		if (!this.#ownsTerminalChrome) return;
+		this.#ownsTerminalChrome = false;
+		const clearTernSession = options?.clearTernSession ?? true;
+		const write = options?.write ?? true;
+		disposeProgramResume();
+		// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
+		disposeTerminalTitleState({ clearTernSession, write });
+		disposeProgramStatus({ write });
+		if (write) popTerminalTitle();
+	}
+
 	stop(): void {
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
-		if (this.#ownsTerminalChrome) {
-			this.#ownsTerminalChrome = false;
-			disposeProgramResume();
-			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
-			disposeTerminalTitleState();
-			disposeProgramStatus();
-			popTerminalTitle();
-		}
+		this.releaseTerminalChrome();
+		this.#chromeCleanupUnsubscribe?.();
+		this.#chromeCleanupUnsubscribe = undefined;
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();
@@ -7146,9 +7164,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				return await run();
 			});
 		} finally {
-			// The handoff left enhanced paste off with the other input modes.
 			setTerminalTitleHandoff(false);
-			this.#inputController.enableEnhancedPaste();
+			// The handoff left enhanced paste off with the other input modes.
+			// `#ownsTerminalChrome` is cleared by both `stop()` and postmortem teardown so neither re-enables enhanced paste on exit.
+			if (this.#ownsTerminalChrome) {
+				this.#inputController.enableEnhancedPaste();
+			}
 		}
 	}
 

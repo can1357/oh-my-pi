@@ -203,4 +203,13 @@ describe("run status OSC 7501 reporting", () => {
 		setRunStatus({ state: "working" });
 		expect(marked()).toBe(true);
 	});
+
+	it("latches without writing CLEAR_REPORT when write is false", () => {
+		setRunStatus({ state: "working" });
+		writes.length = 0;
+		disposeProgramStatus({ write: false });
+		expect(writes).toEqual([]);
+		setRunStatus({ state: "done" });
+		expect(writes).toEqual([]);
+	});
 });

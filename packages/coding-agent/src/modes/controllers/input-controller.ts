@@ -2248,6 +2248,7 @@ export class InputController {
 			// not stopped the terminal driver yet, and a kitty keyboard frame left pushed
 			// makes the parent shell receive Ctrl+C as `CSI 99;5u` (prints `9;5u`).
 			emergencyTerminalRestore();
+			this.ctx.releaseTerminalChrome();
 			postmortem.exitProcess(130); // 128 + SIGINT
 		}
 

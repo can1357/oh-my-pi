@@ -471,7 +471,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				} finally {
 					if (!stopped) {
 						await driver.start();
-						open();
+						if (stopped) {
+							await driver.stop();
+						} else {
+							open();
+						}
 					}
 				}
 			},
@@ -550,13 +554,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				try {
 					return await run();
 				} finally {
-					await driver.start();
-					// A fullscreen session that never wrote history has nothing to redraw on the normal
-					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
-					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
-					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
-					backend.start();
+					if (!stopped) {
+						await driver.start();
+						if (stopped) {
+							await driver.stop();
+						} else {
+							// A fullscreen session that never wrote history has nothing to redraw on the normal
+							// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
+							const fullscreen = options.screen?.() === "fullscreen";
+							if (fullscreen) driver.setMouse(mouse, true);
+							if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
+							backend.start();
+						}
+					}
 				}
 			},
 			stop() {
@@ -589,7 +599,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
-		suspend: run => renderer.suspend(run),
+		suspend: run => (stopped ? driver.stop().then(run) : renderer.suspend(run)),
 		requestFrame: () => renderer.requestFrame(),
 		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
