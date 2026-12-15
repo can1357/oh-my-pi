@@ -1022,7 +1022,7 @@ export interface CreateAgentSessionOptions {
 	enableIrc?: boolean;
 	/** Skip subprocess-kernel availability checks and prelude warmup */
 	skipPythonPreflight?: boolean;
-	/** Tool names explicitly requested (enables disabled-by-default tools). For subagent sessions, when set (even empty), extension-registered tools also start active only when named here (#22394); host-supplied `customTools`/`mcpTools` are unaffected. Revivals replay a persisted enabled set as `toolNames`, so they pass {@link limitExtensionToolsToNamed} from the spawn-time mark instead. Ignored for restricted sessions, which own their list. */
+	/** Tool names explicitly requested (enables disabled-by-default tools). For subagent sessions, when set (even empty), extension-registered tools also start active only when named here (#22394); host-supplied `customTools`/`mcpTools` and manager-owned MCP tools (governed by `mcp:` policy) are unaffected. Revivals replay a persisted enabled set as `toolNames`, so they pass {@link limitExtensionToolsToNamed} from the spawn-time mark instead. Ignored for restricted sessions, which own their list. */
 	toolNames?: string[];
 	/**
 	 * Limit extension-registered tools to those named in {@link toolNames} (issue #22394). Subagent sessions with an explicit tools list set this by default; cold revival passes it
@@ -5178,7 +5178,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Custom tools and extension-registered tools are always included
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
 		// Host-supplied custom/MCP tools stay; extension-registered and settings-gated
-		// tools follow the explicit-list gate (#22394).
+		// tools follow the explicit-list gate (#22394). Manager-owned MCP tools
+		// (in `initialMcpManagerToolNames`) are exempt: `mcp:` policy governs them.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
 			: [
@@ -5187,7 +5188,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						.map(t => t.definition.name)
 						.filter(
 							name =>
-								!limitsExtensionToolsToNamed || explicitlyRequestedToolNameSet?.has(name) === true,
+								!limitsExtensionToolsToNamed ||
+								initialMcpManagerToolNames.has(name) ||
+								explicitlyRequestedToolNameSet?.has(name) === true,
 						),
 					...[...settingsGatedCustomEntries.keys()].filter(
 						name =>
@@ -6350,10 +6353,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
 				// Restricted callers own the active list: an admitted late tool joins the
 				// registry but activates only when named or already enabled. An explicit
-				// subagent tools list limits late registrations the same way (#22394); an
-				// extension may still enable a named tool through `pi.setActiveTools`.
+				// subagent tools list limits late registrations the same way (#22394).
+				// This limits only automatic activation: an extension may still select
+				// any registered tool (named or unnamed, manager-owned or not) via
+				// `pi.setActiveTools`. Manager-owned MCP tools (`wasMcpManagerTool`,
+				// governed by `mcp:` policy) are exempt from the limit.
 				const activates =
-					(!restrictToolNames && !limitsExtensionToolsToNamed) || explicitlyRequested || alreadyEnabled;
+					(!restrictToolNames && !limitsExtensionToolsToNamed) ||
+					explicitlyRequested ||
+					alreadyEnabled ||
+					wasMcpManagerTool;
 				toolRegistry.set(name, liveTool);
 				builtInRegistryToolNames.delete(name);
 				session.setToolBuiltIn(name, false);
