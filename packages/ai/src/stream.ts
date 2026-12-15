@@ -30,6 +30,7 @@ import {
 	type ApiKeyResolution,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
+	NO_AUTH_SENTINEL,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
@@ -448,6 +449,18 @@ function createVertexAuthenticatedFetch(options: StreamOptions | undefined): Fet
 	return Object.assign(vertexFetch, baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {});
 }
 
+/**
+ * URL-rewrite-only Vertex fetch for requests carrying an explicit caller
+ * credential: expands `{project}`/`{location}` templates like the ADC
+ * transport, but never fetches an ADC token or touches `Authorization`.
+ */
+function createVertexTemplateRewriteFetch(options: StreamOptions | undefined): FetchImpl {
+	const baseFetch = options?.fetch ?? fetch;
+	const rewriteFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+		baseFetch(resolveVertexRequest(input), init);
+	return Object.assign(rewriteFetch, baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {});
+}
+
 async function readVertexRequestBody(input: string | URL | Request, init: RequestInit | undefined): Promise<string> {
 	if (input instanceof Request) return input.clone().text();
 	const body = init?.body;
@@ -639,10 +652,6 @@ function streamDispatch<TApi extends Api>(
 		model,
 		requestOptions as StreamOptions,
 	);
-	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
-	if (!apiKey) {
-		throw new AIError.MissingApiKeyError(providerModel.provider);
-	}
 	const explicitResponsesBearer =
 		providerModel.api === "openai-responses" &&
 		typeof preparedOptions.apiKey === "string" &&
@@ -658,14 +667,32 @@ function streamDispatch<TApi extends Api>(
 				(preparedOptions as { extraHeaders?: Record<string, string> }).extraHeaders,
 			),
 		) !== undefined;
-	const providerOptions =
-		isGoogleVertexAuthenticatedModel(providerModel) && !explicitResponsesBearer && !explicitAuthorization
+	const vertexAuthenticated = isGoogleVertexAuthenticatedModel(providerModel);
+	const explicitVertexCredential = vertexAuthenticated && (explicitResponsesBearer || explicitAuthorization);
+	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
+	if (!apiKey && !explicitVertexCredential) {
+		throw new AIError.MissingApiKeyError(providerModel.provider);
+	}
+	// An explicit Authorization header (any casing; `mergeHeaders` already
+	// deduped it to one key) is the sole wire credential. Passing the raw
+	// apiKey downstream would let openai-shared synthesize a second
+	// canonical `Authorization` from a sentinel/absent key beside a
+	// lowercase `authorization`; NO_AUTH_SENTINEL suppresses that synthesis.
+	const effectiveApiKey =
+		providerModel.provider === "google-vertex" && explicitAuthorization ? NO_AUTH_SENTINEL : apiKey;
+	const providerOptions = explicitVertexCredential
+		? {
+				...preparedOptions,
+				apiKey: effectiveApiKey,
+				fetch: createVertexTemplateRewriteFetch(preparedOptions),
+			}
+		: vertexAuthenticated
 			? {
 					...preparedOptions,
 					apiKey: "vertex-adc",
 					fetch: createVertexAuthenticatedFetch(preparedOptions),
 				}
-			: { ...preparedOptions, apiKey };
+			: { ...preparedOptions, apiKey: effectiveApiKey };
 
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
