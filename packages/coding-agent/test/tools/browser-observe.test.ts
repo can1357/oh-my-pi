@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { batchCheckInViewport } from "@oh-my-pi/pi-coding-agent/tools/browser/element-geometry";
 import { BrowserNetworkManager } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
@@ -56,6 +57,15 @@ const server = Bun.serve({
 				<iframe src="/annotate-child" style="position:absolute;left:360px;top:120px;width:300px;height:200px;border:0;transform:scale(0.5);transform-origin:top left"></iframe>
 				<div style="position:absolute;left:0;top:360px">${buttons(120, "filler")}</div>
 			</body></html>`,
+			"/tampered": `<!doctype html><html><body style="margin:0;background:white;width:800px;height:600px">
+				<button id="real-btn" style="position:absolute;left:100px;top:120px;width:140px;height:40px;background:white;border:1px solid #ccc">TamperProof</button>
+				<script>
+					window.IntersectionObserver = function () { throw new Error("page-world IO hijacked"); };
+					Element.prototype.getBoundingClientRect = function () {
+						return { x: 9999, y: 9999, left: 9999, top: 9999, right: 10000, bottom: 10000, width: 1, height: 1 };
+					};
+				</script>
+			</body></html>`,
 			"/geometry": `<!doctype html><html><body style="margin:0;height:2000px">
 				<button id="top-off" style="width:100px;height:40px">TopOffscreen</button>
 				<button id="hidden" style="display:none;width:100px;height:40px">DisplayNone</button>
@@ -92,7 +102,8 @@ const server = Bun.serve({
 			pathname === "/iframe-child" ||
 			pathname === "/scaled-child" ||
 			pathname === "/annotate" ||
-			pathname === "/annotate-child"
+			pathname === "/annotate-child" ||
+			pathname === "/tampered"
 		) {
 			return new Response(body, { headers: { "content-type": "text/html" } });
 		}
@@ -389,6 +400,56 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 		// Confirm outline did NOT land at the unscaled child top-edge y=160..162 inside x=400..520 (outside scaled box bottom y=170).
 		expect(countMagenta(470, 159, 550, 163)).toBe(0);
 	}, 45_000);
+
+	it("ignores page-world overrides of IntersectionObserver and getBoundingClientRect via the isolated realm", async () => {
+		const result = (await runOnPage(
+			`http://127.0.0.1:${server.port}/tampered`,
+			`
+					await page.setViewport({ width: 800, height: 600 });
+					const obs = await tab.observe({ viewportOnly: true });
+					const shotPath = await tab.screenshot({ annotate: true, silent: true, format: "png" });
+					return { names: obs.elements.map(e => e.name), shotPath };
+				`,
+		)) as { names: string[]; shotPath: string };
+		expect(result.names).toEqual(["TamperProof"]);
+		const image = await decodePng(new Uint8Array(await fs.readFile(result.shotPath)));
+		let hits = 0;
+		for (let y = 119; y <= 123; y++) {
+			for (let x = 100; x <= 240; x++) {
+				const idx = (y * image.width + x) * 4;
+				if (image.pixels[idx]! > 230 && image.pixels[idx + 1]! < 70 && image.pixels[idx + 2]! > 190) hits++;
+			}
+		}
+		expect(hits).toBeGreaterThan(80);
+	}, 45_000);
+
+	it("disposes late-resolving handles when a batch check aborts mid-resolution", async () => {
+		const ac = new AbortController();
+		let disposed = 0;
+		const disposedDone = Promise.withResolvers<void>();
+		const deferred = Promise.withResolvers<{ dispose(): Promise<void> }>();
+		const fakeFrame = {
+			_loaderId: "loader-1",
+			isolatedRealm: () => ({
+				adoptBackendNode: () => deferred.promise,
+				evaluate: () => Promise.resolve([true]),
+			}),
+		};
+		const pending = batchCheckInViewport(
+			[{ frame: fakeFrame as never, backendNodeId: 42, loaderId: "loader-1" }],
+			ac.signal,
+		);
+		ac.abort(new Error("cancelled"));
+		await expect(pending).rejects.toThrow();
+		deferred.resolve({
+			dispose: async () => {
+				disposed += 1;
+				disposedDone.resolve();
+			},
+		});
+		await disposedDone.promise;
+		expect(disposed).toBe(1);
+	});
 });
 
 /**

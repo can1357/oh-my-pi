@@ -1,10 +1,11 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { Frame, JSHandle, Realm } from "puppeteer-core";
+import { untilAbortedOrReleased } from "./op-timeouts";
 
 declare module "puppeteer-core" {
 	interface Frame {
-		/** Puppeteer's main JavaScript realm, retained by our pinned runtime patch. */
-		mainRealm(): Realm;
+		/** Puppeteer's isolated JavaScript realm (`@internal` upstream), immune to page-world overrides. */
+		isolatedRealm(): Realm;
 		/** Loader of the document the frame currently shows (`@internal` upstream). */
 		readonly _loaderId: string;
 	}
@@ -78,9 +79,9 @@ function groupByFrameAndLoader(nodes: readonly ObservedNodeRef[]): FrameBatchGro
 }
 
 /**
- * Resolve one chunk of backend node ids in `group.frame.mainRealm()` via pipelined CDP
- * `DOM.resolveNode` calls, run `evaluateChunk` once in-page with all resolved handles, and
- * enforce `loaderId` identity before, during, and after the evaluation.
+ * Resolve one chunk of backend node ids in `group.frame.isolatedRealm()` via pipelined CDP
+ * `DOM.resolveNode` calls, run `evaluateChunk` once in the isolated world with all resolved
+ * handles, and enforce `loaderId` identity before, during, and after the evaluation.
  */
 async function evaluateFrameChunk<T>(
 	group: FrameBatchGroup,
@@ -89,9 +90,13 @@ async function evaluateFrameChunk<T>(
 	evaluateChunk: (realm: Realm, handles: Array<JSHandle | null>) => Promise<T[]>,
 ): Promise<T[] | null> {
 	if (group.frame._loaderId !== group.loaderId) return null;
-	const realm = group.frame.mainRealm();
-	const handles = await untilAborted(signal, () =>
+	const realm = group.frame.isolatedRealm();
+	const disposeHandles = (list: ReadonlyArray<JSHandle | null>): Promise<unknown> =>
+		Promise.all(list.map(handle => handle?.dispose().catch(() => undefined)));
+	const handles = await untilAbortedOrReleased(
+		signal,
 		Promise.all(chunk.map(entry => realm.adoptBackendNode(entry.backendNodeId).catch(() => null))),
+		disposeHandles,
 	);
 	try {
 		if (group.frame._loaderId !== group.loaderId) return null;
@@ -102,7 +107,7 @@ async function evaluateFrameChunk<T>(
 		if (signal?.aborted) throw error;
 		return null;
 	} finally {
-		await Promise.all(handles.map(handle => handle?.dispose().catch(() => undefined)));
+		await disposeHandles(handles);
 	}
 }
 
@@ -192,16 +197,16 @@ export async function batchCheckInViewport(
 				}
 				if (targets.length === 0) return out;
 
-				return new Promise<boolean[]>(resolve => {
-					const seen = new Map<Element, boolean>();
-					const observer = new pageGlobal.IntersectionObserver(entries => {
-						for (const entry of entries) seen.set(entry.target, entry.intersectionRatio > 0);
-						observer.disconnect();
-						for (const target of targets) out[target.index] = seen.get(target.element) === true;
-						resolve(out);
-					});
-					for (const element of unique) observer.observe(element);
+				const { promise, resolve } = Promise.withResolvers<boolean[]>();
+				const seen = new Map<Element, boolean>();
+				const observer = new pageGlobal.IntersectionObserver(entries => {
+					for (const entry of entries) seen.set(entry.target, entry.intersectionRatio > 0);
+					observer.disconnect();
+					for (const target of targets) out[target.index] = seen.get(target.element) === true;
+					resolve(out);
 				});
+				for (const element of unique) observer.observe(element);
+				return promise;
 			},
 			...handles,
 		),
@@ -226,7 +231,11 @@ async function resolveFrameCssTransform(
 	const promise = (async (): Promise<FrameCssTransform | null> => {
 		const parentTransform = await resolveFrameCssTransform(parent, cache, signal);
 		if (!parentTransform) return null;
-		const owner = await untilAborted(signal, () => frame.frameElement()).catch(() => null);
+		const owner = await untilAbortedOrReleased(
+			signal,
+			frame.frameElement().catch(() => null),
+			late => late?.dispose().catch(() => undefined) ?? Promise.resolve(),
+		);
 		if (!owner) return null;
 		try {
 			const local = await untilAborted(signal, () =>
