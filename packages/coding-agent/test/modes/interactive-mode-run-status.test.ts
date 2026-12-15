@@ -67,8 +67,8 @@ describe("OSC 7501 negotiation under Zellij", () => {
 			disableStartupChrome(mode.settings);
 			await mode.init({ suppressWelcomeIntro: true });
 			const queried = term.memory.output.join("").includes("\x1b]7501;?\x1b\\");
-			if (keepMarks) expect(queried).toBe(false); // tmux must not forward a probe to the outer Zellij.
-			if (queried)
+			expect(queried).toBe(!keepMarks); // tmux must not forward a probe to the outer Zellij.
+			if (!keepMarks)
 				term.feed("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\");
 
 			setRunStatus({ state: "working" });
@@ -80,6 +80,7 @@ describe("OSC 7501 negotiation under Zellij", () => {
 			if (keepMarks) expect(historyMark?.before).toContain("\x1b]133;A\x07");
 			else expect(historyMark).toBeUndefined();
 		} finally {
+			setRunStatus({ state: "idle" });
 			try {
 				await harness.dispose();
 			} finally {
