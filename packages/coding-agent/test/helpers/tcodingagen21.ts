@@ -87,6 +87,7 @@ export function hostContext(
 			isStreaming: false,
 			isAborting: false,
 			queuedMessageCount: 0,
+			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
 			sessionName: "test",
 			model: undefined,
 			thinkingLevel: undefined,

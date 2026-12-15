@@ -62,6 +62,7 @@ import {
 } from "./registry";
 import { CollabSocket } from "./relay-client";
 import {
+	boundQueuedMessages,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
@@ -87,6 +88,7 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	manual_compaction_start: true,
 	auto_retry_start: true,
 	auto_retry_end: true,
+	queue_update: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -1449,6 +1451,7 @@ export class CollabHost {
 			isCompacting: session.isCompacting,
 			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
+			queuedMessages: boundQueuedMessages(session.getQueuedMessages()),
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
 			model: session.model,

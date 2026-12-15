@@ -44,6 +44,7 @@
 
 import type { SessionEntry as WireSessionEntry } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session";
+import type { QueueSnapshot } from "../session/agent-session-types";
 import type { SessionEntry } from "../session/session-entries";
 
 /**
@@ -53,6 +54,16 @@ import type { SessionEntry } from "../session/session-entries";
  * fit comfortably under that on every reasonable relay.
  */
 export const MAX_REPLICATED_PAYLOAD_BYTES = 1 * 1024 * 1024;
+
+/** Longest queued-message text a `state` frame carries, in UTF-16 code units, elision marker included. */
+const MAX_QUEUED_TEXT_LENGTH = 4 * 1024;
+
+/**
+ * Most text both queued lists of a `state` frame carry in all, in UTF-16 code units. `state` frames are not bounded
+ * like events and entries, a queued chip's text expands pasted content, and nothing caps how many messages can be
+ * queued; at up to 6 bytes a code unit once JSON-escaped, this holds their texts to about 192 KiB.
+ */
+const MAX_QUEUED_TEXTS_LENGTH = 32 * 1024;
 
 /** `customType` of the entry a guest receives in place of one that cannot be shrunk. */
 export const COLLAB_ENTRY_OMITTED_CUSTOM_TYPE = "collab-entry-too-large";
@@ -172,6 +183,40 @@ function clipString(value: string, stringCap: number): string {
 	return `${value.slice(0, headLen)}\n…[${value.length - headLen} chars elided for collab session]`;
 }
 
+/** The element a head-clipped array ends with, reporting how many items it dropped. */
+function itemsElidedMarker(count: number): string {
+	return `…[${count} items elided for collab session]`;
+}
+
+/**
+ * The host's queued messages as a `state` frame carries them: each text clipped to {@link MAX_QUEUED_TEXT_LENGTH}
+ * and the texts of both lists to {@link MAX_QUEUED_TEXTS_LENGTH} in all, steering first. A list cut for size ends
+ * with the marker an oversized array gets, and `liveSteered` stays within the steering entries that remain.
+ */
+export function boundQueuedMessages(queued: QueueSnapshot) {
+	let left = MAX_QUEUED_TEXTS_LENGTH;
+	const take = (texts: readonly string[]) => {
+		const out: string[] = [];
+		for (const text of texts) {
+			// `clipString` needs room for its marker.
+			if (left < STRING_ELISION_RESERVE) break;
+			const clipped = clipString(text, Math.min(MAX_QUEUED_TEXT_LENGTH, left));
+			left -= clipped.length;
+			out.push(clipped);
+		}
+		const kept = out.length;
+		if (kept < texts.length) out.push(itemsElidedMarker(texts.length - kept));
+		return { texts: out, kept };
+	};
+	const steering = take(queued.steering);
+	const followUp = take(queued.followUp);
+	return {
+		steering: steering.texts,
+		followUp: followUp.texts,
+		liveSteered: Math.min(queued.liveSteered, steering.kept),
+	};
+}
+
 /**
  * One container being rebuilt. Entries are visited one key per loop tick, so
  * the stack holds one frame per *nesting level* — never one per sibling —
@@ -216,7 +261,7 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 			const elided = value.length - keep;
 			// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 			const out: unknown[] = new Array(elided > 0 ? keep + 1 : keep);
-			if (elided > 0) out[keep] = `…[${elided} items elided for collab session]`;
+			if (elided > 0) out[keep] = itemsElidedMarker(elided);
 			if (keep > 0) {
 				ancestors.add(value);
 				// An array frame's keys are simply its surviving indices; the list

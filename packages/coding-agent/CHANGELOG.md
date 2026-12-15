@@ -23,6 +23,10 @@
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
+### Added
+
+- The collab `state` frame, which the welcome carries too, lists the host's queued steering and follow-up messages as `queuedMessages` (each text clipped to 4096 UTF-16 code units, 32768 in all), so a client can show the queue the host's terminal shows instead of only `queuedMessageCount` (view-only guests included) ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added

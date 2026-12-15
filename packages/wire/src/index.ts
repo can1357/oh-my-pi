@@ -249,6 +249,16 @@ export interface Participant {
 export interface SessionState {
 	isStreaming: boolean;
 	queuedMessageCount: number;
+	/**
+	 * The displayable steering and follow-up queue, whole, as RPC `get_state.queuedMessages` lists it: input the
+	 * agent already took leads its list until the transcript records it, and `liveSteered` counts the leading
+	 * `steering` entries among it. The lists do not add up to `queuedMessageCount`, which also counts advisor cards
+	 * and pending next-turn messages and leaves out the input the agent already took. The host clips each text to
+	 * 4096 UTF-16 code units, marker included, and the texts of both lists to 32768 code units in all; a list cut
+	 * for size ends with `…[N items elided for collab session]`, and `queuedMessageCount` still counts the cut
+	 * entries. Absent from hosts that predate it.
+	 */
+	queuedMessages?: { steering: string[]; followUp: string[]; liveSteered: number };
 	sessionName?: string;
 	/** Host cwd — display only; the guest never chdirs. */
 	cwd: string;
