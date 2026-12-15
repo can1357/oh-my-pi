@@ -106,7 +106,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly generation: number;
 	readonly origin?: AsyncJob["origin"];
 	readonly holdsRun?: boolean;
-	readonly deadlineAt?: number;
+	readonly deadlineAt?: AsyncJob["deadlineAt"];
 	readonly quietEligible?: boolean;
 	readonly quiet?: boolean;
 	readonly outputs?: JobOutputSet;
@@ -336,12 +336,14 @@ export class RemoteAsyncJobManager
 				: undefined;
 		const feed = local && (local.process || local.widgetInputs) ? new WorkerJobFeed(local) : undefined;
 		const wired: WireJobRun = async ctx => {
+			const { setDeadlineAt } = ctx;
 			try {
 				return await run({
 					jobId: ctx.jobId,
 					signal: fromWireSignal(ctx.signal),
 					reportProgress: ctx.reportProgress,
 					markRunning: () => ignoreSettle(ctx.markRunning()),
+					setDeadlineAt: setDeadlineAt && (at => ignoreSettle(setDeadlineAt(at))),
 				});
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.

@@ -94,7 +94,12 @@ export function formatTaskResultSummary(
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
 				label: escapeHarnessTags(job.label),
-				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
+				deadline:
+					job.deadlineAt === null
+						? "paused"
+						: job.deadlineAt === undefined
+							? undefined
+							: new Date(job.deadlineAt).toISOString(),
 			})),
 		});
 	if (result.outputPath === undefined) return render(false);

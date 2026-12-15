@@ -109,7 +109,7 @@ export type AsyncJobSnapshotItem = Pick<
 
 /** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
 export interface HandedOffJob {
-	deadlineAt?: number;
+	deadlineAt?: AsyncJob["deadlineAt"];
 	observeOnly?: boolean;
 	id: string;
 	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */

@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { type AgentTool, type AgentToolContext, type ToolApproval } from "@oh-my-pi/pi-agent-core";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -12,6 +14,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAcpToolApprovals } from "@oh-my-pi/pi-coding-agent/session/acp-tool-approvals";
 import type { ClientBridgePermissionOutcome } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import {
@@ -22,6 +25,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { noopContextActions, noopExtensionActions } from "../helpers/sdk-bare-session";
 import { toolSession, resultText } from "../helpers/Ucodingagen5";
+import { taskResult } from "../helpers/Ucodingagen10";
 
 const COMMENT_TOOL = "jira_addcomment";
 const ISSUE_TOOL = "linear_create_issue";
@@ -253,6 +257,45 @@ describe("ACP tool-command approval inside a bash run", () => {
 });
 
 describe("tool-command approval inside a bash run", () => {
+	it("shows a paused deadline in wait and the handoff summary, then resumes the timer", async () => {
+		const manager = new AsyncJobManager({});
+		const sessionManager = SessionManager.inMemory(root.path());
+		const verdict = Promise.withResolvers<void>();
+		const runner = runnerWith(sessionManager, async (_title, [first]) => {
+			await verdict.promise;
+			return typeof first === "string" ? first : first.label;
+		});
+		const session = toolSession(root.path(), {
+			asyncJobManager: manager,
+			getAgentId: () => "Worker",
+			toolCommands: commandState(runner, mountedTool(COMMENT_TOOL, [], "exec")),
+			isToolActive: name => name === "bash",
+		});
+		try {
+			const result = await new BashTool(session).execute(
+				"approval",
+				{ command: `${COMMENT_TOOL} --body hi`, timeout: 30 },
+				undefined,
+				undefined,
+				context(sessionManager, { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } }),
+			);
+			const [job] = manager.getRunningJobs();
+			expect(result.details?.async?.jobId).toBe(job.id);
+			expect(resultText(buildJobResult(session, manager, "wait", [job], []))).toContain("deadline paused");
+			const handedOffJobs = manager.transferJobs("Worker", "Main");
+			const handoff = taskResult("Worker", "task", { handedOffJobs });
+			const summary = formatTaskResultSummary(handoff, { totalDurationMs: handoff.durationMs });
+			expect(summary).toContain("deadline paused");
+			verdict.resolve();
+			await job.promise;
+			expect(job.status).toBe("completed");
+			expect(job.deadlineAt).toBeGreaterThan(job.endTime!);
+		} finally {
+			verdict.resolve();
+			await manager.dispose();
+		}
+	});
+
 	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
 		const sessionManager = SessionManager.inMemory(root.path());
 		// The user answers after the run's 1 s timeout would have passed. Real time: the native shell's

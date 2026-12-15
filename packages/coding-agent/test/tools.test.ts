@@ -7,6 +7,7 @@ import * as zlib from "node:zlib";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -1399,6 +1400,10 @@ describe("Coding Agent Tools", () => {
 			// The job is still running here, so the notice states its deadline, never a kill that already happened (#21227).
 			expect(getTextOutput(result)).toContain("deadline 1.05s total");
 			expect(getTextOutput(result)).not.toContain("killed at 1.05s total");
+			const [running] = asyncJobManager.getRunningJobs();
+			expect(running.deadlineAt).toBe(running.startTime + 1050);
+			const snapshot = buildJobResult(session, asyncJobManager, "wait", [running], []);
+			expect(getTextOutput(snapshot)).toContain("deadline in ");
 
 			const updatesAtBackground = updates.length;
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
@@ -1439,6 +1444,9 @@ describe("Coding Agent Tools", () => {
 				);
 				// The steer backgrounds the command instead of killing it.
 				expect(result.details?.async?.state).toBe("running");
+				const [running] = asyncJobManager.getRunningJobs();
+				const snapshot = buildJobResult(session, asyncJobManager, "wait", [running], []);
+				expect(getTextOutput(snapshot)).toContain(maxTimeout ? "deadline in " : "no deadline");
 				expect(getTextOutput(result)).toContain(
 					`(incoming message), ${deadline}; result arrives as follow-up; never poll]`,
 				);

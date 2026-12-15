@@ -526,7 +526,13 @@ export function buildJobResult(
 					}
 				}
 				const now = Date.now();
-				suffix = ` — up ${formatDuration(j.durationMs)}; ${deadline === undefined ? "no deadline" : `deadline in ${formatDuration(Math.max(0, deadline - now))}`}`;
+				const deadlineText =
+					deadline === undefined
+						? "no deadline"
+						: deadline === null
+							? "deadline paused"
+							: `deadline in ${formatDuration(Math.max(0, deadline - now))}`;
+				suffix = ` — up ${formatDuration(j.durationMs)}; ${deadlineText}`;
 				if (!tail?.quietText) {
 					if (modified !== undefined) suffix += `; last output ${formatDuration(Math.max(0, now - modified))} ago`;
 					else if (!tail?.block)
