@@ -453,6 +453,26 @@ export function reclaimLocalLease(profile: string, key: string): boolean {
 	return lease !== undefined && rebindLease(lease) === "held";
 }
 
+/** Re-prove broker ownership with a balanced claim/release pair; false when another connection holds the key or the broker is unreachable mid-binding. */
+export function revalidateLocalLease(profile: string, key: string): boolean {
+	const lease = localWriterLease(profile, key);
+	if (!lease) return false;
+	if (bindingLost(lease)) return rebindLease(lease) === "held";
+	const client = lease.client;
+	if (!client) return true;
+	try {
+		const granted = client.request({
+			method: "claim",
+			params: { profile: lease.profile, key: lease.key, session: lease.session },
+		});
+		if (granted !== true) return false;
+		client.request({ method: "release", params: { profile: lease.profile, key: lease.key } });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
 	return claimLease(profile, `session:${sessionId}`, { share: false });
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -114,6 +115,39 @@ class GatedAtomicStorage extends FileSessionStorage {
 			await this.gate;
 		}
 		return super.writeLinesAtomic(...args);
+	}
+}
+
+const PEER_STORAGE_MODULE = new URL("../../src/session/session-storage.ts", import.meta.url).pathname;
+const PEER_CLIENT_MODULE = new URL("../../src/daemon/client.ts", import.meta.url).pathname;
+const PEER_KIND_MODULE = new URL("../../src/session/move-control.ts", import.meta.url).pathname;
+const PEER_CLAIM_SCRIPT = `import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [id, file, body, ready] = process.argv.slice(1); const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); const storage = new FileSessionStorage(); storage.writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
+
+class PeerClaimStorage extends FileSessionStorage {
+	armed = false;
+	peerId = "";
+	peerBody = "";
+	readyPath = "";
+	child: { kill(): void } | undefined;
+
+	override writeLinesSync(...args: Parameters<FileSessionStorage["writeLinesSync"]>) {
+		if (this.armed) {
+			this.armed = false;
+			this.child = Bun.spawn(
+				[process.execPath, "-e", PEER_CLAIM_SCRIPT, this.peerId, args[0], this.peerBody, this.readyPath],
+				{
+					stdout: "ignore",
+					stderr: "ignore",
+				},
+			);
+			const deadline = Date.now() + 10_000;
+			const stamp = new Int32Array(new SharedArrayBuffer(4));
+			while (!fsSync.existsSync(this.readyPath)) {
+				if (Date.now() > deadline) throw new Error("Peer claim child did not become ready");
+				Atomics.wait(stamp, 0, 0, 5);
+			}
+		}
+		return super.writeLinesSync(...args);
 	}
 }
 
@@ -720,6 +754,39 @@ describe("session leases after a daemon restart", () => {
 			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
 			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
 		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("does not let a synchronous rewrite overwrite a peer journal claimed during staging", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-sync-fence-");
+		const storage = new PeerClaimStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			const entry = manager.getEntry(entryId);
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+			entry.message.content = "zzzzzz";
+			await daemon.restart();
+			const original = await Bun.file(file).text();
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			await fs.rm(file);
+			storage.peerId = id;
+			storage.peerBody = peerBody;
+			storage.readyPath = path.join(dir.path(), "peer-ready");
+			storage.armed = true;
+
+			manager.appendMessage({ role: "user", content: "after-peer-claim", timestamp: 2 });
+			// The peer-owned journal keeps the peer rewrite byte for byte; this
+			// session's entries land in a lease-lost sibling instead.
+			expect(await Bun.file(file).text()).toBe(peerBody);
+			const files = storage.listFilesSync(dir.path(), "*.jsonl");
+			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
+			expect(texts.some(t => t.includes("zzzzzz"))).toBe(true);
+		} finally {
+			storage.child?.kill();
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);

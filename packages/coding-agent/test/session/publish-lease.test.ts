@@ -36,3 +36,20 @@ it("excludes rewrites and raw appends while a different daemon connection owns t
 	await peer.call(SESSION_LEASES_KIND, "release", params);
 	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
 }, 15_000);
+
+it("discards the staged file when the post-staging commit guard throws", async () => {
+	using dir = TempDir.createSync("omp-guard-throw-");
+	const storage = new FileSessionStorage();
+	const file = dir.join("session.jsonl");
+	let calls = 0;
+	await expect(
+		storage.writeTextAtomic(file, "body\n", {
+			commitGuard: () => {
+				calls++;
+				if (calls === 2) throw new Error("enrollment refused");
+				return true;
+			},
+		}),
+	).rejects.toThrow("enrollment refused");
+	expect(fs.readdirSync(dir.path())).toEqual([]);
+}, 15_000);

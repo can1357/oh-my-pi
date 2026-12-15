@@ -18,6 +18,7 @@ import {
 	localLeaseOwnerFile,
 	probeSessionLeases,
 	reclaimLocalLease,
+	revalidateLocalLease,
 	localSessionOwnerInfo,
 	restoreLocalOwnerInfo,
 	sameJournalPath,
@@ -111,6 +112,10 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/** Rechecked at publish time; a refusal discards the staged body instead of renaming it in. */
+	commitGuard?: () => boolean;
+	/** Journal identity captured before staging (`null` when absent); a changed inode at publish time discards the staged body. */
+	expectedIdentity?: { ino: bigint; dev: bigint } | null;
 }
 
 /**
@@ -303,6 +308,8 @@ export interface SessionStorage {
 	hasSessionClaim?(sessionId: string, sessionPath?: string): boolean;
 	/** Distinguish a failed local reclaim from a first claim refused by another writer. */
 	isSessionClaimLost?(sessionId: string): boolean;
+	/** Re-prove broker ownership at publish time; false when another connection holds the session key. */
+	sessionClaimRevalidated?(sessionId: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -855,6 +862,27 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				if (options?.expectedIdentity !== undefined) {
+					let current: { ino: bigint; dev: bigint } | undefined;
+					try {
+						const stat = fs.statSync(target, { bigint: true });
+						current = { ino: stat.ino, dev: stat.dev };
+					} catch {
+						current = undefined;
+					}
+					const mismatch =
+						options.expectedIdentity === null
+							? current !== undefined
+							: current === undefined ||
+								current.ino !== options.expectedIdentity.ino ||
+								current.dev !== options.expectedIdentity.dev;
+					if (mismatch) {
+						throw new SessionFileReplacedError(target);
+					}
+				}
+				if (options?.commitGuard && !options.commitGuard()) {
+					throw new SessionFileReplacedError(target);
+				}
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
@@ -993,9 +1021,14 @@ export class FileSessionStorage implements SessionStorage {
 		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
 		// publish a fresh body between the check and the rename, and this stale
 		// staged body would overwrite it. Sync rename closes that window.
-		if (options?.commitGuard && !options.commitGuard()) {
+		try {
+			if (options?.commitGuard && !options.commitGuard()) {
+				this.#discardTemp(tempPath, target);
+				return;
+			}
+		} catch (err) {
 			this.#discardTemp(tempPath, target);
-			return;
+			throw toError(err);
 		}
 		try {
 			// The publish lock spans the freshness check through the rename (and
@@ -1203,6 +1236,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	isSessionClaimLost(sessionId: string): boolean {
 		return localLeaseLost(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	}
+
+	sessionClaimRevalidated(sessionId: string): boolean {
+		return revalidateLocalLease(this.profile ?? getSessionsDir(), `session:${sessionId}`);
 	}
 
 	hasSessionClaim(sessionId: string, sessionPath?: string): boolean {

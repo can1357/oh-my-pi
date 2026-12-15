@@ -2495,6 +2495,15 @@ export class SessionManager {
 			return;
 		}
 
+		const guardedPath = targetPath;
+		let expectedIdentity: { ino: bigint; dev: bigint } | null | undefined;
+		try {
+			const stat = fs.statSync(targetPath, { bigint: true });
+			expectedIdentity = { ino: stat.ino, dev: stat.dev };
+		} catch {
+			expectedIdentity = null;
+		}
+
 		if (this.#storage.hasDirectorySync?.(path.dirname(targetPath)) === false) {
 			// The journal directory is gone (a session delete took it while this
 			// manager was open): defer instead of recreating it. A missing
@@ -2513,12 +2522,43 @@ export class SessionManager {
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
 				try {
-					const options = { expectedSize: this.#expectedDiskSize };
+					const options = {
+						expectedSize: this.#expectedDiskSize,
+						expectedIdentity: targetPath === guardedPath ? expectedIdentity : undefined,
+						commitGuard: () =>
+							!this.#released &&
+							!this.#relocationOwnershipLost() &&
+							(targetPath !== guardedPath ||
+								(!this.#continuationReason() &&
+									this.#storage.sessionClaimRevalidated?.(this.#sessionId) !== false)),
+					};
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
 					this.#refreshRelocationSourceIdentity(targetPath);
 					break;
 				} catch (err) {
+					const lostReason = err instanceof SessionFileReplacedError ? this.#continuationReason() : undefined;
+					let identityRefused = false;
+					if (
+						err instanceof SessionFileReplacedError &&
+						targetPath === guardedPath &&
+						expectedIdentity !== undefined
+					) {
+						try {
+							const stat = fs.statSync(targetPath, { bigint: true });
+							identityRefused =
+								expectedIdentity === null ||
+								stat.ino !== expectedIdentity.ino ||
+								stat.dev !== expectedIdentity.dev;
+						} catch {
+							identityRefused = expectedIdentity !== null;
+						}
+					}
+					if (lostReason || identityRefused) {
+						targetPath = this.#moveOffSessionFile(lostReason ?? "lease-lost");
+						body = this.#serializeBody();
+						continue;
+					}
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
 					if (!retryPath) throw err;
 					targetPath = retryPath;
