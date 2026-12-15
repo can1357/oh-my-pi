@@ -14,6 +14,7 @@ import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets"
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
+import { formatCost } from "../../modes/view-model/chrome/format";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
@@ -562,7 +563,10 @@ function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
+	if (
+		!quota ||
+		(!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.allowance && !limited && !resets)
+	) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -585,6 +589,10 @@ function usageSeg(input: SegInput): SegView | null {
 		groups.push([span(`${percent}% used`, color)]);
 	} else if (quota.monthly) {
 		window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	}
+	if (quota.allowance) {
+		const { used, limit, percent } = quota.allowance;
+		groups.push([span(`${formatCost(used)}/${formatCost(limit)}`, quotaColor(percent))]);
 	}
 	if (limited) {
 		const spans = [

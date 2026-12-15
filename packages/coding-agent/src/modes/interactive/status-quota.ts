@@ -1,13 +1,20 @@
 /**
  * The `usage` segment's quota: the active account's subscription windows
- * (5-hour, daily, 7-day, monthly) and its banked reset credits, picked out of
- * the session's usage reports.
+ * (5-hour, daily, 7-day, monthly), the spend allowance of a plan that has no
+ * windows, and its banked reset credits, picked out of the session's usage
+ * reports.
  *
  * Limits are filtered to the active provider, account and model; among the
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import {
+	RETRY_AFTER_WINDOW_ID,
+	type UsageLimit,
+	type UsageReport,
+	usageSpendQuota,
+	usageSubscriptionPlan,
+} from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -89,6 +96,36 @@ function cursorMonthlyPriority(limitId: string | undefined): number {
 	return 3;
 }
 
+/** The plan label a report carries, from its subscription plan or provider plan type. */
+function reportPlan(report: UsageReport): string | undefined {
+	const plan = usageSubscriptionPlan(report) ?? report.metadata?.planType;
+	return typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
+}
+
+/** A capped dollar allowance's position, or undefined while the allowance has no cap. */
+function allowanceOf(limit: UsageLimit): StatusQuota["allowance"] {
+	const { used, limit: cap, usedFraction } = limit.amount;
+	if (typeof used !== "number" || typeof cap !== "number" || !(cap > 0)) return undefined;
+	return { percent: (usedFraction ?? used / cap) * 100, used, limit: cap };
+}
+
+/**
+ * Whether `report` is the serving member's own: the session's credential row, or
+ * its account id or email. Unknown attribution (no identity, as when a request
+ * falls back to an API key) and an org-only match both answer false.
+ */
+function memberOwnsReport(
+	report: UsageReport,
+	limit: UsageLimit,
+	identity: StatusAccountIdentity | undefined,
+	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
+): boolean {
+	if (!identity) return false;
+	if (identity.credentialId !== undefined) return host.limitMatchesActiveAccount(report, limit, identity);
+	if (!identity.accountId && !identity.email) return false;
+	return reportMatchesExactIdentity(report, identity);
+}
+
 function isUsageReport(value: unknown): value is UsageReport {
 	return (
 		!!value && typeof value === "object" && "provider" in value && "limits" in value && Array.isArray(value.limits)
@@ -108,16 +145,24 @@ export function quotaFromReports(
 	const groups = new Map<string, ScopeGroup>();
 	const resetReports: UsageReport[] = [];
 	const providerReports: UsageReport[] = [];
+	let allowanceQuota: { readonly report: UsageReport; readonly limit: UsageLimit } | undefined;
 	for (const report of reports) {
 		if (!isUsageReport(report)) continue;
 		if (context.provider && report.provider !== context.provider) continue;
 		providerReports.push(report);
+		const spendQuota = usageSpendQuota(report);
 		if (report.resetCredits && (!context.identity || reportMatchesExactIdentity(report, context.identity))) {
 			resetReports.push(report);
 		}
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
+			// A plan without windows meters against its spend allowance instead. Dollars are one
+			// member's own, so an org-wide match is not enough to attribute them.
+			if (limit === spendQuota) {
+				if (memberOwnsReport(report, limit, context.identity, host)) allowanceQuota ??= { report, limit };
+				continue;
+			}
 			const fraction = limit.amount.usedFraction;
 			if (typeof fraction !== "number") continue;
 			const durationMs = typeof limit.window?.durationMs === "number" ? limit.window.durationMs : undefined;
@@ -126,11 +171,9 @@ export function quotaFromReports(
 			const modelId = normalizeScopeValue(limit.scope.modelId);
 			if (modelId && modelId !== activeModelId) continue;
 			const rawTier = limit.scope.tier;
-			const planType = usageSubscriptionPlan(report) ?? report.metadata?.planType;
 			// Scoped tiers win; plan-wide tiers label otherwise-untiered windows.
 			const tier =
-				(typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined) ??
-				(typeof planType === "string" && planType.trim() ? planType.trim() : undefined);
+				(typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined) ?? reportPlan(report);
 			const normalizedTier = normalizeScopeValue(tier);
 			const key = `${modelId ?? ""}\0${normalizedTier ?? ""}`;
 			const priority = modelId ? (normalizedTier ? 1 : 0) : normalizedTier ? 3 : 2;
@@ -198,14 +241,19 @@ export function quotaFromReports(
 			}
 		}
 	}
+	const allowance = allowanceQuota ? allowanceOf(allowanceQuota.limit) : undefined;
 	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
-	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !limitedAccounts) return undefined;
+	if (!fiveHour && !daily && !sevenDay && !monthly && !allowance && !resetCredits && !limitedAccounts) {
+		return undefined;
+	}
+	const tier = selected?.tier ?? (allowance && allowanceQuota ? reportPlan(allowanceQuota.report) : undefined);
 	return {
-		...(selected?.tier ? { tier: selected.tier } : {}),
+		...(tier ? { tier } : {}),
 		...(fiveHour ? { fiveHour } : {}),
 		...(daily ? { daily } : {}),
 		...(sevenDay ? { sevenDay } : {}),
 		...(monthly ? { monthly } : {}),
+		...(allowance ? { allowance } : {}),
 		...(resetCredits ? { resetCredits } : {}),
 		...(limitedAccounts ? { limitedAccounts } : {}),
 	};

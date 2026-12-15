@@ -43,7 +43,6 @@ import {
 	type Calendar,
 	COMPACT_COUNT,
 	cardStatus,
-	formatCost,
 	type LimitStatus,
 	localIso,
 	MONTH_NAMES,
@@ -55,6 +54,7 @@ import {
 	shortDate,
 	type UsageDashboardModel,
 } from "./usage-dashboard-model";
+import { formatCost } from "../../../modes/view-model/chrome/format";
 import { keyTitle } from "../../styles/panels/common";
 import { actionKeyId, cancelKbd } from "../../keys/hints";
 

@@ -39,7 +39,7 @@ function quotaText(quota?: StatusQuota): string | null {
 interface ScopeOptions {
 	provider?: string;
 	modelId?: string;
-	activeIdentity?: { accountId?: string };
+	activeIdentity?: { accountId?: string; orgId?: string };
 	/** Durable row id the session router is pinned to (API-key account path). */
 	stickyCredentialId?: number;
 }
@@ -87,6 +87,28 @@ function retryAfterReport(accountId: string, blockedForMs?: number) {
 				status: blocked ? "exhausted" : "ok",
 			},
 		],
+	};
+}
+
+/** A Claude account report: a usage-billed seat (`spendOnly`) or a Max subscription with an Extra Usage wallet. */
+function claudeReport(accountId: string, kind: "seat" | "max", used: number, cap?: number, orgId?: string) {
+	const extra = {
+		id: "anthropic:extra",
+		label: "Claude Extra Usage",
+		scope: { provider: "anthropic", windowId: "extra" },
+		amount: cap === undefined ? { used, unit: "usd" } : { used, limit: cap, usedFraction: used / cap, unit: "usd" },
+	};
+	const shared = { provider: "anthropic", shared: true };
+	return {
+		provider: "anthropic",
+		metadata: {
+			accountId,
+			...(orgId ? { orgId } : {}),
+			...(kind === "seat"
+				? { subscriptionPlan: "Enterprise", spendOnly: true }
+				: { subscriptionPlan: "Max 5x", spendOnly: false }),
+		},
+		limits: kind === "seat" ? [extra] : [lim("5h", 0.02, shared), lim("7d", 0.21, shared), extra],
 	};
 }
 
@@ -170,6 +192,17 @@ describe("usage status-line segment", () => {
 		// Match Cursor web dashboard flooring (1.88 → 1%), not Math.round → 2%.
 		for (const part of ["mo", "1%", "30d 23h"]) expect(content).toContain(part);
 		for (const part of ["2%", "5h", "7d"]) expect(content).not.toContain(part);
+	});
+
+	it("colors an account's spend allowance by the share used", () => {
+		const allowanceStyle = (used: number) =>
+			segmentView(
+				"usage",
+				statusFacts({ quota: { allowance: { percent: (used / 400) * 100, used, limit: 400 } } }),
+				effectiveStatusSettings({ preset: "custom" }),
+			)?.spans.find(span => span.t === `$${used}/$400`)?.s;
+		expect(allowanceStyle(369)).toBe("error");
+		expect(allowanceStyle(120)).toBe("muted");
 	});
 
 	it("uses a distinct error color at the eighty-percent threshold", () => {
@@ -404,6 +437,44 @@ describe("usage status-line segment", () => {
 			options: { provider: "opencode-go", stickyCredentialId: 4 },
 			has: [],
 			lacks: ["100%", "7d", "mo"],
+		},
+		{
+			name: "keeps Extra Usage out of a subscription's windows, its own wallet and a sibling seat's alike",
+			reports: [claudeReport("max", "max", 90, 100), claudeReport("seat", "seat", 347.25, 400)],
+			options: { provider: "anthropic", activeIdentity: { accountId: "max" } },
+			has: ["Max 5x", "5h", "2%", "7d", "21%"],
+			lacks: ["$"],
+		},
+		{
+			name: "shows a usage-billed seat's Extra Usage as its quota, not the sibling subscription's windows",
+			reports: [claudeReport("max", "max", 0, 100), claudeReport("seat", "seat", 347.25, 400)],
+			options: { provider: "anthropic", activeIdentity: { accountId: "seat" } },
+			has: ["Enterprise", "$347/$400"],
+			lacks: ["Max 5x", "5h", "7d"],
+		},
+		{
+			name: "hides a lone seat's spend while no account is attributed, as after an API-key fallback",
+			reports: [claudeReport("seat", "seat", 347.25, 400)],
+			options: { provider: "anthropic" },
+			has: [],
+			lacks: ["$", "Enterprise"],
+		},
+		{
+			name: "keeps a Team member's spend off another member's windows on an org-only identity",
+			reports: [
+				claudeReport("member-a", "max", 0, 100, "org"),
+				claudeReport("member-b", "seat", 347.25, 400, "org"),
+			],
+			options: { provider: "anthropic", activeIdentity: { orgId: "org" } },
+			has: ["5h"],
+			lacks: ["$", "Enterprise"],
+		},
+		{
+			name: "shows nothing for a seat whose spend has no cap",
+			reports: [claudeReport("seat", "seat", 12.5)],
+			options: { provider: "anthropic", activeIdentity: { accountId: "seat" } },
+			has: [],
+			lacks: ["Enterprise", "$"],
 		},
 		{
 			name: "counts every pool account a retry-after refusal stopped, not just the active one",

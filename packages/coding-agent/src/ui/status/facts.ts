@@ -89,6 +89,8 @@ export interface StatusQuota {
 	readonly daily?: { readonly percent: number; readonly resetMinutes?: number };
 	readonly sevenDay?: { readonly percent: number; readonly resetHours?: number };
 	readonly monthly?: { readonly percent: number; readonly resetHours?: number };
+	/** Dollar allowance of a plan without windows (usage-billed seats), which is then the account's quota. */
+	readonly allowance?: { readonly percent: number; readonly used: number; readonly limit: number };
 	/**
 	 * Accounts of the provider's pool a retry-after refusal stopped for the active
 	 * model, and minutes until the first frees up; for providers without usage figures.

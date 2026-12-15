@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { claudeProfilePlan, claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
+import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import {
 	CANONICAL_USAGE_URL,
 	claudeUsage,
@@ -182,5 +183,22 @@ describe("claudeUsageProvider subscription plan", () => {
 		const expected = gates ? ["anthropic:extra"] : [];
 		expect(ids(claudeRankingStrategy.scopeLimitsForReserve?.(report, {}))).toEqual(expected);
 		expect(ids(claudeRankingStrategy.scopeLimits?.(report, {}))).toEqual(expected);
+	});
+
+	it("gates a zero-tier seat on its Extra Usage row, not another dollar counter listed first", () => {
+		const dollars = (id: string, windowId: string, used: number) => ({
+			id,
+			label: id,
+			scope: { provider: "anthropic" as const, windowId },
+			amount: { used, limit: 100, usedFraction: used / 100, unit: "usd" as const },
+		});
+		const report: UsageReport = {
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			metadata: { spendOnly: true },
+			limits: [dollars("anthropic:gift", "gift", 100), dollars("anthropic:extra", "extra", 40)],
+		};
+		const ids = claudeRankingStrategy.scopeLimitsForReserve?.(report, {}).map(limit => limit.id);
+		expect(ids).toEqual(["anthropic:extra"]);
 	});
 });

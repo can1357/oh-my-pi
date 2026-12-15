@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `usageSpendQuota()` returns the Extra Usage row that is a usage-billed account's quota (marked by `USAGE_SPEND_ONLY_KEY`, row `EXTRA_USAGE_WINDOW_ID`), the row Claude account routing reserves against ([#22938](https://github.com/can1357/oh-my-pi/pull/22938) by [@stofancy](https://github.com/stofancy))
+
 ### Changed
 
 - Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
