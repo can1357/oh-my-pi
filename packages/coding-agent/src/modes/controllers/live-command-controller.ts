@@ -10,7 +10,25 @@ import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../u
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
-import { cfgLiveSleepPrevention, resolveLiveVoice } from "../../live/settings";
+import {
+	cfgLiveInputDevice,
+	cfgLiveOutputDevice,
+	cfgLiveSleepPrevention,
+	liveHostDeviceChoice,
+	resolveLiveVoice,
+} from "../../live/settings";
+import { listHostAudioDevices } from "../../live/devices";
+import { remoteAudioEndpoints } from "../../live/remote-audio";
+import {
+	type HostAudioDevices,
+	type LiveDeviceKind,
+	type LiveRoute,
+	liveDevicePickerItems,
+	liveRouteChange,
+} from "../../live/routes";
+import { LiveDevicePicker } from "../../ui/apps/live-visualizer/device-picker";
+import type { LiveCallDevices } from "../../ui/apps/live-visualizer";
+import { bottomSheetView, firstOfKind } from "./selector-views";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
@@ -28,6 +46,14 @@ const LIVE_MESSAGE_USAGE: AssistantMessage["usage"] = {
 	totalTokens: 0,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+
+/** How the live bar names the microphone and speaker of `route`. */
+function routeDevices(route: LiveRoute, host: HostAudioDevices): LiveCallDevices {
+	if (route.kind === "remote") return { input: `Remote: ${route.label}`, output: `Remote: ${route.label}` };
+	const name = (devices: HostAudioDevices["inputs"], id: string | undefined): string =>
+		(devices.find(device => device.id === id) ?? devices.find(device => device.isDefault))?.name ?? "System default";
+	return { input: name(host.inputs, route.inputDevice), output: name(host.outputs, route.outputDevice) };
+}
 
 /** Runs an extension's live observer; its failures are logged, never turned into a session failure. */
 function notifyRemote(callback: () => void): void {
@@ -140,7 +166,7 @@ export class LiveCommandController {
 	 * Starts a session. A connect failure is shown, cleaned up and returned; the slot check and
 	 * claim (`#session = session`) run synchronously, so concurrent starts cannot both win.
 	 */
-	async #start(voice: string, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
+	async #start(voice: string | undefined, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
@@ -179,6 +205,10 @@ export class LiveCommandController {
 				onTerminal: error => {
 					this.#finish(session, error);
 					notifyRemote(() => remote?.onEnd?.(error));
+				},
+				onRoute: route => {
+					if (this.#visualizer !== visualizer) return;
+					visualizer.setDevices(routeDevices(route, listHostAudioDevices()));
 				},
 			},
 		};
@@ -275,6 +305,7 @@ export class LiveCommandController {
 					void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
 				},
 				onToggleMute: () => this.#session?.toggleMute(),
+				onPickDevice: kind => this.#showDevicePicker(kind),
 				stopKeys,
 			}),
 		);
@@ -286,6 +317,51 @@ export class LiveCommandController {
 			visualizer.setFrame(frame);
 		}, ANIMATION_INTERVAL_MS);
 	}
+	/** The live bar's microphone or speaker picker; a pick moves the call's audio (see `liveRouteChange`). */
+	#showDevicePicker(kind: LiveDeviceKind): void {
+		const session = this.#session;
+		const route = session?.route;
+		if (!session || !route) {
+			this.#ctx.showStatus("This call's audio runs on the app that started it");
+			return;
+		}
+		const remote = remoteAudioEndpoints.state();
+		const { items, current } = liveDevicePickerItems(kind, listHostAudioDevices(), remote, route);
+		const handle = this.#ctx.shell.overlays.show(
+			() => {
+				const picker = LiveDevicePicker({
+					kind,
+					items,
+					current,
+					onPick: id => {
+						handle.close();
+						this.#pickDevice(session, kind, id);
+					},
+					onCancel: () => handle.close(),
+				});
+				return this.#ctx.shell.native() ? picker : bottomSheetView("live-device", picker);
+			},
+			{ focus: root => firstOfKind(root, "picker") },
+		);
+	}
+
+	#pickDevice(session: LiveSessionController, kind: LiveDeviceKind, id: string): void {
+		const change = liveRouteChange(
+			kind,
+			id,
+			session.route,
+			remoteAudioEndpoints.state(),
+			listHostAudioDevices(),
+			liveHostDeviceChoice(this.#ctx.settings),
+		);
+		if (!change) return;
+		if (change.device !== undefined) {
+			(kind === "input" ? cfgLiveInputDevice : cfgLiveOutputDevice).set(this.#ctx.settings, change.device);
+		}
+		// A failed switch ends the call through onTerminal, which shows its error.
+		if (change.route) void session.switchRoute(change.route).catch(() => {});
+	}
+
 	#finish(session: LiveSessionController, error?: Error): void {
 		if (this.#session !== session) return;
 		this.#session = undefined;

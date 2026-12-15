@@ -4,6 +4,10 @@
 
 ### Added
 
+- `/live` saves the call to the session file (your spoken turns, the voice's replies, call start and end) and logs each delegation, delivered answer and the call's audio stats
+- Starting `/live` partway through a session gives the voice the recent conversation, so it knows what you were discussing
+- `/live` keeps talking while the agent works: you can start another request or chat about something else, a request made while the agent is busy gets a short spoken reply right away, and results of background work are spoken when they finish
+- `/live` has Mic and Speaker buttons (`i`/`o`) that pick this machine's devices (`live.inputDevice`, `live.outputDevice`) or, in a remote Tern session, move the call's audio to a viewer (`Remote: <viewer>`); the viewer who typed `/live` gets its own audio by default
 - In Tern, clicking a pasted-text chip or its inline label in the composer opens its text to edit in place on the chip
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
@@ -30,6 +34,9 @@
 
 ### Changed
 
+- In `/live`, requests handed to the agent read "delegated to agent", the voice's replies are labeled, and your finished spoken turns appear in the transcript
+- The `/live` voice speaks in a warmer, more natural style and asks the agent's questions one at a time
+- `/live` uses the voice selected in your ChatGPT account unless `live.voice` names one; `live.voice` takes a voice's name or id (`sol` and `glimmer` are the same voice), and the RPC `live_start`/`live_connect` results carry `voice` only when one was chosen
 - `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
 - Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
 - Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
@@ -83,6 +90,12 @@
 
 ### Fixed
 
+- `/live` no longer marks the window ready or sends a completion notification after every delegated turn
+- In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
+- In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
+- `/live` no longer plays 120 ms of synthesized noise when the server sends an empty audio packet
+- `/live` speech no longer has short pauses mid-sentence on Wi-Fi: playback buffers more when the network gets jumpy, adjusting only in the pauses between sentences
+- An unavailable `live.voice` (such as `marin`) fails right away with the list of available voices instead of timing out after 20 s
 - Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
 - In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
 - Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder

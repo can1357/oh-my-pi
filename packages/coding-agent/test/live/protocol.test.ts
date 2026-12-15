@@ -50,10 +50,10 @@ describe("Frameless Bidi server events", () => {
 
 describe("Frameless Bidi client payloads", () => {
 	test("builds the exact live call session JSON", () => {
-		const payload = buildLiveSessionPayload("Be concise.", "marin");
+		const payload = buildLiveSessionPayload("Be concise.", { voice: "glimmer" });
 
 		expect(JSON.stringify(payload)).toBe(
-			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"marin"}},"delegation":{"type":"client"}}',
+			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"}}',
 		);
 	});
 

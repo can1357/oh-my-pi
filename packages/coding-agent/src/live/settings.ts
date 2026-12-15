@@ -3,18 +3,46 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
-import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
+import type { HostDeviceChoice } from "./routes";
+import { LIVE_VOICE_OPTIONS } from "./voices";
 
 export const cfgLiveVoice = register({
 	id: "live.voice",
 	type: "string",
-	default: DEFAULT_LIVE_VOICE,
+	default: "",
 	ui: {
 		tab: "providers",
 		group: "Services",
 		label: "Live Voice",
-		description: "Voice of realtime voice sessions; a custom live endpoint may take other names (set in config)",
+		description:
+			"Voice of realtime voice sessions, by id or name; empty uses the voice selected in your ChatGPT account. A custom live endpoint may take other names (set in config)",
 		options: LIVE_VOICE_OPTIONS,
+	},
+});
+
+export const cfgLiveInputDevice = register({
+	id: "live.inputDevice",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Microphone",
+		description: "Microphone of live voice sessions on this machine, by device id; empty uses the system default",
+		options: "runtime",
+	},
+});
+
+export const cfgLiveOutputDevice = register({
+	id: "live.outputDevice",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Speaker",
+		description: "Speaker of live voice sessions on this machine, by device id; empty uses the system default",
+		options: "runtime",
 	},
 });
 
@@ -81,7 +109,14 @@ export const cfgLiveSleepPrevention = register({
 	},
 });
 
-/** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
-export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
-	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;
+/** The host devices the live settings name; unset fields are the system defaults. */
+export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
+	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();
+	const outputDevice = cfgLiveOutputDevice.get(scope)?.trim();
+	return { ...(inputDevice ? { inputDevice } : {}), ...(outputDevice ? { outputDevice } : {}) };
+}
+
+/** The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's voice. */
+export function resolveLiveVoice(scope: ScopeLike, voice?: string): string | undefined {
+	return voice?.trim() || cfgLiveVoice.get(scope).trim() || undefined;
 }

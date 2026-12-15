@@ -1,9 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The realtime-call panel: the call's voice as a wave, the user's streaming
- * transcript, then the phase (a spinner while the model works) beside Mute /
- * End call buttons. Escape, Ctrl+C and the configured stop chords end the
- * call; Space toggles mute.
+ * transcript, then the phase (a spinner while the model works) beside the
+ * Mic / Speaker pickers and Mute / End call buttons. Escape, Ctrl+C and the
+ * configured stop chords end the call; Space toggles mute; I and O open the
+ * microphone and speaker pickers.
  *
  * The terminal draws a rounded box with a two-row spectrum animated by the
  * call's frame counter (the `omp.app.live` look); natively the host animates
@@ -20,6 +21,8 @@ export interface LiveVisualizerProps {
 	readonly model: LiveCallModel;
 	onStop(): void;
 	onToggleMute(): void;
+	/** Open the microphone (`input`) or speaker (`output`) picker. */
+	onPickDevice(kind: "input" | "output"): void;
 	/** Configured chords (`app.live.toggle`, Ctrl+L by default) that also end the call. */
 	readonly stopKeys?: readonly string[];
 }
@@ -43,11 +46,22 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			props.onToggleMute();
 			return true;
 		}
+		if (key.id === "i" || key.id === "o") {
+			props.onPickDevice(key.id === "i" ? "input" : "output");
+			return true;
+		}
 		return false;
 	};
 	const onAction = (act: string): void => {
 		if (act === "mute") props.onToggleMute();
 		else if (act === "end") props.onStop();
+		else if (act === "mic") props.onPickDevice("input");
+		else if (act === "speaker") props.onPickDevice("output");
+	};
+	const deviceTitle = (name: string, kind: "input" | "output", key: string): string => {
+		const devices = model.devices();
+		const current = devices ? ` (${kind === "input" ? devices.input : devices.output})` : "";
+		return `${name}${current}  ${formatTooltipKey(key)}`;
 	};
 	const status = (): JSXNode => {
 		const phase = model.phase();
@@ -89,6 +103,13 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				{status}
 				<spacer grow={1} />
+				<ActionButton id="mic" label="Mic" title={() => deviceTitle("Microphone", "input", "i")} keys={["i"]} />
+				<ActionButton
+					id="speaker"
+					label="Speaker"
+					title={() => deviceTitle("Speaker", "output", "o")}
+					keys={["o"]}
+				/>
 				<ActionButton
 					id="mute"
 					label={() => (model.phase() === "muted" ? "Unmute" : "Mute")}

@@ -284,7 +284,8 @@ describe("LiveSessionController with a caller-owned peer", () => {
 				modelRegistry: { authStorage: {} },
 				settings: Settings.isolated(),
 				sessionId: "s1",
-				sessionManager: { getSessionId: () => "s1" },
+				messages: [],
+				sessionManager: { getSessionId: () => "s1", appendCustomEntry: () => "" },
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {
 					emit = listener;
 					return () => {};
@@ -398,6 +399,8 @@ describe("LiveSessionController with the host microphone", () => {
 				modelRegistry: { authStorage: {} },
 				settings: Settings.isolated(),
 				sessionId: "s1",
+				messages: [],
+				sessionManager: { appendCustomEntry: () => "" },
 				subscribe: () => () => {},
 			},
 		});

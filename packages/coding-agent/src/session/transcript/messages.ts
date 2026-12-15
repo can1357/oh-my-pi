@@ -52,6 +52,28 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
 
+/** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
+export interface LiveTurn {
+	role: "user" | "assistant";
+	text: string;
+}
+
+/** `details` of a `live-delegation` message; older persisted messages carry none. */
+export interface LiveDelegationDetails {
+	/** Server item id of the delegation. */
+	delegationId: string;
+	/** Voice turns since the previous delegation, oldest first, excluding the request itself. */
+	conversation: LiveTurn[];
+	/** Set when the request arrived while the coding agent was already running: it is steered into that run. */
+	whileBusy?: boolean;
+}
+
+/** Session custom entry (outside LLM context) recording one finished voice turn: `{ role, text, delegationId? }`. */
+export const LIVE_TRANSCRIPT_ENTRY_TYPE = "live-transcript";
+
+/** Session custom entry (outside LLM context) recording a live call's start or end: `{ event, voice, model, error? }`. */
+export const LIVE_CALL_ENTRY_TYPE = "live-call";
+
 /**
  * Custom type of the notice telling the coding agent that the live voice session ended. LLM conversion
  * places it before the first prompt the user writes after spoken requests; nothing saves it.
