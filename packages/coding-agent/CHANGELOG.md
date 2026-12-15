@@ -29,9 +29,13 @@
 
 ### Changed
 
+- `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
+- Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
+- Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
+- In Tern, Background jobs uses scrollable tabs; use a running job’s × to cancel it, and read its command and output together below.
 - In Tern, queued messages drop the "2 queued" count and show Edit once, on the first message
 - Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
 - In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note
@@ -82,6 +86,10 @@
 - With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
 - A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
 - Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
+- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
+- In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
+- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
+- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 

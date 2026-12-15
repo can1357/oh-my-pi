@@ -731,7 +731,7 @@ import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
-import { resolveSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
+import { isSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
 	PromptScheduler,
 	resolveRateLimitResetAt,
@@ -12170,7 +12170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * subagent's transcript (shown to the operator, never sent to the model).
 	 *
 	 * Returns `true` when a command consumed `text`. Commands resolve through the
-	 * shared subagent table ({@link resolveSubagentCommand}), so the set matches
+	 * shared subagent table ({@link isSubagentCommand}), so the set matches
 	 * what a focused subagent view runs; TUI-only commands (no text `handle`) are
 	 * skipped here.
 	 */
@@ -12179,7 +12179,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!parsed) return false;
 		const command = lookupBuiltinSlashCommand(parsed.name);
 		if (!command?.handle) return false;
-		if (!resolveSubagentCommand(command.name, parsed.args)) return false;
+		if (!isSubagentCommand(command.name, parsed.args)) return false;
 		await command.handle(parsed, {
 			session: this,
 			sessionManager: this.sessionManager,

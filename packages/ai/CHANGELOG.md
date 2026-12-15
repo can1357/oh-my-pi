@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Custom (grammar) tools on OpenAI Responses and Codex accept the `*** End Patch` row GPT models like to close with, and the tool receives its input without it; a tool whose grammar spells `End Patch` itself receives the row as written
 - Gemini 3+ on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated (the `streamFunctionCallArguments` stream option, off by default), so large tool calls show progress instead of going silent until the whole call is written. It stays off unless asked for because Gemini fails long streamed calls as malformed far more often.
 ### Added
 
@@ -11,6 +12,8 @@
 
 ### Fixed
 
+- Streamed custom tool input no longer shows the trailing `*** End Patch` row in live previews; it is dropped as the final input is
+- An OpenAI Codex tool call whose input keeps repeating the same few lines is cut off after about a thousand lines and retried, instead of streaming until the model's output budget runs out
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.
