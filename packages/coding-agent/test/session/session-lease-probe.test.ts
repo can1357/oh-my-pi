@@ -45,6 +45,13 @@ release?.();`,
 }
 
 describe("session lease bridge", () => {
+	it("stopping an idle harness does not launch a daemon", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		await daemon.stop();
+		await daemon.stop();
+		expect(fs.readdirSync(daemon.dir)).toEqual([]);
+	});
+
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
 		using dir = TempDir.createSync("omp-lease-offline-");

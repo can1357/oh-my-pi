@@ -91,23 +91,37 @@ export class IsolatedDaemon {
 
 	/** Kill the daemon, wait for lease loss, and disconnect; the daemon stays down. */
 	async stop(): Promise<void> {
-		const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
-		if (!witness) throw new Error("Could not acquire a restart witness");
 		try {
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await waitFor(() => {
+			// The probe follows the env: never act on another harness's daemon.
+			if (process.env[DAEMON_DIR_ENV] !== this.dir) return;
+			const probe = await probeDaemon();
+			if (!probe) return;
+			const pid = probe.welcome.daemon.pid;
+			this.track(pid);
+			probe.close();
+			const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
+			if (!witness) throw new Error("Could not acquire a restart witness");
+			try {
 				try {
-					witness.assertHeld();
-					return false;
+					process.kill(pid, "SIGKILL");
 				} catch (error) {
-					if (error instanceof Error && error.message.includes("connection was lost")) return true;
-					throw error;
+					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
 				}
-			}, "lease connection loss");
+				await waitFor(() => {
+					try {
+						witness.assertHeld();
+						return false;
+					} catch (error) {
+						if (error instanceof Error && error.message.includes("connection was lost")) return true;
+						throw error;
+					}
+				}, "lease connection loss");
+			} finally {
+				witness.release();
+			}
 		} finally {
-			witness.release();
+			await closeDaemonClient();
 		}
-		await closeDaemonClient();
 	}
 
 	/** Kill the daemon, wait for lease loss, optionally act while stopped, then reconnect. */
