@@ -28,6 +28,7 @@ export type CompatRecordName =
 	| "bedrock"
 	| "devin"
 	| "google"
+	| "google-interactions"
 	| "request"
 	| "ollama";
 
@@ -321,6 +322,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"base64-skip-thought-signature": wire("base64SkipThoughtSignature", ["google"]),
 	"supports-function-part-id": wire("supportsFunctionPartId", ["google"]),
+	"stream-function-call-arguments": wire("streamFunctionCallArguments", ["google", "google-interactions"]),
 
 	// ── wire: shared across surfaces ──
 	/**
@@ -829,6 +831,7 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
+	"google-interactions": ["google-interactions"],
 };
 
 /** Axis assignments of one rule block, split by namespace and keyed by resolved field. */

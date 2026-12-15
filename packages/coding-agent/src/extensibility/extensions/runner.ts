@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -652,6 +653,8 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Set by the owning session while its ACP client can answer permission requests. */
+	acpToolApprovals: AcpToolApprovals | undefined;
 	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
