@@ -103,7 +103,11 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		// or changes a transient row mid-prefix, or touches any durable row, reseeds.
 		const end = prefixLength(messages, ledger.entries);
 		const developers = midPrefixDevelopers(messages, ledger);
-		if (developers === "dropped-mode-context") return { kind: "fresh", replay: [...messages] };
+		// A superseded plan/vibe/prewalk row forces fresh even when the walk also mismatches:
+		// falling through could restore or resume a native history that still holds the stale
+		// directive while the replacement never reaches it.
+		if (developers === "dropped-mode-context" || developers === "mismatch-after-dropped-mode")
+			return { kind: "fresh", replay: [...messages] };
 		if (end >= 0 && end < messages.length && developers === "match") {
 			const tail = messages.slice(end);
 			const first = tail[0];
@@ -125,10 +129,13 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		const slice = messages.slice(0, index + 1);
-		// New digests exclude only transient-marked rows; legacy digests (pre-fix checkpoints)
-		// included them over the raw slice. Accept either so old checkpoints
-		// still fork — the recorded checkpoint itself is bound to the stored
-		// digest, so a legacy match forks with its own digest unchanged.
+		// New digests count mode directives and exclude only continuation rows; legacy digests
+		// (pre-transient-marking) included every row, mode directives included, over the raw
+		// slice. Accept either so old checkpoints still fork — the recorded checkpoint itself is
+		// bound to the stored digest, so a legacy match forks with its own digest unchanged.
+		// The legacy fallback cannot resurrect a dropped/swapped directive: its digest counted
+		// the mode rows as recorded, so a rebuilt slice that omitted or replaced one hashes
+		// differently under legacyTranscriptDigest too and both checks fail (fresh).
 		if (transcriptDigest(slice) !== payload.digest && legacyTranscriptDigest(slice) !== payload.digest) continue;
 		return {
 			kind: "restore",
@@ -142,15 +149,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 }
 
 /**
- * Fingerprint ordered content reproducible from the saved transcript. Transient-marked
- * controls are skipped (not persisted, so they never match a rebuilt slice); durable
- * developer rows count, so a changed or inserted durable developer before a checkpoint
- * cannot restore. A transient-only slice digests to the empty hash.
+ * Fingerprint ordered content reproducible from the saved transcript. Mode directives
+ * (plan/vibe/prewalk) count: they are not persisted, so a rebuilt slice that dropped or
+ * swapped one hashes differently and cannot validate the checkpoint recorded under it,
+ * even with no ledger after a session reload. Continuation rows alone are skipped (never
+ * persisted and never change the mode already in the native history); durable developer
+ * rows count as before. A continuation-only slice digests to the empty hash.
  */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
 	for (const message of messages) {
-		if (transientControl(message)) continue;
+		if (transientControl(message) === "continuation") continue;
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
 	}
@@ -199,6 +208,8 @@ type MidPrefixDevelopers =
 	| "match"
 	/** A recorded plan, vibe, or prewalk row was dropped (mode exited): reseed fresh, never restore. */
 	| "dropped-mode-context"
+	/** A mode row was dropped while trying to match a replaced one: dropped wins over mismatch, reseed fresh. */
+	| "mismatch-after-dropped-mode"
 	| "mismatch";
 
 /**
@@ -230,7 +241,7 @@ function midPrefixDevelopers(messages: readonly Message[], ledger: Ledger): MidP
 			}
 			noteUnconsumed(candidate);
 		}
-		if (!matched) return "mismatch";
+		if (!matched) return droppedModeContext ? "mismatch-after-dropped-mode" : "mismatch";
 	}
 	while (cursor < recorded.length) noteUnconsumed(recorded[cursor++]!);
 	if (!recorded.every(row => row.transient !== undefined)) return "mismatch";

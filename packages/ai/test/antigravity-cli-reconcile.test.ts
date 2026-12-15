@@ -136,9 +136,11 @@ describe("antigravity-cli planTurn", () => {
 		};
 		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
 		const rebuilt: Message[] = [user("check"), answer, user("next")];
-		// Without the ledger the checkpoint still restores (transient rows are excluded from its digest),
-		// so the fresh outcome proves the dropped directive bypassed restore.
-		expect(planTurn(rebuilt, undefined).kind).toBe("restore");
+		// Without a ledger (session reload) the dropped directive no longer validates the
+		// checkpoint: mode rows count in the digest, so the rebuilt slice hashes differently.
+		expect(planTurn(rebuilt, undefined).kind).toBe("fresh");
+		// Unchanged transcript still restores.
+		expect(planTurn([...held, user("next")], undefined).kind).toBe("restore");
 		const plan = planTurn(rebuilt, ledger);
 		expect(plan.kind).toBe("fresh");
 		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
@@ -161,10 +163,44 @@ describe("antigravity-cli planTurn", () => {
 		};
 		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
 		const rebuilt: Message[] = [user("check"), answer, user("next")];
-		expect(planTurn(rebuilt, undefined).kind).toBe("restore");
+		expect(planTurn(rebuilt, undefined).kind).toBe("fresh");
+		// Unchanged transcript still restores.
+		expect(planTurn([...held, user("next")], undefined).kind).toBe("restore");
 		const plan = planTurn(rebuilt, ledger);
 		expect(plan.kind).toBe("fresh");
 		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
+	});
+
+	it("reseeds fresh when another transient row replaces a recorded plan directive mid-prefix", () => {
+		const plan: DeveloperMessage = {
+			role: "developer",
+			content: "plan mode directive",
+			timestamp: 0,
+			[kTransientControl]: "plan",
+		};
+		const vibe: DeveloperMessage = {
+			role: "developer",
+			content: "vibe mode directive",
+			timestamp: 0,
+			[kTransientControl]: "vibe",
+		};
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const held: Message[] = [user("check"), plan, answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(held),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
+		const rebuilt: Message[] = [user("check"), vibe, answer, user("next")];
+		// The matcher drops the old Plan row while trying to match Vibe; that dropped-mode
+		// detection must win over the resulting mismatch, never restore or resume.
+		const planResult = planTurn(rebuilt, ledger);
+		expect(planResult.kind).toBe("fresh");
+		expect(planResult).toEqual({ kind: "fresh", replay: rebuilt });
+		// With no ledger the swapped directive also fails the checkpoint digest.
+		expect(planTurn(rebuilt, undefined).kind).toBe("fresh");
 	});
 
 	it("reseeds on a changed or inserted durable developer mid-prefix", () => {
