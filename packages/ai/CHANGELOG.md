@@ -6,6 +6,9 @@
 
 - Claude Haiku 5.5 judgments send the answer schema as a forced strict tool on the first attempt and fall back to the keyword path when the provider rejects it ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
+### Added
+
+- On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
 
 ### Fixed
 
