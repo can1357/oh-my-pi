@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Added
 
 - Amazon Bedrock now discovers models and cross-region inference profiles available in your AWS region, including those released after this version, using your Bedrock API key or AWS credentials.

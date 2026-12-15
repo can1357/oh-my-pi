@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Breaking Changes
 
 - `LiveWebRtcPeer` now captures its own microphone input; remove calls to `pushAudio()`. Use `inputDeviceId` to select the microphone. Echo cancellation, noise suppression, and automatic gain control are enabled by default and configurable with `echoCancellation`, `noiseSuppression`, and `autoGain`. The `onLevels` callback now receives `{ input, output }` instead of a single output level.

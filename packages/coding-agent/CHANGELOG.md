@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Breaking Changes
 
 - Removed `provider.appendOnlyContext`. Stable prompt and tool definitions are now the default, and obsolete values are discarded on load.

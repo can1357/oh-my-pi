@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Added
 
 - GPT-5.4 and later on OpenAI and OpenCode Go can enable tools mid-conversation without invalidating the cached prompt prefix or losing earlier reasoning. Disabled tools remain declared until compaction. Endpoints that reject incremental tool declarations fall back to standard declarations for the rest of the session.

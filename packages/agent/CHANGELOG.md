@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
 ### Breaking Changes
 
 - Removed `AppendOnlyContextManager` and `InheritedToolDescriptions`. Use `Agent.commitWireTools()` to pin the tool definitions sent to model providers.
