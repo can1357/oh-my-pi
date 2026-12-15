@@ -233,6 +233,7 @@ import {
 	wheel,
 	withLiveElement,
 } from "./interactions";
+import { capturePageElementGeometry, type PageElementGeometry } from "./element-geometry";
 import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
@@ -1871,13 +1872,13 @@ function waitForQuietDom(quietMs: number, timeoutMs: number): Promise<boolean> {
 	return promise;
 }
 
-async function collectObservationEntries(
+function collectObservationEntries(
 	core: WorkerCore,
 	frame: Frame,
 	node: SerializedAXNode,
 	entries: ObservationEntry[],
 	options: {
-		viewportOnly: boolean;
+		geometry?: PageElementGeometry;
 		includeAll: boolean;
 		compact: boolean;
 		interactiveAncestors: Set<SerializedAXNode>;
@@ -1885,7 +1886,7 @@ async function collectObservationEntries(
 		inMenu: Set<number>;
 	},
 	underMenu = false,
-): Promise<void> {
+): void {
 	const emptyStructural =
 		(node.role === "generic" || node.role === "none" || node.role === "group") &&
 		!node.name &&
@@ -1895,15 +1896,12 @@ async function collectObservationEntries(
 		(options.includeAll || isInteractiveNode(node)) &&
 		!(options.compact && emptyStructural)
 	) {
-		const observed: ObservedElement = { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId };
-		let handle: ElementHandle | null = null;
-		let inViewport = true;
-		if (options.viewportOnly) {
-			handle = await resolveObservedElement(observed);
-			inViewport = (await handle?.isIntersectingViewport().catch(() => false)) ?? false;
-		}
+		const inViewport = options.geometry
+			? options.geometry.lookup(frame, node.backendNodeId)?.inViewport === true
+			: true;
 		if (inViewport) {
-			const id = core.observeElement(observed, handle ?? undefined);
+			const observed: ObservedElement = { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId };
+			const id = core.observeElement(observed);
 			const states: string[] = [];
 			if (node.disabled) states.push("disabled");
 			if (node.checked !== undefined) states.push(`checked=${String(node.checked)}`);
@@ -1926,13 +1924,11 @@ async function collectObservationEntries(
 				keyshortcuts: node.keyshortcuts,
 				states,
 			});
-		} else {
-			await handle?.dispose().catch(() => undefined);
 		}
 	}
 	const childrenUnderMenu = underMenu || node.role === "menu" || node.role === "menubar";
 	for (const child of node.children ?? []) {
-		await collectObservationEntries(core, frame, child, entries, options, childrenUnderMenu);
+		collectObservationEntries(core, frame, child, entries, options, childrenUnderMenu);
 	}
 }
 
@@ -2213,11 +2209,10 @@ export class WorkerCore {
 		return failure;
 	}
 
-	/** Number an observed element; keeps `handle` when the observation already resolved it. */
-	observeElement(element: ObservedElement, handle?: ElementHandle): number {
+	/** Number an observed element lazily; handles resolve only when `tab.id(n)` is used. */
+	observeElement(element: ObservedElement): number {
 		this.#elementCounter += 1;
 		this.#observedElements.set(this.#elementCounter, element);
-		if (handle) this.#elementCache.set(this.#elementCounter, handle);
 		return this.#elementCounter;
 	}
 
@@ -4108,11 +4103,18 @@ export class WorkerCore {
 		const interactiveAncestors = new Set<SerializedAXNode>();
 		const inMenu = new Set<number>();
 		const trees: FrameSnapshot[] = [{ frame: page.mainFrame(), snapshot }, ...frameSnapshots];
+		const geometry = viewportOnly
+			? await capturePageElementGeometry(
+					page,
+					trees.map(tree => tree.frame),
+					options.signal,
+				)
+			: undefined;
 		for (const tree of trees) {
 			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
-			await collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
+			collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
 				includeAll,
-				viewportOnly,
+				geometry,
 				compact: options.compact ?? false,
 				interactiveAncestors,
 				inMenu,
@@ -4200,9 +4202,16 @@ export class WorkerCore {
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
 		if (opts.annotate) {
 			const observation = await this.#collectObservation({ signal });
+			const observedFrames = new Set<Frame>();
 			for (const entry of observation.elements) {
-				const handle = await this.#resolveCachedHandle(entry.id);
-				const box = await untilAborted(signal, () => handle.boundingBox()).catch(() => null);
+				const observed = this.#observedElements.get(entry.id);
+				if (observed) observedFrames.add(observed.frame);
+			}
+			const geometry = await capturePageElementGeometry(page, [...observedFrames], signal);
+			for (const entry of observation.elements) {
+				const observed = this.#observedElements.get(entry.id);
+				if (!observed) continue;
+				const box = geometry.lookup(observed.frame, observed.backendNodeId);
 				if (!box || box.width <= 0 || box.height <= 0) continue;
 				annotationTargets.push({
 					id: entry.id,

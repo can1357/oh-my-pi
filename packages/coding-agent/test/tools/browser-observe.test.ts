@@ -27,16 +27,49 @@ const PAGE = `data:text/html,${encodeURIComponent(buttons(BUTTONS, "clicked"))}`
 const server = Bun.serve({
 	port: 0,
 	fetch(request) {
-		const { pathname, port } = new URL(request.url);
+		const url = new URL(request.url);
+		const { pathname, port } = url;
 		const link = (target: string) => `<a href="http://localhost:${port}/${target}">Next</a>`;
+		const label = url.searchParams.get("label") ?? "Iframe";
 		const pages: Record<string, string> = {
 			"/first": link("second") + buttons(BUTTONS, "first"),
 			"/second": buttons(BUTTONS * 2, "second"),
 			"/cached": link("left") + buttons(BUTTONS * 2, "cached"),
 			"/left": buttons(BUTTONS, "left"),
+			"/iframe-child": `<!doctype html><html><body style="margin:0">
+				<button id="if-vis" style="margin:10px;width:90px;height:30px" onclick="document.title='${label}-clicked'">${label}Visible</button>
+				<div style="height:400px"></div>
+				<button id="if-off" style="width:90px;height:30px">${label}Offscreen</button>
+			</body></html>`,
+			"/geometry": `<!doctype html><html><body style="margin:0;height:2000px">
+				<button id="top-off" style="width:100px;height:40px">TopOffscreen</button>
+				<button id="hidden" style="display:none;width:100px;height:40px">DisplayNone</button>
+				<button id="fixed-btn" style="position:fixed;top:15px;left:25px;width:100px;height:35px">FixedVisible</button>
+				<div style="height:220px">
+					<button id="sticky-btn" style="position:sticky;top:10px;width:100px;height:35px">StickyVisible</button>
+				</div>
+				<div style="width:200px;height:60px;overflow:hidden;position:relative">
+					<button id="clipped-btn" style="margin-top:120px;width:90px;height:30px">OverflowClipped</button>
+				</div>
+				<div style="width:200px;height:60px;overflow:hidden">
+					<button id="fixed-escape" style="position:fixed;top:65px;left:25px;width:110px;height:35px">FixedEscapesClip</button>
+				</div>
+				<div id="shadow-host"></div>
+				<iframe src="/iframe-child?label=SameOrigin" style="margin-left:40px;border:10px solid #000;padding:5px;width:200px;height:100px"></iframe>
+				<iframe src="http://localhost:${port}/iframe-child?label=Oopif" style="margin-left:40px;border:6px solid #333;width:200px;height:100px"></iframe>
+				<div style="height:1200px"></div>
+				<button id="bottom-off" style="width:100px;height:40px">BottomOffscreen</button>
+				<script>
+					const sr = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+					sr.innerHTML = '<button style="width:110px;height:35px">ShadowVisible</button>';
+				</script>
+			</body></html>`,
 		};
 		const body = pages[pathname];
 		if (body === undefined) return new Response("not found", { status: 404 });
+		if (pathname === "/geometry" || pathname === "/iframe-child") {
+			return new Response(body, { headers: { "content-type": "text/html" } });
+		}
 		const restored = `<script>addEventListener("pageshow", e => { if (e.persisted) document.title = "restored"; })</script>`;
 		return new Response(restored + body, { headers: { "content-type": "text/html" } });
 	},
@@ -165,6 +198,110 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 				`,
 		);
 		expect(result).toEqual({ role: "RootWebArea", nodeType: 9, title: "clicked 7" });
+	}, 45_000);
+
+	it("filters viewportOnly via batch DOMSnapshot without resolving nodes across scroll, overflow clips, Shadow DOM, and iframes", async () => {
+		const result = (await runOnPage(
+			`http://127.0.0.1:${server.port}/geometry`,
+			`
+					await page.setViewport({ width: 800, height: 600 });
+					await page.evaluate(() => window.scrollTo(0, 120));
+					// Warm up Puppeteer's lazy frame-world acquisition before counting element resolutions.
+					for (const frame of page.mainFrame().childFrames()) {
+						await frame.evaluate(() => 0);
+					}
+					const mainClient = page.mainFrame().client;
+					const oopifFrame = page.mainFrame().childFrames().find(f => f.url().includes("localhost"));
+					const clients = [mainClient, ...(oopifFrame && oopifFrame.client !== mainClient ? [oopifFrame.client] : [])];
+					const originals = clients.map(c => c.send);
+					let resolved = 0;
+					let snapshots = 0;
+					for (let i = 0; i < clients.length; i++) {
+						const orig = originals[i];
+						clients[i].send = function (method, ...args) {
+							if (method === "DOM.resolveNode") resolved++;
+							if (method === "DOMSnapshot.captureSnapshot") snapshots++;
+							return orig.call(this, method, ...args);
+						};
+					}
+					let observation;
+					try {
+						observation = await tab.observe({ viewportOnly: true });
+					} finally {
+						for (let i = 0; i < clients.length; i++) clients[i].send = originals[i];
+					}
+					const names = observation.elements.map(e => e.name);
+					const oopifBtn = observation.elements.find(e => e.name === "OopifVisible");
+					// Verify lazy click resolution still works on the cross-origin OOPIF button.
+					await (await tab.id(oopifBtn.id)).click();
+					const oopifTitle = oopifFrame ? await oopifFrame.title() : null;
+					const rootObs = await tab.observe({ includeAll: true, viewportOnly: true });
+					return {
+						resolved,
+						snapshots,
+						names,
+						oopifPresent: Boolean(oopifFrame),
+						oopifTitle,
+						rootRole: rootObs.elements[0]?.role,
+					};
+				`,
+		)) as {
+			resolved: number;
+			snapshots: number;
+			names: string[];
+			oopifPresent: boolean;
+			oopifTitle: string | null;
+			rootRole: string | undefined;
+		};
+		expect(result.oopifPresent).toBe(true);
+		expect(result.resolved).toBe(0);
+		expect(result.snapshots).toBe(2);
+		expect(result.names).toContain("FixedVisible");
+		expect(result.names).toContain("StickyVisible");
+		expect(result.names).toContain("FixedEscapesClip");
+		expect(result.names).toContain("ShadowVisible");
+		expect(result.names).toContain("SameOriginVisible");
+		expect(result.names).toContain("OopifVisible");
+		expect(result.names).not.toContain("TopOffscreen");
+		expect(result.names).not.toContain("DisplayNone");
+		expect(result.names).not.toContain("OverflowClipped");
+		expect(result.names).not.toContain("SameOriginOffscreen");
+		expect(result.names).not.toContain("OopifOffscreen");
+		expect(result.names).not.toContain("BottomOffscreen");
+		expect(result.oopifTitle).toBe("Oopif-clicked");
+		expect(result.rootRole).toBe("RootWebArea");
+	}, 45_000);
+
+	it("annotates screenshots via batch DOMSnapshot without per-element resolve or boundingBox CDP round-trips", async () => {
+		const result = (await runOnPage(
+			PAGE,
+			`
+					const client = page.mainFrame().client;
+					const orig = client.send;
+					let resolved = 0;
+					let boxCalls = 0;
+					let snapshots = 0;
+					client.send = function (method, ...args) {
+						if (method === "DOM.resolveNode") resolved++;
+						if (method === "DOM.getBoxModel" || method === "DOM.getContentQuads") boxCalls++;
+						if (method === "DOMSnapshot.captureSnapshot") snapshots++;
+						return orig.call(this, method, ...args);
+					};
+					try {
+						await tab.screenshot({ annotate: true, silent: true });
+					} finally {
+						client.send = orig;
+					}
+					await (await tab.id(12)).click();
+					return { resolved, boxCalls, snapshots, title: await tab.title() };
+				`,
+		)) as { resolved: number; boxCalls: number; snapshots: number; title: string };
+		expect(result).toEqual({
+			resolved: 0,
+			boxCalls: 0,
+			snapshots: 1,
+			title: "clicked 11",
+		});
 	}, 45_000);
 });
 
