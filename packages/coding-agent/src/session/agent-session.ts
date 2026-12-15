@@ -18827,11 +18827,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const run = (async (): Promise<ResetRecoveryResult> => {
-			let reports: UsageReport[] | null = null;
-			if (provider === "openai-codex") {
-				await authStorage.usage.invalidate(provider);
-				reports = await this.fetchUsageReports();
-			}
+			// The reset planner checks snapshot freshness. Live credit status and
+			// this request's 429 supply the active-account evidence on a cache miss.
+			const reports = provider === "openai-codex" ? (this.cachedUsageReports ?? null) : null;
 			// Claude's live reset listing includes the same response's quota
 			// windows; a second broker usage poll adds no evidence and can 429.
 			const statuses = await this.listResetCredits(AbortSignal.timeout(10_000), provider);

@@ -4,8 +4,9 @@ import {
 	type GoogleSharedStreamOptions,
 } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { mapGoogleToolChoice } from "@oh-my-pi/pi-ai/stream";
-import type { Context, ToolChoice } from "@oh-my-pi/pi-ai/types";
+import type { Context, Model, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { geminiModel } from "./helpers/uai7";
 
 const named: { mode: "ANY"; allowedFunctionNames: [string] } = { mode: "ANY", allowedFunctionNames: ["search"] };
 
@@ -39,4 +40,30 @@ describe("Google tool choice (F7)", () => {
 			);
 		},
 	);
+
+	// Vertex buffers a whole function call unless asked to stream its arguments.
+	const neon = geminiModel("google-vertex", { id: "gemini-4-neon" });
+	it.each([
+		["Vertex Gemini 4", neon, undefined, { streamFunctionCallArguments: true }],
+		["a forced call on Vertex Gemini 4", neon, "any", { mode: "ANY", streamFunctionCallArguments: true }],
+		["disabled calls on Vertex Gemini 4", neon, "none", { mode: "NONE" }],
+		[
+			"Vertex Gemini 3.1 Flash-Lite",
+			geminiModel("google-vertex", { id: "gemini-3.1-flash-lite" }),
+			undefined,
+			undefined,
+		],
+		["Vertex Gemini 2.5", geminiModel("google-vertex", { id: "gemini-2.5-pro" }), undefined, undefined],
+		["the Gemini API", geminiModel("google-generative-ai", { id: "gemini-4-neon" }), undefined, undefined],
+	] satisfies [
+		string,
+		Model<"google-vertex" | "google-generative-ai">,
+		GoogleSharedStreamOptions["toolChoice"],
+		unknown,
+	][])("requests streamed function call arguments for %s as configured", (_name, model, toolChoice, expected) => {
+		const { config } = buildGoogleGenerateContentParams(model, context, { apiKey: "fake", toolChoice });
+		expect<unknown>(config?.toolConfig).toEqual(
+			expected === undefined ? undefined : { functionCallingConfig: expected },
+		);
+	});
 });

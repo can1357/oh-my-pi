@@ -5,6 +5,10 @@
 ### Fixed
 
 - `isVertexPublisherResponsesUrl()` now matches only Vertex AI partner-publisher Responses URLs (`/publishers/meta/v1`, `/publishers/openai/v1`) on Vertex AI hosts, so a proxy that merely contains those paths is no longer treated as a Vertex destination ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+### Added
+
+- Added the `streamFunctionCallArguments` compat flag, on for Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
