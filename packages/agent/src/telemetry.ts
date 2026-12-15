@@ -187,11 +187,10 @@ export const enum OmpGenAIAttr {
  * Judgment Labs ingest keys (`judgment.*`), emitted only when
  * {@link AgentTelemetryConfig.judgmentAttributes} is on. Judgment's built-in
  * GenAI mappers read `gen_ai.usage.input_tokens` as the non-cached count and do
- * not read `gen_ai.provider.name` or the dotted cache keys, so these carry the
- * values its cost calculation needs.
+ * not read the dotted cache keys, so these carry the values its cost
+ * calculation needs.
  */
 export const enum JudgmentAttr {
-	LlmProvider = "judgment.llm.provider",
 	UsageNonCachedInputTokens = "judgment.usage.non_cached_input_tokens",
 	UsageCacheReadInputTokens = "judgment.usage.cache_read_input_tokens",
 	UsageCacheCreationInputTokens = "judgment.usage.cache_creation_input_tokens",
@@ -387,8 +386,8 @@ export interface AgentTelemetryConfig {
 	 */
 	readonly captureMessageContent?: TelemetryContentCapture;
 	/**
-	 * Also emit Judgment Labs `judgment.*` provider and token attributes on
-	 * model-call spans, so Judgment prices cached input correctly. Defaults to
+	 * Also emit Judgment Labs `judgment.usage.*` token attributes on model-call
+	 * spans, so Judgment prices cached input correctly. Defaults to
 	 * the `OMP_OTEL_JUDGMENT_ATTRIBUTES` env flag.
 	 */
 	readonly judgmentAttributes?: boolean;
@@ -595,11 +594,6 @@ function startSpan(
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
 	if (options.attributes) Object.assign(attrs, options.attributes);
-	// Model-call spans only: a provider on the invoke_agent rollup would read as billable.
-	if (telemetry.judgmentAttributes && (kind === "chat" || kind === "judgment")) {
-		const provider = attrs[GenAIAttr.ProviderName];
-		if (provider !== undefined) attrs[JudgmentAttr.LlmProvider] = provider;
-	}
 
 	const ctx = resolveParentContext(options.parent);
 	const span = telemetry.tracer.startSpan(

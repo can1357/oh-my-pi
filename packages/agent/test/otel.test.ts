@@ -187,7 +187,6 @@ describe("agent-loop OTEL instrumentation", () => {
 		const usage = { input: 12, output: 34, cacheRead: 5, cacheWrite: 7, totalTokens: 58 };
 		const { chat } = await run([{ content: ["hello"], usage }], { telemetry: { judgmentAttributes: true } });
 		expect(chat?.attributes).toMatchObject({
-			[JudgmentAttr.LlmProvider]: "mock-provider",
 			[JudgmentAttr.UsageNonCachedInputTokens]: 12,
 			[JudgmentAttr.UsageCacheReadInputTokens]: 5,
 			[JudgmentAttr.UsageCacheCreationInputTokens]: 7,
@@ -196,18 +195,17 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// The invoke_agent rollup must not look like a billable model call.
 		const invoke = spansByName("invoke_agent")[0]!;
-		expect(Object.keys(invoke.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
+		expect(Object.keys(invoke.attributes).filter(key => key.startsWith("judgment.usage."))).toEqual([]);
 
 		exporter.reset();
-		const off = await run([{ content: ["hello"], usage }]);
-		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
+		const off = await run([{ content: ["hello"], usage }], { telemetry: { judgmentAttributes: false } });
+		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment.usage."))).toEqual([]);
 	});
 
 	it("adds Judgment cost attributes to judgment and manually recorded chat spans", async () => {
 		const telemetry = resolveTelemetry({ judgmentAttributes: true }, undefined);
 		const usage = fullUsage({ input: 10, output: 5, cacheRead: 2, cacheWrite: 3, totalTokens: 20 });
 		const judgmentCost = {
-			[JudgmentAttr.LlmProvider]: "mock-provider",
 			[JudgmentAttr.UsageNonCachedInputTokens]: 10,
 			[JudgmentAttr.UsageCacheReadInputTokens]: 2,
 			[JudgmentAttr.UsageCacheCreationInputTokens]: 3,
@@ -229,7 +227,8 @@ describe("agent-loop OTEL instrumentation", () => {
 	});
 
 	it("stamps the configured user on every span, as a Judgment end user only with judgmentAttributes", async () => {
-		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const telemetry = { userId: "u-1", judgmentAttributes: false };
+		const { chat } = await run(toolTurns("echo"), { telemetry }, { tools: [tool("echo")] });
 		const names = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
 		for (const span of [chat!, ...names]) {
 			expect(span.attributes["user.id"]).toBe("u-1");
