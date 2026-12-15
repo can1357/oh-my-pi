@@ -226,7 +226,6 @@ export class TanCommandController {
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
 		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
-		this.ctx.showStatus("Naming background tan…", feedback.state);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();

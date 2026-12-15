@@ -23,10 +23,13 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { getBlobsDir } from "@oh-my-pi/pi-utils";
+import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
@@ -269,6 +272,8 @@ export class AppFrame {
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
 		this.shell.setHome(this.composer.field);
+		// Terminals that read our files (kitty `t=f`) get images as paths into the blob store.
+		setBlobFiles(terminalBlobFiles(new BlobStore(getBlobsDir())));
 		await this.shell.start({
 			theme: currentTheme,
 			// Tern draws omp's session (its composer, omp roles) for this role.
@@ -603,6 +608,7 @@ export class AppFrame {
 	#mountDock(): void {
 		const { dock } = this.shell;
 		const hud = this.hud;
+		dock.held = () => hud.status.current()?.kind === "working";
 		dock.slot("pendingShell").set(() => <PendingShellRuns runs={this.pendingShellRuns} />);
 		dock.slot("pendingMessages").set(() => <QueuedMessages model={hud.queue} />);
 		dock.slot("todo").set(() => <TodoHud model={hud.todo} />);

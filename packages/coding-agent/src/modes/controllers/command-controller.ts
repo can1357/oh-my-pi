@@ -581,7 +581,6 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -2372,7 +2371,8 @@ export class CommandController {
 		}
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
-		this.ctx.showStatus(formatShakeSummary(result, label));
+		// The shake's token divider confirms it; the counts are text-terminal detail.
+		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
 	}
 
 	async executeCompaction(
@@ -2450,17 +2450,15 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				const hasDivider = method !== "shake" && method !== "spotlight";
-				if (hasDivider) {
+				// Shakes edit only the model context and append their own divider; the transcript stays.
+				if (method !== "shake" && method !== "spotlight") {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(
-					compactionLabel(method, "done", currentTheme().symbols),
-					hasDivider ? feedback.state : undefined,
-				);
+				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {
