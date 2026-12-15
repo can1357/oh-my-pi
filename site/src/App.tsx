@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect } from "react";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { Nav } from "./components/Nav";
 import { NotFound } from "./routes/docs/NotFound";
 import { Landing } from "./routes/Landing";
@@ -29,6 +29,7 @@ function DocsShellFallback() {
 
 export function App() {
 	const { hash, pathname } = useLocation();
+	const navigationType = useNavigationType();
 	const ogArtboard = import.meta.env.DEV && pathname === "/og";
 
 	/* honor #anchor inside routes; otherwise scroll to top on path change */
@@ -40,8 +41,10 @@ export function App() {
 				return;
 			}
 		}
-		window.scrollTo({ top: 0 });
-	}, [hash, pathname]);
+		if (navigationType !== "POP") {
+			window.scrollTo({ top: 0 });
+		}
+	}, [hash, pathname, navigationType]);
 
 	if (ogArtboard) {
 		return (
