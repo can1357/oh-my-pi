@@ -7,6 +7,7 @@ import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { openJournal } from "../fixtures/open-journal";
 import { writeJsonl } from "../helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
@@ -14,6 +15,8 @@ const spill = path.join("local", "1.log");
 
 class ContendedStorage extends FileSessionStorage {
 	contested?: string;
+	gate: Promise<void> | undefined;
+	entered: PromiseWithResolvers<void> | undefined;
 
 	override claimSession(...args: Parameters<FileSessionStorage["claimSession"]>) {
 		return args[0] === this.contested ? null : super.claimSession(...args);
@@ -21,6 +24,14 @@ class ContendedStorage extends FileSessionStorage {
 
 	override hasSessionClaim(sessionId: string): boolean {
 		return sessionId !== this.contested && super.hasSessionClaim(sessionId);
+	}
+
+	override async writeLinesAtomic(...args: Parameters<FileSessionStorage["writeLinesAtomic"]>) {
+		if (this.gate) {
+			this.entered?.resolve();
+			await this.gate;
+		}
+		return super.writeLinesAtomic(...args);
 	}
 }
 
@@ -91,6 +102,78 @@ describe("continuation artifacts", () => {
 			await manager.close();
 		}
 	});
+
+	it.each([1, 2])(
+		"drains the flush-time refused rewrite retry across %i continuations",
+		async hops => {
+			using dir = TempDir.createSync("omp-artifacts-flush-retry-");
+			const storage = new ContendedStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			const release = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const { file, id, entryId } = await openJournal(manager);
+			const sourceRoot = manager.getArtifactsDir();
+			if (!sourceRoot) throw new Error("Missing source artifact directory");
+			await Bun.write(path.join(sourceRoot, spill), "original output");
+			const source = await fs.promises.realpath(sourceRoot);
+			const cp = fs.promises.cp.bind(fs.promises);
+			const copy = spyOn(fs.promises, "cp").mockImplementation(async (from, to, options) => {
+				if (from === source) {
+					started.resolve();
+					await release.promise;
+				}
+				return cp(from, to, options);
+			});
+			async function refuseEdit(content: string, onStaged?: () => void) {
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = content;
+				const gate = Promise.withResolvers<void>();
+				storage.gate = gate.promise;
+				storage.entered = Promise.withResolvers<void>();
+				const rewriting = manager.rewriteEntries();
+				try {
+					await storage.entered.promise;
+					storage.contested = manager.getSessionId();
+					onStaged?.();
+				} finally {
+					gate.resolve();
+					await rewriting;
+				}
+			}
+			let flushing: Promise<void> | undefined;
+			try {
+				await refuseEdit("revised at flush", () => {
+					flushing = manager.flush();
+				});
+				if (!flushing) throw new Error("Flush did not start");
+				await started.promise;
+				await expectPending(flushing);
+				const firstRoot = continuationRoot(manager, id);
+				const first = manager.getSessionFile();
+				if (!first) throw new Error("Missing continuation journal");
+				expect(first).not.toBe(file);
+				expect(await Bun.file(first).text()).toContain("revised at flush");
+				const firstId = manager.getSessionId();
+				if (hops === 2) await refuseEdit("revised during copy");
+				release.resolve();
+				await flushing;
+				expect(await Bun.file(path.join(firstRoot, spill)).text()).toBe("original output");
+				if (hops === 2) {
+					const nextRoot = continuationRoot(manager, firstId);
+					expect(await Bun.file(path.join(nextRoot, spill)).text()).toBe("original output");
+					const next = manager.getSessionFile();
+					if (!next) throw new Error("Missing second continuation");
+					expect(await Bun.file(next).text()).toContain("revised during copy");
+				}
+			} finally {
+				release.resolve();
+				copy.mockRestore();
+				await Promise.allSettled([flushing, manager.close()]);
+			}
+		},
+		30_000,
+	);
 
 	it("drains spills at flushSync even when the exit append already published the continuation", async () => {
 		using dir = TempDir.createSync("omp-artifacts-exit-");

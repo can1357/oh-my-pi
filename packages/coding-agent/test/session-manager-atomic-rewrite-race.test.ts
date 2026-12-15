@@ -7,6 +7,7 @@ import {
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	SessionManager,
 	SessionPersistenceIndeterminateError,
@@ -279,6 +280,75 @@ describe("SessionManager atomic rewrite fencing", () => {
 			custom("during_title_fallback_custom"),
 		);
 		expect(storage.atomicCalls).toBeGreaterThanOrEqual(1);
+	});
+
+	it("settles simultaneous writer drains without publishing dropped successors", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = await seededManager(storage);
+		const original = fileOf(manager);
+		const before = await storage.readText(original);
+		const [first, second] = await Promise.all([
+			manager.newSession({ drop: true }),
+			manager.newSession({ drop: true }),
+		]);
+		if (!first || !second) throw new Error("Missing successor path");
+		expect(first).not.toBe(second);
+		expect(storage.existsSync(first)).toBe(false);
+		expect(storage.existsSync(second)).toBe(false);
+		expect(await storage.readText(original)).toBe(before);
+		await manager.close();
+	});
+
+	it("finishes the outgoing title queued while a switch is closing its writer", async () => {
+		const storage = new RaceStorage();
+		storage.pauseLimit = 0;
+		const manager = await seededManager(storage);
+		const outgoing = fileOf(manager);
+		storage.gateClose = true;
+		const switching = manager.newSession();
+		await storage.closeStarted.promise;
+		const rename = manager.setSessionName("Outgoing title", "user");
+		storage.allowClose.resolve();
+		await Promise.all([switching, rename]);
+		await manager.close();
+		const previous = parseSessionContent(await storage.readText(outgoing));
+		const successor = parseSessionContent(await storage.readText(fileOf(manager)));
+		expect(previous.titleSlot?.title).toBe("Outgoing title");
+		expect(previous.entries.at(-1)).toMatchObject({ type: "title_change", title: "Outgoing title" });
+		expect(successor.titleSlot?.title).toBe("");
+		expect(successor.entries.some(entry => entry.type === "title_change")).toBe(false);
+	});
+
+	it("does not acknowledge a newer refused edit when a superseded body matches disk", async () => {
+		let lostId: string | undefined;
+		const storage = Object.assign(new RaceStorage(), {
+			claimSession: () => vi.fn(),
+			hasSessionClaim: (id: string) => id !== lostId,
+		});
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const file = fileOf(manager);
+		const entry = manager.getEntry(manager.appendMessage(userTurn("original")));
+		if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+		try {
+			const stale = manager.ensureOnDisk();
+			await storage.pauseStarted(0);
+			manager.flushSync();
+			const original = await storage.readText(file);
+			entry.message.content = "revised after supersession";
+			const newer = manager.rewriteEntries();
+			await storage.pauseStarted(1);
+			lostId = manager.getSessionId();
+			storage.release(1);
+			await newer;
+			storage.release(0);
+			await stale;
+			await manager.close();
+			expect(await storage.readText(file)).toBe(original);
+			expect(manager.getHeader()?.continuationOf).toBe(lostId);
+			expect(await storage.readText(fileOf(manager))).toContain("revised after supersession");
+		} finally {
+			storage.releaseAll();
+		}
 	});
 
 	it("lets flushSync supersede a parked atomic: hot-path appends after it, newer fence survives the stale unwind", async () => {

@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	SessionLockError,
 	probeSessionLeases,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -18,6 +19,7 @@ import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { openJournal } from "../fixtures/open-journal";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
 async function expectPeerCanClaim(peer: DaemonClient, key: string, whileHeld?: () => Promise<void>) {
 	const claim = { profile: getSessionsDir(), key };
@@ -170,7 +172,19 @@ class ReboundAppendStorage extends FileSessionStorage {
 	}
 }
 
-const ORCHESTRATOR_SCRIPT = `import * as fs from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (fs.existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); new FileSessionStorage().writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
+async function replaceOpenJournal(daemon: IsolatedDaemon, storage: FileSessionStorage, file: string, original: string) {
+	const replacement = original.replace("before", "bezore");
+	expect(replacement).not.toBe(original);
+	await daemon.restart(async () => {
+		const staging = `${file}.staging`;
+		await Bun.write(staging, replacement);
+		await fs.promises.rename(staging, file);
+	});
+	await storage.openWriter(file, { managed: true }).close();
+	return replacement;
+}
+
+const ORCHESTRATOR_SCRIPT = `import * as fs from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (fs.existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); const storage = new FileSessionStorage(); storage.writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
 
 function launchPeerOrchestrator(
 	peer: { daemonPid: number; peerId: string; peerBody: string; readyPath: string },
@@ -189,10 +203,13 @@ function launchPeerOrchestrator(
 		],
 		{ stdout: "ignore", stderr: "ignore" },
 	);
-	const deadline = Date.now() + 20_000;
+	const deadline = performance.now() + 20_000;
 	const stamp = new Int32Array(new SharedArrayBuffer(4));
 	while (!fs.existsSync(peer.readyPath)) {
-		if (Date.now() > deadline) throw new Error("Peer orchestrator did not become ready");
+		if (performance.now() > deadline) {
+			child.kill();
+			throw new Error("Peer orchestrator did not become ready");
+		}
 		Atomics.wait(stamp, 0, 0, 5);
 	}
 	return child;
@@ -741,6 +758,122 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it.skipIf(!SYMLINKS_USABLE)(
+		"loads the completed rewrite when switching through a journal symlink",
+		async () => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-switch-alias-");
+			const storage = new GatedAtomicStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			const gate = Promise.withResolvers<void>();
+			try {
+				const { file, entryId } = await openJournal(manager);
+				const alias = dir.join("alias.jsonl");
+				await fs.promises.symlink(file, alias, "file");
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = "edited";
+				storage.gate = gate.promise;
+				storage.entered = Promise.withResolvers<void>();
+				const rewriting = manager.rewriteEntries();
+				await storage.entered.promise;
+				storage.readText = async target => fs.readFileSync(target, "utf8");
+				const switching = manager.setSessionFile(alias);
+				gate.resolve();
+				await Promise.all([rewriting, switching]);
+				expect(journal(await Bun.file(file).text()).turns).toEqual(["edited"]);
+				expect(manager.getEntry(entryId)).toMatchObject({ message: { content: "edited" } });
+			} finally {
+				gate.resolve();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
+	async function emptyJournal(dir: TempDir) {
+		const target = SessionManager.create(dir.path(), dir.path());
+		try {
+			await target.ensureOnDisk();
+			const file = target.getSessionFile();
+			if (!file) throw new Error("Missing adoption target");
+			return file;
+		} finally {
+			await target.close();
+		}
+	}
+
+	it.each(["newSession", "adopted session", "target load", "partial branch"] as const)(
+		"persists a rewrite refused during the %s switch",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-switch-drain-refused-");
+			const storage = new GatedAtomicStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			const gate = Promise.withResolvers<void>();
+			const releaseRead = Promise.withResolvers<void>();
+			try {
+				const { file, id, entryId } = await openJournal(manager);
+				const adopted = kind === "adopted session" || kind === "target load" ? await emptyJournal(dir) : undefined;
+				let switching: Promise<void | string | undefined> | undefined;
+				if (kind === "target load" && adopted) {
+					const reading = Promise.withResolvers<void>();
+					const read = storage.readText.bind(storage);
+					spyOn(storage, "readText").mockImplementation(async target => {
+						if (target === adopted) {
+							reading.resolve();
+							await releaseRead.promise;
+						}
+						return read(target);
+					});
+					switching = manager.setSessionFile(adopted);
+					await reading.promise;
+				}
+				const editId = manager.appendMessage({ role: "user", content: "second turn", timestamp: 2 });
+				const original = await Bun.file(file).text();
+				const entry = manager.getEntry(editId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+				entry.message.content = "revised during drain";
+				storage.gate = gate.promise;
+				storage.entered = Promise.withResolvers<void>();
+				const rewriting = manager.rewriteEntries();
+				await storage.entered.promise;
+				const peer = await daemon.restart();
+				await expectPeerCanClaim(peer, `session:${id}`, async () => {
+					if (kind === "newSession") switching = manager.newSession();
+					if (kind === "adopted session" && adopted) switching = manager.setSessionFile(adopted);
+					gate.resolve();
+					await rewriting;
+					releaseRead.resolve();
+					if (kind === "partial branch") manager.createBranchedSession(entryId, { trigger: "rewind" });
+					await switching;
+					expect(await Bun.file(file).text()).toBe(original);
+					const texts = await Promise.all(
+						storage.listFilesSync(dir.path(), "*.jsonl").map(f => Bun.file(f).text()),
+					);
+					expect(
+						texts
+							.map(journal)
+							.filter(j => j.continuationOf === id)
+							.map(j => j.turns),
+					).toEqual([["before", "revised during drain"]]);
+					const active = manager.getSessionFile();
+					if (!active) throw new Error("Missing successor journal");
+					expect(active).not.toBe(file);
+					if (adopted) expect(active).toBe(adopted);
+					expect(journal(await Bun.file(active).text()).turns).toEqual(
+						kind === "partial branch" ? ["before"] : [],
+					);
+				});
+			} finally {
+				gate.resolve();
+				releaseRead.resolve();
+				await manager.close().catch(() => undefined);
+			}
+		},
+		30_000,
+	);
+
 	it("keeps a deleted journal directory deleted after a lease loss", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-deleted-journal-");
@@ -967,6 +1100,92 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it("fences the reopened writer retry when a peer takes the session", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-retry-open-guard-");
+		const storage = new PeerOpenStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, original } = await openJournal(manager);
+			const peerBody = original.replace("before", "befoxe");
+			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
+			await replaceOpenJournal(daemon, storage, file, original);
+			storage.daemonPid = (await daemonClient()).welcome.daemon.pid;
+			storage.peerId = id;
+			storage.peerBody = peerBody;
+			storage.readyPath = path.join(dir.path(), "peer-ready");
+			storage.armed = true;
+
+			manager.appendMessage({ role: "user", content: "retry turn", timestamp: 2 });
+			expect(storage.child).toBeDefined();
+			expect(await Bun.file(file).text()).toBe(peerBody);
+			const sibling = manager.getSessionFile();
+			expect(sibling).not.toBe(file);
+			if (!sibling) throw new Error("Expected a continuation journal");
+			expect(await Bun.file(sibling).text()).toContain("retry turn");
+		} finally {
+			storage.child?.kill();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("rechecks ownership after the reopened writer append rebinds", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-retry-rebind-guard-");
+		const storage = new ReboundAppendStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, original } = await openJournal(manager);
+			await replaceOpenJournal(daemon, storage, file, original);
+			storage.armed = true;
+
+			manager.appendMessage({ role: "user", content: "retry rebind turn", timestamp: 2 });
+			expect(await Bun.file(file).text()).toContain("retry rebind turn");
+			const continuation = manager.getSessionFile();
+			expect(continuation).not.toBe(file);
+			if (!continuation) throw new Error("Expected a continuation journal");
+			expect(await Bun.file(continuation).text()).toContain("retry rebind turn");
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it.each(["failed reopen", "transient denial", "title acquisition"] as const)(
+		"preserves the peer journal after %s",
+		async scenario => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-ownership-denial-");
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, original } = await openJournal(manager);
+				const title = scenario === "title acquisition";
+				if (title) await manager.rewriteEntries();
+				const peerBody = title
+					? await Bun.file(file).text()
+					: await replaceOpenJournal(daemon, storage, file, original);
+				const open = storage.openWriter.bind(storage);
+				spyOn(storage, "openWriter").mockImplementationOnce((target, options) => {
+					spyOn(storage, "hasSessionClaim").mockReturnValueOnce(false);
+					if (scenario === "failed reopen") throw new SessionLockError(target, "peer holds publish lease");
+					return open(target, options);
+				});
+				if (title) await manager.setSessionName("Local title", "user");
+				else manager.appendMessage({ role: "user", content: "local turn", timestamp: 2 });
+
+				expect(await Bun.file(file).text()).toBe(peerBody);
+				expect(manager.getHeader()?.continuationOf).toBe(id);
+				const sibling = manager.getSessionFile();
+				if (!sibling) throw new Error("Missing continuation");
+				expect(await Bun.file(sibling).text()).toContain(title ? "Local title" : "local turn");
+				await manager.flush();
+			} finally {
+				await manager.close().catch(() => undefined);
+			}
+		},
+		30_000,
+	);
+
 	it("persists an ownership-refused rewrite before close succeeds", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-close-refused-");
@@ -1082,7 +1301,7 @@ describe("session leases after a daemon restart", () => {
 			storage.armed = true;
 			await manager.rewriteEntries();
 
-			const adopted = SessionManager.createEmptySessionFile(dir.path());
+			const adopted = await emptyJournal(dir);
 			const adoptedOriginal = await Bun.file(adopted).text();
 			await manager.setSessionFile(adopted);
 			manager.seal();

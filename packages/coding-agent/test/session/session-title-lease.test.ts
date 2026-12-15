@@ -109,6 +109,60 @@ describe("queued session titles across lease loss", () => {
 		30_000,
 	);
 
+	it("accepts a sealed title already published in a continuation before acknowledgement", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const storage = new PausedTitleStorage("after append");
+		const manager = SessionManager.create(dirs.cwd, undefined, storage);
+		try {
+			await manager.ensureOnDisk();
+			const originalId = manager.getSessionId();
+			const pending = manager.setSessionName("Saved title", "user");
+			await storage.paused.promise;
+			const owned = storage.hasSessionClaim.bind(storage);
+			storage.hasSessionClaim = (id, file) => id !== originalId && owned(id, file);
+			manager.appendMessage({ role: "user", content: "new turn", timestamp: 1 });
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Missing continuation");
+			expect(manager.getHeader()?.continuationOf).toBe(originalId);
+			manager.seal();
+			storage.resume.resolve();
+			expect(await pending).toBe(true);
+			await manager.close();
+			expect(parseSessionContent(await Bun.file(file).text()).titleSlot?.title).toBe("Saved title");
+		} finally {
+			storage.resume.resolve();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	it("rejects close without rewriting a stale title slot when sealed before append acknowledgement", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const storage = new PausedTitleStorage("after append");
+		const manager = SessionManager.create(dirs.cwd, undefined, storage);
+		try {
+			await manager.setSessionName("Initial title", "auto", "initial");
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected a session journal");
+
+			const pending = manager.setSessionName("Our rename", "user", "rename");
+			await storage.paused.promise;
+			manager.seal();
+			const sealed = await Bun.file(file).text();
+			storage.resume.resolve();
+			expect(await pending).toBe(false);
+
+			const journal = parseSessionContent(sealed);
+			expect(journal.entries.at(-1)).toMatchObject({ type: TITLE_CHANGE_ENTRY_TYPE, title: "Our rename" });
+			expect(journal.titleSlot?.title).toBe("Initial title");
+			await expect(manager.close()).rejects.toThrow("were not saved");
+			expect(await Bun.file(file).text()).toBe(sealed);
+		} finally {
+			storage.resume.resolve();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
 	it("does not let an in-place title write overwrite a peer journal claimed after the ownership check", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		const storage = new PeerTitleStorage();
