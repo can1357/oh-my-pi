@@ -23,10 +23,18 @@ export function listHostAudioDevices(): HostAudioDevices {
  */
 export function audioDeviceSettingOptions(): [string, SubmenuOption[]][] {
 	const { inputs, outputs } = listHostAudioDevices();
-	const choices = (devices: HostAudioDevices["inputs"]): SubmenuOption[] => [
-		{ value: "", label: "System default" },
-		...devices.map(device => ({ value: device.id, label: device.name })),
-	];
+	const choices = (devices: HostAudioDevices["inputs"]): SubmenuOption[] => {
+		const named = new Map<string, number>();
+		for (const device of devices) named.set(device.name, (named.get(device.name) ?? 0) + 1);
+		return [
+			{ value: "", label: "System default" },
+			// Identical devices (two of the same USB mic) share a name; the id tells them apart.
+			...devices.map(device => ({
+				value: device.id,
+				label: named.get(device.name)! > 1 ? `${device.name} (${device.id})` : device.name,
+			})),
+		];
+	};
 	const microphones = choices(inputs);
 	return [
 		[cfgLiveInputDevice.id, microphones],

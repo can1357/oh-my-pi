@@ -118,9 +118,12 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			// Read per capture so a microphone chosen in settings applies to the next dictation.
-			this.#createCapture = (onAudio, signal) =>
-				openMicrophone(onAudio, signal, cfgSttInputDevice.get(this.#settings)?.trim() || undefined);
+			// Read per capture so a microphone chosen in settings applies to the next dictation. Device ids
+			// are opened verbatim: ALSA PCM names may carry whitespace the native open matches exactly.
+			this.#createCapture = (onAudio, signal) => {
+				const deviceId = cfgSttInputDevice.get(this.#settings);
+				return openMicrophone(onAudio, signal, deviceId?.trim() ? deviceId : undefined);
+			};
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
