@@ -119,6 +119,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		session.seal();
 		await session.close();
 		expect(fs.existsSync(file)).toBe(true);
+		expect(fs.readFileSync(file, "utf8")).toBe(original);
 		expect(fs.readFileSync(path.join(artifactsDir, "PLAN.md"), "utf8")).toBe("peer plan");
 	});
 
