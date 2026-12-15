@@ -29,6 +29,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai/types";
 import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
+import { captureFetch } from "./helpers/uai9";
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -156,11 +157,12 @@ function recorder(
 		answered(),
 ) {
 	const sent: Sent[] = [];
-	const fetch = async (url: string | URL | Request, init?: RequestInit) => {
-		const body: WireBody = JSON.parse(String(init?.body));
-		sent.push({ url: String(url), headers: new Headers(init?.headers), body });
-		return respond(body, sent, init);
-	};
+	const { fetch } = captureFetch(request => {
+		const body = request.body as WireBody;
+		sent.push({ url: request.url, headers: request.headers, body });
+		// The shared helper carries the caller's signal; headers/body stay in `sent`.
+		return respond(body, sent, { signal: request.signal ?? undefined });
+	});
 	return { sent, fetch };
 }
 
@@ -1501,14 +1503,13 @@ interface RecordedAnthropicRequest {
 /** Stub transport: records every Anthropic request body and answers with `reply(index, body)`. */
 function recordAnthropic(reply: (index: number, body: RecordedAnthropicRequest) => Response) {
 	const requests: RecordedAnthropicRequest[] = [];
-	const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-		// Large bodies leave the Anthropic transport gzip-compressed, so decode before parsing.
-		const gzipped = new Headers(init?.headers).get("content-encoding") === "gzip";
-		const text = gzipped ? new TextDecoder().decode(Bun.gunzipSync(init?.body as Uint8Array)) : String(init?.body);
-		const body = JSON.parse(text) as RecordedAnthropicRequest;
+	// Shared capture decodes gzip/zstd bodies (via requestBodyText) before parsing.
+	const { fetch: sharedFetch } = captureFetch(request => {
+		const body = request.body as RecordedAnthropicRequest;
 		requests.push(body);
 		return reply(requests.length - 1, body);
-	}) as typeof globalThis.fetch;
+	});
+	const fetch = sharedFetch as typeof globalThis.fetch;
 	return { requests, fetch };
 }
 
