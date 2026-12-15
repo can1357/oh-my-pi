@@ -526,7 +526,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it.each([
-		{ discarded: false, outcome: "reads the same document over a fresh worker connection" },
+		{ discarded: false, outcome: "reads the same document through two workers under different names" },
 		{ discarded: true, outcome: "leaves a tab discarded during the first probe unselected" },
 	])(
 		"after a stalled Relay page probe, $outcome",
@@ -559,6 +559,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 					expect(chromeTabId(opened.tab.targetId)).toBe(tabId);
 					expect(await chromeTab(tabId)).toEqual({ active: true });
 					expect((await run(opened.name, "return await tab.title();")).returnValue).toBe("Original document");
+					const alias = await open("stalled-probe-alias", { target: url });
+					expect(alias.tab.targetId).toBe(opened.tab.targetId);
+					expect((await run(alias.name, "return await tab.title();")).returnValue).toBe("Original document");
 				}
 				expect(target.url()).toBe(url);
 				expect((await fixture.browser.pages()).length).toBe(count);

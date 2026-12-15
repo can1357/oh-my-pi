@@ -504,6 +504,7 @@ export interface PickTargetOptions {
 	matcher?: string;
 	/** Relay /json endpoint; enables metadata-first target selection. */
 	relayJson?: string;
+	hasLiveRelayTab?: (targetId: string) => boolean;
 	signal?: AbortSignal;
 }
 
@@ -784,11 +785,13 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 			const pageEntries = entries.filter(e => e.type === "page");
 			relayHasNoEligibleTabs = !pageEntries.some(isAdoptableRelayEntry);
 			const selected = pageEntries.length > 0 ? selectRelayEntry(pageEntries, options) : null;
-			const targets = browser.targets();
 			if (selected) {
+				const explicitlySelected = !!matcher && isAdoptableRelayEntry(selected);
+				// A live worker already has the page, even if the supervisor's Page promise stalled on its first open.
+				if (explicitlySelected && options.hasLiveRelayTab?.(selected.id)) return selected.id;
 				const isSelected = (t: Target) => (t as Target & { _targetId?: string })._targetId === selected.id;
 				const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
-				let target = targets.find(isSelected);
+				let target = browser.targets().find(isSelected);
 				if (!target) {
 					// Puppeteer learns of a tab from the relay's targetCreated event, which can trail /json.
 					try {
@@ -805,7 +808,7 @@ export async function pickElectronTargetId(browser: Browser, options: PickTarget
 						throw error;
 					}
 				}
-				const canActivate = !!matcher && selected.active === "false" && isAdoptableRelayEntry(selected);
+				const canActivate = explicitlySelected && selected.active === "false";
 				const remainingAttachMs = attachDeadline - Date.now();
 				const page = await attachPageWithTimeout(
 					target,

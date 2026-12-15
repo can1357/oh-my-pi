@@ -2666,9 +2666,11 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		page = { kind: "create" };
 	} else {
 		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
+		const relayJson = browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined;
 		const targetId = await pickElectronTargetId(browser.browser, {
 			matcher: opts.target,
-			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
+			relayJson,
+			hasLiveRelayTab: relayJson ? id => liveWorkerOnTarget(browser, id) !== undefined : undefined,
 			signal: opts.signal,
 		});
 		// A `target` naming a page another tab drives shares it on purpose; an app window picked for a name
@@ -2709,18 +2711,23 @@ function adoptEndpoint(endpoint: string, browser: PuppeteerBrowserHandle, target
 	return url.toString();
 }
 
+function liveWorkerOnTarget(browser: PuppeteerBrowserHandle, targetId: string): WorkerTabSession | undefined {
+	for (const tab of tabs.values()) {
+		if (tab.backend === "worker" && tab.browser === browser && tab.state === "alive" && tab.targetId === targetId)
+			return tab;
+	}
+}
+
 /**
  * Two names bound to one page alias: navigating either moves the other. A page picked for a name that named no
  * `target`, which another live tab already drives, fails, naming that tab.
  */
 function assertTargetUnbound(browser: PuppeteerBrowserHandle, targetId: string): void {
-	for (const tab of tabs.values()) {
-		if (tab.backend !== "worker" || tab.browser !== browser || tab.state !== "alive" || tab.targetId !== targetId)
-			continue;
+	const tab = liveWorkerOnTarget(browser, targetId);
+	if (tab)
 		throw new ToolError(
 			`Tab ${JSON.stringify(tab.name)} already drives that page (${targetId}). Reuse that name, pass target to share or pick a page (browser.targets() lists them), or close ${JSON.stringify(tab.name)} first.`,
 		);
-	}
 }
 
 /** The tab most recently used on `browser`, for a new relay tab to open beside. */
