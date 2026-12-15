@@ -17,6 +17,19 @@ describe("htmlToPaste", () => {
 				"<div><span>    let a_b = 1;</span></div><div><br></div><div><span>}</span></div></div>",
 			["fn main() {\n    let a_b = 1;\n\n}"],
 		],
+		[
+			"a Ghostty selection without breaks between colored runs",
+			'<div style="font-family: monospace; white-space: pre;">Done  ' +
+				'<div style="display: inline;color: #abcdef;">UI-01</div> from ' +
+				'<div style="display: inline;font-weight: bold;">develop</div>.\nNext line<br>Last line</div>',
+			["Done  UI-01 from develop.\nNext line\nLast line"],
+		],
+		[
+			"mixed HTML with an inline preformatted run and a real preformatted block",
+			'<p>Before</p><section>See <div style="display: inline !important; white-space: pre">UI-01</div>.</section>' +
+				'<div style="white-space: pre">Next\nLast</div>',
+			["Before\n\nSee UI-01.\n\nNext\nLast"],
+		],
 		["a lone code block as its code, not a fence", "<pre><code>x = [1, 2]\n  y</code></pre>", ["x = [1, 2]\n  y"]],
 		[
 			"a web page's styling as Markdown without escaping its text",

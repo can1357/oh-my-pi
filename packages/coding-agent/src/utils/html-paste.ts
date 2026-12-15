@@ -30,6 +30,7 @@ export type HtmlPasteParts = HtmlPastePart[] & {
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
+const INLINE_DISPLAY_STYLE = /(?:^|;)\s*display\s*:\s*inline\s*(?:!\s*important\s*)?(?:;|$)/i;
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
@@ -148,7 +149,7 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 		skipContent: true,
 		replacement: (_content, node) => {
 			const text = verbatim(node, images);
-			return LINE_ELEMENTS[node.nodeName] ? `\n\n${text.replace(/\n+$/, "")}\n\n` : text;
+			return startsLine(node) ? `\n\n${text.replace(/\n+$/, "")}\n\n` : text;
 		},
 	});
 	// Google Docs wraps a whole copy in `<b style="font-weight:normal">`.
@@ -159,6 +160,11 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 		replacement: content => content,
 	});
 	return turndown.turndown(root);
+}
+
+/** Ghostty wraps color runs within a line in `<div style="display: inline; ...">`. */
+function startsLine(node: TurndownNode): boolean {
+	return LINE_ELEMENTS[node.nodeName] === true && !INLINE_DISPLAY_STYLE.test(node.getAttribute("style") ?? "");
 }
 
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
@@ -175,7 +181,7 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 			out += (child.getAttribute("src") ?? "").startsWith("data:")
 				? image(child, images)
 				: (child.getAttribute("alt") ?? "");
-		} else if (LINE_ELEMENTS[child.nodeName]) {
+		} else if (startsLine(child)) {
 			// A line's closing `<br>` ends it; it adds no line of its own.
 			const line = verbatim(child, images).replace(/\n$/, "");
 			if (out && !out.endsWith("\n")) out += "\n";

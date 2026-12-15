@@ -58,6 +58,7 @@
 
 ### Fixed
 
+- Pasting preformatted HTML no longer adds line breaks at `display: inline` elements, such as colored text copied from Ghostty.
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
