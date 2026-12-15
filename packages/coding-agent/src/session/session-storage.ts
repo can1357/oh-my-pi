@@ -249,7 +249,11 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		update: SessionTitleUpdate,
+		options?: { commitGuard?: () => boolean },
+	): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
 
@@ -905,9 +909,14 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		fpath: string,
+		update: SessionTitleUpdate,
+		options?: { commitGuard?: () => boolean },
+	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
+			if (options?.commitGuard && !options.commitGuard()) return;
 			const fd = fs.openSync(target, "r+");
 			try {
 				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");

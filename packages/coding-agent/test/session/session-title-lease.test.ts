@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { TITLE_CHANGE_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -106,4 +108,61 @@ describe("queued session titles across lease loss", () => {
 		},
 		30_000,
 	);
+
+	it("does not let an in-place title write overwrite a peer journal claimed after the ownership check", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const storage = new PeerTitleStorage();
+		const manager = SessionManager.create(dirs.cwd, undefined, storage);
+		try {
+			await manager.setSessionName("Initial title", "auto", "initial");
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected a session journal");
+			storage.sessionId = manager.getSessionId();
+			storage.daemon = daemon;
+			manager.appendMessage({ role: "user", content: "our turn", timestamp: 1 });
+			await manager.flush();
+			storage.armed = true;
+
+			await manager.setSessionName("Our rename", "user", "rename");
+			expect(await Bun.file(file).text()).toBe(storage.peerBody);
+
+			manager.flushSync();
+			const sibling = manager.getSessionFile();
+			if (!sibling) throw new Error("Expected a continuation journal");
+			expect(sibling).not.toBe(file);
+			expect(parseSessionContent(await Bun.file(sibling).text()).titleSlot?.title).toBe("Our rename");
+			expect(await Bun.file(file).text()).toBe(storage.peerBody);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
 });
+
+class PeerTitleStorage extends FileSessionStorage {
+	armed = false;
+	daemon: IsolatedDaemon | undefined;
+	sessionId = "";
+	peerBody = "";
+
+	override async updateSessionTitle(...args: Parameters<FileSessionStorage["updateSessionTitle"]>) {
+		if (this.armed) {
+			this.armed = false;
+			if (!this.daemon) throw new Error("Missing daemon fixture");
+			const peer = await this.daemon.restart();
+			const granted = await peer.call(SESSION_LEASES_KIND, "claim", {
+				profile: getSessionsDir(),
+				key: `session:${this.sessionId}`,
+				session: { id: this.sessionId, file: args[0] },
+			});
+			if (granted !== true) throw new Error("Peer claim refused");
+			await new FileSessionStorage().updateSessionTitle(args[0], {
+				title: "Peer title",
+				source: "user",
+				updatedAt: new Date().toISOString(),
+			});
+			this.peerBody = await Bun.file(args[0]).text();
+		}
+		return super.updateSessionTitle(...args);
+	}
+}

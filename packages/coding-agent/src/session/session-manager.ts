@@ -3055,9 +3055,20 @@ export class SessionManager {
 						if (lineLanded) this.#recordDurableAppend(line);
 					}
 					if (lineLanded && !this.#continuationReason() && !this.#relocationOwnershipLost()) {
-						await this.#storage.updateSessionTitle(sessionFile, update);
-						if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
-						return;
+						let titleRefused = false;
+						await this.#storage.updateSessionTitle(sessionFile, update, {
+							commitGuard: () => {
+								const allowed =
+									!this.#released &&
+									this.#diskEpoch === epoch &&
+									!this.#continuationReason() &&
+									!this.#relocationOwnershipLost();
+								if (!allowed) titleRefused = true;
+								return allowed;
+							},
+						});
+						if (!titleRefused && !this.#released && this.#diskEpoch === epoch) this.#fileIsCurrent = true;
+						if (!titleRefused) return;
 					}
 					if (this.#relocationOwnershipLost()) {
 						// A move in flight owns the path decision: defer without
