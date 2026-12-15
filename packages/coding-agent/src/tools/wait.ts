@@ -95,6 +95,8 @@ interface IdleSpan {
 	ms: number;
 	topMs: number;
 	kind: "short" | "long" | "fixed";
+	/** Long only because no agent waited on the caller; drops to the short window once one does. */
+	untilWaiter?: boolean;
 }
 
 interface WaitMessaging {
@@ -647,10 +649,24 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		let timer: NodeJS.Timeout | undefined;
 		if (span) {
 			const waitingSince = performance.now();
-			timer = setTimeout(() => {
+			const fire = () => {
 				elapsedMs = performance.now() - waitingSince;
 				timedOut();
-			}, span.ms);
+			};
+			timer = setTimeout(fire, span.ms);
+			if (span.untilWaiter && messaging) {
+				// An agent that starts waiting on the caller during this long first wait
+				// gets the short window back, so the caller can act for it.
+				const shortenForWaiter = () => {
+					if (!span.untilWaiter || !hasWaiters(messaging)) return;
+					span.untilWaiter = false;
+					span.ms = WAIT_SHORT_MS;
+					span.kind = "short";
+					clearTimeout(timer);
+					timer = setTimeout(fire, Math.max(0, WAIT_SHORT_MS - (performance.now() - waitingSince)));
+				};
+				unsubscribers.push(messaging.registry.awaits.onChange(shortenForWaiter));
+			}
 		}
 		const abort = Promise.withResolvers<void>();
 		const onAbort = () => abort.resolve();
@@ -846,7 +862,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * parent wait always takes the ladder, since it also ends once no agent asked
 	 * can still answer. A reply or parent wait starts at the top window unless an
 	 * agent waits on the caller: only then can an early return do anything but
-	 * cost a request, by handing the caller its turn to unblock that agent.
+	 * cost a request, by handing the caller its turn to unblock that agent. An
+	 * agent that starts waiting on the caller later drops it to the short window.
 	 */
 	#idleSpan(
 		replyMessaging: WaitMessaging | undefined,
@@ -864,13 +881,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			job.foregroundWindowSpent = false;
 			tookCredit = true;
 		}
-		const long =
-			Boolean(streak) ||
-			(this.#endTurn && jobs.length > 0) ||
-			tookCredit ||
-			(replyMessaging && !hasWaiters(replyMessaging));
+		const earned = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
+		const untilWaiter = !earned && replyMessaging !== undefined && !hasWaiters(replyMessaging);
+		const long = earned || untilWaiter;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
-		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
+		return {
+			ms: long ? topMs : WAIT_SHORT_MS,
+			topMs,
+			kind: long ? "long" : "short",
+			...(untilWaiter ? { untilWaiter } : {}),
+		};
 	}
 
 	/**
