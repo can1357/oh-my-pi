@@ -388,6 +388,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
+	/** A `bash` call's command, untruncated (redacted as the prompts are), for a host that draws it as shell. */
+	shellCommand?: string;
 	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
 	session?: string;
 	/**
