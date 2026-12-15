@@ -234,6 +234,9 @@ export const CRITICAL_BASH_PATTERNS = [
 	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
 ] as const;
 
+/** The trailing `argv` element that matches any number (including zero) of further arguments. */
+const ARGV_REST = "**";
+
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
 }
@@ -277,26 +280,93 @@ function normalizeBashAllowedEnvList(value: unknown): string[] {
 		.filter(entry => entry.length > 0);
 }
 
+/**
+ * An `argv` rule: one `*` glob per argument, optionally ending in `"**"` (any further arguments).
+ * Empty words, `"**"` anywhere but last, and a lone `"**"` are invalid.
+ */
+function normalizeBashApprovalArgv(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || value.length === 0) return undefined;
+	if (!value.every((word): word is string => typeof word === "string" && word.length > 0)) return undefined;
+	const restAt = value.indexOf(ARGV_REST);
+	if (restAt !== -1 && (restAt !== value.length - 1 || restAt === 0)) return undefined;
+	return [...value];
+}
+
 function getBashApprovalPatternRules(value: unknown): BashApprovalPatternRule[] {
 	if (!Array.isArray(value)) return [];
 	return value
-		.map(item => {
+		.map((item): BashApprovalPatternRule | undefined => {
 			if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
 			const record = item as Record<string, unknown>;
-			if (typeof record.match !== "string") return undefined;
-			const match = normalizeBashApprovalPattern(record.match);
 			const approval = normalizeBashPatternApproval(record.approval);
 			const env = normalizeBashAllowedEnvList(record.env);
-			if (match.length === 0 || !approval) return undefined;
-			return env.length > 0 ? { match, approval, env } : { match, approval };
+			if (!approval) return undefined;
+			let match: string;
+			let argv: string[] | undefined;
+			if (record.argv !== undefined) {
+				// One form per rule: a rule with both would read as two different rules.
+				if (record.match !== undefined) return undefined;
+				argv = normalizeBashApprovalArgv(record.argv);
+				if (!argv) return undefined;
+				match = `argv ${JSON.stringify(argv)}`;
+			} else {
+				if (typeof record.match !== "string") return undefined;
+				match = normalizeBashApprovalPattern(record.match);
+				if (match.length === 0) return undefined;
+			}
+			return { match, approval, ...(argv && { argv }), ...(env.length > 0 && { env }) };
 		})
 		.filter((rule): rule is BashApprovalPatternRule => !!rule);
 }
 
-function commandMatchesBashApprovalPattern(command: string, pattern: string): boolean {
+type BashRuleMatcher = Pick<BashApprovalPatternRule, "match" | "argv">;
+
+/**
+ * Matches a command's words against an `argv` rule: each element is a `*` glob over exactly one word
+ * (a `*` never spans a word boundary), and a trailing `"**"` admits any further words.
+ */
+function argvPatternMatches(pattern: readonly string[], words: readonly string[]): boolean {
+	const fixed = pattern[pattern.length - 1] === ARGV_REST ? pattern.length - 1 : pattern.length;
+	if (fixed === pattern.length ? words.length !== fixed : words.length < fixed) return false;
+	for (let i = 0; i < fixed; i++) {
+		if (!bashApprovalPatternMatches(pattern[i]!, words[i]!)) return false;
+	}
+	return true;
+}
+
+/** Words of `text` (quotes and escapes removed) when it is a single command; `undefined` otherwise. */
+function singleCommandWords(text: string): string[] | undefined {
+	const segments = tokenizeShellSegments(text);
+	return segments.length === 1 ? segments[0] : undefined;
+}
+
+function commandMatchesBashApprovalPattern(command: string, rule: BashRuleMatcher): boolean {
+	if (rule.argv) {
+		const words = singleCommandWords(command);
+		return words !== undefined && argvPatternMatches(rule.argv, words);
+	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	return bashApprovalPatternMatches(pattern, normalizedCommand);
+	return bashApprovalPatternMatches(rule.match, normalizedCommand);
+}
+
+/**
+ * `deny`/`prompt` matching of one command: as {@link commandMatchesBashApprovalPattern}, and an `argv`
+ * rule also matches the words after any leading `NAME=value` assignments, so a prefix cannot dodge it.
+ */
+function commandRestrictionMatches(command: string, rule: BashRuleMatcher): boolean {
+	if (commandMatchesBashApprovalPattern(command, rule)) return true;
+	if (!rule.argv) return false;
+	const words = singleCommandWords(command);
+	if (!words) return false;
+	let first = 0;
+	while (first < words.length && isShellEnvironmentAssignment(words[first]!)) first++;
+	return first > 0 && first < words.length && argvPatternMatches(rule.argv, words.slice(first));
+}
+
+/** Whether the rule itself starts with a `NAME=value` word (it then matches assignments literally). */
+function ruleStartsWithAssignment(rule: BashRuleMatcher): boolean {
+	return isShellEnvironmentAssignment(rule.argv ? rule.argv[0]! : rule.match);
 }
 
 // Names match exactly: a wildcard such as `CARGO_*` would also admit
@@ -329,13 +399,19 @@ function fallbackBashRestrictionSegments(command: string): string[] {
 // command or any single segment of a compound command.
 function commandSegmentMatchesBashApprovalPattern(
 	command: string,
-	pattern: string,
+	rule: BashRuleMatcher,
 	restrictionSegments: readonly string[],
 ): boolean {
+	if (rule.argv) {
+		return (
+			commandRestrictionMatches(command, rule) ||
+			restrictionSegments.some(segment => commandRestrictionMatches(segment, rule))
+		);
+	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
+	if (bashApprovalPatternMatches(rule.match, normalizedCommand)) return true;
+	return restrictionSegments.some(segment => bashApprovalPatternMatches(rule.match, segment));
 }
 
 function isSimpleAllowEligible(
@@ -372,28 +448,22 @@ function simpleCommandAllowsRule(
 		const trimmedCommand = command.trimStart();
 		const hasLeadingEnv =
 			withoutLeadingEnvironmentAssignments(trimmedCommand) !== null || isShellEnvironmentAssignment(trimmedCommand);
-		if (
-			(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match)
-		) {
+		if ((!hasLeadingEnv || ruleStartsWithAssignment(rule)) && commandMatchesBashApprovalPattern(command, rule)) {
 			return true;
 		}
 		if (!hasLeadingEnv) return false;
 		const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 		const stripped = stripAllowedLeadingEnvAssignments(trimmedCommand, effectiveEnv);
-		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule.match);
+		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule);
 	}
 	const hasLeadingEnv = simple.assignNames.length > 0;
-	if (
-		(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-		commandMatchesBashApprovalPattern(simple.text, rule.match)
-	) {
+	if ((!hasLeadingEnv || ruleStartsWithAssignment(rule)) && commandMatchesBashApprovalPattern(simple.text, rule)) {
 		return true;
 	}
 	if (!hasLeadingEnv) return false;
 	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
-	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
+	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule);
 }
 
 function findNonCompoundBashRestrictionRule(
@@ -405,17 +475,15 @@ function findNonCompoundBashRestrictionRule(
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
-			commandMatchesBashApprovalPattern(command, rule.match) &&
-			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
+			commandRestrictionMatches(command, rule) &&
+			!segments.some(segment => commandRestrictionMatches(segment, rule))
 		) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
 		}
 	}
 	for (const segment of segments) {
-		const segmentRule = rules.find(
-			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule.match),
-		);
+		const segmentRule = rules.find(rule => rule.approval !== "allow" && commandRestrictionMatches(segment, rule));
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
 	}
@@ -432,7 +500,7 @@ function matchAllowOrRestrictionRule(
 	return rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
+			: commandSegmentMatchesBashApprovalPattern(command, rule, restrictionSegments),
 	);
 }
 
@@ -504,9 +572,9 @@ function resolveBashPatternDecision(
 		for (const rule of patternRules) {
 			if (
 				rule.approval !== "allow" &&
-				commandMatchesBashApprovalPattern(command, rule.match) &&
+				commandRestrictionMatches(command, rule) &&
 				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments),
+					commandSegmentMatchesBashApprovalPattern(clause.text, rule, clause.restrictionSegments),
 				)
 			) {
 				if (rule.approval === "deny") return { kind: "deny", rule };
@@ -1058,9 +1126,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			for (const rule of rules) {
 				if (
 					rule.approval !== "allow" &&
-					commandMatchesBashApprovalPattern(command, rule.match) &&
+					commandRestrictionMatches(command, rule) &&
 					!clauses.some((clause, idx) =>
-						commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clauseRestrictions[idx]!),
+						commandSegmentMatchesBashApprovalPattern(clause.text, rule, clauseRestrictions[idx]!),
 					)
 				) {
 					return null;

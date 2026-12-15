@@ -17,8 +17,11 @@ export type BashPatternApproval = "allow" | "deny" | "prompt";
 
 /** One bash approval pattern rule (`bash.patterns`). */
 export interface BashApprovalPatternRule {
+	/** The `*` glob over the whole command; for an `argv` rule, a display label (`argv [...]`). */
 	match: string;
 	approval: BashPatternApproval;
+	/** Match per argument instead of over the command text: one `*` glob per word, optional trailing `"**"`. */
+	argv?: string[];
 	/** Leading env assignment names this `allow` rule strips before matching. */
 	env?: string[];
 }
@@ -165,7 +168,7 @@ export const cfgBashPatterns = register({
 		group: "Bash",
 		label: "Bash Approval Patterns",
 		description:
-			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
+			"Ordered bash command approval rules. Each item has an approval field and either match (a '*' glob over the command) or argv (one '*' glob per argument, optional trailing '**').",
 	},
 });
 

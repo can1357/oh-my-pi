@@ -884,6 +884,96 @@ describe("bash compound (&&) approval", () => {
 	});
 });
 
+describe("bash.patterns argv rules", () => {
+	type ArgvRule = { argv?: unknown; approval: Policy; env?: string[]; match?: string };
+	const argvRules = (...rules: ArgvRule[]): Overrides => ({ "bash.patterns": rules });
+	const label = (argv: string[]) => `argv ${JSON.stringify(argv)}`;
+
+	it("matches one argument per element, so a `*` never spans words", () => {
+		const rules = argvRules({ argv: ["rm", "-f", "/tmp/*"], approval: "allow" });
+		expect(bashApproval("rm -f /tmp/scratch", rules)).toEqual(ALLOW);
+		expect(bashApproval("rm -f /tmp/scratch /etc/passwd", rules)).toBe("exec");
+		expect(bashApproval("rm -f", rules)).toBe("exec");
+		// The same intent as a text glob lets `*` run across the extra argument.
+		expect(bashApproval("rm -f /tmp/scratch /etc/passwd", patterns(["rm -f /tmp/*", "allow"]))).toEqual(ALLOW);
+	});
+
+	it("compares unquoted words, so quoting does not change the match", () => {
+		const rules = argvRules({ argv: ["git", "log", "--oneline"], approval: "allow" });
+		for (const command of [
+			"git log --oneline",
+			"git log '--oneline'",
+			'git "log" --oneline',
+			"git  log   --oneline",
+		]) {
+			expect(bashApproval(command, rules)).toEqual(ALLOW);
+		}
+		expect(bashApproval("git log '--oneline'", patterns(["git log --oneline", "allow"]))).toBe("exec");
+	});
+
+	it("takes any further arguments only with a trailing `**`", () => {
+		const rules = argvRules({ argv: ["gh", "pr", "view", "**"], approval: "allow" });
+		expect(bashApproval("gh pr view", rules)).toEqual(ALLOW);
+		expect(bashApproval("gh pr view 12 --json title,body", rules)).toEqual(ALLOW);
+		expect(bashApproval("gh pr merge 12", rules)).toBe("exec");
+		const one = argvRules({ argv: ["git", "*"], approval: "allow" });
+		expect(bashApproval("git status", one)).toEqual(ALLOW);
+		expect(bashApproval("git push origin main", one)).toBe("exec");
+	});
+
+	it("counts redirections as words, so an exact rule does not vouch for one", () => {
+		const rules = argvRules({ argv: ["git", "log"], approval: "allow" });
+		expect(bashApproval("git log", rules)).toEqual(ALLOW);
+		expect(bashApproval("git log > out.txt", rules)).not.toEqual(ALLOW);
+	});
+
+	it("applies deny and prompt rules to every command of a compound line, assignments or not", () => {
+		const deny = ["rm", "-rf", "**"];
+		const rules = argvRules({ argv: deny, approval: "deny" }, { match: "echo *", approval: "allow" });
+		expect(bashApproval("rm -rf build", rules)).toEqual(denied(label(deny)));
+		expect(bashApproval("echo hi; rm -rf build", rules)).toEqual(denied(label(deny)));
+		expect(bashApproval("FOO=1 rm -rf build", rules)).toEqual(denied(label(deny)));
+		expect(bashApproval("ls | rm -rf build", rules)).toEqual(denied(label(deny)));
+		const push = ["git", "push", "**"];
+		const chain = {
+			"bash.allowCompoundCommands": true,
+			"bash.patterns": [
+				{ argv: push, approval: "prompt" },
+				{ match: "git *", approval: "allow" },
+			],
+		};
+		expect(bashApproval("git status && git diff", chain)).toEqual(ALLOW);
+		expect(bashApproval("git status && git push origin main", chain)).toEqual(prompted(label(push)));
+	});
+
+	it("allows per && clause with allowCompoundCommands", () => {
+		const chain = {
+			"bash.allowCompoundCommands": true,
+			"bash.patterns": [
+				{ argv: ["git", "status"], approval: "allow" },
+				{ argv: ["git", "diff", "**"], approval: "allow" },
+			],
+		};
+		expect(bashApproval("git status && git diff --stat", chain)).toEqual(ALLOW);
+		expect(bashApproval("git status && rm -rf build", chain)).toBe("exec");
+	});
+
+	it("strips only the leading assignments its env list allows", () => {
+		const rules = argvRules({ argv: ["make", "test"], approval: "allow", env: ["CI"] });
+		expect(bashApproval("make test", rules)).toEqual(ALLOW);
+		expect(bashApproval("CI=1 make test", rules)).toEqual(ALLOW);
+		expect(bashApproval("PATH=/tmp make test", rules)).toBe("exec");
+	});
+
+	it("ignores malformed argv rules", () => {
+		for (const argv of [[], ["**"], ["git", "**", "push"], ["git", ""], ["git", 1], "git status"]) {
+			expect(bashApproval("git status", argvRules({ argv, approval: "allow" }))).toBe("exec");
+		}
+		const both = argvRules({ argv: ["git", "status"], match: "git status", approval: "allow" });
+		expect(bashApproval("git status", both)).toBe("exec");
+	});
+});
+
 describe("compound bash approval prompts", () => {
 	const bash = createBashTool(compound(["git status*", "allow"], ["git diff*", "allow"], ["go get*", "prompt"]));
 	const segments = (...rows: string[]) => ["Allow tool: bash", "Command:", ...rows];

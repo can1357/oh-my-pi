@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `bash.patterns` rules can match by `argv`: one `*` glob per argument after quote removal, with an optional trailing `"**"` for any further arguments, so a rule like `{ argv: ["rm", "-f", "/tmp/*"], approval: allow }` cannot be widened by extra arguments the way a `match` glob can
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

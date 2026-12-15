@@ -41,6 +41,8 @@ The bash tool has the `exec` approval tier. `bash.patterns` rules can explicitly
 
 For `allow` rules, leading `NAME=value` assignments are stripped only when `NAME` exactly matches an entry in `bash.allowedEnvVars` or the rule's `env` list; `deny` and `prompt` rules check tokenized segments both with and without leading assignments.
 
+A rule may match by `argv` instead of `match` (see [settings](./settings.md)): each element is a `*` glob over exactly one word of the command, after quote removal, and a trailing `"**"` accepts any further words. `argv` rules follow the same allow, deny, and prompt semantics as `match` rules, including per-segment restrictions and per-clause `allow` under `bash.allowCompoundCommands`.
+
 Restrictions are combined conservatively across the chain (and across tokenized segments of non-eligible compound commands): any explicit segment or whole-chain `deny` wins, otherwise any explicit `prompt` wins. A `deny` or `prompt` pattern matching the full chain but no individual segment remains a whole-chain restriction, while later broad restrictions do not override an earlier match for a segment. Operator `deny` rules from `Settings.grantAuthority()` also take precedence over project-layer `bash.patterns`. These restrictions resolve before the existing raw and canonical critical-command checks.
 
 Whole-chain restrictions are scanned with deny precedence, even when a matching prompt appears earlier. The centralized positive shell classifier permits compound recognition only for known POSIX-quoting shells (`sh`, `bash`, `dash`, `ash`, `ksh`, and `zsh`, including `.exe` names). Cmd, PowerShell, fish, and unknown shells retain legacy approval behavior; merely accepting `-c` for execution does not establish compatible quoting.
