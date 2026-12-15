@@ -1625,13 +1625,15 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 
 	it("keeps the keyword path for an openai-completions judge with forced tool choice: the first request carries no tools and no tool choice", async () => {
 		const requests: Array<{ tools?: unknown; tool_choice?: unknown }> = [];
-		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			requests.push(JSON.parse(String(init?.body)));
+		// Shared capture decodes gzip/zstd bodies (via requestBodyText) before parsing.
+		const { fetch: sharedFetch } = captureFetch(request => {
+			requests.push(request.body as { tools?: unknown; tool_choice?: unknown });
 			const chunk = { object: "chat.completion.chunk", created: 0, model: "gpt-4o-mini", id: "chatcmpl-judgment" };
 			const choices = [{ index: 0, delta: { content: "high" }, finish_reason: "stop" }];
 			const stream = `data: ${JSON.stringify({ ...chunk, choices })}\n\ndata: [DONE]\n\n`;
 			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-		}) as typeof globalThis.fetch;
+		});
+		const fetch = sharedFetch as typeof globalThis.fetch;
 		const chat = model("gpt-4o-mini", "openai-completions", "openai", "https://api.openai.com/v1", {
 			compat: { supportsForcedToolChoice: true },
 		});
