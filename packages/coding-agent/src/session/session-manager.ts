@@ -3422,12 +3422,6 @@ export class SessionManager {
 		return markerPath !== null && this.#storage.existsSync(markerPath);
 	}
 
-	async #writeDraftOnlySessionMarker(): Promise<void> {
-		const markerPath = this.#draftOnlySessionMarkerPath();
-		if (!markerPath) return;
-		await this.#storage.writeText(markerPath, "");
-	}
-
 	async #clearDraftOnlySessionMarker(): Promise<void> {
 		const markerPath = this.#draftOnlySessionMarkerPath();
 		if (!markerPath) return;
@@ -5092,9 +5086,10 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
 
+		const artifacts = this.#artifactManagerForSession();
 		if (text.length === 0) {
-			await this.#drainArtifactCopies();
-			const draftPath = this.#draftPath();
+			await artifacts.waitForReady?.();
+			const draftPath = artifacts.sessionDir && path.join(artifacts.sessionDir, "draft.txt");
 			if (!draftPath) return;
 			try {
 				await this.#storage.unlink(draftPath);
@@ -5111,20 +5106,21 @@ export class SessionManager {
 			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
 		await this.ensureOnDisk();
-		await this.#drainArtifactCopies();
-		const draftPath = this.#draftPath();
-		if (!draftPath) return;
+		await artifacts.waitForReady?.();
+		const root = artifacts.sessionDir;
+		if (!root) return;
 		if (draftWillMaterializeMetadataOnlyFile) {
-			await this.#writeDraftOnlySessionMarker();
-			this.#draftOnlySessionCleanupArmed = true;
+			await this.#storage.writeText(path.join(root, DRAFT_ONLY_SESSION_MARKER), "");
+			if (root === this.getArtifactsDir()) this.#draftOnlySessionCleanupArmed = true;
 		}
-		await this.#storage.writeText(draftPath, text);
+		await this.#storage.writeText(path.join(root, "draft.txt"), text);
 	}
 
 	async consumeDraft(): Promise<string | null> {
 		using _writer = this.#moveWriter.enter();
-		await this.#drainArtifactCopies();
-		const draftPath = this.#draftPath();
+		const artifacts = this.#artifactManagerForSession();
+		await artifacts.waitForReady?.();
+		const draftPath = artifacts.sessionDir && path.join(artifacts.sessionDir, "draft.txt");
 		if (!draftPath) return null;
 
 		let draft: string;
@@ -5140,7 +5136,11 @@ export class SessionManager {
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
-		if (this.#entries.every(isDraftOnlyMetadataEntry) && this.#hasDraftOnlySessionMarker())
+		if (
+			draftPath === this.#draftPath() &&
+			this.#entries.every(isDraftOnlyMetadataEntry) &&
+			this.#hasDraftOnlySessionMarker()
+		)
 			this.#draftOnlySessionCleanupArmed = true;
 
 		return draft;

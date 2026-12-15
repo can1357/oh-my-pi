@@ -570,6 +570,49 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
+	it.each(["consume", "clear", "save"])(
+		"keeps a pending draft %s bound to the continuation across setSessionFile",
+		async action => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-draft-switch-");
+			const id = Bun.randomUUIDv7();
+			const other = await writeJsonl(dir.join("other.jsonl"), [
+				{
+					type: "session",
+					version: CURRENT_SESSION_VERSION,
+					id,
+					timestamp: "2026-10-15T00:00:00Z",
+					cwd: dir.path(),
+				},
+			]);
+			await Bun.write(dir.join("source", "draft.txt"), "inherited draft");
+			await Bun.write(dir.join("other", "draft.txt"), "unrelated draft");
+			await withBlockedContinuation(dir, async (manager, root, release) => {
+				const pending =
+					action === "consume" ? manager.consumeDraft() : manager.saveDraft(action === "clear" ? "" : "new draft");
+				await expectPending<string | null | void>(pending);
+				const switching = manager.setSessionFile(other);
+				let result: string | null | void;
+				try {
+					await withTimeout(switching, 2_000, new Error("Session switch blocked on draft copy"));
+					expect(manager.getSessionId()).toBe(id);
+				} finally {
+					release();
+					[result] = await Promise.all([pending, switching]);
+				}
+				await manager.flush();
+
+				expect(await Bun.file(dir.join("other", "draft.txt")).text()).toBe("unrelated draft");
+				expect(await Bun.file(dir.join("source", "draft.txt")).text()).toBe("inherited draft");
+				const draft = Bun.file(path.join(root, "draft.txt"));
+				if (action === "consume") expect(result).toBe("inherited draft");
+				if (action === "save") expect(await draft.text()).toBe("new draft");
+				else expect(await draft.exists()).toBe(false);
+			});
+		},
+		30_000,
+	);
+
 	it("consumeDraft waits for the inherited draft and removes it after one read", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-artifacts-draft-");
