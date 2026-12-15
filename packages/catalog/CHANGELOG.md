@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
 - LiteLLM discovery now lists speech, transcription, embedding, image, rerank, and video models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 
 ## [19.6.1] - 2026-12-14
