@@ -223,7 +223,7 @@ describe("bash shortcut command", () => {
 		expect(rows()).toContain("[Image: [image/png] 1x1]");
 	});
 
-	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () => {
+	it("routes composer keystrokes to a running PTY command only while it waits for input (#17210)", async () => {
 		const { ctx, executeBash, run } = createCwdContext("/tmp");
 		let interceptors: ((event: InputEvent) => boolean)[] = [];
 		let globalExpansions = 0;
@@ -251,11 +251,15 @@ describe("bash shortcut command", () => {
 		const written: string[] = [];
 		const pressed: Record<string, boolean> = {};
 		let onStdin: BashPtyOptions["onStdin"];
+		let onInputWaitChange: BashPtyOptions["onInputWaitChange"];
 		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
 			onStdin = options?.pty?.onStdin;
+			onInputWaitChange = options?.pty?.onInputWaitChange;
 			onStdin?.(data => written.push(data));
-			expect(passthrough).toBe(true);
+			expect(passthrough).toBe(false);
 			// The command is blocked on `read` while the user types in the composer.
+			onInputWaitChange?.(true);
+			expect(passthrough).toBe(true);
 			pressed.answer = press({ type: "key", key: key("y", "y", "y") });
 			pressed.nanoWrite = press({ type: "key", key: ctrlO });
 			pressed.paste = press({ type: "paste", paste: { text: "a\nβ\tc" } });
@@ -269,13 +273,22 @@ describe("bash shortcut command", () => {
 			pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
 			pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
 			focused = field;
+			// The program stops waiting: the composer takes keys again.
+			onInputWaitChange?.(false);
+			expect(passthrough).toBe(false);
+			expect(interceptors).toHaveLength(0);
+			pressed.released = press({ type: "key", key: ctrlO });
+			// A later wait reclaims the keyboard for the prompt.
+			onInputWaitChange?.(true);
+			expect(passthrough).toBe(true);
+			pressed.reacquired = press({ type: "key", key: key("y", "y", "y") });
 			return bashResult(undefined, { output: "ANSWER=y" });
 		});
 
 		await run("read -k 1 answer");
 		expect(passthrough).toBe(false);
-		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
-		expect(globalExpansions).toBe(0);
+		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r", "y"]);
+		expect(globalExpansions).toBe(1);
 		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
 		expect(pressed).toEqual({
 			answer: true,
@@ -286,10 +299,12 @@ describe("bash shortcut command", () => {
 			mouse: false,
 			dialog: false,
 			dialogPaste: false,
+			released: false,
+			reacquired: true,
 		});
 		// After exit the global Ctrl+O shortcut works again.
 		expect(press({ type: "key", key: ctrlO })).toBe(false);
-		expect(globalExpansions).toBe(1);
+		expect(globalExpansions).toBe(2);
 		expect(interceptors).toHaveLength(0);
 		// A native start notification queued behind completion must not reclaim the composer.
 		onStdin?.(data => written.push(data));

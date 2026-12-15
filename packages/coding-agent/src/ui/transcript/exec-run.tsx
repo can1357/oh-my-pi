@@ -193,6 +193,11 @@ export class ExecRun {
 		return ptyKeyBytes(key, this.#replay?.applicationCursorKeys() ?? false);
 	}
 
+	/** Whether the PTY cursor sits after text, where a line prompt leaves it. */
+	cursorAfterText(): boolean {
+		return this.#replay?.cursorAfterText() ?? false;
+	}
+
 	/** The run ended: exit code (none when cancelled), final output and notes. */
 	setComplete(exitCode: number | undefined, cancelled: boolean, completion?: ExecCompletion): void {
 		this.#exitCode.set(exitCode);
