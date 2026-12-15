@@ -11,7 +11,7 @@
 ### Changed
 
 - The ASCII symbol set draws the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
-- Inline dock updates use less CPU in long sessions with settled transcript history ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Inline dock updates use less CPU in long sessions with settled transcript history ([#23011](https://github.com/can1357/oh-my-pi/pull/23011) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
