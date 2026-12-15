@@ -834,6 +834,39 @@ describe("planInlineSwaps", () => {
 		expect(overCap.toolResults.map(swap => swap.id)).toEqual(["a"]);
 	});
 
+	it("retracts in quarter-cap steps so images arriving within a step retract nothing further", () => {
+		// Cap 20 → step 5; twenty 1-frame swaps fill it exactly.
+		const input = {
+			options: toolOnly,
+			shape,
+			imageLimit: 20,
+			existingImages: 0,
+			toolResults: Array.from({ length: 20 }, (_, index) => ({
+				id: `t${index}`,
+				textTokens: 5000,
+				frames: 1,
+				imagesThrough: 0,
+			})),
+			systemPrompt: undefined,
+			hasUserMessage: true,
+			imageReadResults: false,
+		};
+		const retractedFor = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).retracted.toolResults.map(swap => swap.id);
+		const kept = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).toolResults.map(swap => swap.id);
+
+		expect(retractedFor(0)).toEqual([]);
+		const firstStep = ["t19", "t18", "t17", "t16", "t15"];
+		// One image over retracts a whole step; the next four fit in the room it left.
+		for (const existing of [1, 2, 3, 4, 5]) {
+			expect(retractedFor(existing)).toEqual(firstStep);
+			expect(kept(existing)).toEqual(input.toolResults.slice(0, 15).map(swap => swap.id));
+		}
+		// The sixth crosses into the next step: exactly one more step comes back.
+		expect(retractedFor(6)).toEqual([...firstStep, "t14", "t13", "t12", "t11", "t10"]);
+	});
+
 	it("gates the system prompt on frame cap, savings margin, and a carrier user message", () => {
 		const base = {
 			options: promptOnly,

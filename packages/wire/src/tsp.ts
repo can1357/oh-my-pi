@@ -563,6 +563,8 @@ export interface TspDiffProps {
 	mode?: "unified" | "split" | "auto";
 	/** Long lines wrap inside their rows (absent: `true`); `false` keeps a line per row, scrolled sideways together. */
 	wrap?: boolean;
+	/** The diff is still arriving: `auto` stays unified until it is complete, so a late long line never flips it. */
+	stream?: boolean;
 }
 export interface TspAnsiProps {
 	/** Raw terminal output (SGR, OSC 8, `\r`, `\b` allowed). */

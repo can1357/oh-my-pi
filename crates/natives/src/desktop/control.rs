@@ -215,6 +215,42 @@ pub(crate) struct OperationToken {
 }
 
 impl OperationToken {
+	pub(crate) fn task_granted(&self) -> bool {
+		self.source.control_active() && self.check().is_ok()
+	}
+
+	/// Pin the same granted lease through cleanup and detect revocation or
+	/// replacement.
+	pub(crate) fn retain_task_control(
+		&self,
+	) -> CoreResult<impl Fn() -> bool + Send + 'static + use<>> {
+		let state = self.source.0.state.lock();
+		self.check()?;
+		let lease = state.clone().ok_or_else(|| {
+			DesktopError::permission_denied("window gesture requires host-approved task control")
+		})?;
+		let source = self.source.clone();
+		Ok(move || {
+			source
+				.0
+				.state
+				.lock()
+				.as_ref()
+				.is_some_and(|active| Arc::ptr_eq(active, &lease))
+		})
+	}
+
+	/// Monitor the original generation and run deadline after delivering a
+	/// short-lived resource handle.
+	pub(crate) fn for_resource(&self) -> Self {
+		Self {
+			source:     self.source.clone(),
+			generation: self.generation,
+			reply_by:   None,
+			dispatch:   None,
+		}
+	}
+
 	/// When this operation must have answered: the run's end or the caller's
 	/// reply timeout, whichever comes first.
 	pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -399,7 +435,6 @@ pub(crate) fn check() -> CoreResult<()> {
 }
 
 /// Crosses the boundary after which reply expiry cannot suppress a mutation.
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn dispatching() -> CoreResult<()> {
 	CURRENT.with_borrow(|token| {
 		let Some(dispatch) = token.as_ref().and_then(|token| token.dispatch.as_ref()) else {

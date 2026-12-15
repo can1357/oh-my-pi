@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
+- A presented canvas shows as a click-through layer above its window, until dismissed or for up to 10 minutes; edits made while it is shown animate in live.
+- Desktop sessions show a separate animated agent cursor for pointer actions that never moves the user's pointer and is left out of captures (macOS, Windows, X11 with a compositor); `DesktopSessionOptions.agentCursor` turns it off and `DesktopFeatureCapabilities.agentCursor` reports availability.
+- On macOS, AX tree lines show where links, web areas and file rows lead (`url="…"`, inline `data:` URLs omitted), and `axSnapshotDelta` rows carry `url`, so a page navigation appears as a changed web area.
+- Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
+- System-output recordings on macOS and Windows keep real time: stretches where nothing played are recorded as silence, and a recording with no sound returns a silent WAV.
+
+### Fixed
+
+- `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
+- Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

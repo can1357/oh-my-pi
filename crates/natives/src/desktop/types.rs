@@ -45,6 +45,21 @@ pub struct DesktopWindow {
 
 #[napi(object)]
 pub struct DesktopCapture {
+	/// Opaque session-local ID of a usable, target-bound full observation. Zooms
+	/// inherit the full frame's ID.
+	pub observation_id:    Option<String>,
+	/// Process-relative monotonic milliseconds at native acquisition, not
+	/// encoding or delivery.
+	pub acquired_ms:       f64,
+	/// `buffer` for a native sample timestamp; `read` for completion of a
+	/// synchronous acquisition.
+	pub timestamp_kind:    String,
+	/// Verified post-acquisition window descriptor; never copied from a
+	/// caller-supplied identity.
+	pub observation_owner: Option<super::DesktopObservationOwner>,
+	/// Whether a window capture isolated its source rather than cropping a
+	/// shared display.
+	pub window_isolated:   Option<bool>,
 	pub data:              Uint8Array,
 	pub width:             u32,
 	pub height:            u32,
@@ -175,6 +190,9 @@ pub struct DesktopSessionOptions {
 	/// The registry id of the agent this session acts for, named to other
 	/// sessions that wait for its input/focus control.
 	pub agent_id:        Option<String>,
+	/// Show the animated agent cursor where this session's pointer input
+	/// lands (default true; `false` turns it off).
+	pub agent_cursor:    Option<bool>,
 }
 
 #[napi(object)]

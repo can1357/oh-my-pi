@@ -445,6 +445,29 @@ describe("Gemini Interactions stream", () => {
 		expect(failedTurn.stopReason).toBe("error");
 		expect(failedTurn.errorMessage).toContain("failed");
 	});
+
+	it("retries a failed interaction whose errors report a malformed tool call", async () => {
+		const failed = SUMMARY_TURN.replace(
+			'"status":"completed"',
+			`"status":"failed","errors":${JSON.stringify([
+				{
+					message:
+						"Model generated invalid JSON syntax and the output could not be parsed. Please retry the request.",
+					code: "malformed_tool_call",
+				},
+			])}`,
+		);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, {
+			apiKey: "k",
+			fetch: scripted([() => sse(failed)]).fetch,
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Model generated invalid JSON syntax");
+		expect(AIError.is(message.errorId, AIError.Flag.MalformedFunctionCall)).toBe(true);
+		expect(AIError.retriable(message.errorId)).toBe(true);
+	});
 });
 
 describe("Gemini Interactions errors", () => {

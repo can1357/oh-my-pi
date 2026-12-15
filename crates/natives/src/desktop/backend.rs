@@ -131,6 +131,8 @@ pub enum PointerEvent {
 		keys:     Vec<KeyName>,
 		duration: Duration,
 	},
+	/// `dx`/`dy` are pixels on every platform (positive: right/down); backends
+	/// that scroll by wheel notch convert them with [`wheel_notches`].
 	Scroll {
 		x:  f64,
 		y:  f64,
@@ -138,6 +140,32 @@ pub enum PointerEvent {
 		dy: f64,
 	},
 }
+
+/// Pixels a wheel notch stands for where input scrolls by notch.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) const PIXELS_PER_WHEEL_NOTCH: f64 = 100.0;
+
+/// Signed wheel notches for a scroll of `delta` pixels on backends that scroll
+/// by notch (Windows, X11): one per [`PIXELS_PER_WHEEL_NOTCH`], rounded to
+/// the nearest, and at least one for any nonzero delta so a small scroll
+/// still moves. Saturates at `i32::MAX` notches.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn wheel_notches(delta: f64) -> i32 {
+	if delta.abs() < f64::EPSILON {
+		0
+	} else {
+		let magnitude = ((delta.abs() + PIXELS_PER_WHEEL_NOTCH / 2.0) / PIXELS_PER_WHEEL_NOTCH)
+			.floor()
+			.max(1.0);
+		delta.signum() as i32 * magnitude.min(f64::from(i32::MAX)) as i32
+	}
+}
+
+/// Most wheel notches one Linux scroll sends per axis (27,300 px), the
+/// Windows background wheel's limit, so an oversized delta is refused instead
+/// of turning the wheel for minutes.
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_WHEEL_NOTCHES: u32 = 273;
 
 /// A held prevent-idle-display-sleep assertion; dropping it releases it.
 pub type DisplayAwakeHold = Box<dyn Send>;
@@ -251,13 +279,104 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	// window; only the live element can establish ownership.
 	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
 	let target = Target::Window(ax.window_id(element, &windows)?);
-	Ok((target, click.at(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0)))
+	let event = click.at(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+	super::cursor::announce_element_click(&event);
+	Ok((target, event))
 }
 
 pub trait Backend: Send {
+	/// True only when the explicit scoped path can capture a window without
+	/// unrelated pixels.
+	fn window_capture_isolated(&self) -> bool {
+		false
+	}
+	/// Ordinary screenshot paths need not offer the stronger private-window
+	/// guarantee.
+	fn legacy_window_isolated(&self) -> bool {
+		false
+	}
+	/// Can a specifically selected display be sampled repeatedly without
+	/// widening/reopening its source?
+	fn display_feed_supported(&self) -> bool {
+		true
+	}
+	/// Refuse a protected or changed interactive OS session before and after a
+	/// scoped read.
+	fn validate_scoped_session(&mut self) -> CoreResult<()> {
+		Ok(())
+	}
+	fn validate_observation_layout(&mut self, frame: &FrameGeometry) -> CoreResult<()> {
+		self.validate_frame_layout(frame)
+	}
+	fn validate_isolated_window(
+		&mut self,
+		_window: &DesktopWindow,
+		_frame: &FrameGeometry,
+	) -> CoreResult<()> {
+		Ok(())
+	}
+	/// Sample one specifically authorized source; a failed window capture must
+	/// never fall back to the desktop.
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		caps: &CaptureCaps,
+		base: Option<&FrameGeometry>,
+		_owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, super::observation::Acquisition)> {
+		if matches!(target, Target::Window(_)) && !self.legacy_window_isolated() {
+			return Err(DesktopError::unsupported("this backend has no isolated window image source"));
+		}
+		check()?;
+		let selector = base
+			.and_then(FrameGeometry::capture_selector)
+			.or_else(|| target.display_selector());
+		let (pixels, geometry) = self.capture(target, caps, selector.as_ref())?;
+		let acquired = geometry
+			.source_acquired
+			.unwrap_or_else(super::observation::Acquisition::now);
+		check()?;
+		Ok((pixels, geometry, acquired))
+	}
+	fn gesture_route(
+		&mut self,
+		_window: &DesktopWindow,
+	) -> CoreResult<Box<dyn super::gesture::Route>> {
+		Err(DesktopError::unsupported("no strict window gesture route on this desktop"))
+	}
+	#[cfg(target_os = "linux")]
+	fn viewer_owner_pid(&mut self, _id: &str) -> CoreResult<u32> {
+		Err(DesktopError::unsupported("no server-attested viewer owner"))
+	}
 	fn capabilities(&mut self) -> DesktopCapabilities;
 	fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>>;
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>>;
+	/// Logical bounds and owner of one exact visible window. This route
+	/// neither acquires pixels nor asks for screen recording permission.
+	fn canvas_window(&mut self, id: &str) -> CoreResult<DesktopWindow> {
+		self
+			.windows()?
+			.into_iter()
+			.find(|w| w.id == id)
+			.ok_or_else(|| {
+				DesktopError::window_not_found(format!("canvas window '{id}' was not found"))
+			})
+	}
+	fn canvas_logical_size(&mut self, w: &DesktopWindow) -> CoreResult<(u32, u32)> {
+		Ok((w.width, w.height))
+	}
+	/// Platform-specific protection/visibility checks before presenting over a
+	/// window. A private logical scene does not require access to its pixels.
+	fn validate_canvas_presentation_window(&mut self, _w: &DesktopWindow) -> CoreResult<()> {
+		Ok(())
+	}
+	/// Whether display captures leave out this process's annotation overlay
+	/// windows (`presenter::overlay_windows`), so they may run while one is
+	/// visible.
+	fn display_capture_excludes_overlay(&self) -> bool {
+		false
+	}
 	/// A minimized window's exact accessibility root, for inspection only.
 	/// This never adds a window to the roster used for input or menu dispatch.
 	fn minimized_root(
@@ -474,6 +593,10 @@ pub trait Backend: Send {
 }
 
 pub trait AxBackend {
+	#[cfg(target_os = "linux")]
+	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
+		None
+	}
 	fn window_root(&mut self, win: &DesktopWindow) -> CoreResult<AxHandle>;
 	/// Resolves an element's owning top-level window for coordinate input.
 	/// Refuses missing or ambiguous ownership instead of hit-testing unrelated
