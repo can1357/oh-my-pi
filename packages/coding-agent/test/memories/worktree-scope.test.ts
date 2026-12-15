@@ -272,40 +272,58 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		expect(scopeOf(path.join(link, web))).toBe(keyOf(path.join(main, web)));
 	});
 
-	it("keeps the cwd of a folder where the primary checkout holds a nested repository", () => {
-		const moduleDir = path.join(main, ".git", "modules", "lib");
-		initRepository(moduleDir);
-		fs.mkdirSync(path.join(main, "vendor", "lib"), { recursive: true });
-		fs.writeFileSync(path.join(main, "vendor", "lib", ".git"), `gitdir: ${moduleDir}\n`);
-		// The worktree has not initialized that submodule: its folder is a plain directory of the worktree.
-		const vendor = path.join(worktree, "vendor", "lib");
-		fs.mkdirSync(path.join(vendor, "src"), { recursive: true });
+	// A path belongs to the nearest repository around it. Whatever a checkout, or a bare repository's directory, keeps inside it (a
+	// bare repository, a checkout, a submodule, a jj workspace) is a repository of its own with a scope of its own, and the
+	// ordinary folder of the same name in another checkout of the holder belongs to the holder: neither is folded into the other.
+	describe("a repository kept inside another one", () => {
+		const holders: Record<string, () => { holder: string; other: string }> = {
+			"the primary checkout": () => ({ holder: main, other: worktree }),
+			"a linked worktree": () => ({ holder: worktree, other: main }),
+			"a bare repository's directory": () => {
+				const bare = path.join(root, "projects", "repo.git");
+				const checkout = path.join(root, "worktrees", "repo-checkout");
+				initBareRepository(bare);
+				linkWorktree(bare, checkout);
+				return { holder: bare, other: checkout };
+			},
+		};
+		const kinds: Record<string, (dir: string) => void> = {
+			"a bare repository": initBareRepository,
+			"an independent checkout": dir => initRepository(path.join(dir, ".git")),
+			"a submodule": dir => {
+				const moduleDir = path.join(root, "modules", path.basename(dir));
+				initRepository(moduleDir);
+				fs.mkdirSync(dir, { recursive: true });
+				fs.writeFileSync(path.join(dir, ".git"), `gitdir: ${moduleDir}\n`);
+			},
+			"a jj workspace": dir => fs.mkdirSync(path.join(dir, ".jj", "repo"), { recursive: true }),
+		};
 
-		for (const cwd of [vendor, path.join(vendor, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
-	});
+		for (const [holderName, layOutHolder] of Object.entries(holders)) {
+			for (const [kind, layOut] of Object.entries(kinds)) {
+				it(`gives ${kind} kept in ${holderName} a scope of its own`, () => {
+					const { holder, other } = layOutHolder();
+					const nested = path.join(holder, "nested");
+					layOut(nested);
+					const cwds = [
+						nested,
+						path.join(nested, "sub"),
+						path.join(other, "nested"),
+						path.join(other, "nested", "sub"),
+					];
+					for (const cwd of cwds) fs.mkdirSync(cwd, { recursive: true });
 
-	it("keeps the cwd of a folder where the primary checkout keeps another repository's git directory", () => {
-		// Repository B is a bare repository kept in the primary checkout, and the worktree has an ordinary folder of that name.
-		// Plain discovery climbs past a git directory to the enclosing checkout, so only the git-directory-aware one tells them apart.
-		const bare = path.join(main, "inner.git");
-		initBareRepository(bare);
-		const checkout = path.join(root, "worktrees", "inner-checkout");
-		linkWorktree(bare, checkout);
-		const folder = path.join(worktree, "inner.git");
-		fs.mkdirSync(path.join(folder, "sub"), { recursive: true });
-
-		// B's checkout shares the bare repository's directory; the worktree's folder, and a folder in it, keep their own paths.
-		expect(scopeOf(checkout)).toBe(keyOf(bare));
-		for (const cwd of [folder, path.join(folder, "sub")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
-	});
-
-	it("keeps the cwd of a folder where the primary checkout holds a jj workspace", () => {
-		// The nearest repository there is the workspace, which is not the primary checkout's repository.
-		fs.mkdirSync(path.join(main, "jjws", ".jj", "repo"), { recursive: true });
-		const folder = path.join(worktree, "jjws");
-		fs.mkdirSync(folder, { recursive: true });
-
-		expect(scopeOf(folder)).toBe(keyOf(folder));
+					// Inside it, and in the other checkout's folder of that name, a cwd keeps its own path.
+					for (const cwd of cwds) expect(scopeOf(cwd)).toBe(keyOf(cwd));
+					if (kind === "a bare repository") {
+						// The checkouts of a bare repository map onto its directory, wherever it is kept.
+						const checkout = path.join(root, "worktrees", "nested-checkout");
+						linkWorktree(nested, checkout);
+						expect(scopeOf(checkout)).toBe(keyOf(nested));
+					}
+				});
+			}
+		}
 	});
 
 	it("keeps the cwd of a checkout whose repository cannot be read, and still records the other threads", () => {
@@ -370,14 +388,35 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const outer = path.join(root, "outer");
 		initRepository(path.join(outer, ".git"));
 		const bare = path.join(outer, "app.git");
-		initRepository(bare);
-		const [first, second] = [path.join(root, "bare-first"), path.join(root, "bare-second")];
-		linkWorktree(bare, first);
-		linkWorktree(bare, second);
+		initBareRepository(bare);
+		// Worktrees kept inside the bare repository's directory are a common layout too.
+		const [first, second, inside] = [
+			path.join(root, "bare-first"),
+			path.join(root, "bare-second"),
+			path.join(bare, "inside"),
+		];
+		for (const checkout of [first, second, inside]) linkWorktree(bare, checkout);
 		fs.mkdirSync(path.join(second, "src"));
+		fs.mkdirSync(path.join(inside, "src"));
 
 		expect(scopeOf(first)).toBe(keyOf(bare));
+		expect(scopeOf(inside)).toBe(keyOf(bare));
 		expect(scopeOf(path.join(second, "src"))).toBe(keyOf(path.join(bare, "src")));
+		expect(scopeOf(path.join(inside, "src"))).toBe(keyOf(path.join(bare, "src")));
+	});
+
+	it("maps the worktrees of a bare repository kept in a jj workspace onto the repository", () => {
+		// The workspace encloses the bare directory, so it is not nearer to the checkout's folder than the repository is.
+		const workspace = path.join(root, "workspace");
+		fs.mkdirSync(path.join(workspace, ".jj", "repo"), { recursive: true });
+		const bare = path.join(workspace, "app.git");
+		initBareRepository(bare);
+		const checkout = path.join(root, "bare-checkout");
+		linkWorktree(bare, checkout);
+		fs.mkdirSync(path.join(checkout, "src"));
+
+		expect(scopeOf(checkout)).toBe(keyOf(bare));
+		expect(scopeOf(path.join(checkout, "src"))).toBe(keyOf(path.join(bare, "src")));
 	});
 
 	it("keeps the cwd of a worktree folder where the primary checkout holds a worktree of its own", () => {
@@ -390,13 +429,13 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 	});
 
 	it("consolidates the sessions of a bare repository's checkout kept inside another repository's linked worktree", () => {
-		// The checkout would map onto `<outer worktree>/inner.git`, which maps onto the outer primary checkout's folder in turn.
+		// The checkout maps onto `<outer worktree>/inner.git`, the bare repository, and the thread, its output and the claim carry that key.
 		const outer = path.join(root, "outer");
 		const outerWorktree = path.join(root, "outer-worktree");
 		initRepository(path.join(outer, ".git"));
 		linkWorktree(path.join(outer, ".git"), outerWorktree);
 		const bare = path.join(outerWorktree, "inner.git");
-		initRepository(bare);
+		initBareRepository(bare);
 		const checkout = path.join(root, "inner-checkout");
 		linkWorktree(bare, checkout);
 		const db = openMemoryDb(":memory:");

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema, logger, standardizeProjectPath } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, logger, pathIsWithin, standardizeProjectPath } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -91,9 +91,8 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
 /**
  * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. A scope key is
  * normalized again wherever it is read back (thread rows, job keys), so the result has to be its own scope: a re-rooted
- * path that would be re-rooted again is not one, and the folder keeps its cwd. That happens to the checkouts of a bare
- * repository kept inside another repository's linked worktree, and to a worktree folder where the primary checkout
- * holds a worktree of its own.
+ * path that would be re-rooted again is not one, and the folder keeps its cwd. That happens to a worktree folder where the
+ * primary checkout holds a worktree of its own.
  */
 function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	// Only an absolute path that exists is re-rooted. Discovery reads a relative path against the process cwd, and walks up
@@ -106,22 +105,26 @@ function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | u
 }
 
 /**
- * One re-rooting step. Discovery accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms
- * it: it lists the worktree (`registered`), and the same folder of the primary checkout is not another repository's (a
- * submodule checked out there, a bare repository kept there). jj workspaces are not re-rooted: the natives expose nothing
- * that confirms a workspace belongs to its repository. The result is spelled like the cwd of a session in the primary
- * checkout (see {@link normalizeScopeCwd}).
+ * One re-rooting step: a worktree's folder becomes the same folder of the primary checkout. Discovery accepts any `.git`
+ * pointer, so the repository has to confirm the worktree: it lists it (`registered`). And one rule decides both ends: a
+ * path belongs to the nearest repository around it, and the cwd and the folder it lands on both have to belong to the
+ * worktree's repository. So whatever is kept inside either (a bare repository, a checkout, a submodule, a jj workspace)
+ * stays a repository of its own, including inside a bare repository's directory. jj workspaces are not re-rooted: the
+ * natives expose nothing that confirms a workspace belongs to its repository. The result is spelled like the cwd of a
+ * session in the primary checkout (see {@link normalizeScopeCwd}).
  */
 function rerootedPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	try {
-		const git = vcs.repo(cwd)?.asGit();
+		const git = vcs.git(cwd, { gitDirs: true });
 		const linked = git?.linkedWorktree();
 		if (!git || !linked?.registered) return undefined;
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
 		const prefix = git.prefixOf(cwd);
 		if (prefix === null) return undefined;
 		const folder = path.resolve(linked.primaryRoot, prefix);
-		if (!ownsFolder(git, linked.primaryRoot, folder)) return undefined;
+		const owner = vcs.git(folder, { gitDirs: true });
+		if (!sameRepository(git, owner)) return undefined;
+		if (inNestedWorkspace(git, cwd) || inNestedWorkspace(owner, folder)) return undefined;
 		// The root is standardized, not the folder: a folder only the worktree has cannot be resolved, and has to be spelled
 		// the way it will be once the primary checkout has it.
 		return path.resolve(standardizeProjectPath(linked.primaryRoot, platform), prefix);
@@ -133,20 +136,19 @@ function rerootedPath(cwd: string, platform: NodeJS.Platform): string | undefine
 }
 
 /** Whether two discovered repositories are one: they share a common dir. */
-function sameRepository(a: VcsGitRepo | null | undefined, b: VcsGitRepo | null | undefined): boolean {
-	return a != null && b != null && path.resolve(a.info().commonDir) === path.resolve(b.info().commonDir);
+function sameRepository(a: VcsGitRepo, b: VcsGitRepo | null): b is VcsGitRepo {
+	return b !== null && path.resolve(a.info().commonDir) === path.resolve(b.info().commonDir);
 }
 
 /**
- * Whether `folder` of the primary checkout belongs to `git`'s repository rather than to another one kept in it: a checkout
- * or jj workspace there (a submodule), or a git directory (a bare repository kept in the tree). `vcs.repo` finds the
- * nearest checkout or jj workspace but climbs past a git directory, so the folder is also asked of the git-directory-aware
- * discovery, which stops at one, as git does.
+ * Whether a jj workspace nearer than `git`'s repository is around `p`. Neither discovery finds the nearest repository alone:
+ * `vcs.git(…, { gitDirs: true })` stops at a git directory (a bare repository) and names the nearest git repository, but
+ * climbs past a jj workspace, which `vcs.repo` sees; `vcs.repo` climbs past a git directory, so it can answer a workspace
+ * that encloses the bare repository `git` is. Only a workspace inside `git`'s repository takes `p` away from it.
  */
-function ownsFolder(git: VcsGitRepo, primaryRoot: string, folder: string): boolean {
-	// A bare repository has no work tree to nest anything in.
-	if (path.resolve(primaryRoot) === path.resolve(git.info().commonDir)) return true;
-	return sameRepository(git, vcs.repo(folder)?.asGit()) && sameRepository(git, vcs.git(folder, { gitDirs: true }));
+function inNestedWorkspace(git: VcsGitRepo, p: string): boolean {
+	const workspace = vcs.repo(p);
+	return workspace?.kind() === "jj" && pathIsWithin(git.info().repoRoot, workspace.root());
 }
 
 /**
