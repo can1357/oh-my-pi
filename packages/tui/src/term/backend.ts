@@ -669,6 +669,7 @@ export class TermBackend {
 		if (this.#options.screen?.() === "fullscreen" && this.#options.exitTranscript?.() === false) return;
 		// An unwritten batch was never written: the flush batch takes its rows (a replay stays owed).
 		this.#pending = undefined;
+		if (this.#driver.needsReplayOnFlush?.()) this.#replay = true;
 		this.#flushing = true;
 		try {
 			this.renderNow();

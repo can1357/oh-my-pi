@@ -493,6 +493,11 @@ export class FrameWriter {
 		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
 	}
 
+	/** A resize canceled an acknowledged fill but has not yet replaced its missing history. */
+	needsReplayOnFlush(): boolean {
+		return this.#refill !== undefined;
+	}
+
 	/** Write bytes that bypass frame diffing (protocol messages). */
 	writeRaw(data: string): void {
 		if (data) this.#send(data);
@@ -545,6 +550,8 @@ export class FrameWriter {
 		if (this.#fill) {
 			// Scrollback holds part of the replay: the settle replays it again (see #settle).
 			this.#refill = this.#fill.kind;
+			// A graceful stop before the settle must respect append's promise not to clear history.
+			this.#replayAppends = this.#refill === "append";
 			this.#fill = undefined;
 		}
 		if (!this.#resize) {
@@ -623,7 +630,7 @@ export class FrameWriter {
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
-		const deferred = emergency && this.#alt ? undefined : this.#deferred;
+		const deferred = emergency && (this.#alt || this.#deferred?.history?.kind === "replay") ? undefined : this.#deferred;
 		this.#deferred = undefined;
 		const fill = emergency ? undefined : this.#fill;
 		this.#fill = undefined;
@@ -795,10 +802,14 @@ export class FrameWriter {
 			this.#fill = undefined;
 		}
 		if (history?.kind === "replay") {
+			this.#refill = undefined;
 			if (this.#replayAppends) this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}
 		const clearing = this.#pendingClear;
+		// A replay starts a new ledger even when it takes the fill path, which returns early.
+		// Rows pushed by a previous shrink do not count against its next append.
+		if (clearing || history?.kind === "replay") this.#dropPushed();
 		let lead = prefix;
 		if (this.#pendingClear) {
 			// Switch buffers and erase before uploading pictures to the destination buffer.
@@ -820,7 +831,8 @@ export class FrameWriter {
 		let viewport = framed.rows;
 		let viewportWidths: (number | undefined)[] = framed.widths;
 		const cursor = framed.cursor;
-		if (history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
+		// A replay held for stop must stream in one write: no fill timer will run after shutdown.
+		if (this.#started && history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
 			return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
 		}
 		const past: string[] = [];
@@ -837,7 +849,6 @@ export class FrameWriter {
 			}
 		}
 		let skipped = 0;
-		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
 			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
 			// original identity of rows whose cut image was replaced, not the replacement's bytes.
@@ -1426,8 +1437,8 @@ export class FrameWriter {
 			else if (mode === "append" && widthChanged) replay = "append";
 		}
 		// An interrupted fill left part of its replay in scrollback: replay it whole again.
+		// Keep the debt through an asynchronous anchor probe or fullscreen layer until the replay arrives.
 		if (this.#refill && canReplay) replay ??= this.#refill;
-		this.#refill = undefined;
 		if (replay === "rebuild" || (ownsGrid && !tx.inPlace)) {
 			// Fused with the next inline frame: leave the borrow, clear, replay.
 			this.#pendingClear = true;

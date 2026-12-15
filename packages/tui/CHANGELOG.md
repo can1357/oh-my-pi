@@ -14,6 +14,9 @@
 
 ### Fixed
 
+- Fixed quitting during a resize losing the unfinished portion of a scrollback replay ([#23017](https://github.com/can1357/oh-my-pi/pull/23017) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+- Fixed graceful shutdown leaving only the last screen of a long replay held back by slow terminal output or a resize ([#23017](https://github.com/can1357/oh-my-pi/pull/23017) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+- Fixed newly committed lines disappearing after a long replay when they matched rows a prior resize had pushed into scrollback ([#23017](https://github.com/can1357/oh-my-pi/pull/23017) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
 - Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.

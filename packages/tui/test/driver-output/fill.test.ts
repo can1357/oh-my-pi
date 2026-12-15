@@ -103,6 +103,39 @@ describe("history fill", () => {
 		expect(vt.invalidations.at(-1)).toBe("replay");
 	});
 
+	it.each([true, false])("does not skip new rows matching a shrink before a replay (sync=%s)", async sync => {
+		const vt = new Vt({ columns: 200, rows: 8, sync });
+		const live = lines("line", 1, 8);
+		vt.present({ viewport: live, cursor: null });
+		vt.resize(200, 6);
+		await vt.settle();
+		expect(vt.scrollback()).toEqual(live.slice(0, 2));
+
+		// The replay clears the old scrollback, including the two rows the shrink pushed.
+		const history = longHistory(120);
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: live.slice(0, 6), cursor: null });
+		await drain(vt);
+		vt.present({ history: { id: 2, rows: live.slice(0, 2) }, viewport: live.slice(2), cursor: null });
+		expect(vt.transcript()).toEqual([...history, ...live]);
+	});
+
+	it("keeps native history when an interrupted append fill needs the ledger at shutdown", async () => {
+		const vt = new Vt({ columns: 201, rows: 8, shell: ["shell"], canReplay: () => true, resizeScrollback: "append" });
+		const history = longHistory(120);
+		vt.present({ history: { id: 1, rows: ["original"] }, viewport: ["live"], cursor: null });
+		vt.resize(200, 8);
+		vt.present({ viewport: ["live"], cursor: null });
+		await vt.settle();
+		vt.present({ history: { id: 2, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		vt.resize(200, 7);
+		expect(vt.writer.needsReplayOnFlush()).toBe(true);
+		vt.present({ history: { id: 3, rows: history, kind: "replay" }, viewport: ["done"], cursor: null });
+		vt.writer.stop();
+		expect(vt.since(0)).not.toContain("\x1b[3J");
+		expect(vt.transcript().slice(0, 2)).toEqual(["shell", "original"]);
+		expect(vt.transcript().slice(-121)).toEqual([...history, "done"]);
+	});
+
 	it("writes everything a fill still owes when the writer stops", () => {
 		const vt = new Vt({ columns: 200, rows: 8 });
 		const history = longHistory(400);
