@@ -82,10 +82,8 @@ export class Pointer {
 		if (target) {
 			this.#lastAim = target;
 			this.#cursor.classList.remove("rest");
-			// Contact (a press, its release, a move with a button down) interrupts even a trip already headed there. A
-			// move's `buttons` mask outranks the gesture, whose release goes undrawn when omp cancels a press off-page.
-			const held =
-				input.kind === "move" && (input.buttons === undefined ? gesture.pressedAt !== null : input.buttons !== 0);
+			// Contact (a press, its release, a move with a button down) interrupts even a trip already headed there.
+			const held = input.kind === "move" && (gesture.pressedAt !== null || (input.buttons ?? 0) !== 0);
 			if (held || input.kind === "press" || input.kind === "release") this.#place(target);
 			else this.#travel(target);
 		}

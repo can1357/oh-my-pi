@@ -43,9 +43,13 @@ it("interrupts a glide at press and follows the held pointer through release bef
 		pointer.input({ kind: "move", x: 100, y: 110 });
 		expect(playing.has(cursor)).toBe(true);
 		expect(pointer.layer.querySelectorAll(".ring")).toHaveLength(1);
-		// A press whose release was sent off-page and never drawn: a move with no button down glides again.
+		// A press whose release was sent off-page and never drawn: a move with no button down ends it, so that move
+		// and a later one with no mask glide and read as moves.
 		pointer.input({ kind: "press", x: 100, y: 110, button: "left", clickCount: 1 });
 		pointer.input({ kind: "move", x: 300, y: 320, buttons: 0 });
+		expect(playing.has(cursor)).toBe(true);
+		expect(pointer.layer.querySelector(".chip")?.textContent).toBe("Moving");
+		pointer.input({ kind: "move", x: 360, y: 200 });
 		expect(playing.has(cursor)).toBe(true);
 	} finally {
 		vi.clearAllTimers();

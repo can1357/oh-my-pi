@@ -60,7 +60,9 @@ export function nameInput(gesture: Gesture, input: OverlayInput): { gesture: Ges
 			return { gesture: { pressedAt: { x: input.x, y: input.y }, dragging: false }, verb: "Clicking" };
 		case "move": {
 			const { pressedAt } = gesture;
-			if (!pressedAt) return { gesture, verb: "Moving" };
+			// A move sent with no button down ends the press even when its release went undrawn (omp releases a
+			// cancelled press off-page).
+			if (!pressedAt || input.buttons === 0) return { gesture: NO_GESTURE, verb: "Moving" };
 			const dragging =
 				gesture.dragging || Math.hypot(input.x - pressedAt.x, input.y - pressedAt.y) > DRAG_SLOP;
 			return { gesture: { pressedAt, dragging }, verb: dragging ? "Dragging" : "Clicking" };
