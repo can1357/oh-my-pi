@@ -261,8 +261,8 @@ export interface BuildSessionContextOptions {
 	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
 	compactionHistoryLimit?: number;
 	/**
-	 * Tool calls the live agent loop is still executing. They count as paired, so a
-	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
+	 * IDs emitted by the current run. They can include completed calls. A live
+	 * rebuild keeps unpaired calls from this set until their results arrive.
 	 */
 	inFlightToolCallIds?: ReadonlySet<string>;
 	/** Price and resolve persisted snapcompact frame payloads on demand. */
@@ -487,13 +487,8 @@ function transcriptWindow(
 	}
 	if (start === floor) return { start, pinned };
 
-	// Run IDs include completed calls. Discard hidden pairs before adding dependencies
-	// of visible results, without mutating the session's run-wide set.
+	// Visible results need their calls even when the calls precede the cut.
 	const needed = new Set(options.inFlightToolCallIds);
-	for (let i = start - 1; i >= floor && needed.size; i--) {
-		const entry = path[i];
-		if (entry.type === "message" && entry.message.role === "toolResult") needed.delete(entry.message.toolCallId);
-	}
 	let first: "request" | "continuation" | undefined;
 	for (let i = path.length - 1; i >= start; i--) {
 		const entry = path[i];
@@ -521,29 +516,29 @@ function transcriptWindow(
 				needRequest = isRolloverInterjection(entry);
 			}
 			keepLastAnswer = false;
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			// Run IDs include completed calls. Walk backwards so an old result cannot
+			// cancel a newer, unanswered call that reused its ID.
+			needed.delete(entry.message.toolCallId);
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			const message = entry.message;
-			if (keepLastAnswer && message.stopReason === "stop") {
-				// A final answer can share its row with calls whose results are now hidden.
-				const content = message.content.filter(block => block.type !== "toolCall");
-				if (content.length)
-					pinned.set(
-						i,
-						content.length === message.content.length ? entry : { ...entry, message: { ...message, content } },
-					);
-			}
+			const keepText = keepLastAnswer && message.stopReason === "stop";
 			keepLastAnswer = false;
-			if (!needed.size) continue;
-			const calls = message.content.filter(block => block.type === "toolCall" && needed.delete(block.id));
-			if (!calls.length) continue;
-			terminal = false; // The pinned request still owns a live call.
-			// A single assistant row can contain unrelated calls and long prose. Project only
-			// the required blocks, leaving the underlying session entry intact.
+			if (!keepText && !needed.size) continue;
+			// A final answer can share its row with both completed and pending calls.
+			const before = needed.size;
+			const content = message.content.filter(block =>
+				block.type === "toolCall" ? needed.delete(block.id) : keepText,
+			);
+			if (!content.length) continue;
 			pinned.set(
 				i,
-				calls.length === message.content.length ? entry : { ...entry, message: { ...message, content: calls } },
+				content.length === message.content.length ? entry : { ...entry, message: { ...message, content } },
 			);
-			needRequest = true;
+			if (needed.size < before) {
+				terminal = false;
+				needRequest = true;
+			}
 		}
 	}
 	return { start, pinned, terminal };

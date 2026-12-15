@@ -91,6 +91,33 @@ function userTexts(calls: ReadonlyArray<readonly [AgentMessage, ...unknown[]]>):
 describe("EventController after a terminal compaction", () => {
 	const fixture = useInteractiveMode({ initialized: true });
 
+	it("releases the previous prompt after forking back from a steer to the divider", async () => {
+		const { mode, session } = fixture;
+		const journal = session.sessionManager;
+		const first = journal.appendMessage(userMessage("Previous prompt"));
+		const cut = journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ ...userMessage("Clarification"), steering: true });
+		const read = session.buildTranscriptSessionContext.bind(session);
+		vi.spyOn(session, "buildTranscriptSessionContext").mockImplementation(() =>
+			read({ collapseCompactedHistory: false, compactionHistoryLimit: 1 }),
+		);
+		mode.initialChatRendered = true;
+		mode.renderSessionContext(session.buildTranscriptSessionContext());
+		const shown = mode.transcriptMessages();
+		journal.branch(cut);
+		if (!mode.keepTranscriptPrefix(shown)) await mode.renderInitialMessages({ clearTerminalHistory: true });
+		const rows = () =>
+			mode.shell.transcript
+				.blocks()
+				.map(block => blockText(block, 100))
+				.join("\n");
+		expect(rows()).toContain("Previous prompt");
+		expect(rows()).not.toContain("Clarification");
+		await fixture.send(userStart("Next prompt"));
+		expect(rows()).toContain("Next prompt");
+		expect(rows()).not.toContain("Previous prompt");
+	});
+
 	it.each(["incoming", "optimistic", "steering"])("matches replay after %s message_start", async path => {
 		const { mode, session } = fixture;
 		const journal = session.sessionManager;

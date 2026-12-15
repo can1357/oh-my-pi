@@ -188,21 +188,23 @@ describe("live compaction history window", () => {
 		}
 	});
 
-	it("keeps the final text without reviving completed calls in the same row", () => {
+	it("keeps the final text and pending call without reviving a completed call in the same row", () => {
 		const answer = { type: "text" as const, text: "Done" };
 		const entries = chain(
 			user("request"),
-			assistant("stop", [toolCall("old"), answer]),
+			assistant("toolUse", [toolCall("reused")]),
+			syntheticResult("reused"),
+			assistant("stop", [toolCall("old"), answer, toolCall("reused")]),
 			syntheticResult("old"),
-			compact("e1"),
+			compact("e3"),
 		);
 		const view = buildSessionContext(entries, undefined, undefined, {
 			...limited(1),
-			inFlightToolCallIds: new Set(["old"]),
+			inFlightToolCallIds: new Set(["old", "reused"]),
 		});
-		expect(view.messages[1]).toMatchObject({ role: "assistant", content: [answer] });
-		expect(buildSessionContext(entries, undefined, undefined, transcript).messages[1]).toMatchObject({
-			content: [toolCall("old"), answer],
+		expect(view.messages[1]).toMatchObject({ role: "assistant", content: [answer, toolCall("reused")] });
+		expect(buildSessionContext(entries, undefined, undefined, transcript).messages[3]).toMatchObject({
+			content: [toolCall("old"), answer, toolCall("reused")],
 		});
 	});
 

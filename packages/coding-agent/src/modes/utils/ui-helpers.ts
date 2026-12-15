@@ -1132,6 +1132,9 @@ export class UiHelpers {
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
 		if (!this.#editableInPlace()) return false;
 		const context = this.#transcriptContext();
+		// Forking back to a divider can make an unchanged prompt temporary again.
+		// A full replay registers the blocks to retire on the next request.
+		if (context.terminalPinCount) return false;
 		const kept = context.messages;
 		// Messages a context build derives from entries (custom messages, summaries) are new objects each build.
 		let common = 0;

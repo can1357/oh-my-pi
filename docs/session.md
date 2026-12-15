@@ -622,7 +622,7 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 ## Context Reconstruction (`buildSessionContext`)
 
-`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` instead builds a display transcript. Full transcript mode preserves compactions inline; `collapseCompactedHistory` renders only the current compacted tail, and `keepDanglingToolCalls` preserves still-running tool calls during a mid-turn UI rebuild.
+`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` builds a display transcript. Full transcript mode preserves compactions inline. `collapseCompactedHistory` renders only the current compacted tail. During streaming, `AgentSession.buildTranscriptSessionContext({ keepInFlightToolCalls: true })` preserves still-running tool calls across a UI rebuild.
 
 For a shorter live transcript, set `display.collapseCompacted` to `false` and
 `display.compactionHistoryLimit` to a positive integer. With a limit of 3,
