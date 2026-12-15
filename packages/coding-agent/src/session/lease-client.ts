@@ -422,7 +422,7 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 
 function localWriterLease(profile: string, key: string): HeldLease | undefined {
 	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share ? lease : undefined;
+	return lease?.profile === profile && lease.share && !lease.error ? lease : undefined;
 }
 
 /** This realm owns the session as a writer, not as a GC reservation. */

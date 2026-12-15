@@ -61,11 +61,11 @@ function journal(content: string) {
 	return { id: header.id, continuationOf: header.continuationOf, turns };
 }
 
-function reserveWithoutRetry(id: string) {
+function withoutRetry<T>(claim: () => T): T {
 	// Cancel the background enrollment before yielding, so only the explicit probe can contact the daemon.
 	const intervals = spyOn(globalThis, "setInterval");
 	try {
-		return tryAcquireSessionLease(id);
+		return claim();
 	} finally {
 		for (const result of intervals.mock.results) {
 			if (result.type === "return") clearInterval(result.value);
@@ -460,10 +460,31 @@ describe("session leases after a daemon restart", () => {
 		}
 	}, 30_000);
 
+	it("never treats a refused offline enrollment as ownership on retry", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-refused-enrollment-");
+		const file = dir.join("session.jsonl");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const release = withoutRetry(() => storage.claimSession(id, file));
+		if (!release) throw new Error("Could not claim offline journal");
+		try {
+			const peer = await daemon.peer();
+			await expectPeerCanClaim(peer, "session:" + id, async () => {
+				await waitFor(() => !storage.hasSessionClaim(id, file), "offline enrollment refused");
+				expect(storage.hasSessionClaim(id, file)).toBe(false);
+				expect(storage.hasSessionClaim(id)).toBe(false);
+				expect(storage.sessionClaimRevalidated(id)).toBe(false);
+			});
+		} finally {
+			release();
+		}
+	}, 30_000);
+
 	it("does not enroll an offline reservation when probing an unrelated session", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		const id = Bun.randomUUIDv7();
-		const reservation = reserveWithoutRetry(id);
+		const reservation = withoutRetry(() => tryAcquireSessionLease(id));
 		if (!reservation) throw new Error("Could not reserve offline session");
 		try {
 			const peer = await daemon.peer();
