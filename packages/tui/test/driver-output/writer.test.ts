@@ -174,6 +174,14 @@ describe("cursor", () => {
 });
 
 describe("unsynchronized frames", () => {
+	it("leaves host rows pushed below a growing viewport alone", () => {
+		const vt = new Vt({ rows: 5, sync: false });
+		vt.term.write("\x1b[2;1Hhost\x1b[H");
+		vt.present({ viewport: ["old"], cursor: null });
+		vt.present({ viewport: ["new", "old"], cursor: null });
+		expect(vt.screen().slice(0, 3)).toEqual(["new", "old", "host"]);
+	});
+
 	it("never shows a row twice while content scrolls under fixed chrome", () => {
 		const vt = new Vt({ columns: 24, rows: 8, sync: false });
 		vt.present({ viewport: [...lines("line ", 1, 6), "status", "editor"], cursor: null });

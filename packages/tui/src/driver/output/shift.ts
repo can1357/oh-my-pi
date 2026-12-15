@@ -20,7 +20,7 @@ export type ShiftStep =
 	| { readonly kind: "write"; readonly row: number };
 
 /** Matched (current index, target index) pairs: a longest common subsequence of the non-blank rows. */
-function matchRows(current: readonly string[], target: readonly string[]): [number, number][] {
+function matchRows(current: readonly (string | undefined)[], target: readonly string[]): [number, number][] {
 	const n = current.length;
 	const m = target.length;
 	// LCS lengths of current[i..] and target[j..], flattened at i * (m + 1) + j.
@@ -48,7 +48,7 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
 }
 
 /**
- * Plan the steps from `current` (the region to the screen bottom) to
+ * Plan the steps from `current` (the region to the screen bottom, undefined for unowned rows) to
  * `target` (the prefix we own after the shifts). With `topIsScreenTop` no line is
  * ever deleted at region row 0: some terminals (Terminal.app) archive a
  * line deleted on the screen's first row into scrollback; a row that must
@@ -58,7 +58,7 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
  * terminal presents atomically (synchronized output) can skip that.
  */
 export function planShift(
-	current: readonly string[],
+	current: readonly (string | undefined)[],
 	target: readonly string[],
 	{ topIsScreenTop, avoidDuplicates }: { readonly topIsScreenTop: boolean; readonly avoidDuplicates: boolean },
 ): ShiftStep[] {
@@ -87,7 +87,7 @@ export function planShift(
 			steps.push({ kind: "insert", row: at, count: to - at });
 		}
 	}
-	const shown = (row: number): string => (sim[row]! < 0 ? "" : current[sim[row]!]!);
+	const shown = (row: number): string | undefined => (sim[row]! < 0 ? "" : current[sim[row]!]);
 	for (let row = 0; row < target.length; row++) {
 		const text = target[row]!;
 		if (shown(row) === text) continue;
@@ -104,7 +104,7 @@ export function planShift(
 	}
 	// IL can push an old owned row past the target. Erase that copy, not unrelated host rows.
 	for (let row = target.length; row < length; row++) {
-		if (sim[row]! >= 0 && sim[row]! < target.length && shown(row) !== "") steps.push({ kind: "clear", row });
+		if (shown(row)) steps.push({ kind: "clear", row });
 	}
 	return steps;
 }
