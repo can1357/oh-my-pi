@@ -67,6 +67,7 @@ import {
 	type RichTextPart,
 	type TspEditorDecoration,
 	type TspEffect,
+	type TspHostChip,
 	type TspPickerLevel,
 	type TspSpan,
 	type TspText,
@@ -234,6 +235,8 @@ export interface ComposerSlots {
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
 	readonly dictation?: JSXNode;
+	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
+	readonly hostChips?: () => readonly TspHostChip[];
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -3451,7 +3454,13 @@ export class Composer {
 					{modeChip}
 					{field}
 				</row>
-				<row key="bar" role="omp.composer.bar" align="center" gap="sm">
+				<row
+					key="bar"
+					role="omp.composer.bar"
+					align="center"
+					gap="sm"
+					hostChips={() => this.#slots().hostChips?.()}
+				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}

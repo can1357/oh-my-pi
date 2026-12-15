@@ -34,6 +34,7 @@ import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
+import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
 import {
 	DeferredCommand,
@@ -139,6 +140,8 @@ interface LiveBar {
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
+	/** `composer.bar`: what the bar shows, in order. */
+	readonly bar?: Accessor<readonly ComposerBarItem[]>;
 }
 
 /** How {@link AppFrame.start} starts the shell. */
@@ -352,6 +355,7 @@ export class AppFrame {
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
 		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+			items: () => this.#barLive()?.bar?.(),
 		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
@@ -449,6 +453,7 @@ export class AppFrame {
 			},
 			extras: facts.extras,
 			usage: facts.usage,
+			hostChips: facts.hostChips,
 			dictation: () => {
 				const state = this.dictation();
 				if (state === undefined) return undefined;

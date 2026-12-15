@@ -3,20 +3,33 @@
  * The status line's facts inside the native composer, where no status strip
  * is drawn: the context meter along the field's top edge
  * (`omp.composer.context`), the session cost (`omp.composer.usage`), every
- * other configured segment as a fact (`omp.composer.extras`, the bar's
- * flexible space), and the model chip's label and the effort level for the
+ * other item of `composer.bar` as a fact (`omp.composer.extras`, the bar's
+ * flexible space, in the setting's order), the host's chips the bar takes
+ * (`hostChips`), and the model chip's label and the effort level for the
  * composer's own chips.
  *
- * Segments shown elsewhere stay out of the extras: the model chip, the
- * context meter and usage (context, cost), Tern's pane header (path), the
- * tab title (session name, PR), the HUD (subagents), the editor (vim) and
- * the brand (pi). The branch and changes (git) come from Tern's own
- * composer-bar chip while it shows the checkout, when the facts carry none.
+ * Items shown elsewhere stay out of the extras: the usage readout (cost) and
+ * Tern's own chips for the folder (path), the branch's pull request (pr) and,
+ * while Tern shows the checkout (the facts then carry none), the branch and
+ * changes (git).
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
-import type { StatusLineSegmentId } from "../../config/status-line-schema";
+import type {
+	TspHostChip,
+	TspMeterMark,
+	TspMeterPart,
+	TspPropNode,
+	TspSpan,
+	TspText,
+	TspTone,
+} from "@oh-my-pi/pi-wire";
+import {
+	type ComposerBarItem,
+	DEFAULT_COMPOSER_BAR,
+	type StatusLineSegmentId,
+} from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
@@ -34,23 +47,24 @@ import {
 } from "./segments";
 import { SegMotionNode } from "./status-line";
 
-/** Segments a native terminal shows outside the composer's facts. */
-const HOMED: Partial<Record<StatusLineSegmentId, true>> = {
-	pi: true,
-	model: true,
-	context_pct: true,
-	context_total: true,
+/** Composer bar items drawn outside its facts: the usage readout and Tern's own chips. */
+const HOMED: Partial<Record<ComposerBarItem, true>> = {
 	cost: true,
 	path: true,
 	pr: true,
-	session_name: true,
-	subagents: true,
-	vim: true,
+};
+
+/** The host's own composer-bar chips (`hostChips`), by the item that shows each. */
+const HOST_CHIPS: Partial<Record<ComposerBarItem, TspHostChip>> = {
+	path: "place",
+	git: "git",
+	pr: "pull",
 };
 
 /**
- * Facts that outlast every other as the native bar narrows (a phone's): among them the mode the
- * session runs in (plan, a goal and its budget, a loop and its limit), which the user set and must see.
+ * Status-bar segments that outlast every other as the native status bar narrows: among them the
+ * mode the session runs in (plan, a goal and its budget, a loop and its limit), which the user set
+ * and must see.
  */
 const PINNED: Partial<Record<StatusLineSegmentId, true>> = {
 	model: true,
@@ -150,10 +164,14 @@ function levelShare(window: number, percent: number, tokens: number): number {
 export function composerFacts(props: {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
+	/** `composer.bar`: what the bar shows, in order; {@link DEFAULT_COMPOSER_BAR} without it. */
+	readonly items?: Accessor<readonly ComposerBarItem[] | undefined>;
 }): {
 	readonly context: JSXNode;
 	readonly extras: JSXNode;
 	readonly usage: JSXNode;
+	/** The host's chips the bar shows (`place`, `git`, `pull`): those of the items it lists. */
+	readonly hostChips: Accessor<readonly TspHostChip[]>;
 	/** The model chip's label. */
 	readonly model: Accessor<TspSpan[]>;
 	/** The model chip's tone (its segment's). */
@@ -162,36 +180,33 @@ export function composerFacts(props: {
 	readonly effort: Accessor<string | undefined>;
 } {
 	const effective = computed(() => effectiveStatusSettings(props.settings()));
+	const items = computed(() => props.items?.() ?? DEFAULT_COMPOSER_BAR);
 	const dim = (spans: TspSpan[]) =>
 		props.facts().focusedAgentId ? spans.map(part => ({ ...part, s: part.s ? `${part.s} dim` : "dim" })) : spans;
 
 	const facts = computed((): Fact[] => {
 		const settings = effective();
 		const state = props.facts();
+		const ids = items();
 		const out: Fact[] = [];
-		const collect = (side: "left" | "right", ids: readonly StatusLineSegmentId[]) => {
-			ids.forEach((id, index) => {
-				if (HOMED[id]) return;
-				const view = segmentView(id, state, settings);
-				if (!view) return;
-				const order = side === "left" ? ids.length - index : index + 1;
-				const action = FACT_ACTIONS[id];
-				const cache = id === "cache" ? state.promptCache : undefined;
-				out.push({
-					key: id,
-					...(cache ? cacheFactProps(cache, state.now) : { role: "omp.composer.fact", title: view.title }),
-					priority: (PINNED[id] ? PINNED_PRIORITY : 0) + order,
-					spans: dim(view.spans),
-					...(view.icon !== undefined ? { icon: view.icon } : {}),
-					...(view.tone !== undefined ? { tone: view.tone } : {}),
-					...(action ? { actions: { click: action } } : {}),
-					...(view.motion ? { motion: view.motion } : {}),
-				});
+		// In the setting's order; as the bar narrows, the first outlasts the rest.
+		ids.forEach((id, index) => {
+			if (HOMED[id]) return;
+			const view = segmentView(id, state, settings);
+			if (!view) return;
+			const action = FACT_ACTIONS[id];
+			const cache = id === "cache" ? state.promptCache : undefined;
+			out.push({
+				key: id,
+				...(cache ? cacheFactProps(cache, state.now) : { role: "omp.composer.fact", title: view.title }),
+				priority: ids.length - index,
+				spans: dim(view.spans),
+				...(view.icon !== undefined ? { icon: view.icon } : {}),
+				...(view.tone !== undefined ? { tone: view.tone } : {}),
+				...(action ? { actions: { click: action } } : {}),
+				...(view.motion ? { motion: view.motion } : {}),
 			});
-		};
-		collect("left", settings.leftSegments);
-		collect("right", settings.rightSegments);
-		const ids = [...settings.leftSegments, ...settings.rightSegments];
+		});
 		if ((settings.showHookStatus ?? true) && !ids.includes("status")) {
 			state.hooks.forEach((status, index) => {
 				const text = sanitizeStatusText(status);
@@ -250,13 +265,16 @@ export function composerFacts(props: {
 			title: lines.join("\n"),
 		};
 	});
-	// The session's spend (a Nerd Font subscription marker in it travels as an `icon` span).
-	const cost = computed(
-		() =>
-			segmentView("cost", props.facts(), effective())
-				?.spans.map(part => part.t)
-				.join("") ?? "",
+	// The session's spend (a Nerd Font subscription marker in it travels as an `icon` span); none
+	// while the bar leaves the cost out.
+	const cost = computed(() =>
+		items().includes("cost")
+			? (segmentView("cost", props.facts(), effective())
+					?.spans.map(part => part.t)
+					.join("") ?? "")
+			: "",
 	);
+	const hostChips = computed(() => items().flatMap(id => HOST_CHIPS[id] ?? []));
 
 	// The composer shows effort in its own chip; keep the user's other model options (`showProvider`, `display`).
 	const modelView = computed(() => {
@@ -323,6 +341,7 @@ export function composerFacts(props: {
 				actions={{ click: "status.cost" }}
 			/>
 		),
+		hostChips,
 		model: computed(() => dim(modelView()?.spans ?? [])),
 		modelTone: computed(() => modelView()?.tone),
 		effort: computed(() => thinkingWord(props.facts())),
