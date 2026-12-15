@@ -170,9 +170,9 @@ static BOOL Place(Record r, CGRect sprite) {
 static void Show(Record record) {
 	const float *r = record.v;
 	BOOL scoped = record.owner != 0;
-	if (r[0] == 1) [displaced removeAllIndexes];
 	if (lastTarget != record.target || lastOwner != record.owner) {
 		[panel orderOut:nil];
+		displaced = nil;
 		panel.collectionBehavior = scoped ? NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary : displayBehavior;
 		lastTarget = record.target;
 		lastOwner = record.owner;
@@ -221,6 +221,7 @@ static void Acknowledge(CGWindowID number, int tries) {
 }
 
 static void Hide(void) {
+	displaced = nil;
 	anchored = NO;
 	[panel orderOut:nil];
 	Acknowledge((CGWindowID)panel.windowNumber, 100);
