@@ -17,6 +17,10 @@
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
 
 ## [19.7.1] - 2026-12-17
+### Fixed
+
+- Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them
+- Fixed the agent cursor still gliding along a drag after its release, or to the end of a refused or cancelled drag, on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
