@@ -82,6 +82,7 @@
 - With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
 - A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
 - Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
+- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
 - In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
