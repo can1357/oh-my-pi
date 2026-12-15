@@ -37,7 +37,7 @@ import type { EvalCellResult, EvalStatusEvent, EvalToolDetails } from "../tools/
 import type { ReadToolDetails } from "../tools/details/read";
 import type { TodoItem, TodoPhase, TodoStatus, TodoToolDetails } from "../tools/details/todo";
 import type { ToolCommandRenderDispatch } from "../tools/details/tool-commands";
-import { boundLoadedFileChanges } from "../tools/file-change-limits";
+import { boundLoadedFileChanges, MAX_CHANGE_CARDS, MAX_CHANGE_TEXT_BYTES } from "../tools/file-change-limits";
 import { formatNumberedLines } from "../tools/hashline-format";
 import { DEFAULT_INIT_PHASE, formatTodoSummary } from "../tools/todo";
 import { quotePosixArgument } from "../utils/shell-quote";
@@ -607,28 +607,45 @@ function codexFileChange(change: unknown): { kind: string; body: Args } | undefi
 	return kind !== undefined && isRecord(body) ? { kind, body } : undefined;
 }
 
+/** One file a Codex patch changed, from its `patch_apply_end` change; `undefined` for a kind with no card. */
+function codexPatchFile(file: string, raw: unknown): EditToolPerFileResult | undefined {
+	const change = codexFileChange(raw);
+	if (change?.kind === "update") {
+		const diff = stringField(change.body, "unified_diff");
+		const move = stringField(change.body, "move_path");
+		// The diff's final newline would parse as one more (blank) context row.
+		const edit = fileEdit(move ?? file, diff ? parseUnifiedDiff(diff.replace(/\n$/, "")) : [], "update");
+		return move ? { ...edit, move, sourcePath: file } : edit;
+	} else if (change?.kind === "add") {
+		const content = typeof change.body.content === "string" ? change.body.content : "";
+		const lines = content.split("\n");
+		if (lines.at(-1) === "") lines.pop();
+		return fileEdit(file, [{ oldStart: 0, newStart: 1, lines: lines.map(line => `+${line}`) }], "create");
+	} else if (change?.kind === "delete") {
+		return { path: file, diff: "", op: "delete" };
+	}
+	return undefined;
+}
+
 /** The files a Codex patch changed, from its `patch_apply_end` changes. */
 function codexPatchFiles(changes: unknown): EditToolPerFileResult[] {
 	if (!isRecord(changes)) return [];
 	const files: EditToolPerFileResult[] = [];
 	for (const file in changes) {
-		const change = codexFileChange(changes[file]);
-		if (change?.kind === "update") {
-			const diff = stringField(change.body, "unified_diff");
-			const move = stringField(change.body, "move_path");
-			// The diff's final newline would parse as one more (blank) context row.
-			const edit = fileEdit(move ?? file, diff ? parseUnifiedDiff(diff.replace(/\n$/, "")) : [], "update");
-			files.push(move ? { ...edit, move, sourcePath: file } : edit);
-		} else if (change?.kind === "add") {
-			const content = typeof change.body.content === "string" ? change.body.content : "";
-			const lines = content.split("\n");
-			if (lines.at(-1) === "") lines.pop();
-			files.push(fileEdit(file, [{ oldStart: 0, newStart: 1, lines: lines.map(line => `+${line}`) }], "create"));
-		} else if (change?.kind === "delete") {
-			files.push({ path: file, diff: "", op: "delete" });
-		}
+		const entry = codexPatchFile(file, changes[file]);
+		if (entry) files.push(entry);
 	}
 	return files;
+}
+
+/**
+ * How many omitted cards one Codex patch change counts as, without building its preview:
+ * the same kinds {@link codexPatchFile} cards, a move counting as its two files.
+ */
+function codexPatchOmitted(raw: unknown): number {
+	const change = codexFileChange(raw);
+	if (change?.kind === "update") return stringField(change.body, "move_path") ? 2 : 1;
+	return change?.kind === "add" || change?.kind === "delete" ? 1 : 0;
 }
 
 function codexPatchCall(input: string | undefined): NativeCall | undefined {
@@ -672,7 +689,7 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
 			const run = CODEX_SCRIPT.exec(text);
 			const failed = run ? run[1] === "failed" : result.isError;
 			const output = run ? text.slice(run[0].length) : text;
-			const { events, changes } = codexScriptActivity(result.extra);
+			const { events, changes, omittedChanges } = codexScriptActivity(result.extra);
 			const cell: EvalCellResult = {
 				index: 0,
 				code,
@@ -688,6 +705,7 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
 				languages: ["js"],
 				cells: [cell],
 				...(changes.length > 0 ? { changes } : {}),
+				...(omittedChanges > 0 ? { changesOmitted: omittedChanges } : {}),
 				...(failed ? { isError: true } : {}),
 			};
 			boundLoadedFileChanges("eval", details);
@@ -703,11 +721,21 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
 	};
 }
 
-/** The tool work a Codex script did, from the turn items logged while it ran: eval status events and edit cards. */
-function codexScriptActivity(items: unknown): { events: EvalStatusEvent[]; changes: ToolCommandRenderDispatch[] } {
+/**
+ * The tool work a Codex script did, from the turn items logged while it ran: eval status events and edit cards.
+ * Edit cards stop being built once the shared card/byte budget (`file-change-limits`) is full, so a script that
+ * patched unbounded files costs bounded preview work; `omittedChanges` keeps the count {@link boundLoadedFileChanges}
+ * would have derived from the full list (a move counts as two files).
+ */
+function codexScriptActivity(
+	items: unknown,
+): { events: EvalStatusEvent[]; changes: ToolCommandRenderDispatch[]; omittedChanges: number } {
 	const events: EvalStatusEvent[] = [];
 	const changes: ToolCommandRenderDispatch[] = [];
-	if (!Array.isArray(items)) return { events, changes };
+	let omittedChanges = 0;
+	let changeBytes = 0;
+	let budgetFull = false;
+	if (!Array.isArray(items)) return { events, changes, omittedChanges };
 	for (const item of items) {
 		if (!isRecord(item)) continue;
 		switch (item.type) {
@@ -754,15 +782,34 @@ function codexScriptActivity(items: unknown): { events: EvalStatusEvent[]; chang
 				else if (kind) events.push({ op: kind });
 				break;
 			}
-			case "FileChange":
-				for (const file of codexPatchFiles(item.changes)) {
+			case "FileChange": {
+				if (!isRecord(item.changes)) break;
+				for (const filePath in item.changes) {
+					if (budgetFull) {
+						omittedChanges += codexPatchOmitted(item.changes[filePath]);
+						continue;
+					}
+					const file = codexPatchFile(filePath, item.changes[filePath]);
+					if (!file) continue;
+					// Mirror boundLoadedFileChanges: at the card cap, or a diff whose UTF-8 bytes (checked
+					// against the UTF-16 length first, -1 when even that exceeds the budget) would pass the
+					// byte cap, the preview stops here.
+					const diffBytes =
+						file.diff.length <= MAX_CHANGE_TEXT_BYTES - changeBytes ? Buffer.byteLength(file.diff) : -1;
+					if (changes.length >= MAX_CHANGE_CARDS || diffBytes < 0 || changeBytes + diffBytes > MAX_CHANGE_TEXT_BYTES) {
+						budgetFull = true;
+						omittedChanges += file.move ? 2 : 1;
+						continue;
+					}
+					changeBytes += diffBytes;
 					const args = { path: file.path, ...(file.op === "delete" ? { op: "delete" } : {}) };
 					changes.push({ tool: "edit", mode: "execute", exitCode: 0, args, inner: file });
 				}
 				break;
+			}
 		}
 	}
-	return { events, changes };
+	return { events, changes, omittedChanges };
 }
 
 /** Codex's `read_file` numbers lines `L<n>: `. */
