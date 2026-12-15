@@ -233,6 +233,7 @@ import {
 	wheel,
 	withLiveElement,
 } from "./interactions";
+import { batchBoundingBoxes, batchCheckInViewport } from "./element-geometry";
 import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
@@ -1871,21 +1872,23 @@ function waitForQuietDom(quietMs: number, timeoutMs: number): Promise<boolean> {
 	return promise;
 }
 
-async function collectObservationEntries(
-	core: WorkerCore,
+interface ObservationCandidate {
+	readonly observed: ObservedElement;
+	readonly node: SerializedAXNode;
+	readonly underMenu: boolean;
+}
+
+function collectObservationCandidates(
 	frame: Frame,
 	node: SerializedAXNode,
-	entries: ObservationEntry[],
+	candidates: ObservationCandidate[],
 	options: {
-		viewportOnly: boolean;
 		includeAll: boolean;
 		compact: boolean;
 		interactiveAncestors: Set<SerializedAXNode>;
-		/** Ids of entries listed inside a `menu` or `menubar`. */
-		inMenu: Set<number>;
 	},
 	underMenu = false,
-): Promise<void> {
+): void {
 	const emptyStructural =
 		(node.role === "generic" || node.role === "none" || node.role === "group") &&
 		!node.name &&
@@ -1895,45 +1898,40 @@ async function collectObservationEntries(
 		(options.includeAll || isInteractiveNode(node)) &&
 		!(options.compact && emptyStructural)
 	) {
-		const observed: ObservedElement = { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId };
-		let handle: ElementHandle | null = null;
-		let inViewport = true;
-		if (options.viewportOnly) {
-			handle = await resolveObservedElement(observed);
-			inViewport = (await handle?.isIntersectingViewport().catch(() => false)) ?? false;
-		}
-		if (inViewport) {
-			const id = core.observeElement(observed, handle ?? undefined);
-			const states: string[] = [];
-			if (node.disabled) states.push("disabled");
-			if (node.checked !== undefined) states.push(`checked=${String(node.checked)}`);
-			if (node.pressed !== undefined) states.push(`pressed=${String(node.pressed)}`);
-			if (node.selected !== undefined) states.push(`selected=${String(node.selected)}`);
-			if (node.expanded !== undefined) states.push(`expanded=${String(node.expanded)}`);
-			if (node.required) states.push("required");
-			if (node.readonly) states.push("readonly");
-			if (node.multiselectable) states.push("multiselectable");
-			if (node.multiline) states.push("multiline");
-			if (node.modal) states.push("modal");
-			if (underMenu) options.inMenu.add(id);
-			if (node.focused) states.push("focused");
-			entries.push({
-				id,
-				role: node.role,
-				name: node.name,
-				value: node.value,
-				description: node.description,
-				keyshortcuts: node.keyshortcuts,
-				states,
-			});
-		} else {
-			await handle?.dispose().catch(() => undefined);
-		}
+		candidates.push({
+			observed: { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId },
+			node,
+			underMenu,
+		});
 	}
 	const childrenUnderMenu = underMenu || node.role === "menu" || node.role === "menubar";
 	for (const child of node.children ?? []) {
-		await collectObservationEntries(core, frame, child, entries, options, childrenUnderMenu);
+		collectObservationCandidates(frame, child, candidates, options, childrenUnderMenu);
 	}
+}
+
+function buildObservationEntry(id: number, node: SerializedAXNode): ObservationEntry {
+	const states: string[] = [];
+	if (node.disabled) states.push("disabled");
+	if (node.checked !== undefined) states.push(`checked=${String(node.checked)}`);
+	if (node.pressed !== undefined) states.push(`pressed=${String(node.pressed)}`);
+	if (node.selected !== undefined) states.push(`selected=${String(node.selected)}`);
+	if (node.expanded !== undefined) states.push(`expanded=${String(node.expanded)}`);
+	if (node.required) states.push("required");
+	if (node.readonly) states.push("readonly");
+	if (node.multiselectable) states.push("multiselectable");
+	if (node.multiline) states.push("multiline");
+	if (node.modal) states.push("modal");
+	if (node.focused) states.push("focused");
+	return {
+		id,
+		role: node.role,
+		name: node.name,
+		value: node.value,
+		description: node.description,
+		keyshortcuts: node.keyshortcuts,
+		states,
+	};
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
@@ -2213,11 +2211,10 @@ export class WorkerCore {
 		return failure;
 	}
 
-	/** Number an observed element; keeps `handle` when the observation already resolved it. */
-	observeElement(element: ObservedElement, handle?: ElementHandle): number {
+	/** Number an observed element lazily; handles resolve only when `tab.id(n)` is used. */
+	observeElement(element: ObservedElement): number {
 		this.#elementCounter += 1;
 		this.#observedElements.set(this.#elementCounter, element);
-		if (handle) this.#elementCache.set(this.#elementCounter, handle);
 		return this.#elementCounter;
 	}
 
@@ -4108,15 +4105,27 @@ export class WorkerCore {
 		const interactiveAncestors = new Set<SerializedAXNode>();
 		const inMenu = new Set<number>();
 		const trees: FrameSnapshot[] = [{ frame: page.mainFrame(), snapshot }, ...frameSnapshots];
+		const candidates: ObservationCandidate[] = [];
 		for (const tree of trees) {
 			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
-			await collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
+			collectObservationCandidates(tree.frame, tree.snapshot, candidates, {
 				includeAll,
-				viewportOnly,
 				compact: options.compact ?? false,
 				interactiveAncestors,
-				inMenu,
 			});
+		}
+		const visibility = viewportOnly
+			? await batchCheckInViewport(
+					candidates.map(candidate => candidate.observed),
+					options.signal,
+				)
+			: undefined;
+		for (let i = 0; i < candidates.length; i++) {
+			if (visibility && !visibility[i]) continue;
+			const candidate = candidates[i]!;
+			const id = this.observeElement(candidate.observed);
+			if (candidate.underMenu) inMenu.add(id);
+			entries.push(buildObservationEntry(id, candidate.node));
 		}
 		await this.#addObservationPaths(entries, inMenu, options.signal);
 		const scroll = (await untilAborted(options.signal, () =>
@@ -4200,10 +4209,19 @@ export class WorkerCore {
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
 		if (opts.annotate) {
 			const observation = await this.#collectObservation({ signal });
+			const targets: Array<{ entry: ObservationEntry; observed: ObservedElement }> = [];
 			for (const entry of observation.elements) {
-				const handle = await this.#resolveCachedHandle(entry.id);
-				const box = await untilAborted(signal, () => handle.boundingBox()).catch(() => null);
+				const observed = this.#observedElements.get(entry.id);
+				if (observed) targets.push({ entry, observed });
+			}
+			const boxes = await batchBoundingBoxes(
+				targets.map(target => target.observed),
+				signal,
+			);
+			for (let i = 0; i < targets.length; i++) {
+				const box = boxes[i];
 				if (!box || box.width <= 0 || box.height <= 0) continue;
+				const { entry } = targets[i]!;
 				annotationTargets.push({
 					id: entry.id,
 					role: entry.role,
