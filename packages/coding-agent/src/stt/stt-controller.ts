@@ -5,9 +5,15 @@ import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
+import {
+	type RoleChainCandidate,
+	resolveConfiguredModelPatterns,
+	resolveRoleChain,
+	rolePriorityDefaults,
+} from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import { cfgRetryFallbackChains } from "../session/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
@@ -52,6 +58,11 @@ type CaptureFactory = (
 	signal: AbortSignal,
 ) => Promise<CaptureHandle>;
 
+/** Provider-qualified patterns naming the bundled local catalog; discovery cannot supply them. */
+function isLocalSelector(pattern: string): boolean {
+	return pattern.slice(0, pattern.indexOf("/")).toLowerCase() === "local";
+}
+
 /** Closes a microphone that opened after its start was cancelled; the capture is already torn down. */
 function stopLateRecorder(recorder: CaptureHandle): void {
 	try {
@@ -64,6 +75,7 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
 	awaitInitialBackgroundRefresh?(signal?: AbortSignal): Promise<void>;
+	isBackgroundRefreshPending?(): boolean;
 }
 
 export interface STTControllerDependencies {
@@ -181,13 +193,45 @@ export class STTController {
 		}
 	}
 
-	/** Whether resolution missed a configured provider-qualified selector (discovery may yet supply it). */
-	#isQualifiedMiss(first: RoleChainCandidate | undefined): boolean {
-		if (first?.replaces) return true;
-		if (first || !this.#registry) return false;
-		const role = this.#settings.getModelRole("dictation")?.trim();
-		if (!role) return false;
-		return (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).some(pattern => pattern.includes("/"));
+	/**
+	 * The first configured selector a qualified miss may be waiting on, or undefined when the
+	 * configured chain holds no non-`local` qualified selector (`local/*` is bundled/static, so
+	 * discovery cannot change its outcome). Mirrors {@link resolveRoleChain}: the primary plus the
+	 * configured `retry.fallbackChains.dictation` entries when a chain is set, otherwise the
+	 * built-in defaults alone. `first` only shapes the empty-chain case: a resolved candidate puts
+	 * the miss on `first.replaces`; an empty resolution may have missed any chain entry, because
+	 * the resolver only records a miss on a candidate that resolved.
+	 */
+	#qualifiedMissSelector(first: RoleChainCandidate | undefined): string | undefined {
+		const patterns: string[] = [];
+		const push = (selector: string) =>
+			patterns.push(...(resolveConfiguredModelPatterns(selector, this.#settings) ?? [selector]));
+		if (first) {
+			if (first.replaces) push(first.replaces);
+		} else if (this.#registry) {
+			const role = this.#settings.getModelRole("dictation")?.trim();
+			if (role) push(role);
+			const configured = cfgRetryFallbackChains.get(this.#settings).dictation;
+			for (const selector of Array.isArray(configured) ? configured : rolePriorityDefaults("dictation"))
+				push(selector);
+		}
+		return patterns.find(pattern => pattern.includes("/") && !isLocalSelector(pattern));
+	}
+
+	/** Whether a qualified dictation miss should wait for background discovery to settle. */
+	#shouldAwaitDiscovery(first: RoleChainCandidate | undefined): boolean {
+		const registry = this.#registry;
+		const selector = this.#qualifiedMissSelector(first);
+		if (!registry?.awaitInitialBackgroundRefresh || !selector) return false;
+		// `awaitInitialBackgroundRefresh` stays pending when no background pass ever starts (an
+		// SDK embedder that supplied its own registry manages discovery itself), and an unsettled
+		// initial waiter would hang `dictation_start` forever. Wait only while a background pass
+		// is actually in flight. Provider-pending alone does not count: a cold-cache provider
+		// reports `idle` (hence pending) even when no pass will ever run, so treating it as
+		// expected would reintroduce the hang. The CLI arms its refresh around session
+		// construction (before any dictation start can run), so a pass that will run is in
+		// flight by the time the gate is consulted.
+		return registry.isBackgroundRefreshPending?.() ?? false;
 	}
 
 	#resolveCandidate(): RoleChainCandidate | undefined {
@@ -260,7 +304,7 @@ export class STTController {
 		// A qualified selector that matched nothing may only be missing because
 		// background discovery has not settled yet; wait for it (abortably) and
 		// re-resolve once before warning and falling back.
-		if (this.#isQualifiedMiss(first) && this.#registry?.awaitInitialBackgroundRefresh) {
+		if (this.#shouldAwaitDiscovery(first)) {
 			await this.#registry.awaitInitialBackgroundRefresh(signal);
 			if (signal.aborted) return;
 			first = this.#resolveCandidate();

@@ -34,6 +34,7 @@ interface DiscoveryHarness {
 	releaseDiscovery: () => void;
 	discoveryStarted: Promise<void>;
 	fetchCalls: () => number;
+	isBackgroundRefreshPending: () => boolean;
 	[key: string]: unknown;
 	[Symbol.asyncDispose](): Promise<void>;
 }
@@ -43,7 +44,17 @@ interface DiscoveryHarness {
  * gate, behind a real `STTController` + `RpcDictationBridge`. Only the
  * hardware/transcription boundaries are spied on.
  */
-async function discoveryHarness(options: { settleFirst?: boolean } = {}): Promise<DiscoveryHarness> {
+async function discoveryHarness(
+	options: {
+		settleFirst?: boolean;
+		/** SDK-hosted: the embedder supplied the registry and manages discovery itself, so no background pass ever starts. */
+		startRefresh?: boolean;
+		dictationRole?: string;
+		fallbackChain?: string[];
+		offline?: boolean;
+		sessionProvider?: string;
+	} = {},
+): Promise<DiscoveryHarness> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-dictation-discovery-"));
 	const modelsPath = path.join(dir, "models.json");
 	fs.writeFileSync(
@@ -72,15 +83,18 @@ async function discoveryHarness(options: { settleFirst?: boolean } = {}): Promis
 		}
 		return new Response("not found", { status: 404 });
 	};
-	const settings = Settings.isolated();
-	settings.setModelRole("dictation", "gw/whisper-gw");
+	const init: Record<string, unknown> = {};
+	if (options.fallbackChain) init["retry.fallbackChains"] = { dictation: options.fallbackChain };
+	if (options.offline) init["models.offline"] = true;
+	const settings = Settings.isolated(init);
+	settings.setModelRole("dictation", options.dictationRole ?? "gw/whisper-gw");
 	const registry = new ModelRegistry(authStorage, modelsPath, {
 		settings,
 		cacheDbPath: path.join(dir, "models.db"),
 		fetch: fetchImpl,
 	});
-	registry.refreshInBackground("online");
-	await started.promise;
+	if (options.startRefresh !== false) registry.refreshInBackground("online");
+	if (options.startRefresh !== false) await started.promise;
 	if (options.settleFirst) {
 		gate.resolve();
 		await registry.awaitInitialBackgroundRefresh();
@@ -91,7 +105,7 @@ async function discoveryHarness(options: { settleFirst?: boolean } = {}): Promis
 		settings,
 		registry,
 		getSessionId: () => "session-1",
-		getSessionProvider: () => undefined,
+		getSessionProvider: () => options.sessionProvider,
 	});
 	const bridge = new RpcDictationBridge(
 		session,
@@ -104,6 +118,7 @@ async function discoveryHarness(options: { settleFirst?: boolean } = {}): Promis
 		releaseDiscovery: () => gate.resolve(),
 		discoveryStarted: started.promise,
 		fetchCalls: () => calls,
+		isBackgroundRefreshPending: () => registry.isBackgroundRefreshPending(),
 		async [Symbol.asyncDispose]() {
 			gate.resolve();
 			controller.dispose();
@@ -165,6 +180,72 @@ describe("rpc dictation discovery wait", () => {
 		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
 		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "cancelled", text: "" });
 		expect(h.fetchCalls()).toBeGreaterThan(0);
+	});
+
+	test("waits for a gateway reached only through the configured fallback chain when the primary is unqualified", async () => {
+		// Nothing resolves before discovery (`nope` primary, `gw/whisper-gw` configured fallback),
+		// so the chain is empty and the missed gateway sits in the fallback, not the primary.
+		await using h = await discoveryHarness({ dictationRole: "nope", fallbackChain: ["gw/whisper-gw"] });
+		const { startStream } = spyLocalFallback();
+		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "gateway transcript",
+			usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
+		});
+		const started = h.bridge.start("fallback-gw");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(startStream).not.toHaveBeenCalled();
+		expect(transcribe).not.toHaveBeenCalled();
+		h.releaseDiscovery();
+		await started;
+		expect(await h.bridge.stop()).toEqual({ text: "gateway transcript" });
+		const model = transcribe.mock.calls[0]?.[0];
+		expect(`${model.provider}/${model.id}`).toBe("gw/whisper-gw");
+		expect(startStream).not.toHaveBeenCalled();
+	});
+
+	test("does not wait indefinitely when no background discovery ever starts for a supplied registry", async () => {
+		// SDK-hosted: no `refreshInBackground` pass runs, so `awaitInitialBackgroundRefresh`
+		// would stay pending forever; the stale qualified selector must fall back at once.
+		await using h = await discoveryHarness({ startRefresh: false, dictationRole: "local/not-in-the-catalog" });
+		const { isCached, download, startStream } = spyLocalFallback();
+		let stream: asr.SttStreamOptions | undefined;
+		startStream.mockImplementation((_key, options) => {
+			stream = options;
+			return { pushAudio: () => {}, cancel: () => {}, stop: async () => "hello world" };
+		});
+		expect(h.isBackgroundRefreshPending()).toBe(false);
+		await h.bridge.start("sdk-hosted");
+		expect(stream).toBeDefined();
+		expect(await h.bridge.stop()).toEqual({ text: "hello world" });
+		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "sdk-hosted", text: "hello world" });
+		expect(isCached).toHaveBeenCalled();
+		// The resolved local model warms in the background once recording starts.
+		expect(download.mock.calls.length).toBeLessThanOrEqual(1);
+		expect(h.fetchCalls()).toBe(0);
+	});
+
+	test("an offline active-provider refusal is not delayed behind unrelated discovery", async () => {
+		// `local/fluid-speech-pro` resolves but the offline filter rejects it for a non-local
+		// session provider; discovery cannot make a bundled local model belong to that provider.
+		await using h = await discoveryHarness({
+			dictationRole: "local/fluid-speech-pro",
+			offline: true,
+			sessionProvider: "anthropic",
+		});
+		const { startStream } = spyLocalFallback();
+		expect(h.isBackgroundRefreshPending()).toBe(true);
+		await expect(h.bridge.start("offline")).rejects.toThrow(
+			"No dictation model matches the active session provider in offline mode.",
+		);
+		expect(startStream).not.toHaveBeenCalled();
+		expect(h.frames.at(-1)).toEqual({
+			type: "dictation_end",
+			captureId: "offline",
+			text: "",
+			error: "No dictation model matches the active session provider in offline mode.",
+		});
 	});
 
 	test("control: a selector settled before the start uses the gateway model without waiting", async () => {
