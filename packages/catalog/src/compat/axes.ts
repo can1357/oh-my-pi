@@ -397,6 +397,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["ascii", "google"],
 	},
 	"tool-call-name-max-length": { key: "toolCallNameMaxLength", set: "catalog", shape: "scalar" },
+	/** Replay drops tool calls whose arguments never parsed (`__parseError`), together with their results. */
+	"drop-unparsed-tool-calls": {
+		key: "dropUnparsedToolCalls",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"preserves-max-output-tokens": {
 		key: "preservesMaxOutputTokens",
 		set: "catalog",
@@ -458,6 +465,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
+	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.

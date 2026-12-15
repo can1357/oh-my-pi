@@ -7,7 +7,8 @@ import rules from "./rules.json";
 import type { CompiledAuthProvider } from "./types";
 
 const providers = rules.auth.providers as readonly CompiledAuthProvider[];
-const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+const byId: Partial<Record<string, CompiledAuthProvider>> = Object.create(null);
+for (const provider of providers) byId[provider.id] = provider;
 /** Instants at which a scheduled `disabled … from=` takes effect, ascending. */
 const scheduledDisables = providers
 	.flatMap(p => (p.disabled !== undefined && p.disabledFrom !== undefined ? [p.disabledFrom] : []))
@@ -56,9 +57,10 @@ export function providerLoginWarning(provider: string): string | undefined {
 	return byId[provider]?.loginWarning;
 }
 
-/** What surfaces call `provider` once an account is linked (`connected-name "<text>"`), if declared. */
-export function providerConnectedName(provider: string): string | undefined {
-	return byId[provider]?.connectedName;
+/** The provider's display label outside sign-in prompts: `connected-name`, `name`, then its exact id. */
+export function providerDisplayName(provider: string): string {
+	const entry = byId[provider];
+	return entry?.connectedName ?? entry?.name ?? provider;
 }
 
 /** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */

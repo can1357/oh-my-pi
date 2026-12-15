@@ -188,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
@@ -654,8 +656,8 @@ export interface CompiledAuthProvider {
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
-	 * What every surface calls the provider once an account is linked (such as
-	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 * Overrides `name` on provider displays (such as "Acme Pro plan");
+	 * sign-in prompts for unlinked accounts still use `name`.
 	 */
 	connectedName?: string;
 	/**

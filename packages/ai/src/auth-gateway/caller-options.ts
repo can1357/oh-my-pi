@@ -69,6 +69,7 @@ const OPTION_TIERS = {
 	kimiApiFormat: "gateway",
 	syntheticApiFormat: "gateway",
 	preferWebsockets: "gateway",
+	streamFunctionCallArguments: "gateway",
 	maxHttpAttempts: "gateway",
 	maxRetryDelayMs: "gateway",
 	streamFirstEventTimeoutMs: "gateway",

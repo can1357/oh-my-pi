@@ -101,7 +101,7 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 		}
 		case "help": {
 			const prelude = mentionedPrelude(url);
-			return prelude && make("integrations", prelude.name);
+			return prelude && make("integrations", prelude.label);
 		}
 		case "ssh": {
 			const slash = rest.indexOf("/");

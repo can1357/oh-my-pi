@@ -141,7 +141,13 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
+				headers: {
+					...model.headers,
+					...(await model.resolveHeaders?.(options.signal)),
+					Authorization: `Bearer ${key}`,
+					Accept: "application/json",
+					...init?.headers,
+				},
 				signal: options.signal,
 			});
 			if (!response.ok) throw await responseError(response, model);
