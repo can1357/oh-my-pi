@@ -311,10 +311,10 @@ export class ComposerPredictionController {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
-			cleanup.abort();
-			await deadlinePromise;
 			if (this.#abort === abort) this.#abort = undefined;
 			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
+			cleanup.abort();
+			await deadlinePromise;
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
