@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- Fixed retiring lines flashing twice while entering scrollback on terminals without synchronized output ([#21903](https://github.com/can1357/oh-my-pi/issues/21903), [#23015](https://github.com/can1357/oh-my-pi/pull/23015) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+- Fixed stale terminal text appearing in blank lines or entering scrollback when the inline viewport grows or a repaint shifts rows ([#21903](https://github.com/can1357/oh-my-pi/issues/21903), [#23015](https://github.com/can1357/oh-my-pi/pull/23015) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
 - Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.

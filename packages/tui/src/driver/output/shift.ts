@@ -20,7 +20,7 @@ export type ShiftStep =
 	| { readonly kind: "write"; readonly row: number };
 
 /** Matched (current index, target index) pairs: a longest common subsequence of the non-blank rows. */
-function matchRows(current: readonly string[], target: readonly string[]): [number, number][] {
+function matchRows(current: readonly (string | undefined)[], target: readonly string[]): [number, number][] {
 	const n = current.length;
 	const m = target.length;
 	// LCS lengths of current[i..] and target[j..], flattened at i * (m + 1) + j.
@@ -48,8 +48,8 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
 }
 
 /**
- * Plan the steps from `current` to `target` (equal lengths: the region's
- * rows from its top to the screen bottom). With `topIsScreenTop` no line is
+ * Plan the steps from `current` (the region to the screen bottom, undefined for unowned rows) to
+ * `target` (the prefix we own after the shifts). With `topIsScreenTop` no line is
  * ever deleted at region row 0: some terminals (Terminal.app) archive a
  * line deleted on the screen's first row into scrollback; a row that must
  * move up to row 0 is deleted from below it and rewritten there instead.
@@ -58,11 +58,11 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
  * terminal presents atomically (synchronized output) can skip that.
  */
 export function planShift(
-	current: readonly string[],
+	current: readonly (string | undefined)[],
 	target: readonly string[],
 	{ topIsScreenTop, avoidDuplicates }: { readonly topIsScreenTop: boolean; readonly avoidDuplicates: boolean },
 ): ShiftStep[] {
-	const length = target.length;
+	const length = current.length;
 	// Simulated region: indexes into `current`, -1 for a blank row.
 	const sim: number[] = current.map((_, index) => index);
 	const steps: ShiftStep[] = [];
@@ -87,8 +87,8 @@ export function planShift(
 			steps.push({ kind: "insert", row: at, count: to - at });
 		}
 	}
-	const shown = (row: number): string => (sim[row]! < 0 ? "" : current[sim[row]!]!);
-	for (let row = 0; row < length; row++) {
+	const shown = (row: number): string | undefined => (sim[row]! < 0 ? "" : current[sim[row]!]);
+	for (let row = 0; row < target.length; row++) {
 		const text = target[row]!;
 		if (shown(row) === text) continue;
 		if (avoidDuplicates) {
@@ -101,6 +101,10 @@ export function planShift(
 			}
 		}
 		steps.push({ kind: "write", row });
+	}
+	// IL can push an old owned row past the target. Erase that copy, not unrelated host rows.
+	for (let row = target.length; row < length; row++) {
+		if (shown(row)) steps.push({ kind: "clear", row });
 	}
 	return steps;
 }

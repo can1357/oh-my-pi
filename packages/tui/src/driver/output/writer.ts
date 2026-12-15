@@ -856,6 +856,7 @@ export class FrameWriter {
 		}
 		// Compare plain rows before adding one-shot control sequences: a resize
 		// can already have scrolled some of these rows beyond the writer's reach.
+		const plainPast = history?.marks ? past.slice() : undefined;
 		if (history?.marks) {
 			for (const { row, before, after } of history.marks) {
 				const index = row - skipped;
@@ -905,7 +906,7 @@ export class FrameWriter {
 			}
 		}
 		const pen = shift
-			? this.#shifted(stream, past.length, viewport.length, streamWidths)
+			? this.#shifted(stream, past.length, viewport.length, streamWidths, !sync, plainPast)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
@@ -959,19 +960,41 @@ export class FrameWriter {
 	 * push them out, then surviving rows shift into place and only rows
 	 * that still differ are rewritten. Returns a pen in viewport-top rows.
 	 */
-	#shifted(stream: readonly string[], h: number, n: number, widths: readonly (number | undefined)[]): Pen {
+	#shifted(
+		stream: readonly string[],
+		h: number,
+		n: number,
+		widths: readonly (number | undefined)[],
+		avoidDuplicates: boolean,
+		plainPast?: readonly string[],
+	): Pen {
 		const height = this.#rows;
 		const top = this.#topLo;
 		const existing = height - top;
-		const current = Array.from({ length: existing }, (_, row) => this.#shown[row] ?? "");
+		// The terminal can still hold text below the old viewport. A DL can bring those
+		// rows into view; only a line feed at the bottom is known to introduce a blank.
+		const current = avoidDuplicates ? this.#shown.slice() : this.#shown;
 		const pen = new Pen(this.#cursorRow, existing);
 		const scroll = Math.max(0, top + h + n - height);
 		const pushed = Math.max(0, scroll - top);
 		// Rows past the screen bottom are reached with line feeds there, which scroll.
 		for (let row = 0; row < pushed; row++) {
-			if (current[row] === stream[row]) continue;
+			const text = stream[row]!;
+			if (current[row] === text) continue;
+			// Unlike the rows that stay on-screen, these rows are painted before the shift plan.
+			// Clear their stale live copy first and let that plan see the erase.
+			const plain = plainPast?.[row] ?? text;
+			if (avoidDuplicates && plain !== "") {
+				for (let other = row + 1; other < current.length; other++) {
+					const otherStream = plainPast?.[other] ?? stream[other];
+					if (current[other] !== plain || otherStream === plain) continue;
+					pen.goto(other);
+					pen.out += drawRow("", this.#columns);
+					current[other] = "";
+				}
+			}
 			pen.goto(row);
-			pen.out += drawRow(stream[row]!, this.#columns, 0, widths[row]);
+			pen.out += drawRow(text, this.#columns, 0, widths[row]);
 		}
 		// Line feeds on the bottom row push the rest out (pen rows are content rows: the bottom is existing - 1 + scroll).
 		if (scroll > 0) pen.goto(existing - 1 + scroll);
@@ -979,12 +1002,16 @@ export class FrameWriter {
 		const regionTop = Math.max(0, top - scroll);
 		const regionHeight = height - regionTop;
 		// Region row r shows content row r + pushed: an old row still on screen, or a blank a line feed brought.
-		const before = Array.from({ length: regionHeight }, (_, row) => current[row + pushed] ?? "");
-		const after = Array.from({ length: regionHeight }, (_, row) => stream[row + pushed] ?? "");
+		const before = Array.from({ length: regionHeight }, (_, row) =>
+			row + pushed < existing ? current[row + pushed] : "",
+		);
+		// Simulate shifts all the way to the bottom, but paint only rows we own or are taking over.
+		const owned = Math.max(this.#shown.length, stream.length) - pushed;
+		const after = Array.from({ length: owned }, (_, row) => stream[row + pushed] ?? "");
 		// Region row r is content row r + pushed.
 		const plan = planShift(before, after, {
 			topIsScreenTop: regionTop === 0,
-			avoidDuplicates: !this.#options.synchronizedOutput(),
+			avoidDuplicates,
 		});
 		for (const step of plan) {
 			pen.goto(step.row + pushed);

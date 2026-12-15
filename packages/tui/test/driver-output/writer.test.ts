@@ -174,6 +174,36 @@ describe("cursor", () => {
 });
 
 describe("unsynchronized frames", () => {
+	it("leaves host rows pushed below a growing viewport alone", () => {
+		const vt = new Vt({ rows: 5, sync: false });
+		vt.term.write("\x1b[2;1Hhost\x1b[H");
+		vt.present({ viewport: ["old"], cursor: null });
+		vt.present({ viewport: ["new", "old"], cursor: null });
+		expect(vt.screen().slice(0, 3)).toEqual(["new", "old", "host"]);
+	});
+
+	it("clears an old live row before duplicating it above the scrollback boundary", () => {
+		const vt = new Vt({ rows: 4, sync: false });
+		vt.present({ viewport: ["work", "shared", "old", "dock"], cursor: null });
+		const viewport = ["still working", "new", "old", "dock"];
+		const { screens } = vt.presentObserved({ history: { id: 1, rows: ["shared"] }, viewport, cursor: null });
+		for (const screen of screens) expect(duplicated(screen)).toEqual([]);
+		expect(vt.transcript()).toEqual(["shared", ...viewport]);
+	});
+
+	it("clears an old live row before duplicating an OSC 133-marked retiring row", () => {
+		const vt = new Vt({ rows: 4, sync: false });
+		vt.present({ viewport: ["work", "shared", "old", "dock"], cursor: null });
+		const viewport = ["still working", "new", "old", "dock"];
+		const { screens } = vt.presentObserved({
+			history: { id: 1, rows: ["shared"], marks: [{ row: 0, before: "\x1b]133;A\x07", after: "" }] },
+			viewport,
+			cursor: null,
+		});
+		for (const screen of screens) expect(duplicated(screen)).toEqual([]);
+		expect(vt.transcript()).toEqual(["shared", ...viewport]);
+	});
+
 	it("never shows a row twice while content scrolls under fixed chrome", () => {
 		const vt = new Vt({ columns: 24, rows: 8, sync: false });
 		vt.present({ viewport: [...lines("line ", 1, 6), "status", "editor"], cursor: null });
@@ -321,19 +351,51 @@ describe("drawRow trailing space trimming", () => {
 });
 
 describe("synchronized shifting and fullscreen DECSTBM", () => {
-	it("rewrites and erases unowned host text when synchronized frame starts with or expands into blank row", () => {
-		const vt = new Vt({ columns: 20, rows: 4, sync: true });
-		vt.term.write("stale host text");
-		vt.writer.start({ row: 0, col: 0 });
-		vt.present({ viewport: [""], cursor: null });
-		expect(vt.screen()[0]).toBe("");
+	it.each([true, false])(
+		"erases unowned host text when a frame starts with or grows into a blank row (sync: %s)",
+		sync => {
+			const vt = new Vt({ columns: 20, rows: 4, sync });
+			vt.term.write("stale host text");
+			vt.writer.start({ row: 0, col: 0 });
+			vt.present({ viewport: [""], cursor: null });
+			expect(vt.screen()[0]).toBe("");
 
-		const vt2 = new Vt({ columns: 20, rows: 4, sync: true });
-		vt2.term.write("row0\r\nstale row 1\x1b[H");
-		vt2.writer.start({ row: 0, col: 0 });
-		vt2.present({ viewport: ["live"], cursor: null });
-		vt2.present({ viewport: ["live", ""], cursor: null });
-		expect(vt2.screen().slice(0, 2)).toEqual(["live", ""]);
+			const vt2 = new Vt({ columns: 20, rows: 4, sync });
+			vt2.term.write("row0\r\nstale row 1\x1b[H");
+			vt2.writer.start({ row: 0, col: 0 });
+			vt2.present({ viewport: ["live"], cursor: null });
+			vt2.present({ viewport: ["live", ""], cursor: null });
+			expect(vt2.screen().slice(0, 2)).toEqual(["live", ""]);
+		},
+	);
+
+	it.each([true, false])("clears stale text pulled up from below the viewport by a line deletion (sync: %s)", sync => {
+		const vt = new Vt({ rows: 6, sync });
+		vt.term.write("\x1b[5;1Hold status\x1b[H");
+		vt.present({ viewport: ["old", "one", "two", "three"], cursor: null });
+		expect(vt.screen()[4]).toBe("old status"); // Not part of the viewport yet.
+		vt.present({ viewport: ["one", "two", "three", ""], cursor: null });
+		expect(vt.screen().slice(0, 4)).toEqual(["one", "two", "three", ""]);
+	});
+
+	it.each([true, false])("erases an old status row shifted past the end of the viewport (sync: %s)", sync => {
+		const vt = new Vt({ rows: 6, sync });
+		vt.present({ viewport: ["one", "two", "three", "old status"], cursor: null });
+		vt.present({ viewport: ["new", "one", "two", "three"], cursor: null });
+		expect(vt.screen()).toEqual(["new", "one", "two", "three", "", ""]);
+	});
+
+	it.each([true, false])("does not commit unknown text as a blank history separator (sync: %s)", sync => {
+		const vt = new Vt({ rows: 4, sync });
+		vt.term.write("\x1b[2;1Hold status\x1b[H");
+		vt.present({ viewport: ["tool"], cursor: null });
+		vt.present({
+			history: { id: 1, rows: ["tool", "", "done"] },
+			viewport: ["one", "two", "three", "dock"],
+			cursor: null,
+		});
+		expect(vt.scrollback()).toEqual(["tool", "", "done"]);
+		expect(vt.screen()).toEqual(["one", "two", "three", "dock"]);
 	});
 
 	it("shifts synchronized inline rows on history retirement or >=3 changed rows, and skips shifts for 1-2 row edits", () => {
