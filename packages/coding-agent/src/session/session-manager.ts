@@ -2912,6 +2912,15 @@ export class SessionManager {
 			for (const entry of entries) text += this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				const generationBefore = writer.bindingGeneration?.();
+				// A rebind during writer acquisition is invisible to the generation
+				// fence (both samples come from the new binding), so recheck
+				// session ownership after acquiring the writer, before appending.
+				if (generationBefore !== undefined && this.#continuationReason()) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#rewriteSynchronously();
+					return;
+				}
 				writer.appendSync(text);
 				if (
 					generationBefore !== undefined &&
@@ -4486,6 +4495,12 @@ export class SessionManager {
 				},
 				{ ignorePriorError: true },
 			);
+			// An ownership-refused rewrite left revised entries only in memory:
+			// persist them (as a lease-lost continuation) before close succeeds.
+			if (this.#rewriteRequired && this.#sessionFile && this.#storage.existsSync(this.#sessionFile)) {
+				this.#fileIsCurrent = false;
+				this.#rewriteSynchronously();
+			}
 			await this.#drainArtifactCopies();
 			await this.#dropIfEmptyAndNoDraft();
 			// Wait for any queued backing writes (IndexedSessionStorage per-path
