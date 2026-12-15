@@ -46,17 +46,41 @@ async function runCase(extraArgs: string[]) {
 		const deadline = Date.now() + 8_000;
 		while (agentEnds.length < 2 && Date.now() < deadline) await Bun.sleep(200);
 		await Bun.sleep(500);
+		// The gated job's own completion proof, independent of delivery:
+		// the child tees its output to this file when it finishes. In the
+		// opt-out case no delivery reaches the transcript (dropped at run
+		// close), so this file is the only completion signal there.
+		const jobDoneFile = await fs
+			.readFile(path.join(directory, "wait-async-job-done.txt"), "utf8")
+			.catch(() => "");
 		const capture = JSON.parse(await fs.readFile(path.join(directory, "wait-async-capture.json"), "utf8")) as {
 			waitShellJobs?: boolean;
 			waitAsync?: boolean;
 		};
-		const messages = (await client.getMessages().catch(() => [])) as unknown[];
+		const messages = (await client.getMessages().catch(() => [])) as {
+			role?: string;
+			content?: { type?: string; text?: string }[];
+		}[];
 		const all = JSON.stringify(messages);
+		// The finished job's output is delivered as a custom system-notice
+		// message carrying the "Background job" delivery; the marker also
+		// appears in the first assistant tool call's command text, so
+		// completion must be read from those deliveries, not the transcript.
+		const deliveries = messages.filter(message => message.role === "custom");
+		const deliveryText = deliveries
+			.map(message => JSON.stringify(message.content ?? []))
+			.join("\n");
+		const hasDelivery = deliveries.some(message =>
+			JSON.stringify(message.content ?? []).includes("Background job"),
+		);
 		return {
 			capture,
 			agentEndCount: agentEnds.length,
-			hasJobMarker: all.includes("JOB_DONE_42"),
-			hasAsyncResult: all.includes("async-result"),
+			hasJobMarker: jobDoneFile.includes("JOB_DONE_42"),
+			// The stored delivery is the session's async-result wake message
+			// rendered as a custom system-notice, so the delivery itself
+			// (plus the wake turn it drives) is the async-result signal.
+			hasAsyncResult: hasDelivery && deliveryText.includes("Background job"),
 			hasWoke: all.includes("WOKE_AFTER_JOB"),
 		};
 	} finally {

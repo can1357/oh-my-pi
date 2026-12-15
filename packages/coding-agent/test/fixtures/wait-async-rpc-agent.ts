@@ -37,7 +37,10 @@ const cwd = process.cwd();
 const gatePath = path.join(cwd, "wait-async-first-agent-end.gate");
 fs.rmSync(gatePath, { force: true });
 const gateArg = `'${gatePath.replace(/'/g, "'\\''")}'`;
-const jobCommand = `(while ! test -f ${gateArg}; do sleep 0.05; done; echo JOB_DONE_42) & sleep 0.3`;
+const donePath = path.join(cwd, "wait-async-job-done.txt");
+fs.rmSync(donePath, { force: true });
+const doneArg = `'${donePath.replace(/'/g, "'\\''")}'`;
+const jobCommand = `(while ! test -f ${gateArg}; do sleep 0.05; done; echo JOB_DONE_42 | tee ${doneArg}) & sleep 0.3`;
 
 registerMockApi();
 let bashCalls = 0;
