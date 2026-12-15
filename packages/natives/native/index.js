@@ -23,6 +23,7 @@ const nativeBindings = loadNative();
 // --- generated native exports (do not edit) ---
 // classes
 export const AudioCapture = nativeBindings.AudioCapture ?? missingNativeClass("AudioCapture");
+export const AudioCaptureOpening = nativeBindings.AudioCaptureOpening ?? missingNativeClass("AudioCaptureOpening");
 export const AudioPlayback = nativeBindings.AudioPlayback ?? missingNativeClass("AudioPlayback");
 export const ConsoleInputReader = nativeBindings.ConsoleInputReader ?? missingNativeClass("ConsoleInputReader");
 export const DesktopFrameFeed = nativeBindings.DesktopFrameFeed ?? missingNativeClass("DesktopFrameFeed");
