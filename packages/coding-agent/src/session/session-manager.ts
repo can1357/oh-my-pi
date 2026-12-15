@@ -3209,6 +3209,7 @@ export class SessionManager {
 
 		const epoch = this.#diskEpoch;
 		const line = this.#lineFor(entry);
+		let published = false;
 		await this.#scheduleDiskWork(
 			async () => {
 				if (this.#released) return;
@@ -3244,18 +3245,12 @@ export class SessionManager {
 							},
 						});
 						if (!titleRefused) {
+							published = true;
 							if (!this.#released && this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 							return;
 						}
 					}
-					if (this.#released) {
-						if (this.#sessionFile && this.#landedRewriteHolds(this.#sessionFile, entry)) return;
-						this.#noteDiskFailure(
-							new Error("Session title changes were not saved before the journal was sealed."),
-						);
-						return;
-					}
-					if (this.#diskEpoch !== epoch) return;
+					if (this.#released || this.#diskEpoch !== epoch) return;
 					if (moveRefused) {
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
@@ -3282,6 +3277,9 @@ export class SessionManager {
 			},
 			{ epoch },
 		);
+		if (this.#released && !published && this.#sessionFile && !this.#landedRewriteHolds(this.#sessionFile, entry)) {
+			this.#noteDiskFailure(new Error("Session title changes were not saved before the journal was sealed."));
+		}
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {

@@ -109,6 +109,23 @@ describe("queued session titles across lease loss", () => {
 		30_000,
 	);
 
+	it("does not acknowledge a title still queued at seal", async () => {
+		const manager = SessionManager.create(dirs.cwd);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing session file");
+		const original = await Bun.file(file).text();
+		const pending = manager.setSessionName("not published", "user");
+		manager.seal();
+		try {
+			expect(await pending).toBe(false);
+			await expect(manager.close()).rejects.toThrow("were not saved");
+			expect(await Bun.file(file).text()).toBe(original);
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	});
+
 	it("accepts a sealed title already published in a continuation before acknowledgement", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		const storage = new PausedTitleStorage("after append");
