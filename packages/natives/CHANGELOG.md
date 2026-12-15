@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `DesktopSession.axQuery` is replaced by `axFind`, which returns `{ nodes, complete, visited, truncated, unread }` so an empty result from a partial walk is distinguishable from absence
+- `AudioCapture` opens with `await AudioCapture.start(sampleRate, onAudio, signal?)` instead of its constructor: the microphone starts off the JS thread, and aborting `signal` stops waiting for a start the OS has not answered
 
 ### Added
 

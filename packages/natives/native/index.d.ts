@@ -6,8 +6,16 @@
  * rate.
  */
 export declare class AudioCapture {
-  /** Open the default microphone and deliver low-latency mono PCM chunks. */
-  constructor(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void)
+  /**
+   * Open the default microphone and deliver low-latency mono PCM chunks.
+   *
+   * The device opens on its own thread: the OS audio service can hold a
+   * capture start indefinitely (macOS does while a microphone permission
+   * prompt is unanswered), and the JS thread must stay free meanwhile.
+   * Aborting `signal` rejects at once; a start that completes afterwards
+   * releases the microphone on that thread.
+   */
+  static start(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void, signal?: unknown | undefined | null): Promise<AudioCapture>
   /** Stop capture immediately and release the microphone. */
   stop(): void
 }

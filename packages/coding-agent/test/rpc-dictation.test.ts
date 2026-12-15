@@ -66,7 +66,7 @@ function sttHarness(
 	provider: string,
 	id: string,
 	apiKey: string,
-	openMic: (onAudio: (error: Error | null, samples: Float32Array) => void) => { stop(): void },
+	openMic: (onAudio: (error: Error | null, samples: Float32Array) => void) => Promise<{ stop(): void }>,
 	settingsOverrides?: Record<string, unknown>,
 ) {
 	const model = getBundledModel(provider, id);
@@ -208,7 +208,7 @@ describe("RpcDictationBridge", () => {
 			};
 		});
 		const micStop = vi.fn();
-		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", () => ({ stop: micStop }));
+		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", async () => ({ stop: micStop }));
 		await bridge.start("local");
 		stream?.onPartial?.("hel");
 		stream?.onPartial?.("hello");
@@ -230,7 +230,7 @@ describe("RpcDictationBridge", () => {
 			preflight.resolve();
 			return pending.promise;
 		});
-		const openMic = vi.fn(() => ({ stop: vi.fn() }));
+		const openMic = vi.fn(async () => ({ stop: vi.fn() }));
 		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", openMic);
 		const rejected = bridge.start("preflight").catch((error: unknown) => error);
 		await preflight.promise;
@@ -249,7 +249,7 @@ describe("RpcDictationBridge", () => {
 			"openai",
 			"whisper-1",
 			"cloud-key",
-			callback => {
+			async callback => {
 				audio = callback;
 				return { stop: micStop };
 			},

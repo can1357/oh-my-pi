@@ -102,6 +102,8 @@ export class LiveSessionController {
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
 	#endpoint: LiveEndpoint | undefined;
 	readonly #transportAbort = new AbortController();
+	/** Aborts a microphone start still in flight: the OS may hold it indefinitely (an unanswered permission prompt). */
+	readonly #captureAbort = new AbortController();
 	readonly #callId = Symbol("live voice call");
 	#recorder: AudioCapture | undefined;
 	#unsubscribeSession: (() => void) | undefined;
@@ -212,13 +214,17 @@ export class LiveSessionController {
 				this.#refreshAudioPhase();
 				return;
 			}
-			const recorder = new AudioCapture(16_000, (error, samples) => {
-				if (error) {
-					this.#reportFailure(error);
-					return;
-				}
-				this.#handleMicrophoneAudio(samples);
-			});
+			const recorder = await AudioCapture.start(
+				16_000,
+				(error, samples) => {
+					if (error) {
+						this.#reportFailure(error);
+						return;
+					}
+					this.#handleMicrophoneAudio(samples);
+				},
+				this.#captureAbort.signal,
+			);
 			if (this.#stopped) {
 				try {
 					recorder.stop();
@@ -231,7 +237,8 @@ export class LiveSessionController {
 			this.#refreshAudioPhase();
 		} catch (cause) {
 			const error = toError(cause);
-			this.#reportFailure(error);
+			// A stop during startup owns the terminal callback; it is not a failure of the start.
+			if (!this.#stopped) this.#reportFailure(error);
 			await this.stop();
 			throw error;
 		}
@@ -261,6 +268,7 @@ export class LiveSessionController {
 
 	async #stop(): Promise<void> {
 		this.#stopped = true;
+		this.#captureAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (
 			this.#phase === "connecting" ||
