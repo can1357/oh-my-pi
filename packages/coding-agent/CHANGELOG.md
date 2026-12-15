@@ -58,6 +58,7 @@
 
 ### Fixed
 
+- Tab no longer replaces model roles such as `@plan` or `@default` with file paths in `/prewalk restart` ([#22960](https://github.com/can1357/oh-my-pi/issues/22960)).
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
