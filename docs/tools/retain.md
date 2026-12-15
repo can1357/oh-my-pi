@@ -126,7 +126,11 @@ Mnemopi:
    - `hindsight.retainOverlapTurns = 2`
    - `hindsight.retainContext = "omp"`
    - `hindsight.retainMode = "full-session"`
-- Hindsight auto-retain runs after a turn once `hindsight.retainEveryNTurns` new user turns arrived; when the session ends (`/exit`, a closed terminal, a signal) it retains the turns this process added since the last one (in `last-turn` mode, those plus `retainOverlapTurns`). Dispose waits for that final retain at most for the dispose call's memory budget (1.5 s, `SHUTDOWN_CONSOLIDATE_BUDGET_MS`, when it gives none) and cancels it past the deadline.
+- Hindsight auto-retain runs after a turn once `hindsight.retainEveryNTurns` new user turns arrived; when the session ends (`/exit`, a closed terminal, a signal) it retains the turns this process added since the last one. Dispose waits for that final retain at most for the dispose call's memory budget (1.5 s, `SHUTDOWN_CONSOLIDATE_BUDGET_MS`, when it gives none) and cancels it past the deadline.
+- In `last-turn` mode, every transcript retain (after a turn, at session end, or `/memory enqueue`) uses a `hindsight_retain` custom entry as a retain marker naming the last entry an earlier retain sent for the same server, bank, and tags:
+   - with a marker, it sends the messages after that entry plus `retainOverlapTurns` user turns before it; without a marker, it sends the last `retainEveryNTurns + retainOverlapTurns` user turns (at session end, the turns this process added plus `retainOverlapTurns`); `/memory enqueue` also sends at least the last `retainEveryNTurns + retainOverlapTurns` user turns again;
+   - before each send it appends a `hindsight_retain_pending` custom entry and waits for session storage to hold it; after a stop between the send and the marker, the next retain resends that window under its recorded document id before taking a new window;
+   - a fork created by `createBranchedSession` carries forward its parent's retain position.
 - Mnemopi retain settings:
    - `mnemopi.autoRetain = true`
    - `mnemopi.retainEveryNTurns = 4`
@@ -146,7 +150,7 @@ Mnemopi:
 
 - Hindsight storage is server-side. `hindsightBackend.clear(...)` drains the local queue, clears local cache/state, and warns that upstream deletion must happen in Hindsight UI or `deleteBank`.
 - Mnemopi storage is local SQLite. `mnemopiBackend.clear(...)` removes the database files for every active scoped bank and then rehydrates the backend when the session remains active.
-- Hindsight auto-retain uses the same bank but a different path than this tool: `retainSession(...)` extracts plain user/assistant transcript, strips `<memories>` / `<mental_models>` blocks, and calls single-item `retain(...)`.
+- Hindsight auto-retain uses the same bank but a different path than this tool: `retainSession(...)` in `full-session` mode and `#retainSinceMarker(...)` (the marker path) in `last-turn` mode both extract plain user/assistant transcripts, strip `<memories>` / `<mental_models>` blocks via `prepareRetentionTranscript(...)`, and call single-item `retain(...)`.
 - Mnemopi auto-retain stores prepared transcripts with `source: "coding-agent-transcript"`, `importance: 0.65`, `veracity: "unknown"`, and `memoryType: "episode"`.
 - Hindsight mental-model bootstrap lives in the shared backend: `HindsightSessionState.runMentalModelLoad(...)` optionally resolves seeds, creates missing models, then caches a rendered `<mental_models>` block for prompt injection.
 - Built-in Hindsight seeds are `user-preferences`, `project-conventions`, and `project-decisions`. `projectTagged: true` seeds inherit the active scope's retain tags; untagged seeds read the whole bank.

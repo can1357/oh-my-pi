@@ -41,20 +41,38 @@ export function retentionStart(entries: readonly SessionEntry[], header?: Sessio
  */
 export function extractMessages(entries: readonly SessionEntry[], start = 0): HindsightMessage[] {
 	const messages: HindsightMessage[] = [];
-
 	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message") continue;
-		const msg = entry.message;
-		const role = msg.role;
-		if (role !== "user" && role !== "assistant") continue;
-
-		const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
-		if (!hasSubstantiveContent(text)) continue;
-		messages.push({ role, content: text, timestamp: entry.timestamp });
+		const message = toHindsightMessage(entries[i]!);
+		if (message) messages.push(message);
 	}
-
 	return messages;
+}
+
+/** A message {@link extractMessages} keeps, with the id of the session entry it came from. */
+export interface HindsightMessageEntry {
+	entryId: string;
+	message: HindsightMessage;
+}
+
+/**
+ * The message {@link extractMessages} keeps from `entries[index]`, with that entry's id;
+ * undefined for an entry it leaves out. Reads no other entry, so a reader walking back
+ * from the newest entry reads only the entries it reaches.
+ */
+export function messageEntryAt(entries: readonly SessionEntry[], index: number): HindsightMessageEntry | undefined {
+	const entry = entries[index]!;
+	const message = toHindsightMessage(entry);
+	return message ? { entryId: entry.id, message } : undefined;
+}
+
+function toHindsightMessage(entry: SessionEntry): HindsightMessage | undefined {
+	if (entry.type !== "message") return undefined;
+	const msg = entry.message;
+	const role = msg.role;
+	if (role !== "user" && role !== "assistant") return undefined;
+	const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
+	if (!hasSubstantiveContent(text)) return undefined;
+	return { role, content: text, timestamp: entry.timestamp };
 }
 
 /**

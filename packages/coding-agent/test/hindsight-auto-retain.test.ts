@@ -92,12 +92,18 @@ beforeEach(() => {
 
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
-	const entries: unknown[] = [];
+	const entries: { id: string }[] = [];
+	/** Appends `entry` under a fresh id, as the session manager does. */
+	const append = (entry: object): string => {
+		const id = `entry-${entries.length + 1}`;
+		entries.push({ ...entry, id });
+		return id;
+	};
 	let turn = 0;
 	const addTurn = () => {
 		turn++;
-		entries.push({ type: "message", message: { role: "user", content: `question ${turn}` } });
-		entries.push({
+		append({ type: "message", message: { role: "user", content: `question ${turn}` } });
+		append({
 			type: "message",
 			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
 		});
@@ -106,7 +112,12 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	let owner: HindsightSessionState | undefined;
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager: {
+			getEntries: () => entries,
+			getEntry: (id: string) => entries.find(entry => entry.id === id),
+			appendCustomEntry: (customType: string, data?: unknown) => append({ type: "custom", customType, data }),
+			flush: async () => {},
+		},
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -466,7 +477,7 @@ describe("Hindsight retain at session end", () => {
 		// A newer snapshot of the same document lands while the older one is still being sent.
 		await h.state.retainQueue.persistTranscript({
 			sessionId: "sess",
-			documentId: "sess-1-1",
+			documentId: h.client.calls[0].options!.documentId!,
 			content: "newer snapshot",
 			context: "omp",
 			tags: [],
@@ -518,18 +529,25 @@ describe("Hindsight retain at session end", () => {
 		firstCancel.abort();
 		await first;
 
-		// The next range is still new: the aborted run never advanced lastRetainedTurn.
+		const [persisted] = await h.events();
+		const firstDocumentId = h.client.calls[0].options?.documentId;
+		expect(persisted.documentId).toBe(firstDocumentId);
+		expect(persisted.content).toContain("question 1");
+
 		h.client.blocking = false;
 		h.addTurn();
 		await h.state.retainRemainingTurns();
 
-		expect(h.client.calls.map(call => call.options?.documentId)).toEqual(["sess-1-1", "sess-1-2"]);
-		// The delivered range removed only its own durable copy; the older range stays for replay.
-		const pending = await h.events();
-		expect(pending.map(event => event.documentId)).toEqual(["sess-1-1"]);
+		expect(h.client.calls).toHaveLength(3);
+		expect(h.client.calls[1].options?.documentId).toBe(firstDocumentId);
+		expect(h.client.calls[1].transcript).toBe(h.client.calls[0].transcript);
+		expect(h.client.calls[2].options?.documentId).not.toBe(firstDocumentId);
+		expect(h.client.calls[2].transcript).toContain("question 2");
+		expect(h.client.calls[2].transcript).not.toContain("question 1");
+		expect(await h.events()).toEqual([]);
 	});
 
-	it("keys an aborted last-turn remainder by its turn range for replay", async () => {
+	it("keys an aborted last-turn remainder by its recorded window for replay", async () => {
 		const h = makeHarness({ retainMode: "last-turn", retainEveryNTurns: 3, retainOverlapTurns: 0 });
 		h.addTurn();
 		h.addTurn();
@@ -541,9 +559,10 @@ describe("Hindsight retain at session end", () => {
 		cancel.abort();
 		await remaining;
 
-		expect(h.client.calls[0].options?.documentId).toBe("sess-1-2");
+		const documentId = h.client.calls[0].options?.documentId;
+		expect(documentId).toMatch(/^sess-r-\d+$/);
 		const [persisted] = await h.events();
-		expect(persisted.documentId).toBe("sess-1-2");
+		expect(persisted.documentId).toBe(documentId);
 		expect(persisted.content).toContain("question 2");
 	});
 

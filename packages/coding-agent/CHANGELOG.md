@@ -86,6 +86,7 @@
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
 - Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
+- Fixed Hindsight `last-turn` auto-retain sending again the turns an earlier retain sent (apart from `retainOverlapTurns`) after a resume, `/clear`, a session switch or a fork, losing the window of a process stopped during a retain, and stalling on a window the bank refused with 400, 413 or 422 ([#21721](https://github.com/can1357/oh-my-pi/pull/21721) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 

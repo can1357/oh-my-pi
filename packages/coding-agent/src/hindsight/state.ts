@@ -5,8 +5,9 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi } from "./client";
+import { type HindsightClientApi, HindsightError, hindsightRecordedServer, REJECTED_PAYLOAD_STATUSES } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -14,7 +15,6 @@ import {
 	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
-	sliceLastTurnsByUserBoundary,
 	truncateRecallQuery,
 } from "./content";
 import {
@@ -23,6 +23,17 @@ import {
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
+import {
+	cutParts,
+	findRetainedThrough,
+	findUnfinishedRetain,
+	newestRetainPending,
+	nextDocumentTime,
+	nextRetainWindow,
+	persistRetainedThrough,
+	persistRetainPending,
+	toCodes,
+} from "./retain-entry";
 import { countUserTurns, extractMessages, retentionStart } from "./transcript";
 import {
 	type DrainResult,
@@ -50,6 +61,20 @@ const RETAIN_KIND_RANK: Record<RetainKind, number> = { auto: 0, remaining: 1, fo
 interface RecallOutcome {
 	context: string | null;
 	ok: boolean;
+}
+
+interface RetainOwnership {
+	headerId: string | undefined;
+	sessionFile: string | undefined;
+	scope: string;
+}
+
+interface RetainRequest {
+	documentId: string;
+	transcript: string;
+	timestamp: Date;
+	metadataSessionId: string;
+	signal?: AbortSignal;
 }
 /**
  * What a subagent alias reads from its parent state: the routing it copies and the
@@ -99,11 +124,14 @@ export interface HindsightSessionStateOptions {
  * `enqueue` resolves; flushes deliver every pending event for this destination,
  * including ones earlier processes left behind.
  *
- * Auto-retain (`HindsightSessionState.retainSession`) is not queued: it submits a
- * full transcript as one large item and already runs `async: true` server-side.
- * Its session-end `remaining` run is the exception: the payload is persisted here
+ * Transcript auto-retains (`HindsightSessionState.retainSession` in `full-session`
+ * mode, `#retainSinceMarker` in `last-turn` mode) are not queued: each submits a
+ * transcript as one item and already runs `async: true` server-side. Their
+ * session-end `remaining` run is the exception: the payload is persisted here
  * before the direct send, so a shutdown deadline can abort the send without
- * losing the turns.
+ * losing the turns. In `last-turn` mode that covers the windows the run reached:
+ * turns after an unfinished window it could not resend stay in the session file
+ * for the session's next retain.
  */
 export class HindsightRetainQueue {
 	readonly #state: HindsightSessionState;
@@ -470,134 +498,155 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Sends the transcript. `windowTurns` sizes the chunk in `last-turn` mode (default
-	 * `retainEveryNTurns + retainOverlapTurns`); `signal` cancels a retain that has not
-	 * been sent yet. `persist` marks the session-end remaining-turn retain: its payload
-	 * is written to the outbox first, replacing a stale pending snapshot of the same
-	 * document, so a shutdown deadline cannot drop it. `full-session` keeps its one
-	 * session document, and every delivered send drops any pending snapshot of it;
-	 * `last-turn` keys the document by the turns it covers, so a replay cannot
-	 * overwrite a snapshot of a different turn range.
+	 * The `full-session` retain: sends the whole transcript as the session's one document, with
+	 * its incremental cache (`last-turn` retains go through {@link #retainSinceMarker}); `signal`
+	 * cancels a retain that has not been sent yet. `persist` marks the session-end remaining-turn
+	 * retain: its payload is written to the outbox first, replacing a stale pending snapshot of the
+	 * same document, so a shutdown deadline cannot drop it. Every snapshot, a persisted session-end
+	 * one included, upserts the one session document, and every delivered send drops any pending
+	 * snapshot of it.
 	 */
 	async retainSession(
 		messages: HindsightMessage[],
-		options: {
-			windowTurns?: number;
-			signal?: AbortSignal;
-			persist?: { firstTurn: number; lastTurn: number };
-		} = {},
+		options: { signal?: AbortSignal; persist?: boolean } = {},
 	): Promise<void> {
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
-		const retainFullWindow = this.config.retainMode === "full-session";
-		const persist = options.persist;
-		let documentId: string;
-		let transcript: string;
-		let nextCachedTranscript: string | undefined;
+		const boundary = this.#lastRetainedMessageIndex;
 		let prefixKey = "";
-		let hashedThrough = 0;
-
-		if (retainFullWindow) {
-			// Every snapshot, a persisted session-end one included, upserts the one session
-			// document: it already holds every turn, so a second document would duplicate them.
-			documentId = this.sessionId;
-			const boundary = this.#lastRetainedMessageIndex;
-			if (boundary <= messages.length) prefixKey = extendRetentionPrefixKey("", messages, 0, boundary);
-			if (boundary > messages.length || prefixKey !== this.#lastRetainedPrefixKey) {
-				this.#lastRetainedMessageIndex = 0;
-				this.#cachedTranscript = "";
-				this.#lastRetainedPrefixKey = "";
-				prefixKey = "";
-			}
-			hashedThrough = this.#lastRetainedMessageIndex;
-			const newMessages = messages.slice(hashedThrough);
-			const { transcript: newPart } = prepareRetentionTranscript(newMessages, true, { includeTimestamps: true });
-			if (!newPart) return;
-			nextCachedTranscript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
-			transcript = nextCachedTranscript;
-		} else {
-			const windowTurns = options.windowTurns ?? this.config.retainEveryNTurns + this.config.retainOverlapTurns;
-			const target = sliceLastTurnsByUserBoundary(messages, windowTurns);
-			// Key a persisted remaining retain by session and turn range instead of the wall
-			// clock, so a replay after an aborted send replaces the same document on the server.
-			documentId = persist
-				? `${this.sessionId}-${persist.firstTurn}-${persist.lastTurn}`
-				: `${this.sessionId}-${retainedAt.getTime()}`;
+		if (boundary <= messages.length) prefixKey = extendRetentionPrefixKey("", messages, 0, boundary);
+		if (boundary > messages.length || prefixKey !== this.#lastRetainedPrefixKey) {
 			this.#lastRetainedMessageIndex = 0;
 			this.#cachedTranscript = "";
 			this.#lastRetainedPrefixKey = "";
-			const { transcript: windowTranscript } = prepareRetentionTranscript(target, true, { includeTimestamps: true });
-			if (!windowTranscript) return;
-			transcript = windowTranscript;
+			prefixKey = "";
 		}
-
-		const { conversationTags } = this.config;
-		const tags = conversationTags.length
-			? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
-			: this.retainTags;
-		let persisted: TranscriptReceipt | undefined;
-		if (persist) {
-			// Write-ahead: the shutdown budget may abort the request (or this process) before
-			// the server acknowledges it, and the outbox entry is what the next start drains.
-			try {
-				persisted = await this.retainQueue.persistTranscript({
-					sessionId: this.sessionId,
-					documentId,
-					content: transcript,
-					context: this.config.retainContext,
-					tags: tags ?? [],
-					timestamp: sourceTimestamp,
-				});
-			} catch (err) {
-				logger.warn("Hindsight: could not persist the last turns before retaining", {
-					bankId: this.bankId,
-					error: String(err),
-				});
-			}
-		}
+		const hashedThrough = this.#lastRetainedMessageIndex;
+		const newMessages = messages.slice(hashedThrough);
+		const { transcript: newPart } = prepareRetentionTranscript(newMessages, true, { includeTimestamps: true });
+		if (!newPart) return;
+		const transcript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
+		const request: RetainRequest = {
+			documentId: this.sessionId,
+			transcript,
+			timestamp: sourceTimestamp,
+			metadataSessionId: this.sessionId,
+			signal: options.signal,
+		};
+		if (options.persist) await this.#persistTranscript(request);
 
 		options.signal?.throwIfAborted();
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		const send = async () => {
-			options.signal?.throwIfAborted();
-			await this.client.retain(this.bankId, transcript, {
-				documentId,
-				context: this.config.retainContext,
-				metadata: { session_id: this.sessionId },
-				tags,
-				timestamp: sourceTimestamp,
-				async: true,
-				// Same mode as an outbox replay, so both paths overwrite the document identically.
-				updateMode: "replace",
-				signal: options.signal,
-			});
-			try {
-				if (retainFullWindow) {
-					// The live transcript holds every turn a pending snapshot of this document does, whoever
-					// wrote it: replaying that snapshot later would replace this send with older content.
-					await this.retainQueue.discardDocument(this.sessionId, documentId);
-				} else if (persisted) {
-					// Delivered directly: the durable copy is no longer needed. One a concurrent drain
-					// already sent is simply gone; one a newer snapshot replaced stays for delivery.
-					await this.retainQueue.discardTranscript(persisted);
-				}
-			} catch (err) {
-				logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
-					bankId: this.bankId,
-					error: String(err),
-				});
-			}
-		};
 		// A drain sending an older snapshot of this document must not land after the live transcript,
 		// nor start before the discard; until then its drains defer.
-		if (retainFullWindow) await this.retainQueue.deliverExclusively(send);
-		else await send();
-		if (nextCachedTranscript !== undefined) {
-			this.#cachedTranscript = nextCachedTranscript;
-			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
-			this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
-			this.#lastRetainedMessageIndex = messages.length;
+		await this.retainQueue.deliverExclusively(async () => {
+			options.signal?.throwIfAborted();
+			await this.#postRetain(request);
+			// The live transcript holds every turn a pending snapshot of this document does, whoever
+			// wrote it: replaying that snapshot later would replace this send with older content.
+			await this.#discardDelivered(() => this.retainQueue.discardDocument(this.sessionId, this.sessionId));
+		});
+		this.#cachedTranscript = transcript;
+		// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
+		this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
+		this.#lastRetainedMessageIndex = messages.length;
+	}
+
+	/**
+	 * Sends the window a pending record holds ({@link #retainSinceMarker}). `persist`, set for a
+	 * `remaining` retain, first writes the window to the outbox under the record's document and
+	 * session ids, so an abort stops only the direct send and the next start replays that same
+	 * document; a delivered send drops the copy. A window the bank refuses keeps its copy, which
+	 * the outbox quarantines for review.
+	 */
+	async #sendPendingRetain(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		pendingEntryId: string,
+		request: RetainRequest,
+		persist: boolean,
+	): Promise<"sent" | "refused" | "stale"> {
+		const persisted = persist ? await this.#persistTranscript(request) : undefined;
+		request.signal?.throwIfAborted();
+		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+		request.signal?.throwIfAborted();
+		if (!this.#ownsPending(sessionManager, ownership, pendingEntryId)) return "stale";
+		try {
+			await this.#postRetain(request);
+		} catch (err) {
+			if (err instanceof HindsightError && REJECTED_PAYLOAD_STATUSES.has(err.statusCode ?? 0)) {
+				logger.warn("Hindsight: retain refused by bank; passing over window", {
+					providerSessionId: this.sessionId,
+					bankId: this.bankId,
+					documentId: request.documentId,
+					status: err.statusCode,
+					error: String(err),
+				});
+				return "refused";
+			}
+			throw err;
 		}
+		// Delivered directly: the durable copy is no longer needed. One a concurrent drain
+		// already sent is simply gone; one a newer snapshot replaced stays for delivery.
+		if (persisted) await this.#discardDelivered(() => this.retainQueue.discardTranscript(persisted));
+		return "sent";
+	}
+
+	/**
+	 * Write-ahead of a remaining-turn transcript: the shutdown budget may abort the request (or
+	 * this process) before the server acknowledges it, and the outbox entry is what the next start
+	 * drains. Undefined when the outbox cannot take it; the direct send still goes.
+	 */
+	async #persistTranscript(request: RetainRequest): Promise<TranscriptReceipt | undefined> {
+		try {
+			return await this.retainQueue.persistTranscript({
+				sessionId: request.metadataSessionId,
+				documentId: request.documentId,
+				content: request.transcript,
+				context: this.config.retainContext,
+				tags: this.#transcriptTags() ?? [],
+				timestamp: request.timestamp,
+			});
+		} catch (err) {
+			logger.warn("Hindsight: could not persist the last turns before retaining", {
+				bankId: this.bankId,
+				error: String(err),
+			});
+			return undefined;
+		}
+	}
+
+	async #discardDelivered(discard: () => Promise<void>): Promise<void> {
+		try {
+			await discard();
+		} catch (err) {
+			logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
+				bankId: this.bankId,
+				error: String(err),
+			});
+		}
+	}
+
+	/** Tags of a transcript retain: the retain tags plus `hindsight.conversationTags`, without duplicates. */
+	#transcriptTags(): string[] | undefined {
+		const { conversationTags } = this.config;
+		return conversationTags.length
+			? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
+			: this.retainTags;
+	}
+
+	async #postRetain({ documentId, transcript, timestamp, metadataSessionId, signal }: RetainRequest): Promise<void> {
+		await this.client.retain(this.bankId, transcript, {
+			documentId,
+			context: this.config.retainContext,
+			metadata: { session_id: metadataSessionId },
+			tags: this.#transcriptTags(),
+			timestamp,
+			async: true,
+			// Same mode as an outbox replay, so both paths overwrite the document identically.
+			updateMode: "replace",
+			signal,
+		});
 	}
 
 	/**
@@ -631,10 +680,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * `auto`: retains once `retainEveryNTurns` user turns arrived since the last retain.
-	 * `remaining`: retains any turns this process added since then, in `last-turn` mode
-	 * only those plus the configured overlap. A `remaining` run persists its payload to
-	 * the outbox before sending, so an abort only stops the direct send: the turns are
-	 * delivered from the outbox on the next start.
+	 * `remaining`: retains once this process added a user turn since then. In `last-turn`
+	 * mode either sends what no earlier retain sent ({@link #retainSinceMarker}).
+	 * A `remaining` run persists its payload to the outbox before sending, so an abort only
+	 * stops the direct send: the turns are delivered from the outbox on the next start. In
+	 * `last-turn` mode that covers the windows the run reached; turns after an unfinished
+	 * window it could not resend stay in the session file for the session's next retain.
 	 */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
 		if (!this.config.autoRetain) return;
@@ -648,20 +699,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			kind === "remaining" ? Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart) : this.lastRetainedTurn;
 		const newTurns = userTurns - retainedThrough;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
+		if (this.config.retainMode === "last-turn") {
+			const everyNTurns = kind === "remaining" ? newTurns : this.config.retainEveryNTurns;
+			await this.#retainSinceMarker(kind, userTurns, everyNTurns, signal);
+			return;
+		}
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
 
 		try {
-			await this.retainSession(
-				messages,
-				kind === "remaining"
-					? {
-							windowTurns: newTurns + this.config.retainOverlapTurns,
-							signal,
-							persist: { firstTurn: retainedThrough + 1, lastTurn: userTurns },
-						}
-					: undefined,
-			);
+			await this.retainSession(messages, { signal, persist: kind === "remaining" });
 			this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
@@ -683,7 +730,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 	}
 
-	/** `/memory enqueue`: rebuild retention for the current session, after any in-flight retain settles. */
+	/**
+	 * The retain a turn's end (`agent_end`, or a yielded `agent_pause`) asks for: it runs once
+	 * `retainEveryNTurns` user turns have passed since the last one, after any in-flight retain settles.
+	 */
+	maybeRetainOnAgentEnd(): Promise<void> {
+		return this.#requestRetain("auto");
+	}
+
+	/**
+	 * `/memory enqueue`, after any in-flight retain settles: rebuilds retention for the current
+	 * session in `full-session` mode; in `last-turn` mode sends the last turns again plus
+	 * anything no retain sent.
+	 */
 	forceRetainCurrentSession(): Promise<void> {
 		return this.#requestRetain("forced");
 	}
@@ -694,6 +753,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * reaches the bank and a longer one loses its last turns. Honors `autoRetain`; subagent
 	 * aliases, which never auto-retain, do nothing. Aborting `signal` cancels the retain,
 	 * also mid-request; the turns are already in the outbox and the next start sends them.
+	 * In `last-turn` mode that holds for the windows the run reached; turns after an
+	 * unfinished window it could not resend stay in the session file for its next retain.
 	 */
 	retainRemainingTurns(signal?: AbortSignal): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
@@ -704,7 +765,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async #forceRetain(): Promise<void> {
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
-		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
+		const start = retentionStart(entries, manager.getHeader?.());
+		if (this.config.retainMode === "last-turn") {
+			await this.#retainSinceMarker("forced", countUserTurns(entries, start), this.config.retainEveryNTurns);
+			return;
+		}
+		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
 		// Forced retains are user-initiated rebuilds (`/memory enqueue`): drop the
 		// incremental cache so the full transcript is reformatted and resent even
@@ -724,6 +790,197 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				error: String(err),
 			});
 		}
+	}
+
+	/**
+	 * A `last-turn` retain: sends what no earlier retain to this scope sent, as one new
+	 * document, then appends a marker naming the last entry it sent ({@link nextRetainWindow}).
+	 * `forced` (`/memory enqueue`) also sends the last turns again. `everyNTurns` sizes the
+	 * window of a session with no marker. A `remaining` retain writes each window to the outbox
+	 * before its send ({@link #sendPendingRetain}); `signal` cancels its direct sends, so an
+	 * abort leaves the window it reached in the outbox. Runs inside {@link #drainRetains}, so
+	 * two turn ends never read the same marker.
+	 *
+	 * In the step that reads the window, it appends a pending record of that window
+	 * ({@link persistRetainPending}), and it sends only once the session's storage holds the
+	 * record, so a process that stops between the send and the marker leaves the window
+	 * recorded. A record with no marker of its scope after it is an unfinished window
+	 * ({@link findUnfinishedRetain}): a retain first sends its transcript again under the
+	 * record's document id and session id, which the bank replaces, then takes its own window.
+	 * The marker that completes a record ends it. That marker is written only while the record
+	 * is still the newest record of its scope that counts and no marker names a later entry
+	 * than its window's last; otherwise another retain has moved the position on, and this one
+	 * stops. A window that the bank refuses with a definitive answer (400, 413 or 422) is
+	 * logged and completed with a marker that says `refused`, so the messages after it still go.
+	 */
+	async #retainSinceMarker(
+		kind: RetainKind,
+		userTurns: number,
+		everyNTurns: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const sessionManager = this.session.sessionManager;
+		const ownership: RetainOwnership = {
+			headerId: sessionManager.getHeader?.()?.id,
+			sessionFile: sessionManager.getSessionFile?.(),
+			scope: this.#retainScope(),
+		};
+		const { scope } = ownership;
+		this.#lastRetainedMessageIndex = 0;
+		this.#cachedTranscript = "";
+		this.#lastRetainedPrefixKey = "";
+		const persist = kind === "remaining";
+		let sentMessages = 0;
+		try {
+			let entries = sessionManager.getEntries();
+			let start = retentionStart(entries, sessionManager.getHeader?.());
+			let unfinished = findUnfinishedRetain(entries, scope, start);
+			while (unfinished) {
+				if (!(await this.#durable(sessionManager, ownership, unfinished.pendingEntryId))) return;
+				const outcome = await this.#sendPendingRetain(
+					sessionManager,
+					ownership,
+					unfinished.pendingEntryId,
+					{
+						documentId: unfinished.documentId,
+						transcript: unfinished.transcript,
+						timestamp: new Date(unfinished.sourceTime),
+						metadataSessionId: unfinished.sessionId,
+						signal,
+					},
+					persist,
+				);
+				if (outcome === "stale") return;
+				if (!this.#completeRetain(sessionManager, ownership, unfinished, outcome === "refused")) return;
+				entries = sessionManager.getEntries();
+				start = retentionStart(entries, sessionManager.getHeader?.());
+				unfinished = findUnfinishedRetain(entries, scope, start);
+			}
+			const window = nextRetainWindow(entries, scope, {
+				start,
+				everyNTurns,
+				overlapTurns: this.config.retainOverlapTurns,
+				forced: kind === "forced",
+			});
+			const transcript = window
+				? prepareRetentionTranscript(window.messages, true, { includeTimestamps: true }).transcript
+				: null;
+			if (window && transcript) {
+				const retainedAt = Date.now();
+				const sourceTime = this.#sessionSourceTimestamp()?.getTime() ?? retainedAt;
+				const documentTime = nextDocumentTime(entries, retainedAt);
+				const sendingId = this.sessionId;
+				const pendingEntryId = persistRetainPending(sessionManager, {
+					version: 1,
+					scopeCodes: toCodes(scope),
+					firstEntryCodes: toCodes(window.firstEntryId),
+					lastEntryCodes: toCodes(window.lastEntryId),
+					transcriptParts: cutParts(transcript),
+					documentTime,
+					sourceTime,
+					sessionIdCodes: toCodes(sendingId),
+				});
+				if (!(await this.#durable(sessionManager, ownership, pendingEntryId))) return;
+				const outcome = await this.#sendPendingRetain(
+					sessionManager,
+					ownership,
+					pendingEntryId,
+					{
+						documentId: `${sendingId}-r-${documentTime}`,
+						transcript,
+						timestamp: new Date(sourceTime),
+						metadataSessionId: sendingId,
+						signal,
+					},
+					persist,
+				);
+				if (outcome === "stale") return;
+				const completed = this.#completeRetain(
+					sessionManager,
+					ownership,
+					{
+						pendingEntryId,
+						lastEntryId: window.lastEntryId,
+						documentTime,
+						firstEntryId: window.firstEntryId,
+					},
+					outcome === "refused",
+				);
+				if (!completed) return;
+				if (outcome === "sent") sentMessages = window.messages.length;
+			}
+			this.lastRetainedTurn = userTurns;
+			if (this.config.debug) {
+				logger.debug(
+					kind === "forced" ? "Hindsight: forced retain succeeded" : "Hindsight: auto-retain succeeded",
+					{
+						providerSessionId: this.sessionId,
+						bankId: this.bankId,
+						kind,
+						userTurns,
+						messages: sentMessages,
+					},
+				);
+			}
+		} catch (err) {
+			if (signal?.aborted) return;
+			logger.warn(kind === "forced" ? "Hindsight: forced retain failed" : "Hindsight: auto-retain failed", {
+				providerSessionId: this.sessionId,
+				bankId: this.bankId,
+				error: String(err),
+			});
+		}
+	}
+
+	#ownsPending(sessionManager: SessionManager, ownership: RetainOwnership, pendingEntryId: string): boolean {
+		return (
+			sessionManager.getHeader?.()?.id === ownership.headerId &&
+			sessionManager.getSessionFile?.() === ownership.sessionFile &&
+			sessionManager.getEntry(pendingEntryId) !== undefined
+		);
+	}
+
+	async #durable(sessionManager: SessionManager, ownership: RetainOwnership, entryId: string): Promise<boolean> {
+		try {
+			await sessionManager.flush();
+		} catch (err) {
+			logger.warn("Hindsight: session flush before retain failed", {
+				providerSessionId: this.sessionId,
+				bankId: this.bankId,
+				error: String(err),
+			});
+			return false;
+		}
+		return this.#ownsPending(sessionManager, ownership, entryId);
+	}
+
+	#completeRetain(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number; firstEntryId?: string },
+		refused = false,
+	): boolean {
+		if (!this.#ownsPending(sessionManager, ownership, pending.pendingEntryId)) return false;
+		const entries = sessionManager.getEntries();
+		if (newestRetainPending(entries, ownership.scope) !== pending.pendingEntryId) return false;
+		const lastIndex = entries.findIndex(entry => entry.id === pending.lastEntryId);
+		if (lastIndex === -1 || lastIndex < findRetainedThrough(entries, ownership.scope)) return false;
+		persistRetainedThrough(sessionManager, ownership.scope, pending.lastEntryId, pending.documentTime, {
+			refused,
+			firstEntryId: pending.firstEntryId,
+		});
+		return true;
+	}
+
+	/**
+	 * Identifies the server, bank and tags a transcript retain writes to, so a retain marker
+	 * only counts for the same ones and a change of bank starts that bank's position afresh.
+	 * The server is named without a key the URL's userinfo or query can carry
+	 * ({@link hindsightRecordedServer}). Nothing in it derives from a credential: the marker
+	 * is written into the session, which is stored, copied and read wherever the transcript is.
+	 */
+	#retainScope(): string {
+		return JSON.stringify(["hindsight", hindsightRecordedServer(this.config), this.bankId, this.retainTags ?? []]);
 	}
 
 	async beforeAgentStartPrompt(
@@ -924,7 +1181,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// a yielded pause is the model finishing its turn while such work keeps the run
 			// open. Non-yielded pauses continue the model's own work (retry, compaction).
 			if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
-				void this.#requestRetain("auto");
+				void this.maybeRetainOnAgentEnd();
 				// Drain any queued tool-initiated retain calls now that the turn
 				// is settled. The queue is also debounced/size-bounded, but
 				// flushing here keeps the bank fresh between turns.
