@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { darwinPasswdEntryExists, macLoginSessionStale } from "../../src/daemon/server";
+import { darwinPasswdEntryExists, macLoginSessionStale, passwdEntryExistsFromGetpwuidR } from "../../src/daemon/server";
 
 describe("macLoginSessionStale", () => {
 	it("is false off darwin even when the lookup throws", () => {
@@ -29,6 +29,52 @@ describe("macLoginSessionStale", () => {
 		).toBe(false);
 		expect(seen).toEqual(before);
 		expect({ HOME: process.env.HOME, USER: process.env.USER, SHELL: process.env.SHELL }).toEqual(before);
+	});
+});
+
+describe("passwdEntryExistsFromGetpwuidR", () => {
+	const ERANGE = 34;
+
+	it("fails open on a non-ERANGE error rc, even with a null result", () => {
+		// e.g. a transient Directory Services error: rc != 0 and *result is NULL, as for "no entry".
+		// Must not count as missing, or a live daemon would shut down as stale.
+		let calls = 0;
+		expect(
+			passwdEntryExistsFromGetpwuidR(() => {
+				calls++;
+				return { rc: 5, resultNonNull: false };
+			}),
+		).toBe(true);
+		expect(calls).toBe(1);
+	});
+
+	it("counts rc 0 with a null result as missing", () => {
+		expect(passwdEntryExistsFromGetpwuidR(() => ({ rc: 0, resultNonNull: false }))).toBe(false);
+	});
+
+	it("counts rc 0 with a non-null result as present", () => {
+		expect(passwdEntryExistsFromGetpwuidR(() => ({ rc: 0, resultNonNull: true }))).toBe(true);
+	});
+
+	it("retries after ERANGE and then counts rc 0 with a null result as missing", () => {
+		const attempts: number[] = [];
+		const exists = passwdEntryExistsFromGetpwuidR(bufSize => {
+			attempts.push(bufSize);
+			return bufSize === 1024 ? { rc: ERANGE, resultNonNull: false } : { rc: 0, resultNonNull: false };
+		});
+		expect(exists).toBe(false);
+		expect(attempts).toEqual([1024, 4096]);
+	});
+
+	it("fails open when ERANGE exhausts every buffer size", () => {
+		const attempts: number[] = [];
+		expect(
+			passwdEntryExistsFromGetpwuidR(bufSize => {
+				attempts.push(bufSize);
+				return { rc: ERANGE, resultNonNull: false };
+			}),
+		).toBe(true);
+		expect(attempts).toEqual([1024, 4096]);
 	});
 });
 

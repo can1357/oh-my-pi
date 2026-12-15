@@ -136,6 +136,26 @@ class DaemonConnection implements UnitConnection {
  * `getpwuid_r` has no env shortcut. Any failure to even ask \u2014 no FFI, no libSystem \u2014 answers
  * `true` (assume an entry): a broken probe must never read as a dead login session.
  */
+/** ERANGE from `getpwuid_r`: the string buffer was too small; retry larger. */
+const GETPWUID_R_ERANGE = 34;
+
+/**
+ * Map `getpwuid_r` attempts to whether a passwd entry exists. Only rc 0 with a null result
+ * counts as missing; ERANGE retries with the next buffer size, and any other rc (for example
+ * a transient Directory Services error, which also leaves `*result` null), or ERANGE on every
+ * attempt, fails open (`true`): a broken probe must never read as a dead login session.
+ */
+export function passwdEntryExistsFromGetpwuidR(
+	lookup: (bufSize: number) => { rc: number; resultNonNull: boolean },
+): boolean {
+	for (const bufSize of [1024, 4096]) {
+		const { rc, resultNonNull } = lookup(bufSize);
+		if (rc === GETPWUID_R_ERANGE) continue;
+		return rc === 0 ? resultNonNull : true;
+	}
+	return true;
+}
+
 export function darwinPasswdEntryExists(uid: number): boolean {
 	let lib: ReturnType<typeof dlopen> | undefined;
 	try {
@@ -143,16 +163,14 @@ export function darwinPasswdEntryExists(uid: number): boolean {
 			getpwuid_r: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
 		});
 		// `passwd` is 72 bytes on darwin; 128 leaves slack. `result` receives the populated struct's
-		// address, or null when the uid has no entry. ERANGE (34) retries with a larger string buffer.
-		for (const bufSize of [1024, 4096]) {
+		// address, or null when the uid has no entry.
+		return passwdEntryExistsFromGetpwuidR(bufSize => {
 			const pwd = new ArrayBuffer(128);
 			const buf = new ArrayBuffer(bufSize);
 			const result = new ArrayBuffer(8);
-			const rc = lib.symbols.getpwuid_r(uid, ptr(pwd), ptr(buf), bufSize, ptr(result));
-			if (rc === 34) continue;
-			return rc === 0 && new BigInt64Array(result)[0] !== 0n;
-		}
-		return true;
+			const rc = lib!.symbols.getpwuid_r(uid, ptr(pwd), ptr(buf), bufSize, ptr(result));
+			return { rc, resultNonNull: new BigInt64Array(result)[0] !== 0n };
+		});
 	} catch {
 		return true;
 	} finally {
