@@ -777,6 +777,8 @@ export class FrameWriter {
 		const { rows, widths } = this.#normalizeViewport(frame.viewport, this.#columns, this.#clipped);
 		let cursor = frame.cursor;
 		if (this.#clipped > 0) {
+			// A tall dock can push even the first image rows out of the viewport.
+			dropCutImages(rows, 0);
 			cursor = cursor && cursor.row >= this.#clipped ? { row: cursor.row - this.#clipped, col: cursor.col } : null;
 		}
 		return { rows, widths, cursor };
@@ -1354,6 +1356,8 @@ export class FrameWriter {
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
+		// The borrowed screen has neither a clipped prefix nor the normal screen's history.
+		dropCutImages(tail, 0);
 		const cut = frame.viewport.length - tail.length;
 		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
 		const rows = [...Array.from({ length: top }, () => ""), ...tail];
