@@ -8,6 +8,7 @@ import {
 } from "../../../../src/ui/overlays/panels/usage-dashboard-model";
 import { UsageDashboard } from "../../../../src/ui/overlays/panels/usage-dashboard";
 import { UsageRow, type UsageRowProps } from "../../../../src/ui/overlays/panels/usage-row";
+import { USAGE_ITEMS } from "../../../../src/modes/view-model/overlays/usage-row";
 import { type Driver, type Mounted, panelSuite } from "./harness";
 
 process.env.TZ = "UTC";
@@ -85,6 +86,7 @@ const DASHBOARDS: Record<string, Partial<Options>> = {
 	"refresh-error": { refresh: () => Promise.reject(new Error("net\ndown")) },
 };
 
+const ALL_USAGE = new Set(USAGE_ITEMS);
 const ROWS: Record<string, UsageRowProps> = {};
 {
 	const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({
@@ -94,17 +96,24 @@ const ROWS: Record<string, UsageRowProps> = {};
 		cacheWrite,
 	});
 	const stamp = new Date(2026, 0, 1, 18, 5, 9).getTime();
-	ROWS["row-bare"] = { usage: usage(0, 0) };
-	ROWS["row-fast"] = { usage: usage(100, 500), durationMs: 50 };
+	ROWS["row-bare"] = { usage: usage(0, 0), items: ALL_USAGE };
+	ROWS["row-fast"] = { usage: usage(100, 500), durationMs: 50, items: ALL_USAGE };
 	ROWS["row-full"] = {
 		usage: usage(123_456, 7_890, 12_000, 4_000),
 		durationMs: 2000,
 		ttftMs: 900,
 		timestamp: stamp,
 		turnElapsedMs: 6_200,
+		items: ALL_USAGE,
 	};
-	ROWS["row-no-throughput"] = { usage: usage(1, 0, 5), durationMs: 2000, ttftMs: 0, timestamp: stamp };
-	ROWS["row-elapsed-only"] = { usage: usage(10, 10), turnElapsedMs: 347.2838 };
+	ROWS["row-no-throughput"] = {
+		usage: usage(1, 0, 5),
+		durationMs: 2000,
+		ttftMs: 0,
+		timestamp: stamp,
+		items: ALL_USAGE,
+	};
+	ROWS["row-elapsed-only"] = { usage: usage(10, 10), turnElapsedMs: 347.2838, items: ALL_USAGE };
 }
 
 const settle = () => Bun.sleep(1);

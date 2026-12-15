@@ -3,7 +3,8 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
@@ -362,22 +363,28 @@ const GOOGLE_TOOL_CALL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]*$/;
 /** Any character some provider accepts in a declared tool name, for checks with no target. */
 const ANY_PROVIDER_TOOL_CALL_NAME_RE = /^[a-zA-Z0-9_.:-]+$/;
 
-interface ToolCallNameLimits {
+interface ToolCallReplayLimits {
 	allowedName: RegExp;
 	maxLength: number;
+	/** Drop calls whose arguments never parsed instead of replaying their `__parseError` diagnostic. */
+	dropUnparsed: boolean;
 }
 
 /**
- * Charset and length a tool-call name must meet to replay to `model`. Without a
- * target, a name passes when any provider could declare it.
+ * What a tool call must meet to replay to `model`: the name's charset and length,
+ * and, where the catalog says so (`drop-unparsed-tool-calls`), arguments that
+ * parsed. Without a target, a name passes when any provider could declare it.
  */
-function toolCallNameLimits(model: CatalogPolicyInputs | undefined): ToolCallNameLimits {
-	if (!model) return { allowedName: ANY_PROVIDER_TOOL_CALL_NAME_RE, maxLength: MAX_TOOL_CALL_NAME_LENGTH };
+function toolCallReplayLimits(model: CatalogPolicyInputs | undefined): ToolCallReplayLimits {
+	if (!model) {
+		return { allowedName: ANY_PROVIDER_TOOL_CALL_NAME_RE, maxLength: MAX_TOOL_CALL_NAME_LENGTH, dropUnparsed: false };
+	}
 	const policy = resolveCatalogPolicy(model);
 	return {
 		allowedName: policy.toolCallNameCharset === "google" ? GOOGLE_TOOL_CALL_NAME_RE : STRICT_TOOL_CALL_NAME_RE,
 		maxLength:
 			typeof policy.toolCallNameMaxLength === "number" ? policy.toolCallNameMaxLength : MAX_TOOL_CALL_NAME_LENGTH,
+		dropUnparsed: policy.dropUnparsedToolCalls === true,
 	};
 }
 
@@ -418,12 +425,12 @@ export function collectDeclaredToolNames(tools?: readonly Pick<Tool, "name">[]):
 }
 
 function isMalformedToolCall(
-	block: { id: string; name: string },
-	allowedName: RegExp,
-	maxLength: number,
+	block: ToolCall,
+	{ allowedName, maxLength, dropUnparsed }: ToolCallReplayLimits,
 	declaredToolNames?: ReadonlySet<string>,
 ): boolean {
 	if (isMalformedToolCallId(block.id)) return true;
+	if (dropUnparsed && isRecord(block.arguments) && "__parseError" in block.arguments) return true;
 	if (declaredToolNames?.has(block.name)) return false;
 	return isMalformedToolCallName(block.name, allowedName, maxLength);
 }
@@ -431,13 +438,11 @@ function isMalformedToolCall(
 /** Whether the target's sanitizer will remove a call and invalidate this turn's reasoning envelope. */
 function hasMalformedToolCalls(
 	msg: AssistantMessage,
-	{ allowedName, maxLength }: ToolCallNameLimits,
+	limits: ToolCallReplayLimits,
 	declaredToolNames?: ReadonlySet<string>,
 ): boolean {
 	for (const block of msg.content) {
-		if (block.type === "toolCall" && isMalformedToolCall(block, allowedName, maxLength, declaredToolNames)) {
-			return true;
-		}
+		if (block.type === "toolCall" && isMalformedToolCall(block, limits, declaredToolNames)) return true;
 	}
 	return false;
 }
@@ -462,6 +467,10 @@ function hasMalformedToolCalls(
  * from GLM-5.3); OpenAI Responses rejects any replayed `input[N].name` over
  * 128 characters with `string_above_max_length`.
  *
+ * Targets with `drop-unparsed-tool-calls` (Gemini) also lose calls whose
+ * arguments never parsed: replayed, their `{__parseError, __rawJson}`
+ * diagnostic reads as a real call the model made.
+ *
  * When `declaredToolNames` is provided, calls whose non-empty `name` is
  * explicitly declared for the outgoing request survive even if the name uses
  * characters outside the target's strict default regex (such as dotted names
@@ -476,7 +485,7 @@ function sanitizeMalformedToolCalls(
 	model: Model,
 	declaredToolNames?: ReadonlySet<string>,
 ): Message[] {
-	const limits = toolCallNameLimits(model);
+	const limits = toolCallReplayLimits(model);
 	// Fast path: skip the rewrite entirely when nothing is malformed.
 	let hasMalformed = false;
 	for (const msg of messages) {
@@ -485,7 +494,6 @@ function sanitizeMalformedToolCalls(
 		break;
 	}
 	if (!hasMalformed) return messages;
-	const { allowedName, maxLength } = limits;
 
 	// Positional FIFO pairing within one assistant→tool-result window: a tool-call
 	// id can repeat across history when an OpenAI-Responses composite id
@@ -505,7 +513,7 @@ function sanitizeMalformedToolCalls(
 			const filtered: AssistantMessage["content"] = [];
 			for (const block of msg.content) {
 				if (block.type === "toolCall") {
-					const malformed = isMalformedToolCall(block, allowedName, maxLength, declaredToolNames);
+					const malformed = isMalformedToolCall(block, limits, declaredToolNames);
 					const queue = dropQueues.get(block.id);
 					if (queue) queue.push(malformed);
 					else dropQueues.set(block.id, [malformed]);
@@ -559,10 +567,10 @@ export function isSurvivingAssistant(
 ): boolean {
 	const isTruncatedStop = msg.stopReason === "length" || msg.stopReason === "error" || msg.stopReason === "aborted";
 	if (msg.content.length === 0) return !isTruncatedStop;
-	const { allowedName, maxLength } = toolCallNameLimits(model);
+	const limits = toolCallReplayLimits(model);
 	return msg.content.some(block =>
 		block.type === "toolCall"
-			? !isMalformedToolCall(block, allowedName, maxLength, declaredToolNames)
+			? !isMalformedToolCall(block, limits, declaredToolNames)
 			: !isTruncatedStop || block.type === "text",
 	);
 }
@@ -660,21 +668,33 @@ export function dropsForeignReasoningPayload(
 	return !isSameModelTurn(turn, model);
 }
 
-/**
- * Targets that have proven they read unsigned foreign thinking when replayed
- * natively. This is a semantic-carry allowlist only: OpenAI-compatible
- * `reasoning_content` schema requirements and llama.cpp cache-prefix replay are
- * handled by their encoders and MUST NOT make foreign thinking look meaningful.
- */
-function targetReadsForeignThinking(model: Model, compat: Model["compat"]): boolean {
-	if (compat === undefined) return false;
-	if (model.api === "anthropic-messages") {
-		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking === true;
+/** Filler the chat encoder may use on tool turns with no readable reasoning. Exact-replay hosts reject it. */
+export function toolReasoningPlaceholder(compat: ResolvedOpenAISharedCompat): string | undefined {
+	if (!compat.requiresReasoningContentForToolCalls || !compat.allowsSyntheticReasoningContentForToolCalls) {
+		return undefined;
 	}
-	if (model.api !== "openai-completions") return false;
-	if (!("thinkingFormat" in compat)) return false;
-	if (compat.requiresThinkingAsText) return false;
-	return model.reasoning && compat.thinkingFormat === "zai";
+	switch (compat.thinkingFormat) {
+		case "openai":
+		case "openrouter":
+		case "zai":
+			return ".";
+		default:
+			return undefined;
+	}
+}
+
+/** Which turns can replay another model's readable thinking without its wire signature. */
+function foreignThinkingReplay(model: Model, compat: Model["compat"]): "all" | "tools" | "none" {
+	if (compat === undefined) return "none";
+	if (model.api === "anthropic-messages") {
+		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking ? "all" : "none";
+	}
+	if (model.api !== "openai-completions" || !model.reasoning || !("thinkingFormat" in compat)) return "none";
+	if (compat.requiresThinkingAsText) return "none";
+	if (compat.thinkingFormat === "zai") return "all";
+	// Repeated synthetic dots can teach the model to emit just a dot. Fill only
+	// those required slots; other turns still need the visible-text fallback.
+	return toolReasoningPlaceholder(compat) && !compat.filterReasoningHistory ? "tools" : "none";
 }
 
 /**
@@ -715,7 +735,7 @@ export function completionsSendsOwnThinking(
  *   chat fallback shares the tool-call flag.
  * - Devin sends every turn's thinking in the prompt's `thinking` field.
  * Anthropic-format targets that accept unsigned thinking already read it via
- * `targetReadsForeignThinking`; Bedrock and Google reject or ignore unsigned
+ * `foreignThinkingReplay`; Bedrock and Google reject or ignore unsigned
  * reasoning, and Codex hosts no portable family.
  */
 function targetReplaysPlaintextReasoning(model: Model, compat: Model["compat"]): boolean {
@@ -1117,6 +1137,7 @@ export function transformMessages<TApi extends Api>(
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
 	const stripsForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const foreignReplay = foreignThinkingReplay(model, targetCompat);
 	// Inline <think> spans need the same omission policy as structured reasoning.
 	const splitsInbandThinking = stripsForeignReasoning || preferredDialect(model.id) === "anthropic";
 	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
@@ -1259,10 +1280,12 @@ export function transformMessages<TApi extends Api>(
 			// Latest abandoned turns are exempt because Anthropic requires thinking blocks
 			// from its most recent response to remain byte-for-byte unmodified.
 			const invalidStopReason = assistantMsg.stopReason === "aborted" || assistantMsg.stopReason === "error";
-			const abandonedToolUse =
-				!invalidStopReason &&
-				assistantMsg.stopReason !== "toolUse" &&
-				assistantMsg.content.some(b => b.type === "toolCall");
+			const mayHaveAbandonedCalls = !invalidStopReason && assistantMsg.stopReason !== "toolUse";
+			const fillToolReasoning = foreignReplay === "tools" && !stripsForeignReasoning && !isSameModel;
+			const hasToolCalls =
+				(mayHaveAbandonedCalls || fillToolReasoning) && assistantMsg.content.some(b => b.type === "toolCall");
+			const abandonedToolUse = mayHaveAbandonedCalls && hasToolCalls;
+			const replayForeignThinking = foreignReplay === "all" || (fillToolReasoning && hasToolCalls);
 			const lastBlockIndex = assistantMsg.content.length - 1;
 
 			const anthropicVisibleThinkingSurvivesReplay = (
@@ -1399,14 +1422,7 @@ export function transformMessages<TApi extends Api>(
 					) {
 						return sanitized.narration ? { type: "text" as const, text: sanitized.thinking } : [];
 					}
-					// Cross-model + cross-API: preserve native thinking only for
-					// targets proven to read unsigned foreign reasoning (Z.AI-format
-					// OpenAI-compatible targets, plus Anthropic-compatible
-					// `replayUnsignedThinking`). Tool-call schema requirements and
-					// llama.cpp cache-prefix replay are orthogonal encoder concerns;
-					// keeping inert foreign CoT native for those flags loses the
-					// canonical visible-text fallback without adding model context.
-					if (targetReadsForeignThinking(model, targetCompat)) {
+					if (replayForeignThinking) {
 						return sanitized.thinkingSignature ? { ...sanitized, thinkingSignature: undefined } : sanitized;
 					}
 					// Same model from another host: keep the full trace natively, minus
@@ -1880,7 +1896,12 @@ function foldUserMessagesIntoToolResults(messages: Message[]): Message[] {
 	const folded: Message[] = [];
 	for (const msg of messages) {
 		const previous = folded.at(-1);
-		if (previous?.role !== "toolResult" || (msg.role !== "user" && msg.role !== "developer") || msg.providerPayload) {
+		if (
+			previous?.role !== "toolResult" ||
+			(msg.role !== "user" && msg.role !== "developer") ||
+			msg.providerPayload ||
+			(msg.role === "developer" && msg.additionalTools)
+		) {
 			folded.push(msg);
 			continue;
 		}

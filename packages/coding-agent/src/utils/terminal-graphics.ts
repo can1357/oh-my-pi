@@ -46,10 +46,15 @@ type EncodedImage =
  * Incrementally removes terminal image control strings from subprocess output
  * and retains their images independently of the text sink's truncation policy.
  * Feed raw output here before ANSI sanitization or OutputSink buffering.
+ *
+ * A frame whose body holds a character no Kitty or Sixel frame carries (see
+ * {@link isFrameChar}) is not graphics — typically binary output that happened
+ * to contain an introducer — so its text passes through unchanged.
  */
 export class TerminalGraphicsDecoder {
 	#mode: ParserMode = "ground";
 	#groundPrefix = "";
+	#frameIntro = "";
 	#frameParts: string[] = [];
 	#frameChars = 0;
 	#frameEsc = false;
@@ -79,9 +84,10 @@ export class TerminalGraphicsDecoder {
 
 		while (input.length > 0) {
 			if (this.#mode !== "ground") {
-				const consumed = this.#consumeFrame(input);
-				if (consumed < 0) break;
-				input = input.slice(consumed);
+				const step = this.#consumeFrame(input);
+				if (!step) break;
+				output += step.text;
+				input = step.rest;
 				continue;
 			}
 
@@ -108,8 +114,9 @@ export class TerminalGraphicsDecoder {
 
 				output += input.slice(textStart, cursor);
 				this.#mode = introduction.kind;
-				this.#frameParts = introduction.kind === "sixel" ? [input.slice(cursor, introduction.end)] : [];
-				this.#frameChars = introduction.kind === "sixel" ? introduction.end - cursor : 0;
+				this.#frameIntro = input.slice(cursor, introduction.end);
+				this.#frameParts = [];
+				this.#frameChars = 0;
 				this.#frameEsc = false;
 				input = input.slice(introduction.end);
 				enteredFrame = true;
@@ -128,6 +135,7 @@ export class TerminalGraphicsDecoder {
 		const text = this.#mode === "ground" ? this.#groundPrefix : "";
 		this.#groundPrefix = "";
 		this.#mode = "ground";
+		this.#frameIntro = "";
 		this.#frameParts = [];
 		this.#frameChars = 0;
 		this.#frameEsc = false;
@@ -175,42 +183,58 @@ export class TerminalGraphicsDecoder {
 		return input[cursor] === "q" ? { kind: "sixel", end: cursor + 1 } : undefined;
 	}
 
-	/** Returns bytes consumed through ST, or -1 when the frame remains open. */
-	#consumeFrame(input: string): number {
-		let cursor = 0;
+	/**
+	 * Feeds `input` to the open frame. Returns the input left once the frame
+	 * ends: at ST, or at a character no graphics frame carries, in which case the
+	 * frame is abandoned and its text returned as output. `undefined` while the
+	 * frame stays open.
+	 */
+	#consumeFrame(input: string): { text: string; rest: string } | undefined {
 		if (this.#frameEsc) {
 			this.#frameEsc = false;
 			if (input[0] === "\\") {
 				this.#completeFrame();
-				return 1;
+				return { text: "", rest: input.slice(1) };
 			}
-			this.#appendFrame(ESC);
+			// The held ESC may introduce the next frame, so it is parsed again.
+			if (this.#mode !== "discard") return { text: this.#abandonFrame(""), rest: ESC + input };
 		}
 
-		const segmentStart = 0;
-		while (cursor < input.length) {
+		for (let cursor = 0; cursor < input.length; cursor++) {
 			const code = input.charCodeAt(cursor);
 			if (code === 0x9c) {
-				this.#appendFrame(input.slice(segmentStart, cursor));
+				this.#appendFrame(input.slice(0, cursor));
 				this.#completeFrame();
-				return cursor + 1;
+				return { text: "", rest: input.slice(cursor + 1) };
 			}
 			if (code === 0x1b) {
 				if (cursor + 1 >= input.length) {
-					this.#appendFrame(input.slice(segmentStart, cursor));
+					this.#appendFrame(input.slice(0, cursor));
 					this.#frameEsc = true;
-					return -1;
+					return undefined;
 				}
 				if (input[cursor + 1] === "\\") {
-					this.#appendFrame(input.slice(segmentStart, cursor));
+					this.#appendFrame(input.slice(0, cursor));
 					this.#completeFrame();
-					return cursor + 2;
+					return { text: "", rest: input.slice(cursor + 2) };
 				}
 			}
-			cursor++;
+			if (this.#mode !== "discard" && !isFrameChar(code)) {
+				return { text: this.#abandonFrame(input.slice(0, cursor)), rest: input.slice(cursor) };
+			}
 		}
-		this.#appendFrame(input.slice(segmentStart));
-		return -1;
+		this.#appendFrame(input);
+		return undefined;
+	}
+
+	/** Returns to ground, yielding the open frame's text followed by `tail`. */
+	#abandonFrame(tail: string): string {
+		const text = this.#frameIntro + this.#frameParts.join("") + tail;
+		this.#mode = "ground";
+		this.#frameIntro = "";
+		this.#frameParts = [];
+		this.#frameChars = 0;
+		return text;
 	}
 
 	#appendFrame(value: string): void {
@@ -229,12 +253,14 @@ export class TerminalGraphicsDecoder {
 	#completeFrame(): void {
 		const mode = this.#mode;
 		const body = mode === "discard" ? "" : this.#frameParts.join("");
+		const intro = this.#frameIntro;
 		this.#mode = "ground";
+		this.#frameIntro = "";
 		this.#frameParts = [];
 		this.#frameChars = 0;
 		this.#frameEsc = false;
 		if (mode === "kitty") this.#handleKitty(body);
-		else if (mode === "sixel") this.#handleSixel(body);
+		else if (mode === "sixel") this.#handleSixel(`${intro}${body}`);
 	}
 
 	#handleKitty(body: string): void {
@@ -427,6 +453,15 @@ function parsePositiveInteger(value: string | undefined): number | undefined {
 	if (!value || !/^\d+$/u.test(value)) return undefined;
 	const parsed = Number(value);
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Whether `code` can appear in a Kitty APC or Sixel DCS body: printable ASCII
+ * (Kitty `key=value` controls and base64 payload; Sixel data and controls) or
+ * the line whitespace some emitters wrap with.
+ */
+function isFrameChar(code: number): boolean {
+	return (code >= 0x20 && code <= 0x7e) || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
 function isStrictBase64(value: string): boolean {

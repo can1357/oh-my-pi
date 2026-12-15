@@ -15,6 +15,8 @@ import {
 	kittyPlaceholderRows,
 	kittyPlaceholdersFit,
 	kittyPlaceholdersSupported,
+	kittyQueryFile,
+	kittyTransmitFile,
 	kittyTransmit,
 	kittyTransmitAndDisplay,
 	kittyVirtualPlace,
@@ -38,6 +40,21 @@ describe("kitty commands", () => {
 			["q=2,m=1", 4096],
 			["q=2,m=0", 10],
 		]);
+	});
+
+	it("transmits a file by its base64 utf-8 path in one unchunked command, or not when the path is too long", () => {
+		const encoded = Buffer.from("/tmp/é.png").toString("base64");
+		expect(kittyTransmitFile("/tmp/é.png", 42)).toBe(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`);
+		expect(kittyTransmitFile("/tmp/é.png", 42, "tmux")).toBe(tmux(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`));
+		// 3072 bytes encode to exactly one 4096-byte payload; one more does not fit.
+		expect(kittyTransmitFile(`/${"a".repeat(3071)}`, 1)).not.toBeNull();
+		expect(kittyTransmitFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
+	});
+
+	it("queries whether a file loads, unquiet so the terminal answers", () => {
+		const encoded = Buffer.from("/tmp/p.png").toString("base64");
+		expect(kittyQueryFile("/tmp/p.png", 1)).toBe(`\x1b_Ga=q,t=f,f=100,i=1;${encoded}\x1b\\`);
+		expect(kittyQueryFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
 	});
 
 	it("places by id with a stable placement id, an optional source band, and no cursor movement", () => {

@@ -799,7 +799,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [] },
+					details: { op: "wait", jobs: [], expired: true },
 					useless: true,
 				};
 				return this.#elapsed(result, span, elapsedMs, streak);
