@@ -51,6 +51,7 @@
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
 - An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
+- Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
 
 ## [19.6.1] - 2026-12-14
 
