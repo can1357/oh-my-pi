@@ -12,6 +12,7 @@ import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-ut
 import {
 	INFER_CONNECTION_CLOSED,
 	INFER_EMBED_INIT_TIMEOUT_MS,
+	INFER_EMBED_TIMEOUT_MS,
 	InferConnection,
 	type InferOpenSpec,
 	smokeTestInferWorker,
@@ -131,12 +132,19 @@ export class MnemopiEmbedClient {
 		}
 	}
 
-	/** Embed `texts` with the model; rejects on worker error, worker wedge (daemon-side timeout), or lost tunnel. */
+	/**
+	 * Embed `texts` with the model; rejects on worker error, worker wedge
+	 * (bounded here and by the daemon), or lost tunnel.
+	 */
 	async embed(
 		model: MnemopiEmbedModelId,
 		cacheDir: string | undefined,
 		texts: string[],
 		batchSize: number | undefined,
+		// Past the daemon's own embed bound a wedged daemon (issue #12276) would
+		// leave this awaiting forever; bound the wait here too so turn recall and
+		// shutdown settle instead. Mirrors `load()`'s bound and tunnel drop.
+		timeoutMs: number = INFER_EMBED_TIMEOUT_MS,
 	): Promise<number[][]> {
 		const { key, connection } = this.#ensureConnection(model, cacheDir);
 		const id = String(++this.#nextRequestId);
@@ -147,7 +155,24 @@ export class MnemopiEmbedClient {
 			// a wedge never saw `init`. Its `ensureLoaded` is idempotent, so
 			// steady-state embeds pay nothing.
 			connection.send({ type: "embed", id, model, cacheDir, texts, batchSize });
-			const result = await promise;
+			let result: number[][] | Error;
+			try {
+				// `withTimeout` clears its timer on settle; the pending promise only
+				// ever resolves (never rejects), so a rejection here is the timeout.
+				result = await withTimeout(
+					promise,
+					timeoutMs,
+					`mnemopi embed worker did not finish embed within ${timeoutMs}ms`,
+				);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				// The tunnel is wedged: stop waiting on it and drop it, exactly like
+				// `load()` expiry, so pending callers unblock with a catchable Error
+				// and the next call re-opens instead of queueing behind the wedge.
+				connection.abandon(id);
+				this.#dropConnection(key, connection, reason);
+				throw error instanceof Error ? error : new Error(reason);
+			}
 			if (result instanceof Error) throw result;
 			return result;
 		} finally {
