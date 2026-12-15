@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `DesktopSession.axQuery` is replaced by `axFind`, which returns `{ nodes, complete, visited, truncated, unread }` so an empty result from a partial walk is distinguishable from absence
+
+### Added
+
+- `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
+- A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
+- Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.
+- Desktop sessions show a separate animated agent cursor for pointer actions that never moves the user's pointer and is left out of captures (macOS, Windows, X11 with a compositor); `DesktopSessionOptions.agentCursor` turns it off and `DesktopFeatureCapabilities.agentCursor` reports availability.
+- On macOS, AX tree lines show where links, web areas and file rows lead (`url="…"`, inline `data:` URLs omitted), and `axSnapshotDelta` rows carry `url`, so a page navigation appears as a changed web area.
+- Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
+- System-output recordings on macOS and Windows keep real time: stretches where nothing played are recorded as silence, and a recording with no sound returns a silent WAV.
+
+### Fixed
+
+- A window's title is no longer part of its identity: a retitled window (a terminal spinner, an unsaved mark) keeps its canvas basis, scoped observations and owner checks, and repeating `canvasBasis` keeps its canvases.
+- macOS element clicks aim at a visible part of a control whose center is covered and refuse when no part is reachable; AX reads retry a briefly busy app once, stop walking an unresponsive one, prefer the visible rows of huge tables, and wait for Chromium/Electron renderers detected by their app class.
+- Reads after input to a window (captures, observations, AX snapshots, finds, deltas, element reads) first wait once, briefly, for that app's UI to settle: AX notifications on macOS (≤1.5 s), a stable window/AX-root fingerprint elsewhere (≤0.6 s).
+- Key names `minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `backquote` and `bracketleft`/`bracketright` press the main-keyboard key; unknown names suggest close matches.
+- A desktop addon older than the host names its missing methods, path and release and the rebuild step, instead of failing with `… is not a function`.
+- Canvas errors say how to recover: list scenes with `canvases`, rebind with `canvasBasis` after a move or resize, and tell an invalid mark (canvas unchanged) from stale geometry.
+- macOS background element clicks scroll a clipped element that offers scroll-into-view into view once, re-check it and click the confirmed point; AX messaging timeouts are capped by the call's remaining time.
+- `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
+- Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

@@ -31,6 +31,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
@@ -351,6 +352,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	threads: AnthropicThreadChains;
 	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
 	rejectedBetas: Set<string>;
+	/** Whether the many-image cap re-encoded images in the last request (each flip is reported as the `image-cap` latch). */
+	manyImageCapEngaged: boolean;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -360,6 +363,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
 		rejectedBetas: new Set(),
+		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
@@ -370,6 +374,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
 			state.rejectedBetas.clear();
+			state.manyImageCapEngaged = false;
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -433,6 +438,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
 		existing.rejectedBetas ??= new Set();
+		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
 	}
@@ -1822,7 +1828,16 @@ const streamAnthropicOnce = (
 				url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
 				body,
 			});
-			const preparedContext = await prepareAnthropicImageContext(context, model);
+			let manyImageCapEngaged = false;
+			const preparedContext = await prepareAnthropicImageContext(context, model, () => {
+				manyImageCapEngaged = true;
+			});
+			// The re-encode holds only while the request carries more images than the cap: images change
+			// size each time it engages or lets go, so every flip is a latch.
+			if (providerSessionState && providerSessionState.manyImageCapEngaged !== manyImageCapEngaged) {
+				providerSessionState.manyImageCapEngaged = manyImageCapEngaged;
+				reportProviderLatch(options, model, "image-cap");
+			}
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -2704,7 +2719,10 @@ const streamAnthropicOnce = (
 							model: model.id,
 							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
 						});
-						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
+						if (providerSessionState && !providerSessionState.strictToolsDisabled) {
+							providerSessionState.strictToolsDisabled = true;
+							reportProviderLatch(options, model, "strict-tools");
+						}
 						disableStrictTools = true;
 						await replay("forfeit");
 						continue;
@@ -2776,7 +2794,11 @@ const streamAnthropicOnce = (
 						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
 						prefixMismatchBehavior = undefined;
+						const droppedBefore = providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0;
 						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
+						if ((providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0) > droppedBefore) {
+							reportProviderLatch(options, model, "thinking-prefix-drop");
+						}
 						await replay("forfeit");
 						continue;
 					}
@@ -2794,7 +2816,11 @@ const streamAnthropicOnce = (
 						);
 						latestTurnThinkingRetryAttempted = true;
 						if (providerSessionState) {
+							const droppedBefore = providerSessionState.prefixDroppedThinkingBlocks.size;
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
+							if (providerSessionState.prefixDroppedThinkingBlocks.size > droppedBefore) {
+								reportProviderLatch(options, model, "thinking-prefix-drop");
+							}
 						} else {
 							dropAllThinking = true;
 						}
@@ -2806,7 +2832,10 @@ const streamAnthropicOnce = (
 						!isThinkingPrefixBindingError(streamFailureMessage) &&
 						isInvalidThinkingSignatureError(streamFailureMessage);
 					if (signatureRejected && !forceDemoteUnsignedThinking) {
-						if (providerSessionState) providerSessionState.replayUnsignedThinkingDisabled = true;
+						if (providerSessionState && !providerSessionState.replayUnsignedThinkingDisabled) {
+							providerSessionState.replayUnsignedThinkingDisabled = true;
+							reportProviderLatch(options, model, "unsigned-thinking-replay");
+						}
 						forceDemoteUnsignedThinking = true;
 						logger.warn(
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
@@ -2818,7 +2847,10 @@ const streamAnthropicOnce = (
 					// Demotion only rewrites unsigned blocks: when every replayed signature is
 					// foreign (a failover proxy swapped upstreams), drop all replayed thinking.
 					if (signatureRejected && !dropAllThinking) {
-						if (providerSessionState) providerSessionState.thinkingReplayDisabled = true;
+						if (providerSessionState && !providerSessionState.thinkingReplayDisabled) {
+							providerSessionState.thinkingReplayDisabled = true;
+							reportProviderLatch(options, model, "thinking-replay");
+						}
 						droppedAllThinkingForSignature = true;
 						dropAllThinking = true;
 						logger.warn(
@@ -2848,7 +2880,10 @@ const streamAnthropicOnce = (
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
 						logger.debug("anthropic: fast mode unsupported, retrying without speed", modelError);
-						if (providerSessionState) providerSessionState.fastModeDisabled = true;
+						if (providerSessionState && !providerSessionState.fastModeDisabled) {
+							providerSessionState.fastModeDisabled = true;
+							reportProviderLatch(options, model, "fast-mode");
+						}
 						dropFastMode = true;
 						await replay("forfeit", "keepTransformations");
 						continue;
@@ -2997,8 +3032,15 @@ const streamAnthropicOnce = (
 			// Latch a `cache_control` refusal only now that its replay carried a turn.
 			// When both rungs ran, the field refusal is what the next turn starts from.
 			if (providerSessionState) {
-				if (cacheControlRejectionReplayed) providerSessionState.cacheControlUnsupported = true;
-				else if (cacheControlOptionRejectionReplayed) providerSessionState.cacheControlOptionsUnsupported = true;
+				if (cacheControlRejectionReplayed) {
+					if (!providerSessionState.cacheControlUnsupported) {
+						providerSessionState.cacheControlUnsupported = true;
+						reportProviderLatch(options, model, "cache-control");
+					}
+				} else if (cacheControlOptionRejectionReplayed && !providerSessionState.cacheControlOptionsUnsupported) {
+					providerSessionState.cacheControlOptionsUnsupported = true;
+					reportProviderLatch(options, model, "cache-control-options");
+				}
 			}
 			markMissingCopilotUsageFrame(model, output);
 			stream.push({ type: "done", reason: output.stopReason, message: withRetained(retained) });

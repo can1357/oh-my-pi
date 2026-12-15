@@ -21,8 +21,28 @@ import { requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
 const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
 
 /**
+ * Whether a property schema can hold a path: a string, or an array of them. Schemas that don't say (no type,
+ * `$ref`) may; a field typed only as a number, boolean, or object can't, whatever its name (`max_per_file`).
+ */
+function mayHoldPath(schema: unknown): boolean {
+	if (!isRecord(schema)) return true;
+	for (const key of ["anyOf", "oneOf"] as const) {
+		const variants = schema[key];
+		if (Array.isArray(variants) && !variants.some(mayHoldPath)) return false;
+	}
+	const allOf = schema.allOf;
+	if (Array.isArray(allOf) && !allOf.every(mayHoldPath)) return false;
+	const values = "const" in schema ? [schema.const] : Array.isArray(schema.enum) ? schema.enum : undefined;
+	if (values && !values.some(value => typeof value === "string")) return false;
+	const types = typeof schema.type === "string" ? [schema.type] : Array.isArray(schema.type) ? schema.type : undefined;
+	if (!types) return true;
+	return types.includes("string") || (types.includes("array") && mayHoldPath(schema.items));
+}
+
+/**
  * The first argument that may resolve against the session cwd, including omitted path parameters
- * whose defaults may use it. Explicitly non-local paths and values with a scheme or host are exempt.
+ * whose defaults may use it. Only path-named fields whose schema can hold a string count. Explicitly
+ * non-local paths and values with a scheme or host are exempt.
  */
 function cwdRelativePathArgument(
 	args: Record<string, unknown>,
@@ -33,6 +53,7 @@ function cwdRelativePathArgument(
 		if (!PATH_ARGUMENT.test(key)) continue;
 		const property = properties?.[key];
 		if (isRecord(property) && property["x-omp-path"] === false) continue;
+		if (!mayHoldPath(property)) continue;
 		const value = args[key];
 		if (value === undefined) return `--${key} (omitted)`;
 		for (const item of Array.isArray(value) ? value : [value]) {
@@ -57,14 +78,17 @@ async function shellCwdDiffers(shellCwd: string, sessionCwd: string): Promise<bo
  * Forward the shell cwd into the parameter a tool marks `"x-omp-path": "cwd"` (it resolves its relative paths
  * against that parameter); otherwise identify a path that would use the wrong cwd. Opt-in, not inferred from a
  * parameter named `cwd`: a tool may take one and still resolve other paths against the session.
+ * MCP servers resolve their own arguments independently of either local directory, so an MCP tool keeps that
+ * explicit opt-in but skips the path-name check.
  */
 async function applyShellCwd(
 	args: Record<string, unknown>,
-	schema: Record<string, unknown>,
+	tool: Tool,
 	shellCwd: string,
 	sessionCwd: string,
 ): Promise<string | undefined> {
 	if (shellCwd === sessionCwd) return;
+	const schema = toolWireSchema(tool);
 	const properties = isRecord(schema.properties) ? schema.properties : undefined;
 	const cwdKey =
 		properties &&
@@ -80,6 +104,7 @@ async function applyShellCwd(
 		}
 		if (typeof value === "string" && path.isAbsolute(value)) return;
 	}
+	if ("mcpServerName" in tool && typeof tool.mcpServerName === "string") return;
 	const found = cwdRelativePathArgument(args, properties);
 	if (found !== undefined && (await shellCwdDiffers(shellCwd, sessionCwd))) return found;
 }
@@ -129,6 +154,32 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 	}
 	if (result.isError) return { stdout: images, stderr: text, exitCode: 1 };
 	return { stdout: text + images, stderr: "", exitCode: 0 };
+}
+
+/** Why a background job's tool command cannot ask for approval: the call that started it returned. */
+const JOB_APPROVAL_UNAVAILABLE =
+	"a background job cannot ask once the call that started it has returned; run it in a call that waits for it, or allow the tool (`tools.approval`)";
+
+/**
+ * Context for the tool commands a background job runs after the call that started it returned: nobody
+ * waits on that call, so a tool needing approval fails instead of opening a prompt; grants and allow
+ * policies still apply. `context` falls back to the session's.
+ */
+export function backgroundJobToolContext(
+	session: ToolSession,
+	context: AgentToolContext | undefined,
+	parentToolCallId: string | undefined,
+): AgentToolContext | undefined {
+	const base = context ?? session.getToolContext?.();
+	return (
+		base && {
+			...base,
+			parentToolCallId,
+			approvalUnavailable: JOB_APPROVAL_UNAVAILABLE,
+			awaitingApproval: undefined,
+			awaitingVerdict: undefined,
+		}
+	);
 }
 
 /**
@@ -183,7 +234,7 @@ export function createToolCommandHandler(options: {
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
-				const what = await applyShellCwd(args, toolWireSchema(tool), request.cwd, session.cwd);
+				const what = await applyShellCwd(args, tool, request.cwd, session.cwd);
 				if (what !== undefined) {
 					return {
 						stdout: "",
