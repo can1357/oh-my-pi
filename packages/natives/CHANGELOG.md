@@ -19,7 +19,7 @@
 
 ### Changed
 
-- Patch edits find exact and whitespace-only hunk matches faster on large files ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
