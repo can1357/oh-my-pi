@@ -1,9 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** A native view over the transcript. The terminal and replay still own individual blocks. */
-import { computed, isSettled, type JSXNode, settle, Show, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { computed, isSettled, type JSXNode, settle, Show, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UsageRowProps } from "../overlays/panels/usage-row";
+import { toolProps } from "../styles/tools/look";
 import type { TranscriptBlock } from "./transcript";
 import { mountNode } from "./views";
 
@@ -49,17 +51,6 @@ export function stepKind(block: TranscriptBlock): StepKind {
 	return "reply";
 }
 
-function duration(ms: number): string {
-	const tenths = Math.round(ms / 100);
-	if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
-	const seconds = Math.round(ms / 1000);
-	return `${Math.floor(seconds / 60)}m\u00a0${String(seconds % 60).padStart(2, "0")}s`;
-}
-
-function isTool(node: UiNode): node is UiNode<"tool"> {
-	return node.kind === "tool";
-}
-
 /** Read only the card heads. A read group can have a separate card for each compact read. */
 function heading(step: Step) {
 	const counts = new Map<string, number>();
@@ -67,7 +58,9 @@ function heading(step: Step) {
 	let failed = 0;
 	let exit: number | undefined;
 	let live = false;
-	let elapsed = step.usage?.request.durationMs ?? 0;
+	let earliest = Infinity;
+	let latest = -Infinity;
+	let longest = 0;
 	let added = 0;
 	let removed = 0;
 	let intent = "";
@@ -79,29 +72,30 @@ function heading(step: Step) {
 			continue;
 		}
 		for (const node of root.kind === "tool" ? block.native() : root.children()) {
-			if (!isTool(node)) continue;
-			const tool = node.props();
+			if (node.kind !== "tool") continue;
+			const tool = toolProps(node);
 			if (tool.hidden) continue;
 			const label = line(tool.title) || tool.name;
 			counts.set(label, (counts.get(label) ?? 0) + 1);
 			intent ||= line(tool.intent);
 			fallback ||= `${label} ${line(tool.target ?? tool.command)}`.trim();
-			elapsed += tool.took ?? tool.age ?? 0;
+			// Calls may overlap. Without start times (e.g. replay), only the longest duration is known.
+			const took = tool.took ?? tool.age ?? 0;
+			longest = Math.max(longest, took);
+			const start = tool.term?.startedAt;
+			if (start !== undefined) {
+				earliest = Math.min(earliest, start);
+				latest = Math.max(latest, start + took);
+			}
 			live ||= tool.status === "pending" || tool.status === "running";
 			if (tool.status === "error" || tool.exit) {
 				failed++;
 				if (tool.exit) exit = tool.exit;
 			}
-			if (
-				tool.name === "edit" ||
-				(tool.name === "ast_edit" && !tool.badges?.some(badge => badge.text === "proposed"))
-			) {
-				for (const meta of tool.meta ?? []) {
-					const match = /^(?:\+(\d+))?(?:\s?−(\d+))?$/.exec(line(meta));
-					if (!match) continue;
-					added += Number(match[1] ?? 0);
-					removed += Number(match[2] ?? 0);
-				}
+			const changes = tool.term?.lineChanges;
+			if (changes) {
+				added += changes.added;
+				removed += changes.removed;
 			}
 		}
 	}
@@ -117,6 +111,7 @@ function heading(step: Step) {
 	if (added) diff.push({ s: "ins", t: `+${added}` });
 	if (removed) diff.push({ s: "del", t: `${added ? "\u00a0" : ""}−${removed}` });
 	const caption = step.usage?.caption();
+	const elapsed = (step.usage?.request.durationMs ?? 0) + Math.max(longest, latest - earliest);
 	return { summary: caption || intent || fallback, caption, activity, diff, elapsed, live, failed };
 }
 
@@ -157,7 +152,7 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 								<text
 									role="omp.step.duration"
 									wrap="none"
-									spans={[{ s: "muted", t: head().elapsed ? duration(head().elapsed) : "" }]}
+									spans={[{ s: "muted", t: head().elapsed ? formatDuration(head().elapsed) : "" }]}
 								/>
 							)
 						}

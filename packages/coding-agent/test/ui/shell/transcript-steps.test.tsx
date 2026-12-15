@@ -3,6 +3,9 @@ import { describe, expect, it } from "bun:test";
 import { computed, createRoot, isSettled, signal } from "@oh-my-pi/pi-tui";
 import { presentUsageRow } from "../../../src/modes/controllers/event-blocks";
 import type { Shell, Transcript } from "../../../src/ui/shell";
+import "../../../src/ui/tools/ast-edit";
+import "../../../src/ui/tools/edit";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 
 function usage(shell: Shell) {
@@ -43,11 +46,33 @@ describe("native step groups", () => {
 				<section role="omp.thinking" collapsible collapsed />
 			</col>
 		));
-		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+8 −1"]} intent="Adjust retries" />);
-		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+4 −2"]} />);
-		transcript.append(() => (
-			<tool name="ast_edit" title="AST Edit" status="done" badges={[{ text: "proposed" }]} meta={["+100 −200"]} />
-		));
+		for (const [id, applied] of [
+			["edit", true],
+			["ast", true],
+			["preview", false],
+		] as const) {
+			const edit = id === "edit";
+			const call = new ToolCall({
+				id,
+				name: edit ? "edit" : "ast_edit",
+				args: { path: "a.ts", i: "Adjust retries" },
+				timestamp: 1000,
+			});
+			call.setExecutionStarted(1000);
+			call.updateResult(
+				{
+					content: [{ type: "text", text: "ok" }],
+					details: edit
+						? { path: "a.ts", diff: "-1|a\n+1|b\n+2|c" }
+						: { applied, totalReplacements: 1, displayContent: "# a.ts\n-1|b\n+1|d" },
+				},
+				false,
+				1500,
+			);
+			call.seal();
+			transcript.append(() => <ToolBlock call={call} />);
+		}
+		transcript.append(() => <tool name="edit" title="Edit" status="done" meta={["+100 −200"]} />);
 		transcript.append(() => <tool name="bash" title="Bash" status="error" exit={1} took={500} />);
 		const caption = usage(ui.shell);
 		const root = () => ui.surface().main[0]!;
@@ -61,8 +86,24 @@ describe("native step groups", () => {
 		expect(roles(ui.children(root()))).toEqual(["omp.step.head"]);
 		expect(root().p.collapsed).toBe(true);
 		const head = JSON.stringify(ui.tree(root().id)).replaceAll("\u00a0", " ");
-		for (const text of ["Updated retries; tests failed", "exit 1", "Edit ×2", "1 thought", "+12", "−3", "2.5s"])
+		for (const text of ["Updated retries; tests failed", "exit 1", "Edit ×2", "1 thought", "+3", "−2", "2.5s"])
 			expect(head).toContain(text);
+	});
+
+	it("times overlapping calls by their span and calls without timestamps by their longest duration", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		for (const startedAt of [1000, 6000, 56000]) {
+			transcript.append(() => <tool name="read" status="done" title="Read" term={{ startedAt }} took={10000} />);
+		}
+		const summary = () => JSON.stringify(ui.tree(ui.surface().main[0]!.id));
+		expect(summary()).toContain("1m5s");
+		transcript.clear();
+		for (const took of [500, 500, 300]) {
+			transcript.append(() => <tool name="read" status="done" title="Read" took={took} />);
+		}
+		expect(summary()).toContain("500ms");
 	});
 
 	it("keeps streaming calls open and honors a manual fold across insertions and nested toggles", async () => {

@@ -786,7 +786,13 @@ function resultView(
 			body,
 			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
-			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
+			term: {
+				look: "edit",
+				spinning: false,
+				margin: false,
+				lineChanges: { added, removed },
+				edit: { cards, pending } satisfies EditTerm,
+			},
 		};
 	}
 	const file = fileParts(result, state, context, args);
@@ -794,7 +800,12 @@ function resultView(
 		head: editHead({ ...file.head, diagnostics: [file.diagnostics] }),
 		body: file.body.length > 0 ? file.body : undefined,
 		tone: file.isError ? "error" : undefined,
-		term: { look: "edit", spinning: false, edit: { cards: [file.card] } satisfies EditTerm },
+		term: {
+			look: "edit",
+			spinning: false,
+			lineChanges: { added: file.head.added, removed: file.head.removed },
+			edit: { cards: [file.card] } satisfies EditTerm,
+		},
 	};
 }
 
