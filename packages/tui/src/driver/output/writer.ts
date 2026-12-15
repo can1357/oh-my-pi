@@ -799,7 +799,13 @@ export class FrameWriter {
 		}
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
-			: this.#rewritten(stream, streamWidths, streamOsc66);
+			: this.#rewritten(
+				stream,
+				streamWidths,
+				streamOsc66,
+				past.length,
+				previousGraphics || this.#shownGraphics || pastGraphics,
+			);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
@@ -831,11 +837,27 @@ export class FrameWriter {
 	}
 
 	/** Write the changed rows of `stream` from the viewport top down (history first). */
-	#rewritten(stream: readonly string[], widths: readonly (number | undefined)[], osc66: boolean): Pen {
+	#rewritten(
+		stream: readonly string[],
+		widths: readonly (number | undefined)[],
+		osc66: boolean,
+		pastLength = 0,
+		graphics = false,
+	): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
+		// An anchored image's pixels cover rows above its draw row, whose strings (reserved rows)
+		// can stay equal when the image moves: force those rows to redraw so they erase stale pixels,
+		// as the alternate-screen paint does. Graphics already keep this path off the shift path above.
+		// Damage is in viewport indices, so the history prefix offset maps it back onto `stream`.
+		const damaged = graphics ? rasterDamage(shown, stream.slice(pastLength)) : undefined;
 		for (let k = 0; k < stream.length; k++) {
-			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
+			if (
+				k < shown.length &&
+				k < pen.limit &&
+				shown[k] === stream[k] &&
+				!(k >= pastLength && damaged?.[k - pastLength])
+			) continue;
 			pen.goto(k);
 			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}
