@@ -48,7 +48,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionStorage } from "../session/session-storage";
-import { sessionResultDirectories } from "./context";
+import { liveResultDirectory, sessionResultDirectories } from "./context";
 import {
 	artifactsDirsFromRegistry,
 	callerTranscriptStorage,
@@ -774,7 +774,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// launch root can move ahead of that tree, never a pinned local:// root.
 		const caller = context?.session?.getAgentSession?.();
 		const binding = caller && sessionResultDirectories.get(caller);
-		const active = binding && binding.dir === preferredDir ? binding.parent?.sessionDir : undefined;
+		const active = binding && binding.dir === preferredDir ? liveResultDirectory(binding) : undefined;
 		const activeDir = active && active !== preferredDir ? active : undefined;
 		if (!storage) {
 			const dirs = artifactsDirsFromRegistry({ preferredDir });

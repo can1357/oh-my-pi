@@ -24,6 +24,20 @@ export interface AgentResultDirectory {
 export const sessionResultDirectories = new WeakMap<AgentSessionHandle, AgentResultDirectory>();
 
 /**
+ * Effective result dir for a binding: its pinned `dir` when it has no parent,
+ * otherwise the parent's live session dir. A null or throwing parent dir yields
+ * `undefined` rather than the stale pinned dir.
+ */
+export function liveResultDirectory(binding: AgentResultDirectory): string | undefined {
+	if (!binding.parent) return binding.dir;
+	try {
+		return binding.parent.sessionDir ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * The session's `local://` mapping: its pinned {@link LocalProtocolOptions}
  * (subagents and multi-session hosts pin a parent/foreign root) or else its own
  * artifacts dir and session id, so `local://` never falls through to another
