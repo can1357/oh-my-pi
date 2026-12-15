@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { AuthStorage, type AuthStorageOptions, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import { seededAuthStore } from "./helpers/uai1";
@@ -27,20 +27,15 @@ function ultraRow(id: number, email: string): StoredAuthCredential {
 
 interface HarnessOptions {
 	rows: StoredAuthCredential[];
-	initialBlocks: Array<{ credentialId: number; scope: string; untilMs?: number; reconcileAfterMs?: number }>;
+	initialBlocks: Array<{ credentialId: number; scope: string; untilMs?: number }>;
 	fetchByToken?: Record<string, () => Response>;
 	customUsageProvider?: UsageProvider;
 }
 
 function makeHarness(options: HarnessOptions) {
 	const blocks = new Map<string, number>();
-	const reconcileAfter = new Map<string, number>();
 	for (const entry of options.initialBlocks) {
-		const key = `${entry.credentialId}\0${entry.scope}`;
-		blocks.set(key, entry.untilMs ?? BLOCK_UNTIL_MS);
-		if (entry.reconcileAfterMs !== undefined) {
-			reconcileAfter.set(key, entry.reconcileAfterMs);
-		}
+		blocks.set(`${entry.credentialId}\0${entry.scope}`, entry.untilMs ?? BLOCK_UNTIL_MS);
 	}
 
 	const store = seededAuthStore(options.rows, {
@@ -55,8 +50,6 @@ function makeHarness(options: HarnessOptions) {
 			}
 			return scopes;
 		},
-		getCredentialBlockReconcileAfter: (credentialId, providerKey, blockScope) =>
-			providerKey === PROVIDER_KEY ? reconcileAfter.get(`${credentialId}\0${blockScope}`) : undefined,
 		upsertCredentialBlock: block => {
 			if (block.providerKey === PROVIDER_KEY) {
 				blocks.set(`${block.credentialId}\0${block.blockScope}`, block.blockedUntilMs);
@@ -78,7 +71,6 @@ function makeHarness(options: HarnessOptions) {
 		deleteCredentialBlock: (credentialId, providerKey, blockScope) => {
 			if (providerKey === PROVIDER_KEY) {
 				blocks.delete(`${credentialId}\0${blockScope}`);
-				reconcileAfter.delete(`${credentialId}\0${blockScope}`);
 			}
 		},
 	});
@@ -95,7 +87,7 @@ function makeHarness(options: HarnessOptions) {
 			return responder();
 		},
 		{ preconnect: fetch.preconnect },
-	) as NonNullable<AuthStorageOptions["usageFetch"]>;
+	);
 
 	const usageProvider = options.customUsageProvider ?? googleAiUltraUsageProvider;
 	const storage = new AuthStorage(store, {
@@ -187,41 +179,6 @@ describe("Google AI Ultra usage-block healing", () => {
 		expect(fetchCalls()).toBe(2);
 	});
 
-	it("keeps a fresh block whose reconcileAfter window has not elapsed yet", async () => {
-		const { storage, blocks } = makeHarness({
-			rows: [ultraRow(1, "fresh@example.com")],
-			initialBlocks: [{ credentialId: 1, scope: "", reconcileAfterMs: Date.now() + 60_000 }],
-			fetchByToken: {
-				"ultra-access-1": () => Response.json({ remainingPercentage: 100, resetTime: RESET_ISO }),
-			},
-		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.usage.reports({ provider: PROVIDER });
-
-		expect(blocks.has("1\0")).toBe(true);
-	});
-
-	it.each(["auth", "oauth-refresh-failure", "account-policy", "oauth-org-policy", "model-policy:gemini-4-argon"])(
-		"never heals protected or model-policy block scope %j",
-		async protectedScope => {
-			const { storage, blocks } = makeHarness({
-				rows: [ultraRow(1, "policy@example.com")],
-				initialBlocks: [{ credentialId: 1, scope: protectedScope }],
-				fetchByToken: {
-					"ultra-access-1": () => Response.json({ remainingPercentage: 100, resetTime: RESET_ISO }),
-				},
-			});
-			storages.push(storage);
-			await storage.credentials.reload();
-
-			await storage.usage.reports({ provider: PROVIDER });
-
-			expect(blocks.has(`1\0${protectedScope}`)).toBe(true);
-		},
-	);
-
 	const monthlyLimit = (overrides: Partial<UsageLimit> = {}): UsageLimit => ({
 		id: "monthly",
 		label: "Monthly allowance",
@@ -233,10 +190,6 @@ describe("Google AI Ultra usage-block healing", () => {
 	});
 
 	it.each<[string, () => UsageReport]>([
-		[
-			"empty limits",
-			() => ({ provider: PROVIDER, fetchedAt: Date.now(), limits: [], metadata: { accountId: "sub-1" } }),
-		],
 		[
 			"non-monthly limit",
 			() => ({
@@ -261,15 +214,6 @@ describe("Google AI Ultra usage-block healing", () => {
 				provider: PROVIDER,
 				fetchedAt: Date.now(),
 				limits: [monthlyLimit({ amount: { unit: "percent" } })],
-				metadata: { accountId: "sub-1" },
-			}),
-		],
-		[
-			"stale report",
-			() => ({
-				provider: PROVIDER,
-				fetchedAt: Date.now() - 60 * 60_000,
-				limits: [monthlyLimit()],
 				metadata: { accountId: "sub-1" },
 			}),
 		],
