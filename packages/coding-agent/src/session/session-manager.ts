@@ -1454,7 +1454,7 @@ export class SessionManager {
 	 * back to the most-recent session instead of being treated as a fresh crumb.
 	 */
 	#breadcrumbFresh = false;
-	#sessionNameChangedCallbacks = new Set<() => void>();
+	#sessionNameChangedCallbacks = new Set<(update: SessionTitleUpdate) => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
@@ -2925,17 +2925,17 @@ export class SessionManager {
 		}
 	}
 
-	#notifySessionNameListeners(): void {
+	#notifySessionNameListeners(update: SessionTitleUpdate): void {
 		for (const callback of Array.from(this.#sessionNameChangedCallbacks)) {
 			try {
-				callback();
+				callback(update);
 			} catch (err) {
 				logger.warn("SessionManager: session name change hook failed", { error: String(err) });
 			}
 		}
 	}
 
-	static #cleanTitle(raw: string): string {
+	static normalizeSessionTitle(raw: string): string {
 		return raw
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 			.replace(/ +/g, " ")
@@ -4488,7 +4488,7 @@ export class SessionManager {
 		return this.#sessionName;
 	}
 
-	onSessionNameChanged(cb: () => void): () => void {
+	onSessionNameChanged(cb: (update: SessionTitleUpdate) => void): () => void {
 		this.#sessionNameChangedCallbacks.add(cb);
 		return () => {
 			this.#sessionNameChangedCallbacks.delete(cb);
@@ -4545,7 +4545,7 @@ export class SessionManager {
 		if (this.#released) return false;
 		if (this.#titleSource === "user" && source === "auto") return false;
 
-		const title = SessionManager.#cleanTitle(name);
+		const title = SessionManager.normalizeSessionTitle(name);
 		if (!title) return false;
 
 		const previousTitle = this.#sessionName;
@@ -4569,7 +4569,8 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		const update = { title, source, updatedAt: timestamp };
+		await this.#persistTitleChangeEntry(entry, update);
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
@@ -4577,7 +4578,7 @@ export class SessionManager {
 			recordSessionTitle(this.#sessionId, title);
 		}
 
-		this.#notifySessionNameListeners();
+		this.#notifySessionNameListeners(update);
 		return true;
 	}
 

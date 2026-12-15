@@ -4,6 +4,7 @@
 
 ### Added
 
+- ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
