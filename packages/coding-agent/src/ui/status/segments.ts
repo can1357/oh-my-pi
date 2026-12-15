@@ -4,6 +4,7 @@
  * or nothing while it has nothing to show.
  */
 import { pathToFileURL } from "node:url";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
@@ -16,6 +17,7 @@ import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
+import type { ComposerDraftMode } from "../composer/composer";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
@@ -147,6 +149,31 @@ function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model
 
 const ADVISOR_COLORS = { error: "error", quota_exhausted: "warning", running: "success", idle: "dim" } as const;
 
+/**
+ * The draft's mode in its color, in the brand's place: a shell's language icon (dimmed for a `!!` or
+ * `$$` run kept from the model), `btw`, a tangent's branch and id. Terminal-only: Tern buds the
+ * composer's mode chip instead.
+ */
+export function draftModeView(draft: ComposerDraftMode): SegView {
+	if (draft.kind === "tangent") {
+		return {
+			spans: [span(draft.id, "accent")],
+			look: {
+				pieces: [
+					{ icon: "branch", s: "accent" },
+					{ t: draft.id, s: "accent" },
+				],
+			},
+			icon: "branch",
+		};
+	}
+	if (draft.kind === "btw") return { spans: [span("btw", "btwMode")], look: { pieces: [{ t: "btw", s: "btwMode" }] } };
+	const s = draft.excluded ? `${draft.kind}Mode faint` : `${draft.kind}Mode`;
+	const icon = draft.kind === "python" ? "lang.python" : "lang.shell";
+	return { spans: [span(draft.kind, s)], look: { pieces: [{ icon, s, space: "none" }] }, icon };
+}
+
+/** The brand; a viewed subagent's ghost and id, else the draft's mode, take its place. */
 function piSeg(input: SegInput): SegView {
 	const { facts } = input;
 	if (facts.focusedAgentId) {
@@ -161,6 +188,7 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
+	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
 	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {

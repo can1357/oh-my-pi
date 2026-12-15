@@ -151,7 +151,7 @@ export interface StatusFacts {
 	 * the share it cuts, natively the meter, in the terminal the gauge or the context segment.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
-	/** The draft's mode (the composer's): the terminal bar names it right after the brand. */
+	/** The draft's mode (the composer's): the terminal bar shows it in the brand's place. */
 	readonly draft?: ComposerDraftMode;
 	/** Background speculative compaction. */
 	readonly speculation?: "idle" | "running" | "armed";

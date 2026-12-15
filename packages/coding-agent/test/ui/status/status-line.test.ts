@@ -169,36 +169,60 @@ test("a queued compaction marks its target on the context gauge, dotting the sha
 	});
 });
 
-test("the draft's mode is a segment right after the brand (first without one), natively none", () => {
+test("the draft's mode takes the brand's place, or leads a bar without one; natively the brand stays", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const { symbols } = env.theme();
+	const brand = symbols.icon("omp");
 	const facts: StatusFacts = { ...corpusStatusFacts(), draft: { kind: "btw" } };
 	const keys = (leftSegments: StatusLineSegmentId[]) =>
 		statusSegs({ preset: "custom", leftSegments, rightSegments: [] }, facts).map(seg => seg.key);
-	expect(keys(["pi", "model", "path"])).toEqual(["pi", "draft", "model", "path"]);
-	expect(keys(["model", "pi"])).toEqual(["model", "pi", "draft"]);
-	expect(keys(["model"])).toEqual(["draft", "model"]);
-	setNativeRenderingForTest(true);
-	try {
-		expect(keys(["pi", "model"])).toEqual(["pi", "model"]);
-	} finally {
-		setNativeRenderingForTest(false);
-	}
+	expect(keys(["model", "pi"])).toEqual(["model", "pi"]);
+	expect(keys(["model", "path"])).toEqual(["draft", "model", "path"]);
 
 	createRoot(dispose => {
 		try {
 			const shown = signal(facts);
-			const { preview } = createStatusLine({
-				settings: () => ({ preset: "custom", leftSegments: ["model"], rightSegments: [] }),
-				facts: shown,
-				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
-			});
-			const bar = preview(undefined);
-			const row = () => Bun.stripANSI(paintNode(env, bar, 60).rows[0] ?? "");
+			const line = (leftSegments: StatusLineSegmentId[]) => {
+				const { preview } = createStatusLine({
+					settings: () => ({ preset: "custom", leftSegments, rightSegments: [] }),
+					facts: shown,
+					placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+				});
+				const bar = preview(undefined);
+				return () => paintNode(env, bar, 60).rows[0] ?? "";
+			};
+			const raw = line(["pi", "model"]);
+			const row = () => Bun.stripANSI(raw());
+			const unbranded = line(["model"]);
 			expect(row()).toMatch(/^ ?btw\W+Opus/);
-			shown.set({ ...facts, draft: { kind: "bash", excluded: true } });
-			expect(row()).toMatch(/^ ?bash · not sent\W+Opus/);
+			expect(Bun.stripANSI(unbranded())).toMatch(/^ ?btw\W+Opus/);
 			shown.set({ ...facts, draft: { kind: "tangent", id: "a1b2" } });
 			expect(row()).toMatch(/^ ?⑂ a1b2\W+Opus/);
+			shown.set({ ...facts, draft: undefined });
+			expect(row().trimStart().startsWith(brand)).toBe(true);
+			expect(Bun.stripANSI(unbranded())).toMatch(/^\W*Opus/);
+
+			// Shells show their language's icon; a run kept from the model (`!!`, `$$`) is dimmed.
+			const dimmed = (glyph: string) => raw().includes(`\x1b[2m${glyph}`);
+			shown.set({ ...facts, draft: { kind: "python" } });
+			expect(row().trimStart().startsWith(symbols.langIcon("python"))).toBe(true);
+			expect(dimmed(symbols.langIcon("python"))).toBe(false);
+			shown.set({ ...facts, draft: { kind: "bash", excluded: true } });
+			expect(row().trimStart().startsWith(symbols.langIcon("bash"))).toBe(true);
+			expect(dimmed(symbols.langIcon("bash"))).toBe(true);
+
+			// Tern buds the composer's mode chip instead: its brand stays.
+			setNativeRenderingForTest(true);
+			try {
+				expect(
+					Bun.stripANSI(line(["pi", "model"])())
+						.trimStart()
+						.startsWith(brand),
+				).toBe(true);
+				expect(keys(["model", "path"])).toEqual(["model", "path"]);
+			} finally {
+				setNativeRenderingForTest(false);
+			}
 		} finally {
 			dispose();
 		}

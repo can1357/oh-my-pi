@@ -190,7 +190,7 @@ export interface ComposerState {
 
 /**
  * The draft's mode, as the mode chip names it: a shell or `/btw` sigil's, a `/btw` follow-up's or a
- * tangent's. The terminal's status line names it right after the brand ({@link Composer.draftMode}).
+ * tangent's. The terminal's status line shows it in the brand's place ({@link Composer.draftMode}).
  */
 export type ComposerDraftMode =
 	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
@@ -2974,15 +2974,17 @@ export class Composer {
 		});
 		const termDecor = computed((): EditorTermRange[] => {
 			// A shell draft is code; a btw draft is prose like any other.
-			const kind = shell()?.kind;
+			const mode = shell();
+			const kind = mode?.kind;
 			const text = this.#text();
 			const { atoms, extra } = decorations();
 			const out: EditorTermRange[] = [];
-			// The mode's sigil in the mode's color, as the status line names it.
+			// The mode's sigil in the mode's color as the status line shows it, dimmed for a run kept from
+			// the model (`!!`, `$$`).
 			const sigil = kind ? SHELL_SIGIL.exec(text) : null;
 			if (sigil) {
 				const from = sigil[1]!.length;
-				out.push({ from, to: from + sigil[2]!.length, s: `${kind}Mode` });
+				out.push({ from, to: from + sigil[2]!.length, s: mode?.excluded ? `${kind}Mode faint` : `${kind}Mode` });
 			}
 			for (const atom of atoms) {
 				const { from, to, data } = atom;
