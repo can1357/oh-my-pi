@@ -897,8 +897,8 @@ export class FileSessionStorage implements SessionStorage {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-					if (options?.commitGuard && !options.commitGuard()) {
+					const published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					if (!published || (options?.commitGuard && !options.commitGuard())) {
 						throw new SessionFileReplacedError(target);
 					}
 				}
@@ -1048,34 +1048,27 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		let refused = false;
 		try {
 			// The publish lock spans the freshness check through the rename (and
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			// The guard rechecks inside the lock so a lease rebind during lock
 			// acquisition cannot publish under a peer's session ownership.
-			this.#withPublishLock(target, () => {
+			const published = this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
-				if (options?.commitGuard && !options.commitGuard()) {
-					refused = true;
-					return;
-				}
+				if (options?.commitGuard && !options.commitGuard()) return false;
 				try {
 					this.renameSync(tempPath, target);
-					return;
+					return true;
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					return this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
 			});
+			if (!published) this.#discardTemp(tempPath, target);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
-		}
-		if (refused) {
-			this.#discardTemp(tempPath, target);
-			return;
 		}
 	}
 
@@ -1157,46 +1150,30 @@ export class FileSessionStorage implements SessionStorage {
 		targetPath: string,
 		renameError: unknown,
 		commitGuard?: () => boolean,
-	): void {
+	): boolean {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
 		try {
 			this.renameSync(targetPath, backupPath);
 		} catch (moveAsideError) {
-			if (isEnoent(moveAsideError)) {
-				if (commitGuard && !commitGuard()) {
-					this.#discardTemp(tempPath, targetPath);
-					return;
-				}
-				this.renameSync(tempPath, targetPath);
-				return;
-			}
-			throw toError(renameError);
+			if (!isEnoent(moveAsideError)) throw toError(renameError);
+			if (commitGuard && !commitGuard()) return false;
+			this.renameSync(tempPath, targetPath);
+			return true;
 		}
-		let publish = true;
 		try {
-			publish = !(commitGuard && !commitGuard());
+			if (commitGuard && !commitGuard()) {
+				// Ownership may have moved. Keep the backup rather than restoring over a peer journal.
+				logger.warn("Kept EPERM backup after commitGuard rejection", {
+					sessionFile: targetPath,
+					backupPath,
+				});
+				return false;
+			}
+			this.renameSync(tempPath, targetPath);
 		} catch (err) {
 			this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
 			throw toError(err);
-		}
-		if (!publish) {
-			// The guard refused, so ownership may have moved: retain the
-			// moved-aside backup beside the target instead of restoring it
-			// over a possible peer journal, and drop the temp so
-			// `writeTextAtomic`'s "discard on abandon" contract holds.
-			logger.warn("Kept EPERM backup after commitGuard rejection", {
-				sessionFile: targetPath,
-				backupPath,
-			});
-			this.#discardTemp(tempPath, targetPath);
-			return;
-		}
-		try {
-			this.renameSync(tempPath, targetPath);
-		} catch (replaceError) {
-			this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
-			throw toError(replaceError);
 		}
 		try {
 			fs.unlinkSync(backupPath);
@@ -1209,6 +1186,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 		}
+		return true;
 	}
 
 	async rename(path: string, nextPath: string): Promise<void> {
