@@ -15,7 +15,7 @@
 - Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
-- `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.llm.provider` and `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 - `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 
 ## [19.7.0] - 2026-12-15
