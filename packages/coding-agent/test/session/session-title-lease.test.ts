@@ -5,8 +5,7 @@ import { TITLE_CHANGE_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { useTempAgentDir } from "../helpers/session-dirs-3";
 
 class PausedTitleStorage extends FileSessionStorage {

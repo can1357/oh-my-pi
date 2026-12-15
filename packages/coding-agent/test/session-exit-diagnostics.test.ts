@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
-import { closeDaemonClient, daemonClient } from "../src/daemon/client";
+import { daemonClient } from "../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../src/session/move-control";
 import { FileSessionStorage } from "../src/session/session-storage";
 import * as fs from "node:fs";

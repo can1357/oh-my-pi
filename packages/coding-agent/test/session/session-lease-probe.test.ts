@@ -9,7 +9,7 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -42,18 +42,6 @@ release?.();`,
 		throw new Error(`Could not claim draft: ${await new Response(child.stderr).text()}`);
 	}
 	return child;
-}
-
-async function stopLeaseDaemon(lease: { assertHeld(): void }): Promise<void> {
-	process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-	await waitFor(() => {
-		try {
-			lease.assertHeld();
-			return false;
-		} catch (error) {
-			return error instanceof Error && error.message.includes("connection was lost");
-		}
-	}, "lease connection loss");
 }
 
 describe("session lease bridge", () => {
@@ -199,12 +187,8 @@ describe("session lease bridge", () => {
 			const artifact = path.join("local", "1.log");
 			await Bun.write(path.join(manager.getArtifactsDir()!, artifact), "saved output");
 			const bytes = fs.readFileSync(original);
-			const witness = tryAcquireSessionLease(Bun.randomUUIDv7())!;
 			try {
-				await stopLeaseDaemon(witness);
-				await closeDaemonClient();
-				const peer = await daemonClient();
-				daemon.track(peer.welcome.daemon.pid);
+				const peer = await daemon.restart();
 				const profile = getSessionsDir();
 				const claim = { profile, key: `session:${id}` };
 				expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
@@ -243,7 +227,6 @@ describe("session lease bridge", () => {
 					await peer.call(SESSION_LEASES_KIND, "release", claim);
 				}
 			} finally {
-				witness.release();
 				await manager.close();
 			}
 		},
@@ -251,11 +234,11 @@ describe("session lease bridge", () => {
 	);
 
 	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
-		await using _daemon = await IsolatedDaemon.running();
+		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);
 		expect(lease).not.toBeNull();
-		await stopLeaseDaemon(lease!);
+		await daemon.stop();
 		// The daemon dropped the claim with the connection; a session close must not fail on it (#22618).
 		lease!.release();
 		const next = tryAcquireSessionLease(id);

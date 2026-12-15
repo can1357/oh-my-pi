@@ -89,8 +89,8 @@ export class IsolatedDaemon {
 		return peer;
 	}
 
-	/** Kill the daemon, wait for lease loss, optionally act while stopped, then reconnect. */
-	async restart(whileStopped?: () => Promise<void>): Promise<DaemonClient> {
+	/** Kill the daemon, wait for lease loss, and disconnect; the daemon stays down. */
+	async stop(): Promise<void> {
 		const witness = tryAcquireSessionLease(Bun.randomUUIDv7());
 		if (!witness) throw new Error("Could not acquire a restart witness");
 		try {
@@ -108,6 +108,11 @@ export class IsolatedDaemon {
 			witness.release();
 		}
 		await closeDaemonClient();
+	}
+
+	/** Kill the daemon, wait for lease loss, optionally act while stopped, then reconnect. */
+	async restart(whileStopped?: () => Promise<void>): Promise<DaemonClient> {
+		await this.stop();
 		await whileStopped?.();
 		return this.peer();
 	}
