@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added optional clickable `[Copy]` button markers on fenced Markdown code block headers with in-place `[Copied]` feedback and trailing horizontal whitespace stripping ([#20786](https://github.com/can1357/oh-my-pi/pull/20786) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Commit hashes written as code spans draw as commit chips: the `icon.commit` glyph, then the hash, in link color
 - `SurfaceTemplate.holdDock`: while it reads false, an inline dock rises under content that shrank instead of being held at the screen bottom over blank rows.
 - Kitty images can be sent as file paths (`t=f`) instead of base64 data: install `BlobFiles` with `setBlobFiles` (`@oh-my-pi/pi-tui/native/blobs`) and the driver asks the terminal at startup whether it reads them. `PI_NO_KITTY_FILES=1` turns it off.

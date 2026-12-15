@@ -37,6 +37,7 @@ import {
 	type Tokens,
 	type TokensList,
 } from "./lexer";
+import { codeBlockHash, codeCopyMarker } from "./code-copy";
 import { type DiffLine, diffSections, isDiffLanguage } from "./diff-fence";
 import { EXTENSION_LINK_ID, extensionLinkTest } from "./links";
 import { mermaidRows } from "./mermaid";
@@ -104,6 +105,12 @@ export interface MarkdownOptions {
 	 * copying the whole block yields the hairlines, not the fence markdown.
 	 */
 	readonly codeFrame?: boolean;
+	/**
+	 * Draw a clickable `[Copy]` button on the opening fence line of fenced code
+	 * blocks, wrapped in a code-copy marker (`./code-copy`) the painter turns
+	 * into a mouse hit (default false).
+	 */
+	readonly codeCopy?: boolean;
 }
 
 /** A code row drawn at column 0 of the full width, outside every container. */
@@ -911,9 +918,28 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
 	const framed = options.codeFrame === true;
 	const named = diff?.[0]?.path;
-	const out: Row[] = border(
-		framed ? frameBar(options.theme, barWidth, label) : `\`\`\`${lang ?? ""}${named ? ` ${named}` : ""}`,
-	);
+	const openerText = framed ? frameBar(options.theme, barWidth, label) : `\`\`\`${lang ?? ""}${named ? ` ${named}` : ""}`;
+	const showCopy =
+		options.codeCopy === true && token.codeBlockStyle !== "indented" && (!options.stream || isClosedFence(token));
+	const headerWidth = indent > 0 ? width : r.fullWidth;
+	let headerRow: string | undefined;
+	if (showCopy) {
+		const copyLabel = "[Copy]";
+		const openerWidth = visibleWidth(openerText);
+		const labelWidth = copyLabel.length;
+		// Reserve at least 3 spaces before `[Copy]` so swapping to `[Copied]` (+2 cells) keeps alignment.
+		if (openerWidth + 3 + labelWidth <= headerWidth) {
+			const gap = headerWidth - openerWidth - labelWidth;
+			const marker = codeCopyMarker(codeBlockHash(code), options.theme.fg("muted", copyLabel));
+			headerRow = `${styles.codeBorder(openerText)}${spaces(gap)}${marker}`;
+		}
+	}
+	const out: Row[] =
+		headerRow !== undefined
+			? indent > 0
+				? wrap(headerRow, width)
+				: wrap(headerRow, r.fullWidth).map(literal => ({ literal }))
+			: border(openerText);
 	const fence = r.fence?.token === token ? r.fence : undefined;
 	const mayHaveUrl = options.hyperlinks === true && code.includes("://");
 	for (let i = 0; i < lines.length; i++) {
@@ -982,6 +1008,7 @@ function streamingFence(tokens: readonly Token[], options: MarkdownOptions): Ren
 	const lang = fenceLanguage(fence);
 	// A diff's frame label and line classes depend on lines still to come (its `+++ ` header, a `+++ ` after `--- `).
 	if (lang === "svg" || isDiffLanguage(lang) || (lang === "mermaid" && options.mermaid !== false)) return undefined;
+	if (options.codeCopy === true && !isClosedFence(fence)) return undefined;
 	return { token: fence, head: 0 };
 }
 
@@ -1332,7 +1359,19 @@ const INDENT_ENDED = /^ {0,3}\S/;
 const OPEN_DISPLAY_MATH = /(?:^|\n)[ \t>]*(?:\$\$|\\\[|\\begin\{)/;
 
 function isClosedFence(token: Token): boolean {
-	return token.type === "code" && /\n[ \t]*(?:`{3,}|~{3,})[ \t]*\n?$/.test(token.raw);
+	if (token.type !== "code" || (token as Tokens.Code).codeBlockStyle === "indented") return false;
+	const opener = /^[ \t]*(`{3,}|~{3,})/.exec(token.raw);
+	if (!opener) return false;
+	const fence = opener[1]!;
+	const char = fence[0]!;
+	const stripped = token.raw.replace(/(?:\r?\n)+$/, "");
+	const lastNewline = stripped.lastIndexOf("\n");
+	if (lastNewline < 0) return false;
+	const lastLine = stripped.slice(lastNewline + 1);
+	const closer = /^( {0,3})(`{3,}|~{3,})[ \t]*\r?$/.exec(lastLine);
+	if (!closer) return false;
+	const closerFence = closer[2]!;
+	return closerFence[0] === char && closerFence.length >= fence.length;
 }
 
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
@@ -1358,6 +1397,7 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
+		options.codeCopy ?? false,
 		options.linkSchemes?.join(",") ?? "",
 		links,
 	].join("|");

@@ -466,6 +466,8 @@ export interface TspMarkdownProps {
 	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
 	 */
 	marks?: readonly TspSpan[];
+	/** Expose clickable copy actions (`code-copy:<hash>`) on fenced code blocks. */
+	codeCopy?: boolean;
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
 export interface TspDocComment {

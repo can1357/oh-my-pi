@@ -13,7 +13,12 @@ import { feedback } from "../modes/view-model/chrome/status-notice";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
-import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "../modes/view-model/overlays/copy-targets";
+import {
+	extractLastCodeBlock,
+	extractLastCommand,
+	extractLastLink,
+	extractLastReplyCodeBlocks,
+} from "../modes/view-model/overlays/copy-targets";
 import { applyBrowserModeChange } from "../tools/browser";
 import { sanitizeDisplayWarnings, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
@@ -512,13 +517,54 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		name: "copy",
 		icon: "copy",
 		description: "Pick text or code from the conversation to copy",
+		subcommands: [
+			{ name: "code", description: "Copy a fenced code block (latest, #<n>, or pick)", usage: "[<n>|pick]" },
+			{ name: "cmd", description: "Copy the last bash or eval command" },
+			{ name: "link", description: "Copy the last URL from assistant output" },
+			{ name: "local", description: "Copy the session's local:// directory path" },
+		],
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
 			const { ctx } = runtime;
-			const arg = command.args.trim().toLowerCase();
+			const parts = command.args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+			const arg = parts[0] ?? "";
 			if (!arg) {
 				clearSubmittedText(runtime);
 				await ctx.showCopySelector();
+				return;
+			}
+			if (arg === "code" && parts.length > 1) {
+				const sub = parts[1]!;
+				if (sub === "pick") {
+					clearSubmittedText(runtime);
+					await ctx.showCodeBlockSelector();
+					return;
+				}
+				if (parts.length === 2 && /^[1-9]\d*$/.test(sub)) {
+					const index = Number.parseInt(sub, 10);
+					const blocks = extractLastReplyCodeBlocks(ctx.viewSession.messages);
+					if (blocks.length === 0) {
+						ctx.showStatus("No code block to copy.");
+						clearSubmittedText(runtime);
+						return;
+					}
+					const block = blocks[index - 1];
+					if (!block) {
+						ctx.showStatus(
+							`Code block #${index} not found (latest reply has ${blocks.length} code block${blocks.length === 1 ? "" : "s"}).`,
+						);
+						clearSubmittedText(runtime);
+						return;
+					}
+					await copyToClipboard(block.code);
+					const lang = sanitizeDisplayLine(block.lang);
+					const desc = lang ? `${lang} code block #${index}` : `code block #${index}`;
+					ctx.showStatus(`Copied ${desc} to clipboard`, feedback.receipt);
+					clearSubmittedText(runtime);
+					return;
+				}
+				ctx.showStatus("Usage: /copy code [<n>|pick]");
+				clearSubmittedText(runtime);
 				return;
 			}
 			if (arg === "local") {
@@ -532,7 +578,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				if (typeof target === "object") {
 					await copyToClipboard(target.text);
 					ctx.showStatus(target.status, feedback.receipt);
-				} else ctx.showStatus(target ?? "Usage: /copy [code|cmd|link|local]");
+				} else ctx.showStatus(target ?? "Usage: /copy [code [<n>|pick]|cmd|link|local]");
 			}
 			clearSubmittedText(runtime);
 		},

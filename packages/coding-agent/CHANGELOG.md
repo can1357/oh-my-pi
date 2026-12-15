@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added clickable `[Copy]` buttons on fenced code blocks in assistant replies and extended `/copy code` with `<n>` and `pick` subcommands ([#20786](https://github.com/can1357/oh-my-pi/pull/20786) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
