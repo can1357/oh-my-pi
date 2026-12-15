@@ -188,9 +188,9 @@ function itemsElidedMarker(count: number): string {
 	return `…[${count} items elided for collab session]`;
 }
 
-/** What a text takes in an encoded list: its JSON and the comma after it. */
+/** What a text takes in an encoded list: its JSON (a string always encodes) and the comma after it. */
 function listElementBytes(text: string): number {
-	return Buffer.byteLength(JSON.stringify(text)) + 1;
+	return replicationByteLength(text)! + 1;
 }
 
 /**
@@ -226,7 +226,7 @@ export function boundQueuedMessages(queued: Pick<QueueSnapshot, "steering" | "fo
 	// list does not encode its last comma, which `room` gives back.
 	const room =
 		MAX_QUEUED_MESSAGES_BYTES -
-		Buffer.byteLength(JSON.stringify({ steering: [], followUp: [], liveSteered: queued.liveSteered })) +
+		replicationByteLength({ steering: [], followUp: [], liveSteered: queued.liveSteered })! +
 		Number(queued.steering.length > 0) +
 		Number(queued.followUp.length > 0);
 	const steering = measureQueued(queued.steering, room);
