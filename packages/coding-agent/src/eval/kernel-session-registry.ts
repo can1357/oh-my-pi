@@ -23,6 +23,7 @@ interface KernelSessionRegistryOptions {
 	deadlineMs?: number;
 	bridge?: unknown;
 	bridgeSessionId?: string;
+	kernelIdleTtlMs?: number;
 }
 
 interface RegistryKernelShutdownResult {
@@ -91,11 +92,20 @@ interface KernelSessionRegistryDescriptor<
 	validateKernel?: (session: TSession, kernel: TKernel) => boolean;
 }
 
+interface IdleWatch<TSession> {
+	session: TSession;
+	lastUsedAt: number;
+	ttlMs: number;
+	inFlight: number;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
 interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends KernelSessionRegistryOptions, R> {
 	disposeAll(): Promise<void>;
 	disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void>;
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
+	touchLiveKernel(cwd: string, options: TOptions): void;
 	/** Live kernels of every session `ownerId` holds. */
 	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
@@ -139,6 +149,7 @@ export function createKernelSessionRegistry<
 	const kernelIds = new WeakMap<TKernel, number>();
 	let nextKernelId = 1;
 	const servedKernelIds = new Map<string, number>();
+	const idleWatches = new Map<string, IdleWatch<TSession>>();
 	function kernelIdOf(kernel: TKernel): number {
 		let id = kernelIds.get(kernel);
 		if (id === undefined) {
@@ -166,6 +177,72 @@ export function createKernelSessionRegistry<
 		throw new descriptor.cancelledErrorClass(timedOut);
 	}
 
+	function clearWatchTimer(watch: IdleWatch<TSession>): void {
+		if (watch.timer) clearTimeout(watch.timer);
+		watch.timer = undefined;
+	}
+
+	function armIdleWatch(watch: IdleWatch<TSession>): void {
+		clearWatchTimer(watch);
+		if (watch.ttlMs <= 0) return;
+		const delay = Math.max(0, watch.lastUsedAt + watch.ttlMs - Date.now());
+		const timer = setTimeout(() => {
+			watch.timer = undefined;
+			void expireIdleSession(watch.session.sessionKey, watch.session);
+		}, delay);
+		timer.unref?.();
+		watch.timer = timer;
+	}
+
+	function touchSession(session: TSession, ttlMs: number | undefined): void {
+		if (ttlMs !== undefined && ttlMs <= 0) return;
+		let watch = idleWatches.get(session.sessionKey);
+		if (ttlMs === undefined && (!watch || watch.session !== session)) return;
+		const effectiveTtl = ttlMs ?? watch!.ttlMs;
+		if (!watch || watch.session !== session) {
+			watch = { session, lastUsedAt: Date.now(), ttlMs: effectiveTtl, inFlight: 0 };
+			idleWatches.set(session.sessionKey, watch);
+		} else {
+			watch.lastUsedAt = Date.now();
+			watch.ttlMs = effectiveTtl;
+		}
+		armIdleWatch(watch);
+	}
+
+	function deleteIdleWatch(sessionKey: string): void {
+		const watch = idleWatches.get(sessionKey);
+		if (!watch) return;
+		clearWatchTimer(watch);
+		idleWatches.delete(sessionKey);
+	}
+
+	async function expireIdleSession(sessionKey: string, session: TSession): Promise<void> {
+		const watch = idleWatches.get(sessionKey);
+		if (!watch || watch.session !== session) return;
+		const remaining = watch.lastUsedAt + watch.ttlMs - Date.now();
+		if (
+			remaining > 0 ||
+			watch.inFlight > 0 ||
+			sessions.get(sessionKey) !== session ||
+			startingSessions.has(sessionKey) ||
+			replacingSessionKernels.has(session)
+		) {
+			armIdleWatch(watch);
+			return;
+		}
+		// Delete before awaiting shutdown so a concurrent acquire starts fresh and a mid-cell timer cannot double-shutdown. servedKernelIds is deliberately NOT cleared: claimKernelRestartNotice reports the loss once on the next cell.
+		deleteIdleWatch(sessionKey);
+		descriptor.invalidateSession?.(session);
+		if (sessions.get(sessionKey) === session) sessions.delete(sessionKey);
+		const result = await settleShutdown(session, false);
+		if (result.status === "fulfilled" && result.value?.confirmed !== false) return;
+		// Unconfirmed shutdown (mirror disposeByOwner): restore so a later dispose can retry.
+		if (!sessions.has(sessionKey)) {
+			sessions.set(sessionKey, session);
+			touchSession(session, watch.ttlMs);
+		}
+	}
+
 	function isCurrent(session: TSession, kernel?: TKernel): boolean {
 		return (
 			sessions.get(session.sessionKey) === session &&
@@ -181,8 +258,16 @@ export function createKernelSessionRegistry<
 	): Promise<TSession> {
 		const existing = sessions.get(sessionKey);
 		if (existing) {
-			attachSessionOwner(existing, sessionId, options.kernelOwnerId);
-			return existing;
+			const watch = idleWatches.get(sessionKey);
+			if (watch && watch.session === existing && watch.inFlight === 0 && watch.lastUsedAt + watch.ttlMs <= Date.now()) {
+				// Lazy expiry: deadline already passed (timer may not have fired yet). Expire before acquire, but do not block on a session that is starting/replacing/currently in flight.
+				void expireIdleSession(sessionKey, existing);
+				// expireIdleSession deletes synchronously up to its await, so fall through to start a fresh session.
+			} else {
+				attachSessionOwner(existing, sessionId, options.kernelOwnerId);
+				touchSession(existing, options.kernelIdleTtlMs);
+				return existing;
+			}
 		}
 		const starting = startingSessions.get(sessionKey);
 		if (starting) {
@@ -205,6 +290,7 @@ export function createKernelSessionRegistry<
 			});
 			if (startingSessions.get(sessionKey) === startingSession) {
 				sessions.set(sessionKey, session);
+				touchSession(session, options.kernelIdleTtlMs);
 			}
 			return session;
 		});
@@ -324,6 +410,7 @@ export function createKernelSessionRegistry<
 		const existing =
 			sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));
 		if (!existing) return;
+		deleteIdleWatch(sessionKey);
 		descriptor.invalidateSession?.(existing);
 		sessions.delete(sessionKey);
 		await shutdownSession(existing, true).catch(() => undefined);
@@ -332,6 +419,7 @@ export function createKernelSessionRegistry<
 	async function disposeAll(): Promise<void> {
 		const pending = [...startingSessions.values()].map(starting => starting.promise);
 		startingSessions.clear();
+		for (const key of [...idleWatches.keys()]) deleteIdleWatch(key);
 		servedKernelIds.clear();
 		if (descriptor.clearResetsOnDisposeAll) resettingSessions.clear();
 		const all = [...sessions.entries()];
@@ -346,6 +434,7 @@ export function createKernelSessionRegistry<
 			if (all.some(([, session]) => session === result.value)) continue;
 			const session = result.value;
 			all.push([session.sessionKey, session]);
+			deleteIdleWatch(session.sessionKey);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 			shutdowns.push(settleShutdown(session, false));
@@ -390,6 +479,7 @@ export function createKernelSessionRegistry<
 			starting.ownerIds.delete(ownerId);
 		}
 		for (const session of toShutdown) {
+			deleteIdleWatch(session.sessionKey);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 		}
@@ -398,6 +488,7 @@ export function createKernelSessionRegistry<
 		for (const result of started) {
 			if (result.status !== "fulfilled") continue;
 			const session = result.value;
+			deleteIdleWatch(session.sessionKey);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 			toShutdown.push(session);
@@ -425,8 +516,18 @@ export function createKernelSessionRegistry<
 	function peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
-		const kernel = sessions.get(sessionKey)?.kernel;
-		return kernel?.isAlive() ? kernel : undefined;
+		const session = sessions.get(sessionKey);
+		const kernel = session?.kernel;
+		if (!kernel?.isAlive()) return undefined;
+		if (session) touchSession(session, options.kernelIdleTtlMs);
+		return kernel;
+	}
+
+	function touchLiveKernel(cwd: string, options: TOptions): void {
+		const sessionId = options.sessionId ?? `session:${cwd}`;
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
+		const session = sessions.get(sessionKey);
+		if (session?.kernel.isAlive()) touchSession(session, options.kernelIdleTtlMs);
 	}
 
 	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
@@ -456,9 +557,28 @@ export function createKernelSessionRegistry<
 		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		throwIfCallerCancelled(options);
-		const kernel = await acquireLiveSessionKernel(session, cwd, options);
-		if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
-		throwIfCallerCancelled(options);
+		const ttlMs = options.kernelIdleTtlMs;
+		let watch = idleWatches.get(sessionKey);
+		if (ttlMs !== undefined && ttlMs > 0 && (!watch || watch.session !== session)) {
+			touchSession(session, ttlMs);
+			watch = idleWatches.get(sessionKey);
+		}
+		if (watch?.session === session) watch.inFlight += 1;
+		try {
+			const kernel = await acquireLiveSessionKernel(session, cwd, options);
+			if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
+			throwIfCallerCancelled(options);
+			return await executeAcquiredKernel(session, kernel, code, cwd, options);
+		} finally {
+			if (watch?.session === session && idleWatches.get(sessionKey) === watch) {
+				watch.inFlight -= 1;
+				if (watch.inFlight === 0) touchSession(session, options.kernelIdleTtlMs);
+			}
+		}
+	}
+
+	async function executeAcquiredKernel(session: TSession, kernel: TKernel, code: string, cwd: string, options: TOptions): Promise<R> {
+		const sessionKey = session.sessionKey;
 		const claimKernelRestartNotice = (): boolean => {
 			const id = kernelIdOf(kernel);
 			const previous = servedKernelIds.get(sessionKey);
@@ -487,5 +607,5 @@ export function createKernelSessionRegistry<
 		return result;
 	}
 
-	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
+	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel, touchLiveKernel };
 }
