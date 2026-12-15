@@ -1905,7 +1905,7 @@ export class SessionManager {
 		const { entries, invalidHeader, titleSlot } = parseSessionContent(content);
 		const header = entries[0];
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
-		if (titleSlot && titleSlot.title !== (this.#sessionName ?? "")) return undefined;
+		if (titleSlot && !content.startsWith(this.#titleSlotLine())) return undefined;
 		const current = this.#sessionFile && this.#journalIdentity(this.#sessionFile);
 		const replaced =
 			current &&

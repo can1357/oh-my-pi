@@ -506,6 +506,33 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		if (operation === "append") expect(await fs.readFile(fileOf(reader), "utf8")).toContain("new turn");
 	});
 
+	it("keeps the user source when a peer confirms an automatic title", async () => {
+		using dir = TempDir.createSync("omp-peer-source-");
+		const { file } = await createSession(dir.path());
+		const reader = await openFile(file, dir.path());
+		await reader.setSessionName("shared", "auto");
+		const peer = await openFile(file, dir.path());
+		await peer.setSessionName("shared", "user");
+		await peer.close();
+		await reader.rewriteEntries();
+		await reader.close();
+		expect(parseSessionContent(await fs.readFile(file, "utf8")).titleSlot?.source).toBe("user");
+	});
+
+	it("keeps appends on the original path for an unchanged long title", async () => {
+		using dir = TempDir.createSync("omp-long-title-");
+		const { file } = await createSession(dir.path());
+		const reader = await openFile(file, dir.path());
+		await reader.setSessionName("long title ".repeat(50), "user");
+		const peer = await openFile(file, dir.path());
+		peer.appendMessage(userTurn("peer addition"));
+		await peer.close();
+		await reader.rewriteEntries();
+		await reader.close();
+		expect(fileOf(reader)).toBe(file);
+		expect(await fs.readFile(file, "utf8")).toContain("peer addition");
+	});
+
 	it("does not pair bytes from a pending load with a replacement identity", async () => {
 		using dir = TempDir.createSync("omp-loading-replacement-");
 		const { file } = await createSession(dir.path());
