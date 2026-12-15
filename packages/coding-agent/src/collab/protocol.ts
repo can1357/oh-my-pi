@@ -64,7 +64,7 @@ export type { CollabSessionState };
 export type CollabFrame =
 	// guest -> host (every guest frame but prompt is taken verbatim from the wire grammar)
 	| Exclude<GuestFrame, { t: "prompt" }>
-	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true; clientId?: string }
 	// host -> guest
 	| {
 			t: "welcome";

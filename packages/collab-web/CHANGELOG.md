@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `GuestClient.sendPrompt` takes an optional `clientId`, which the host stores as `details.clientId` on the prompt's `collab-prompt` entry ([#22983](https://github.com/can1357/oh-my-pi/pull/22983) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
