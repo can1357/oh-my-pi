@@ -82,7 +82,7 @@ import {
 } from "./providers/register-builtins";
 import { getProviderHooks } from "./provider-hooks";
 import { getProviderDefinition } from "./registry";
-import type { PreparedProviderRequest } from "./registry/types";
+import { AUTHENTICATED_SENTINEL, type PreparedProviderRequest } from "./registry/types";
 import type {
 	Api,
 	AssistantMessage,
@@ -643,13 +643,29 @@ function streamDispatch<TApi extends Api>(
 	if (!apiKey) {
 		throw new AIError.MissingApiKeyError(providerModel.provider);
 	}
-	const providerOptions = isGoogleVertexAuthenticatedModel(providerModel)
-		? {
-				...preparedOptions,
-				apiKey: "vertex-adc",
-				fetch: createVertexAuthenticatedFetch(preparedOptions),
-			}
-		: { ...preparedOptions, apiKey };
+	const explicitResponsesBearer =
+		providerModel.api === "openai-responses" &&
+		typeof preparedOptions.apiKey === "string" &&
+		preparedOptions.apiKey.trim() !== "" &&
+		preparedOptions.apiKey !== AUTHENTICATED_SENTINEL &&
+		preparedOptions.apiKey !== "vertex-adc";
+	const explicitAuthorization =
+		providerModel.api === "openai-responses" &&
+		authorizationBearer(
+			mergeHeaders(
+				providerModel.headers,
+				preparedOptions.headers,
+				(preparedOptions as { extraHeaders?: Record<string, string> }).extraHeaders,
+			),
+		) !== undefined;
+	const providerOptions =
+		isGoogleVertexAuthenticatedModel(providerModel) && !explicitResponsesBearer && !explicitAuthorization
+			? {
+					...preparedOptions,
+					apiKey: "vertex-adc",
+					fetch: createVertexAuthenticatedFetch(preparedOptions),
+				}
+			: { ...preparedOptions, apiKey };
 
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
