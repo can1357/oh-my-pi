@@ -39,7 +39,13 @@ mod platform;
 #[path = "x11.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
+use platform::WindowId;
+#[cfg(target_os = "linux")]
 pub(super) use platform::owns_window;
+#[cfg(not(target_os = "linux"))]
+type WindowId = u32;
+#[cfg(all(target_os = "linux", test))]
+pub(super) use platform::tests::mapped_cursor;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
 	use super::{CoreResult, Surface};
@@ -68,16 +74,16 @@ trait Surface {
 	fn capture_excluded(&self) -> bool;
 	/// Serve the overlay's own window events between frames.
 	fn pump(&mut self) {}
-	/// The overlay's native window number, so captures and annotation
+	/// The overlay's native window identity, so captures and annotation
 	/// visibility checks can distinguish it from other windows.
-	fn window(&self) -> Option<u32> {
+	fn window(&self) -> Option<WindowId> {
 		None
 	}
 }
 
-/// Native window numbers of this process's agent cursor overlays, registered
-/// while each exists.
-static WINDOWS: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+/// Native identities of this process's agent cursor overlays, registered while
+/// each exists.
+static WINDOWS: parking_lot::Mutex<Vec<WindowId>> = parking_lot::Mutex::new(Vec::new());
 
 /// Window numbers display captures leave out so no agent cursor appears in
 /// them (as Skydive's capture filter excludes its model cursor window).
@@ -118,8 +124,8 @@ impl Drop for Restore<'_> {
 	}
 }
 
-/// Keeps an overlay's window number in [`WINDOWS`] while it lives.
-struct Registered(Option<u32>);
+/// Keeps an overlay's identity in [`WINDOWS`] while it lives.
+struct Registered(Option<WindowId>);
 
 impl Registered {
 	fn new(surface: &dyn Surface) -> Self {

@@ -20,7 +20,7 @@ use x11rb::{
 };
 
 use super::{CoreResult, Frame, Surface, WINDOWS, sprite};
-use crate::desktop::{DesktopError, viewer};
+use crate::desktop::{DesktopError, linux, viewer};
 
 /// The X server's compositor repaints asynchronously after an unmap; give it
 /// a frame before a capture reads the screen.
@@ -30,10 +30,20 @@ fn xerr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("X11 agent cursor: {e}"))
 }
 
-/// XIDs are local to an X server. Check a registered ID against the
-/// presenter's connection, not a client-supplied title or PID property.
-pub(in crate::desktop) fn owns_window(conn: &RustConnection, window: u32) -> bool {
-	WINDOWS.lock().contains(&window)
+/// XIDs can repeat even for the same client process on two X servers.
+/// Identify the server from each live socket, not the current `$DISPLAY`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WindowId {
+	server: u32,
+	window: u32,
+}
+
+pub(in crate::desktop) fn owns_window(
+	conn: &RustConnection,
+	server: Option<u32>,
+	window: u32,
+) -> bool {
+	server.is_some_and(|server| WINDOWS.lock().contains(&WindowId { server, window }))
 		&& viewer::x11_client_owner(conn, window).is_ok_and(|(_, pid)| pid == std::process::id())
 }
 
@@ -51,6 +61,10 @@ pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 		return Err(DesktopError::unsupported("the agent cursor needs an X11 session, not Wayland"));
 	}
 	let (conn, root, visual) = Overlay::connect()?;
+	Ok(Box::new(create(conn, root, visual)?))
+}
+
+fn create(conn: RustConnection, root: u32, visual: u32) -> CoreResult<Overlay> {
 	let side = u16::try_from(sprite::side(1.0)).map_err(xerr)?;
 	let colormap = conn.generate_id().map_err(xerr)?;
 	conn
@@ -101,16 +115,7 @@ pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 		.map_err(xerr)?
 		.check()
 		.map_err(xerr)?;
-	Ok(Box::new(Overlay {
-		conn,
-		window,
-		colormap,
-		gc,
-		side,
-		pixels: Vec::new(),
-		drawn: None,
-		mapped: false,
-	}))
+	Ok(Overlay { conn, window, colormap, gc, side, pixels: Vec::new(), drawn: None, mapped: false })
 }
 
 struct Overlay {
@@ -258,8 +263,8 @@ impl Surface for Overlay {
 		false
 	}
 
-	fn window(&self) -> Option<u32> {
-		Some(self.window)
+	fn window(&self) -> Option<WindowId> {
+		Some(WindowId { server: linux::peer_pid(self.conn.stream())?, window: self.window })
 	}
 }
 
@@ -273,22 +278,35 @@ impl Drop for Overlay {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::*;
 	use crate::desktop::cursor::Registered;
 
-	#[test]
-	#[ignore = "requires composited X11 with XRes"]
-	fn only_a_live_cursor_is_exempt_from_canvas_occlusion() {
-		let (observer, _) = x11rb::connect(None).unwrap();
-		let cursor = open().unwrap();
-		let other = open().unwrap();
-		let window = cursor.window().unwrap();
-		let registration = Registered::new(&*cursor);
-		assert!(owns_window(&observer, window));
-		// Same process, title and attributes, but not the registered cursor.
-		assert!(!owns_window(&observer, other.window().unwrap()));
-		drop(registration);
-		assert!(!owns_window(&observer, window));
+	pub(in crate::desktop) struct MappedCursor(Overlay);
+
+	impl MappedCursor {
+		pub(in crate::desktop) fn id(&self) -> u32 {
+			self.0.window
+		}
+
+		pub(in crate::desktop) fn register(&self) -> impl Drop {
+			Registered::new(&self.0)
+		}
+	}
+
+	pub(in crate::desktop) fn mapped_cursor(server: &str, root: u32, visual: u32) -> MappedCursor {
+		let (conn, _) = x11rb::connect(Some(server)).unwrap();
+		let mut cursor = create(conn, root, visual).unwrap();
+		cursor
+			.show(&Frame {
+				x:       50.,
+				y:       50.,
+				opacity: 1.,
+				press:   0.,
+				ripples: Default::default(),
+			})
+			.unwrap();
+		cursor.conn.get_input_focus().unwrap().reply().unwrap();
+		MappedCursor(cursor)
 	}
 }
