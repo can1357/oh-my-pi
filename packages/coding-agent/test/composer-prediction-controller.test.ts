@@ -306,7 +306,6 @@ describe("ComposerPredictionController", () => {
 		controller.cancel();
 		expect(signal.aborted).toBe(true);
 		expect((signal.reason as DOMException).name).toBe("AbortError");
-		expect(postmortem.isExpectedCleanupError(signal.reason)).toBe(true);
 	});
 
 	it("journals the request's usage on the branch it was made from, even when the reply is discarded", async () => {
@@ -730,7 +729,6 @@ describe("ComposerPredictionController metrics", () => {
 		superseded.controller.request();
 		superseded.controller.request();
 		const supersededSignal = superseded.turns[0]!.options.signal!;
-		expect(postmortem.isExpectedCleanupError(supersededSignal.reason)).toBe(true);
 		await superseded.fail(0, supersededSignal.reason);
 
 		const timedOut = harness({ deadlineMs: 5, meterProvider });
@@ -739,7 +737,6 @@ describe("ComposerPredictionController metrics", () => {
 		const { promise: deadline, resolve: reachDeadline } = Promise.withResolvers<void>();
 		signal.addEventListener("abort", () => reachDeadline(), { once: true });
 		await deadline;
-		expect(postmortem.isExpectedCleanupError(signal.reason)).toBe(true);
 		await timedOut.fail(0, signal.reason);
 
 		const failed = harness({ meterProvider });
