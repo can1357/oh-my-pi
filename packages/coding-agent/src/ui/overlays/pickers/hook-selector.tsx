@@ -9,8 +9,8 @@
  * content above stays visible; every selector in Tern, over its composer),
  * selectors with a slider (a left/right choice alongside the option, as
  * `tabs`) and timed ones (a countdown in the head) are a dock card
- * (`omp.overlay.hook-select`: the title and its detail over a `list` and an
- * action bar, Cancel and Select). A confirm card (`omp.overlay.hook-confirm`)
+ * (`omp.overlay.hook-select`: the title and its detail over a `list`; Enter
+ * picks, Esc cancels). A confirm card (`omp.overlay.hook-confirm`)
  * holds no list: its options are the bar's buttons, the highlighted one the
  * default.
  *
@@ -44,7 +44,7 @@ import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
 import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
-import { cancelKbd, confirmKbd } from "../../keys/hints";
+import { confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { ActionButton } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -375,7 +375,6 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		return index === undefined || disabled.has(index) ? null : String(index);
 	};
 	const confirmKey = getKeybindings().keysFor("tui.select.confirm")[0] ?? "enter";
-	const cancelKey = getKeybindings().keysFor("tui.select.cancel")[0] ?? "escape";
 	/** A confirm's options as buttons, the first (the default) rightmost; the highlighted one is primary. */
 	const optionButtons = (): JSXNode =>
 		options
@@ -460,29 +459,15 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					<text key="search" spans={[{ t: "Search: ", s: "dim" }, { t: search().text }]} wrap="none" />
 				) : null
 			}
-			<row key="actions" role="omp.actions" align="center" gap="sm">
-				{props.helpText !== undefined && (
-					<text key="help" spans={[{ t: stripEscapes(props.helpText), s: "muted" }]} truncate="end" lines={1} />
-				)}
-				<spacer grow={1} />
-				{props.confirm
-					? optionButtons()
-					: [
-							<ActionButton
-								id="cancel"
-								label="Cancel"
-								title={`Cancel  ${keyTitle(cancelKey)}`}
-								keys={cancelKbd()}
-							/>,
-							<ActionButton
-								id="confirm"
-								label="Select"
-								title={`Select  ${keyTitle(confirmKey)}`}
-								tone="accent"
-								keys={confirmKbd()}
-							/>,
-						]}
-			</row>
+			{(props.confirm || props.helpText !== undefined) && (
+				<row key="actions" role="omp.actions" align="center" gap="sm">
+					{props.helpText !== undefined && (
+						<text key="help" spans={[{ t: stripEscapes(props.helpText), s: "muted" }]} truncate="end" lines={1} />
+					)}
+					<spacer grow={1} />
+					{props.confirm && optionButtons()}
+				</row>
+			)}
 		</col>
 	);
 

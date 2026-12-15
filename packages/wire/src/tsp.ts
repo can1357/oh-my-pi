@@ -1265,6 +1265,8 @@ export interface TspToolProps {
 	note?: TspText;
 	/** The model's intent line (`i` arg): shown in the working row while running, as the head's tooltip after. */
 	intent?: string;
+	/** The call ran out its time with nothing to show (a `wait` that timed out): the head strikes its icon through. */
+	expired?: boolean;
 	/**
 	 * The most consequential work a shell call did through its filesystem: `read` (read files or listed
 	 * directories), `write` (created, changed or removed entries), `execute` (ran a program outside the
