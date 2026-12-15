@@ -849,14 +849,23 @@ export class FrameWriter {
 		// An anchored image's pixels cover rows above its draw row, whose strings (reserved rows)
 		// can stay equal when the image moves: force those rows to redraw so they erase stale pixels,
 		// as the alternate-screen paint does. Graphics already keep this path off the shift path above.
-		// Damage is in viewport indices, so the history prefix offset maps it back onto `stream`.
-		const damaged = graphics ? rasterDamage(shown, stream.slice(pastLength)) : undefined;
+		// Damage is computed over the viewport slice so anchor rows pair up
+		// (`shown` is the previous viewport). In stream space the same rows
+		// sit `pastLength` later, but the equality skip compares `shown[k]`
+		// to `stream[k]` — different rows entirely once history is present.
+		// Drop shown rows retiring into the history batch (their stream
+		// prefix) and compare each stream row against the shown row it
+		// replaces, so damage and equality share one index space.
+		const viewportShown = shown.slice(pastLength);
+		const damaged = graphics ? rasterDamage(viewportShown, stream.slice(pastLength)) : undefined;
 		for (let k = 0; k < stream.length; k++) {
+			const shownRow = k - pastLength;
 			if (
-				k < shown.length &&
+				shownRow >= 0 &&
+				shownRow < viewportShown.length &&
 				k < pen.limit &&
-				shown[k] === stream[k] &&
-				!(k >= pastLength && damaged?.[k - pastLength])
+				viewportShown[shownRow] === stream[k] &&
+				!damaged?.[shownRow]
 			) continue;
 			pen.goto(k);
 			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);

@@ -143,6 +143,26 @@ describe("images", () => {
 		expect(vt.since(settled)).toBe("");
 	});
 
+	it("erases every destination row when an anchored image shifts up one row as history retires", () => {
+		const vt = new Vt({ columns: 30, rows: 8 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		vt.present({ viewport: ["top", "transient", ...anchoredRows(sixel, 3), "more", "status"], cursor: null });
+		const mark = vt.writes.length;
+		vt.present({
+			history: { id: 1, rows: ["top"] },
+			viewport: [...anchoredRows(sixel, 3), "more", "status", "new"],
+			cursor: null,
+		});
+		const bytes = vt.since(mark);
+		// Both reserved destination rows are redrawn (their erase clears stale pixels)
+		// before the anchored draw row, even though the middle one is unchanged as a string.
+		const beforeImage = bytes.slice(0, bytes.indexOf(sixel));
+		expect(beforeImage.split("\r\x1b[0m\x1b[K").length - 1).toBe(2);
+		expect(bytes.indexOf(sixel)).toBeGreaterThanOrEqual(0);
+		expect(vt.screen().slice(0, 7)).toEqual(["top", "", "", "", "more", "status", "new"]);
+		expect(vt.transcript()).toEqual(["top", "", "", "", "more", "status", "new"]);
+	});
+
 	it("erases an anchored image's last row before drawing the image, never after", () => {
 		const vt = new Vt({ columns: 30, rows: 8 });
 		vt.present({ viewport: ["prose", "stale one", "stale two", "stale three", "more"], cursor: null });
