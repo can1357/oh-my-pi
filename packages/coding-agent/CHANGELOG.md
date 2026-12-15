@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `before_agent_start` events carry `origin: "direct" | "queued"`, so extensions can tell a prompt submitted while idle from a steering or follow-up batch dequeued mid-run ([#23056](https://github.com/can1357/oh-my-pi/pull/23056) by [@freeformz](https://github.com/freeformz)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
