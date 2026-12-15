@@ -148,6 +148,7 @@
 
 ### Fixed
 
+- Fixed idle-expiry races for retained Python kernels: a stale cleanup can no longer delete a newer kernel's idle timer, owner cleanup now sees a kernel whose expiry shutdown is in flight (one shutdown, no restore), and enabling the TTL no longer terminates an in-flight `@tool` call ([#17538](https://github.com/can1357/oh-my-pi/issues/17538)).
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 

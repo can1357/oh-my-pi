@@ -29,12 +29,16 @@ export function resolvePythonKernelIdentity(session: ToolSession): {
 	sessionId: string;
 	interpreter: string | undefined;
 	kernelOwnerId: string | undefined;
+	kernelIdleTtlMs: number;
 } {
 	return {
 		cwd: session.cwd,
 		sessionId: namespaceSessionId(session.getEvalSessionId?.() ?? defaultEvalSessionId(session)),
 		interpreter: readInterpreterSetting(session),
 		kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
+		// Same value execute() passes to the executor, so the @tool path carries the
+		// session's idle-TTL setting (0 disables expiry) instead of an absent one.
+		kernelIdleTtlMs: Math.trunc(Number(cfgPythonKernelIdleTtlMs.get(session)) || 0),
 	};
 }
 

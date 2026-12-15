@@ -511,18 +511,9 @@ async function invokePythonToolRequest(
 	});
 	if (!kernel) throw new EvalKernelNotRunningError("Python");
 
-	const bridgeOptions: PythonExecutorOptions = {
-		cwd,
-		sessionId: options.sessionId,
-		interpreter: options.interpreter,
-		kernelOwnerId: options.kernelOwnerId,
-		kernelIdleTtlMs: options.kernelIdleTtlMs,
-		toolSession: options.toolSession,
-		signal: options.signal,
-	};
-	await ensureToolBridge(bridgeOptions);
-
-	// Hold the kernel against idle expiry for the whole invoke; a long tool call must not be aborted mid-call.
+	// Hold the kernel against idle expiry for the whole invoke — including the bridge start
+	// below, whose await must not let a timer armed by peekLiveKernel (touch with the current
+	// TTL) fire and kill the kernel mid-call. A long tool call must not be aborted mid-call.
 	const useOptions = {
 		cwd,
 		sessionId: options.sessionId,
@@ -531,18 +522,32 @@ async function invokePythonToolRequest(
 		kernelIdleTtlMs: options.kernelIdleTtlMs,
 	};
 	sessionRegistry.beginLiveKernelUse(cwd, useOptions);
-	const runId = Snowflake.next();
-	const unregister = registerPyToolBridge(options.sessionId, runId, {
-		toolSession: options.toolSession,
-		parentToolCallId: options.parentToolCallId,
-		signal: options.signal,
-		emitStatus: undefined,
-	});
 	try {
-		const execution = await kernel.invokeTool(request, { id: runId, signal: options.signal });
-		return { execution, envelope: execution.reply };
+		const bridgeOptions: PythonExecutorOptions = {
+			cwd,
+			sessionId: options.sessionId,
+			interpreter: options.interpreter,
+			kernelOwnerId: options.kernelOwnerId,
+			kernelIdleTtlMs: options.kernelIdleTtlMs,
+			toolSession: options.toolSession,
+			signal: options.signal,
+		};
+		await ensureToolBridge(bridgeOptions);
+
+		const runId = Snowflake.next();
+		const unregister = registerPyToolBridge(options.sessionId, runId, {
+			toolSession: options.toolSession,
+			parentToolCallId: options.parentToolCallId,
+			signal: options.signal,
+			emitStatus: undefined,
+		});
+		try {
+			const execution = await kernel.invokeTool(request, { id: runId, signal: options.signal });
+			return { execution, envelope: execution.reply };
+		} finally {
+			unregister();
+		}
 	} finally {
-		unregister();
 		sessionRegistry.endLiveKernelUse(cwd, useOptions);
 	}
 }

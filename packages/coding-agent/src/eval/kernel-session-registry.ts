@@ -154,6 +154,9 @@ export function createKernelSessionRegistry<
 	let nextKernelId = 1;
 	const servedKernelIds = new Map<string, number>();
 	const idleWatches = new Map<string, IdleWatch<TSession>>();
+	// Sessions whose idle-expiry shutdown is in flight. They stay in `sessions` until the shutdown
+	// settles so owner cleanup still sees (and detaches) them, while acquire/peek treat them as absent.
+	const expiringSessions = new Map<TSession, Promise<PromiseSettledResult<RegistryKernelShutdownResult>>>();
 	function kernelIdOf(kernel: TKernel): number {
 		let id = kernelIds.get(kernel);
 		if (id === undefined) {
@@ -199,16 +202,31 @@ export function createKernelSessionRegistry<
 	}
 
 	function touchSession(session: TSession, ttlMs: number | undefined): void {
-		if (ttlMs !== undefined && ttlMs <= 0) {
-			// TTL disabled: disarm any timer armed under the previous TTL, or it would still expire this session.
-			const watch = idleWatches.get(session.sessionKey);
-			if (watch?.session === session) deleteIdleWatch(session.sessionKey);
+		const existing = idleWatches.get(session.sessionKey);
+		const effectiveTtl =
+			ttlMs ?? (existing?.session === session ? existing.ttlMs : undefined);
+		// No explicit TTL and no watch for this session: nothing to arm (a watch for another
+		// session under the same key belongs to that session, never to this one).
+		if (effectiveTtl === undefined) return;
+		if (effectiveTtl <= 0) {
+			// TTL disabled: disarm any timer armed under the previous TTL, or it would still expire
+			// this session. A watch with calls in flight is kept (disarmed, ttl 0) so releasing those
+			// holds still decrements a real count; the release that reaches zero deletes it.
+			if (existing?.session === session) {
+				if (existing.inFlight > 0) {
+					existing.ttlMs = 0;
+					clearWatchTimer(existing);
+				} else {
+					deleteIdleWatch(session.sessionKey, session);
+				}
+			}
 			return;
 		}
-		let watch = idleWatches.get(session.sessionKey);
-		if (ttlMs === undefined && (!watch || watch.session !== session)) return;
-		const effectiveTtl = ttlMs ?? watch!.ttlMs;
+		let watch = existing;
 		if (!watch || watch.session !== session) {
+			// A live newer generation owns the key's watch: never clobber it from a stale
+			// session's touch (its startup resolved after a fresh session replaced it).
+			if (watch && sessions.get(session.sessionKey) === watch.session) return;
 			watch = { session, lastUsedAt: Date.now(), ttlMs: effectiveTtl, inFlight: 0 };
 			idleWatches.set(session.sessionKey, watch);
 		} else {
@@ -218,16 +236,19 @@ export function createKernelSessionRegistry<
 		armIdleWatch(watch);
 	}
 
-	function deleteIdleWatch(sessionKey: string): void {
+	// Generation-safe: when `expected` is given, a watch belonging to a newer session that
+	// replaced this key is never deleted by stale cleanup for an older session.
+	function deleteIdleWatch(sessionKey: string, expected?: TSession): void {
 		const watch = idleWatches.get(sessionKey);
 		if (!watch) return;
+		if (expected !== undefined && watch.session !== expected) return;
 		clearWatchTimer(watch);
 		idleWatches.delete(sessionKey);
 	}
 
 	async function expireIdleSession(sessionKey: string, session: TSession): Promise<void> {
 		const watch = idleWatches.get(sessionKey);
-		if (!watch || watch.session !== session) return;
+		if (!watch || watch.session !== session || watch.ttlMs <= 0 || expiringSessions.has(session)) return;
 		const remaining = watch.lastUsedAt + watch.ttlMs - Date.now();
 		if (
 			remaining > 0 ||
@@ -241,14 +262,26 @@ export function createKernelSessionRegistry<
 			armIdleWatch(watch, remaining > 0 ? undefined : Math.max(watch.ttlMs, 1));
 			return;
 		}
-		// Delete before awaiting shutdown so a concurrent acquire starts fresh and a mid-cell timer cannot double-shutdown. servedKernelIds is deliberately NOT cleared: claimKernelRestartNotice reports the loss once on the next cell.
-		deleteIdleWatch(sessionKey);
+		// Expiry is explicit invalidation, not a silent restart: a @tool kernel is shut down too,
+		// and its next call fails cleanly (kernel not running) until a cell starts a fresh kernel.
+		// A beginLiveKernelUse hold only covers a call already in flight, never one starting later.
+		// The watch is deleted before the await so no timer can double-shutdown, and the session is
+		// registered as expiring so a concurrent acquire starts fresh (see acquireSession) while
+		// owner cleanup still sees it in `sessions`. servedKernelIds is deliberately NOT cleared:
+		// claimKernelRestartNotice reports the loss once on the next cell.
+		deleteIdleWatch(sessionKey, session);
 		descriptor.invalidateSession?.(session);
+		const shutdown = settleShutdown(session, false);
+		expiringSessions.set(session, shutdown);
+		const result = await shutdown;
+		expiringSessions.delete(session);
 		if (sessions.get(sessionKey) === session) sessions.delete(sessionKey);
-		const result = await settleShutdown(session, false);
 		if (result.status === "fulfilled" && result.value?.confirmed !== false) return;
-		// Unconfirmed shutdown (mirror disposeByOwner): restore so a later dispose can retry.
-		if (!sessions.has(sessionKey)) {
+		// Unconfirmed shutdown (mirror disposeByOwner): restore so a later dispose can retry —
+		// unless the last owner detached while the shutdown was in flight, or a newer session
+		// now owns the key. Restoring either way would resurrect a session nobody owns (or
+		// clobber the newer one) and let expiry shut the kernel down a second time.
+		if (!sessions.has(sessionKey) && session.ownerIds.size > 0) {
 			sessions.set(sessionKey, session);
 			touchSession(session, watch.ttlMs);
 		}
@@ -268,12 +301,13 @@ export function createKernelSessionRegistry<
 		options: TOptions,
 	): Promise<TSession> {
 		const existing = sessions.get(sessionKey);
-		if (existing) {
+		if (existing && !expiringSessions.has(existing)) {
 			const watch = idleWatches.get(sessionKey);
-			if (watch && watch.session === existing && watch.inFlight === 0 && watch.lastUsedAt + watch.ttlMs <= Date.now()) {
+			if (watch && watch.session === existing && watch.ttlMs > 0 && watch.inFlight === 0 && watch.lastUsedAt + watch.ttlMs <= Date.now()) {
 				// Lazy expiry: deadline already passed (timer may not have fired yet). Expire before acquire, but do not block on a session that is starting/replacing/currently in flight.
 				void expireIdleSession(sessionKey, existing);
-				// expireIdleSession deletes synchronously up to its await, so fall through to start a fresh session.
+				// expireIdleSession registers the session as expiring synchronously up to its await,
+				// so fall through to start a fresh session alongside the dying one.
 			} else {
 				attachSessionOwner(existing, sessionId, options.kernelOwnerId);
 				touchSession(existing, options.kernelIdleTtlMs);
@@ -421,7 +455,7 @@ export function createKernelSessionRegistry<
 		const existing =
 			sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));
 		if (!existing) return;
-		deleteIdleWatch(sessionKey);
+		deleteIdleWatch(sessionKey, existing);
 		descriptor.invalidateSession?.(existing);
 		sessions.delete(sessionKey);
 		await shutdownSession(existing, true).catch(() => undefined);
@@ -445,7 +479,7 @@ export function createKernelSessionRegistry<
 			if (all.some(([, session]) => session === result.value)) continue;
 			const session = result.value;
 			all.push([session.sessionKey, session]);
-			deleteIdleWatch(session.sessionKey);
+			deleteIdleWatch(session.sessionKey, session);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 			shutdowns.push(settleShutdown(session, false));
@@ -470,9 +504,17 @@ export function createKernelSessionRegistry<
 		const keepSessionId = options?.keepSessionId;
 		const toShutdown: TSession[] = [];
 		const startingToShutdown: StartingKernelSession<TSession>[] = [];
+		// A session already expiring has its shutdown in flight; disposeByOwner only detaches its
+		// owners from it (so the expiry's restore path cannot resurrect it) and awaits that same
+		// shutdown below instead of starting a second one. Expired-or-not, the kernel dies once.
+		const expiringToAwait: TSession[] = [];
 		for (const session of Array.from(sessions.values())) {
 			if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
 			if (session.ownerIds.size === 1) {
+				if (expiringSessions.has(session)) {
+					expiringToAwait.push(session);
+					continue;
+				}
 				toShutdown.push(session);
 				continue;
 			}
@@ -490,25 +532,40 @@ export function createKernelSessionRegistry<
 			starting.ownerIds.delete(ownerId);
 		}
 		for (const session of toShutdown) {
-			deleteIdleWatch(session.sessionKey);
+			deleteIdleWatch(session.sessionKey, session);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 		}
-		const shutdowns = toShutdown.map(session => settleShutdown(session, false));
+		const shutdowns: Array<Promise<PromiseSettledResult<RegistryKernelShutdownResult>>> = [
+			...toShutdown.map(session => settleShutdown(session, false)),
+			...expiringToAwait.map(session => expiringSessions.get(session)!),
+		];
+		const initialOwnCount = toShutdown.length;
 		const started = await Promise.allSettled(startingToShutdown.map(starting => starting.promise));
 		for (const result of started) {
 			if (result.status !== "fulfilled") continue;
 			const session = result.value;
-			deleteIdleWatch(session.sessionKey);
+			deleteIdleWatch(session.sessionKey, session);
 			descriptor.invalidateSession?.(session);
 			if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
 			toShutdown.push(session);
 			shutdowns.push(settleShutdown(session, false));
 		}
 		const results = await Promise.all(shutdowns);
+		// Layout: own initial shutdowns, then the shared expiry ones, then late starters appended
+		// during the await above. Map a toShutdown index to its result accordingly.
+		const expiringCount = expiringToAwait.length;
+		const resultFor = (index: number): PromiseSettledResult<RegistryKernelShutdownResult> =>
+			results[index < initialOwnCount ? index : initialOwnCount + expiringCount + (index - initialOwnCount)]!;
+		for (let i = 0; i < expiringCount; i += 1) {
+			// Shared with the in-flight expiry: detach the owner either way. The expiry's restore
+			// path checks ownership, so an unconfirmed shutdown stays dead for owners who left,
+			// and a remaining owner still gets it restored for a later dispose to retry.
+			expiringToAwait[i]!.ownerIds.delete(ownerId);
+		}
 		for (let i = 0; i < toShutdown.length; i += 1) {
-			const session = toShutdown[i];
-			const result = results[i];
+			const session = toShutdown[i]!;
+			const result = resultFor(i);
 			if (result.status === "fulfilled" && result.value?.confirmed !== false) {
 				session.ownerIds.delete(ownerId);
 				continue;
@@ -528,9 +585,12 @@ export function createKernelSessionRegistry<
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		const session = sessions.get(sessionKey);
-		const kernel = session?.kernel;
-		if (!kernel?.isAlive()) return undefined;
-		if (session) touchSession(session, options.kernelIdleTtlMs);
+		// A session whose expiry shutdown is in flight is dying: report it absent so its next
+		// @tool call errors cleanly instead of dispatching into a kernel being shut down.
+		if (!session || expiringSessions.has(session)) return undefined;
+		const kernel = session.kernel;
+		if (!kernel.isAlive()) return undefined;
+		touchSession(session, options.kernelIdleTtlMs);
 		return kernel;
 	}
 
@@ -538,18 +598,27 @@ export function createKernelSessionRegistry<
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		const session = sessions.get(sessionKey);
-		if (session?.kernel.isAlive()) touchSession(session, options.kernelIdleTtlMs);
+		if (session && !expiringSessions.has(session) && session.kernel.isAlive()) {
+			touchSession(session, options.kernelIdleTtlMs);
+		}
 	}
 
 	function beginLiveKernelUse(cwd: string, options: TOptions): void {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		const session = sessions.get(sessionKey);
-		if (!session?.kernel.isAlive()) return;
+		if (!session?.kernel.isAlive() || expiringSessions.has(session)) return;
 		if (options.kernelIdleTtlMs !== undefined) touchSession(session, options.kernelIdleTtlMs);
-		const watch = idleWatches.get(sessionKey);
-		if (!watch || watch.session !== session) return;
+		let watch = idleWatches.get(sessionKey);
+		if (!watch || watch.session !== session) {
+			// No watch yet (TTL was off, or touch above was called without one): create the watch
+			// the hold needs. With ttl>0 touchSession already created it; with ttl 0/undefined no
+			// timer is armed, so this is just the count endLiveKernelUse will release.
+			watch = { session, lastUsedAt: Date.now(), ttlMs: options.kernelIdleTtlMs ?? 0, inFlight: 0 };
+			idleWatches.set(sessionKey, watch);
+		}
 		watch.inFlight += 1;
+		if (watch.ttlMs > 0) armIdleWatch(watch);
 	}
 
 	function endLiveKernelUse(cwd: string, options: TOptions): void {
@@ -591,7 +660,14 @@ export function createKernelSessionRegistry<
 		throwIfCallerCancelled(options);
 		const ttlMs = options.kernelIdleTtlMs;
 		let watch = idleWatches.get(sessionKey);
-		if (ttlMs !== undefined && ttlMs > 0 && (!watch || watch.session !== session)) {
+		// Only hold/arm when this session is still the key's current one: a startup that
+		// resolved after disposal superseded it must not touch the newer session's watch.
+		if (
+			ttlMs !== undefined &&
+			ttlMs > 0 &&
+			sessions.get(sessionKey) === session &&
+			(!watch || watch.session !== session)
+		) {
 			touchSession(session, ttlMs);
 			watch = idleWatches.get(sessionKey);
 		}
@@ -602,7 +678,7 @@ export function createKernelSessionRegistry<
 			throwIfCallerCancelled(options);
 			return await executeAcquiredKernel(session, kernel, code, cwd, options);
 		} finally {
-			if (watch?.session === session && idleWatches.get(sessionKey) === watch) {
+			if (watch?.session === session && sessions.get(sessionKey) === session && idleWatches.get(sessionKey) === watch) {
 				watch.inFlight -= 1;
 				if (watch.inFlight === 0) touchSession(session, options.kernelIdleTtlMs);
 			}
