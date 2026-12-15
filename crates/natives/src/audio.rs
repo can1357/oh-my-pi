@@ -143,15 +143,18 @@ impl AudioCaptureOpening {
 	/// delivered; a microphone opened meanwhile is closed again.
 	#[napi(ts_return_type = "Promise<AudioCapture>")]
 	pub fn wait<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, AudioCapture>> {
-		let opened = self
-			.opened
-			.lock()
-			.take()
-			.ok_or_else(|| Error::from_reason("AudioCaptureOpening.wait() was already called"))?;
+		let opened = self.opened.lock().take();
+		if opened.is_none() && !self.cancelled.is_cancelled() {
+			return Err(Error::from_reason("AudioCaptureOpening.wait() was already called"));
+		}
 		let cancelled = self.cancelled.clone();
 		let settled = self.cancelled.clone();
 		env.spawn_future_with_callback(
 			async move {
+				// `cancel()` already dropped the receiver, closing any opened stream.
+				let Some(opened) = opened else {
+					return Ok(None);
+				};
 				tokio::select! {
 					biased;
 					() = cancelled.cancelled() => Ok(None),
@@ -177,6 +180,8 @@ impl AudioCaptureOpening {
 	pub fn cancel(&self) {
 		self.cancelled.cancel();
 		drop(self.callback.lock().take());
+		// Unawaited: dropping the receiver closes a microphone already opened.
+		drop(self.opened.lock().take());
 	}
 }
 
