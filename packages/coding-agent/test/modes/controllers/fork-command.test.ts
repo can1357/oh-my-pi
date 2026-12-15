@@ -542,6 +542,9 @@ describe("/new terminal placement", () => {
 	it("asks before opening a new session while a response runs, and launches nothing when declined", async () => {
 		const declined = createContext({ streaming: true });
 		await declined.controller.handleNewTerminalCommand("window");
+		expect(declined.showHookConfirm).toHaveBeenCalledWith(expect.any(String), expect.any(String), undefined, {
+			kind: "user",
+		});
 		expect(declined.showHookConfirm).toHaveBeenCalledTimes(1);
 		expect(declined.launchTerminal).not.toHaveBeenCalled();
 		expect(declined.session.abort).not.toHaveBeenCalled();
