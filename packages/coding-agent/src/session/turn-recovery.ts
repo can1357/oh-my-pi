@@ -525,6 +525,16 @@ export class TurnRecovery {
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
 	/**
+	 * Identity of the model an explicit pick moved the session to, until a turn
+	 * settles; anchored like {@link #lastServed}. It never moves attribution:
+	 * {@link servingModel} adds it as `picked` while the session still runs it.
+	 */
+	#picked: { identity: string; sessionId: string } | undefined;
+	/** Memoized {@link servingModel} answer carrying {@link #picked}. */
+	#pickedCache:
+		| { base: ServingModel; model: Model; level: ThinkingLevel | undefined; value: ServingModel }
+		| undefined;
+	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
 	 * from {@link #activeRetryFallback} because the Fireworks Fast degrade swaps
@@ -620,7 +630,9 @@ export class TurnRecovery {
 	 */
 	get servingModel(): ServingModel | undefined {
 		const served = this.#lastServed;
-		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) return served.attribution;
+		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) {
+			return this.#withPick(served.attribution);
+		}
 		const model = this.#host.model();
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
@@ -642,6 +654,49 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * An explicit selection (model selector, `/switch`, `agent://<id>/model`) landed on the
+	 * current model. Until it answers, {@link servingModel} still names the model that served
+	 * and carries the pick as `picked`.
+	 */
+	notePickedModel(): void {
+		const model = this.#host.model();
+		this.#picked = model && {
+			identity: formatModelStringWithRouting(model),
+			sessionId: this.#host.sessionManager.getSessionId(),
+		};
+		this.#pickedCache = undefined;
+	}
+
+	/**
+	 * `base` with the pending pick, while the session still runs the picked model and it is
+	 * not the one that served. A fallback or automatic swap since the pick moved the session
+	 * off it, so nothing picked is pending then.
+	 */
+	#withPick(base: ServingModel): ServingModel {
+		const picked = this.#picked;
+		const model = this.#host.model();
+		if (!picked || !model || picked.sessionId !== this.#host.sessionManager.getSessionId()) return base;
+		// Polled per streaming event and per render: format only when an input changed.
+		const level = this.#host.thinkingLevel();
+		const cached = this.#pickedCache;
+		if (cached && cached.base === base && cached.model === model && cached.level === level) return cached.value;
+		const identity = formatModelStringWithRouting(model);
+		const value: ServingModel =
+			identity !== picked.identity || identity === base.modelIdentity
+				? base
+				: {
+						...base,
+						picked: {
+							selector: formatRetryFallbackSelector(model, level),
+							modelIdentity: identity,
+							thinkingLevel: level,
+						},
+					};
+		this.#pickedCache = { base, model, level, value };
+		return value;
+	}
+
+	/**
 	 * Carries attribution onto a new session id that continues this conversation.
 	 *
 	 * The session-id anchor assumes a new id means an unrelated transcript, which
@@ -658,6 +713,9 @@ export class TurnRecovery {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		if (this.#lastServed?.sessionId === previousSessionId) {
 			this.#lastServed = { ...this.#lastServed, sessionId };
+		}
+		if (this.#picked?.sessionId === previousSessionId) {
+			this.#picked = { ...this.#picked, sessionId };
 		}
 		if (this.#fallbackRoutedFor === previousSessionId) {
 			this.#fallbackRoutedFor = sessionId;
@@ -760,6 +818,9 @@ export class TurnRecovery {
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
 			};
+			// The pick answered, or a later swap served instead: attribution is current again.
+			this.#picked = undefined;
+			this.#pickedCache = undefined;
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still

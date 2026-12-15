@@ -86,7 +86,7 @@ describe("the live connection line", () => {
 			request: signal(request),
 		};
 		at(3_000);
-		expect(rows(streaming)).not.toContain(model.id);
+		expect(rows(streaming)).not.toContain("receiving");
 
 		at(40_000);
 		hooks.onSseEvent?.({ event: "ping", data: "{}", raw: [] });

@@ -5,8 +5,10 @@ import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
+	COMPOSER_BAR_ITEMS,
 	CONTEXT_LINE_MODE_VALUES,
 	CUSTOM_STATUS_LINE_DEFAULTS,
+	DEFAULT_COMPOSER_BAR,
 	STATUS_LINE_PRESET_VALUES,
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
@@ -180,6 +182,44 @@ export const cfgComposerProviderIcon = register({
 		label: "Provider Icon",
 		description:
 			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
+	},
+});
+
+export const cfgComposerBar = register({
+	id: "composer.bar",
+	type: "array",
+	default: [...DEFAULT_COMPOSER_BAR],
+	items: { values: COMPOSER_BAR_ITEMS, label: "composer bar item" },
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Composer Bar",
+		description:
+			"What the native composer bar (Tern's) shows beside the model, effort and Send. The folder, branch and pull request keep their place before the rest and the cost its place after them; the rest show left to right in this order, and when the bar is too narrow, the last ones go first",
+		options: [
+			{ value: "mode", label: "Mode", description: "Plan, a goal and its budget, a loop and its limit" },
+			{ value: "path", label: "Folder", description: "Where the session works; click to move it" },
+			{ value: "git", label: "Branch", description: "The branch and what changed" },
+			{ value: "pr", label: "Pull request", description: "The branch's pull request" },
+			{ value: "cost", label: "Cost", description: "What the session spent" },
+			{ value: "usage", label: "Plan usage", description: "Your subscription's limits" },
+			{ value: "tree", label: "Session tree", description: "Where you are when off the latest turn" },
+			{ value: "cache", label: "Prompt cache", description: "Whether the next message reads from cache" },
+			{ value: "cache_hit", label: "Cache hit rate" },
+			{ value: "cache_read", label: "Cache reads" },
+			{ value: "cache_write", label: "Cache writes" },
+			{ value: "token_total", label: "Tokens" },
+			{ value: "token_in", label: "Input tokens" },
+			{ value: "token_out", label: "Output tokens" },
+			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
+			{ value: "time", label: "Clock" },
+			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
+			{ value: "collab", label: "Collab", description: "Who shares the session" },
+			{ value: "stream", label: "Stream", description: "Viewers of a streamed session" },
+			{ value: "hostname", label: "Host" },
+			{ value: "session", label: "Session ID" },
+		],
+		ordered: true,
 	},
 });
 

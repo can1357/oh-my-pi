@@ -52,14 +52,15 @@ import { cfgFetchEnabled, cfgToolsMaxTimeout } from "./settings";
 import { cfgProvidersFetch, cfgProvidersWebKeyless } from "../session/settings";
 
 const FETCH_DEFAULT_MAX_LINES = 300;
-// One MIME per markit converter (pdf, docx, pptx, xlsx, epub). Legacy `application/msword`,
-// `application/vnd.ms-*`, and `application/rtf` are intentionally absent: markit has no converter for them.
-const CONVERTIBLE_MIMES = new Set([
-	"application/pdf",
-	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	"application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	"application/epub+zip",
+// One MIME per markit converter (pdf, docx, pptx, xlsx, epub), with the extension markit dispatches on.
+// Legacy `application/msword`, `application/vnd.ms-*`, and `application/rtf` are intentionally absent:
+// markit has no converter for them.
+const CONVERTIBLE_MIME_EXTENSIONS = new Map([
+	["application/pdf", ".pdf"],
+	["application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"],
+	["application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"],
+	["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"],
+	["application/epub+zip", ".epub"],
 ]);
 const SQLITE_MIMES = new Set([
 	"application/vnd.sqlite3",
@@ -156,7 +157,10 @@ function normalizeMime(contentType: string): string {
 
 function getFilenameExtensionHint(filename: string): string {
 	const lower = filename.toLowerCase();
-	return lower.endsWith(".tar.gz") ? ".tar.gz" : path.extname(lower);
+	if (lower.endsWith(".tar.gz")) return ".tar.gz";
+	// An RFC 2047 encoded-word filename (`=?utf-8?Q?report.pdf?=`) ends in `?=`, not in its extension.
+	const ext = path.extname(lower.endsWith("?=") ? lower.slice(0, -2) : lower);
+	return /^\.[a-z0-9]+$/.test(ext) ? ext : "";
 }
 
 /** Extension from the Content-Disposition filename, else from the URL path. */
@@ -171,8 +175,19 @@ function getExtensionHint(url: string, contentDisposition?: string): string {
 	}
 }
 
-function isConvertible(mime: string, extensionHint: string): boolean {
-	return CONVERTIBLE_MIMES.has(mime) || CONVERTIBLE_EXTENSIONS.has(extensionHint);
+/**
+ * The extension markit converts a payload as: the URL's or filename's when it names a convertible format,
+ * else the one its MIME type stands for, else `.pdf` for bytes starting with the PDF magic. Undefined when
+ * the payload is no convertible document.
+ */
+function markitExtension(mime: string, extensionHint: string, bytes: Uint8Array): string | undefined {
+	if (CONVERTIBLE_EXTENSIONS.has(extensionHint)) return extensionHint;
+	const byMime = CONVERTIBLE_MIME_EXTENSIONS.get(mime);
+	if (byMime) return byMime;
+	// `%PDF-`: a PDF served as octet-stream from an extensionless URL.
+	return Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 5)).toString("latin1") === "%PDF-"
+		? ".pdf"
+		: undefined;
 }
 
 function resolveImageMimeType(mime: string, extensionHint: string): string | null {
@@ -331,7 +346,8 @@ async function renderBinaryPayload(
 		renderer = { method: "sqlite", label: "SQLite", render: () => renderSqlitePayload(bytes) };
 	} else {
 		const format =
-			archiveFormatHint(mime, extHint) ?? (isConvertible(mime, extHint) ? undefined : sniffArchiveFormat(bytes));
+			archiveFormatHint(mime, extHint) ??
+			(markitExtension(mime, extHint, bytes) ? undefined : sniffArchiveFormat(bytes));
 		if (format) {
 			renderer = {
 				method: "archive",
@@ -455,12 +471,13 @@ async function renderBlob(
 			image: { data: resized.data, mimeType: resized.mimeType },
 		};
 	}
+	const markitExt = imageMimeType ? undefined : markitExtension(mime, extHint, bytes);
 	if (imageMimeType) {
 		notes.push(
 			`Image MIME type ${imageMimeType} is unsupported for inline model serialization; returning text metadata only`,
 		);
-	} else if (isConvertible(mime, extHint)) {
-		const converted = await convertWithMarkit(bytes, extHint, ctx.timeout, ctx.signal);
+	} else if (markitExt) {
+		const converted = await convertWithMarkit(bytes, markitExt, ctx.timeout, ctx.signal);
 		if (converted.ok && converted.content.trim().length > 50) {
 			notes.push("Converted with markit");
 			return binaryResult(base, mime, "markit", converted.content);
@@ -515,9 +532,12 @@ export async function fetchReadUrl(
 		result = { ...result, notes: [...result.notes, cutNote] };
 	}
 	const notes = result.notes.length > 0 ? `Notes: ${result.notes.join("; ")}\n` : "";
-	const output = raw
-		? result.content
-		: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
+	// A raw read shows the body alone, unless there is none: a failed or empty response keeps its
+	// status header so the HTTP status and failure notes are not lost.
+	const output =
+		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
+			? result.content
+			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -639,12 +659,24 @@ export async function materializeReadUrlToFile(
 	return { path: contentPath, details };
 }
 
+/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
+export function isFailedReadUrlMethod(method: string): boolean {
+	return method === "failed" || method === "blocked";
+}
+
 export async function executeReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	const entry = await fetchReadUrl(session, params, signal);
+	return readUrlEntryResult(session, await fetchReadUrl(session, params, signal));
+}
+
+/** Render a fetched URL entry as a whole-document read result. */
+export async function readUrlEntryResult(
+	session: ToolSession,
+	entry: ReadUrlEntry,
+): Promise<AgentToolResult<ReadUrlToolDetails>> {
 	let truncation = truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
 	if (truncation.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.
