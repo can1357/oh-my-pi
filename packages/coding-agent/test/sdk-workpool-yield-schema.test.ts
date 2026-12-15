@@ -41,7 +41,7 @@ async function expectProviderYieldContract(
 	const yieldEnd = nextType < 0 || (namespaceEnd >= 0 && namespaceEnd < nextType) ? namespaceEnd : nextType;
 	expect(yieldEnd).toBeGreaterThan(yieldStart);
 	const yieldDeclaration = providerPrompt.slice(yieldStart, yieldEnd);
-	expect(yieldDeclaration).toContain(pooled ? "key: 1," : "type?:");
+	expect(yieldDeclaration).toContain(pooled ? "key: number," : "type?:");
 	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key:");
 }
 
@@ -113,6 +113,25 @@ describe("SDK workpool yield schema", () => {
 			await session.setWorkPoolYieldItems([]);
 			expectSchemaShape(tool.parameters, false);
 			await expectProviderYieldContract(session, dialect, false);
+		});
+
+		it(`keeps the pooled yield bytes identical across batches of different sizes (${dialect})`, async () => {
+			const session = await openWorker("workpool-resize");
+			const tool = session.getToolByName("yield")!;
+			await session.setWorkPoolYieldItems(POOL);
+			const single = JSON.stringify(tool.parameters);
+			await session.setWorkPoolYieldItems([]);
+			await session.setWorkPoolYieldItems([
+				{ id: "pool#2", index: 1 },
+				{ id: "pool#3", index: 2 },
+				{ id: "pool#4", index: 3 },
+			]);
+			expect(JSON.stringify(tool.parameters)).toBe(single);
+			await expect(tool.execute("yield-out-of-range", { key: 4, data: "x" })).rejects.toThrow(
+				"key must be one of: 1, 2, 3",
+			);
+			const result = await tool.execute("yield-pool-3", { key: 3, data: "x" });
+			expect(result.details).toMatchObject({ type: ["pool#4"] });
 		});
 
 		it(`serializes concurrent yield contract transitions in call order (${dialect})`, async () => {
