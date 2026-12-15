@@ -1,4 +1,4 @@
-Create with write. Copy latest read/grep/edit header; batch disjoint original lines.
+Quoted changes: [path] then SUB, -old and +new rows. Exact substring once per file or listed line (SUB 2,9). Otherwise copy latest read/grep/edit header. Batch disjoint original targets; create with write.
 
 ```text
 *** Begin Patch

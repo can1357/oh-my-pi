@@ -33,6 +33,74 @@ fn matcher_paths_accept_partial_sections_and_header_noise() {
 	]);
 }
 
+#[tokio::test]
+async fn substitutes_original_ranges_and_preserves_encoding() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "\u{feff}red π\r\nblue\r\nred π\r\nblue\r\nend");
+	let input =
+		"*** Begin Patch\n[a.txt]\nSUB 1,3\n-π\n+blue\nSUB\n-blue\n-end\n+π\n+done\n*** End Patch";
+	let mut session = workspace.session();
+	session.set_args_json(&json!({"input": input}).to_string());
+	session.finish();
+	let preview = session.preview();
+	let outcome = workspace
+		.apply_raw(input, &common::DiskWriter::default())
+		.await
+		.unwrap();
+	assert_eq!(preview.files[0].diff.as_ref(), Some(&outcome.files[0].diff));
+	assert_eq!(
+		workspace.read("a.txt").unwrap(),
+		"\u{feff}red blue\r\nblue\r\nred blue\r\nπ\r\ndone"
+	);
+}
+
+#[tokio::test]
+async fn invalid_substitutions_never_commit_a_partial_batch() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "first");
+	workspace.write("b.txt", "ababa\nβββ\nsecond\n");
+	let writer = common::DiskWriter::default();
+	for invalid in [
+		"[b.txt]\nSUB\n-aba\n+x",
+		"[b.txt]\nSUB 2\n-ββ\n+x",
+		"[b.txt]\nSUB 3,2\n-second\n+x",
+		"[b.txt]\nSUB 3,3\n-second\n+x",
+		"[b.txt]\nSUB 0\n-second\n+x",
+		"[b.txt]\nSUB 5\n-second\n+x",
+		"[b.txt]\nSUB\n-Second\n+x",
+		"[b.txt]\nSUB\n-   \n+x",
+		"[b.txt]\nSUB\n-second",
+		"[b.txt]\nSUB\n-second\n+x\nSUB\n-ond\n+y",
+		"[b.txt]\nSUB\n-second\n+x\nREM",
+		"[b.txt]\nSUB\n-second\n+x\nPUT 1:\n+bad",
+		"[b.txt]\nPUT 1:\n+bad\nSUB\n-second\n+x",
+		"[b.txt#AUTO]\nSUB\n-second\n+x",
+		"[b.txt#ABCD]\nSUB\n-second\n+x",
+		"[b.txt]\nSUB\n-second\n+x\n[b.txt#ABCD]\nCUT 1",
+	] {
+		let input = format!("[a.txt]\nSUB\n-first\n+new\n{invalid}");
+		assert!(workspace.apply_raw(&input, &writer).await.is_err(), "{invalid}");
+		assert!(writer.requests.lock().is_empty(), "{invalid}");
+	}
+}
+
+#[tokio::test]
+async fn substitution_rechecks_disk_after_preview() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "before");
+	let mut session = workspace.session();
+	session.set_args_json(&json!({"input":"[a.txt]\nSUB\n-before\n+after"}).to_string());
+	session.finish();
+	assert!(session.preview().files[0].diff.is_some());
+	workspace.write("a.txt", "changed externally");
+	let err = session
+		.apply(omp_edit::ApplyRequest::default(), &common::DiskWriter::default())
+		.await
+		.unwrap_err();
+	assert_eq!(err.kind(), "no_match");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("changed externally"));
+}
+
 #[test]
 fn no_op_diagnostics_preserve_model_guidance() {
 	assert_eq!(

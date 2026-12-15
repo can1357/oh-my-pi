@@ -1,15 +1,15 @@
-Known lines or block? Read ranges together, not grep first. Otherwise grep short unique alternatives with `|`. Edit complete hits directly. Copy latest read/grep/edit header; batch disjoint ops per file on original numbers.
+Quoted old and new (not just desired output)? Use edit FIRST, even for multiple changes. [path] then SUB per original change. Use the shortest unique exact fragment including a word. Match once in file or once per listed line. -/+ each old/new row. Preserve literal backslashes: JSON "\\u1234" matches source "\u1234".
 
-```
+```text
 *** Begin Patch
-[f.ts#AB12]
-PUT 2:
-+  return x;
+[f.ts]
+SUB 2,9
+-typo
++fixed
+SUB
+-a !==
++a ===
 *** End Patch
 ```
 
-PUT N: replace; CUT N delete. N.=M inclusive; N* multiline opener (first decorator/doc/attribute, not standalone comments). Markdown includes subsections; end sections blank.
-PUT <N: before, >N: after, >N*: after block, >$: append. Inside: before closer.
-`+TEXT` rows verbatim (+ blank, ++/+- literal signs); no context, partial lines or restyling.
-Move: CUT 3.=5 then PUT <7; check both gaps; CUT orphan blank lines explicitly. Add @name to both for reuse or span paste.
-Create via write; REM delete file; MV DEST last (quote spaces). Read unseen/clipped/folded rows; check retries.
+Before any structural edit (including removing wrappers): one numbered read :N+40 per hinted region. No :raw. Grep only for unknown locations without quotes. Copy [path#TAG]. Never use -old rows here. PUT N: replaces with +TEXT rows (+ blank); CUT N deletes. N.=M inclusive; N* block opener incl. decorators/docs. PUT <N: before, >N: after, >N*: after block, >$: append. Move: check for a blank before the source. If orphaned CUT it separately, then CUT 3.=5 @x and PUT <7 @x (no body/colon). REM delete, MV DEST last. Batch disjoint original lines. Read unseen rows; write creates.

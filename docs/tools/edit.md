@@ -50,9 +50,23 @@ Files are independent. An unfinished, declined, timed-out, or rejected section l
 
 | Field   | Type     | Required | Description                                                                                                                                                                                                      |
 | ------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `input` | `string` | Yes      | One or more `[PATH#TAG]` sections containing hashline operations. The strict custom-tool grammar wraps the sections in `*** Begin Patch` / `*** End Patch`; the normal parser also accepts an unwrapped payload. |
+| `input` | `string` | Yes      | One or more existing files. Use `[PATH]` for exact substitutions or `[PATH#TAG]` for anchored operations. Freeform calls start with `*** Begin Patch`; the wire grammar also accepts a closing `*** End Patch`. JSON calls need neither marker. |
 
-Each section edits one existing file and MUST copy the four-uppercase-hex snapshot tag from the latest anchored `read`, `grep`, or successful `edit` result:
+When the old text is known, `SUB` replaces one exact substring without a preliminary read. Prefix every old row with `-` and every new row with `+`. A bare `+` replaces the match with the empty string. No regex, whitespace normalization or fuzzy matching is applied to the editable LF view.
+
+```text
+[src/example.ts]
+SUB 2,9
+-typo
++fixed
+SUB
+-a !==
++a ===
+```
+
+`SUB 2,9` requires exactly one match **on each named line**. Without line numbers, the match must be unique in the file and may span rows. All matches use the original content. A missing, ambiguous, blank or overlapping target rejects the batch before writing. Group each file's substitutions under one plain header. Do not mix them with tagged operations on that file.
+
+For numbered, structural and file operations, copy the four-uppercase-hex snapshot tag from the latest anchored `read`, `grep`, or successful `edit` result:
 
 ```text
 [src/example.ts#1A2B]

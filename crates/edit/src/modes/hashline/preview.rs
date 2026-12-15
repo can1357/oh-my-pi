@@ -9,6 +9,7 @@ use super::{
 	clipboard::resolve_clipboard_edits,
 	input::{Patch, PatchSection, contains_recognizable_hashline_operations},
 	patcher::{Pass, apply_with_recovery, mismatch, recover_target},
+	substitute,
 	types::{Cursor, Edit, FileOp},
 };
 use crate::{
@@ -161,6 +162,18 @@ fn preview_section(
 			},
 			Err(err) => return Err(err),
 		};
+		if substitute::starts_section(&target.diff) {
+			let text = substitute::apply(target, &read.text)?;
+			let diff = generate_diff_string(&read.text, &text, None, &BlockContextSource {
+				path: Some(&target.path),
+				lang: None,
+				streaming,
+			});
+			result.op = Some(EngineFileOp::Update);
+			result.diff = Some(diff.diff);
+			result.first_changed_line = diff.first_changed_line;
+			return Ok(());
+		}
 		if streaming {
 			let (diff, first, file_op) = streaming_diff(target, &read.text, clipboard)
 				.map_err(crate::error::EditError::apply)?;

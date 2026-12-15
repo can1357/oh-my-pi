@@ -23,6 +23,7 @@ use super::{
 	},
 	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
+	substitute,
 	types::{ApplyResult, BlockOpKind, BlockResolution, Edit, FileOp},
 };
 use crate::{
@@ -1009,7 +1010,12 @@ fn stage_section(
 	clipboard: &mut Clipboard,
 	canonical_paths: &mut HashMap<Location, String>,
 ) -> Result<StagedFile, EditError> {
-	let parsed = parse_with_range_diagnostics(original, files)?;
+	let (edits, file_op, mut warnings) = if substitute::starts_section(&original.diff) {
+		(None, None, Vec::new())
+	} else {
+		let body = parse_with_range_diagnostics(original, files)?;
+		(Some(body.edits), body.file_op, body.warnings)
+	};
 	let tag = original.file_hash.as_deref();
 	let initial = files.resolve(&original.path, false)?;
 	let recovered = recover_target(original, &initial, files, store)?;
@@ -1018,7 +1024,7 @@ fn stage_section(
 		.map_or((original, &initial), |(section, resolved)| (section, resolved));
 	// Whole-file delete needs existence, not text, so an undecodable file
 	// stages without its content; anything else still rejects.
-	let undecodable_delete = tag.filter(|_| matches!(parsed.file_op, Some(FileOp::Rem)));
+	let undecodable_delete = tag.filter(|_| matches!(file_op, Some(FileOp::Rem)));
 	let read = match files.try_read(resolved) {
 		Ok(read) => read,
 		Err(err) if err.is_invalid_utf8() && undecodable_delete.is_some() => None,
@@ -1033,7 +1039,7 @@ fn stage_section(
 				resolved,
 				&original.path,
 				tag,
-				parsed.warnings.clone(),
+				warnings,
 				canonical_paths,
 				&clipboard.fork(),
 			);
@@ -1043,12 +1049,10 @@ fn stage_section(
 			format!("File not found: {}. Use the write tool to create new files.", section.path),
 		));
 	};
-	// A section with no tag (missing, or a placeholder like `#AUTO`) never
-	// applies; like an unknown tag, it gets the current tag and context.
 	let pass = Pass::Apply { seen_line_guard };
-	let Some(tag) = tag else {
+	if edits.is_some() && tag.is_none() {
 		return Err(mismatch(section, &read.canonical, &read.text, "", store, pass));
-	};
+	}
 	if let Some(previous) = canonical_paths.insert(read.canonical.clone(), original.path.clone()) {
 		return Err(EditError::apply(format!(
 			"Multiple hashline sections resolve to the same file ({previous} and {}). Merge their \
@@ -1056,28 +1060,31 @@ fn stage_section(
 			original.path
 		)));
 	}
-	if let Some(FileOp::Move { dest }) = &parsed.file_op {
+	if let Some(FileOp::Move { dest }) = &file_op {
 		let destination = files.resolve(dest, false)?;
 		if destination.location.canonical_key() == read.canonical {
 			return Err(EditError::apply(format!("MV destination is the same as {}.", section.path)));
 		}
 	}
-	let edits = parsed.edits.as_slice();
-	let mut apply =
-		apply_with_recovery(section, &read.canonical, &read.text, edits, clipboard, store, pass)?;
+	let mut apply = if let Some(edits) = edits {
+		apply_with_recovery(section, &read.canonical, &read.text, &edits, clipboard, store, pass)?
+	} else {
+		ApplyResult { text: substitute::apply(section, &read.text)?, ..ApplyResult::default() }
+	};
 	// A REM section's cuts only fill registers; the file is deleted whole.
-	if matches!(parsed.file_op, Some(FileOp::Rem)) {
+	if matches!(file_op, Some(FileOp::Rem)) {
 		apply.text.clone_from(&read.text);
 		apply.first_changed_line = None;
 	}
-	let mut warnings = parsed.warnings.clone();
-	if section.path != original.path {
+	if let Some(tag) = tag
+		&& section.path != original.path
+	{
 		warnings.push(path_recovered_from_tag_message(&original.path, &section.path, tag));
 	}
-	warnings.extend(apply.warnings.clone());
-	let engine_op = match parsed.file_op {
+	warnings.append(&mut apply.warnings);
+	let engine_op = match file_op {
 		Some(FileOp::Rem) => EngineFileOp::Delete,
-		_ if apply.text == read.text && parsed.file_op.is_none() => EngineFileOp::Noop,
+		None if apply.text == read.text => EngineFileOp::Noop,
 		_ => EngineFileOp::Update,
 	};
 	let diff = generate_diff_string(&read.text, &apply.text, None, &BlockContextSource {
@@ -1085,7 +1092,7 @@ fn stage_section(
 		lang:      None,
 		streaming: false,
 	});
-	let move_to = if let Some(FileOp::Move { dest }) = &parsed.file_op {
+	let move_to = if let Some(FileOp::Move { dest }) = &file_op {
 		Some(files.resolve(dest, false)?)
 	} else {
 		None

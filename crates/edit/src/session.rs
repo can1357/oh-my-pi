@@ -384,6 +384,7 @@ impl Session {
 			// Updated files register their response rows against the minted tag
 			// (the store carries still-valid prior provenance): the store key.
 			let mut provenance: Option<Location> = None;
+			let mut had_visible_rows = false;
 			match file.op {
 				FileOp::Delete => self.store.invalidate(&canonical),
 				FileOp::Noop => {
@@ -420,13 +421,18 @@ impl Session {
 							file.after = recorded;
 						}
 						let key = dest_canonical.unwrap_or_else(|| canonical.clone());
-						tag = Some(if track_provenance {
-							self.store.record_edit(&key, &file.before, &file.after)
-						} else {
-							self.store.record(&key, &file.after, None)
-						});
 						if track_provenance {
+							tag = Some(if let Some(before) = self.store.by_content(&key, &file.before) {
+								had_visible_rows = before.seen_lines.is_some_and(|seen| !seen.is_empty());
+								self.store.record_edit(&key, &file.before, &file.after)
+							} else {
+								// No prior read: only the reply can grant numbered
+								// anchors.
+								self.store.record(&key, &file.after, Some(&[0]))
+							});
 							provenance = Some(key);
+						} else {
+							tag = Some(self.store.record(&key, &file.after, None));
 						}
 					}
 					self.store.reset_noop(&canonical);
@@ -449,11 +455,7 @@ impl Session {
 				.map_or_else(|| format!("[{header_path}]"), |tag| format!("[{header_path}#{tag}]"));
 			// A formatter, move or recovery needs the full context for inspection.
 			let known = provenance.as_ref().and_then(|key| {
-				if file.move_to.is_some() || !file.warnings.is_empty() {
-					return None;
-				}
-				let before = self.store.by_content(key, &file.before)?.seen_lines?;
-				if before.is_empty() {
+				if !had_visible_rows || file.move_to.is_some() || !file.warnings.is_empty() {
 					return None;
 				}
 				self.store.by_content(key, &file.after)?.seen_lines

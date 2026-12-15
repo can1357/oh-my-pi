@@ -32,7 +32,7 @@
 - `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
 - Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
 - Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
-- Shorter read, grep and Hashline instructions reduce repeated input. Hashline accepts `PUT N:` and `CUT N` even with constrained decoding. JSON examples omit the patch wrapper. Replies skip already-seen, unshifted context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+- Hashline accepts exact `SUB` replacements without a preliminary read and rejects ambiguous matches. `PUT N:` and `CUT N` work with constrained decoding. Shorter tool instructions and replies omit redundant context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time

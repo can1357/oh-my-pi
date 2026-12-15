@@ -87,6 +87,20 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
 });
 
+it("a quoted change does not grant access to distant unshown rows", async () => {
+	const file = await write("names.txt", lineCount(60).join("\n"));
+	const result = await editTool.execute("rename", { input: "[names.txt]\nSUB 2,9\n-line\n+row" });
+	expect(result.isError).not.toBe(true);
+	const reply = textOutput(result);
+	expect(reply).not.toContain("line 50");
+	expect(await put(headerOf(reply), 50, "unseen")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(
+		lineCount(60)
+			.map((s, i) => (i === 1 || i === 8 ? s.replace("line", "row") : s))
+			.join("\n"),
+	);
+});
+
 it.each(["function", "freeform"] as const)("applies the compact %s example with a real snapshot", async wire => {
 	const description = resolveEditToolDescription("hashline", {
 		editPromptVariant: "compact",
