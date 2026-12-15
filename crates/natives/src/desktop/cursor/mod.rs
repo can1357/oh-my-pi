@@ -38,6 +38,8 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+pub(super) use platform::owns_window;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
 	use super::{CoreResult, Surface};
@@ -66,8 +68,8 @@ trait Surface {
 	fn capture_excluded(&self) -> bool;
 	/// Serve the overlay's own window events between frames.
 	fn pump(&mut self) {}
-	/// The overlay's native window number, for this process's display
-	/// captures to leave out ([`capture_exclusions`]).
+	/// The overlay's native window number, so captures and annotation
+	/// visibility checks can distinguish it from other windows.
 	fn window(&self) -> Option<u32> {
 		None
 	}
@@ -118,6 +120,16 @@ impl Drop for Restore<'_> {
 
 /// Keeps an overlay's window number in [`WINDOWS`] while it lives.
 struct Registered(Option<u32>);
+
+impl Registered {
+	fn new(surface: &dyn Surface) -> Self {
+		let window = surface.window();
+		if let Some(id) = window {
+			WINDOWS.lock().push(id);
+		}
+		Self(window)
+	}
+}
 
 impl Drop for Registered {
 	fn drop(&mut self) {
@@ -360,10 +372,7 @@ fn run(
 		shared.failed.store(true, Ordering::Release);
 		return;
 	};
-	let registered = Registered(surface.window());
-	if let Some(window) = registered.0 {
-		WINDOWS.lock().push(window);
-	}
+	let _registered = Registered::new(&*surface);
 	shared
 		.excluded
 		.store(surface.capture_excluded(), Ordering::Release);

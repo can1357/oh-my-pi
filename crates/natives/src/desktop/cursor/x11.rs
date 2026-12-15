@@ -19,8 +19,8 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{CoreResult, Frame, Surface, sprite};
-use crate::desktop::DesktopError;
+use super::{CoreResult, Frame, Surface, WINDOWS, sprite};
+use crate::desktop::{DesktopError, viewer};
 
 /// The X server's compositor repaints asynchronously after an unmap; give it
 /// a frame before a capture reads the screen.
@@ -28,6 +28,13 @@ const REPAINT: Duration = Duration::from_millis(20);
 
 fn xerr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("X11 agent cursor: {e}"))
+}
+
+/// XIDs are local to an X server. Check a registered ID against the
+/// presenter's connection, not a client-supplied title or PID property.
+pub(in crate::desktop) fn owns_window(conn: &RustConnection, window: u32) -> bool {
+	WINDOWS.lock().contains(&window)
+		&& viewer::x11_client_owner(conn, window).is_ok_and(|(_, pid)| pid == std::process::id())
 }
 
 fn x11_session() -> bool {
@@ -250,6 +257,10 @@ impl Surface for Overlay {
 	fn capture_excluded(&self) -> bool {
 		false
 	}
+
+	fn window(&self) -> Option<u32> {
+		Some(self.window)
+	}
 }
 
 impl Drop for Overlay {
@@ -258,5 +269,26 @@ impl Drop for Overlay {
 		let _ = self.conn.destroy_window(self.window);
 		let _ = self.conn.free_colormap(self.colormap);
 		let _ = self.conn.flush();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::desktop::cursor::Registered;
+
+	#[test]
+	#[ignore = "requires composited X11 with XRes"]
+	fn only_a_live_cursor_is_exempt_from_canvas_occlusion() {
+		let (observer, _) = x11rb::connect(None).unwrap();
+		let cursor = open().unwrap();
+		let other = open().unwrap();
+		let window = cursor.window().unwrap();
+		let registration = Registered::new(&*cursor);
+		assert!(owns_window(&observer, window));
+		// Same process, title and attributes, but not the registered cursor.
+		assert!(!owns_window(&observer, other.window().unwrap()));
+		drop(registration);
+		assert!(!owns_window(&observer, window));
 	}
 }

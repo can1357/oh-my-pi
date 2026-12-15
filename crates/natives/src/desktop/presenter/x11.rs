@@ -310,7 +310,7 @@ impl Session {
 				continue;
 			}
 			let r = self.bounds(w)?;
-			if intersects(r, a.bounds) {
+			if intersects(r, a.bounds) && !crate::desktop::cursor::owns_window(c, w) {
 				return Err(changed());
 			}
 		}
