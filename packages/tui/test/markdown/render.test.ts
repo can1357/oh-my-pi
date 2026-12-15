@@ -171,9 +171,29 @@ describe("layout", () => {
 		expect(cellGrid(rows)[3]!.find(cell => cell.ch === "O")?.bold).toBe(true);
 	});
 
+	it("does not make a six-column table taller when padding first fits", () => {
+		const source =
+			"| Name | Status | Owner | Due | Pri | Notes |\n| --- | --- | --- | --- | --- | --- |\n" +
+			"| Alpha | Pending | Alice | Fri | High | Ready |\n| Beta | Done | Chris | Mon | Low | Review |";
+		const wide = plain(source, 80);
+		expect(wide[1]).toMatch(/^│ Name +│ Status /);
+		const firstPadded = Array.from({ length: 56 }, (_, i) => i + 25).find(width =>
+			plain(source, width)[1]?.startsWith("│ Name "),
+		);
+		expect(firstPadded).toBeDefined();
+		for (const width of [24, 25, 28, 31, firstPadded!]) {
+			const rows = plain(source, width);
+			expect(rows[0]).toStartWith("┌");
+			expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
+			if (width > 24) expect(rows.length).toBeLessThanOrEqual(plain(source, width - 1).length);
+		}
+		expect(plain(source, 18)[0]).toStartWith("| Name");
+	});
+
 	it("keeps a leading combining mark off a compact cell's border", () => {
 		const rows = plain("| A | B | C |\n| --- | --- | --- |\n| **\u0301** | e\u0301 | x |", 10);
-		expect(rows[3]).toBe("│◌\u0301 │e\u0301 │x │");
+		expect(rows[3]).toBe("│ \u0301 │e\u0301 │x │");
+		expect(rows.every(row => visibleWidth(row) === 10)).toBe(true);
 	});
 
 	it("falls back to the source when even a compact grid cannot fit", () => {

@@ -1,8 +1,9 @@
 /**
  * GFM tables as box-drawn grids fitted to a width: columns take their natural
  * width when the table fits, else shrink toward their longest word (capped at
- * 30 cells) and wrap. If the padded grid cannot fit, an unpadded grid is
- * used when it has room for a wide terminal glyph in each column.
+ * 30 cells) and wrap. Drop padding when the padded grid cannot fit those
+ * word widths, before falling back to raw source if even the compact grid
+ * cannot fit a wide terminal glyph in every column.
  */
 import { stripEscapes } from "../ansi";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../width";
@@ -135,25 +136,15 @@ export function fitColumns(
 export function renderTable(env: TableEnvironment, token: Tokens.Table, width: number, openCell = -1): string[] {
 	const count = token.header.length;
 	if (count === 0) return [];
-	const compact = width < 4 * count + 1;
-	const columnFloor = compact ? 2 : 1;
-	const overhead = (compact ? count : 3 * count) + 1;
-	const available = width - overhead;
-	if (available < columnFloor * count) return wrap(token.raw.replace(/\n+$/, ""), width);
+	const compactOverhead = count + 1;
+	const paddedOverhead = 3 * count + 1;
+	const compactFloor = 2;
+	if (width < compactOverhead + compactFloor * count) return wrap(token.raw.replace(/\n+$/, ""), width);
 
-	const cellText = (cell: Tokens.TableCell, header: boolean): string => {
-		const text = env.cellText(cell, header);
-		if (!compact || !/\p{M}/u.test(text)) return text;
-		// A leading combining mark needs a base when the cell touches a border.
-		return text
-			.split("\n")
-			.map(line => (/^\p{M}/u.test(stripEscapes(line)) ? `◌${line}` : line))
-			.join("\n");
-	};
-	const headerTexts = token.header.map(cell => cellText(cell, true));
-	const bodyTexts = token.rows.map(row => row.map(cell => cellText(cell, false)));
-	const natural = headerTexts.map(text => Math.max(compact ? columnFloor : 0, ...lineWidths(text)));
-	const words = headerTexts.map(text => Math.max(columnFloor, longestWord(text)));
+	const headerTexts = token.header.map(cell => env.cellText(cell, true));
+	const bodyTexts = token.rows.map(row => row.map(cell => env.cellText(cell, false)));
+	const natural = headerTexts.map(text => Math.max(...lineWidths(text)));
+	const words = headerTexts.map(text => Math.max(1, longestWord(text)));
 	const lastRow = bodyTexts.length - 1;
 	const growing = lastRow > 0 ? openCell : -1;
 	for (const [index, row] of bodyTexts.entries()) {
@@ -163,11 +154,17 @@ export function renderTable(env: TableEnvironment, token: Tokens.Table, width: n
 			words[i] = Math.max(words[i] ?? 1, longestWord(text));
 		});
 	}
-	const naturalTotal = natural.reduce((a, b) => a + b, 0) + overhead;
+	// Reserve padding only when it leaves enough room for whole words.
+	const compact = words.reduce((total, word) => total + word, paddedOverhead) > width;
+	const columnFloor = compact ? compactFloor : 1;
+	const overhead = compact ? compactOverhead : paddedOverhead;
+	const available = width - overhead;
+	const minimum = words.map(word => Math.max(columnFloor, word));
+	const preferred = natural.map((w, i) => Math.max(w, minimum[i]!));
 	const widths =
-		naturalTotal <= width
-			? natural.map((w, i) => Math.max(w, words[i]!))
-			: fitColumns(natural, words, available, columnFloor);
+		preferred.reduce((total, w) => total + w, 0) <= available
+			? preferred
+			: fitColumns(preferred, minimum, available, columnFloor);
 
 	const { box } = env;
 	const h = box.horizontal;
@@ -184,7 +181,16 @@ export function renderTable(env: TableEnvironment, token: Tokens.Table, width: n
 		cells: readonly Tokens.TableCell[],
 		open = -1,
 	): void => {
-		const lines = widths.map((w, i) => cellLines(texts[i] ?? "", w));
+		const lines = widths.map((w, i) => {
+			const text = texts[i] ?? "";
+			if (!compact || !/\p{M}/u.test(text)) return cellLines(text, w);
+			// A space keeps an orphan combining mark off the border without adding a visible glyph.
+			const separated = text
+				.split("\n")
+				.map(line => (/^\p{M}/u.test(stripEscapes(line)) ? ` ${line}` : line))
+				.join("\n");
+			return cellLines(separated, w);
+		});
 		let height = Math.max(...lines.map(l => l.length));
 		if (open >= 0 && lines[open]) {
 			height = Math.max(1, ...lines.filter((_, i) => i !== open).map(l => l.length));
