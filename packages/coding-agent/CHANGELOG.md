@@ -76,6 +76,7 @@
 - An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
 - Hovering a background job under the working row shows its whole command
 - omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
+- `/add-dir` takes paths copied from Finder or a shell, such as iCloud Drive's escaped `Mobile\ Documents` paths
 
 ## [19.6.1] - 2026-12-14
 
