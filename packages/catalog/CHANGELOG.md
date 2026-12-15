@@ -8,6 +8,10 @@
 - Added the `handoff-session` compatibility axis (`"fork"` or `"live"`, default `"fork"`) for stateful providers that rebuild from each request's `context` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
 - `pi-native` gateways now report each model's `side-turn-cache` and `handoff-session` policy and whether it rejects output caps, so clients configured only through `models.yml` follow them ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
 
+### Fixed
+
+- Fixed Claude models on GitHub Copilot losing prompt-cache warming, so their cache entries expire while idle instead of refreshing ([#22638](https://github.com/can1357/oh-my-pi/issues/22638)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
