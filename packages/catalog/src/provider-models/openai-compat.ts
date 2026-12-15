@@ -5764,30 +5764,39 @@ export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): Mod
 		mapModel: (entry, defaults, reference) => {
 			const model = mapWithBundledReference(entry, defaults, reference);
 			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
-			const missingLadder =
-				entry.reasoning === undefined || (reasoning && reasoning.supported_efforts === undefined);
+			const advertised = reasoning?.supported_efforts;
 			const fallback =
-				model.thinking ??
-				(missingLadder && reasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
-			const efforts = missingLadder ? fallback?.efforts : knownEffortLadder(reasoning?.supported_efforts);
+				model.thinking ?? (reasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
+			const efforts = advertised === undefined ? fallback?.efforts : knownEffortLadder(advertised);
 			const mandatory = typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort;
+			const defaultOff = !mandatory && reasoning?.default_effort === "none";
+			// Live levels are wire values, even when the underlying family aliases a tier.
+			const effortMap =
+				efforts && advertised !== undefined ? Object.fromEntries(efforts.map(level => [level, level])) : undefined;
 			const thinking: ThinkingConfig | undefined = efforts && {
 				mode: "effort",
 				efforts,
 				requiresEffort: mandatory ?? false,
-				defaultLevel:
-					reasoning?.default_effort === "none"
-						? undefined
-						: (efforts.find(value => value === reasoning?.default_effort) ??
-							efforts.find(value => value === fallback?.defaultLevel) ??
-							efforts[0]),
+				...(effortMap && { effortMap }),
+				...(defaultOff
+					? { defaultOff: true }
+					: {
+							defaultLevel:
+								efforts.find(value => value === reasoning?.default_effort) ??
+								efforts.find(value => value === fallback?.defaultLevel) ??
+								efforts[0],
+						}),
 			};
 			const inputs = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
 			const top = isRecord(entry.top_provider) ? entry.top_provider : {};
 			return {
 				...model,
 				// A mandatory endpoint rejects "none" even for callers bypassing streamSimple.
-				...(mandatory && { compat: { ...model.compat, reasoningDisableMode: "lowest-effort" } }),
+				compat: {
+					...model.compat,
+					...(mandatory && { reasoningDisableMode: "lowest-effort" }),
+					...(effortMap && { reasoningEffortMap: effortMap }),
+				},
 				reasoning: !!thinking,
 				thinking,
 				input: Array.isArray(inputs) ? toInputCapabilities(inputs) : model.input,

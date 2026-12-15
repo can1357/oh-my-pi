@@ -158,6 +158,8 @@ export interface ThinkingConfig {
 	efforts: readonly Effort[];
 	/** Optional default effort applied when this model is selected. Falls back to global default if absent. */
 	defaultLevel?: Effort;
+	/** Discovery explicitly selected no active default. Do not inherit a static default on rebuild. */
+	defaultOff?: true;
 	/**
 	 * Effort → provider wire-value remap, baked at build time. Identity for
 	 * efforts the map omits. Used by Anthropic adaptive thinking, OpenAI-
