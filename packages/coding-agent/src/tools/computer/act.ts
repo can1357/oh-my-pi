@@ -49,14 +49,27 @@ const WINDOW_ROLES: ActRoles = {
 	wrapper: node => AX_WRAPPER_ROLES[node.role] === true,
 };
 
-/** A quoted AX string at the start of `rest` (`"…"` with `\"` and `\\` escapes) and what follows it. */
+/** Letters `ax()` writes after a backslash for a control character; any other escaped character stands for itself. */
+const AX_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+
+/**
+ * A quoted AX string at the start of `rest` and what follows it: `"…"` with the escapes the native writer emits
+ * (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX` for other control characters).
+ */
 function readQuoted(rest: string): [string, string] | undefined {
 	if (!rest.startsWith('"')) return undefined;
 	let text = "";
 	for (let at = 1; at < rest.length; at++) {
 		const char = rest[at]!;
 		if (char === "\\" && at + 1 < rest.length) {
-			text += rest[++at];
+			const escaped = rest[++at]!;
+			const code = escaped === "u" ? /^[\da-f]{4}/i.exec(rest.slice(at + 1))?.[0] : undefined;
+			if (code) {
+				text += String.fromCharCode(Number.parseInt(code, 16));
+				at += code.length;
+			} else {
+				text += AX_ESCAPES[escaped] ?? escaped;
+			}
 		} else if (char === '"') {
 			// A long string goes on past the quote: `…`, then on macOS `(+N chars; (await computer.ref("eN")).value())`.
 			const after = rest
