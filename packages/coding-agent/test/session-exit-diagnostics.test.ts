@@ -5,8 +5,10 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -16,7 +18,9 @@ import {
 	createInterruptedTurnAbortMessage,
 	describePendingToolCalls,
 	hasRestorableTurn,
+	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
+	sessionExitFollowsLastMessage,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -195,7 +199,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
-		await using daemon = await IsolatedDaemon.running();
+		await using _daemon = await IsolatedDaemon.running();
 		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");
 		const creator = SessionManager.create(dir.path(), dir.path());
 		creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
@@ -258,6 +262,65 @@ describe("session exit diagnostics", () => {
 		sm.appendMessage(toolResult("toolu_repro", "bash", "ok"));
 		expect(collectPendingToolCalls(sm.getBranch())).toEqual([]);
 		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
+	});
+
+	it("does not restore pending tool calls, exits, or background bash jobs from before /clear", async () => {
+		const sm = turn();
+		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, PENDING);
+		sm.appendMessage({
+			...toolResult("toolu_bg", "bash", "started"),
+			details: { async: { type: "bash", jobId: "bg-clear", state: "running" } },
+		});
+		appendExit(sm);
+		sm.appendResetBoundary();
+		expect(sessionExitFollowsLastMessage(sm.getBranch())).toBe(false);
+		appendExit(sm);
+
+		const cleared = sm.getBranch();
+		expect(hasRestorableTurn(cleared)).toBe(false);
+		expect(describePendingToolCalls(cleared)).toBeUndefined();
+		expect(createInterruptedToolResults(cleared, "fork")).toEqual([]);
+		expect(createInterruptedTurnAbortMessage(cleared)).toBeUndefined();
+
+		const manager = new AsyncJobManager({});
+		try {
+			restoreTerminatedBashJobs(cleared, manager, "main");
+			expect(manager.getJob("bg-clear")).toBeUndefined();
+		} finally {
+			await manager.dispose();
+		}
+
+		sm.appendMessage({ role: "user", content: "new request", timestamp: Date.now() });
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+	});
+
+	it("ignores a message-form eval snapshot alone after /clear, while restoring a post-clear custom prompt", () => {
+		const sm = turn({
+			...pendingAssistant,
+			content: [{ type: "text", text: "done" }],
+			stopReason: "stop",
+		});
+		const evalSnapshot = () => ({
+			role: "custom" as const,
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "eval snapshot",
+			display: false,
+			timestamp: Date.now(),
+		});
+		const resetId = sm.appendResetBoundary();
+		sm.appendMessage(evalSnapshot());
+		appendExit(sm, "signal");
+
+		const cleared = sm.getBranch();
+		const { api, provider, model } = pendingAssistant;
+		expect(hasRestorableTurn(cleared)).toBe(false);
+		expect(createInterruptedTurnAbortMessage(cleared, { api, provider, model })).toBeUndefined();
+
+		sm.branch(resetId);
+		sm.appendCustomMessageEntry("extension-trigger", "resume after clear", false);
+		sm.appendMessage(evalSnapshot());
+		appendExit(sm, "signal");
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
 	});
 
 	it("reconstructs an abnormal process-exit tail as one terminal aborted assistant message", () => {

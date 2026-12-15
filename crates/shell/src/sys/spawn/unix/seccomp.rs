@@ -43,7 +43,7 @@ use std::{
 		unix::{ffi::OsStrExt, fs::MetadataExt},
 	},
 	path::{Component, Path, PathBuf},
-	ptr,
+	ptr, slice,
 	sync::LazyLock,
 	thread,
 };
@@ -260,7 +260,7 @@ pub(super) fn filter_bytes() -> &'static [u8] {
 	// SAFETY: `SockFilter` is plain data of 8 bytes without padding (asserted
 	// above), so the instructions are `8 * len` initialized bytes, which live
 	// as long as the 'static filter.
-	unsafe { std::slice::from_raw_parts(filter.as_ptr().cast::<u8>(), size_of_val(filter)) }
+	unsafe { slice::from_raw_parts(filter.as_ptr().cast::<u8>(), size_of_val(filter)) }
 }
 
 /// Instructions of one flags check.
@@ -784,12 +784,14 @@ fn normalize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	use std::{env, hint::black_box, sync::atomic::Ordering};
 	use std::{
-		io,
+		fs, io, iter, mem,
 		os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
 		path::{Path, PathBuf},
 		process::{Command, Stdio},
-		sync::{Arc, Mutex, atomic::Ordering},
+		sync::{Arc, Mutex},
 		time::{Duration, Instant},
 	};
 
@@ -886,7 +888,7 @@ mod tests {
 			// Canonical, as the supervisor resolves paths through `/proc`.
 			let root = dir.path().canonicalize().unwrap();
 			for &(name, text) in files {
-				std::fs::write(root.join(name), text).unwrap();
+				fs::write(root.join(name), text).unwrap();
 			}
 			let log = Arc::new(Log { root, asked: Mutex::default(), changes: Mutex::default() });
 			let collector = Fs::native()
@@ -920,9 +922,7 @@ mod tests {
 			args: &[&str],
 			extra_fds: Vec<(i32, StdioSpec)>,
 		) -> io::Result<Box<dyn ExtProc>> {
-			let words: Vec<&str> = std::iter::once(program)
-				.chain(args.iter().copied())
-				.collect();
+			let words: Vec<&str> = iter::once(program).chain(args.iter().copied()).collect();
 			let argv: Vec<BString> = argv(&words);
 			let env = EnvView::default();
 			let mut spec = spec(&argv, &env, NEW);
@@ -964,7 +964,7 @@ mod tests {
 		/// The changes reported once the collector flushed, sorted.
 		fn changes(&self) -> Vec<Change> {
 			self.collector.flush();
-			let mut changes = std::mem::take(&mut *self.log.changes.lock().unwrap());
+			let mut changes = mem::take(&mut *self.log.changes.lock().unwrap());
 			changes.sort();
 			changes
 		}
@@ -1047,7 +1047,7 @@ mod tests {
 	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 	fn thread_faults() -> i64 {
 		// SAFETY: all-zero bytes are a valid `rusage`.
-		let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+		let mut usage: libc::rusage = unsafe { mem::zeroed() };
 		// SAFETY: `usage` is a writable `rusage`.
 		assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) }, 0);
 		usage.ru_minflt
@@ -1066,8 +1066,8 @@ mod tests {
 		// Under cargo test the other tests of this process fork too, and their
 		// forks turn these pages copy-on-write as well: measure in a process
 		// that runs this test alone.
-		if std::env::var_os(ALONE).is_none() {
-			let output = Command::new(std::env::current_exe().expect("test binary"))
+		if env::var_os(ALONE).is_none() {
+			let output = Command::new(env::current_exe().expect("test binary"))
 				.args([
 					"--exact",
 					"sys::spawn::unix::seccomp::tests::a_tracked_spawn_leaves_the_hosts_pages_alone",
@@ -1099,7 +1099,7 @@ mod tests {
 		touch(&mut held, 2);
 		let faults = thread_faults() - before;
 		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
-		std::hint::black_box(&held);
+		black_box(&held);
 		eprintln!("{faults} faults writing {PAGES} pages after a tracked spawn");
 		assert!(faults < 1_024, "{faults} faults writing {PAGES} pages after the spawn");
 	}
@@ -1153,11 +1153,11 @@ mod tests {
 			// The exec closes the pipe the spawn waits on just before it
 			// renames the process.
 			until("the program's name", || {
-				std::fs::read_to_string(proc_dir.join("comm")).is_ok_and(|comm| comm == "sleep\n")
+				fs::read_to_string(proc_dir.join("comm")).is_ok_and(|comm| comm == "sleep\n")
 			});
 			assert_eq!(
-				std::fs::canonicalize(proc_dir.join("exe")).unwrap(),
-				std::fs::canonicalize("/bin/sleep").unwrap(),
+				fs::canonicalize(proc_dir.join("exe")).unwrap(),
+				fs::canonicalize("/bin/sleep").unwrap(),
 				"{via:?}"
 			);
 			assert_eq!(pgid(pid), i32::try_from(pid).unwrap(), "{via:?}: leads its group");
@@ -1183,11 +1183,11 @@ mod tests {
 			.status()
 			.unwrap();
 		assert!(copied.success(), "copying /bin/sh: {copied}");
-		std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o4755)).unwrap();
+		fs::set_permissions(&shell, fs::Permissions::from_mode(0o4755)).unwrap();
 		let status = tracked.run(Via::Spawner, shell.to_str().unwrap(), &["-c", "echo x > a.txt"]);
 		assert_eq!(status, ExitStatus::Exited(0));
 		assert_eq!(tracked.changes(), Vec::<Change>::new());
-		assert_eq!(std::fs::read_to_string(tracked.log.root.join("a.txt")).unwrap(), "x\n");
+		assert_eq!(fs::read_to_string(tracked.log.root.join("a.txt")).unwrap(), "x\n");
 	}
 	/// The program holds its own fds and no other: the helper's ends of the
 	/// tracking socket and of its exec pipe never reach it.
@@ -1201,13 +1201,13 @@ mod tests {
 			let Some(tracked) = Tracked::new(&[]) else {
 				return;
 			};
-			let five = std::fs::File::create(tracked.log.root.join("five.txt")).unwrap();
+			let five = fs::File::create(tracked.log.root.join("five.txt")).unwrap();
 			let extra = vec![(5, StdioSpec::File(Box::new(StdFile::new(five))))];
 			let mut p = tracked
 				.spawn_with(via, "/bin/sh", &["-c", SCRIPT], extra)
 				.unwrap();
 			assert_eq!(wait(&mut p), ExitStatus::Exited(0), "{via:?}");
-			let read = |name: &str| std::fs::read_to_string(tracked.log.root.join(name)).unwrap();
+			let read = |name: &str| fs::read_to_string(tracked.log.root.join(name)).unwrap();
 			assert_eq!(read("five.txt"), "five\n", "{via:?}");
 			assert_eq!(read("open.txt"), "open:\n", "{via:?}");
 			assert_eq!(tracked.changes(), [change("open.txt", None, Some("open:\n"))], "{via:?}");

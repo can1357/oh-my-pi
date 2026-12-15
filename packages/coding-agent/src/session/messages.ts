@@ -72,7 +72,7 @@ import type {
 	UserMessage,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
-import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
@@ -1607,7 +1607,10 @@ function convertOneCached(
 		return cached.fragment;
 	}
 	const fragment = convertOne(m, interruptedNext, obfuscator);
-	for (const message of fragment) copyPerCallContextMessage(message, m);
+	for (const message of fragment) {
+		copyPerCallContextMessage(message, m);
+		copySideRequestStart(message, m);
+	}
 	convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
 }

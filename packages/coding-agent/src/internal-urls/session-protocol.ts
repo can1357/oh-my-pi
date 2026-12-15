@@ -5,9 +5,10 @@
  *
  * URL forms:
  * - `session://` — recent sessions for the caller's cwd (id, title, updated, turns).
- * - `session://<id>` — transcript of that session (accepts full id or unique prefix).
- *   Supports `?detail=brief|normal|full|user:full,call:brief`, `?budget=<chars>`,
- *   and `?turns=-5|1,3`.
+ * - `session://<id>` — whole transcript of that session, compacted turns included
+ *   (accepts full id or unique prefix). Supports
+ *   `?detail=brief|normal|full|user:full,call:brief|brief,user:full`, `?budget=<chars>`,
+ *   and `?turns=-5|1,3` (one turn or an inclusive range).
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -19,15 +20,17 @@ import {
 	sessionDisplayName,
 	type SessionInfo,
 } from "../session/session-listing";
-import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import { sessionDirForCwd } from "../session/session-paths";
 import { FileSessionStorage } from "../session/session-storage";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
 	TRANSCRIPT_LEVELS,
+	type TranscriptDetail,
 	type TranscriptDetailRequest,
 	type TranscriptDetails,
+	type TranscriptKind,
 	type TranscriptViewOptions,
 	withoutThinkingDetail,
 } from "../session/transcript-view";
@@ -50,20 +53,38 @@ const COMPLETE_DETAIL: TranscriptDetails = {
 const MIN_BUDGET = 500;
 const LIST_CAP = 30;
 
+/** One level for every kind, `kind:level` pairs, or a level the pairs override (`brief,user:full`). */
 function parseDetail(text: string): TranscriptDetailRequest {
 	const all = TRANSCRIPT_LEVELS.find(level => level === text);
 	if (all) return all;
-	const request: Partial<TranscriptDetails> = {};
-	for (const pair of text.split(",")) {
-		const [name, value] = pair.split(":");
+	let global: TranscriptDetail | "auto" | undefined;
+	const pinned: Partial<Record<TranscriptKind, TranscriptDetail | "auto">> = {};
+	for (const part of text.split(",")) {
+		const [name, value] = part.split(":");
+		if (value === undefined) {
+			const level = TRANSCRIPT_LEVELS.find(candidate => candidate === name);
+			if (!level || global) throw detailError(text);
+			global = level;
+			continue;
+		}
 		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
 		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
-		if (!kind || !level) {
-			throw new Error(`Invalid session:// detail "${text}". Use brief|normal|full or kind:level pairs.`);
-		}
-		if (level !== "auto") request[kind] = level;
+		if (!kind || !level) throw detailError(text);
+		pinned[kind] = level;
+	}
+	const request: Partial<TranscriptDetails> = {};
+	for (const kind of TRANSCRIPT_KINDS) {
+		// A global level does not opt into thinking; only a `thinking:` pair does.
+		const level = pinned[kind] ?? (kind === "thinking" ? undefined : global);
+		if (level && level !== "auto") request[kind] = level;
 	}
 	return request;
+}
+
+function detailError(text: string): Error {
+	return new Error(
+		`Invalid session:// detail "${text}". Use one level (${TRANSCRIPT_LEVELS.join("|")}), kind:level pairs with kinds ${TRANSCRIPT_KINDS.join("|")}, or both, like brief,user:full.`,
+	);
 }
 
 function parseBudget(text: string): number {
@@ -173,7 +194,7 @@ export class SessionProtocolHandler implements ProtocolHandler {
 			throw new Error(`Session not found: ${targetId}. List recent project sessions with session://`);
 		}
 
-		const messages = await loadSessionMessagesReadOnly(found.path);
+		const messages = await loadSessionTranscriptReadOnly(found.path);
 		const title = sessionDisplayName(found);
 		const options = sessionViewOptions(url, `# ${title} (${found.id})`);
 		const reader = context?.session?.getActiveModel?.();

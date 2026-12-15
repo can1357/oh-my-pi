@@ -252,6 +252,21 @@ async function requireDirectory(resolved: string, runtime: SlashCommandRuntime):
 	return false;
 }
 
+/**
+ * A path as pasted from a shell or Finder's "Copy as Pathname": one pair of
+ * enclosing quotes goes, and outside Windows (where `\` separates) every
+ * backslash escape (`Mobile\ Documents`, `iCloud\~md\~obsidian`) is the
+ * character it escapes.
+ */
+export function shellPathArg(arg: string): string {
+	const trimmed = arg.trim();
+	const quote = trimmed[0];
+	if ((quote === '"' || quote === "'") && trimmed.length > 1 && trimmed.endsWith(quote)) {
+		return trimmed.slice(1, -1);
+	}
+	return process.platform === "win32" ? trimmed : trimmed.replace(/\\(.)/g, "$1");
+}
+
 /** `/add-dir` and `/remove-dir`: change the session's additional workspace directories and refresh the prompt. */
 function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["handle"] {
 	const add = verb === "add";
@@ -264,7 +279,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 				runtime,
 			);
 		}
-		const resolved = resolveToCwd(command.args, runtime.cwd);
+		const resolved = resolveToCwd(shellPathArg(command.args), runtime.cwd);
 		if (add) {
 			const missing = await requireDirectory(resolved, runtime);
 			if (missing) return missing;
@@ -283,7 +298,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 			await runtime.output(add ? `Already in the workspace: ${resolved}` : `Not a workspace directory: ${resolved}`);
 			return;
 		}
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await runtime.output(formatWorkspaceDirectories(runtime, `${add ? "Added" : "Removed"} ${changed}.`));
 	};
 }
@@ -403,7 +418,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		case "clear":
 		case "reset":
 			await backend.clear(agentDir, cwd, session);
-			await session.refreshBaseSystemPrompt();
+			await session.forceHeadFold();
 			await runtime.output("Memory cleared.");
 			return;
 		case "enqueue":
@@ -554,6 +569,21 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		},
 		handle: handleCompact,
 		handleTui: handleCompactTui,
+	},
+	{
+		name: "refresh",
+		icon: "restart",
+		description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once",
+		acpDescription: "Apply held context changes now",
+		handle: async (_command, runtime) => {
+			if (!(await runtime.session.foldHead())) {
+				await runtime.output("Nothing to apply; the model already has the current context.");
+				return;
+			}
+			await runtime.output(
+				"Applied the held context changes. The next request rewrites the cached prompt (one cache break).",
+			);
+		},
 	},
 	{
 		name: "shake",

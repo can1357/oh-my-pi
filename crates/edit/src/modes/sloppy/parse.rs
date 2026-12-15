@@ -45,10 +45,25 @@ fn header(line: &str) -> Option<Header<'_>> {
 	.then_some(Header::CodexEnd)
 }
 
+/// A column-zero `@@:` row that names no header (`@@:mv`, `@@:replace`, a
+/// bare `@@:`): a malformed directive, never file text unless escaped.
+fn stray_directive(line: &str) -> bool {
+	header(line).is_none()
+		&& line.strip_prefix("@@:").is_some_and(|rest| {
+			rest.trim().is_empty()
+				|| rest.starts_with(|character: char| character.is_ascii_alphabetic())
+		})
+}
+
+/// A row a body must escape to hold it as text.
+fn control_row(line: &str) -> bool {
+	header(line).is_some() || stray_directive(line)
+}
+
 /// One backslash quotes a control row, leaving all other backslashes literal.
 fn decoded_row(row: &str) -> &str {
 	if let Some(rest) = row.strip_prefix('\\')
-		&& header(rest.trim_start_matches('\\')).is_some()
+		&& control_row(rest.trim_start_matches('\\'))
 	{
 		rest
 	} else {
@@ -58,7 +73,7 @@ fn decoded_row(row: &str) -> &str {
 
 fn emit_rows(out: &mut String, text: &str) {
 	for row in text.split('\n') {
-		if header(row.trim_start_matches('\\')).is_some() {
+		if control_row(row.trim_start_matches('\\')) {
 			out.push('\\');
 		}
 		out.push_str(row);
@@ -246,6 +261,14 @@ fn operations<'a>(
 			return Err(problem(&format!("Unexpected row {line:?}. {OPERATIONS}")));
 		}
 		let anchor = rows.take(|row| matches!(header(row), None | Some(Header::CodexEnd)));
+		// A streaming payload's unfinished last row may still grow into a
+		// header.
+		let open_tail = |body: &str, rows: Cursor<'_>| {
+			pass == Pass::Streaming && rows.0.is_empty() && !body.ends_with('\n')
+		};
+		if let Some(row) = stray_row(anchor, open_tail(anchor, *rows)) {
+			return Err(problem(&stray_message(row)));
+		}
 		let Some(action @ (Header::Replace { .. } | Header::Insert(_))) =
 			rows.peek().and_then(header)
 		else {
@@ -262,6 +285,9 @@ fn operations<'a>(
 		if added.is_empty() && rows.0.is_empty() && pass == Pass::Streaming {
 			break;
 		}
+		if let Some(row) = stray_row(added, open_tail(added, *rows)) {
+			return Err(problem(&stray_message(row)));
+		}
 		match action {
 			Header::Replace { all } => visit(Body::Replace { anchor, added, all }),
 			Header::Insert(at) if !added.is_empty() => visit(Body::Insert { anchor, added, at }),
@@ -273,6 +299,25 @@ fn operations<'a>(
 		complete = *rows;
 	}
 	Ok(start.to(complete))
+}
+
+/// The first malformed directive row of `body`; with `open_tail`, its last
+/// row is still arriving and may yet become a header.
+fn stray_row(body: &str, open_tail: bool) -> Option<&str> {
+	let mut rows = body.lines().peekable();
+	while let Some(row) = rows.next() {
+		if stray_directive(row) && !(open_tail && rows.peek().is_none()) {
+			return Some(row);
+		}
+	}
+	None
+}
+
+fn stray_message(row: &str) -> String {
+	format!(
+		"Unknown header row {row:?}. Headers are @@:open, @@:find, @@:rep, @@:repn, @@:before and \
+		 @@:after; to keep the row as file text, prefix it with \\."
+	)
 }
 
 fn preamble(input: &str) -> Cursor<'_> {
@@ -535,6 +580,24 @@ mod tests {
 			let retry = operation_payload(&ops[0], "a", ops[0].all, None);
 			assert_eq!(parse_operations(&retry, "a").unwrap(), ops);
 		}
+	}
+
+	#[test]
+	fn unknown_header_rows_fail_unless_still_streaming_in() {
+		let payload = "@@:open a\n@@:find\nx\n@@:rep\ny\n@@:mv";
+		assert!(all_sections(payload, true).is_ok());
+		assert!(all_sections(payload, false).is_err());
+		assert!(all_sections(&format!("{payload}\n"), true).is_err());
+		assert!(all_sections("@@:open a\n@@:find\nx\n@@:\n@@:rep\ny\n", false).is_err());
+	}
+
+	#[test]
+	fn retry_escapes_literal_unknown_header_rows() {
+		let ops =
+			parse_operations("@@:open a\n@@:find\nx\n@@:rep\n\\@@:mv b\n\\\\@@:\n", "a").unwrap();
+		assert_eq!(ops[0].rewrite, OperationRewrite::Explicit { text: "@@:mv b\n\\@@:".to_owned() });
+		let retry = operation_payload(&ops[0], "a", false, None);
+		assert_eq!(parse_operations(&retry, "a").unwrap(), ops);
 	}
 
 	#[test]

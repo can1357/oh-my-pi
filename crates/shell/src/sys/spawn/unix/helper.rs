@@ -6,6 +6,8 @@
 //!
 //! [`global_asm!`]: std::arch::global_asm
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::slice;
 use std::{
 	ffi::CStr,
 	fs::File,
@@ -41,7 +43,7 @@ pub(super) const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
 pub(super) unsafe fn code(start: *const u8, end: *const u8) -> &'static [u8] {
 	// SAFETY: the caller's contract: both symbols delimit bytes assembled
 	// into one read-only data section and never written.
-	unsafe { std::slice::from_raw_parts(start, end.addr() - start.addr()) }
+	unsafe { slice::from_raw_parts(start, end.addr() - start.addr()) }
 }
 
 /// A static ELF64 executable of `code` for `machine` followed by `data`
