@@ -4,7 +4,7 @@
 
 ### Changed
 
-- RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out
+- RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95))
 
 ## [19.7.0] - 2026-12-15
 
