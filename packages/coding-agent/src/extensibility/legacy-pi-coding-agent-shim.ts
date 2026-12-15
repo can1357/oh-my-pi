@@ -579,14 +579,16 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			// carry `ui`/`hasUI` whose `custom()` resolves `undefined` without
 			// spawning, which would select the overlay and never run the command.
 			// The interactive TUI is the only host that marks its UI with both
-			// `supportsEditor` and `timeoutStartsOnPresentation`, so gate the
-			// forwarded `pty` on those and let other hosts fall back visibly.
+			// `supportsEditor` and `timeoutStartsOnPresentation`, so clear
+			// `ui`/`hasUI` for other hosts but still forward the caller's `pty`:
+			// bash then falls back and emits `[pty unavailable; ran without]`,
+			// which stripping `pty` would suppress.
 			const bridged = ctx ? createCustomToolContext(ctx) : undefined;
 			const canHostPty = bridged?.ui?.supportsEditor === true && bridged.ui.timeoutStartsOnPresentation === true;
 			const agentContext = bridged && canHostPty ? bridged : { ...bridged, ui: undefined, hasUI: false };
 			return runner.execute(
 				toolCallId,
-				{ command: spawn?.command ?? command, timeout, pty: canHostPty ? pty : undefined },
+				{ command: spawn?.command ?? command, timeout, pty },
 				signal,
 				onUpdate,
 				agentContext,
