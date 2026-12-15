@@ -4311,9 +4311,19 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const userPrompted = records.some(record =>
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
+		// `task.pendingJobs: handoff`, as in a driven run: once the turn has its result for the wake job's
+		// owner and the run waits only on outside work, its bash jobs pass to the owner and the run ends.
+		const handedOffJobs: HandedOffJob[] = [];
+		const unsubscribePause = session.subscribe(event => {
+			if (event.type !== "agent_pause" || !event.awaiting || !wakeJob) return;
+			if (usesYield(options.outputSchema) && !turnMonitor.yieldCalled()) return;
+			if (pendingJobsPolicy(session.settings, wakeJob.ownerId, false)?.mode !== "handoff") return;
+			handedOffJobs.push(...session.handOffBashJobs(wakeJob.ownerId));
+		});
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
+			unsubscribePause();
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4372,6 +4382,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						aborted,
 						abortReason,
 						durationMs: Date.now() - turnStartTime,
+						...(handedOffJobs.length > 0 ? { handedOffJobs } : {}),
 					},
 					index,
 					id,
@@ -4428,7 +4439,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
 				let notifiedOwnerId = wakeJob?.ownerId;
-				if (wakeJob && (yielded || messageResult) && result) {
+				// Only the `<task-result>` envelope names the jobs the owner now holds.
+				if (wakeJob && (yielded || messageResult || handedOffJobs.length > 0) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
