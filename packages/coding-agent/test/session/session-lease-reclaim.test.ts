@@ -1,6 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import * as fsSync from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
@@ -35,7 +34,7 @@ async function restartWithForeignJournal(daemon: IsolatedDaemon, file: string, i
 	const foreign = SessionManager.create(root, root, new FileSessionStorage());
 	const replacement = await openJournal(foreign, "theirs").finally(() => foreign.close());
 	expect(replacement.id).not.toBe(id);
-	const peer = await daemon.restart(() => fs.rename(replacement.file, file));
+	const peer = await daemon.restart(() => fs.promises.rename(replacement.file, file));
 	return { peer, replacement: replacement.original };
 }
 
@@ -45,7 +44,7 @@ async function prepareMove(manager: SessionManager, root: string) {
 	if (!artifacts) throw new Error("Missing source artifacts directory");
 	await Bun.write(path.join(artifacts, "1.bash.log"), "tool output");
 	const target = path.join(root, "target");
-	await fs.mkdir(target);
+	await fs.promises.mkdir(target);
 	return { ...source, artifacts, target };
 }
 
@@ -134,7 +133,7 @@ class PeerClaimStorage extends FileSessionStorage {
 			);
 			const deadline = Date.now() + 10_000;
 			const stamp = new Int32Array(new SharedArrayBuffer(4));
-			while (!fsSync.existsSync(this.readyPath)) {
+			while (!fs.existsSync(this.readyPath)) {
 				if (Date.now() > deadline) throw new Error("Peer claim child did not become ready");
 				Atomics.wait(stamp, 0, 0, 5);
 			}
@@ -204,7 +203,7 @@ class PeerGuardStorage extends FileSessionStorage {
 				);
 				const deadline = Date.now() + 20_000;
 				const stamp = new Int32Array(new SharedArrayBuffer(4));
-				while (!fsSync.existsSync(this.readyPath)) {
+				while (!fs.existsSync(this.readyPath)) {
 					if (Date.now() > deadline) throw new Error("Peer orchestrator did not become ready");
 					Atomics.wait(stamp, 0, 0, 5);
 				}
@@ -293,7 +292,7 @@ describe("session leases after a daemon restart", () => {
 		async kind => {
 			await using daemon = await IsolatedDaemon.running();
 			using dir = TempDir.createSync("omp-lease-contended-");
-			const root = await fs.realpath(dir.path());
+			const root = await fs.promises.realpath(dir.path());
 			const manager = SessionManager.create(root, root, new FileSessionStorage());
 			try {
 				const { file, id, original } = await openJournal(manager);
@@ -318,7 +317,7 @@ describe("session leases after a daemon restart", () => {
 		async appender => {
 			await using daemon = await IsolatedDaemon.running();
 			using dir = TempDir.createSync("omp-lease-reopen-contended-");
-			const root = await fs.realpath(dir.path());
+			const root = await fs.promises.realpath(dir.path());
 			const first = SessionManager.create(root, root, new FileSessionStorage());
 			try {
 				const { file, id, original } = await openJournal(first);
@@ -349,7 +348,7 @@ describe("session leases after a daemon restart", () => {
 	it("releases the idle writer's provisional publish lease when a local reopen loses the session", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-rollback-");
-		const root = await fs.realpath(dir.path());
+		const root = await fs.promises.realpath(dir.path());
 		const first = SessionManager.create(root, root, new FileSessionStorage());
 		try {
 			const { file, id, original } = await openJournal(first);
@@ -373,20 +372,20 @@ describe("session leases after a daemon restart", () => {
 	it("refuses a move without mutation when a peer holds only the source publish lease", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-move-contended-");
-		const root = await fs.realpath(dir.path());
+		const root = await fs.promises.realpath(dir.path());
 		const manager = SessionManager.create(root, root, new FileSessionStorage());
 		try {
 			const { file, id, original, artifacts, target } = await prepareMove(manager, root);
-			const originalArtifacts = await fs.readdir(artifacts);
+			const originalArtifacts = await fs.promises.readdir(artifacts);
 			const peer = await daemon.restart();
 			await expectPeerCanClaim(peer, `publish:${file}`, async () => {
 				await expect(manager.moveTo(target, target)).rejects.toBeInstanceOf(SessionMoveRefusedError);
 				expect(manager.getCwd()).toBe(root);
 				expect(manager.getSessionFile()).toBe(file);
 				expect(await Bun.file(file).text()).toBe(original);
-				expect(await fs.readdir(artifacts)).toEqual(originalArtifacts);
+				expect(await fs.promises.readdir(artifacts)).toEqual(originalArtifacts);
 				expect(await Bun.file(path.join(artifacts, "1.bash.log")).text()).toBe("tool output");
-				expect(await fs.readdir(target)).toEqual([]);
+				expect(await fs.promises.readdir(target)).toEqual([]);
 
 				await expectLeaseLostOnAppend(manager, file, id, original);
 			});
@@ -398,7 +397,7 @@ describe("session leases after a daemon restart", () => {
 	it("moves the journal and artifacts after reclaiming an uncontested source", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-move-");
-		const root = await fs.realpath(dir.path());
+		const root = await fs.promises.realpath(dir.path());
 		const manager = SessionManager.create(root, root, new FileSessionStorage());
 		try {
 			const { file, id, artifacts, target } = await prepareMove(manager, root);
@@ -603,7 +602,7 @@ describe("session leases after a daemon restart", () => {
 			const peer = await daemon.restart(async () => {
 				const staging = dir.join("staging.jsonl");
 				await Bun.write(staging, "foreign\n");
-				await fs.rename(staging, file);
+				await fs.promises.rename(staging, file);
 			});
 			void peer;
 			const second = storage.openWriter(file, { managed: true });
@@ -671,7 +670,7 @@ describe("session leases after a daemon restart", () => {
 			const { file, id } = await openJournal(manager);
 			const peer = await daemon.restart();
 			const copy = dir.join("copy.jsonl");
-			await fs.copyFile(file, copy);
+			await fs.promises.copyFile(file, copy);
 			expect(storage.hasSessionClaim(id, copy)).toBe(false);
 			await expectPeerCanClaim(peer, `session:${id}`);
 			expect(storage.hasSessionClaim(id, file)).toBe(true);
@@ -721,7 +720,7 @@ describe("session leases after a daemon restart", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-deleted-journal-");
 		const sessionDir = path.join(dir.path(), "nested");
-		await fs.mkdir(sessionDir, { recursive: true });
+		await fs.promises.mkdir(sessionDir, { recursive: true });
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dir.path(), sessionDir, storage);
 		try {
@@ -731,7 +730,7 @@ describe("session leases after a daemon restart", () => {
 			// daemon lease is lost across a restart. Recovery must not
 			// resurrect the deleted directory.
 			await daemon.restart(async () => {
-				await fs.rm(sessionDir, { recursive: true, force: true });
+				await fs.promises.rm(sessionDir, { recursive: true, force: true });
 			});
 
 			manager.appendMessage({ role: "user", content: "after-the-delete", timestamp: 2 });
@@ -744,7 +743,7 @@ describe("session leases after a daemon restart", () => {
 			// Deletion semantics survive the lease loss: no headerless journal is
 			// recreated, and the failure surfaces instead of silent durability.
 			expect(
-				await fs.stat(sessionDir).then(
+				await fs.promises.stat(sessionDir).then(
 					() => true,
 					() => false,
 				),
@@ -759,12 +758,12 @@ describe("session leases after a daemon restart", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-deleted-continuation-");
 		const sessionDir = path.join(dir.path(), "nested");
-		await fs.mkdir(sessionDir, { recursive: true });
+		await fs.promises.mkdir(sessionDir, { recursive: true });
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dir.path(), sessionDir, storage);
 		try {
 			const { id } = await openJournal(manager);
-			await fs.rm(sessionDir, { recursive: true, force: true });
+			await fs.promises.rm(sessionDir, { recursive: true, force: true });
 			const peer = await daemon.restart();
 			expect(
 				await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
@@ -775,7 +774,7 @@ describe("session leases after a daemon restart", () => {
 			// The lease-lost continuation must not resurrect the deleted
 			// directory as a sibling journal.
 			expect(
-				await fs.stat(sessionDir).then(
+				await fs.promises.stat(sessionDir).then(
 					() => true,
 					() => false,
 				),
@@ -838,7 +837,7 @@ describe("session leases after a daemon restart", () => {
 			const original = await Bun.file(file).text();
 			const peerBody = original.replace("before", "befoxe");
 			if (peerBody.length !== original.length) throw new Error("Peer body size drift");
-			await fs.rm(file);
+			await fs.promises.rm(file);
 			storage.peerId = id;
 			storage.peerBody = peerBody;
 			storage.readyPath = path.join(dir.path(), "peer-ready");
