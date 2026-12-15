@@ -105,7 +105,14 @@ test("a goal's budget outlasts the branch as the native composer bar narrows", (
 			const facts = signal<StatusFacts>({
 				...corpusStatusFacts(),
 				git: { branch: "main", status: { staged: 1, unstaged: 2, untracked: 0 }, pr: null },
-				goal: { enabled: true, paused: false, status: "active", tokensUsed: 1200, tokenBudget: 5000, showBudget: true },
+				goal: {
+					enabled: true,
+					paused: false,
+					status: "active",
+					tokensUsed: 1200,
+					tokenBudget: 5000,
+					showBudget: true,
+				},
 			});
 			const { extras } = composerFacts({ settings: () => ({ preset: "default" }), facts });
 			if (!isUiNode(extras)) throw new Error("Expected the composer extras node");
