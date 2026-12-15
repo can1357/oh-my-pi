@@ -238,6 +238,8 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
+	compactionHistoryLimit?: number;
 	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
@@ -277,7 +279,10 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "compactionHistoryLimit"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -426,6 +431,74 @@ export function getReadableCompactionEntry(
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
+}
+
+/** A frame rescue immediately supersedes its snapcompact marker. Count only the visible one. */
+function replacedSnapcompact(entry: CompactionEntry, next: SessionEntry | undefined): boolean {
+	return (
+		next?.type === "compaction" &&
+		entry.method === "snapcompact" &&
+		next.method === "snapcompact" &&
+		next.parentId === entry.id &&
+		next.firstKeptEntryId === entry.firstKeptEntryId &&
+		next.tokensBefore === entry.tokensBefore
+	);
+}
+
+/** Find a safe start on the selected branch without building cards for the hidden prefix. */
+function transcriptWindowStart(
+	path: readonly SessionEntry[],
+	limit: number,
+	reset: number,
+	inFlight?: ReadonlySet<string>,
+): number {
+	if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+	const floor = reset + 1;
+	// Scanning backwards, a result (or a live call) can require a call before the nominal cut.
+	// Keep its position so unmatched results outside the visible window cannot pull in older turns.
+	const results = new Map<string, number>();
+	for (const id of inFlight ?? []) results.set(id, path.length);
+	let start = -1;
+	let nextIsRequest = false;
+	let needRequest = false;
+	for (let i = path.length - 1; i >= floor; i--) {
+		const entry = path[i];
+		const request = isRolloverRequestEntry(entry);
+		const initiates = request && !isRolloverInterjection(entry);
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "toolResult") results.set(message.toolCallId, i);
+			if (message.role === "assistant") {
+				for (const block of message.content) {
+					if (block.type !== "toolCall") continue;
+					const result = results.get(block.id);
+					results.delete(block.id);
+					if (start >= 0 && result !== undefined && result >= start) {
+						start = i;
+						needRequest = true;
+					}
+				}
+			}
+		}
+
+		if (start < 0) {
+			if (
+				request ||
+				(entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult"))
+			) {
+				nextIsRequest = initiates;
+			}
+			if (entry.type !== "compaction" || replacedSnapcompact(entry, path[i + 1]) || --limit > 0) continue;
+			start = i;
+			// A steer continues the previous turn. At the end of the journal keep the last exchange too.
+			needRequest = !nextIsRequest;
+		} else if (needRequest && initiates) {
+			start = i;
+			needRequest = false;
+		}
+		if (!needRequest && results.size === 0) return start;
+	}
+	return start < 0 || needRequest ? floor : start;
 }
 
 export function buildSessionContext(
@@ -699,21 +772,23 @@ export function buildBranchContext(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		const start = transcriptWindowStart(
+			path,
+			options.compactionHistoryLimit ?? 0,
+			resetBoundaryIdx,
+			options.inFlightToolCallIds,
+		);
+		// Hidden entries still determine whether the next assistant row reports a cache reset.
+		for (let i = 0; i < start; i++) {
+			const entry = path[i];
+			handleEntryResetTracking(entry);
+			if (entry.type === "message") trackMessageCacheState(entry.message);
+		}
+		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
-				const replacement = path[index + 1];
-				if (
-					replacement?.type === "compaction" &&
-					entry.method === "snapcompact" &&
-					replacement.method === "snapcompact" &&
-					replacement.parentId === entry.id &&
-					replacement.firstKeptEntryId === entry.firstKeptEntryId &&
-					replacement.tokensBefore === entry.tokensBefore
-				) {
-					continue;
-				}
+				if (replacedSnapcompact(entry, path[index + 1])) continue;
 				const active = entry.id === compaction?.id;
 				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
 				pushMessage(

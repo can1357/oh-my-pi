@@ -65,6 +65,7 @@ import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
+	cfgDisplayCompactionHistoryLimit,
 	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
 	usageItems,
@@ -229,6 +230,7 @@ interface ViewKey {
 	readonly streaming: boolean;
 	readonly runStartedAt: number | undefined;
 	readonly collapsed: boolean;
+	readonly compactionHistoryLimit: number;
 }
 
 function viewKey(session: AgentSession): ViewKey {
@@ -242,6 +244,7 @@ function viewKey(session: AgentSession): ViewKey {
 		streaming: session.isStreaming,
 		runStartedAt: session.runStartedAt,
 		collapsed: cfgDisplayCollapseCompacted.get(settings),
+		compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
 	};
 }
 
@@ -252,6 +255,7 @@ function canExtendView(a: ViewKey, b: ViewKey): boolean {
 		a.navigation === b.navigation &&
 		a.revision === b.revision &&
 		a.collapsed === b.collapsed &&
+		a.compactionHistoryLimit === b.compactionHistoryLimit &&
 		(a.entries < b.entries || (a.entries === b.entries && a.leaf === b.leaf))
 	);
 }
@@ -265,7 +269,8 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
 		a.navigation === b.navigation &&
 		a.streaming === b.streaming &&
 		a.runStartedAt === b.runStartedAt &&
-		a.collapsed === b.collapsed
+		a.collapsed === b.collapsed &&
+		a.compactionHistoryLimit === b.compactionHistoryLimit
 	);
 }
 
@@ -1140,6 +1145,7 @@ export class UiHelpers {
 	#transcriptContext(): SessionContext {
 		return this.ctx.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
 		});
 	}
 
@@ -1187,6 +1193,7 @@ export class UiHelpers {
 			prefix: new TranscriptReplayPrefix(
 				session.buildTranscriptSessionContext({
 					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+					compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
 					keepInFlightToolCalls: session.isStreaming,
 				}),
 			),
@@ -1354,6 +1361,7 @@ export class UiHelpers {
 		const buildContext = (): SessionContext =>
 			ctx.viewSession.buildTranscriptSessionContext({
 				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+				compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
 				keepInFlightToolCalls: ctx.viewSession.isStreaming,
 			});
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
@@ -1402,7 +1410,8 @@ export class UiHelpers {
 					parked &&
 					this.#parked === parked &&
 					parked.key.sessionId === ctx.session.sessionManager.getSessionId() &&
-					parked.key.collapsed === cfgDisplayCollapseCompacted.get(settings)
+					parked.key.collapsed === cfgDisplayCollapseCompacted.get(settings) &&
+					parked.key.compactionHistoryLimit === cfgDisplayCompactionHistoryLimit.get(settings)
 				) {
 					parked.cursor = undefined;
 					transcript.stageRepair();

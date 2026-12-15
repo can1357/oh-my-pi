@@ -624,6 +624,20 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 `buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` instead builds a display transcript. Full transcript mode preserves compactions inline; `collapseCompactedHistory` renders only the current compacted tail, and `keepDanglingToolCalls` preserves still-running tool calls during a mid-turn UI rebuild.
 
+For a shorter live transcript, set `display.collapseCompacted` to `false` and
+`display.compactionHistoryLimit` to a positive integer. With a limit of 3,
+the view starts at the third most recent compaction on the selected branch.
+The window extends back to the original request when a turn spans the cut.
+Follow-up steering messages stay with that request. A pending call or a late
+tool result can also bring its call and request into view. If the history ends
+at a compaction, the last exchange remains visible until a new turn starts.
+A limited view never crosses the last `/clear` boundary.
+A replacement of a snapcompact marker counts once.
+
+The default limit of 0 keeps full inline history. With `display.collapseCompacted`
+enabled the existing collapsed view takes precedence. The limit affects only
+live presentation. It leaves the session file, model context and full export intact.
+
 Algorithm:
 
 1. Determine leaf:

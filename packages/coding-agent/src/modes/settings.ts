@@ -1142,7 +1142,26 @@ export const cfgDisplayCollapseCompacted = register({
 		group: "Display",
 		label: "Collapse Compacted History",
 		description:
-			"Collapse pre-compaction history behind the summary divider on the live transcript; disable to keep the full transcript inline with dividers at each compaction point",
+			"Collapse earlier history behind the summary divider. Turn off to show inline history up to the Compaction History Limit.",
+	},
+});
+
+export const cfgDisplayCompactionHistoryLimit = register({
+	id: "display.compactionHistoryLimit",
+	type: "number",
+	default: 0,
+	validate: value => {
+		if (value == null) return;
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+			throw new Error("display.compactionHistoryLimit must be a non-negative integer");
+		}
+	},
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Compaction History Limit",
+		description:
+			"When Collapse Compacted History is off, show the live transcript from the last N compactions. 0 shows all. Model context and exports are unchanged.",
 	},
 });
 
