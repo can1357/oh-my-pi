@@ -475,7 +475,9 @@ describe("session leases after a daemon restart", () => {
 				expect(storage.hasSessionClaim(id, file)).toBe(false);
 				expect(storage.hasSessionClaim(id)).toBe(false);
 				expect(storage.sessionClaimRevalidated(id)).toBe(false);
+				expect(probeSessionLeases([id]).held).toContain(id);
 			});
+			expect(probeSessionLeases([id]).held).not.toContain(id);
 		} finally {
 			release();
 		}

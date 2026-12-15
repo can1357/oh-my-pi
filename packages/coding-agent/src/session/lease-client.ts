@@ -509,7 +509,7 @@ export interface SessionLeaseReport {
 
 function hasLocalReservation(id: string): boolean {
 	const lease = heldKeys.get(`session:${id}`);
-	return lease !== undefined && !bindingLost(lease);
+	return lease !== undefined && !lease.error && !bindingLost(lease);
 }
 
 /** One non-acquiring broker probe for the whole batch. Local reservations count even offline. */
