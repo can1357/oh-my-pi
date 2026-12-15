@@ -4043,7 +4043,14 @@ export class ModelRegistry {
 						// resolutions (401/ctx.error) delegate so cascade refresh/rotate
 						// stays reachable — and still decode, never raw envelope.
 						if (ctx.error === undefined) return decode(apiKey);
-						const next = await this.resolver(providerId)(ctx);
+						// Rotation matches previousKey against the raw stored key; the
+						// caller filled it with our decoded token, so hand the raw
+						// winning key back for matching (result is decoded below).
+						const retryCtx =
+							ctx.previousKey !== undefined && prepared.apiKey === ctx.previousKey
+								? { ...ctx, previousKey: apiKey }
+								: ctx;
+						const next = await this.resolver(providerId)(retryCtx);
 						return decode(typeof next === "string" ? next : next?.apiKey);
 					};
 		return {
