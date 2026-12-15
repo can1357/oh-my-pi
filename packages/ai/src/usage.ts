@@ -167,6 +167,8 @@ export interface UsageReport {
 	/**
 	 * Provider-specific attributes. `subscriptionPlan` names the account's paid
 	 * plan (e.g. "Max 20x"); read it with {@link usageSubscriptionPlan}.
+	 * {@link USAGE_SPEND_ONLY_KEY} marks a plan that includes no windowed usage;
+	 * read its quota with {@link usageSpendQuota}.
 	 */
 	metadata?: Record<string, unknown>;
 	raw?: unknown;
@@ -176,6 +178,25 @@ export interface UsageReport {
 export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | null | undefined): string | undefined {
 	const plan = report?.metadata?.subscriptionPlan;
 	return typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
+}
+
+/**
+ * {@link UsageReport.metadata} key set `true` when the account's plan includes
+ * no windowed usage (e.g. usage-billed Claude seats), so its dollar spend
+ * allowance is the quota rather than an overage wallet.
+ */
+export const USAGE_SPEND_ONLY_KEY = "spendOnly";
+
+/**
+ * The dollar spend row that is the account's quota: the plan includes no
+ * windowed usage ({@link USAGE_SPEND_ONLY_KEY}) and no shared window gates the
+ * account. Undefined elsewhere, where a spend row is an overage wallet behind
+ * the windows.
+ */
+export function usageSpendQuota(report: Pick<UsageReport, "metadata" | "limits">): UsageLimit | undefined {
+	if (report.metadata?.[USAGE_SPEND_ONLY_KEY] !== true) return undefined;
+	if (report.limits.some(limit => limit.scope.shared === true)) return undefined;
+	return report.limits.find(limit => limit.amount.unit === "usd");
 }
 
 /**

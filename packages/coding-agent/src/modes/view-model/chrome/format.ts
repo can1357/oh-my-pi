@@ -19,6 +19,16 @@ export function formatProviderName(provider: string): string {
 	);
 }
 
+export const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
+	maximumFractionDigits: 0,
+});
+
+/** `$1,234`, `$84.20`, `$0`: cents below $100. */
+export function formatCost(cost: number): string {
+	if (cost <= 0) return "$0";
+	return cost >= 100 ? `$${WHOLE_DOLLARS.format(cost)}` : `$${cost.toFixed(2)}`;
+}
+
 /** Format a millisecond duration as a coarse-grained human label. */
 export function formatCoarseDuration(ms: number): string {
 	const seconds = Math.max(0, Math.round(ms / 1000));

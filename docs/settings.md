@@ -1077,6 +1077,8 @@ The `path` segment abbreviates the home directory to `~`. On Windows, shared pat
 
 The `usage` segment (included in `full` and `nerd`, or add it to either segment list in `custom`) shows the active account's supported quota windows (`5h 2% (4h 47m)`), not the session's token counts. Use `token_in` and `token_out` for session tokens.
 
+An account whose plan includes no windowed usage, such as a usage-billed Claude Enterprise or Team seat, meters against its capped Extra Usage instead; the segment then shows that spend after the plan label (`Enterprise · $347/$400`), colored by the share used. Subscription accounts keep their windows, and their Extra Usage stays out of the segment.
+
 The segment stays hidden when there is nothing it can display. Local llama.cpp does not supply an account quota report, and GitHub Copilot's monthly billing figures are not shown in the status line. Use `/usage` to see the Copilot figures available for your account.
 
 When the account has saved resets, `usage` also shows a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. A usage-limit refusal with a retry-after can show how many stored accounts are blocked for the active model and when the first becomes available: `limited 1/2 (10h 42m)`.

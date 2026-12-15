@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The status line `usage` segment shows the capped Extra Usage spend of Claude accounts that have no usage windows, such as usage-billed Enterprise seats (`Enterprise · $347/$400`)
+
 ### Changed
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again

@@ -11,7 +11,7 @@ import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
-import { formatProviderName } from "../../../modes/view-model/chrome/format";
+import { formatProviderName, WHOLE_DOLLARS } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
@@ -402,9 +402,6 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	};
 }
 
-const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
-	maximumFractionDigits: 0,
-});
 export const COMPACT_COUNT = new Intl.NumberFormat("en-US", {
 	notation: "compact",
 	maximumFractionDigits: 1,
@@ -415,12 +412,6 @@ export function activityTotals(calendar: Calendar): string {
 	const cost =
 		calendar.totalCost >= 1 ? `$${WHOLE_DOLLARS.format(calendar.totalCost)}` : `$${calendar.totalCost.toFixed(2)}`;
 	return `${cost} · ${COMPACT_COUNT.format(calendar.totalRequests)} requests`;
-}
-
-/** `$1,234`, `$84.20`, `$0`: cents below $100. */
-export function formatCost(cost: number): string {
-	if (cost <= 0) return "$0";
-	return cost >= 100 ? `$${WHOLE_DOLLARS.format(cost)}` : `$${cost.toFixed(2)}`;
 }
 
 export function requestsText(requests: number): string {
