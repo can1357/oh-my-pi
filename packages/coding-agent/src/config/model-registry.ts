@@ -4039,8 +4039,10 @@ export class ModelRegistry {
 			prepared.apiKey === undefined
 				? undefined
 				: async (ctx: Parameters<ApiKeyResolver>[0]) => {
-						const first = await decode(apiKey);
-						if (first) return first;
+						// Initial resolution reuses the decoded winning key; auth-retry
+						// resolutions (401/ctx.error) delegate so cascade refresh/rotate
+						// stays reachable — and still decode, never raw envelope.
+						if (ctx.error === undefined) return decode(apiKey);
 						const next = await this.resolver(providerId)(ctx);
 						return decode(typeof next === "string" ? next : next?.apiKey);
 					};
