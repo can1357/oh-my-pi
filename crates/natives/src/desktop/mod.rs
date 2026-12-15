@@ -2429,11 +2429,10 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
-				if let Some((&first, rest)) = mapped.split_first() {
+				if let Some(&first) = mapped.first() {
 					self.cursor.lead(first, token);
-					self.cursor.follow(rest);
 				}
-				let _pressed = self.cursor.press();
+				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
 					path:      mapped,
 					button:    options.button,
@@ -2442,17 +2441,22 @@ impl Worker {
 				};
 				let mode = options.mode();
 				self.sending = true;
-				let backend = self.backend()?;
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
 				// the menu preflight's probes block is not taken as their front
 				// app. A press on text opens no menu; any other drag still meets
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
+					if let Some(end) = end {
+						self.cursor.track(end);
+					}
 					return Ok(Response::TextSelection(selection));
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
-				backend.pointer(target, event, &frame, mode, token)?;
+				self
+					.cursor
+					.around_pointer(token, || backend.pointer(target, event, &frame, mode, token))?;
 				Ok(Response::Dragged {
 					note:         control::take_drag_note(),
 					focus_return: control::take_focus_return(),
@@ -2630,7 +2634,7 @@ impl Worker {
 				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				self
 					.cursor
-					.around_element_click(token, || backend.element_click(&h, &click, token))
+					.around_pointer(token, || backend.element_click(&h, &click, token))
 					.map_err(|error| {
 						if error.message == backend::NO_CLICKABLE_BOUNDS {
 							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))

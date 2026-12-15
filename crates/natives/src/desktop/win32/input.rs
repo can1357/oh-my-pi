@@ -149,9 +149,12 @@ fn global_pointer(event: PointerEvent) -> CoreResult<()> {
 				foreground::move_pointer(start_x, start_y)?;
 				control::check()?;
 				let movement = global_button(button, true).and_then(|()| {
+					let held = crate::desktop::cursor::begin_drag((start_x, start_y));
 					path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(Duration::from_millis(16))?;
-						foreground::move_pointer(x, y)
+						foreground::move_pointer(x, y)?;
+						held.dragged((x, y));
+						Ok(())
 					})
 				});
 				let release = control::cleanup(|| global_button(button, false));
@@ -501,6 +504,7 @@ mod background {
 				with_keys(target, &keys, || {
 					post(target, WM_MOUSEMOVE, 0, start)?;
 					post(target, down, button_flag, start)?;
+					let held = crate::desktop::cursor::begin_drag((x, y));
 					let mut end = start;
 					let movement = (|| {
 						control::wait(CLICK_HOLD)?;
@@ -513,6 +517,7 @@ mod background {
 								control::check()?;
 								let next = client_point(target, x, y)?;
 								post(target, WM_MOUSEMOVE, button_flag, next)?;
+								held.dragged((x, y));
 								end = next;
 								control::sent_gap_wait(DRAG_STEP, index == last)
 							})
@@ -1503,9 +1508,12 @@ mod foreground {
 				let (down, up) = button_flags(button);
 				with_keys(Some(target), &keys, || {
 					send_to(target, &[start, mouse_event(down, 0)])?;
+					let held = crate::desktop::cursor::begin_drag((x, y));
 					let movement = path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(DRAG_STEP)?;
-						send_to(target, &[move_event(x, y)?])
+						send_to(target, &[move_event(x, y)?])?;
+						held.dragged((x, y));
+						Ok(())
 					});
 					// Releases must still reach the system input state when
 					// focus changed or the operation was cancelled during a drag.

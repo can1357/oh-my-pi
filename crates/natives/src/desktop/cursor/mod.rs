@@ -85,19 +85,18 @@ pub(in crate::desktop) fn capture_exclusions() -> Vec<u32> {
 }
 
 thread_local! {
-	/// The session cursor and request token while the worker runs an element
-	/// click whose point only the backend resolves ([`announce_element_click`]).
-	static ELEMENT: RefCell<Option<(AgentCursor, OperationToken)>> = const { RefCell::new(None) };
+	/// The backend resolves element clicks and knows which drag points it sent.
+	static POINTER: RefCell<Option<(AgentCursor, OperationToken)>> = const { RefCell::new(None) };
 }
 
 /// Shows an element click at its resolved global point: the cursor glides
 /// there (bounded like [`AgentCursor::lead`]) and pulses, before the backend
-/// posts the press. Does nothing outside [`AgentCursor::around_element_click`].
+/// posts the press. Does nothing outside [`AgentCursor::around_pointer`].
 pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
 	let PointerEvent::Click { x, y, count, .. } = *event else {
 		return;
 	};
-	ELEMENT.with_borrow_mut(|scope| {
+	POINTER.with_borrow_mut(|scope| {
 		if let Some((cursor, token)) = scope {
 			cursor.lead((x, y), token);
 			cursor.click(count);
@@ -105,12 +104,25 @@ pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
 	});
 }
 
-/// Puts the cursor back when an element click ends, however it ends.
+/// The press went out. Keep the cursor down through the backend's release.
+pub(in crate::desktop) fn begin_drag(at: Point) -> Pressed {
+	let held = POINTER.with_borrow_mut(|scope| {
+		Pressed(
+			scope
+				.as_mut()
+				.and_then(|(cursor, _)| cursor.sender(false).cloned()),
+		)
+	});
+	held.dragged(at);
+	held
+}
+
+/// Puts the cursor back when the pointer action ends, however it ends.
 struct Restore<'a>(&'a mut AgentCursor);
 
 impl Drop for Restore<'_> {
 	fn drop(&mut self) {
-		if let Some((cursor, _)) = ELEMENT.take() {
+		if let Some((cursor, _)) = POINTER.take() {
 			*self.0 = cursor;
 		}
 	}
@@ -131,7 +143,7 @@ type Opener = Arc<dyn Fn() -> CoreResult<Box<dyn Surface>> + Send + Sync>;
 
 enum Command {
 	Lead(Point, mpsc::SyncSender<Duration>),
-	Follow(Vec<Point>),
+	Drag(Point),
 	Track(Point),
 	Press(bool),
 	Click(u32),
@@ -180,7 +192,16 @@ impl Default for AgentCursor {
 
 /// Releases the button the cursor shows pressed when dropped, on every path
 /// out of the press it covers.
+#[derive(Default)]
 pub(super) struct Pressed(Option<mpsc::Sender<Command>>);
+
+impl Pressed {
+	pub(in crate::desktop) fn dragged(&self, at: Point) {
+		if let Some(tx) = &self.0 {
+			let _ = tx.send(Command::Drag(at));
+		}
+	}
+}
 
 impl Drop for Pressed {
 	fn drop(&mut self) {
@@ -290,28 +311,23 @@ impl AgentCursor {
 		self.send(false, Command::Press(down));
 	}
 
-	/// Walk the rest of a drag path while the backend delivers it.
-	pub(super) fn follow(&mut self, path: &[Point]) {
-		if !path.is_empty() {
-			self.send(true, Command::Follow(path.to_vec()));
-		}
-	}
-
 	/// Follow a real-time gesture point without delaying it.
 	pub(super) fn track(&mut self, to: Point) {
 		self.send(true, Command::Track(to));
 	}
 
-	/// Run `click`, an element click the backend locates itself, so the point
-	/// it resolves is announced ([`announce_element_click`]) before delivery.
-	pub(super) fn around_element_click<T>(
+	/// Let the backend report points as it resolves or submits them.
+	pub(super) fn around_pointer<T>(
 		&mut self,
 		token: &OperationToken,
-		click: impl FnOnce() -> T,
+		send: impl FnOnce() -> T,
 	) -> T {
-		ELEMENT.set(Some((std::mem::take(self), token.clone())));
+		if !self.enabled {
+			return send();
+		}
+		POINTER.set(Some((std::mem::take(self), token.clone())));
 		let _restore = Restore(self);
-		click()
+		send()
 	}
 
 	/// Take the cursor off screen before a capture that would otherwise see
@@ -377,7 +393,7 @@ fn run(
 				Command::Lead(to, reply) => {
 					let _ = reply.try_send(motion.lead(to, MAX_LEAD, now));
 				},
-				Command::Follow(path) => motion.follow(&path, now),
+				Command::Drag(at) => motion.drag(at, now),
 				Command::Track(to) => motion.track(to, now),
 				Command::Press(down) => motion.press(down, now),
 				Command::Click(count) => motion.click(count, now),
