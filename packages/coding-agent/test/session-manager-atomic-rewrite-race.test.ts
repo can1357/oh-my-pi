@@ -834,16 +834,21 @@ describe("SessionManager atomic entry batches", () => {
 		const initialFailure = await manager
 			.appendEntriesAtomically(() => manager.appendCustomEntry("unsaved"))
 			.catch(error => error);
-		expect(initialFailure).toBeInstanceOf(SessionPersistenceIndeterminateError);
-		const initialMessage = (initialFailure as Error).message;
+		if (!(initialFailure instanceof SessionPersistenceIndeterminateError)) throw initialFailure;
+		const initialMessage = initialFailure.message;
+		expect(initialFailure.operationError.message).toBe("batch write failed");
+		expect(initialFailure.recoveryErrors.map(error => error.message)).toContain("authoritative repair failed");
 
 		for (let attempt = 0; attempt < 3; attempt++) {
-			storage.behaviors.push({ commit: false, error: new Error("authoritative repair failed again") });
+			const repairError = new Error(`authoritative repair failed again ${attempt}`);
+			storage.behaviors.push({ commit: false, error: repairError });
 			const retryFailure = await manager
 				.appendEntriesAtomically(() => manager.appendCustomEntry("retry"))
 				.catch(error => error);
-			expect(retryFailure).toBeInstanceOf(SessionPersistenceIndeterminateError);
-			expect((retryFailure as Error).message).toBe(initialMessage);
+			if (!(retryFailure instanceof SessionPersistenceIndeterminateError)) throw retryFailure;
+			expect(retryFailure.message).toBe(initialMessage);
+			expect(retryFailure.operationError.message).toBe("batch write failed");
+			expect(retryFailure.recoveryErrors).toContain(repairError);
 		}
 
 		await manager.close().catch(() => undefined);
