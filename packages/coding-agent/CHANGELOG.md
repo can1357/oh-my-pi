@@ -35,6 +35,7 @@
 
 ### Changed
 
+- Spoken turns' text is left-aligned inside its right-aligned bubble, so wrapped lines of a multi-line utterance line up at one margin
 - In `/live`, your spoken turns appear in right-aligned italic bubbles, the voice's replies align left, and delegated requests appear as muted lines
 - The `/live` voice speaks in a warmer, more natural style and asks the agent's questions one at a time
 - In Tern, `/live` has icon-only buttons for the microphone and speaker pickers; hover to see the current device and keyboard shortcut

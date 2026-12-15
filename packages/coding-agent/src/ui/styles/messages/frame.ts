@@ -14,7 +14,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { align, replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
 import { fillRow, propsOf, termOf } from "./fill";
@@ -109,9 +109,5 @@ defineRolePainter("row", "omp.user.spoken", (node, cx): Block => {
 	const width = content + 2 * inset;
 	const lead = spaces(available - width + margin);
 	const side = spaces(inset);
-	return {
-		rows: rows.map(
-			row => `${lead}${fillRow(cx.theme, "userMessageBg", `${side}${align(row, content, "right")}${side}`, width)}`,
-		),
-	};
+	return { rows: rows.map(row => `${lead}${fillRow(cx.theme, "userMessageBg", `${side}${row}`, width)}`) };
 });

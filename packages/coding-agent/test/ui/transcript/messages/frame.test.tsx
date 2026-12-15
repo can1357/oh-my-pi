@@ -15,11 +15,13 @@ import {
 } from "../../../../src/ui/transcript/messages/frame";
 import { region, screenSuite, single } from "./harness";
 
-test("wrapped user speech fills a right-aligned bubble in its own italic color", () => {
+test("wrapped user speech is left-aligned inside a right-aligned bubble", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));
 	const block = single(<SpokenTurnBlock text={"Hello\nA long utterance needs to wrap."} />);
 	const rows = paintNode(env, block, 22).rows;
-	expect(rows.map(row => stripEscapes(row).trim())).toEqual(["Hello", "A long utterance", "needs to wrap."]);
+	const text = rows.map(stripEscapes);
+	expect(text.map(row => row.trim())).toEqual(["Hello", "A long utterance", "needs to wrap."]);
+	expect(new Set(text.map(row => row.search(/\S/))).size).toBe(1);
 	expect(rows.map(visibleWidth)).toEqual([21, 21, 21]);
 	const theme = env.theme();
 	const [ink] = theme.style("customMessageLabel em", "Hello").split("Hello");
