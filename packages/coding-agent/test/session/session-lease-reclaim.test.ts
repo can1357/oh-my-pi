@@ -226,21 +226,18 @@ class PeerGuardStorage extends FileSessionStorage {
 	peerBody = "";
 	readyPath = "";
 	child: { kill(): void } | undefined;
-	guardCalls = 0;
-
 	override async writeTextAtomic(...args: Parameters<FileSessionStorage["writeTextAtomic"]>) {
 		const options = args[2];
 		if (!this.armed || !options?.commitGuard) return super.writeTextAtomic(...args);
-		const inner = options.commitGuard;
-		const wrapped = () => {
-			this.guardCalls++;
+		const inner = options.stageGuard ?? options.commitGuard;
+		const staged = () => {
 			const allowed = inner();
-			if (this.guardCalls === 2 && allowed) {
+			if (allowed && !this.child && fs.readdirSync(path.dirname(args[0])).some(name => name.endsWith(".tmp"))) {
 				this.child = launchPeer(this, args[0]);
 			}
 			return allowed;
 		};
-		return super.writeTextAtomic(args[0], args[1], { ...options, commitGuard: wrapped });
+		return super.writeTextAtomic(args[0], args[1], { ...options, stageGuard: staged });
 	}
 
 	daemonPid = 0;

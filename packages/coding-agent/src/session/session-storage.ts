@@ -209,6 +209,8 @@ export class SessionLockError extends Error {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	requireDirectory?: boolean;
+	/** Optional preflight before and after staging. Publication still requires commitGuard under the lock. */
+	stageGuard?: () => boolean;
 }
 
 export interface SessionStorage {
@@ -1023,7 +1025,8 @@ export class FileSessionStorage implements SessionStorage {
 		// discard it. A superseded rewrite skips staging for the same reason.
 		// The guard runs before the mkdir so a refused publish leaves a
 		// deleted directory deleted instead of recreating it empty.
-		if (options?.commitGuard && !options.commitGuard()) return;
+		const stageGuard = options?.stageGuard ?? options?.commitGuard;
+		if (stageGuard && !stageGuard()) return;
 		if (!options?.requireDirectory) await fs.promises.mkdir(dir, { recursive: true });
 		this.#assertExpectedFile(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
@@ -1038,7 +1041,7 @@ export class FileSessionStorage implements SessionStorage {
 		// publish a fresh body between the check and the rename, and this stale
 		// staged body would overwrite it. Sync rename closes that window.
 		try {
-			if (options?.commitGuard && !options.commitGuard()) {
+			if (stageGuard && !stageGuard()) {
 				this.#discardTemp(tempPath, target);
 				return;
 			}

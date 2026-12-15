@@ -2337,22 +2337,23 @@ export class SessionManager {
 		const target = reason ? this.#moveOffSessionFile(reason) : sessionFile;
 		const body = this.#serializeBody();
 		let refusal: SessionPersistenceNotice["reason"] | undefined;
+		const current = () => target === this.#sessionFile && (!commitGuard || commitGuard());
 		const guardedCommit = () => {
-			if (commitGuard && !commitGuard()) return false;
-			if (target !== this.#sessionFile) return false;
+			if (!current()) return false;
 			refusal ??= this.#publicationRefusal();
 			return !refusal;
 		};
 		const options = {
 			expectedSize: this.#expectedDiskSize,
 			requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
+			stageGuard: current,
 			commitGuard: guardedCommit,
 		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
-			if (target !== this.#sessionFile || (commitGuard && !commitGuard())) return;
+			if (!current()) return;
 			if (refusal) {
 				if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) {
 					throw new Error("Session ownership was lost during authoritative repair.");
@@ -2854,11 +2855,13 @@ export class SessionManager {
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
 				const body = this.#serializeBody();
 				let ownershipRefused = false;
+				const current = () => !this.#released && this.#diskEpoch === epoch;
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
+					stageGuard: current,
 					commitGuard: () => {
-						if (this.#released || this.#diskEpoch !== epoch) return false;
+						if (!current()) return false;
 						if (this.#publicationRefusal() || this.#relocationOwnershipLost()) {
 							ownershipRefused = true;
 							return false;
@@ -3259,22 +3262,25 @@ export class SessionManager {
 					// title changed while its body published.
 					let loss: SessionPersistenceNotice["reason"] | undefined;
 					let moveRefused = false;
+					const current = () => !this.#released && this.#diskEpoch === epoch && sessionFile === this.#sessionFile;
 					const canPublish = () => {
-						if (this.#released || this.#diskEpoch !== epoch) return false;
+						if (!current()) return false;
 						loss ??= this.#publicationRefusal();
 						moveRefused ||= this.#relocationOwnershipLost();
 						return !loss && !moveRefused;
 					};
 					let lineLanded = this.#landedRewriteHolds(sessionFile, entry);
-					if (!lineLanded && canPublish()) {
+					if (!lineLanded && current()) loss = this.#rewriteContinuationReason();
+					if (!lineLanded && !loss && current()) {
 						const writer = this.#appendWriter();
 						if (canPublish()) {
 							await writer.append(line);
-							lineLanded = sessionFile === this.#sessionFile && canPublish();
+							if (current()) loss = this.#rewriteContinuationReason();
+							lineLanded = !loss && current();
 							if (lineLanded) this.#recordDurableAppend(line);
 						}
 					}
-					if (lineLanded && canPublish()) {
+					if (lineLanded && current()) {
 						let titleRefused = false;
 						await this.#storage.updateSessionTitle(sessionFile, update, {
 							commitGuard: () => {
