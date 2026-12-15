@@ -1336,6 +1336,19 @@ export const cfgProvidersOpenaiLiveSteering = register({
 	},
 });
 
+export const cfgProvidersGeminiStreamToolArguments = register({
+	id: "providers.geminiStreamToolArguments",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Gemini Streamed Tool Arguments",
+		description:
+			"Stream Gemini 3+ tool-call arguments as they are generated (Vertex AI, Google AI Ultra). Long calls show progress instead of a silent stream, but fail as malformed far more often",
+	},
+});
+
 export const cfgProvidersMuseCodeStoreResponses = register({
 	id: "providers.muse-code.storeResponses",
 	type: "boolean",

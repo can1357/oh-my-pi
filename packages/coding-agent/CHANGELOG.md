@@ -4,6 +4,7 @@
 
 ### Added
 
+- `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
 - `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
 - `images.evictionStep` sets how much of the provider's image limit is dropped at once when a conversation goes over it (default 25%; `0` drops exactly the excess and breaks the cache on every new image)

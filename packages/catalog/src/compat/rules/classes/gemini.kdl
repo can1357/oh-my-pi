@@ -270,7 +270,9 @@ class "gemini" {
 			requires-skip-thought-signature-on-first-function-call #true
 			// Vertex holds a functionCall until the model finishes generating it, so a
 			// large call leaves the stream silent for minutes; streamed `partialArgs`
-			// keep it flowing. The Gemini API rejects the field.
+			// keep it flowing. The Gemini API rejects the field. This marks the field
+			// as accepted; requests carry it only when the caller opts in, since
+			// streamed calls with long arguments often fail as malformed.
 			// https://docs.cloud.google.com/gemini/platform/models/tools/function-calling#streaming-fc
 			stream-function-call-arguments #true
 		}
@@ -282,7 +284,8 @@ class "gemini" {
 		}
 	}
 	// The Interactions API buffers each function call the same way; on v1beta,
-	// Gemini 3+ streams it as `arguments_delta` chunks when asked (not on v1).
+	// Gemini 3+ streams it as `arguments_delta` chunks when asked (not on v1),
+	// again only on the caller's opt-in.
 	// https://ai.google.dev/gemini-api/docs/function-calling#stream-function-call-arguments
 	on-api "google-interactions" {
 		revision ">=3" {
@@ -341,4 +344,12 @@ class "gemini" {
 	family "hydrogen" {
 		snapcompact-frame-size 1568
 	}
+}
+
+// A call whose arguments never parsed (Interactions `malformed_tool_call`)
+// replays as `{__parseError, __rawJson}`, showing Gemini its own corrupt call as
+// a real one (observed: the next turn re-emitted the same broken call). Replay
+// leaves the call and its "not executed" result out.
+class "gemini" {
+	drop-unparsed-tool-calls #true
 }
