@@ -123,6 +123,64 @@ pub fn parse_key(value: &str) -> CoreResult<KeyName> {
 	Ok(key)
 }
 
+/// A physical key, not text. A named side or keypad key must never silently
+/// become its main-keyboard counterpart on a backend without that route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalKey {
+	Standard(KeyName),
+	Side(KeyName, bool), // true = right
+	Pad(PadKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PadKey {
+	Digit(u8),
+	Enter,
+	Add,
+	Subtract,
+	Multiply,
+	Divide,
+	Decimal,
+	Equal,
+}
+
+pub(crate) fn physical_key(value: &str) -> CoreResult<PhysicalKey> {
+	let name = value.trim().to_ascii_lowercase();
+	for (side, right) in [("left", false), ("right", true)] {
+		if let Some(base) = name.strip_prefix(side).or_else(|| name.strip_suffix(side)) {
+			let base = base.trim_matches(['-', '_', ' ']);
+			let modifier = match base {
+				"ctrl" | "control" => KeyName::Ctrl,
+				"shift" => KeyName::Shift,
+				"alt" | "option" => KeyName::Alt,
+				"cmd" | "command" | "meta" | "super" | "win" => KeyName::Meta,
+				_ => continue,
+			};
+			return Ok(PhysicalKey::Side(modifier, right));
+		}
+	}
+	if let Some(tail) = ["numpad", "keypad", "kp"]
+		.iter()
+		.find_map(|p| name.strip_prefix(p))
+	{
+		let pad = match tail.trim_start_matches(['_', ' ']) {
+			d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+				PadKey::Digit(d.as_bytes()[0] - b'0')
+			},
+			"enter" | "return" => PadKey::Enter,
+			"add" | "plus" | "+" => PadKey::Add,
+			"subtract" | "minus" | "-" => PadKey::Subtract,
+			"multiply" | "*" => PadKey::Multiply,
+			"divide" | "/" => PadKey::Divide,
+			"decimal" | "period" | "." => PadKey::Decimal,
+			"equal" | "=" => PadKey::Equal,
+			_ => return Err(DesktopError::invalid_key(format!("unknown keypad key `{value}`"))),
+		};
+		return Ok(PhysicalKey::Pad(pad));
+	}
+	parse_key(value).map(PhysicalKey::Standard)
+}
+
 pub fn parse_keys(keys: &[String]) -> CoreResult<Vec<KeyName>> {
 	let mut parsed = Vec::new();
 	for keypress in keys {
@@ -206,6 +264,15 @@ pub(crate) fn hold_keys<C, E>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn physical_names_preserve_keypad_and_modifier_side() {
+		assert_eq!(physical_key("ControlRight").unwrap(), PhysicalKey::Side(KeyName::Ctrl, true));
+		assert_eq!(physical_key("Left-Option").unwrap(), PhysicalKey::Side(KeyName::Alt, false));
+		assert_eq!(physical_key("KP_Enter").unwrap(), PhysicalKey::Pad(PadKey::Enter));
+		assert_ne!(physical_key("numpad2").unwrap(), physical_key("2").unwrap());
+		assert!(physical_key("keypad10").is_err());
+	}
 
 	#[test]
 	fn parses_full_alias_table() {

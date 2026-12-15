@@ -106,8 +106,9 @@ const POSITION: usize = 16;
 const SIZE: usize = 17;
 
 /// The [`NODE_ATTRIBUTES`] read only to tell an element apart in its window
-/// ([`read_identity`]) or to name an element by its placeholder or linked
-/// label. A batch that fails as a whole skips them, so a hung app costs no
+/// ([`read_identity`]), to name an element by its placeholder or linked
+/// label, or to show where it leads (`AXURL`). A batch that fails as a whole
+/// skips them, so a hung app costs no
 /// more lone reads, each with its own timeout, than the element's role,
 /// labels, state and children; the element then has no identity, and an
 /// element without a label of its own no name.
@@ -1509,6 +1510,7 @@ fn own_props(
 			.map(|value| value.as_bool())
 	};
 	let value = nonempty(read(VALUE).map(|value| stringify_value(&value)));
+	let url = nonempty(read(URL).map(|url| stringify_value(&url))).and_then(location);
 	let identity = read_identity(values, &native_role, [&title, &value, &description]);
 	let selected = selected(values, &native_role);
 	Ok((
@@ -1519,6 +1521,7 @@ fn own_props(
 			title,
 			value,
 			description,
+			url,
 			enabled: boolean(ENABLED).unwrap_or(true),
 			focused: boolean(FOCUSED).unwrap_or(false),
 			bounds: match read_bounds {
@@ -1538,6 +1541,15 @@ fn own_props(
 		},
 		has_own_label,
 	))
+}
+
+/// `AXURL` text as the place an element leads, or `None` for an inline
+/// `data:` payload: an image's bytes, not a location, and unboundedly long.
+fn location(url: String) -> Option<String> {
+	(!url
+		.get(..5)
+		.is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")))
+	.then_some(url)
 }
 
 /// An absent string is an answer; an error or a value of another type is
@@ -1580,14 +1592,16 @@ fn linked_label(
 /// cells, buttons, and the file icons of Finder's icon view count: Finder's
 /// icon list reports a section rather than the icons as its selected
 /// children.
-fn selected(values: &NodeValues, native_role: &str) -> bool {
-	matches!(native_role, "AXRow" | "AXCell" | "AXButton" | "AXImage")
-		&& values
-			.get(SELECTED)
-			.ok()
-			.flatten()
-			.and_then(|value| value.downcast::<CFBoolean>().ok())
-			.is_some_and(|value| value.as_bool())
+fn selected(values: &NodeValues, native_role: &str) -> Option<bool> {
+	if !matches!(native_role, "AXRow" | "AXCell" | "AXButton" | "AXImage") {
+		return None;
+	}
+	values
+		.get(SELECTED)
+		.ok()
+		.flatten()
+		.and_then(|value| value.downcast::<CFBoolean>().ok())
+		.map(|value| value.as_bool())
 }
 
 /// The name a window's own button, which has no title or description, takes
@@ -3405,6 +3419,10 @@ fn retained_element(pointer: *const AXUIElement) -> CoreResult<CFRetained<AXUIEl
 	Ok(unsafe { CFRetained::from_raw(pointer) })
 }
 
+pub(in crate::desktop) fn viewer_subrole(handle: &AxHandle) -> Option<String> {
+	copy_string(mac_handle(handle).ok()?, "AXSubrole")
+}
+
 // The test-only handle variants make this fallible under `cfg(test)`; keep one
 // call contract.
 #[cfg_attr(
@@ -4167,10 +4185,14 @@ mod tests {
 		};
 		let marked = walk(yes);
 		for role in ["AXRow", "AXCell", "AXButton", "AXImage"] {
-			assert!(selected(&marked, role), "{role}");
+			assert_eq!(selected(&marked, role), Some(true), "{role}");
 		}
-		assert!(!selected(&marked, "AXStaticText"));
-		assert!(!selected(&walk(null), "AXRow"));
+		assert_eq!(selected(&marked, "AXStaticText"), None);
+		assert_eq!(selected(&walk(null), "AXRow"), None);
+		assert_eq!(
+			selected(&walk(objc2_core_foundation::CFBoolean::new(false)), "AXRow"),
+			Some(false)
+		);
 	}
 
 	#[test]
@@ -4764,6 +4786,18 @@ mod tests {
 		let (first, second) = (url(), url());
 		assert_eq!(stringify_value(&first), "https://example.com/a");
 		assert_eq!(stringify_value(&first), stringify_value(&second));
+	}
+
+	#[test]
+	fn inline_data_is_not_shown_as_where_an_element_leads() {
+		use super::location;
+		assert_eq!(
+			location("https://example.com/a".into()).as_deref(),
+			Some("https://example.com/a")
+		);
+		assert_eq!(location("file:///tmp/a.pdf".into()).as_deref(), Some("file:///tmp/a.pdf"));
+		assert_eq!(location("DATA:image/png;base64,iVBOR".into()), None);
+		assert_eq!(location("data:".into()), None);
 	}
 
 	#[test]

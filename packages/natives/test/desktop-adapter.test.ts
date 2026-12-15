@@ -19,6 +19,38 @@ describe("desktop native ABI requirements", () => {
 		expect(() => new DesktopSession({ display: "active" })).toThrow(message);
 	});
 
+	it("keeps base desktop reads available but refuses a partial scoped-control upgrade", () => {
+		const base = abi(
+			"click",
+			"capture",
+			"captureRegion",
+			"cancel",
+			"retire",
+			"setRunDeadline",
+			"observe",
+			"listApplications",
+			"openApplication",
+			"menuItems",
+			"menuSelect",
+			"holdKeys",
+			"holdMouse",
+			"acquireControl",
+			"releaseControl",
+			"controlState",
+			"bringToCurrentSpace",
+			"axSelectText",
+			"holdDisplayUntilReleased",
+			"releaseDisplayAwake",
+			"escapeStops",
+		);
+		expect<unknown>(adaptDesktopSession(base)).toBe(base);
+		for (const upgradedMethod of ["captureScoped", "canvasBasis"]) {
+			const partial = { prototype: { ...base.prototype, [upgradedMethod]() {} } };
+			const Session = adaptDesktopSession(partial);
+			expect(() => new Session({})).toThrow(/missing featureCapabilities/);
+		}
+	});
+
 	it("rejects an addon built before the Escape stop count", () => {
 		// Every method present, so only the getter decides; without it the worker reads each run as stopped.
 		const prototype = (escapeStops: boolean) =>

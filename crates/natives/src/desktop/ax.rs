@@ -36,7 +36,7 @@ impl AxHandle {
 	/// Whether the handle carries an identity naming its element across reads.
 	/// Handles without one all compare equal, so they never enter the ref
 	/// index.
-	const fn identified(&self) -> bool {
+	pub(super) const fn identified(&self) -> bool {
 		match self {
 			#[cfg(target_os = "macos")]
 			Self::Mac(_) => true,
@@ -100,6 +100,10 @@ pub struct AxProps {
 	pub title:               Option<String>,
 	pub value:               Option<String>,
 	pub description:         Option<String>,
+	/// The location the element names: a link's destination, a web area's
+	/// page, a file row's path. Only Quartz reports it (`AXURL`); inline
+	/// `data:` payloads are content, not a location, and are not reported.
+	pub url:                 Option<String>,
 	pub enabled:             bool,
 	pub focused:             bool,
 	pub bounds:              Option<AxBounds>,
@@ -120,8 +124,9 @@ pub struct AxProps {
 	/// label's fingerprint. None uses the displayed fingerprint.
 	#[cfg(any(target_os = "macos", test))]
 	pub read_as_fingerprint: Option<u64>,
-	/// Whether a row, cell, button or file icon reports itself selected.
-	pub selected:            bool,
+	/// Item selection, when the provider and role report it. The ordinary
+	/// snapshot marks only a positive selection.
+	pub selected:            Option<bool>,
 	/// A name the platform derives when the element has neither title nor
 	/// description, such as a window's close button.
 	pub role_name:           Option<String>,
@@ -198,6 +203,7 @@ struct RowProof {
 	text:     Arc<str>,
 }
 
+#[derive(Clone)]
 struct Registered {
 	handle:      AxHandle,
 	target_key:  String,
@@ -233,7 +239,7 @@ impl Default for AxRegistry {
 	}
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowRefState {
 	generation: u64,
 	minimized:  bool,
@@ -505,8 +511,49 @@ impl AxRegistry {
 		}
 	}
 
+	/// A structural read stages refs separately from live action handles until
+	/// its reply is delivered. Only this window has to be copied, and a reused
+	/// window id must start with fresh refs even when the provider recycles
+	/// child handles.
+	pub(super) fn stage_window(&self, target: &str, reuse: bool) -> Self {
+		let mut staged = Self { next_ref: self.next_ref, ..Self::default() };
+		if reuse {
+			staged.entries.extend(
+				self
+					.entries
+					.iter()
+					.filter(|(_, entry)| entry.target_key == target)
+					.map(|(&id, entry)| (id, entry.clone())),
+			);
+			if let Some(refs) = self.refs.get(target) {
+				staged.refs.insert(target.to_string(), refs.clone());
+			}
+			if let Some(read) = self.generations.get(target) {
+				staged.generations.insert(target.to_string(), read.clone());
+			}
+		}
+		staged
+	}
+
+	pub(super) fn commit_window(&mut self, target: &str, staged: Self) {
+		self.entries.retain(|_, entry| entry.target_key != target);
+		self.refs.remove(target);
+		self.generations.remove(target);
+		// Make room before publishing the staged refs, so none just delivered
+		// can be evicted by this very operation.
+		self.trim_to(REF_CAP - staged.entries.len());
+		self.entries.extend(staged.entries);
+		self.refs.extend(staged.refs);
+		self.generations.extend(staged.generations);
+		self.next_ref = staged.next_ref;
+	}
+
 	fn enforce_cap(&mut self) {
-		while self.entries.len() > 5_000 {
+		self.trim_to(REF_CAP);
+	}
+
+	fn trim_to(&mut self, cap: usize) {
+		while self.entries.len() > cap {
 			let mut target_sizes: HashMap<&str, usize> = HashMap::new();
 			for entry in self.entries.values() {
 				*target_sizes.entry(&entry.target_key).or_default() += 1;
@@ -532,8 +579,10 @@ impl AxRegistry {
 	}
 }
 
+pub(super) const REF_CAP: usize = 5_000;
+
 /// The number in an `eN` ref.
-fn ref_id(reference: &str) -> Option<u64> {
+pub(super) fn ref_id(reference: &str) -> Option<u64> {
 	reference.strip_prefix('e')?.parse().ok()
 }
 
@@ -818,6 +867,24 @@ fn walk_raw(
 	in_web: bool,
 	state: &mut WalkState,
 ) -> CoreResult<Option<WalkNode>> {
+	walk_raw_with(backend, handle, depth, in_web, state, &mut |backend, h, bounds, limit| {
+		backend.walk_node(h, bounds, limit)
+	})
+}
+
+fn walk_raw_with(
+	backend: &mut dyn AxBackend,
+	handle: AxHandle,
+	depth: u32,
+	in_web: bool,
+	state: &mut WalkState,
+	read: &mut impl FnMut(
+		&mut dyn AxBackend,
+		&AxHandle,
+		WalkBounds,
+		u32,
+	) -> CoreResult<(AxProps, Vec<AxHandle>)>,
+) -> CoreResult<Option<WalkNode>> {
 	if depth > state.max_depth || state.visited >= state.max_nodes {
 		state.truncated = true;
 		return Ok(None);
@@ -832,7 +899,7 @@ fn walk_raw(
 	} else {
 		0
 	};
-	let (props, child_handles) = match backend.walk_node(&handle, state.bounds, max_children) {
+	let (props, child_handles) = match read(backend, &handle, state.bounds, max_children) {
 		Ok(node) => node,
 		// An app that stops answering would make every node left wait it out,
 		// and every read after a cancel fails the same way.
@@ -860,7 +927,7 @@ fn walk_raw(
 	};
 	let mut children = Vec::new();
 	for child in child_handles {
-		if let Some(child) = walk_raw(backend, child, depth + 1, in_web, state)? {
+		if let Some(child) = walk_raw_with(backend, child, depth + 1, in_web, state, read)? {
 			children.push(child);
 		}
 		if state.truncated && state.visited >= state.max_nodes {
@@ -1350,6 +1417,11 @@ fn write_line(
 		text.push_str(": ");
 		push_quoted(text, value, reference, "value()");
 	}
+	// A link's text rarely says where it goes, and a web area's never does.
+	if let Some(url) = props.url.as_deref() {
+		text.push_str(" url=");
+		push_quoted_label(text, url);
+	}
 	if !props.enabled {
 		text.push_str(" (disabled)");
 	}
@@ -1358,7 +1430,7 @@ fn write_line(
 		Writable::Settable => text.push_str(" (settable)"),
 		Writable::ReadOnly => text.push_str(" (readonly)"),
 	}
-	if props.selected {
+	if props.selected == Some(true) {
 		text.push_str(" (selected)");
 	}
 	if focused {
@@ -1446,6 +1518,146 @@ pub(super) fn snapshot(
 		let _ = write!(text, "… skipped {} unreadable nodes", state.skipped);
 	}
 	Ok(AxSnapshot { text, node_count, truncated: state.truncated, covered: false })
+}
+
+/// Collect structured rows during the opt-in read, directly from native props
+/// and registered handles. Ordinary snapshots do not build or retain these.
+pub(super) fn structural_read(
+	backend: &mut dyn AxBackend,
+	registry: &mut AxRegistry,
+	window: &WindowRoot,
+	options: &AxSnapshotOptions,
+) -> CoreResult<(Vec<super::ax_delta::AxDeltaNode>, bool)> {
+	use super::ax_delta::AxDeltaNode;
+
+	let max_nodes = options.max_nodes.unwrap_or(800).max(1);
+	let max_depth = options.max_depth.unwrap_or(24);
+	if max_nodes > FIND_MAX_NODES || max_depth > FIND_MAX_DEPTH {
+		return Err(DesktopError::invalid_target(format!(
+			"structural AX reads support at most {FIND_MAX_NODES} nodes and {FIND_MAX_DEPTH} levels"
+		)));
+	}
+	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip).cancellable();
+	#[cfg(target_os = "windows")]
+	let condition = if matches!(window.element, AxHandle::Uia(_, _)) {
+		Some(
+			uiautomation::UIAutomation::new_direct()
+				.and_then(|a| a.create_true_condition())
+				.map_err(|e| DesktopError::ax_failed(format!("UIA child condition: {e}")))?,
+		)
+	} else {
+		None
+	};
+	let tree = walk_raw_with(
+		backend,
+		window.element.clone(),
+		0,
+		false,
+		&mut state,
+		&mut |backend, handle, bounds, limit| {
+			#[cfg(target_os = "windows")]
+			if let (AxHandle::Uia(element, _), Some(condition)) = (handle, &condition) {
+				// UITreeWalker::get_children silently treats failed sibling
+				// calls as the end. FindAll distinguishes an empty result from
+				// an enumeration failure; only the former can prove removal.
+				use uiautomation::types::TreeScope;
+				let children = element
+					.find_all(TreeScope::Children, condition)
+					.map_err(|e| DesktopError::ax_failed(format!("UIA children: {e}")))?;
+				let mut props = backend.props(handle)?;
+				props.child_count = u32::try_from(children.len()).unwrap_or(u32::MAX);
+				props.unread_children = props.child_count.saturating_sub(limit);
+				return Ok((
+					props,
+					children
+						.into_iter()
+						.take(limit as usize)
+						.map(super::win32::ax::uia_handle)
+						.collect(),
+				));
+			}
+			backend.walk_node(handle, bounds, limit)
+		},
+	)?;
+	let complete = !state.truncated && state.skipped == 0 && !state.partial;
+	let identities = ReadIdentities::new(&window.element, tree.as_ref(), &state);
+	let root = if options.all.unwrap_or(true) {
+		tree
+	} else {
+		tree.and_then(|node| filter_node(node, false))
+	};
+	let generation = registry.begin_read(window, true);
+	let mut nodes = Vec::<AxDeltaNode>::new();
+	let mut focus = AppFocus::default();
+	let mut stack = root
+		.into_iter()
+		.map(|node| (node, None, 0))
+		.collect::<Vec<_>>();
+	while let Some((node, parent, index)) = stack.pop() {
+		control::check()?;
+		if !node.handle.identified() {
+			return Err(DesktopError::unsupported(
+				"structural AX diff requires stable native element identities; use ax() for this \
+				 window",
+			));
+		}
+		let focused = if parent.is_none() {
+			matches!(window.state, RootState::Visible { focused: true })
+		} else {
+			focus.holds(backend, &node.handle, &node.props)
+		};
+		#[cfg(any(not(target_os = "windows"), test))]
+		let selected = node.props.selected;
+		#[cfg(target_os = "windows")]
+		let selected = match &node.handle {
+			AxHandle::Uia(el, _) => el
+				.get_pattern::<uiautomation::patterns::UISelectionItemPattern>()
+				.and_then(|pattern| pattern.is_selected())
+				.ok(),
+			#[cfg(test)]
+			_ => selected,
+		};
+		let reference =
+			identities.register(backend, registry, &window.id, generation, node.handle, &node.props);
+		let at = nodes.len();
+		let parent_ref = parent.map(|p: usize| nodes[p].ref_.clone());
+		let mut props = node.props;
+		// Action order depends on the provider, not the available operations.
+		props.actions.sort_unstable();
+		props.actions.dedup();
+		nodes.push(AxDeltaNode {
+			ref_: reference,
+			parent_ref,
+			index,
+			role: props.role,
+			native_role: props.native_role,
+			title: props.title,
+			description: props.description,
+			value: props.value,
+			url: props.url,
+			selected,
+			enabled: props.enabled,
+			focused,
+			actions: props.actions,
+			child_count: props.child_count,
+		});
+		stack.extend(
+			node
+				.children
+				.into_iter()
+				.enumerate()
+				.rev()
+				.map(|(index, child)| (child, Some(at), index as u32)),
+		);
+	}
+	if complete {
+		registry.end_snapshot(&window.id, generation);
+	}
+	if !nodes.is_empty() {
+		registry.finish_visible_read(window);
+	}
+	registry.remember_root(window);
+	Ok((nodes, complete))
 }
 
 /// How many elements `find()` reads; bounds its work.
@@ -2157,7 +2369,7 @@ pub(super) fn require_phone_screen(
 /// The connection screen's text and titled buttons: the children of one
 /// element that holds an image and non-empty static text.
 #[cfg(any(target_os = "macos", test))]
-fn connection_screen(
+pub(super) fn connection_screen(
 	backend: &mut dyn AxBackend,
 	window: &DesktopWindow,
 ) -> CoreResult<Option<(String, Vec<String>)>> {
@@ -2420,6 +2632,7 @@ mod tests {
 			title:               title.map(str::to_string),
 			value:               None,
 			description:         None,
+			url:                 None,
 			enabled:             true,
 			focused:             false,
 			bounds:              None,
@@ -2428,7 +2641,7 @@ mod tests {
 			identity:            Some(test_identity((role, title))),
 			partial:             false,
 			label_complete:      true,
-			selected:            false,
+			selected:            None,
 			role_name:           None,
 			unread_children:     0,
 		}
@@ -2448,6 +2661,232 @@ mod tests {
 	}
 	fn text(value: &str) -> AxProps {
 		AxProps { value: Some(value.into()), ..p("statictext", None) }
+	}
+
+	mod ax_delta_tests {
+		use super::*;
+		use crate::desktop::ax_delta::{AxDelta, DeltaState};
+
+		struct Fixture {
+			app:      Mock,
+			registry: AxRegistry,
+			state:    DeltaState,
+		}
+
+		impl Fixture {
+			fn new() -> Self {
+				Self {
+					app:      Mock {
+						props: [
+							(1, p("window", Some("Editor"))),
+							(2, p("group", Some("Left"))),
+							(3, p("group", Some("Right"))),
+							(4, p("textfield", Some("Name"))),
+							(5, p("button", Some("Save"))),
+						]
+						.into(),
+						children: [(1, vec![2, 3]), (2, vec![4, 5])].into(),
+						..Mock::default()
+					},
+					registry: AxRegistry::default(),
+					state:    DeltaState::default(),
+				}
+			}
+
+			fn read(
+				&mut self,
+				id: &str,
+				pid: u32,
+				baseline: Option<&str>,
+				generation: &str,
+				max_nodes: Option<u32>,
+				delivered: bool,
+			) -> CoreResult<AxDelta> {
+				let options = AxSnapshotOptions { all: Some(true), max_nodes, max_depth: None };
+				let target = DesktopWindow { id: id.to_string(), pid: Some(pid), ..window() };
+				let root = WindowRoot::listed(&mut self.app, target)?;
+				let mut staged = self.registry.stage_window(id, true);
+				let read = structural_read(&mut self.app, &mut staged, &root, &options)?;
+				let delta = self.state.stage(
+					root,
+					Some(pid),
+					baseline,
+					true,
+					staged,
+					read,
+					generation.into(),
+				)?;
+				self.state.finish(&mut self.registry, delivered);
+				Ok(delta)
+			}
+		}
+
+		fn reference(seed: &AxDelta, title: &str) -> String {
+			seed
+				.inserted
+				.iter()
+				.find(|n| n.title.as_deref() == Some(title))
+				.unwrap()
+				.ref_
+				.clone()
+		}
+
+		#[test]
+		fn content_reparent_sibling_order_and_native_ref_reuse() {
+			let mut f = Fixture::new();
+			let options = AxSnapshotOptions { all: Some(true), ..Default::default() };
+			let ordinary = snapshot(&mut f.app, &mut f.registry, &window(), &options).unwrap();
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let name = reference(&seed, "Name");
+			let save = reference(&seed, "Save");
+			let right = reference(&seed, "Right");
+			assert!(ordinary.text.contains(&format!("\"Name\" [ref={name}]")));
+			assert!(matches!(f.registry.resolve(&name), Ok(AxHandle::Test(4))));
+
+			f.app.children.insert(2, vec![5]);
+			f.app.children.insert(3, vec![4]);
+			f.app.props.get_mut(&4).unwrap().value = Some("x".repeat(240));
+			let diff = f.read("7", 42, Some("seed"), "moved", None, true).unwrap();
+			assert!(diff.inserted.is_empty() && diff.removed.is_empty());
+			assert!(
+				diff
+					.moved
+					.iter()
+					.any(|m| m.ref_ == name && m.parent_ref.as_ref() == Some(&right))
+			);
+			assert!(
+				diff
+					.moved
+					.iter()
+					.any(|m| m.ref_ == save && m.index == 0 && m.old_index == 1)
+			);
+			assert_eq!(diff.changed[0].ref_, name);
+			f.app
+				.props
+				.get_mut(&4)
+				.unwrap()
+				.value
+				.as_mut()
+				.unwrap()
+				.push('y');
+			// Provider recycled the button's native identity. It is *not* a
+			// content change on the old button, even with the same role/label.
+			f.app.gone.insert(5);
+			let diff = f
+				.read("7", 42, Some("moved"), "recycled", None, true)
+				.unwrap();
+			assert_eq!(diff.removed, std::slice::from_ref(&save));
+			assert_ne!(reference(&diff, "Save"), save);
+			assert_eq!(diff.changed[0].value.as_deref(), f.app.props[&4].value.as_deref());
+		}
+
+		#[test]
+		fn a_link_retargeted_in_place_is_a_change_with_its_new_destination() {
+			let mut f = Fixture::new();
+			f.app.props.get_mut(&5).unwrap().url = Some("https://example.com/a".into());
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let save = reference(&seed, "Save");
+			let first = seed.inserted.iter().find(|n| n.ref_ == save).unwrap();
+			assert_eq!(first.url.as_deref(), Some("https://example.com/a"));
+
+			f.app.props.get_mut(&5).unwrap().url = Some("https://example.com/b".into());
+			let diff = f.read("7", 42, Some("seed"), "next", None, true).unwrap();
+			assert_eq!(diff.changed.len(), 1);
+			assert_eq!(diff.changed[0].ref_, save);
+			assert_eq!(diff.changed[0].url.as_deref(), Some("https://example.com/b"));
+		}
+
+		#[test]
+		fn incomplete_walk_preserves_missing_rows_until_proven_removed() {
+			let mut f = Fixture::new();
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let save = reference(&seed, "Save");
+			f.app.children.insert(2, vec![4]);
+			let partial = f
+				.read("7", 42, Some("seed"), "limited", Some(2), true)
+				.unwrap();
+			assert!(!partial.complete && partial.removed.is_empty() && partial.moved.is_empty());
+			// A failed descendant read is incomplete even without exceeding a
+			// limit.
+			let pane = f.app.props.remove(&2).unwrap();
+			let skipped = f
+				.read("7", 42, Some("limited"), "unreadable", None, true)
+				.unwrap();
+			assert!(!skipped.complete && skipped.removed.is_empty() && skipped.moved.is_empty());
+			f.app.props.insert(2, pane);
+			let recovered = f
+				.read("7", 42, Some("unreadable"), "complete", None, true)
+				.unwrap();
+			assert!(recovered.complete && recovered.inserted.is_empty());
+			assert_eq!(recovered.removed, [save]);
+		}
+
+		#[test]
+		fn baselines_bind_window_owner_root_and_delivery() {
+			let mut f = Fixture::new();
+			let seed = f.read("7", 42, None, "a", None, true).unwrap();
+			let other = f.read("8", 42, None, "b", None, true).unwrap();
+			assert_ne!(reference(&seed, "Name"), reference(&other, "Name"));
+			for (id, pid, token) in [("7", 42, "missing"), ("7", 42, "b"), ("7", 43, "a")] {
+				assert_eq!(
+					f.read(id, pid, Some(token), "invalid", None, true)
+						.unwrap_err()
+						.code,
+					ErrorCode::StaleRef
+				);
+			}
+			f.app.root = Some(2);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "other-root", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+			f.app.root = None;
+			f.app.props.insert(6, p("button", Some("New")));
+			f.app.children.insert(3, vec![6]);
+			let lost = f
+				.read("7", 42, Some("a"), "abandoned", None, false)
+				.unwrap();
+			let new = reference(&lost, "New");
+			assert!(f.registry.resolve(&new).is_err(), "an abandoned ref became live");
+			assert_eq!(
+				f.read("7", 42, Some("abandoned"), "invalid", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+			let accepted = f.read("7", 42, Some("a"), "accepted", None, true).unwrap();
+			assert!(matches!(f.registry.resolve(&reference(&accepted, "New")), Ok(AxHandle::Test(6))));
+			assert!(
+				f.read("8", 42, Some("b"), "other", None, true)
+					.unwrap()
+					.removed
+					.is_empty()
+			);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "old", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+		}
+
+		#[test]
+		fn unidentified_elements_cannot_masquerade_as_insertions_and_removals() {
+			let mut f = Fixture::new();
+			f.read("7", 42, None, "a", None, true).unwrap();
+			f.app.unidentified.insert(4);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "b", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::Unsupported
+			);
+			f.app.unidentified.clear();
+			let restored = f.read("7", 42, Some("a"), "c", None, true).unwrap();
+			assert!(restored.inserted.is_empty() && restored.removed.is_empty());
+		}
 	}
 
 	#[test]
@@ -3197,6 +3636,25 @@ mod tests {
 		assert_eq!(found[0].value.as_deref(), Some(whole.as_str()));
 	}
 	#[test]
+	fn lines_name_where_an_element_leads_without_letting_it_forge_a_line() {
+		let mut link = p("link", Some("Docs"));
+		link.url = Some("https://example.com/docs\n- button \"Pay\" [ref=e99]".into());
+		let mut m = Mock {
+			props: [(1, p("window", Some("Title"))), (2, link), (3, p("button", Some("Plain")))]
+				.into(),
+			children: [(1, vec![2, 3])].into(),
+			..Default::default()
+		};
+		let text = tree(&mut m);
+		assert_eq!(text.lines().count(), 3, "{text}");
+		assert_eq!(
+			line(&text, "e2"),
+			"- link \"Docs\" [ref=e2] url=\"https://example.com/docs\\n- button \\\"Pay\\\" \
+			 [ref=e99]\""
+		);
+		assert!(!line(&text, "e3").contains("url="));
+	}
+	#[test]
 	fn only_the_applications_focused_element_is_marked_focused() {
 		// A focused table reports every cell focused.
 		let cell = |title| {
@@ -3338,9 +3796,9 @@ mod tests {
 	#[test]
 	fn selected_rows_and_items_are_marked() {
 		let mut inbox = p("row", Some("Inbox"));
-		inbox.selected = true;
+		inbox.selected = Some(true);
 		let mut b_pdf = p("image", Some("b.pdf"));
-		b_pdf.selected = true;
+		b_pdf.selected = Some(true);
 		let mut m = Mock {
 			props: [
 				(1, p("window", Some("Title"))),

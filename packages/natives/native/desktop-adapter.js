@@ -21,14 +21,38 @@ const REQUIRED_METHODS = [
 	"releaseDisplayAwake",
 ];
 
+// Observation-bound helpers are opt-in. An older, safe base addon can still
+// serve ordinary window reads; a partially upgraded addon must not serve a
+// sensitive helper under incomplete scope or cancellation semantics.
+const SCOPED_METHODS = [
+	"featureCapabilities",
+	"captureScoped",
+	"openFrameFeed",
+	"axSnapshotDelta",
+	"gesture",
+	"paste",
+	"canvasScene",
+	"presentCanvas",
+	"dismissCanvas",
+	"bindViewer",
+	"captureViewer",
+	"revokeViewer",
+	"systemAudioBackend",
+	"systemAudioRecord",
+	"systemAudioStop",
+];
+
 /** Getters the computer worker reads; without `escapeStops` it would read every run as stopped by the user's Escape. */
 const REQUIRED_GETTERS = ["escapeStops"];
 
 /** Require the current desktop ABI; partial legacy emulation cannot preserve input ownership. */
 export function adaptDesktopSession(NativeDesktopSession) {
 	const prototype = NativeDesktopSession?.prototype;
+	const scoped =
+		typeof prototype?.canvasBasis === "function" || SCOPED_METHODS.some(method => typeof prototype?.[method] === "function");
+	const required = scoped ? [...REQUIRED_METHODS, ...SCOPED_METHODS] : REQUIRED_METHODS;
 	const missing = [
-		...REQUIRED_METHODS.filter(method => typeof prototype?.[method] !== "function"),
+		...required.filter(method => typeof prototype?.[method] !== "function"),
 		...REQUIRED_GETTERS.filter(getter => !prototype || !(getter in prototype)),
 	];
 	if (missing.length === 0) {
