@@ -522,6 +522,15 @@ async function invokePythonToolRequest(
 	};
 	await ensureToolBridge(bridgeOptions);
 
+	// Hold the kernel against idle expiry for the whole invoke; a long tool call must not be aborted mid-call.
+	const useOptions = {
+		cwd,
+		sessionId: options.sessionId,
+		interpreter: options.interpreter,
+		kernelOwnerId: options.kernelOwnerId,
+		kernelIdleTtlMs: options.kernelIdleTtlMs,
+	};
+	sessionRegistry.beginLiveKernelUse(cwd, useOptions);
 	const runId = Snowflake.next();
 	const unregister = registerPyToolBridge(options.sessionId, runId, {
 		toolSession: options.toolSession,
@@ -534,13 +543,7 @@ async function invokePythonToolRequest(
 		return { execution, envelope: execution.reply };
 	} finally {
 		unregister();
-		sessionRegistry.touchLiveKernel(cwd, {
-			cwd,
-			sessionId: options.sessionId,
-			interpreter: options.interpreter,
-			kernelOwnerId: options.kernelOwnerId,
-			kernelIdleTtlMs: options.kernelIdleTtlMs,
-		});
+		sessionRegistry.endLiveKernelUse(cwd, useOptions);
 	}
 }
 

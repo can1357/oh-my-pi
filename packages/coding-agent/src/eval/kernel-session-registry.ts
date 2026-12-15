@@ -106,6 +106,10 @@ interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
 	touchLiveKernel(cwd: string, options: TOptions): void;
+	/** Mark a live kernel busy so idle expiry waits for {@link endLiveKernelUse}. */
+	beginLiveKernelUse(cwd: string, options: TOptions): void;
+	/** Release a {@link beginLiveKernelUse} hold; touching the kernel when its last use settles. */
+	endLiveKernelUse(cwd: string, options: TOptions): void;
 	/** Live kernels of every session `ownerId` holds. */
 	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
@@ -182,10 +186,10 @@ export function createKernelSessionRegistry<
 		watch.timer = undefined;
 	}
 
-	function armIdleWatch(watch: IdleWatch<TSession>): void {
+	function armIdleWatch(watch: IdleWatch<TSession>, delayOverrideMs?: number): void {
 		clearWatchTimer(watch);
 		if (watch.ttlMs <= 0) return;
-		const delay = Math.max(0, watch.lastUsedAt + watch.ttlMs - Date.now());
+		const delay = delayOverrideMs ?? Math.max(0, watch.lastUsedAt + watch.ttlMs - Date.now());
 		const timer = setTimeout(() => {
 			watch.timer = undefined;
 			void expireIdleSession(watch.session.sessionKey, watch.session);
@@ -195,7 +199,12 @@ export function createKernelSessionRegistry<
 	}
 
 	function touchSession(session: TSession, ttlMs: number | undefined): void {
-		if (ttlMs !== undefined && ttlMs <= 0) return;
+		if (ttlMs !== undefined && ttlMs <= 0) {
+			// TTL disabled: disarm any timer armed under the previous TTL, or it would still expire this session.
+			const watch = idleWatches.get(session.sessionKey);
+			if (watch?.session === session) deleteIdleWatch(session.sessionKey);
+			return;
+		}
 		let watch = idleWatches.get(session.sessionKey);
 		if (ttlMs === undefined && (!watch || watch.session !== session)) return;
 		const effectiveTtl = ttlMs ?? watch!.ttlMs;
@@ -227,7 +236,9 @@ export function createKernelSessionRegistry<
 			startingSessions.has(sessionKey) ||
 			replacingSessionKernels.has(session)
 		) {
-			armIdleWatch(watch);
+			// The deadline is already past but the session is busy/starting/replacing: re-check one TTL out
+			// instead of re-arming at 0ms and busy-looping. The settle path touches and re-arms on its own.
+			armIdleWatch(watch, remaining > 0 ? undefined : Math.max(watch.ttlMs, 1));
 			return;
 		}
 		// Delete before awaiting shutdown so a concurrent acquire starts fresh and a mid-cell timer cannot double-shutdown. servedKernelIds is deliberately NOT cleared: claimKernelRestartNotice reports the loss once on the next cell.
@@ -530,6 +541,27 @@ export function createKernelSessionRegistry<
 		if (session?.kernel.isAlive()) touchSession(session, options.kernelIdleTtlMs);
 	}
 
+	function beginLiveKernelUse(cwd: string, options: TOptions): void {
+		const sessionId = options.sessionId ?? `session:${cwd}`;
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
+		const session = sessions.get(sessionKey);
+		if (!session?.kernel.isAlive()) return;
+		if (options.kernelIdleTtlMs !== undefined) touchSession(session, options.kernelIdleTtlMs);
+		const watch = idleWatches.get(sessionKey);
+		if (!watch || watch.session !== session) return;
+		watch.inFlight += 1;
+	}
+
+	function endLiveKernelUse(cwd: string, options: TOptions): void {
+		const sessionId = options.sessionId ?? `session:${cwd}`;
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
+		const session = sessions.get(sessionKey);
+		const watch = idleWatches.get(sessionKey);
+		if (!session || !watch || watch.session !== session) return;
+		if (watch.inFlight > 0) watch.inFlight -= 1;
+		if (watch.inFlight === 0 && session.kernel.isAlive()) touchSession(session, options.kernelIdleTtlMs);
+	}
+
 	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
 		const kernels: TKernel[] = [];
 		for (const session of sessions.values()) {
@@ -607,5 +639,14 @@ export function createKernelSessionRegistry<
 		return result;
 	}
 
-	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel, touchLiveKernel };
+	return {
+		beginLiveKernelUse,
+		endLiveKernelUse,
+		disposeAll,
+		disposeByOwner,
+		executeOnSession,
+		liveKernelsOwnedBy,
+		peekLiveKernel,
+		touchLiveKernel,
+	};
 }
