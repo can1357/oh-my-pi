@@ -29,6 +29,7 @@
 
 ### Changed
 
+- Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
