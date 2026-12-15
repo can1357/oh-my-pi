@@ -2430,7 +2430,8 @@ export class TurnRecovery {
 			this.#getRetryFallbackResolutionContext(),
 			currentSelector,
 			currentModel,
-			roleHint ?? this.#liveRetryRoleHint(currentModel),
+			// A session with no matching role is still a default session, not a model-only lookup.
+			roleHint ?? this.#liveRetryRoleHint(currentModel) ?? "default",
 		);
 	}
 

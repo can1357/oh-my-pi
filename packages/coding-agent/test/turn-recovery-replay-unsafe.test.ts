@@ -682,7 +682,16 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 	});
 
-	it.each<[string, Model, string, Record<string, string>, Record<string, string[]>, string | undefined]>([
+	it.each<[string, Model, string | undefined, Record<string, string>, Record<string, string[]>, string | undefined]>([
+		["no role history does not opt into plan", model, undefined, { plan: SONNET }, { plan: [MINI] }, undefined],
+		[
+			"a stale default assignment does not opt into plan",
+			model,
+			"default",
+			{ default: MINI, plan: SONNET },
+			{ plan: [MINI] },
+			undefined,
+		],
 		[
 			"maps an ephemeral fallback hop to default instead of a shared later-listed role",
 			model,
