@@ -27,6 +27,7 @@
 - macOS background element clicks scroll a clipped element that offers scroll-into-view into view once, re-check it and click the confirmed point; AX messaging timeouts are capped by the call's remaining time.
 - `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
 - Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
+- `AudioCapture` on Windows hears microphones with more than one channel (a stereo virtual mic such as SteelSeries Sonar, a multi-input interface such as the Focusrite Scarlett) instead of recording silence: capture keeps the endpoint's channel layout and averages it to mono itself ([#22988](https://github.com/can1357/oh-my-pi/pull/22988) by [@Yupmoh](https://github.com/Yupmoh))
 
 ## [19.6.0] - 2026-12-12
 
