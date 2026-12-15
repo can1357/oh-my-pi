@@ -131,6 +131,9 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - Helpers: `value`, `setValue`, `selectText`, `bounds`, `attributes`, `actions`, `perform`,
     `press` (no argument: native press; `press("enter")`: a key chord in that element),
     `type(text)`, `click({button?, count?, modifiers?})`, `doubleClick`, `focus`, `parent`, `children`.
+  - `await el.attributes()` maps names to strings. On macOS, use `JSON.parse` (Python: `json.loads`) on boxed
+    ranges (`location`, `length`), points (`x`, `y`), sizes (`width`, `height`), rectangles (`x`, `y`, `width`, `height`),
+    and error codes (`error`). Non-finite coordinates decode to `null`.
   - `ref("e5")` helpers chain without an inner await: `await win.ref("e5").click({count: 2})`.
 - macOS: `await el.selectText(text, {prefix?, suffix?, select?: "text" | "start" | "end"})` selects text in a text element's value
   (or places a caret before/after it) without focus change or keystrokes, and returns the selection read back `{start, length, text, focused}` in UTF-16 units.
