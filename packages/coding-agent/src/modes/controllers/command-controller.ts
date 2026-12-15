@@ -1685,7 +1685,7 @@ export class CommandController {
 		}
 
 		if (this.ctx.session.isStreaming) {
-			const confirmed = await this.ctx.showHookConfirm(spec.streamingConfirm.title, spec.streamingConfirm.body);
+			const confirmed = await this.ctx.showHookConfirm(spec.streamingConfirm.title, spec.streamingConfirm.body, undefined, { kind: "user" });
 			if (!confirmed) return undefined;
 		}
 
@@ -1707,6 +1707,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Confirm destination shell compatibility",
 				`This ${spec.noun} command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.`,
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) {
 				this.ctx.showWarning(

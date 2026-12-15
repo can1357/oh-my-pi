@@ -627,6 +627,8 @@ describe("/new terminal placement", () => {
 			expect(posix.ctx.showHookConfirm).toHaveBeenCalledWith(
 				"Confirm destination shell compatibility",
 				expect.any(String),
+				undefined,
+				{ kind: "user" },
 			);
 			posix.expectNothingLaunched();
 		}
