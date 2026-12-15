@@ -4,8 +4,8 @@
  * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
@@ -125,14 +125,59 @@ class DaemonConnection implements UnitConnection {
 }
 
 /**
+ * Whether the passwd database has an entry for `uid`, asked of `getpwuid_r(3)` directly.
+ *
+ * Bun's `os.userInfo()` cannot answer this for a stale daemon: it builds the result from the
+ * startup snapshot of `USER`/`SHELL`/`HOME` (and `getuid()`/`getgid()`) and only consults the
+ * passwd database when `homedir()` comes back empty \u2014 a logged-out daemon keeps the snapshot, so
+ * the lookup succeeds with the dead session's values and never throws (verified on Bun 1.4.4:
+ * `HOME=/tmp/h1 USER=u1 bun -e os.userInfo()` returned the fake user, and mutating `process.env`
+ * after startup did not change the snapshot, so clearing the variables in-process is inert).
+ * `getpwuid_r` has no env shortcut. Any failure to even ask \u2014 no FFI, no libSystem \u2014 answers
+ * `true` (assume an entry): a broken probe must never read as a dead login session.
+ */
+export function darwinPasswdEntryExists(uid: number): boolean {
+	let lib: ReturnType<typeof dlopen> | undefined;
+	try {
+		lib = dlopen("libSystem.B.dylib", {
+			getpwuid_r: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+		});
+		// `passwd` is 72 bytes on darwin; 128 leaves slack. `result` receives the populated struct's
+		// address, or null when the uid has no entry. ERANGE (34) retries with a larger string buffer.
+		for (const bufSize of [1024, 4096]) {
+			const pwd = new ArrayBuffer(128);
+			const buf = new ArrayBuffer(bufSize);
+			const result = new ArrayBuffer(8);
+			const rc = lib.symbols.getpwuid_r(uid, ptr(pwd), ptr(buf), bufSize, ptr(result));
+			if (rc === 34) continue;
+			return rc === 0 && new BigInt64Array(result)[0] !== 0n;
+		}
+		return true;
+	} catch {
+		return true;
+	} finally {
+		lib?.close();
+	}
+}
+
+/** Throw when this process's uid has no passwd entry, mirroring Node's `os.userInfo()` failure. */
+function lookupCurrentUserPasswd(): void {
+	const uid = process.getuid?.();
+	if (uid !== undefined && !darwinPasswdEntryExists(uid)) throw new Error(`No user exists for uid ${uid}`);
+}
+
+/**
  * Whether a macOS broker's login session has ended: after GUI logout the daemon outlives its audit
- * session and `os.userInfo()` fails (`No user exists for uid 501`), so jobs it spawns run in a dead
- * session. Only darwin, and only a throwing lookup, counts; every other platform and a live session
- * keep serving. The lookup is a parameter so the failing case is provable without a real logout.
+ * session and the passwd lookup for its uid fails (`No user exists for uid 501`), so jobs it spawns
+ * run in a dead session. Only darwin, and only a throwing lookup, counts; every other platform and a
+ * live session keep serving. The lookup is a parameter so the failing case is provable without a
+ * real logout. The default lookup goes straight to `getpwuid_r` (see {@link darwinPasswdEntryExists}):
+ * under Bun, `os.userInfo()` may never throw for a stale daemon because it answers from the env
+ * snapshot the daemon started with.
  */
 export function macLoginSessionStale(
 	platform: string = process.platform,
-	userInfo: () => unknown = os.userInfo,
+	userInfo: () => unknown = lookupCurrentUserPasswd,
 ): boolean {
 	if (platform !== "darwin") return false;
 	try {
