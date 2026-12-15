@@ -58,7 +58,7 @@
 
 ### Fixed
 
-- Batched `tab.observe({ viewportOnly: true })` and `tab.screenshot({ annotate: true })` through a single CDP `DOMSnapshot.captureSnapshot` wave per session instead of serial per-element handle resolution and `IntersectionObserver` waits (dropping 500-button `viewportOnly` observations from seconds to milliseconds with zero `DOM.resolveNode` calls).
+- Batched `tab.observe({ viewportOnly: true })` and `tab.screenshot({ annotate: true })` through a single CDP `DOMSnapshot.captureSnapshot` wave per session instead of serial per-element handle resolution and `IntersectionObserver` waits (dropping 500-button `viewportOnly` observations from seconds to milliseconds with zero `DOM.resolveNode` calls) ([#22963](https://github.com/can1357/oh-my-pi/pull/22963) by [@simuleite](https://github.com/simuleite)).
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
