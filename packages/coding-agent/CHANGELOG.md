@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `set_host_tools` now rejects `mcp__`-prefixed names, which are reserved for MCP tools, instead of accepting a host tool the next MCP refresh silently removed ([#23058](https://github.com/can1357/oh-my-pi/issues/23058))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
