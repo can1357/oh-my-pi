@@ -28,6 +28,7 @@
 
 ### Changed
 
+- Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
 - In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note
