@@ -896,7 +896,7 @@ export class FileSessionStorage implements SessionStorage {
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					const published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-					if (!published || (options?.commitGuard && !options.commitGuard())) {
+					if (!published) {
 						throw new SessionFileReplacedError(target);
 					}
 				}

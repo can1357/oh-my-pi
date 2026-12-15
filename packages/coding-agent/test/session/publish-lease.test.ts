@@ -66,6 +66,33 @@ it.each(["existing", "missing"])(
 	15_000,
 );
 
+it.each(["sync", "async"])(
+	"acknowledges a committed %s EPERM retry when ownership changes after publication",
+	async mode => {
+		using dir = TempDir.createSync("omp-committed-rename-");
+		const file = dir.join("session.jsonl");
+		const storage = new FileSessionStorage();
+		fs.writeFileSync(file, "old");
+		let refusedOnce = false;
+		let committed = false;
+		const rename = storage.renameSync.bind(storage);
+		storage.renameSync = (from, to) => {
+			if (!refusedOnce && from.endsWith(".tmp")) {
+				refusedOnce = true;
+				throw Object.assign(new Error("retry"), { code: "EPERM" });
+			}
+			rename(from, to);
+			if (to === file) committed = true;
+		};
+		const options = { commitGuard: () => !committed };
+		if (mode === "sync") storage.writeTextSync(file, "new", options);
+		else await storage.writeTextAtomic(file, "new", options);
+		expect(refusedOnce).toBe(true);
+		expect(fs.readFileSync(file, "utf8")).toBe("new");
+		expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
+	},
+);
+
 it("discards the staged file when the post-staging commit guard throws", async () => {
 	using dir = TempDir.createSync("omp-guard-throw-");
 	const storage = new FileSessionStorage();
