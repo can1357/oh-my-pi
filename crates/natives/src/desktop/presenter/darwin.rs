@@ -22,6 +22,22 @@ pub(super) fn raster(a: &Anchor) -> (u32, u32) {
 	};
 	(px(a.bounds.width), px(a.bounds.height))
 }
+// A cursor redraw must not contend with capture admission. While an
+// annotation is opening, zero means keep the order, never insert below it.
+struct Placement {
+	target: u32,
+	owner:  u32,
+	panel:  u32,
+}
+static PLACEMENT: parking_lot::Mutex<Option<Placement>> = parking_lot::Mutex::new(None);
+
+pub(in crate::desktop) fn cursor_anchor(id: u32, pid: u32) -> u32 {
+	match &*PLACEMENT.lock() {
+		Some(p) if p.target == id && p.owner == pid => p.panel,
+		_ => id,
+	}
+}
+
 pub(super) struct Native {
 	child:      Child,
 	/// One frame in flight to the helper; later damage stays pending.
@@ -92,6 +108,9 @@ impl Native {
 			.map_err(|e| DesktopError::internal(format!("cannot launch annotation presenter: {e}")))?;
 		let mut surface =
 			Self { child, frames: None, writer: None, window: 0, _directory: directory };
+		*PLACEMENT.lock() = a
+			.window
+			.map(|_| Placement { target: window, owner: pid, panel: 0 });
 		let input = surface
 			.child
 			.stdin
@@ -123,6 +142,9 @@ impl Native {
 				return Err(DesktopError::timeout("annotation presenter did not confirm placement"));
 			},
 		};
+		if let Some(p) = PLACEMENT.lock().as_mut() {
+			p.panel = surface.window;
+		}
 		let (frames, pending) = mpsc::sync_channel(1);
 		surface.writer = Some(
 			thread::Builder::new()
@@ -158,6 +180,7 @@ impl Drop for Native {
 		// Killing the helper breaks the pipe under a blocked write.
 		let _ = self.child.kill();
 		let _ = self.child.wait();
+		*PLACEMENT.lock() = None;
 		if let Some(writer) = self.writer.take() {
 			let _ = writer.join();
 		}

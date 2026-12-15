@@ -545,7 +545,7 @@ impl Worker {
 		let mut hold = a.armed.lock();
 		hold.check(Instant::now())?;
 		let status = if let Some(edge) = edge {
-			self.cursor.track(at);
+			self.cursor.track(at, cursor::Scope::window(&w));
 			if let Edge::Down(Resource::Button(_)) | Edge::Up(Resource::Button(_)) = edge {
 				self.cursor.button(matches!(edge, Edge::Down(_)));
 			}

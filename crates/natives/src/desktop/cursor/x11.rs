@@ -19,7 +19,7 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{CoreResult, Frame, Surface, WINDOWS, sprite};
+use super::{CoreResult, Frame, Scope, Surface, WINDOWS, sprite};
 use crate::desktop::{DesktopError, viewer};
 
 /// The X server's compositor repaints asynchronously after an unmap; give it
@@ -229,7 +229,7 @@ impl Overlay {
 }
 
 impl Surface for Overlay {
-	fn show(&mut self, frame: &Frame) -> CoreResult<()> {
+	fn show(&mut self, frame: &Frame, _: Scope, _: bool) -> CoreResult<()> {
 		let offset = sprite::HOTSPOT.round() as i32;
 		let c = &self.conn;
 		c.configure_window(
@@ -349,13 +349,17 @@ pub(super) mod tests {
 		let (conn, _) = x11rb::connect(Some(server)).unwrap();
 		let mut cursor = create(conn, root, visual).unwrap();
 		cursor
-			.show(&Frame {
-				x:       50.,
-				y:       50.,
-				opacity: 1.,
-				press:   0.,
-				ripples: Default::default(),
-			})
+			.show(
+				&Frame {
+					x:       50.,
+					y:       50.,
+					opacity: 1.,
+					press:   0.,
+					ripples: Default::default(),
+				},
+				Scope::Display,
+				false,
+			)
 			.unwrap();
 		cursor.conn.get_input_focus().unwrap().reply().unwrap();
 		MappedCursor(cursor)

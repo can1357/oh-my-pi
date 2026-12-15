@@ -27,7 +27,26 @@ use std::{
 
 use motion::{Frame, MAX_LEAD, Motion, Point};
 
-use super::{CoreResult, OperationToken, backend::PointerEvent};
+use super::{CoreResult, DesktopWindow, OperationToken, backend::PointerEvent};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+	Display,
+	Window { id: u64, pid: u32 },
+	Hidden,
+}
+
+impl Scope {
+	pub(super) fn window(window: &DesktopWindow) -> Self {
+		if !cfg!(target_os = "macos") {
+			return Self::Display;
+		}
+		match (window.id.parse::<u32>(), window.pid) {
+			(Ok(id), Some(pid)) if id != 0 && pid != 0 => Self::Window { id: id.into(), pid },
+			_ => Self::Hidden,
+		}
+	}
+}
 
 #[cfg(target_os = "macos")]
 #[path = "darwin.rs"]
@@ -63,8 +82,8 @@ mod platform {
 /// A native overlay showing [`Frame`]s. Created, used and dropped on the
 /// cursor's own thread.
 trait Surface {
-	/// Show `frame`, moving and redrawing the overlay as needed.
-	fn show(&mut self, frame: &Frame) -> CoreResult<()>;
+	/// A refresh redraws the last cue, not a new input position.
+	fn show(&mut self, frame: &Frame, scope: Scope, refresh: bool) -> CoreResult<()>;
 	/// Take the overlay off screen; returns once it no longer shows.
 	fn hide(&mut self) -> CoreResult<()>;
 	/// The system asks for reduced motion.
@@ -103,13 +122,16 @@ thread_local! {
 /// Shows an element click at its resolved global point: the cursor glides
 /// there (bounded like [`AgentCursor::lead`]) and pulses, before the backend
 /// posts the press. Does nothing outside [`AgentCursor::around_pointer`].
-pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
+pub(in crate::desktop) fn announce_element_click(
+	event: &PointerEvent,
+	window: Option<&DesktopWindow>,
+) {
 	let PointerEvent::Click { x, y, count, .. } = *event else {
 		return;
 	};
 	POINTER.with_borrow_mut(|scope| {
 		if let Some((cursor, token)) = scope {
-			cursor.lead((x, y), token);
+			cursor.lead((x, y), window.map_or(Scope::Hidden, Scope::window), token);
 			cursor.click(count);
 		}
 	});
@@ -164,9 +186,9 @@ impl Drop for Registered {
 type Opener = Arc<dyn Fn() -> CoreResult<Box<dyn Surface>> + Send + Sync>;
 
 enum Command {
-	Lead(Point, mpsc::SyncSender<Duration>),
+	Lead(Point, Scope, mpsc::SyncSender<Duration>),
 	Drag(Point),
-	Track(Point),
+	Track(Point, Scope),
 	Press(bool),
 	Click(u32),
 	Conceal(mpsc::SyncSender<()>),
@@ -295,13 +317,13 @@ impl AgentCursor {
 	/// Glide to `to` and wait until it arrives before the caller delivers
 	/// input there. The whole wait, including opening the overlay on the first
 	/// cue, is bounded by [`MAX_LEAD`] and ends early on cancellation.
-	pub(super) fn lead(&mut self, to: Point, token: &OperationToken) {
+	pub(super) fn lead(&mut self, to: Point, scope: Scope, token: &OperationToken) {
 		let started = Instant::now();
 		let (reply, glide) = mpsc::sync_channel(1);
 		let Some(tx) = self.sender(true) else {
 			return;
 		};
-		if tx.send(Command::Lead(to, reply)).is_err() {
+		if tx.send(Command::Lead(to, scope, reply)).is_err() {
 			return;
 		}
 		if let Ok(wait) = glide.recv_timeout(MAX_LEAD) {
@@ -335,8 +357,8 @@ impl AgentCursor {
 	}
 
 	/// Follow a real-time gesture point without delaying it.
-	pub(super) fn track(&mut self, to: Point) {
-		self.send(true, Command::Track(to));
+	pub(super) fn track(&mut self, to: Point, scope: Scope) {
+		self.send(true, Command::Track(to, scope));
 	}
 
 	/// Let the backend report points as it resolves or submits them.
@@ -370,9 +392,18 @@ impl AgentCursor {
 }
 
 /// Hides the overlay on any error, recording the failure for the session.
-fn render(surface: &mut dyn Surface, motion: &mut Motion, shared: &Shared, now: Instant) -> bool {
+fn render(
+	surface: &mut dyn Surface,
+	motion: &mut Motion,
+	scope: Scope,
+	shared: &Shared,
+	now: Instant,
+	refresh: bool,
+) -> bool {
 	let result = match motion.frame(now) {
-		Some(frame) => surface.show(&frame).map(|()| true),
+		Some(frame) => surface
+			.show(&frame, scope, refresh && !motion.held())
+			.map(|()| true),
 		None if shared.visible.load(Ordering::Acquire) => surface.hide().map(|()| false),
 		None => Ok(false),
 	};
@@ -406,20 +437,30 @@ fn run(
 	let mut motion = Motion::new(Instant::now());
 	motion.set_reduced(surface.reduced_motion());
 	let mut next = Some(first);
+	let mut scope = Scope::Display;
 	loop {
 		let now = Instant::now();
+		let refresh = next.is_none();
 		if let Some(command) = next.take() {
+			if let Command::Lead(_, target, _) | Command::Track(_, target) = &command
+				&& *target != scope
+			{
+				// Never fly through another app or carry a click to its window.
+				scope = *target;
+				motion = Motion::new(now);
+				motion.set_reduced(surface.reduced_motion());
+			}
 			match command {
-				Command::Lead(to, reply) => {
+				Command::Lead(to, _, reply) => {
 					let _ = reply.try_send(motion.lead(to, MAX_LEAD, now));
 				},
 				Command::Drag(at) => motion.drag(at, now),
-				Command::Track(to) => motion.track(to, now),
+				Command::Track(to, _) => motion.track(to, now),
 				Command::Press(down) => motion.press(down, now),
 				Command::Click(count) => motion.click(count, now),
 				Command::Conceal(reply) => {
 					motion.conceal();
-					let hidden = render(&mut *surface, &mut motion, shared, now);
+					let hidden = render(&mut *surface, &mut motion, scope, shared, now, false);
 					let _ = reply.try_send(());
 					if !hidden {
 						break;
@@ -432,15 +473,18 @@ fn run(
 				continue;
 			}
 		}
-		if !render(&mut *surface, &mut motion, shared, now) {
+		if !render(&mut *surface, &mut motion, scope, shared, now, refresh) {
 			break;
 		}
 		surface.pump();
-		let received = match motion.next_wake(Instant::now()) {
-			Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-			// Windows still wants its events served while nothing animates.
-			None => rx.recv_timeout(Duration::from_millis(250)),
-		};
+		let mut wait = motion
+			.next_wake(Instant::now())
+			.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(Instant::now()));
+		if matches!(scope, Scope::Window { .. }) && shared.visible.load(Ordering::Acquire) {
+			// A stationary pointer still has to follow a moved or closed window.
+			wait = wait.min(motion::FRAME_INTERVAL);
+		}
+		let received = rx.recv_timeout(wait);
 		match received {
 			Ok(command) => next = Some(command),
 			Err(mpsc::RecvTimeoutError::Timeout) => {},
@@ -468,7 +512,7 @@ pub(super) type Shown = Arc<parking_lot::Mutex<Vec<((f64, f64), bool)>>>;
 pub(super) fn recording() -> (AgentCursor, Shown) {
 	struct Recorder(Shown);
 	impl Surface for Recorder {
-		fn show(&mut self, f: &Frame) -> CoreResult<()> {
+		fn show(&mut self, f: &Frame, _: Scope, _: bool) -> CoreResult<()> {
 			self.0.lock().push(((f.x, f.y), f.ripples[0].is_some()));
 			Ok(())
 		}
@@ -521,7 +565,7 @@ mod tests {
 	}
 
 	impl Surface for Fake {
-		fn show(&mut self, frame: &Frame) -> CoreResult<()> {
+		fn show(&mut self, frame: &Frame, _: Scope, _: bool) -> CoreResult<()> {
 			if self.fail {
 				return Err(DesktopError::window_unavailable("overlay gone"));
 			}
@@ -582,9 +626,9 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
 		let (_source, token) = token();
-		c.lead((10.0, 10.0), &token);
+		c.lead((10.0, 10.0), Scope::Display, &token);
 		let started = Instant::now();
-		c.lead((610.0, 10.0), &token);
+		c.lead((610.0, 10.0), Scope::Display, &token);
 		let waited = started.elapsed();
 		let glide = motion::glide_duration(600.0, MAX_LEAD);
 		assert!(waited >= glide, "input waits for the glide: {waited:?} < {glide:?}");
@@ -598,11 +642,27 @@ mod tests {
 	}
 
 	#[test]
+	fn switching_windows_neither_glides_across_the_desktop_nor_replays_the_click() {
+		let log = Arc::new(Log::default());
+		let mut c = cursor(&log, true, false);
+		let (_source, token) = token();
+		c.lead((10.0, 10.0), Scope::Window { id: 1, pid: 42 }, &token);
+		c.click(1);
+		c.track((500.0, 10.0), Scope::Window { id: 2, pid: 42 });
+		drop(c);
+		let frames = shown(&log);
+		let last = frames.last().unwrap();
+		assert_eq!((last.x, last.y), (500.0, 10.0));
+		assert!(last.ripples.iter().all(Option::is_none));
+		assert!(frames.iter().all(|f| f.x == 10.0 || f.x == 500.0));
+	}
+
+	#[test]
 	fn click_and_press_reach_the_overlay_and_the_guard_releases() {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
 		let (_source, token) = token();
-		c.lead((0.0, 0.0), &token);
+		c.lead((0.0, 0.0), Scope::Display, &token);
 		{
 			let _held = c.press();
 			thread::sleep(Duration::from_millis(100));
@@ -620,13 +680,13 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, false, false);
 		let (_source, token) = token();
-		c.lead((5.0, 5.0), &token);
+		c.lead((5.0, 5.0), Scope::Display, &token);
 		c.conceal();
 		assert_eq!(log.events.lock().last(), Some(&Event::Hide), "hidden before returning");
 
 		let excluded = Arc::new(Log::default());
 		let mut c = cursor(&excluded, true, false);
-		c.lead((5.0, 5.0), &token);
+		c.lead((5.0, 5.0), Scope::Display, &token);
 		c.conceal();
 		assert!(!excluded.events.lock().contains(&Event::Hide), "no conceal when excluded");
 	}
@@ -636,10 +696,10 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, false, true);
 		let (_source, token) = token();
-		c.lead((5.0, 5.0), &token);
+		c.lead((5.0, 5.0), Scope::Display, &token);
 		thread::sleep(Duration::from_millis(50));
 		let started = Instant::now();
-		c.lead((900.0, 5.0), &token);
+		c.lead((900.0, 5.0), Scope::Display, &token);
 		c.click(1);
 		let _held = c.press();
 		assert!(started.elapsed() < Duration::from_millis(20), "no wait once failed");
@@ -655,8 +715,8 @@ mod tests {
 				Err(DesktopError::unsupported("no overlay"))
 			}),
 		);
-		c.lead((1.0, 1.0), &token);
-		c.lead((2.0, 1.0), &token);
+		c.lead((1.0, 1.0), Scope::Display, &token);
+		c.lead((2.0, 1.0), Scope::Display, &token);
 		assert_eq!(*refused.opened.lock(), 1, "a refused overlay is not retried");
 	}
 
@@ -669,7 +729,7 @@ mod tests {
 		drop(c.press());
 		c.conceal();
 		assert_eq!(*log.opened.lock(), 0, "releases and captures never open an overlay");
-		c.track((3.0, 4.0));
+		c.track((3.0, 4.0), Scope::Display);
 		thread::sleep(Duration::from_millis(30));
 		assert_eq!(*log.opened.lock(), 1);
 	}
@@ -687,8 +747,8 @@ mod tests {
 			}),
 		);
 		let (_source, token) = token();
-		c.lead((1.0, 1.0), &token);
-		c.track((2.0, 2.0));
+		c.lead((1.0, 1.0), Scope::Display, &token);
+		c.track((2.0, 2.0), Scope::Display);
 		assert_eq!(*log.opened.lock(), 0);
 		assert!(!c.available(Some("quartz")));
 	}
@@ -698,19 +758,19 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, false, false);
 		let (source, token) = token();
-		c.lead((0.0, 0.0), &token);
+		c.lead((0.0, 0.0), Scope::Display, &token);
 		let canceller = thread::spawn(move || {
 			thread::sleep(Duration::from_millis(20));
 			source.cancel();
 		});
 		let started = Instant::now();
-		c.lead((4000.0, 0.0), &token);
+		c.lead((4000.0, 0.0), Scope::Display, &token);
 		canceller.join().unwrap();
 		assert!(started.elapsed() < MAX_LEAD, "cancelled lead returns early");
 		assert_eq!(log.events.lock().last(), Some(&Event::Hide), "cancelled cursor hides");
 
 		let (_source, token) = super::tests::token();
-		c.lead((10.0, 0.0), &token);
+		c.lead((10.0, 0.0), Scope::Display, &token);
 		drop(c);
 		assert!(log.dropped.load(Ordering::Acquire), "overlay destroyed with the session");
 		assert_eq!(log.events.lock().last(), Some(&Event::Hide));
