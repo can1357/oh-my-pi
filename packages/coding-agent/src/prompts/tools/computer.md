@@ -28,7 +28,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
   - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. An unsure pick gets a second look with a screenshot of the window: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
   - Holding a ref already, call `win.ref(ref).press()`; for controls absent from AX, use pixels.
-- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5). Name the value rather than its locale-specific spelling unless exact formatting matters.
 {% endif %}
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:

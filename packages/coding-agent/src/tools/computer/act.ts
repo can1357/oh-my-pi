@@ -268,6 +268,7 @@ export async function actInWindow(
 
 /**
  * Judge whether window `id` satisfies `condition`, from its app, title and a screenshot.
+ * Conditions can name values without matching their locale-specific formatting.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInWindow(
