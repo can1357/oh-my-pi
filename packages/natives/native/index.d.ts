@@ -6,10 +6,33 @@
  * rate.
  */
 export declare class AudioCapture {
-  /** Open the default microphone and deliver low-latency mono PCM chunks. */
-  constructor(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void)
+  /**
+   * Start opening the default microphone, which delivers low-latency mono
+   * PCM chunks to `onAudio` once open.
+   *
+   * The device opens off the JS thread, one open at a time: the OS can hold
+   * a capture start indefinitely (macOS does while a microphone permission
+   * prompt is unanswered). `wait()` on the returned handle resolves with the
+   * capture; `cancel()` stops waiting and releases `onAudio`.
+   */
+  static open(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void): AudioCaptureOpening
   /** Stop capture immediately and release the microphone. */
   stop(): void
+}
+
+/** A microphone open in progress, from [`AudioCapture::open`]. */
+export declare class AudioCaptureOpening {
+  /**
+   * Wait for the microphone. Rejects with an `AbortError` once `cancel()`
+   * runs, whether the open is queued, held by the OS, or done but not yet
+   * delivered; a microphone opened meanwhile is closed again.
+   */
+  wait(): Promise<AudioCapture>
+  /**
+   * Stop waiting and release `onAudio`; a microphone the OS opens later is
+   * closed again. Idempotent.
+   */
+  cancel(): void
 }
 
 /** Gapless mono `f32` playback through the default speaker. */

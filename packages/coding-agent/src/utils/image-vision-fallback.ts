@@ -319,13 +319,18 @@ export type ImageDescriptionDeps = Omit<DescribeAttachedImagesDeps, "activeModel
 	/** Test seam: overrides {@link IMAGE_DESCRIPTION_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
-	 * Moves when the cached prefix is re-decided anyway (forced events, a fold that changed bytes, a
-	 * transcript change). Within one value an image keeps the text it was first sent as (its
-	 * description or a failure note), so a retry that succeeds later does not rewrite a message
-	 * already sent; the next move picks up the newest form.
+	 * `model`'s prefix epoch: moves when that model's cached prefix is re-decided anyway (forced events,
+	 * a fold that changed its bytes, a transcript change). Within one value an image keeps the text it was
+	 * first sent to that model as (its description or a failure note), so a retry that succeeds later does
+	 * not rewrite a message already sent; the next move picks up the newest form.
 	 */
-	sentFormEpoch?: () => number;
+	sentFormEpoch?: (model: Model<Api>) => number;
 };
+
+/** Prefix of {@link ImageDescriptions}' sent-form keys for `model`: a form is frozen per model, like its head. */
+function sentFormPrefix(model: Model<Api>): string {
+	return `${model.provider}\0${model.id}\0\0`;
+}
 
 /** Roles whose image blocks are the user's input images; summary archive frames excluded. */
 const DESCRIBABLE_ROLES: Record<string, true> = { user: true, developer: true, custom: true, hookMessage: true };
@@ -366,7 +371,7 @@ interface DescriptionEntry {
 export class ImageDescriptions {
 	readonly #getDeps: () => ImageDescriptionDeps;
 	readonly #entries = new LRUCache<string, DescriptionEntry>({ max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES });
-	/** The text each image was first sent as in the current {@link ImageDescriptionDeps.sentFormEpoch}. */
+	/** The text each image was first sent to a model as in its current {@link ImageDescriptionDeps.sentFormEpoch}, keyed per model. */
 	readonly #sentForms = new LRUCache<string, SentImageForm>({
 		max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES,
 	});
@@ -403,7 +408,7 @@ export class ImageDescriptions {
 		const images = describableImages(context.messages);
 		if (images.length === 0) return context;
 		await this.#prepareImages(images, model, signal);
-		return { ...context, messages: context.messages.map(message => this.withDescriptions(message, true)) };
+		return { ...context, messages: context.messages.map(message => this.withDescriptions(message, model)) };
 	};
 
 	/**
@@ -535,13 +540,15 @@ export class ImageDescriptions {
 	 * failure note) in the current epoch, each returned once: the session appends them as a notice
 	 * so the model gets them without rewriting the message the image was sent in.
 	 */
-	takeLateDescriptions(): string[] {
-		const epoch = this.#getDeps().sentFormEpoch?.() ?? 0;
+	takeLateDescriptions(model: Model<Api>): string[] {
+		const epoch = this.#getDeps().sentFormEpoch?.(model) ?? 0;
+		const prefix = sentFormPrefix(model);
 		const late: string[] = [];
 		for (const key of this.#sentForms.keys()) {
+			if (!key.startsWith(prefix)) continue;
 			const sent = this.#sentForms.peek(key);
 			if (sent?.epoch !== epoch || !sent.main) continue;
-			const entry = this.#entries.peek(key);
+			const entry = this.#entries.peek(key.slice(prefix.length));
 			const text = entry?.text;
 			// Only a real description is news; another failure note is not.
 			if (entry?.outcome !== "described" || text === undefined || text === sent.announced) continue;
@@ -552,16 +559,17 @@ export class ImageDescriptions {
 	}
 
 	/**
-	 * `message` with each image that has a description replaced by it; other images stay. `frozen`
-	 * (the cached provider requests) sends each image in the form it was first sent in this
-	 * {@link ImageDescriptionDeps.sentFormEpoch}; one-off requests take the newest form.
+	 * `message` with each image that has a description replaced by it; other images stay. With
+	 * `frozenFor` (the cached provider requests to that model) each image goes in the form it was first
+	 * sent to that model in its {@link ImageDescriptionDeps.sentFormEpoch}; one-off requests take the newest form.
 	 */
-	withDescriptions<M extends Message | AgentMessage>(message: M, frozen = false): M {
+	withDescriptions<M extends Message | AgentMessage>(message: M, frozenFor?: Model<Api>): M {
 		const content = describableContent(message);
 		if (!content?.some(block => block.type === "image")) return message;
 		const deps = this.#getDeps();
 		const localRoot = resolveLocalRoot(deps.localProtocolOptions);
-		const epoch = deps.sentFormEpoch?.() ?? 0;
+		const epoch = frozenFor ? (deps.sentFormEpoch?.(frozenFor) ?? 0) : 0;
+		const sentPrefix = frozenFor ? sentFormPrefix(frozenFor) : "";
 		const side = this.#sideRequest.getStore() === true;
 		let replaced = false;
 		const described = content.map(block => {
@@ -570,11 +578,12 @@ export class ImageDescriptions {
 			let text = this.#entries.get(key)?.text;
 			// A sent message keeps its form; a newer description reaches the model through
 			// {@link takeLateDescriptions}, appended after it.
-			if (frozen) {
-				let sent = this.#sentForms.get(key);
+			if (frozenFor) {
+				const sentKey = sentPrefix + key;
+				let sent = this.#sentForms.get(sentKey);
 				if (sent?.epoch !== epoch) {
 					sent = { epoch, text: text ?? null, announced: text ?? null, main: !side };
-					this.#sentForms.set(key, sent);
+					this.#sentForms.set(sentKey, sent);
 				} else if (!side) {
 					sent.main = true;
 				}
