@@ -387,6 +387,8 @@ describe("one-shot side request state", () => {
 				execute: async () => ({ content: [], details: {} }),
 			},
 		]);
+		// Out-of-band tools reach the wire at the next fold; the empty transcript allows one now.
+		await session.proposeHeadRefresh();
 		for (const promptText of ["First question", "Second question"]) {
 			expect((await session.runEphemeralTurn({ promptText })).replyText).toBe("Answer");
 		}

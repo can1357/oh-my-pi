@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai/types";
+import type { ImageContent, Model, ProviderSessionState, StreamOptions } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 const RED_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -34,6 +34,7 @@ const dims = (data: string) => new Bun.Image(Buffer.from(data, "base64")).metada
 async function sentImages(
 	images: ImageContent[],
 	model: Model<"anthropic-messages"> = makeModel(),
+	options: Pick<StreamOptions, "providerSessionState" | "onProviderLatch"> = {},
 ): Promise<WireImage[]> {
 	const { promise, resolve } = Promise.withResolvers<{ messages: Array<{ content: unknown }> }>();
 	const controller = new AbortController();
@@ -55,6 +56,7 @@ async function sentImages(
 			isOAuth: false,
 			signal: controller.signal,
 			onPayload: payload => resolve(payload as never),
+			...options,
 		},
 	);
 	const content = (await promise).messages.at(-1)?.content as Array<{ type: string; content: WireImage[] }>;
@@ -81,6 +83,22 @@ describe("Anthropic many-image payload resizing", () => {
 		const { width, height } = await dims(base64(images[0]));
 		expect(width).toBeLessThanOrEqual(2000);
 		expect(height).toBeLessThanOrEqual(2000);
+	});
+
+	it("keeps already-sent images capped after the count drops back under the threshold", async () => {
+		const large = png(await redPng(2400, 1200));
+		const smalls = Array.from({ length: 20 }, () => png(RED_1X1));
+		const latches: string[] = [];
+		const options = {
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onProviderLatch: (latch: { name: string }) => latches.push(latch.name),
+		};
+		const [crossed] = await sentImages([large, ...smalls], makeModel(), options);
+		expect((await dims(base64(crossed))).width).toBeLessThanOrEqual(2000);
+		// Stepped eviction leaves 20 images: the earlier image keeps its capped bytes.
+		const [dropped] = await sentImages([large, ...smalls.slice(1)], makeModel(), options);
+		expect(base64(dropped)).toBe(base64(crossed));
+		expect(latches).toEqual(["image-cap"]);
 	});
 
 	// Reproduces the 400 "At least one of the image dimensions exceed max allowed size: 8000 pixels"

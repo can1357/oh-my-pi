@@ -541,6 +541,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		if (approvalCheck.required) {
+			if (context?.approvalUnavailable) {
+				cancelPreflight();
+				throw new Error(`Tool "${this.tool.name}" requires approval, but ${context.approvalUnavailable}.`);
+			}
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&

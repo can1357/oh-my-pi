@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -42,7 +42,7 @@ async function expectProviderYieldContract(
 	expect(yieldEnd).toBeGreaterThan(yieldStart);
 	const yieldDeclaration = providerPrompt.slice(yieldStart, yieldEnd);
 	expect(yieldDeclaration).toContain(pooled ? "key: number," : "type?:");
-	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key:");
+	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key");
 }
 
 describe("SDK workpool yield schema", () => {
@@ -91,27 +91,43 @@ describe("SDK workpool yield schema", () => {
 				agentName: "scout",
 				agentDisplayName: "scout",
 				taskDepth: 1,
+				workPoolWorker: true,
 				...extra,
 			});
 			sessions.push(session);
 			return session;
 		}
 
-		it(`keeps the provider yield contract synchronized through a pooled turn (${dialect})`, async () => {
+		it(`keeps a worker's yield bytes identical across pooled, idle and pooled turns (${dialect})`, async () => {
 			const session = await openWorker("workpool-worker");
 			const tool = session.getToolByName("yield")!;
-			expectSchemaShape(tool.parameters, false);
-			await expectProviderYieldContract(session, dialect, false);
+			const worker = JSON.stringify(tool.parameters);
+			expectSchemaShape(tool.parameters, true);
+			await expectProviderYieldContract(session, dialect, true);
 
 			await session.setWorkPoolYieldItems(POOL);
-			expectSchemaShape(tool.parameters, true);
-			expectSchemaShape(session.agent.state.tools.find(candidate => candidate.name === "yield")?.parameters, true);
-			await expectProviderYieldContract(session, dialect, true);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
 			const result = await tool.execute("yield-pool-1", { key: 1, data: { answer: 42 } });
 			expect(result.details).toMatchObject({ type: ["pool#1"], complete: true });
 
 			await session.setWorkPoolYieldItems([]);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
+			await session.setWorkPoolYieldItems([{ id: "pool#2", index: 1 }]);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
+			await expectProviderYieldContract(session, dialect, true);
+		});
+
+		it(`refuses a worker's yield outside a batch (${dialect})`, async () => {
+			const session = await openWorker("workpool-idle");
+			const tool = session.getToolByName("yield")!;
+			await expect(tool.execute("yield-idle", { key: 1, data: "x" })).rejects.toThrow("No workpool batch is active");
+		});
+
+		it(`declares no workpool key for an ordinary subagent (${dialect})`, async () => {
+			const session = await openWorker("ordinary", { workPoolWorker: false });
+			const tool = session.getToolByName("yield")!;
 			expectSchemaShape(tool.parameters, false);
+			expect(tool.description).not.toContain("workpool");
 			await expectProviderYieldContract(session, dialect, false);
 		});
 
@@ -142,45 +158,6 @@ describe("SDK workpool yield schema", () => {
 			const clear = session.setWorkPoolYieldItems([]);
 			await Promise.all([install, clear, session.whenWorkPoolYieldSettled()]);
 			expect(session.getWorkPoolYieldItems()).toEqual([]);
-			await expectProviderYieldContract(session, dialect, false);
-		});
-
-		// Each rejected rebuild must roll back to the last *published* set, never resurrect a
-		// rejected install, surface the failure, and still let the serialization tail settle.
-		it.each([
-			{ name: "a single failing install", refresh: [new Error("rebuild boom")], overlap: false, reinstall: true },
-			{
-				name: "overlapping install and clear that both fail",
-				refresh: [new Error("first boom"), new Error("second boom")],
-				overlap: true,
-				reinstall: false,
-			},
-			{
-				name: "an overlapping install and failing clear",
-				refresh: [undefined, new Error("rebuild boom")],
-				overlap: true,
-				reinstall: true,
-			},
-		])(`rolls back the runtime contract after $name (${dialect})`, async ({ refresh, overlap, reinstall }) => {
-			const session = await openWorker("workpool-rollback");
-			const spy = vi.spyOn(session, "refreshBaseSystemPrompt");
-			for (const outcome of refresh) {
-				if (outcome) spy.mockRejectedValueOnce(outcome);
-				else spy.mockResolvedValueOnce(undefined);
-			}
-			const calls = [session.setWorkPoolYieldItems(POOL)];
-			if (overlap) calls.push(session.setWorkPoolYieldItems([]));
-			for (const [index, call] of calls.entries()) {
-				const outcome = refresh[index];
-				if (outcome) await expect(call).rejects.toThrow(outcome.message);
-				else await call;
-			}
-			expect(session.getWorkPoolYieldItems()).toEqual([]);
-			await session.whenWorkPoolYieldSettled();
-			await expectProviderYieldContract(session, dialect, false);
-			if (!reinstall) return;
-			spy.mockRestore();
-			await session.setWorkPoolYieldItems(POOL);
 			await expectProviderYieldContract(session, dialect, true);
 		});
 
