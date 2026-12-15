@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -240,6 +241,33 @@ describe("continuation artifacts", () => {
 		},
 		30_000,
 	);
+
+	it("orders child change records after inherited history during a continuation copy", async () => {
+		using dir = TempDir.createSync("omp-change-copy-");
+		const file = dir.join("work.ts");
+		const source = ChangeJournal.at(dir.join("source"));
+		source.recordChange({ agent: "Main", tool: "write", path: file, before: null, after: "first" });
+		await source.flush();
+		await withBlockedContinuation(dir, async (manager, root, release) => {
+			const child = SessionManager.inMemory(dir.path());
+			child.adoptArtifactManager(manager.getArtifactManager());
+			const journal = ChangeJournal.at(root);
+			journal.recordChange(
+				{ agent: "child", parent: "Main", tool: "edit", path: file, before: "first", after: "second" },
+				() => child.getArtifactManager().waitForReady?.(),
+			);
+			const reading = journal.read();
+			await expectPending(reading);
+			release();
+			const records = await reading;
+			expect(records.map(record => record.agent)).toEqual(["Main", "child"]);
+			expect(await journal.snapshots(records)).toEqual([
+				{ agent: "Main", before: null, after: "first" },
+				{ agent: "child", before: "first", after: "second" },
+			]);
+			await child.close();
+		});
+	});
 
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");

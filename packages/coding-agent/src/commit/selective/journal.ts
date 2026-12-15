@@ -199,10 +199,11 @@ export class ChangeJournal {
 	 * Record a file write. Appends in call order; failures are logged, never thrown, so a full
 	 * disk cannot fail the edit that triggered the record.
 	 */
-	recordChange(input: ChangeInput): void {
+	recordChange(input: ChangeInput, waitForHistory?: () => Promise<void> | undefined): void {
 		if (input.before === input.after) return;
 		const at = Date.now();
 		this.#enqueue(async () => {
+			if (waitForHistory) await waitForHistory();
 			const record: ChangeRecord = {
 				type: "change",
 				at,

@@ -3094,14 +3094,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Session artifacts (local:// plans, outputs) are never commit material.
 				if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
 				const owner = change.agent ?? journalAgent;
-				journal.recordChange({
-					agent: owner.agent,
-					parent: owner.parent,
-					tool: change.tool,
-					path: change.path,
-					before: change.before,
-					after: change.after,
-				});
+				const artifacts = sessionManager.getArtifactManager();
+				journal.recordChange(
+					{
+						agent: owner.agent,
+						parent: owner.parent,
+						tool: change.tool,
+						path: change.path,
+						before: change.before,
+						after: change.after,
+					},
+					() => artifacts.waitForReady?.(),
+				);
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
