@@ -459,6 +459,32 @@ describe("kernel restart notice claim", () => {
 		}
 	});
 
+	it("disabling ttl after arming disarms the old timer", async () => {
+		await using fake = claimingRegistry();
+		const ttl = { kernelIdleTtlMs: 30 };
+		expect(await fake.cell("arm", ttl)).toBe("none");
+		expect(await fake.cell("disable", { kernelIdleTtlMs: 0 })).toBe("none");
+		await Bun.sleep(80);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+		expect(fake.kernels[0]?.alive).toBe(true);
+		expect(await fake.cell("after old deadline", { kernelIdleTtlMs: 0 })).toBe("none");
+		expect(fake.kernels).toHaveLength(1);
+	});
+
+	it("beginLiveKernelUse holds a kernel against expiry until endLiveKernelUse", async () => {
+		await using fake = claimingRegistry();
+		const ttl = { kernelIdleTtlMs: 30 };
+		expect(await fake.cell("arm", ttl)).toBe("none");
+		// Mirrors executor.ts invokePythonToolRequest: begin before invokeTool, end in finally.
+		fake.registry.beginLiveKernelUse("/tmp", { sessionId: "claimed", ...ttl });
+		await Bun.sleep(80);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+		expect(fake.kernels[0]?.alive).toBe(true);
+		fake.registry.endLiveKernelUse("/tmp", { sessionId: "claimed", ...ttl });
+		await Bun.sleep(80);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
+	});
+
 	it("gives no notice after disposeAll or an explicit reset", async () => {
 		await using fake = claimingRegistry();
 		expect(await fake.cell("first")).toBe("none");
