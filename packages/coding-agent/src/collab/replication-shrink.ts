@@ -55,15 +55,15 @@ import type { SessionEntry } from "../session/session-entries";
  */
 export const MAX_REPLICATED_PAYLOAD_BYTES = 1 * 1024 * 1024;
 
-/** Longest queued-message text a `state` frame carries, in UTF-16 code units, elision marker included. */
-const MAX_QUEUED_TEXT_LENGTH = 4 * 1024;
-
 /**
- * Most text both queued lists of a `state` frame carry in all, in UTF-16 code units. `state` frames are not bounded
- * like events and entries, a queued chip's text expands pasted content, and nothing caps how many messages can be
- * queued; at up to 6 bytes a code unit once JSON-escaped, this holds their texts to about 192 KiB.
+ * The most JSON the `queuedMessages` of a `state` frame takes: the object around the lists, every text and every cut
+ * marker included. `state` frames are not bounded like events and entries, a queued chip's text expands pasted
+ * content, and nothing caps how many messages can be queued, so the lists are cut to fit.
  */
-const MAX_QUEUED_TEXTS_LENGTH = 32 * 1024;
+export const MAX_QUEUED_MESSAGES_BYTES = 32 * 1024;
+
+/** Longest queued-message text, in UTF-16 code units and elision marker included. */
+const MAX_QUEUED_TEXT_LENGTH = 4 * 1024;
 
 /** `customType` of the entry a guest receives in place of one that cannot be shrunk. */
 export const COLLAB_ENTRY_OMITTED_CUSTOM_TYPE = "collab-entry-too-large";
@@ -188,32 +188,72 @@ function itemsElidedMarker(count: number): string {
 	return `…[${count} items elided for collab session]`;
 }
 
+/** What a text takes in an encoded list: its JSON and the comma after it. */
+function listElementBytes(text: string): number {
+	return Buffer.byteLength(JSON.stringify(text)) + 1;
+}
+
 /**
- * The host's queued messages as a `state` frame carries them: each text clipped to {@link MAX_QUEUED_TEXT_LENGTH}
- * and the texts of both lists to {@link MAX_QUEUED_TEXTS_LENGTH} in all, steering first. A list cut for size ends
- * with the marker an oversized array gets, and `liveSteered` stays within the steering entries that remain.
+ * `texts` clipped, each with the room it takes in an encoded list, as far as `room` reaches: `whole` unless a text
+ * was left out. Stops at the first text that does not fit, so a queue of any length is measured in bounded work.
  */
-export function boundQueuedMessages(queued: QueueSnapshot) {
-	let left = MAX_QUEUED_TEXTS_LENGTH;
-	const take = (texts: readonly string[]) => {
-		const out: string[] = [];
-		for (const text of texts) {
-			// `clipString` needs room for its marker.
-			if (left < STRING_ELISION_RESERVE) break;
-			const clipped = clipString(text, Math.min(MAX_QUEUED_TEXT_LENGTH, left));
-			left -= clipped.length;
-			out.push(clipped);
+function measureQueued(texts: readonly string[], room: number): { clipped: string[]; costs: number[]; whole: boolean } {
+	const clipped: string[] = [];
+	const costs: number[] = [];
+	let used = 0;
+	for (const text of texts) {
+		const one = clipString(text, MAX_QUEUED_TEXT_LENGTH);
+		const cost = listElementBytes(one);
+		used += cost;
+		if (used > room) return { clipped, costs, whole: false };
+		clipped.push(one);
+		costs.push(cost);
+	}
+	return { clipped, costs, whole: true };
+}
+
+const sum = (numbers: readonly number[]): number => numbers.reduce((total, n) => total + n, 0);
+
+/**
+ * The host's queued messages as a `state` frame carries them, encoding to at most {@link MAX_QUEUED_MESSAGES_BYTES}
+ * whatever the texts are and however many there are. Each text is clipped to {@link MAX_QUEUED_TEXT_LENGTH}. A queue
+ * that fits goes out as it is. A longer one is cut, steering served first: each list keeps the texts that fit and ends
+ * with the marker an oversized array gets, which is paid for before any text is. `liveSteered` stays within the
+ * steering entries that remain.
+ */
+export function boundQueuedMessages(queued: Pick<QueueSnapshot, "steering" | "followUp" | "liveSteered">) {
+	// The lists share what the encoded object leaves. Their elements each cost their JSON and a comma; a non-empty
+	// list does not encode its last comma, which `room` gives back.
+	const room =
+		MAX_QUEUED_MESSAGES_BYTES -
+		Buffer.byteLength(JSON.stringify({ steering: [], followUp: [], liveSteered: queued.liveSteered })) +
+		Number(queued.steering.length > 0) +
+		Number(queued.followUp.length > 0);
+	const steering = measureQueued(queued.steering, room);
+	const followUp = measureQueued(queued.followUp, room);
+	if (steering.whole && followUp.whole && sum(steering.costs) + sum(followUp.costs) <= room) {
+		return { steering: steering.clipped, followUp: followUp.clipped, liveSteered: queued.liveSteered };
+	}
+	let left = room;
+	for (const texts of [queued.steering, queued.followUp]) {
+		if (texts.length > 0) left -= listElementBytes(itemsElidedMarker(texts.length));
+	}
+	const take = (texts: readonly string[], measured: { clipped: string[]; costs: number[] }) => {
+		let kept = 0;
+		for (const cost of measured.costs) {
+			if (cost > left) break;
+			left -= cost;
+			kept++;
 		}
-		const kept = out.length;
-		if (kept < texts.length) out.push(itemsElidedMarker(texts.length - kept));
-		return { texts: out, kept };
+		const cut = texts.length - kept;
+		return { items: cut > 0 ? [...measured.clipped.slice(0, kept), itemsElidedMarker(cut)] : measured.clipped, kept };
 	};
-	const steering = take(queued.steering);
-	const followUp = take(queued.followUp);
+	const cutSteering = take(queued.steering, steering);
+	const cutFollowUp = take(queued.followUp, followUp);
 	return {
-		steering: steering.texts,
-		followUp: followUp.texts,
-		liveSteered: Math.min(queued.liveSteered, steering.kept),
+		steering: cutSteering.items,
+		followUp: cutFollowUp.items,
+		liveSteered: Math.min(queued.liveSteered, cutSteering.kept),
 	};
 }
 

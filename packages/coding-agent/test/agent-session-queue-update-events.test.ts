@@ -139,6 +139,19 @@ describe("AgentSession queue_update events", () => {
 		await running;
 	});
 
+	it("lists the texts of getQueuedMessages without the rich text behind them", async () => {
+		const { target, running } = await claimLiveSteer(false);
+		await target.followUp("then ship it");
+
+		const { richText, ...texts } = target.getQueuedMessages();
+		expect(richText).toBeDefined();
+		expect(texts).toEqual({ steering: ["use tabs"], followUp: ["then ship it"], liveSteered: 1 });
+		expect(target.getQueuedMessageTexts()).toStrictEqual(texts);
+
+		await target.abort();
+		await running;
+	});
+
 	it("keeps a live-steered message listed until the run restores it", async () => {
 		const { target, updates, running } = await claimLiveSteer(true);
 		await running;
