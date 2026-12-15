@@ -121,6 +121,7 @@
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls padded with over 1MiB of insignificant whitespace by compacting the executed arguments on replay ([#22900](https://github.com/can1357/oh-my-pi/issues/22900) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls padded with over 1MiB of insignificant whitespace by compacting the executed arguments on replay ([#22945](https://github.com/can1357/oh-my-pi/pull/22945) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.6.1] - 2026-12-14
 
