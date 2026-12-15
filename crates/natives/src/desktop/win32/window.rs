@@ -1781,9 +1781,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			nodes[0].ref_.clone()
 		};
 		// The menu's popup has no title, so its item is found by its point:

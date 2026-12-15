@@ -106,7 +106,11 @@ impl CanvasStore {
 }
 
 fn stale() -> DesktopError {
-	DesktopError::invalid_coordinate_frame("not a current canvas basis for this window")
+	DesktopError::invalid_coordinate_frame(
+		"not a current canvas basis for this window: the window moved, resized or was replaced (its \
+		 canvases were dropped), or the ID is from another window; call `win.canvasBasis()` again \
+		 and rebuild the scene for its dimensions",
+	)
 }
 
 impl Worker {

@@ -488,7 +488,7 @@ pub(crate) fn dispatching() -> CoreResult<()> {
 
 /// Time the current operation has left before it must answer, less
 /// [`DEADLINE_MARGIN`] for the reply; `None` when it has no deadline.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn time_left() -> Option<Duration> {
 	CURRENT
 		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))

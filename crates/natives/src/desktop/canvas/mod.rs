@@ -40,6 +40,26 @@ fn invalid(message: impl Into<String>) -> DesktopError {
 	DesktopError::invalid_coordinate_frame(message)
 }
 
+/// A scene ID that is not live for this exact frame: never created, dropped,
+/// created for another window or observation, or discarded with a replaced
+/// basis. Indistinguishable on purpose; another frame's scene is not revealed.
+fn unknown_canvas(id: u32) -> DesktopError {
+	DesktopError::stale_ref(format!(
+		"unknown canvas {id} for this window and basis/observation ID: it was dropped, belongs to \
+		 another ID, or was discarded when the window moved or resized; `win.canvases(id)` lists \
+		 the live scenes for this ID, and `win.canvas(id,{{op:\"create\"}})` makes a new one"
+	))
+}
+
+/// Labels a mark that parsed but cannot be drawn, so it reads as a bad mark,
+/// not as a stale basis or observation.
+fn invalid_mark(mut error: DesktopError, label: &str) -> DesktopError {
+	error
+		.message
+		.insert_str(0, &format!("invalid {label} (the canvas is unchanged): "));
+	error
+}
+
 /// Committed mark IDs are listed back-to-front. Selection and the transient
 /// preview belong to this canvas; neither is an OS clipboard or OS selection.
 #[napi(object)]
@@ -240,7 +260,12 @@ impl Scene {
 
 	/// `ids` sorted ascending, when each names a distinct committed mark.
 	fn known(&self, ids: &[u32]) -> CoreResult<Vec<u32>> {
-		let unknown = || DesktopError::stale_ref("unknown or duplicate mark ID in this canvas");
+		let unknown = || {
+			DesktopError::stale_ref(
+				"unknown or duplicate mark ID in this canvas: use the IDs returned by `add`/`addMany` \
+				 for this canvas, each once",
+			)
+		};
 		if ids.len() > self.marks.len() {
 			return Err(unknown());
 		}
@@ -359,9 +384,7 @@ impl CanvasStore {
 			.scenes
 			.get(&id)
 			.filter(|s| s.matches(target, observation, size))
-			.ok_or_else(|| {
-				DesktopError::stale_ref("canvas does not belong to this target and observation frame")
-			})
+			.ok_or_else(|| unknown_canvas(id))
 	}
 
 	#[cfg(test)]
@@ -437,7 +460,8 @@ impl CanvasStore {
 				}
 				if self.scenes.len() == MAX_CANVASES {
 					return Err(invalid(format!(
-						"a session holds at most {MAX_CANVASES} canvases; drop one first"
+						"a session holds at most {MAX_CANVASES} canvases; drop one with `op:\"drop\"` \
+						 (`win.canvases(id)` lists them)"
 					)));
 				}
 				reserve_ids(&mut self.last_id, 1)?;
@@ -467,12 +491,10 @@ impl CanvasStore {
 			return Ok(result);
 		};
 		let std::collections::btree_map::Entry::Occupied(entry) = self.scenes.entry(id) else {
-			return Err(DesktopError::stale_ref("unknown canvas ID"));
+			return Err(unknown_canvas(id));
 		};
 		if !entry.get().matches(target, observation, size) {
-			return Err(DesktopError::stale_ref(
-				"canvas does not belong to this target and observation frame",
-			));
+			return Err(unknown_canvas(id));
 		}
 		if matches!(command, C::Drop { .. }) {
 			entry.remove();
@@ -488,7 +510,7 @@ impl CanvasStore {
 				scene.clipboard.clear();
 			},
 			C::Add { mark, .. } | C::Preview { mark, .. } => {
-				let ink = Arc::new(mark.compile()?);
+				let ink = Arc::new(mark.compile().map_err(|e| invalid_mark(e, "mark"))?);
 				scene.capacity(1, ink.points())?;
 				if matches!(command, C::Preview { .. }) {
 					scene.preview = Some(ink);
@@ -509,10 +531,10 @@ impl CanvasStore {
 					.iter()
 					.enumerate()
 					.map(|(i, mark)| {
-						mark.compile().map(Arc::new).map_err(|mut e| {
-							e.message.insert_str(0, &format!("marks[{i}]: "));
-							e
-						})
+						mark
+							.compile()
+							.map(Arc::new)
+							.map_err(|e| invalid_mark(e, &format!("marks[{i}]")))
 					})
 					.collect::<CoreResult<Vec<_>>>()?;
 				scene.capacity(inks.len(), inks.iter().map(|ink| ink.points()).sum())?;
@@ -731,8 +753,12 @@ impl DesktopSession {
 			);
 		}
 		let json = command_json.into_utf8()?;
-		let command = serde_json::from_slice(json.as_slice())
-			.map_err(|e| invalid(format!("invalid canvas command: {e}")))?;
+		let command = serde_json::from_slice(json.as_slice()).map_err(|e| {
+			invalid(format!(
+				"invalid canvas command or mark JSON (the basis and canvases are unchanged; fix the \
+				 command): {e}"
+			))
+		})?;
 		let core = Arc::clone(&self.core);
 		let token = core.cancellation.token();
 		let target = Target::parse(target.into_utf8()?.as_str()?);

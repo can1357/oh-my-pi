@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `DesktopSession.axQuery` is replaced by `axFind`, which returns `{ nodes, complete, visited, truncated, unread }` so an empty result from a partial walk is distinguishable from absence
+
 ### Added
 
 - `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
@@ -16,6 +20,11 @@
 
 - A window's title is no longer part of its identity: a retitled window (a terminal spinner, an unsaved mark) keeps its canvas basis, scoped observations and owner checks, and repeating `canvasBasis` keeps its canvases.
 - macOS element clicks aim at a visible part of a control whose center is covered and refuse when no part is reachable; AX reads retry a briefly busy app once, stop walking an unresponsive one, prefer the visible rows of huge tables, and wait for Chromium/Electron renderers detected by their app class.
+- Reads after input to a window (captures, observations, AX snapshots, finds, deltas, element reads) first wait once, briefly, for that app's UI to settle: AX notifications on macOS (≤1.5 s), a stable window/AX-root fingerprint elsewhere (≤0.6 s).
+- Key names `minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `backquote` and `bracketleft`/`bracketright` press the main-keyboard key; unknown names suggest close matches.
+- A desktop addon older than the host names its missing methods, path and release and the rebuild step, instead of failing with `… is not a function`.
+- Canvas errors say how to recover: list scenes with `canvases`, rebind with `canvasBasis` after a move or resize, and tell an invalid mark (canvas unchanged) from stale geometry.
+- macOS background element clicks scroll a clipped element that offers scroll-into-view into view once, re-check it and click the confirmed point; AX messaging timeouts are capped by the call's remaining time.
 - `scroll` on X11 and Wayland treats `dx`/`dy` as pixels like Windows (one wheel notch per 100 px) instead of one notch per unit, and refuses scrolls over 27,300 px per axis
 - Windows takeover input stops with `UserIntervened` at the user's first key, click or pointer move, releasing anything it held, as on macOS and X11
 

@@ -222,7 +222,11 @@ export declare class DesktopSession {
   keyChord(target: string, keys: Array<string>, opts?: PointerOptions | undefined | null): Promise<DesktopFocusReturn | undefined | null>
   raiseWindow(windowId: string): Promise<undefined>
   axSnapshot(target: string, opts?: AxSnapshotOptions | undefined | null): Promise<AxSnapshot>
-  axQuery(target: string, query: AxQuery): Promise<Array<AxNode>>
+  /**
+   * Elements of `target` matching `query`, with whether the search read the
+   * whole window (an empty result is proof of absence only when complete).
+   */
+  axFind(target: string, query: AxQuery): Promise<AxFindResult>
   /**
    * Accessibility hit-test at global logical desktop coordinates; needs no
    * prior capture.
@@ -1870,6 +1874,35 @@ export interface AxDeltaNode {
   actions: Array<string>
   /** Native direct children, before filtering or traversal limits. */
   childCount: number
+}
+
+/**
+ * What `axFind` matched, and how much of the window the search read: an
+ * empty or short `nodes` proves absence only when `complete`.
+ */
+export interface AxFindResult {
+  /** Matching elements in tree order, at most the query's `limit`. */
+  nodes: Array<AxNode>
+  /**
+   * Every element under the window was read with every property: no
+   * budget stopped the walk, no element kept children unread and none
+   * failed to read. Elements the app destroyed mid-walk are absent, not
+   * unread. Stopping at `limit` matches does not clear it.
+   */
+  complete: boolean
+  /** Elements read. */
+  visited: number
+  /**
+   * The node or depth budget stopped the walk, or an element had more
+   * children than were read.
+   */
+  truncated: boolean
+  /**
+   * Elements known to be unread: children left under oversized elements
+   * plus elements that failed to read. A budget stop leaves an uncounted
+   * remainder besides.
+   */
+  unread: number
 }
 
 export interface AxNode {

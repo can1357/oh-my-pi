@@ -330,3 +330,39 @@ fn invalid_or_oversized_geometry_cannot_replace_pending_mark() {
 			.is_err()
 	);
 }
+
+#[test]
+fn canvas_errors_name_the_recovery_and_tell_bad_marks_from_stale_scenes() {
+	let mut f = Fixture::new();
+	let canvas = f.create();
+	let bad = json!({"kind":"circle","center":[0,0],"radius":-1});
+	let error = f
+		.apply(json!({"op":"add","canvas":canvas,"mark":&bad}))
+		.err()
+		.expect("invalid mark");
+	assert_eq!(error.code, ErrorCode::InvalidCoordinateFrame);
+	assert!(
+		error
+			.message
+			.starts_with("invalid mark (the canvas is unchanged): "),
+		"{}",
+		error.message
+	);
+	let error = f
+		.apply(json!({"op":"addMany","canvas":canvas,"marks":[&bad]}))
+		.err()
+		.expect("invalid mark");
+	assert!(error.message.starts_with("invalid marks[0] "), "{}", error.message);
+	f.apply(json!({"op":"drop","canvas":canvas})).unwrap();
+	for error in [
+		f.apply(json!({"op":"clear","canvas":canvas}))
+			.err()
+			.expect("dropped canvas"),
+		f.store
+			.render_rgba(&f.target, "generation-2", f.size, canvas, false)
+			.unwrap_err(),
+	] {
+		assert_eq!(error.code, ErrorCode::StaleRef);
+		assert!(error.message.contains("`win.canvases(id)`"), "{}", error.message);
+	}
+}

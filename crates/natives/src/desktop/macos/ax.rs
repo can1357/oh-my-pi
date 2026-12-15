@@ -5,6 +5,7 @@ pub(super) mod open_menu;
 mod placement;
 mod popup;
 mod selection;
+pub(super) mod settle;
 pub(crate) mod type_ahead;
 
 use std::{
@@ -1999,6 +2000,81 @@ fn require_shown_in(pid: libc::pid_t, element: &AXUIElement, hit_test: bool) -> 
 	placement::require_shown(&AppPlacement { app, pid }, &Node(element.retain()), hit_test)
 }
 
+/// Brings `element`, about to take a background pointer click, into its
+/// scroll view when its center is clipped there and no other point of it
+/// takes the click ([`placement::scroll_into_view`]). Before anything is
+/// sent, a click checked for opening a menu (`refuse_menu`) is refused on a
+/// menu or popup button, whose final point could not be judged unscrolled.
+/// Returns whether it scrolled; the caller then reads the element anew.
+pub(super) fn scroll_clipped_for_click(
+	element: &AXUIElement,
+	mode: DeliveryMode,
+	refuse_menu: bool,
+) -> CoreResult<bool> {
+	if !click_judges_placement(mode) {
+		return Ok(false);
+	}
+	let pid = element_pid(element)?;
+	let Some(app) = probe_application(pid) else {
+		return Ok(false);
+	};
+	let node = Node(element.retain());
+	let mut app = AppPlacement { app, pid };
+	let Some(bounds) = placement::Placement::bounds(&app, &node) else {
+		return Ok(false);
+	};
+	if placement::pointer_place(&app, &node, bounds)? != placement::Place::Clipped {
+		return Ok(false);
+	}
+	if refuse_menu && open_menu::may_open("AXPress", || open_menu::role_of(element)) {
+		return Err(DesktopError::ax_failed(
+			"the menu button is scrolled out of view, so nothing was clicked: a background click \
+			 would open its menu. Scroll it into view (el.perform(\"scrolltovisible\") if \
+			 el.actions() offers it), read the window again, then click it with takeover",
+		));
+	}
+	Ok(placement::scroll_into_view(&mut app, &node)?.is_some())
+}
+
+/// What [`placement::Scroll`] holds across a scroll: role, title and
+/// description, and window number.
+#[derive(PartialEq)]
+struct ScrollIdentity {
+	role:        String,
+	title:       Option<String>,
+	description: Option<String>,
+	window:      u32,
+}
+
+impl placement::Scroll for AppPlacement {
+	type Identity = ScrollIdentity;
+
+	fn identity(&self, element: &Node) -> Option<ScrollIdentity> {
+		Some(ScrollIdentity {
+			role:        copy_string(&element.0, "AXRole")?,
+			title:       copy_string(&element.0, "AXTitle"),
+			description: copy_string(&element.0, "AXDescription"),
+			window:      element_window(&element.0).as_deref().and_then(window_id)?,
+		})
+	}
+
+	fn scroll(&mut self, element: &Node, action: &str) -> CoreResult<()> {
+		control::check()?;
+		control::dispatching()?;
+		let error = send_action(&element.0, action);
+		ax_result(error, format!("AX action '{action}' answered {error:?}"))
+	}
+
+	fn intervention(&mut self) -> CoreResult<()> {
+		control::check()?;
+		control::intervention::check_press()
+	}
+
+	fn wait(&mut self, duration: Duration) -> CoreResult<()> {
+		control::wait(duration)
+	}
+}
+
 /// An element compared by `CFEqual`.
 struct Node(CFRetained<AXUIElement>);
 
@@ -3208,10 +3284,35 @@ fn create_system_wide() -> CFRetained<AXUIElement> {
 }
 
 fn set_timeout(element: &AXUIElement) -> CoreResult<()> {
+	let timeout = budgeted_timeout(AX_TIMEOUT_SECONDS, control::time_left()).ok_or_else(|| {
+		DesktopError::timeout(
+			"the desktop operation ran out of time while reading accessibility; read the window again",
+		)
+	})?;
 	// SAFETY: The retained AX element remains valid for the synchronous timeout
 	// update.
-	let error = unsafe { element.set_messaging_timeout(AX_TIMEOUT_SECONDS) };
-	ax_result(error, "AXUIElementSetMessagingTimeout(2.0) failed")
+	let error = unsafe { element.set_messaging_timeout(timeout) };
+	ax_result(error, "AXUIElementSetMessagingTimeout failed")
+}
+
+/// Shortest messaging timeout worth setting: zero would restore the system
+/// default, far longer than any remaining budget.
+const MIN_TIMEOUT_SECONDS: f32 = 0.001;
+
+/// `normal` capped by the operation's remaining reply budget; `None` when
+/// that budget cannot fund a positive timeout, so the read must not start.
+fn budgeted_timeout(normal: f32, left: Option<Duration>) -> Option<f32> {
+	let Some(left) = left else {
+		return Some(normal);
+	};
+	let left = left.as_secs_f32();
+	(left >= MIN_TIMEOUT_SECONDS).then(|| normal.min(left))
+}
+
+/// Whether a read that failed after `took` may be retried: only a short
+/// failure, and only while the remaining budget covers another as long.
+fn may_retry_busy_read(took: Duration, left: Option<Duration>) -> bool {
+	took.as_secs_f32() < PROBE_TIMEOUT_SECONDS && left.is_none_or(|left| left > took)
 }
 
 #[cfg(test)]
@@ -3227,7 +3328,8 @@ fn retry_busy_read<T>(mut read: impl FnMut() -> Result<T, AXError>) -> Result<T,
 	let started = Instant::now();
 	match read() {
 		Err(AXError::CannotComplete)
-			if started.elapsed().as_secs_f32() < PROBE_TIMEOUT_SECONDS && control::check().is_ok() =>
+			if may_retry_busy_read(started.elapsed(), control::time_left())
+				&& control::check().is_ok() =>
 		{
 			read()
 		},
@@ -4799,6 +4901,22 @@ mod tests {
 			 it; wrote 75; the control now reads 0. The app may have clamped, rounded or not taken \
 			 it: inspect the target before writing again"
 		);
+	}
+
+	#[test]
+	fn messaging_timeouts_and_busy_retries_fit_the_remaining_reply_budget() {
+		use super::{budgeted_timeout, may_retry_busy_read};
+		let ms = Duration::from_millis;
+		let near = |got: Option<f32>, want: f32| got.is_some_and(|got| (got - want).abs() < 1e-6);
+		assert!(near(budgeted_timeout(2.0, None), 2.0));
+		assert!(near(budgeted_timeout(2.0, Some(ms(5_000))), 2.0));
+		assert!(near(budgeted_timeout(2.0, Some(ms(300))), 0.3));
+		// Zero would restore the system default, so no timeout is set at all.
+		assert_eq!(budgeted_timeout(2.0, Some(Duration::ZERO)), None);
+		assert!(may_retry_busy_read(ms(100), None));
+		assert!(may_retry_busy_read(ms(100), Some(ms(150))));
+		assert!(!may_retry_busy_read(ms(100), Some(ms(80))));
+		assert!(!may_retry_busy_read(ms(600), None));
 	}
 
 	#[test]

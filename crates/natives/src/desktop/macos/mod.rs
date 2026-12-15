@@ -53,6 +53,7 @@ use super::{
 	control::{self, OperationToken},
 	error::{CoreResult, DesktopError},
 	frame::FrameGeometry,
+	input_settle::InputSettle,
 	keys::KeyName,
 	types::{
 		AxTextSelection, CaptureCaps, DesktopCapabilities, DesktopDisplay, DesktopWindow,
@@ -391,6 +392,12 @@ impl Backend for MacosBackend {
 		let mac = ax::mac_handle(element)?;
 		let (entry_front, (target, event, _aimed)) = EntryFront::before(skylight::front_pid, || {
 			ax::require_element_read_as(mac)?;
+			// A clipped element is scrolled into view once; the ref is then
+			// checked again, and the point, owner, row and menu checks below are
+			// all made at its new place.
+			if ax::scroll_clipped_for_click(mac, click.mode, click.checks_menu_press())? {
+				ax::require_element_read_as(mac)?;
+			}
 			let (target, event) = locate_element_click(self, element, click)?;
 			// The click goes to the element's frame as read just now; no press
 			// is posted once the app has sorted another row into that place.
@@ -479,6 +486,10 @@ impl Backend for MacosBackend {
 
 	fn ax(&mut self) -> Option<&mut dyn AxBackend> {
 		Some(&mut self.ax)
+	}
+
+	fn settle_input(&mut self, settle: &InputSettle, token: &OperationToken) {
+		ax::settle::settle_input(settle, token);
 	}
 }
 

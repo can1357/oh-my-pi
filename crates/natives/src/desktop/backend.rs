@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
@@ -7,6 +7,7 @@ use super::{
 	control::OperationToken,
 	error::{CoreResult, DesktopError, ErrorCode},
 	frame::FrameGeometry,
+	input_settle::{self, InputSettle},
 	keys::KeyName,
 	menus::DesktopMenuItem,
 	text_range::TextSelectRequest,
@@ -591,6 +592,26 @@ pub trait Backend: Send {
 	}
 	fn raise_window(&mut self, id: &str, token: &OperationToken) -> CoreResult<()>;
 	fn ax(&mut self) -> Option<&mut dyn AxBackend>;
+	/// Before a read, waits until what `settle`'s input went to stops
+	/// changing ([`input_settle`]): bounded, ended by a cancel of `token`, and
+	/// never failing the read. This default reads a cheap fingerprint of the
+	/// windows ([`input_settle::fingerprint`]) until two reads in a row
+	/// agree, for at most [`input_settle::POLLED_CAP`] after the input.
+	fn settle_input(&mut self, settle: &InputSettle, token: &OperationToken) {
+		let now = Instant::now();
+		let until =
+			input_settle::wait_until(settle.sent, input_settle::POLLED_CAP, now, token.deadline());
+		if now >= until || token.check().is_err() {
+			return;
+		}
+		let settled = input_settle::until_stable(
+			|| input_settle::fingerprint(self, settle.window.as_deref()),
+			until,
+			Instant::now,
+			|pause| token.wait(pause),
+		);
+		log::debug!("read after input waited {:?} to settle: {settled:?}", now.elapsed());
+	}
 }
 
 pub trait AxBackend {

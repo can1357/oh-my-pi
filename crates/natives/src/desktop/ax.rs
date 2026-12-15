@@ -11,7 +11,7 @@ use super::{
 	backend::AxBackend,
 	control,
 	error::{CoreResult, DesktopError, ErrorCode},
-	types::{AxNode, AxQuery, AxSnapshot, AxSnapshotOptions, DesktopWindow},
+	types::{AxFindResult, AxNode, AxQuery, AxSnapshot, AxSnapshotOptions, DesktopWindow},
 };
 
 #[derive(Clone)]
@@ -1685,13 +1685,22 @@ pub(super) fn query(
 	registry: &mut AxRegistry,
 	window: &WindowRoot,
 	query: &AxQuery,
-) -> CoreResult<Vec<AxNode>> {
+) -> CoreResult<AxFindResult> {
 	let target = &window.id;
 	let generation = registry.begin_read(window, false);
 	let root = &window.element;
 	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Read);
-	let Some(tree) = walk_raw(backend, root.clone(), 0, false, &mut state)? else {
-		return Ok(Vec::new());
+	let tree = walk_raw(backend, root.clone(), 0, false, &mut state)?;
+	let unread = state.unread.saturating_add(state.skipped - state.vanished);
+	let mut found = AxFindResult {
+		nodes: Vec::new(),
+		complete: !state.truncated && unread == 0 && !state.partial,
+		visited: state.visited,
+		truncated: state.truncated,
+		unread,
+	};
+	let Some(tree) = tree else {
+		return Ok(found);
 	};
 	registry.finish_visible_read(window);
 	let identities = ReadIdentities::new(root, Some(&tree), &state);
@@ -1728,7 +1737,8 @@ pub(super) fn query(
 		}
 	}
 	registry.remember_root(window);
-	Ok(result)
+	found.nodes = result;
+	Ok(found)
 }
 
 pub fn register_node(
@@ -2457,6 +2467,15 @@ mod tests {
 		window: &DesktopWindow,
 		query: &AxQuery,
 	) -> CoreResult<Vec<AxNode>> {
+		find_result(backend, registry, window, query).map(|found| found.nodes)
+	}
+
+	fn find_result(
+		backend: &mut dyn AxBackend,
+		registry: &mut AxRegistry,
+		window: &DesktopWindow,
+		query: &AxQuery,
+	) -> CoreResult<AxFindResult> {
 		let root = WindowRoot::listed(backend, window.clone())?;
 		super::query(backend, registry, &root, query)
 	}
@@ -4021,6 +4040,48 @@ mod tests {
 		let s = snapshot(&mut m, &mut AxRegistry::default(), &window(), &Default::default()).unwrap();
 		assert!(s.truncated);
 		assert!(s.text.ends_with("; some children not read"), "{}", s.text);
+	}
+	#[test]
+	fn empty_find_reports_whether_the_walk_read_the_whole_window() {
+		let links = AxQuery { role: Some("link".into()), ..Default::default() };
+		let mut whole = Mock {
+			props: [(1, p("window", Some("Title"))), (2, p("button", Some("Go")))].into(),
+			children: [(1, vec![2])].into(),
+			..Default::default()
+		};
+		let found = find_result(&mut whole, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(found.complete && !found.truncated);
+		assert_eq!((found.visited, found.unread), (2, 0));
+		// An element the app destroyed mid-walk is absent, not unread.
+		whole.children.insert(1, vec![2, 3]);
+		whole.destroyed.insert(3);
+		let found = find_result(&mut whole, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.complete, "a vanished element must not make the search partial");
+
+		// An unreadable element may be the link: [] is not proof of absence.
+		let mut unreadable = Mock {
+			props: [(1, p("window", Some("Title"))), (3, p("button", Some("Go")))].into(),
+			children: [(1, vec![2, 3])].into(),
+			..Default::default()
+		};
+		let found =
+			find_result(&mut unreadable, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(!found.complete && !found.truncated);
+		assert_eq!(found.unread, 1);
+
+		// A list with more rows than were read keeps the rest unread.
+		let mut long = Mock {
+			props: [(1, p("window", Some("Title"))), (2, p("list", None)), (3, p("row", None))].into(),
+			children: [(1, vec![2]), (2, vec![3])].into(),
+			long: [(2, 50)].into(),
+			..Default::default()
+		};
+		let found = find_result(&mut long, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(!found.complete && found.truncated);
+		assert_eq!(found.unread, 49);
 	}
 	#[test]
 	fn unreadable_subtree_is_skipped_with_trailer() {
