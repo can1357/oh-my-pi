@@ -83,6 +83,11 @@ export interface ArtifactManagerApi {
 	getPath(id: string): Promise<string | null>;
 }
 
+/** Forward links let open spills follow later renames without retaining move history on the manager. */
+interface SpillLocation {
+	moved?: { paths: readonly ProjectPathMove[]; next: SpillLocation };
+}
+
 /**
  * Manages spill storage for a session.
  *
@@ -97,6 +102,7 @@ export interface ArtifactManagerApi {
  */
 export class ArtifactManager implements ArtifactManagerApi {
 	#nextId = 0;
+	#spillLocation: SpillLocation = {};
 	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string;
 	#sessionDir: string | null;
@@ -128,6 +134,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
 		this.#dir = remapMovePath(this.#dir, paths);
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
+		const next: SpillLocation = {};
+		this.#spillLocation.moved = { paths, next };
+		this.#spillLocation = next;
 	}
 
 	adoptContinuation(dir: string, sessionDir: string | null, ready: Promise<void>): void {
@@ -157,7 +166,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 	}
 
-	async #finishSpill(id: string, source: string): Promise<string> {
+	async #finishSpill(id: string, source: string, location: SpillLocation): Promise<string> {
+		// Renames move the open file itself. A continuation only copied its prefix.
+		for (let move = location.moved; move; move = move.next.moved) source = remapMovePath(source, move.paths);
 		if (source === path.join(this.#dir, spillFileName(id))) return id;
 		using _writer = this.projectMoveWriter.enter();
 		for (;;) {
@@ -186,7 +197,10 @@ export class ArtifactManager implements ArtifactManagerApi {
 			try {
 				const handle = await fs.open(filePath, "wx");
 				await handle.close();
-				if (dir === this.#dir) return { id, path: filePath, finishSpill: () => this.#finishSpill(id, filePath) };
+				if (dir === this.#dir) {
+					const location = this.#spillLocation;
+					return { id, path: filePath, finishSpill: () => this.#finishSpill(id, filePath, location) };
+				}
 			} catch (err) {
 				if (dir === this.#dir && !isEexist(err)) throw err;
 			}

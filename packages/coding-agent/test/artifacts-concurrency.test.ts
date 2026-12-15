@@ -1,6 +1,9 @@
 import { expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { spillFileName, TempDir } from "@oh-my-pi/pi-utils";
+import { waitFor } from "./fixtures/daemon-harness";
 
 async function read(manager: ArtifactManager, id: string): Promise<string> {
 	const file = await manager.getPath(id);
@@ -33,3 +36,43 @@ it("does not clobber a model-written spill name created after scanning", async (
 	expect(await Bun.file(modelFile).text()).toBe("model notes");
 	expect(await read(manager, second)).toBe("second");
 });
+
+it.each(["none", "before", "after"] as const)(
+	"keeps an open OutputSink spill across a project rename (continuation: %s)",
+	async continuation => {
+		using dir = TempDir.createSync("omp-open-spill-");
+		const manager = new ArtifactManager(dir.join("old", "session"), null);
+		const allocation = await manager.allocatePath();
+		const sink = new OutputSink({ allocateArtifact: async () => allocation, spillThreshold: 4, artifactMaxBytes: 0 });
+		const continueIn = async (project: string) => {
+			const root = dir.join(project, "continued");
+			await fs.cp(manager.dir, root, { recursive: true });
+			manager.adoptContinuation(root, null, Promise.resolve());
+		};
+
+		try {
+			const prefix = "p".repeat(128 * 1024);
+			sink.push(prefix);
+			await waitFor(async () => (await fs.stat(allocation.path)).size > 0, "prefix to reach disk");
+
+			if (continuation === "before") await continueIn("old");
+			const from = dir.join("old");
+			const to = dir.join("new");
+			manager.projectMoveWriter.freeze();
+			await fs.rename(from, to);
+			manager.adoptProjectPaths([{ from, to }]);
+			manager.projectMoveWriter.thaw();
+			if (continuation === "after") await continueIn("new");
+
+			sink.push("suffix");
+			const result = await sink.dump();
+			expect(result.artifactError).toBeUndefined();
+			if (!result.artifactId) throw new Error("Missing output ID");
+			if (continuation === "none") expect(result.artifactId).toBe(allocation.id);
+			else expect(result.artifactId).not.toBe(allocation.id);
+			expect(await read(manager, result.artifactId)).toBe(`${prefix}suffix`);
+		} finally {
+			await sink.dispose();
+		}
+	},
+);
