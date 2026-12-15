@@ -112,6 +112,15 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 	};
 }
 
+/** Deletion command for a direct Kitty band on the normal screen, keeping the uploaded image data. */
+export function inlinePlacementDeletion(row: string): string | undefined {
+	if (!row.includes("\x1b_Ga=p,")) return undefined;
+	const match = DIRECT_KITTY.exec(row);
+	if (!match) return undefined;
+	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+	return kittyDeletePlacement(Number(match[1]), Number(match[2]), multiplexer);
+}
+
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
 export function rasterDamage(previous: readonly string[], next: readonly string[]): Uint8Array | undefined {
 	let damage: Uint8Array | undefined;

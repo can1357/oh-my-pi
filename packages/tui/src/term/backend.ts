@@ -23,7 +23,6 @@
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
-import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type {
 	FramePlan,
 	HistoryRowMark,
@@ -35,7 +34,6 @@ import type {
 import { dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
-import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
@@ -54,7 +52,7 @@ import {
 } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import type { Theme } from "../theme/contract";
-import { padTo, sliceColumns, truncate, visibleWidth } from "../text/width";
+import { padTo, sliceColumns, spaces, truncate, visibleWidth } from "../text/width";
 import {
 	type Block,
 	type Cell,
@@ -333,14 +331,7 @@ function layerAnchor(node: UiNode): string {
 }
 
 /** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
-function composite(
-	rows: string[],
-	block: Block,
-	top: number,
-	left: number,
-	width: number,
-	fullscreenSession: boolean,
-): void {
+function composite(rows: string[], block: Block, top: number, left: number, width: number): void {
 	for (let i = 0; i < block.rows.length; i++) {
 		const target = top + i;
 		if (target < 0 || target >= rows.length) continue;
@@ -349,30 +340,12 @@ function composite(
 		const cellWidth = visibleWidth(cell);
 		const before = padTo(base, left);
 		const afterStart = left + cellWidth;
-		// The tail keeps the base row's cells right of the overlay.
-		let after = "";
-		if (afterStart < width) {
-			const full = padTo(base, width);
-			// Placeholder colors and diacritics are image coordinates, not decoration.
-			after =
-				fullscreenSession && full.includes(KITTY_PLACEHOLDER)
-					? sliceColumns(full, afterStart, width)
-					: sliceAfter(full, afterStart);
-		}
-		rows[target] = `${before}\x1b[0m${cell}\x1b[0m${after}`;
+		// Keep styling (including Kitty image and placement IDs) on the far side.
+		// If the sheet cut through a wide glyph, leave its uncovered cells blank.
+		const after = afterStart < width ? sliceColumns(base, afterStart, width) : "";
+		const gap = spaces(width - afterStart - visibleWidth(after));
+		rows[target] = `${before}\x1b[0m${cell}\x1b[0m${gap}${after}`;
 	}
-}
-
-function sliceAfter(text: string, column: number): string {
-	// Re-measured by the writer; styles of the cut prefix are reset above.
-	let col = 0;
-	let index = 0;
-	for (const { segment } of segmentGraphemes(Bun.stripANSI(text))) {
-		if (col >= column) break;
-		col += Bun.stringWidth(segment);
-		index += segment.length;
-	}
-	return Bun.stripANSI(text).slice(index);
 }
 
 /** Whether `rows` start with the `count` rows of `emitted` in history. */
@@ -1130,12 +1103,11 @@ export class TermBackend {
 					right: left + overlayCols,
 					firstHit: hits.length,
 				});
-			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
-				fullscreenSession && this.#options.images
+				this.#options.images && block.rows.length > 0
 					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
-			composite(rows, block, top, left, width, fullscreenSession);
+			composite(rows, block, top, left, width);
 			restore?.();
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
