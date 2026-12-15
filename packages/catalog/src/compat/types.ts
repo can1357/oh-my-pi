@@ -30,6 +30,8 @@ export interface CompiledFamily {
 export interface CompiledRevisionPrefix {
 	prefix: string;
 	anywhere?: boolean;
+	/** A bare two-digit revision is separator-collapsed: `45` reads as `4.5`. */
+	collapsed?: boolean;
 }
 
 interface CompiledIdentityOverrideFields {
