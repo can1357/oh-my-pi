@@ -2,6 +2,7 @@
 
 use std::{
 	ffi::c_void,
+	mem::size_of,
 	ptr::{null, null_mut},
 	slice,
 	sync::{
@@ -20,13 +21,15 @@ use windows_sys::{
 			Audio::{
 				AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
 				AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-				AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, eCapture, eConsole, eRender,
+				AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+				WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
 			},
 			Multimedia::WAVE_FORMAT_IEEE_FLOAT,
 		},
 		System::{
 			Com::{
-				CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+				CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+				CoUninitialize,
 			},
 			Threading::{CreateEventW, SetEvent, WaitForSingleObject},
 		},
@@ -45,6 +48,9 @@ const IID_IMMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa956_64d2_9614_4f35_a74
 const IID_IAUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9_ad4c_dbfa_4c32_b178_c2f5_68a7_03b2);
 const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294_acfc_3146_4483_a7bf_addc_a7c2_60e2);
 const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID::from_u128(0xc8ad_bd64_e71e_48a0_a4de_185c_395c_d317);
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+	GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
 #[repr(C)]
 struct RawComInterface<V> {
@@ -267,6 +273,7 @@ struct BaseStream {
 	_enumerator: ComPtr<MmDeviceEnumeratorVtable>,
 	event:       Arc<OwnedEvent>,
 	buffer_size: u32,
+	channels:    u16,
 	_apartment:  ComApartment,
 }
 
@@ -324,25 +331,52 @@ impl BaseStream {
 		let client: ComPtr<AudioClientVtable> =
 			ComPtr::new(client_raw, "IMMDevice::Activate(IAudioClient)")?;
 
+		// Capture keeps the endpoint's own channel layout and `run_capture`
+		// folds it to mono: on some endpoints (a stereo virtual mixer, a
+		// four-channel USB interface) the shared-mode channel matrixer behind
+		// AUTOCONVERTPCM delivers silence when it folds capture channels to
+		// mono, while its sample-rate conversion alone stays reliable.
+		let (channels, channel_mask) = if data_flow == eCapture {
+			mix_channel_layout(&client)?
+		} else {
+			(1, None)
+		};
+		let block_align = channels
+			.checked_mul(4)
+			.ok_or_else(|| "WASAPI channel count is too large".to_owned())?;
 		let bytes_per_second = config
 			.sample_rate
-			.checked_mul(4)
+			.checked_mul(u32::from(block_align))
 			.ok_or_else(|| "WASAPI sample rate is too large".to_owned())?;
-		let format = WAVEFORMATEX {
-			wFormatTag:      WAVE_FORMAT_IEEE_FLOAT as u16,
-			nChannels:       1,
-			nSamplesPerSec:  config.sample_rate,
-			nAvgBytesPerSec: bytes_per_second,
-			nBlockAlign:     4,
-			wBitsPerSample:  32,
-			cbSize:          0,
+		let format = WAVEFORMATEXTENSIBLE {
+			Format:        WAVEFORMATEX {
+				wFormatTag:      if channel_mask.is_some() {
+					WAVE_FORMAT_EXTENSIBLE
+				} else {
+					WAVE_FORMAT_IEEE_FLOAT as u16
+				},
+				nChannels:       channels,
+				nSamplesPerSec:  config.sample_rate,
+				nAvgBytesPerSec: bytes_per_second,
+				nBlockAlign:     block_align,
+				wBitsPerSample:  32,
+				cbSize:          if channel_mask.is_some() {
+					(size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16
+				} else {
+					0
+				},
+			},
+			Samples:       WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+			dwChannelMask: channel_mask.unwrap_or(0),
+			SubFormat:     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
 		};
 		let stream_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
 			| AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 			| AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 		let buffer_duration = i64::from(config.period_ms) * 3 * 10_000;
 		// SAFETY: the client is live and `format` remains valid for the duration
-		// of this synchronous initialization call.
+		// of this synchronous initialization call; WASAPI reads the extensible
+		// tail only when `cbSize` covers it.
 		let hr = unsafe {
 			(client.vtable().initialize)(
 				client.as_void(),
@@ -350,7 +384,7 @@ impl BaseStream {
 				stream_flags,
 				buffer_duration,
 				0,
-				&format,
+				(&raw const format).cast::<WAVEFORMATEX>(),
 				null(),
 			)
 		};
@@ -399,6 +433,7 @@ impl BaseStream {
 			_enumerator: enumerator,
 			event,
 			buffer_size,
+			channels,
 			_apartment: apartment,
 		})
 	}
@@ -713,7 +748,13 @@ fn run_capture(
 	stop: &AtomicBool,
 	sink: &mut CaptureSink,
 ) -> Result<(), RunError> {
+	let channels = usize::from(stream.base.channels);
 	let silent = vec![0.0_f32; stream.base.buffer_size as usize];
+	let mut mono = if channels == 1 {
+		Vec::new()
+	} else {
+		vec![0.0_f32; stream.base.buffer_size as usize]
+	};
 	'events: loop {
 		if stop.load(Ordering::Acquire) {
 			return Ok(());
@@ -787,10 +828,27 @@ fn run_capture(
 							"IAudioCaptureClient::GetBuffer returned null".to_owned(),
 						));
 					}
-					// SAFETY: WASAPI returned `frames` readable mono IEEE-float
-					// samples for the format used to initialize this client.
-					let samples = unsafe { slice::from_raw_parts(data.cast::<f32>(), frames as usize) };
-					sink(samples);
+					// SAFETY: WASAPI returned `frames` readable interleaved
+					// IEEE-float frames in the channel layout used to initialize
+					// this client.
+					let samples =
+						unsafe { slice::from_raw_parts(data.cast::<f32>(), frames as usize * channels) };
+					if channels == 1 {
+						sink(samples);
+					} else {
+						let Some(mono) = mono.get_mut(..frames as usize) else {
+							// SAFETY: release balances the successful buffer
+							// acquisition.
+							let _ = unsafe {
+								(stream.capture.vtable().release_buffer)(stream.capture.as_void(), frames)
+							};
+							return Err(RunError::Other(
+								"WASAPI capture packet exceeds the endpoint buffer".to_owned(),
+							));
+						};
+						downmix(samples, channels, mono);
+						sink(mono);
+					}
 				}
 			}
 
@@ -801,6 +859,44 @@ fn run_capture(
 		}
 	}
 	Ok(())
+}
+
+/// Channel count of the endpoint's shared-mode mix format, plus its speaker
+/// mask when that format is extensible.
+fn mix_channel_layout(client: &ComPtr<AudioClientVtable>) -> VoiceResult<(u16, Option<u32>)> {
+	let mut mix: *mut WAVEFORMATEX = null_mut();
+	// SAFETY: the client is live and `mix` receives a CoTaskMem allocation.
+	let hr = unsafe { (client.vtable().get_mix_format)(client.as_void(), &mut mix) };
+	check_hresult(hr, "IAudioClient::GetMixFormat")?;
+	if mix.is_null() {
+		return Err("IAudioClient::GetMixFormat returned null".to_owned());
+	}
+	// SAFETY: WASAPI returned a readable WAVEFORMATEX followed by `cbSize`
+	// extra bytes, which hold the extensible tail when the tag says so.
+	let base = unsafe { mix.read_unaligned() };
+	let extensible = base.wFormatTag == WAVE_FORMAT_EXTENSIBLE
+		&& usize::from(base.cbSize) >= size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>();
+	let mask = if extensible {
+		// SAFETY: `cbSize` covers the extensible tail checked above.
+		Some(unsafe { mix.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned() }.dwChannelMask)
+	} else {
+		None
+	};
+	// SAFETY: GetMixFormat allocates with CoTaskMemAlloc and nothing else
+	// holds the pointer.
+	unsafe { CoTaskMemFree(mix.cast()) };
+	if base.nChannels == 0 {
+		return Err("IAudioClient::GetMixFormat reported zero channels".to_owned());
+	}
+	Ok((base.nChannels, mask))
+}
+
+/// Fold interleaved frames to mono by averaging their channels.
+fn downmix(interleaved: &[f32], channels: usize, mono: &mut [f32]) {
+	let scale = (channels as f32).recip();
+	for (sample, frame) in mono.iter_mut().zip(interleaved.chunks_exact(channels)) {
+		*sample = frame.iter().sum::<f32>() * scale;
+	}
 }
 
 // We deliberately omit `IMMNotificationClient`: a live endpoint stays selected
