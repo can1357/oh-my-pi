@@ -72,6 +72,13 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * `false`: a provider rate limit (HTTP 429) ends the request after one
+	 * attempt, with its retry hint kept in the error (see
+	 * `StreamOptions.retryRateLimits`). A transport sets it per request when it
+	 * answers an error by sending the request to another model.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /** The route options a request's credential lookups read. */
@@ -139,6 +146,25 @@ export async function resolveGatewayApiKey(
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
 	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, serviceTier));
+}
+
+/**
+ * Whether {@link resolveGatewayApiKey} resolves a credential for this request
+ * on `model`, without sending anything: `sessionId` and `serviceTier` are the
+ * ones dispatch itself takes from the request.
+ */
+export async function gatewayCanServe(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	sessionId: string,
+	signal: AbortSignal,
+	peer: string,
+	serviceTier?: ServiceTier,
+): Promise<boolean> {
+	signal.throwIfAborted();
+	const resolved = await resolveGatewayApiKey(opts, model, sessionId, signal, peer, serviceTier);
+	signal.throwIfAborted();
+	return !("status" in resolved);
 }
 
 /**

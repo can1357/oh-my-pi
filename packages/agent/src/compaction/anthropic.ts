@@ -247,6 +247,7 @@ export interface AnthropicNativeCompactionOptions
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
+			| "retryRateLimits"
 			| "forceReasoningOff"
 			| "omitDemotedReasoning"
 		>,
@@ -291,6 +292,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			retryRateLimits: options.retryRateLimits,
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
