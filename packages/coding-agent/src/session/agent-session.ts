@@ -3151,7 +3151,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
-			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
+			await this.#advisors.onPrimaryTurnEnd(messages, context, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
 		});
 		this.yieldQueue = new YieldQueue({
