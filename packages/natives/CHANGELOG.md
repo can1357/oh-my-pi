@@ -18,7 +18,7 @@
 
 ### Changed
 
-- `diffLines` and `structuredPatchHunks` allocate less memory when files start with many unchanged lines ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- `diffLines` and `structuredPatchHunks` allocate less memory when files start with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
