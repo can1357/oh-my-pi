@@ -154,5 +154,7 @@ export interface TerminalDriver {
 	 * width (`preserve`, in-place resize). Absent: true.
 	 */
 	replaysOnResize?(): boolean;
+	/** An interrupted history fill needs the whole ledger in a shutdown flush, even before resize settles. */
+	needsReplayOnFlush?(): boolean;
 	setTitle(title: string): void;
 }

@@ -493,6 +493,11 @@ export class FrameWriter {
 		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
 	}
 
+	/** A resize canceled an acknowledged fill but has not yet replaced its missing history. */
+	needsReplayOnFlush(): boolean {
+		return this.#refill !== undefined;
+	}
+
 	/** Write bytes that bypass frame diffing (protocol messages). */
 	writeRaw(data: string): void {
 		if (data) this.#send(data);
@@ -545,6 +550,8 @@ export class FrameWriter {
 		if (this.#fill) {
 			// Scrollback holds part of the replay: the settle replays it again (see #settle).
 			this.#refill = this.#fill.kind;
+			// A graceful stop before the settle must respect append's promise not to clear history.
+			this.#replayAppends = this.#refill === "append";
 			this.#fill = undefined;
 		}
 		if (!this.#resize) {
@@ -795,6 +802,7 @@ export class FrameWriter {
 			this.#fill = undefined;
 		}
 		if (history?.kind === "replay") {
+			this.#refill = undefined;
 			if (this.#replayAppends) this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}
@@ -1429,8 +1437,8 @@ export class FrameWriter {
 			else if (mode === "append" && widthChanged) replay = "append";
 		}
 		// An interrupted fill left part of its replay in scrollback: replay it whole again.
+		// Keep the debt through an asynchronous anchor probe or fullscreen layer until the replay arrives.
 		if (this.#refill && canReplay) replay ??= this.#refill;
-		this.#refill = undefined;
 		if (replay === "rebuild" || (ownsGrid && !tx.inPlace)) {
 			// Fused with the next inline frame: leave the borrow, clear, replay.
 			this.#pendingClear = true;

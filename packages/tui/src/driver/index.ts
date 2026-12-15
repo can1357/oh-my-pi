@@ -580,6 +580,7 @@ export function createTerminalDriver(
 		},
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
+		needsReplayOnFlush: () => writer.needsReplayOnFlush(),
 		writeRaw: (data: string) => {
 			if (!running) return;
 			writer.writeRaw(data);
