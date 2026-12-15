@@ -144,12 +144,14 @@ discovery {
     canonical-family-token "claude" "gemini" "gpt"
     wrapper-prefix "duo-chat-"
     synthetic-prefix "hf:"
+    display-token "GLM" "DeepSeek" "MiniMax"
 }
 ```
 
 `recover-canonical-params` names providers whose runtime discovery recovers intrinsic base-model parameters from the bundled canonical reference index. `borrow-responses-route` declares sibling-gateway groups whose bundled catalogs hint the responses route; a provider may belong to at most one group. `responses-route-models` pins exact ids onto a provider's responses route. `billing-variant-suffix` declares suffixes (`-free`, `-contributor`) that share a transport with their base id; nothing else — pricing in particular — is derived from the base SKU.
 `trailing-marker` declares routing/quantization markers (`[-:]<marker>$`) a reseller appends without changing model identity; `reference-only-trailing-marker` markers are stripped only when recovering bundled metadata for a proxied id or matching catalog metrics (`int`/`tps`), never during canonical coalescing. `frontier-fold-trailing-marker` names the reference-only markers, declared before it, whose routes the model frontier chart plots as the model they serve; these routes are separately priced, so a custom model's cost fallback never borrows a price across one. A reference-only marker left out (`search`) keeps its own point and still lends pricing. `pro-reasoning-alias` names the reviewed base ids the generator projects `-pro` reasoning aliases from, per provider; `pro-reasoning-sweep` names providers swept for stale generated aliases during regeneration.
 `canonical-family-token` lists the vendor-lineage tokens that anchor generator-side canonical-family extraction and attached-version separator insertion (`gpt5` → `gpt-5`) — deliberately broader than the class taxonomy so open-weight lineages without a compat class still coalesce. `wrapper-prefix` and `synthetic-prefix` declare reseller wrapper (`duo-chat-`) and synthetic namespace (`hf:`) prefixes stripped during canonical candidate expansion; the candidate-generation and scoring algorithms stay in `scripts/equivalence.ts`, but every authored token they consume lives here.
+`display-token` lists alphabetic brand tokens in their canonical spelling; `cleanModelName` rewrites every case variant bounded by non-letters in a display name (`Glm 5.3`, `deepseek-chat` → `GLM 5.3`, `DeepSeek-chat`), so bundled, discovered, and custom names agree.
 
 ## Cascade grammar
 
