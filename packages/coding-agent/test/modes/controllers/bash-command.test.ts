@@ -57,6 +57,7 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 		runs.push({ run, deferred: options?.deferred === true });
 		return { record: vi.fn() };
 	});
+	const composerField = {};
 	const ctx = {
 		session: {
 			isStreaming: options.streaming ?? false,
@@ -78,7 +79,12 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 			}),
 		},
 		settings: Settings.isolated({ "terminal.showImages": options.showImages ?? true }),
-		shell: { size: () => ({ columns: 80, rows: 24 }) },
+		// Defaults for the PTY interceptor registered before executeBash runs (#21727);
+		// individual tests may override these via Object.assign.
+		composer: { field: composerField, setKeyPassthrough: vi.fn() },
+		keybindings: { matches: () => false },
+		interceptInput: vi.fn(() => () => {}),
+		shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => composerField },
 		toolOutputExpanded: false,
 		presentExecRun,
 		showError: vi.fn(),
@@ -225,6 +231,8 @@ describe("bash shortcut command", () => {
 
 	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () => {
 		const { ctx, executeBash, run } = createCwdContext("/tmp");
+		// This run must take the PTY path, so its resolved shell is supported.
+		ctx.settings.getShellConfig = () => ({ shell: "/bin/zsh", args: [], env: {}, prefix: undefined });
 		let interceptors: ((event: InputEvent) => boolean)[] = [];
 		let globalExpansions = 0;
 		const ctrlO = key("ctrl+o", "\x0f");
@@ -253,7 +261,15 @@ describe("bash shortcut command", () => {
 		let onStdin: BashPtyOptions["onStdin"];
 		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
 			onStdin = options?.pty?.onStdin;
+			// Before the native writer exists, keys are taken by the interceptor
+			// (not the draft) and buffered until onStdin assigns the writer (#21727).
+			expect(passthrough).toBe(true);
+			expect(interceptors).toHaveLength(1);
+			pressed.earlyAnswer = press({ type: "key", key: key("a", "a", "a") });
+			pressed.earlyPaste = press({ type: "paste", paste: { text: "early" } });
+			expect(written).toEqual([]);
 			onStdin?.(data => written.push(data));
+			expect(written).toEqual(["a", "\x1b[200~early\x1b[201~"]);
 			expect(passthrough).toBe(true);
 			// The command is blocked on `read` while the user types in the composer.
 			pressed.answer = press({ type: "key", key: key("y", "y", "y") });
@@ -274,10 +290,12 @@ describe("bash shortcut command", () => {
 
 		await run("read -k 1 answer");
 		expect(passthrough).toBe(false);
-		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
+		expect(written).toEqual(["a", "\x1b[200~early\x1b[201~", "y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
 		expect(globalExpansions).toBe(0);
 		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
 		expect(pressed).toEqual({
+			earlyAnswer: true,
+			earlyPaste: true,
 			answer: true,
 			nanoWrite: true,
 			paste: true,
@@ -294,6 +312,57 @@ describe("bash shortcut command", () => {
 		// A native start notification queued behind completion must not reclaim the composer.
 		onStdin?.(data => written.push(data));
 		expect(passthrough).toBe(false);
+		expect(interceptors).toHaveLength(0);
+	});
+
+	it("leaves keys to the composer for a non-PTY run", async () => {
+		const { ctx, executeBash, run } = createCwdContext("/tmp");
+		// A bash shell never takes the PTY path, so this run stays non-PTY.
+		ctx.settings.getShellConfig = () => ({ shell: "/bin/bash", args: [], env: {}, prefix: undefined });
+		let interceptors: ((event: InputEvent) => boolean)[] = [];
+		const field = {};
+		let passthrough = false;
+		let passthroughCalls: boolean[] = [];
+		const press = (event: InputEvent): boolean => interceptors.some(handler => handler(event));
+		Object.assign(ctx, {
+			composer: {
+				field,
+				setKeyPassthrough: (on: boolean) => {
+					passthrough = on;
+					passthroughCalls.push(on);
+				},
+			},
+			keybindings: { matches: () => false },
+			shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => field },
+			interceptInput: (handler: (event: InputEvent) => boolean) => {
+				interceptors = [handler, ...interceptors];
+				return () => {
+					interceptors = interceptors.filter(entry => entry !== handler);
+				};
+			},
+		});
+		const written: string[] = [];
+		const pressed: Record<string, boolean> = {};
+		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
+			// No interceptor was registered and passthrough never engaged, so keys
+			// fall through to the draft instead of being buffered for a PTY.
+			expect(options?.pty).toBeUndefined();
+			expect(passthrough).toBe(false);
+			expect(passthroughCalls).toEqual([]);
+			expect(interceptors).toHaveLength(0);
+			pressed.answer = press({ type: "key", key: key("a", "a", "a") });
+			pressed.paste = press({ type: "paste", paste: { text: "early" } });
+			// Even if a writer somehow appeared, nothing was buffered to flush.
+			options?.pty?.onStdin?.(data => written.push(data));
+			expect(written).toEqual([]);
+			return bashResult(undefined, { output: "ok" });
+		});
+
+		await run("echo hi");
+		expect(passthrough).toBe(false);
+		expect(passthroughCalls).toEqual([]);
+		expect(pressed).toEqual({ answer: false, paste: false });
+		expect(written).toEqual([]);
 		expect(interceptors).toHaveLength(0);
 	});
 
