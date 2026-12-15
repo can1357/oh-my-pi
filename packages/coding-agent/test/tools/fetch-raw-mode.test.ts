@@ -190,6 +190,55 @@ describe("raw URL response bytes", () => {
 	});
 });
 
+describe("literal URL fallback for read selectors", () => {
+	it.each(["125-220", "125-125", "125-", "125+2", "raw:125", "125:raw"])(
+		"reports the bounds instead of fetching :%s as part of the URL",
+		async selector => {
+			const { read, request } = stubbed(numbered("line", 3), "text/plain");
+			const url = "https://example.com/pull/42";
+			const { text, details } = await read(`${url}:${selector}`);
+			expect(text).toContain("Line 125 is beyond end of URL output (3 lines total)");
+			expect(details?.finalUrl).toBe(url);
+			expect(request).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("treats a single line supplied by a range argument as an explicit selector", async () => {
+		const { session, request } = stubbed(numbered("line", 3), "text/plain");
+		const params = { path: "https://example.com/pull/42", range: "125" };
+		const { content } = await new ReadTool(session).execute("call", params);
+		expect(content[0]).toMatchObject({ text: expect.stringContaining("Line 125 is beyond end of URL output") });
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports an empty 204 response for :1 even when the literal URL serves another page", async () => {
+		const session = makeSession();
+		const url = "https://example.com/doc";
+		session.fetch = mockFetch(input =>
+			String(input) === url ? new Response(null, { status: 204 }) : new Response("different page"),
+		);
+		const { text, details } = await reader(session)(`${url}:1`);
+		expect(text).toContain("The URL output is empty.");
+		expect(details?.finalUrl).toBe(url);
+	});
+
+	it("preserves a ranged read failure instead of returning the literal page", async () => {
+		const { session, read, request } = stubbed("short page", "text/plain");
+		// Only the ranged fetch needs an artifact; a literal retry would succeed.
+		const error = new Error("Cannot allocate URL artifact");
+		session.allocateOutputArtifact = () => Promise.reject(error);
+		await expect(read("https://example.com/doc:2-4")).rejects.toBe(error);
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it("still resolves a bare numeric suffix that belongs to a resource identifier", async () => {
+		const url = `${serve("record", "text/plain")}/lookup?pid=diva2:2075459`;
+		const { text, details } = await reader(makeSession())(url);
+		expect(details?.finalUrl).toBe(url);
+		expect(text).toContain("record");
+	});
+});
+
 describe("read URL with multi-range selector (regression: was stuck on URL → 404)", () => {
 	it("routes :A-B,C-D to the multi-range builder against the cached body", async () => {
 		const { read, request } = stubbed(numbered("content", 40), "text/plain");

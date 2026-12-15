@@ -1214,7 +1214,9 @@ function attachSelectorToReadPath(
 			: withoutQuestion;
 	const urlTarget = parseReadUrlTarget(urlInput);
 	if (urlTarget) {
-		const merged = mergeParsedSelector(urlTarget.sel, rangeSel, wantRaw);
+		// A separately supplied line is never part of the URL. Keep it explicit as :N-N, not an ambiguous :N.
+		const urlRange = rangeSel?.replace(/^(\d+)$/, "$1-$1");
+		const merged = mergeParsedSelector(urlTarget.sel, urlRange, wantRaw);
 		if (merged === undefined) return undefined;
 		let base = urlTarget.path;
 		if (merged && /^(?:https?:\/\/|www\.)[^/?#]+$/i.test(base)) base = `${base}/`;
@@ -2449,7 +2451,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const urlSel = parsedUrlTarget.sel;
 			const urlRaw = isRawSelector(urlSel);
 			if (urlSel.kind === "lines" || urlSel.kind === "tail") {
-				// `…/A8:A1:59` or `?pid=diva2:2075459` names a resource, not line 59 of what precedes the colon.
+				// A bare :N may name a resource (`…/A8:A1:59`, `?pid=diva2:2075459`). Retrying an
+				// explicit range or :raw as part of the URL can silently fetch a different page.
+				const mayBeLiteral = urlSel.kind === "lines" && !urlRaw && /:\d+$/.test(readPath);
 				const literal = () => executeReadUrl(this.session, { path: readPath, raw: false }, signal);
 				let entry: ReadUrlEntry;
 				try {
@@ -2457,7 +2461,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						ensureArtifact: true,
 					});
 				} catch (error) {
-					if (error instanceof ToolAbortError || signal?.aborted) throw error;
+					if (!mayBeLiteral || error instanceof ToolAbortError || signal?.aborted) throw error;
 					return await literal().catch(() => {
 						throw error;
 					});
@@ -2470,7 +2474,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						programmatic,
 						immutable: true,
 					});
-				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
+				// Even an empty response owns :1; report the empty page instead of trying a different URL.
+				if (mayBeLiteral && urlSel.ranges[0].startLine > Math.max(1, countTextLines(entry.content))) {
 					return await literal().catch(selected);
 				}
 				return selected();
