@@ -438,6 +438,66 @@ describe("ModelRegistry", () => {
 			expect(registry.find("opencode-go", "jev-1.13-free")?.baseUrl).toBe("https://opencode.ai/inference/systemone");
 			expect(registry.getProviderBaseUrl("opencode-go")).toBe("https://opencode.ai/inference/go/v1");
 		});
+
+		test.each(["usage", "model refresh"])("skips expired OpenCode Go keys detected by %s", async detectedBy => {
+			const provider = "opencode-go";
+			const model = "deepseek-v4.1-flash";
+			const currentKey = "go-current";
+			const staleName = "DeepSeek V4.1 Flash 1017";
+			const currentName = "DeepSeek V4.1 Flash 1214";
+			const window = { status: "ok", percent: 5, resetsAt: new Date(Date.now() + 60_000).toISOString() };
+			const rejection = { error: { code: "api_key_expired", message: "This API key has expired." } };
+			let expired = false;
+			const fetch: FetchImpl = async (input, init) => {
+				const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+				const current = request.headers.get("authorization") === `Bearer ${currentKey}`;
+				switch (request.url) {
+					case "https://opencode.ai/zen/go/v1/usage":
+						return expired && !current
+							? Response.json(rejection, { status: 401 })
+							: Response.json({ usage: { rolling: window, weekly: window, monthly: window } });
+					case "https://opencode.ai/inference/go/v1/models":
+						return expired && !current
+							? Response.json(rejection, { status: 401 })
+							: Response.json({ data: [{ id: model, name: current ? currentName : staleName }] });
+					default:
+						return new Response(null, { status: 404 });
+				}
+			};
+			const authPath = path.join(tempDir, "agent.db");
+			const usageFetch = Object.assign(fetch, { preconnect: globalThis.fetch.preconnect });
+			const openAuth = async () => {
+				const storage = await AuthStorage.create(authPath, { usageFetch });
+				await storage.credentials.reload();
+				return storage;
+			};
+			let auth = await openAuth();
+			try {
+				for (const key of ["go-expired-one", "go-expired-two", currentKey]) {
+					await auth.credentials.upsert(provider, { type: "api_key", key, source: "login" });
+				}
+				const registry = () => new ModelRegistry(auth, modelsJsonPath, { fetch, cacheDbPath: cacheDb });
+				const initial = registry();
+				await initial.refreshProvider(provider, "online");
+				expect(initial.find(provider, model)?.name).toBe(staleName);
+
+				expired = true;
+				if (detectedBy === "usage") {
+					await auth.usage.reports({ provider });
+					auth.close();
+					auth = await openAuth();
+					expect(await auth.keys.peek(provider)).toBe(currentKey);
+				}
+				const refreshed = registry();
+				await refreshed.refreshProvider(provider, "online");
+				expect(refreshed.find(provider, model)?.name).toBe(currentName);
+				const offline = registry();
+				await offline.refreshProvider(provider, "offline");
+				expect(offline.find(provider, model)?.name).toBe(currentName);
+			} finally {
+				auth.close();
+			}
+		});
 	});
 
 	describe("provider compat overrides", () => {

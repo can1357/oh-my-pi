@@ -1,5 +1,5 @@
 import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
-import { ProviderHttpError } from "../error";
+import { OpenAIHttpError, ProviderHttpError } from "../error";
 import type {
 	CredentialRankingStrategy,
 	UsageFetchContext,
@@ -88,16 +88,6 @@ function buildWindowLimit(descriptor: (typeof OPENCODE_GO_WINDOWS)[number], payl
 	};
 }
 
-async function readUpstreamErrorMessage(response: Response): Promise<string | undefined> {
-	try {
-		const payload = (await response.json()) as unknown;
-		if (!isRecord(payload) || !isRecord(payload.error)) return undefined;
-		return typeof payload.error.message === "string" ? payload.error.message : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 async function fetchOpenCodeGoUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
 	if (params.provider !== OPENCODE_GO_PROVIDER) return null;
 	const credential = params.credential;
@@ -126,10 +116,12 @@ async function fetchOpenCodeGoUsage(params: UsageFetchParams, ctx: UsageFetchCon
 			// ok:null (unknown). Other non-ok statuses are transient — return
 			// null so the cached last-good report serves through them.
 			if (response.status === 401 || response.status === 403) {
-				const detail = await readUpstreamErrorMessage(response);
+				const payload: unknown = await response.json().catch(() => undefined);
+				const { detail, code } = OpenAIHttpError.parseEnvelope(payload, undefined);
 				throw new ProviderHttpError(
 					`OpenCode Go usage endpoint returned ${response.status}${detail ? `: ${detail}` : ""}`,
 					response.status,
+					{ code: url === `${DEFAULT_ENDPOINT}${USAGE_PATH}` && !response.redirected ? code : undefined },
 				);
 			}
 			ctx.logger?.warn("OpenCode Go usage fetch failed", {
@@ -187,6 +179,7 @@ export const opencodeGoUsageProvider: UsageProvider = {
 	fetchUsage: fetchOpenCodeGoUsage,
 	supports: params => params.provider === OPENCODE_GO_PROVIDER && params.credential.type === "api_key",
 	validatesCredentials: true,
+	expiredApiKeyCode: "api_key_expired",
 };
 
 /**

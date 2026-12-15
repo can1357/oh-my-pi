@@ -281,6 +281,19 @@ describe("OpenCode Go usage via the upstream endpoint", () => {
 			expect(after).toBeUndefined();
 			expect(auth.usage.authRejection(provider, row.id)).toBe(401);
 		}
+		expect(await auth.keys.peek(provider)).toBe("opencode-go-key");
+	});
+
+	it.each([
+		{ key: "opencode-go-key", baseUrl: "https://gateway.example/opencode/v1" },
+		{ key: "ref:opencode", baseUrl: undefined },
+	])("does not disable a stored key on an expiry report for $key at $baseUrl", async ({ key, baseUrl }) => {
+		const auth = await open(key);
+		respond = () => Response.json({ error: { code: "api_key_expired", message: "Expired" } }, { status: 401 });
+		const [row] = auth.credentials.list(provider);
+		await auth.usage.reports({ provider, baseUrlResolver: () => baseUrl });
+		expect(auth.usage.authRejection(provider, row.id)).toBe(401);
+		expect(await auth.keys.peek(provider)).toBe(key === "ref:opencode" ? "sk-resolved-secret" : key);
 	});
 
 	it("expires last-good usage 24h after the last success even when failures re-cache it", async () => {

@@ -401,6 +401,7 @@ class RemoteSessions
 export class RemoteUsage
 	extends remoteClass<AuthStorageProtocol>()(
 		{
+			retireExpiredApiKeys: "call",
 			invalidate: "call",
 			history: "callSync",
 			observe: "notify",
