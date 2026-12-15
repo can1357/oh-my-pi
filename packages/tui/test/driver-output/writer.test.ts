@@ -217,6 +217,22 @@ describe("images", () => {
 		expect(vt.transcript()).toEqual(["top", "", "", "", "more", "status", "new"]);
 	});
 
+	it("erases the rows an anchored image covered when it shrinks out of the viewport", () => {
+		const vt = new Vt({ columns: 30, rows: 8 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		vt.present({ viewport: ["head", ...anchoredRows(sixel, 3)], cursor: null });
+		const mark = vt.writes.length;
+		vt.present({ viewport: [...anchoredRows(sixel, 3)], cursor: null });
+		const bytes = vt.since(mark);
+		// The head row's string is replaced and the still-equal reserved row below it is
+		// damaged by the old anchor at the dropped row: both erase before the image redraws,
+		// so no stale pixels survive on the row the shrinking image used to cover.
+		const beforeImage = bytes.slice(0, bytes.indexOf(sixel));
+		expect(beforeImage.split("\r\x1b[0m\x1b[K").length - 1).toBe(2);
+		expect(bytes.indexOf(sixel)).toBeGreaterThanOrEqual(0);
+		expect(vt.screen().slice(0, 3)).toEqual(["", "", ""]);
+	});
+
 	it("erases an anchored image's last row before drawing the image, never after", () => {
 		const vt = new Vt({ columns: 30, rows: 8 });
 		vt.present({ viewport: ["prose", "stale one", "stale two", "stale three", "more"], cursor: null });
