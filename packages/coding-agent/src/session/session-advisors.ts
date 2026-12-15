@@ -674,9 +674,9 @@ export class SessionAdvisors {
 	#advisorContinuation: { userMessage: AgentMessage | undefined } | undefined;
 	/**
 	 * The previous clean terminal answer of the current primary run, retained
-	 * only until the next turn boundary. A turn whose committed input consists
-	 * solely of advisor cards starts an advisor continuation even when the note
-	 * was queued while the previous turn was still streaming.
+	 * until the next turn boundary, run start, or reset. A turn whose committed
+	 * input consists solely of advisor cards starts an advisor continuation even
+	 * when the note was queued while the previous turn was still streaming.
 	 */
 	#advisorTerminalBoundary:
 		| {
@@ -750,7 +750,7 @@ export class SessionAdvisors {
 			messages[previousTerminal.messageIndex] === previousTerminal.message
 		) {
 			const input = messages.slice(previousTerminal.endIndex, currentMessageIndex);
-			if (input.length > 0 && input.every(isAdvisorCard)) {
+			if (input.every(isAdvisorCard)) {
 				this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(messages) };
 			}
 		}

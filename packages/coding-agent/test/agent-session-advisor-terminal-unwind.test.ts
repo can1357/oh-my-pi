@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
 	type MockHandler,
@@ -11,6 +12,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { messageTexts } from "./helpers/agent-session-8";
 import { createTestRegistry, disposeTestSessions, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
@@ -206,23 +208,9 @@ const LIVE_STOP = {
 	NEXT_PROMPT: "ADVISOR_STOP_NEXT_PROMPT",
 } as const;
 
-function messageText(message: unknown): string {
-	if (!message || typeof message !== "object" || !("content" in message)) return "";
-	const content = message.content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	const texts: string[] = [];
-	for (const part of content as readonly unknown[]) {
-		if (typeof part === "string") texts.push(part);
-		else if (part && typeof part === "object" && "text" in part && typeof part.text === "string")
-			texts.push(part.text);
-	}
-	return texts.join("\n");
-}
-
-function countMarker(messages: readonly unknown[], marker: string): number {
+function countMarker(messages: readonly Message[], marker: string): number {
 	let total = 0;
-	for (const message of messages) total += messageText(message).split(marker).length - 1;
+	for (const text of messageTexts(messages)) total += text.split(marker).length - 1;
 	return total;
 }
 
@@ -364,7 +352,7 @@ async function runLiveAdvisorStopScenario(options: { mixed: boolean; toolStep?: 
 		await harness.session.waitForIdle();
 		const reviewMessages =
 			harness.advisorMock.calls.at(-1)?.context.messages.slice(advisorMessagesBeforeNextPrompt) ?? [];
-		lastReviewDelta = reviewMessages.map(messageText).join("\n");
+		lastReviewDelta = messageTexts(reviewMessages).join("\n");
 	}
 	return {
 		primaryRequests,
