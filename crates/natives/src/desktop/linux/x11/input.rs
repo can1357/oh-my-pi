@@ -781,9 +781,10 @@ impl X11Input {
 					state |= mask;
 				}
 				let mut last = (root_x, root_y, event_x, event_y);
+				let mut held = cursor::Pressed::default();
 				let moved = (|| {
 					pressed?;
-					let held = cursor::begin_drag((f64::from(root_x), f64::from(root_y)));
+					held = cursor::begin_drag((f64::from(root_x), f64::from(root_y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						control::check()?;
@@ -878,9 +879,10 @@ impl X11Input {
 				self.xtest_motion(x, y)?;
 				let detail = button_detail(*button);
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let dragged = (|| {
 					self.xtest_button(detail, true)?;
-					let held = cursor::begin_drag((f64::from(x), f64::from(y)));
+					held = cursor::begin_drag((f64::from(x), f64::from(y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						let (x, y) = validate_xtest_point(x, y)?;

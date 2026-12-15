@@ -4464,14 +4464,27 @@ mod capture_tests {
 		fn pointer(
 			&mut self,
 			target: &Target,
-			_: PointerEvent,
+			event: PointerEvent,
 			_: &FrameGeometry,
 			mode: DeliveryMode,
 			_: &OperationToken,
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			self.pointer_error.lock().clone().map_or(Ok(()), Err)
+			let error = self.pointer_error.lock().clone();
+			if let PointerEvent::Drag { path, .. } = event {
+				let mut points = path.into_iter();
+				if error.is_some() {
+					points.next_back(); // Fail before the final move.
+				}
+				if let Some(first) = points.next() {
+					let held = cursor::begin_drag(first);
+					for at in points {
+						held.dragged(at);
+					}
+				}
+			}
+			error.map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -7189,6 +7202,35 @@ mod capture_tests {
 		let error = worker.execute(&typed, &source.token()).err().unwrap();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(error.message.contains("still using"), "{}", error.message);
+	}
+
+	#[test]
+	fn an_interrupted_drag_leaves_the_agent_cursor_at_the_last_move_sent() {
+		let backend = FakeWaylandBackend::new();
+		*backend.pointer_error.lock() = Some(DesktopError::input_failed("last move failed"));
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.process(&capture_request(target.clone()), &token)
+			.unwrap();
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let request = Request::Drag {
+			target,
+			path: vec![(4.0, 10.0), (20.0, 10.0), (30.0, 10.0)],
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		};
+		let Err(error) = worker.process(&request, &token) else {
+			panic!("the last move failed");
+		};
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		// Pulse in place through the restored session cursor. Dropping it joins
+		// the renderer.
+		worker.cursor.click(1);
+		drop(worker);
+		assert_eq!(shown.lock().last(), Some(&((20.0, 10.0), true)));
 	}
 
 	#[test]

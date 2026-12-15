@@ -85,7 +85,7 @@ pub(in crate::desktop) fn capture_exclusions() -> Vec<u32> {
 }
 
 thread_local! {
-	/// The backend resolves element clicks and knows which drag points it sent.
+	/// The worker's cursor and token while `around_pointer` runs the backend.
 	static POINTER: RefCell<Option<(AgentCursor, OperationToken)>> = const { RefCell::new(None) };
 }
 
@@ -104,7 +104,8 @@ pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
 	});
 }
 
-/// The press went out. Keep the cursor down through the backend's release.
+/// Start feedback after posting the press. Keep the guard through release.
+/// Outside [`AgentCursor::around_pointer`] the guard does nothing.
 pub(in crate::desktop) fn begin_drag(at: Point) -> Pressed {
 	let held = POINTER.with_borrow_mut(|scope| {
 		Pressed(
@@ -196,6 +197,7 @@ impl Default for AgentCursor {
 pub(super) struct Pressed(Option<mpsc::Sender<Command>>);
 
 impl Pressed {
+	/// Report a submitted move in global desktop coordinates.
 	pub(in crate::desktop) fn dragged(&self, at: Point) {
 		if let Some(tx) = &self.0 {
 			let _ = tx.send(Command::Drag(at));
