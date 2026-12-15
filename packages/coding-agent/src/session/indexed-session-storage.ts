@@ -251,7 +251,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			path,
 			async () => {
 				if (commitGuard && !commitGuard()) {
-					this.#discardUnpublishedFrame(path, mtimeMs, previous);
+					this.#discardUnpublishedFrame(path, mtimeMs);
 					return;
 				}
 				await this.#backend.updateSessionTitle(path, title, mtimeMs);
@@ -292,9 +292,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async readText(path: string): Promise<string> {
+		if (!this.#index.has(path)) throw enoent(path);
+		await this.#awaitPath(path);
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
-		await this.#awaitPath(path);
 		const content = await this.#backend.readFull(path);
 		if (content === null) throw enoent(path);
 		const title = titleUpdateForIndex(entry);
@@ -302,12 +303,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#index.has(path)) throw enoent(path);
 		const prefixLimit = normalizeByteLimit(prefixBytes);
 		const suffixLimit = normalizeByteLimit(suffixBytes);
 		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
 		await this.#awaitPath(path);
+		const entry = this.#index.get(path);
+		if (!entry) throw enoent(path);
 		const [prefix, suffix] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
 		const title = titleUpdateForIndex(entry);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
@@ -338,7 +340,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// index or enqueueing the backend publish.
 		if (commitGuard && !commitGuard()) return;
 		this.#assertExpectedSize(path, options?.expectedSize);
-		const { previous, mtimeMs, title } = this.#indexWrite(path, content);
+		const { mtimeMs, title } = this.#indexWrite(path, content);
 		try {
 			await this.#enqueuePath(
 				path,
@@ -349,7 +351,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					// restore the pre-write snapshot so readers do not observe a
 					// body we never wrote.
 					if (commitGuard && !commitGuard()) {
-						this.#discardUnpublishedFrame(path, mtimeMs, previous);
+						this.#discardUnpublishedFrame(path, mtimeMs);
 						return;
 					}
 					await this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize);
@@ -611,15 +613,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * on top of this op's unpublished entry, so it inherits this frame's
 	 * previous entry, keeping the oldest live frame's previous durable state.
 	 */
-	#abandonFrame(path: string, mtimeMs: number): void {
+	#discardUnpublishedFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
-		if (dropped?.next) dropped.next.previous = dropped.frame.previous;
-	}
-
-	#discardUnpublishedFrame(path: string, mtimeMs: number, previous: IndexEntry | undefined): void {
+		if (!dropped) return;
 		const current = this.#index.get(path);
-		if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-		this.#abandonFrame(path, mtimeMs);
+		if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, dropped.frame.previous);
+		if (dropped.next) dropped.next.previous = dropped.frame.previous;
 	}
 
 	/**
