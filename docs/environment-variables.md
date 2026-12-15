@@ -765,6 +765,7 @@ OMP initializes OTLP export only when at least one signal has an endpoint. Set `
 | `OTEL_EXPORTER_OTLP_PROTOCOL` and per-signal `..._PROTOCOL` variants                                            | Only `http/protobuf` is enabled by this runtime; another explicit protocol disables that signal |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`                                                                 | OpenTelemetry resource metadata                                                                 |
 | `OTEL_LOG_LEVEL`                                                                                                | Minimum exported OMP log level                                                                  |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`                                   | Maximum characters per span attribute value (longer strings are truncated); the span-specific variable wins. Unset means no limit |
 | `OMP_OTEL_JUDGMENT_ATTRIBUTES`                                                                                  | When truthy, model-call spans also carry Judgment Labs `judgment.llm.provider` and `judgment.usage.*` token attributes |
 | `OMP_OTEL_USER_ID`                                                                                              | Stamped on every span as `user.id`, and as `judgment.customer_user_id` when `OMP_OTEL_JUDGMENT_ATTRIBUTES` is on |
 

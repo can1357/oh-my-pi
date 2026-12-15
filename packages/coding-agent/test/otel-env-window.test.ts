@@ -179,4 +179,20 @@ describe("OMP-owned OTEL_* and the OpenTelemetry SDK", () => {
 		const { requests } = await runProbe("init-disabled", ["OTEL_SDK_DISABLED=true"]);
 		expect(requests).toEqual([]);
 	}, 30_000);
+
+	it.each<[string, string[], number]>([
+		["leaves span attribute values whole without a limit", [], 40],
+		["truncates them at OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", ["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT=16"], 4],
+		["falls back to OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", ["OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT=16"], 4],
+	])(
+		"%s",
+		async (_label, env, keptZs) => {
+			const { requests } = await runProbe("init", env);
+			const body = requestsTo(requests, "traces")
+				.map(request => request.body)
+				.join("");
+			expect(body.match(/trunc-probe-(Z*)/)?.[1]).toHaveLength(keptZs);
+		},
+		30_000,
+	);
 });
