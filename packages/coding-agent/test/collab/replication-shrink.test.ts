@@ -14,8 +14,10 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import {
+	boundQueuedMessages,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
+	MAX_QUEUED_MESSAGES_BYTES,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	type ReplicatedEntry,
 	replicationByteLength,
@@ -352,5 +354,90 @@ describe("copyForReplication JSON contract (PR #11999 review)", () => {
 		const copy = copyForReplication({ details: { at: new Date("2026-09-13T12:00:00.000Z"), label: "x" } });
 		expect(JSON.stringify(copy)).toBe('{"details":{"at":"2026-09-13T12:00:00.000Z","label":"x"}}');
 		expect(replicationByteLength(copy)).not.toBe(null);
+	});
+});
+
+describe("boundQueuedMessages", () => {
+	type Queue = { steering: string[]; followUp: string[]; liveSteered: number };
+	const CUT_MARKER = /^…\[\d+ items elided for collab session\]$/;
+	const encoded = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+	const cutLists = (bounded: Queue) => [...bounded.steering, ...bounded.followUp].some(text => CUT_MARKER.test(text));
+	const MAX = MAX_QUEUED_MESSAGES_BYTES;
+
+	/**
+	 * Texts of 2000 characters, the last of `padded` extended, that encode to exactly `bytes`: split over both lists,
+	 * or all in steering beside the fixed `followUp`.
+	 */
+	function queueEncodingTo(bytes: number, padded: "steering" | "followUp", followUp?: string[]): Queue {
+		const queue: Queue = { steering: [], followUp: followUp ?? [], liveSteered: 0 };
+		for (let i = 0; encoded(queue) + 2003 <= bytes; i++) {
+			(followUp === undefined && i % 2 === 1 ? queue.followUp : queue.steering).push("x".repeat(2000));
+		}
+		const list = queue[padded];
+		list[list.length - 1] += "x".repeat(bytes - encoded(queue));
+		return queue;
+	}
+
+	it.each([
+		["ASCII pastes", "x".repeat(10_000)],
+		["CJK pastes, 3 bytes a code unit", "漢".repeat(10_000)],
+		["control characters, 6 bytes a code unit once escaped", "\u0007".repeat(10_000)],
+		["lone surrogates, 6 bytes a code unit once escaped", "\ud800".repeat(10_000)],
+		["emoji, 4 bytes for two code units", "😀".repeat(5_000)],
+		["one-character chips", "y"],
+		["empty chips, which an attachment-only prompt leaves", ""],
+	])("bounds the encoded lists of a queue of %s", (_name, text) => {
+		const many = Array.from({ length: 50_000 }, () => text);
+		const bounded = boundQueuedMessages({ steering: many, followUp: many, liveSteered: 30_000 });
+
+		expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+		expect(bounded.steering.at(-1)).toMatch(CUT_MARKER);
+		expect(bounded.followUp.at(-1)).toMatch(CUT_MARKER);
+		// Of the steering entries the agent took, only those still listed count.
+		expect(bounded.liveSteered).toBe(bounded.steering.length - 1);
+	});
+
+	it("sends a queue as it is while its encoding fits the limit, and cuts it from the first byte over", () => {
+		for (const padded of ["steering", "followUp"] as const) {
+			for (let bytes = MAX - 3; bytes <= MAX + 3; bytes++) {
+				const queue = queueEncodingTo(bytes, padded);
+				expect(encoded(queue)).toBe(bytes);
+				const bounded = boundQueuedMessages(queue);
+				if (bytes <= MAX) {
+					expect(bounded).toEqual(queue);
+				} else {
+					expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+					expect(cutLists(bounded)).toBe(true);
+				}
+			}
+		}
+	});
+
+	it("keeps a follow-up's marker inside the limit when steering all but fills it", () => {
+		// The follow-up text cannot fit beside steering; the room for its marker has to come out of steering.
+		const followUp = ["follow up".repeat(20)];
+		for (let bytes = MAX - 150; bytes <= MAX + 3; bytes++) {
+			const queue = queueEncodingTo(bytes, "steering", followUp);
+			const bounded = boundQueuedMessages(queue);
+			expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+			if (bytes <= MAX) expect(bounded).toEqual(queue);
+			else expect(bounded.followUp.length).toBeGreaterThan(0);
+		}
+	});
+
+	it("serves steering first, leaving a follow-up list its marker alone", () => {
+		const pastes = Array.from({ length: 300 }, () => "x".repeat(10_000));
+		const bounded = boundQueuedMessages({ steering: pastes, followUp: pastes.slice(0, 5), liveSteered: 2 });
+
+		expect(bounded.followUp).toEqual(["…[5 items elided for collab session]"]);
+		expect(bounded.liveSteered).toBe(2);
+	});
+
+	it("keeps one worst-case text whole: a clipped text always fits the limit", () => {
+		const bounded = boundQueuedMessages({ steering: ["\u0007".repeat(100_000)], followUp: [], liveSteered: 0 });
+
+		expect(bounded.steering).toHaveLength(1);
+		expect(bounded.steering[0]).not.toMatch(CUT_MARKER);
+		expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
 	});
 });

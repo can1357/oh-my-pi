@@ -13,6 +13,8 @@ const RETIREMENT_CAP = 256;
 const PEER_SHARE = 32;
 const GREEDY = 1;
 const MiB = 1024 * 1024;
+/** `PENDING_SEND_OVERHEAD_BYTES` in relay-client.ts. */
+const SEND_OVERHEAD = 1024;
 
 let instances: BackpressuredWebSocket[] = [];
 let initialBufferedAmount = 0;
@@ -256,6 +258,35 @@ describe("CollabSocket send budget", () => {
 		expect(socket.isOpen).toBe(true);
 		await pump(ws, () => ws.sent.length >= 8 * 32);
 		for (let peer = 1; peer <= 8; peer++) expect(ws.targets().filter(p => p === peer)).toHaveLength(32);
+	}, 15_000);
+
+	it("reports an advisory broadcast a replica broadcast displaced, once, and none it refused or wrote", async () => {
+		const { socket, ws } = await openSocket();
+		const dropped: string[] = [];
+		const notice = (message: string) =>
+			({ t: "event", event: { type: "notice", level: "info", message } }) as CollabFrame;
+		const advise = (message: string) => socket.broadcastAdvisory(notice(message), () => dropped.push(message));
+		// Each filler is charged exactly 1 MiB: fifteen fit beside the advisory, the sixteenth only once it is gone.
+		const wrapper = Buffer.byteLength(JSON.stringify({ t: "error", message: "" }));
+		const filler = { t: "error", message: "x".repeat(MiB - SEND_OVERHEAD - wrapper) } as CollabFrame;
+		socket.send({ t: "error", message: "head" });
+		expect(advise("displaced")).toBe(true);
+		for (let i = 0; i < 15; i++) expect(socket.send(filler)).toBe(true);
+		expect(dropped).toEqual([]);
+
+		expect(socket.send(filler)).toBe(true);
+		// Deferred: the owner's reaction cannot re-enter the admission that displaced the frame.
+		expect(dropped).toEqual([]);
+		await settleTurns();
+		expect(dropped).toEqual(["displaced"]);
+		expect(advise("refused")).toBe(false);
+		await settleTurns();
+
+		await pump(ws, () => ws.sent.length >= 17);
+		expect(advise("written")).toBe(true);
+		await pump(ws, () => ws.sent.length >= 18);
+		expect(dropped).toEqual(["displaced"]);
+		expect(socket.isOpen).toBe(true);
 	}, 15_000);
 
 	it("refuses an oversized welcome behind a replica broadcast, keeping a peer's already queued welcome", async () => {
