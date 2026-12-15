@@ -6,10 +6,11 @@ import {
 	type CompactionBoundaries,
 	type ContextBreakdown,
 	type ContextSavingsEstimate,
-} from "@oh-my-pi/pi-tui/status-line/context-usage";
+} from "./context-usage";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import type { AgentSession } from "./agent-session";
-import { resolveSpeculationMethod } from "./compaction-methods";
+import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
@@ -36,27 +37,43 @@ export function getSessionCompactionBoundaries(
 	);
 }
 
-/** Read host settings and optionally run the provider's inline-image planner. */
+/**
+ * Run the provider's inline-image planner over the session's next request, for the
+ * `/context` savings lines. Undefined when no snapcompact inline setting is on;
+ * otherwise counting frames resolves an installed font on a native worker.
+ */
+export function estimateSessionSnapcompactSavings(
+	session: AgentSession,
+): Promise<ContextSavingsEstimate | undefined> | undefined {
+	const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
+	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
+	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;
+	return estimateInlineSavings({
+		options: { renderSystemPrompt, renderToolResults, shape: cfgSnapcompactShape.get(session.settings) },
+		model: session.model,
+		systemPrompt: session.systemPrompt ?? [],
+		messages: session.messages ?? [],
+	}).catch(err => {
+		// Savings are advisory, and a malformed prompt section must not sink the
+		// whole breakdown (issue #9331).
+		logger.warn("snapcompact savings estimate failed", { error: err });
+		return undefined;
+	});
+}
+
+/** Read host settings into the context breakdown, attaching a precomputed snapcompact savings estimate. */
 export function computeSessionContextBreakdown(
 	session: AgentSession,
-	options?: { snapcompactSavings?: boolean },
+	snapcompact?: ContextSavingsEstimate,
 ): ContextBreakdown {
-	let snapcompact: ContextSavingsEstimate | undefined;
-	if (options?.snapcompactSavings) {
-		const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
-		const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
-		if (renderSystemPrompt !== "none" || renderToolResults) {
-			snapcompact = estimateInlineSavings({
-				options: { renderSystemPrompt, renderToolResults, shape: cfgSnapcompactShape.get(session.settings) },
-				model: session.model,
-				systemPrompt: session.systemPrompt ?? [],
-				messages: session.messages ?? [],
-			});
-		}
-	}
 	return computeContextBreakdown(session, {
 		compaction: resolveModelCompactionSettings(session.settings, session.model),
 		sourceRevision: session.settings.revision,
 		snapcompact,
 	});
+}
+
+/** The breakdown with its snapcompact savings estimate, as `/context` shows it. */
+export async function computeSessionContextBreakdownWithSavings(session: AgentSession): Promise<ContextBreakdown> {
+	return computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
 }

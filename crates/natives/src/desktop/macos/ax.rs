@@ -1,3 +1,4 @@
+pub(super) mod drag_control;
 mod enablement;
 pub(crate) mod menus;
 pub(super) mod open_menu;
@@ -31,8 +32,9 @@ pub(super) use selection::select_dragged;
 use super::{
 	super::{
 		ax::{
-			AxBounds, AxHandle, AxProps, AxReadAs, WalkBounds, confirm_read_as, normalize_role_macos,
-			performable_names, require_read_as, text_readback, truncate_chars,
+			AxBounds, AxHandle, AxProps, AxReadAs, WalkBounds, bounded_number, confirm_read_as,
+			decimal_value, normalize_role_macos, performable_names, plain_decimal, real_reached,
+			require_read_as, text_readback, truncate_chars,
 		},
 		backend::{AxBackend, DeliveryMode, KeyboardFocus, is_raise_action, native_action_name},
 		control,
@@ -787,6 +789,52 @@ fn element_at_point(x: f64, y: f64) -> Option<(libc::pid_t, CFRetained<AXUIEleme
 	Some((pid, element))
 }
 
+/// A retained window root can outlive its membership in `AXWindows`.
+pub(super) fn retained_minimized_owner(root: &AxHandle, wid: u32) -> Option<libc::pid_t> {
+	let element = mac_handle(root).ok()?;
+	if window_id(element) != Some(wid) || copy_bool(element, "AXMinimized") != Some(true) {
+		return None;
+	}
+	element_pid(element).ok()
+}
+
+/// Reads only the exact minimized AX window. A sibling can be key, have the
+/// same title, or occupy the same frame; none of those identifies this root.
+/// `None` unless the app lists that window and reports it minimized, so a
+/// window hidden for another reason keeps its "not found" error.
+pub(super) fn minimized_root(pid: libc::pid_t, wid: u32) -> CoreResult<Option<AxHandle>> {
+	ensure_trusted()?;
+	let Some(app) = probe_application(pid) else {
+		return Ok(None);
+	};
+	let windows = copy_elements(&app, "AXWindows")?;
+	let Some(element) = minimized_element(
+		wid,
+		windows,
+		|element| window_id(element),
+		|element| copy_bool(element, "AXMinimized"),
+	) else {
+		return Ok(None);
+	};
+	if element_pid(&element)? != pid {
+		return Ok(None);
+	}
+	set_timeout(&element)?;
+	Ok(Some(AxHandle::Mac(element)))
+}
+
+fn minimized_element<E>(
+	wid: u32,
+	windows: impl IntoIterator<Item = E>,
+	id_of: impl Fn(&E) -> Option<u32>,
+	minimized: impl FnOnce(&E) -> Option<bool>,
+) -> Option<E> {
+	let window = windows
+		.into_iter()
+		.find(|window| id_of(window) == Some(wid))?;
+	(minimized(&window) == Some(true)).then_some(window)
+}
+
 /// Raises a known window for explicit takeover or restoration.
 pub(super) fn raise_window_id(pid: libc::pid_t, wid: u32) -> CoreResult<()> {
 	let window = window_by_id(pid, wid)?;
@@ -1247,7 +1295,7 @@ impl AxBackend for MacAx {
 			control::intervention::check_press()?;
 			set_string_value(element, "AXValue", value)?;
 			verify_text_value(element, value, value)?;
-			confirm_read_as("the text", || read_as(element))
+			confirm_read_as("the text", Some(value), |holds| read_as(element, holds))
 		})
 	}
 
@@ -1646,7 +1694,7 @@ fn perform_choosing(
 	if raise {
 		// Raising explicitly changes the front window; only its ref's
 		// identity, not the background-input boundary, constrains it.
-		require_read_as(|| read_as(element))?;
+		require_read_as(|| read_as(element, None))?;
 	} else {
 		require_element_read_as(element)?;
 	}
@@ -1825,6 +1873,7 @@ fn activate_for_menu(
 		&window,
 		entry_front,
 		in_overlay,
+		input::KeyPurpose::Menu,
 		visit,
 	)?;
 	// The press that makes the window key waits in the application's event
@@ -1986,7 +2035,11 @@ impl placement::Placement for AppPlacement {
 	}
 
 	fn web_content(&self, element: &Node) -> bool {
-		process::is_chromium(self.pid) || text_surface(&element.0) == TextSurface::Web
+		self.chromium() || text_surface(&element.0) == TextSurface::Web
+	}
+
+	fn chromium(&self) -> bool {
+		process::is_chromium(self.pid)
 	}
 
 	fn actions(&self, element: &Node) -> Vec<String> {
@@ -2106,7 +2159,7 @@ fn verify_text_value(element: &AXUIElement, sent: &str, expected: &str) -> CoreR
 /// even on paths whose longer-lived background guard starts after the probe.
 pub(super) fn require_element_read_as(element: &AXUIElement) -> CoreResult<()> {
 	require_read_as(|| {
-		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element)?)))
+		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element, None)?)))
 	})
 }
 
@@ -2128,8 +2181,9 @@ fn checked_ref_read(
 /// from one batched read. `None` when the app does not answer the batch or
 /// the role, as when it is too busy: that cannot tell, and it costs none of
 /// the lone reads a walk falls back on, each with its own timeout. A
-/// destroyed element is `StaleRef`, as from the action itself.
-pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
+/// destroyed element is `StaleRef`, as from the action itself. After a write,
+/// `holds` is compared with the element's value.
+pub(super) fn read_as(element: &AXUIElement, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	let read = NodeRead::Props;
 	let batch = NodeValues::batch(element, read);
 	if batch
@@ -2139,17 +2193,25 @@ pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
 		return Ok(None);
 	}
 	let values = NodeValues::from_batch(batch, read.attributes(), |_| Err(AXError::CannotComplete));
-	read_as_values(&values)
+	read_as_values(&values, holds)
 }
 
-fn read_as_values(values: &NodeValues) -> CoreResult<Option<AxReadAs>> {
+fn read_as_values(values: &NodeValues, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	match element_labels(values) {
 		Ok(labels) => Ok(labels.complete.then(|| {
-			AxReadAs::from_labels(normalize_role_macos(&labels.native_role), [
-				labels.title,
-				labels.description,
-				labels.role_name,
-			])
+			AxReadAs::from_labels(
+				normalize_role_macos(&labels.native_role),
+				[labels.title, labels.description, labels.role_name],
+				holds,
+				|holds| {
+					values
+						.get(VALUE)
+						.ok()
+						.flatten()
+						.and_then(|value| value.downcast::<CFString>().ok())
+						.is_some_and(|value| *value == *CFString::from_str(holds))
+				},
+			)
 		})),
 		Err(error) if error.code == ErrorCode::StaleRef => Err(error),
 		Err(_) => Ok(None),
@@ -2415,7 +2477,7 @@ impl NumberField for LiveNumber<'_> {
 	}
 
 	fn confirm(&self) -> CoreResult<()> {
-		confirm_read_as("the number", || read_as(self.element))
+		confirm_read_as("the number", None, |holds| read_as(self.element, holds))
 	}
 }
 
@@ -2532,29 +2594,6 @@ impl std::fmt::Display for NumberTarget {
 	}
 }
 
-/// The longest text a number control takes. Every value it can spell lies
-/// inside `f32`'s normal range, below 1e32 and, when nonzero, at least 1e-30
-/// (`f32` holds 1.2e-38 to 3.4e38), so a control that keeps a `Float` neither
-/// overflows nor underflows on it; and it still spells any `i64` and more
-/// significant digits than an `f64` keeps.
-const NUMBER_TEXT_MAX: usize = 32;
-
-/// Whether `text` is plain decimal: an optional sign, digits, and optionally a
-/// point and digits, at most [`NUMBER_TEXT_MAX`] characters. `Some(true)` when
-/// it names a whole number: no fraction, or a fraction of zeros.
-fn plain_decimal(text: &str) -> Option<bool> {
-	if text.len() > NUMBER_TEXT_MAX {
-		return None;
-	}
-	let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-	let (integer, fraction) = unsigned
-		.split_once('.')
-		.map_or((unsigned, None), |(integer, fraction)| (integer, Some(fraction)));
-	let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-	(digits(integer) && fraction.is_none_or(digits))
-		.then(|| fraction.is_none_or(|fraction| fraction.bytes().all(|byte| byte == b'0')))
-}
-
 /// The number `text` names, as [`NumberTarget`] by the kind `current` is, or
 /// the refusal naming what the control reads; the text is never quoted. The
 /// number written must spell the text back, so no digit is lost to the
@@ -2594,41 +2633,16 @@ fn parse_number(text: &str, current: &CFNumber) -> CoreResult<NumberTarget> {
 	Ok(target)
 }
 
-/// Plain decimal `text` reduced to what decides its value: whether it is
-/// negative, its integer digits without leading zeros, and its fraction
-/// without trailing zeros. Zero is never negative.
-fn decimal_value(text: &str) -> (bool, &str, &str) {
-	let (negative, unsigned) = match text.strip_prefix('-') {
-		Some(unsigned) => (true, unsigned),
-		None => (false, text.strip_prefix('+').unwrap_or(text)),
-	};
-	let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-	let integer = integer.trim_start_matches('0');
-	let fraction = fraction.trim_end_matches('0');
-	(negative && !(integer.is_empty() && fraction.is_empty()), integer, fraction)
-}
-
 /// Whether `actual` holds `target`. An integer read-back must be `target`
 /// exactly, compared as an integer so that one past 2^53 does not round onto
-/// it. A floating-point one may be within a few `f64` ulps of it, for an
-/// app's own arithmetic, which never spans two decimals of 15 significant
-/// digits, but never a quarter away, so a whole number apart never passes
-/// this way; and with no absolute floor, so an unchanged 0 never passes for
-/// 5e-8. Or it may be `target` rounded to `f32`, which is what a control
-/// keeping its value in a `Float` reads back (0.3 as 0.30000001192092896)
-/// whether it publishes a `float` or a `double`, where that `f32` still reads
-/// as `target`: a clamp or step that lands on a coarser `f32` (100 for
-/// 100.000001, 16777216 for 16777217, 0 for 1e-50) does not pass for it.
+/// it; a floating-point one as [`real_reached`] says.
 fn number_reached(target: f64, actual: &CFNumber) -> bool {
 	if !actual.is_float_type() {
 		return exact_i64(actual).is_some_and(|read| whole_f64(target) == Some(read));
 	}
-	let Some(read) = actual.as_f64() else {
-		return false;
-	};
-	let rounded = target as f32;
-	(read - target).abs() <= (target.abs() * 4.0 * f64::EPSILON).min(0.25)
-		|| (read == f64::from(rounded) && rounded.to_string().parse() == Ok(target))
+	actual
+		.as_f64()
+		.is_some_and(|read| real_reached(target, read))
 }
 
 /// What a read-back that is not the written number says: the value the
@@ -2796,7 +2810,7 @@ fn insert_selected_text(
 		control::intervention::check_press()?;
 		set_string_value(element, "AXSelectedText", text)?;
 		verify_text_value(element, text, &expected)?;
-		confirm_read_as("the text", || read_as(element))
+		confirm_read_as("the text", Some(&expected), |holds| read_as(element, holds))
 	})?;
 	Ok(true)
 }
@@ -2986,7 +3000,7 @@ impl TextField for LiveField<'_> {
 	fn insert(&self, text: &str) -> CoreResult<()> {
 		set_string_value(self.element, "AXSelectedText", text)?;
 		verify_text_value(self.element, text, text)?;
-		confirm_read_as("the text", || read_as(self.element))
+		confirm_read_as("the text", Some(text), |holds| read_as(self.element, holds))
 	}
 }
 
@@ -3483,18 +3497,6 @@ fn stringify_number(number: &CFNumber) -> String {
 	text.unwrap_or_default()
 }
 
-/// A number as `Display` writes it, or in scientific notation where that would
-/// run past 24 characters (`f64::MAX` has 309 digits), the longest an `f64`
-/// takes in scientific notation: an extreme value an app publishes stays short.
-fn bounded_number<T: std::fmt::Display + std::fmt::LowerExp>(value: T) -> String {
-	let text = value.to_string();
-	if text.len() <= 24 {
-		text
-	} else {
-		format!("{value:e}")
-	}
-}
-
 fn nonempty(value: Option<String>) -> Option<String> {
 	value.filter(|value| !value.is_empty())
 }
@@ -3542,6 +3544,18 @@ mod tests {
 		target_window, value_kind, window_records_of, write_number,
 	};
 	use crate::desktop::error::{CoreResult, DesktopError, ErrorCode};
+
+	#[test]
+	fn a_minimized_root_requires_the_requested_id_not_its_visible_sibling() {
+		let windows = [(17, Some(false)), (42, Some(true)), (51, None)];
+		let root = |wid| {
+			super::minimized_element(wid, windows, |(id, _)| Some(*id), |(_, minimized)| *minimized)
+		};
+		assert_eq!(root(42), Some((42, Some(true))));
+		assert_eq!(root(17), None);
+		assert_eq!(root(51), None);
+		assert_eq!(root(99), None);
+	}
 
 	#[test]
 	fn an_unreadable_window_subrole_is_unknown_not_a_dialog() {
@@ -3637,8 +3651,59 @@ mod tests {
 			|_| unreachable!("an answered batch needs no lone reads"),
 		);
 		SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
-		assert!(read_as_values(&values).unwrap().is_some());
+		assert!(read_as_values(&values, None).unwrap().is_some());
 		assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
+	}
+
+	#[test]
+	fn a_field_named_by_its_text_confirms_a_write_only_when_its_value_reads_it() {
+		use super::{
+			MacAx, SINGLE_ATTRIBUTE_READS, WalkBounds, element_props, read_as_values, require_read_as,
+		};
+		use crate::desktop::ax::{AxHandle, AxRegistry, Uniqueness, confirm_read_as};
+		let role = CFString::from_static_str("AXTextField");
+		let before = CFString::from_static_str("A1");
+		let written = CFString::from_static_str("E1");
+		let other = CFString::from_static_str("E2");
+		let batch = |title: &CFType, value: &CFType| {
+			// SAFETY: kCFNull is a process-lifetime constant.
+			let null = unsafe { kCFNull }.unwrap();
+			let entries: Vec<&CFType> = NodeRead::Props
+				.attributes()
+				.map(|index| match index {
+					ROLE => &role,
+					TITLE => title,
+					VALUE => value,
+					_ => null,
+				})
+				.collect();
+			NodeValues::from_batch(
+				Ok(CFArray::from_objects(&entries)),
+				NodeRead::Props.attributes(),
+				|_| unreachable!("an answered batch needs no lone reads"),
+			)
+		};
+		let read = batch(&before, &before);
+		let registered = element_props(&read, 0, WalkBounds::Skip).unwrap();
+		for (value, confirmed) in [(&written, true), (&other, false)] {
+			let mut registry = AxRegistry::default();
+			let reference = registry.register(
+				&mut MacAx,
+				"fixture",
+				1,
+				AxHandle::Test(1),
+				&registered,
+				Uniqueness::Unknown,
+			);
+			let _scope = registry.expect_read_as(&reference).unwrap();
+			require_read_as(|| read_as_values(&read, None)).unwrap();
+			let after = batch(&written, value);
+			SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
+			let result =
+				confirm_read_as("the text", Some("E1"), |holds| read_as_values(&after, holds));
+			assert_eq!(result.is_ok(), confirmed, "{result:?}");
+			assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
+		}
 	}
 
 	#[test]
@@ -3759,7 +3824,7 @@ mod tests {
 				Uniqueness::Unknown,
 			);
 			let scope = registry.expect_read_as(&reference).unwrap();
-			let error = require_read_as(|| read_as_values(&changed_values)).unwrap_err();
+			let error = require_read_as(|| read_as_values(&changed_values, None)).unwrap_err();
 			assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 			assert!(scope.finish());
 		}
@@ -3920,7 +3985,7 @@ mod tests {
 			}
 		})
 		.unwrap();
-		(props, super::read_as_values(&values).unwrap().unwrap())
+		(props, super::read_as_values(&values, None).unwrap().unwrap())
 	}
 
 	fn check_linked_field(

@@ -1,5 +1,5 @@
 import type { Dialog, Frame, Page } from "puppeteer-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** Automatic JavaScript-dialog policy. */
 export type DialogPolicy = "accept" | "dismiss";
@@ -127,20 +127,28 @@ export class RuntimeDialogController {
 		this.#pending = undefined;
 	}
 
+	/**
+	 * Installed when the tab starts, so it runs before any `dialog` listener a run adds. The default
+	 * decision waits for those listeners: a dialog a run's listener accepted or dismissed is the run's.
+	 */
 	readonly #onDialog = (dialog: Dialog): void => {
-		const policy = this.#policy;
-		if (policy) {
-			void this.#settle(dialog, policy === "accept", undefined).catch(error => this.#report(error, policy));
-			return;
-		}
-		const type = dialog.type();
-		if (type === "alert" || type === "beforeunload") {
-			void this.#settle(dialog, true, undefined).catch(error => this.#report(error, "accept"));
-			return;
-		}
-		this.#pending = dialog;
-		const state = this.state();
-		for (const notify of this.#waiters) notify(state);
+		queueMicrotask(() => {
+			// Puppeteer keeps the answered flag `protected`.
+			if (Reflect.get(dialog, "handled") === true) return;
+			const policy = this.#policy;
+			if (policy) {
+				void this.#settle(dialog, policy === "accept", undefined).catch(error => this.#report(error, policy));
+				return;
+			}
+			const type = dialog.type();
+			if (type === "alert" || type === "beforeunload") {
+				void this.#settle(dialog, true, undefined).catch(error => this.#report(error, "accept"));
+				return;
+			}
+			this.#pending = dialog;
+			const state = this.state();
+			for (const notify of this.#waiters) notify(state);
+		});
 	};
 
 	readonly #onFrameNavigated = (frame: Frame): void => {

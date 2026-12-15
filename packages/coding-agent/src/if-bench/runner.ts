@@ -18,13 +18,19 @@ import type {
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { BenchRuntime, BenchTarget, StreamSimpleFn } from "../cli/bench-runtime";
-import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import {
+	benchMaxTokens,
+	type BenchRuntime,
+	type BenchTarget,
+	runWithConcurrency,
+	type StreamSimpleFn,
+} from "../cli/bench-runtime";
+import { formatModelSelectorValue } from "../config/model-selector";
 import { formatModelString } from "../config/model-resolver";
-import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import type { Action } from "./actions";
 import { applyActions, initialArray, makeActions } from "./actions";
-import type { IfBenchFailure, IfBenchObserver } from "@oh-my-pi/pi-tui/apps/if-bench-board";
+import type { IfBenchFailure, IfBenchObserver } from "../modes/view-model/apps/if-bench-board";
 import type { CatPlacement } from "./protocol";
 import { assessResponse, buildSystemPrompt, buildTurnPrompt } from "./protocol";
 
@@ -130,20 +136,9 @@ function errorText(error: unknown): string {
 
 /** Run every target and return the ranked-input summary (ranking is the caller's job). */
 export async function runIfBench(options: IfBenchRunOptions): Promise<IfBenchSummary> {
-	const reports: IfBenchModelReport[] = [];
-	const queue = options.targets.map((target, index) => ({ target, index }));
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const ordered: IfBenchModelReport[] = new Array(options.targets.length);
-
-	const worker = async (): Promise<void> => {
-		for (;;) {
-			const next = queue.shift();
-			if (!next) return;
-			ordered[next.index] = await runTarget(next.target, options);
-		}
-	};
-	await Promise.all(Array.from({ length: Math.max(1, Math.min(options.par, options.targets.length)) }, worker));
-	reports.push(...ordered);
+	const reports = await runWithConcurrency(options.targets.length, options.par, index =>
+		runTarget(options.targets[index]!, options),
+	);
 
 	return {
 		maxTurns: options.maxTurns,
@@ -307,10 +302,9 @@ async function requestTurn(
 			apiKey,
 			sessionId,
 			promptCacheKey: sessionId,
-			maxTokens:
-				model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
-					? Math.min(options.maxTokens, model.maxTokens)
-					: options.maxTokens,
+			maxTokens: benchMaxTokens(model, options.maxTokens),
+			// Applying many similar actions can legitimately recycle reasoning vocabulary.
+			loopGuard: { exactOnly: true },
 			// Deterministic decoding: the benchmark measures capability, not sampling luck.
 			temperature: 0,
 			reasoning: toReasoningEffort(target.thinking),

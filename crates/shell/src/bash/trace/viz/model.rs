@@ -7,7 +7,10 @@ use serde::{
 	de::{Error, Visitor},
 };
 
-use crate::bash::{syntax::NodeId, trace::State};
+use crate::bash::{
+	syntax::NodeId,
+	trace::{Runner, State},
+};
 
 /// Opaque renderer identity preserving the engine's unit and canonical node
 /// IDs.
@@ -30,6 +33,11 @@ impl NodeKey {
 	/// Identify a canonical node within a native syntax source.
 	pub const fn nested(unit: u32, source: u32, node: NodeId) -> Self {
 		Self { unit, source, node }
+	}
+}
+impl From<Runner> for NodeKey {
+	fn from(runner: Runner) -> Self {
+		Self::engine(runner.unit, NodeId(runner.node))
 	}
 }
 impl fmt::Display for NodeKey {
@@ -147,6 +155,9 @@ pub struct Options {
 	/// unfinished end is drawn as it will most likely continue.
 	#[serde(skip_serializing)]
 	pub streaming:      bool,
+	/// The host supplies live output separately; replay still uses the journal.
+	#[serde(skip)]
+	pub omit_output:    bool,
 }
 impl Default for Options {
 	fn default() -> Self {
@@ -161,6 +172,7 @@ impl Default for Options {
 			selected_node:  None,
 			expanded_nodes: Vec::new(),
 			streaming:      false,
+			omit_output:    false,
 		}
 	}
 }

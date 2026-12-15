@@ -3,12 +3,9 @@
 use std::path::{Path, PathBuf};
 
 /// The testkit fixture directory `sub` (`events`, `skeleton`): under the
-/// crate root for Cargo, the workspace-relative runfile for Bazel, whose
-/// tests do not run from the sources the compile-time path names.
+/// crate root for Cargo, the workspace-relative runfile for Bazel.
 fn fixtures(sub: &str) -> PathBuf {
-	let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("src/testkit/fixtures")
-		.join(sub);
+	let manifest = Path::new("src/testkit/fixtures").join(sub);
 	if manifest.is_dir() {
 		return manifest;
 	}
@@ -26,6 +23,7 @@ mod executor;
 mod expand;
 mod getopts;
 mod host_hooks;
+mod input_limit;
 mod interactive_builtins;
 mod jobs;
 mod kill;
@@ -35,6 +33,7 @@ mod modes;
 mod nested_shell;
 mod orphan_jobs;
 mod procsub;
+mod read_timeout;
 mod restore_fidelity;
 mod skeleton;
 mod startup_vars;

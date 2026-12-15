@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { createSessionDefaults } from "./helpers/session-defaults";
 
 describe("handleRpcCancelSubagent", () => {
 	let registry: RpcSubagentRegistry;
@@ -59,12 +60,13 @@ describe("handleRpcCancelSubagent", () => {
 		} satisfies SubagentLifecyclePayload);
 	}
 
-	/** Register a live subagent whose session records abort/dispose calls. */
-	function registerLiveAgent(id: string, sessionFile = ownSessionFile): void {
+	function registerLiveAgent(id: string, sessionFile = ownSessionFile, overrides: Partial<AgentSession> = {}) {
 		AgentRegistry.global().register({
 			id,
 			displayName: id,
 			kind: "sub",
+			sessionFile,
+			status: "running",
 			session: {
 				abort: async () => {
 					calls.push(`abort:${id}`);
@@ -72,9 +74,8 @@ describe("handleRpcCancelSubagent", () => {
 				dispose: async () => {
 					calls.push(`dispose:${id}`);
 				},
-			} as never,
-			sessionFile,
-			status: "running",
+				...overrides,
+			} as AgentSession,
 		});
 	}
 
@@ -90,34 +91,28 @@ describe("handleRpcCancelSubagent", () => {
 		expect(ref?.session).toBeNull();
 	});
 
-	test("does not touch another session's same-name subagent", async () => {
-		// This session's roster lists SubagentA, but the process-global registry
-		// now holds a different session's agent under the same id.
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA", path.join(sessionDir, "other-session", "SubagentA.jsonl"));
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("SubagentA")?.status).toBe("running");
-	});
+	test.each(["different session", "accepted result", "unreported", "completed"] as const)(
+		"does not abort a live agent with %s",
+		async state => {
+			const id = "SubagentA";
+			if (state !== "unreported") emitLifecycle(id, "started");
+			const file = state === "different session" ? path.join(sessionDir, "other", `${id}.jsonl`) : ownSessionFile;
+			registerLiveAgent(id, file);
+			if (state === "accepted result") AgentRegistry.global().markResultAccepted(id);
+			if (state === "completed") emitLifecycle(id, "completed");
+			await expect(handleRpcCancelSubagent(registry, id)).resolves.toBe(false);
+			expect(calls).toEqual([]);
+			expect(AgentRegistry.global().get(id)?.status).toBe(state === "accepted result" ? "idle" : "running");
+		},
+	);
 
 	test("does not let the run's result be accepted while the abort settles", async () => {
 		emitLifecycle("SubagentA", "started");
 		let acceptedDuringAbort: boolean | undefined;
-		AgentRegistry.global().register({
-			id: "SubagentA",
-			displayName: "SubagentA",
-			kind: "sub",
-			session: {
-				// The executor may accept a yield that lands while the abort is in flight.
-				abort: async () => {
-					acceptedDuringAbort = AgentRegistry.global().markResultAccepted("SubagentA");
-				},
-				dispose: async () => {},
-			} as never,
-			sessionFile: ownSessionFile,
-			status: "running",
+		registerLiveAgent("SubagentA", ownSessionFile, {
+			abort: async () => {
+				acceptedDuringAbort = AgentRegistry.global().markResultAccepted("SubagentA");
+			},
 		});
 
 		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(true);
@@ -135,23 +130,16 @@ describe("handleRpcCancelSubagent", () => {
 		emitLifecycle("SubagentA", "started", missingDirSessionFile);
 		const disposed = Promise.withResolvers<void>();
 		const nextMacrotask = () => new Promise<void>(resolve => setImmediate(resolve));
-		AgentRegistry.global().register({
-			id: "SubagentA",
-			displayName: "SubagentA",
-			kind: "sub",
-			session: {
-				abort: async () => {
-					await disposed.promise;
-					await nextMacrotask();
-					calls.push("abort:SubagentA");
-				},
-				dispose: async () => {
-					calls.push("dispose:SubagentA");
-					disposed.resolve();
-				},
-			} as never,
-			sessionFile: missingDirSessionFile,
-			status: "running",
+		registerLiveAgent("SubagentA", missingDirSessionFile, {
+			abort: async () => {
+				await disposed.promise;
+				await nextMacrotask();
+				calls.push("abort:SubagentA");
+			},
+			dispose: async () => {
+				calls.push("dispose:SubagentA");
+				disposed.resolve();
+			},
 		});
 		const unhandled: unknown[] = [];
 		const onUnhandled = (reason: unknown) => unhandled.push(reason);
@@ -178,36 +166,6 @@ describe("handleRpcCancelSubagent", () => {
 		expect(calls).toEqual([]);
 	});
 
-	test("does not tombstone a subagent whose result was accepted before its terminal frame", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		// Yield acceptance flips the ref to idle while the roster still lists it.
-		AgentRegistry.global().markResultAccepted("SubagentA");
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("SubagentA")?.status).toBe("idle");
-	});
-
-	test("does not touch a live agent this session never reported", async () => {
-		registerLiveAgent("Stranger");
-
-		await expect(handleRpcCancelSubagent(registry, "Stranger")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("Stranger")?.status).toBe("running");
-	});
-
-	test("does not touch a subagent that already finished", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		emitLifecycle("SubagentA", "completed");
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-		expect(calls).toEqual([]);
-	});
-
 	test("settles a foreground nested task run as aborted and emits the aborted lifecycle frame", async () => {
 		const id = "Worker.Child";
 		const artifactsDir = sessionDir;
@@ -215,6 +173,7 @@ describe("handleRpcCancelSubagent", () => {
 		const listeners: Array<(event: AgentSessionEvent) => void> = [];
 		// Minimal session whose turn never finishes on its own: only a cancel can end the run.
 		const session = {
+			...createSessionDefaults(),
 			state: { messages: [] },
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
@@ -222,9 +181,6 @@ describe("handleRpcCancelSubagent", () => {
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
-			getMountedXdevToolNames: () => [],
-			getToolByName: () => undefined,
-			setActiveToolsByName: async () => {},
 			setWorkPoolYieldItems: () => {},
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				listeners.push(listener);
@@ -234,37 +190,26 @@ describe("handleRpcCancelSubagent", () => {
 				promptEntered.resolve();
 				await Promise.withResolvers<never>().promise;
 			},
-			waitForIdle: async () => {},
-			isAdvisorActive: () => false,
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForAdvisorCatchup: async () => true,
-			getLastAssistantMessage: () => undefined,
-			isRunActive: false,
-			wakeSources: undefined,
-			waitForRunEnd: async () => {},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
-			abort: async () => {},
-			dispose: async () => {},
-			setIrcWakeTurnObserver: () => {},
-			holdIrcWakes: () => () => {},
 			trackIrcReply: () => {},
-			subscribeRunState: () => () => {},
-			addDisposer: () => {},
 		} as unknown as AgentSession;
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: path.join(artifactsDir, `${id}.jsonl`),
-			status: "running",
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the spawned agent.
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session,
+				sessionFile: path.join(artifactsDir, `${id}.jsonl`),
+				status: "running",
+			});
+			return {
+				session,
+				extensionsResult: {} as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			} as CreateAgentSessionResult;
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
 		registry.setSubscriptionLevel("progress");
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 

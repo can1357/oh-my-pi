@@ -2,14 +2,9 @@ mod common;
 
 use common::{DiskWriter, Workspace, run_fixture};
 use omp_edit::{
-	EditError, EditMode, EditStore, ModeEngine,
+	EditMode, ModeEngine,
 	files::FileCache,
-	modes::sloppy::{
-		SloppyEngine,
-		apply::{Applied, ApplyContext, apply_sloppy, normalize_text},
-		parse::extract_inline_sloppy_regions,
-	},
-	path_policy::canonical_key,
+	modes::sloppy::{SloppyEngine, apply::normalize_text, parse::extract_inline_sloppy_regions},
 	stream_json::ArgSnapshot,
 };
 use serde_json::json;
@@ -20,7 +15,7 @@ async fn apply_fixtures() {
 }
 
 fn after_payload(anchor: &str, insertion: &str) -> String {
-	format!("*** Edit File: a.txt\n*** Find\n{anchor}\n*** Insert After\n{insertion}")
+	format!("@@:open a.txt\n@@:find\n{anchor}\n@@:after\n{insertion}")
 }
 
 #[tokio::test]
@@ -84,10 +79,8 @@ async fn trailing_end_patch_closes_a_wrapped_insert_instead_of_being_inserted() 
 	for closer in ["*** End Patch", "*** End Patch\n```\n", "*** End Patch\n\n"] {
 		let workspace = Workspace::new(EditMode::Sloppy);
 		workspace.write("a.txt", "  case 'a':\n  case 'b':\n");
-		let input = format!(
-			"*** Begin Patch\n*** Edit File: a.txt\n*** Find\n  case 'b':\n*** Insert Before\n    \
-			 break;\n{closer}"
-		);
+		let input =
+			format!("@@:begin\n@@:open a.txt\n@@:find\n  case 'b':\n@@:before\n    break;\n{closer}");
 		workspace
 			.apply_json(&json!({ "input": input }), &DiskWriter::default())
 			.await
@@ -101,33 +94,19 @@ async fn trailing_end_patch_closes_a_wrapped_insert_instead_of_being_inserted() 
 }
 
 #[tokio::test]
-async fn end_sentinels_close_put_bodies_but_stay_literal_in_find() {
-	for (before, input, expected) in [
-		// Models that close every body with `*** End …`: neither leaks into the
-		// file nor swallows the operations after it.
-		(
-			"one\ntwo\nthree\nfour\n",
-			"*** Edit File: a.txt\n*** Find\none\n*** Replace\nONE\n*** End Patch\n*** \
-			 Find\ntwo\n*** Replace\nTWO\n*** End\n*** Find\nthree\n*** Insert After\n3.5\n*** \
-			 End\n*** Find\nfour\n*** Replace\nFOUR\n*** End\n",
-			"ONE\nTWO\nthree\n3.5\nFOUR\n",
-		),
-		// A Find body is matched as written, so a literal sentinel line can be
-		// removed.
-		("a\n*** End\nb\n", "*** Edit File: a.txt\n*** Find\na\n*** End\n*** Replace\na\n", "a\nb\n"),
-	] {
-		let workspace = Workspace::new(EditMode::Sloppy);
-		workspace.write("a.txt", before);
-		workspace
-			.apply_json(&json!({ "input": input }), &DiskWriter::default())
-			.await
-			.expect("sentinel-closed payload");
-		assert_eq!(workspace.read("a.txt").unwrap(), expected, "{input:?}");
-	}
+async fn a_non_header_end_line_in_a_find_is_file_text() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "a\n*** End\nb\n");
+	let input = "@@:open a.txt\n@@:find\na\n*** End\nb\n@@:rep\na\nb\n";
+	workspace
+		.apply_raw(input, &DiskWriter::default())
+		.await
+		.expect("a non-header End line is ordinary file text");
+	assert_eq!(workspace.read("a.txt").unwrap(), "a\nb\n");
 }
 
 #[tokio::test]
-async fn after_requires_all_even_when_ambiguous_insertions_have_identical_outcomes() {
+async fn after_requires_a_unique_anchor_even_when_insertions_have_identical_outcomes() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "item\nitem\n");
 	let writer = DiskWriter::default();
@@ -139,13 +118,6 @@ async fn after_requires_all_even_when_ambiguous_insertions_have_identical_outcom
 	assert!(error.to_string().contains("ambiguous"));
 	assert!(writer.requests.lock().is_empty());
 	assert_eq!(workspace.read("a.txt").unwrap(), "item\nitem\n");
-
-	let input = copy_ready_payload(&error.to_string(), "*** Edit File: a.txt all");
-	workspace
-		.apply_json(&json!({ "input": input }), &writer)
-		.await
-		.expect("explicitly insert after every match");
-	assert_eq!(workspace.read("a.txt").unwrap(), "item\nitem\nitem\nitem\n");
 }
 
 /// The payload is the final labeled region of this diagnostic and is safe to
@@ -160,14 +132,14 @@ async fn no_match_correction_resends_verbatim() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "const RUNNER = compute(1);\nkeep();\n");
 	let writer = DiskWriter::default();
-	let input = "*** Edit File: a.txt\n*** Find\nconst RUNNER = computeValue(1);\n*** \
-	             Replace\nconst RUNNER = compute(2);\n";
+	let input = "@@:open a.txt\n@@:find\nconst RUNNER = computeValue(1);\n@@:rep\nconst RUNNER = \
+	             compute(2);\n";
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
 		.expect_err("anchor drifted past the fuzzy edit limit");
 	let message = error.to_string();
-	let input = copy_ready_payload(&message, "*** Edit File: a.txt");
+	let input = copy_ready_payload(&message, "@@:open a.txt");
 	workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
@@ -176,26 +148,48 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
+async fn partial_failure_retry_preserves_literal_control_rows_and_quoted_target() {
+	let ws = Workspace::new(EditMode::Sloppy);
+	let path = "chapter all";
+	ws.write(path, "status: old\n@@:find\nbetween\n@@:find\n");
+	ws.write("decoy.txt", "untouched\n");
+	let writer = DiskWriter::default();
+	let input = concat!(
+		"@@:open \"chapter all\"\n@@:find\nstatus: old\n@@:rep\nstatus: new\n",
+		"@@:find\n\\@@:find\n@@:rep\n\\@@:open decoy.txt\n\\\\@@:end\n\\*** End Patch\n",
+	);
+	let partial = ws.apply_raw(input, &writer).await.unwrap();
+	assert_eq!(ws.read(path).as_deref(), Some("status: new\n@@:find\nbetween\n@@:find\n"));
+	let (_, retry) = partial
+		.text
+		.split_once("retry every match:\n")
+		.expect("all-matches retry");
+	ws.apply_raw(retry, &writer)
+		.await
+		.expect("resend the exact suggested operation");
+	assert_eq!(
+		ws.read(path).as_deref(),
+		Some(concat!(
+			"status: new\n@@:open decoy.txt\n\\@@:end\n*** End Patch\nbetween\n",
+			"@@:open decoy.txt\n\\@@:end\n*** End Patch\n",
+		)),
+	);
+	assert_eq!(ws.read("decoy.txt").as_deref(), Some("untouched\n"));
+}
+
+#[tokio::test]
 async fn before_lands_at_first_anchor_line_start_across_line_endings() {
-	let payload = |header: &str, anchor: &str| {
-		format!("{header}\n*** Find\n{anchor}\n*** Insert Before\n\tadded\n")
-	};
-	for (header, before, anchor, expected) in [
-		("*** Edit File: a.txt", "\tanchor\nnext\n", "anchor", "\tadded\n\tanchor\nnext\n"),
-		("*** Edit File: a.txt", "first\r\nanchor\r\n", "anchor", "first\r\n\tadded\r\nanchor\r\n"),
-		("*** Edit File: a.txt", "anchor", "anchor", "\tadded\nanchor"),
-		("*** Edit File: a.txt", "a();\nb();\nc();\n", "b();\nc();", "a();\n\tadded\nb();\nc();\n"),
-		(
-			"*** Edit File: a.txt all",
-			"x\nanchor\nanchor\n",
-			"anchor",
-			"x\n\tadded\nanchor\n\tadded\nanchor\n",
-		),
+	for (before, anchor, expected) in [
+		("\tanchor\nnext\n", "anchor", "\tadded\n\tanchor\nnext\n"),
+		("first\r\nanchor\r\n", "anchor", "first\r\n\tadded\r\nanchor\r\n"),
+		("anchor", "anchor", "\tadded\nanchor"),
+		("a();\nb();\nc();\n", "b();\nc();", "a();\n\tadded\nb();\nc();\n"),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);
 		workspace.write("a.txt", before);
+		let input = format!("@@:open a.txt\n@@:find\n{anchor}\n@@:before\n\tadded\n");
 		workspace
-			.apply_json(&json!({ "input": payload(header, anchor) }), &DiskWriter::default())
+			.apply_raw(&input, &DiskWriter::default())
 			.await
 			.expect("insert before the first matched line");
 		assert_eq!(workspace.read("a.txt").unwrap(), expected, "{before:?}");
@@ -206,8 +200,8 @@ async fn before_lands_at_first_anchor_line_start_across_line_endings() {
 async fn before_and_after_on_one_anchor_surround_it() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "anchor\n");
-	let input = "*** Edit File: a.txt\n*** Find\nanchor\n*** Insert Before\nabove\n*** \
-	             Find\nanchor\n*** Insert After\nbelow\n";
+	let input =
+		"@@:open a.txt\n@@:find\nanchor\n@@:before\nabove\n@@:find\nanchor\n@@:after\nbelow\n";
 	workspace
 		.apply_json(&json!({ "input": input }), &DiskWriter::default())
 		.await
@@ -256,11 +250,10 @@ async fn after_and_put_use_original_anchors_and_reject_a_missing_anchor_alone() 
 	workspace.write("a.txt", "anchor\nnext\n");
 	workspace.write("b.txt", "original\n");
 	let input = format!(
-		"{}*** Edit File: a.txt\n*** Find\nnext\n*** Replace\nchanged\n",
+		"{}@@:open a.txt\n@@:find\nnext\n@@:rep\nchanged\n",
 		after_payload("anchor", "added\n"),
 	);
-	let invalid =
-		format!("{input}*** Edit File: b.txt\n*** Find\nmissing\n*** Insert After\nadded\n");
+	let invalid = format!("{input}@@:open b.txt\n@@:find\nmissing\n@@:after\nadded\n");
 	let writer = DiskWriter::default();
 	let outcome = workspace
 		.apply_json(&json!({ "input": invalid }), &writer)
@@ -277,16 +270,15 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 	for input in [
 		after_payload("anchor", ""),
 		after_payload("", "added\n"),
-		"*** Edit File: a.txt\n*** Insert After\nadded\n".to_owned(),
+		"@@:open a.txt\n@@:after\nadded\n".to_owned(),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);
 		workspace.write("a.txt", "anchor\n");
 		let writer = DiskWriter::default();
-		let error = workspace
+		workspace
 			.apply_json(&json!({ "input": input }), &writer)
 			.await
 			.expect_err("incomplete insertion must not become replacement or deletion");
-		assert!(error.to_string().contains("*** Insert After"));
 		assert!(writer.requests.lock().is_empty());
 		assert_eq!(workspace.read("a.txt").unwrap(), "anchor\n");
 	}
@@ -303,7 +295,7 @@ async fn no_op_recovery_respects_utf8_boundaries_in_source_and_replacement() {
 		let workspace = Workspace::new(EditMode::Sloppy);
 		workspace.write("a.txt", before);
 		let writer = DiskWriter::default();
-		let input = format!("*** Edit File: a.txt\n*** Find\n{anchor}\n*** Replace\n{anchor}\n");
+		let input = format!("@@:open a.txt\n@@:find\n{anchor}\n@@:rep\n{anchor}\n");
 		let error = workspace
 			.apply_raw(&input, &writer)
 			.await
@@ -321,31 +313,24 @@ async fn overlapping_desired_matches_are_rejected_without_collapsing_source() {
 	workspace.write("a.txt", before);
 	let writer = DiskWriter::default();
 	let error = workspace
-		.apply_raw("*** Edit File: a.txt\nabcabc", &writer)
+		.apply_raw("@@:open a.txt\n@@:find\nabcabc\n@@:rep\nreplaced", &writer)
 		.await
 		.expect_err("overlapping matches are not adjacent duplicate blocks");
-	assert!(matches!(error, EditError::Match(_)));
 	assert!(error.to_string().contains("ambiguous"));
 	assert!(writer.requests.lock().is_empty());
 	assert_eq!(workspace.read("a.txt").unwrap(), before);
 }
 
 #[tokio::test]
-async fn a_staged_insertion_is_not_dropped_by_a_later_replace_on_the_same_find() {
+async fn a_standalone_replace_cannot_commit_an_earlier_insertion() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	let before = "old\nkeep\n";
 	workspace.write("a.txt", before);
 	let writer = DiskWriter::default();
-	let error = workspace
-		.apply_raw(
-			"*** Edit File: a.txt\n*** Find\nold\n*** Insert Before\nstaged\n*** Replace\nnew\n",
-			&writer,
-		)
+	workspace
+		.apply_raw("@@:open a.txt\n@@:find\nold\n@@:before\nstaged\n@@:rep\nnew\n", &writer)
 		.await
-		.expect_err("two operators on one *** Find cannot both apply");
-	assert!(matches!(error, EditError::Parse { .. }));
-	assert!(error.to_string().contains("*** Insert Before"), "{error}");
-	assert!(error.to_string().contains("*** Replace"), "{error}");
+		.expect_err("a replacement requires its own Find");
 	assert!(writer.requests.lock().is_empty());
 	assert_eq!(workspace.read("a.txt").unwrap(), before);
 }
@@ -361,42 +346,56 @@ fn correctly_maps_source_spans_across_multi_byte_astral_characters_emoji() {
 	);
 }
 
-#[test]
-fn escalates_the_third_identical_no_op_with_stop_guidance() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let path = dir.path().join("noop.ts");
-	let content = "const a = current;\nconst b = current;\n";
-	std::fs::write(&path, content).expect("fixture");
-	let canonical = canonical_key(&path);
-	let store = EditStore::new();
-	// Two no-op operations per payload still count as one repeat per attempt.
-	let input =
-		"«\nconst a = current;\n»\nconst a = current;\n«\nconst b = current;\n»\nconst b = current;";
+#[tokio::test]
+async fn escalates_the_third_identical_no_op_with_stop_guidance() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("noop.ts", "const a = current;\nconst b = current;\n");
+	let input = concat!(
+		"@@:open noop.ts\n@@:find\nconst a = current;\n@@:rep\nconst a = current;\n",
+		"@@:find\nconst b = current;\n@@:rep\nconst b = current;\n",
+	);
+	let writer = DiskWriter::default();
 	for attempt in 1..=3 {
-		let mut notes = Vec::new();
-		let applied = apply_sloppy(content, input, ApplyContext {
-			path:      "noop.ts",
-			notes:     &mut notes,
-			store:     &store,
-			canonical: &canonical,
-			streaming: false,
-		})
-		.expect("payload parses");
-		let Applied::Unchanged(error) = applied else {
-			panic!("no-op must change nothing: {applied:?}");
-		};
+		let error = workspace
+			.apply_raw(input, &writer)
+			.await
+			.unwrap_err()
+			.to_string();
 		if attempt < 3 {
-			let message = error.to_string();
-			assert!(message.contains("Operation 1 makes no change to noop.ts."), "{message}");
-			assert!(message.contains("Operation 2 makes no change to noop.ts."), "{message}");
+			assert!(error.contains("Operation 1 makes no change to noop.ts."), "{error}");
+			assert!(error.contains("Operation 2 makes no change to noop.ts."), "{error}");
 		} else {
-			assert!(
-				error
-					.to_string()
-					.contains("STOP: identical no-op repeated 3 times for noop.ts.")
-			);
+			assert!(error.contains("STOP: identical no-op repeated 3 times for noop.ts."), "{error}");
 		}
 	}
+	assert!(writer.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn previews_of_a_no_op_payload_do_not_count_toward_its_stop_escalation() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.ts", "const a = current;\nconst b = 1;\n");
+	let input = "@@:open a.ts\n@@:find\nconst a = current;\n@@:rep\nconst a = current;\n";
+	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let complete =
+		ArgSnapshot { input: Some(input.to_owned()), complete: true, ..ArgSnapshot::default() };
+	let mut files = FileCache::new(workspace.config.policy.clone());
+	// Every streamed delta and the final pass preview the same payload.
+	for _ in 0..3 {
+		let preview = engine.preview(&complete, false, &mut files, &workspace.store);
+		let error = preview[0]
+			.error
+			.as_deref()
+			.expect("a no-op preview reports it");
+		assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	}
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("a no-op apply fails")
+		.to_string();
+	assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	assert!(!error.contains("STOP"), "{error}");
 }
 
 #[tokio::test]
@@ -407,8 +406,7 @@ async fn returns_a_diff_for_an_applicable_section_and_an_error_for_a_miss() {
 	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
 	let complete = ArgSnapshot {
 		input: Some(
-			"*** Edit File: a.ts\n*** Find\nconst value = oldValue;\n*** Replace\nconst value = \
-			 newValue;\n"
+			"@@:open a.ts\n@@:find\nconst value = oldValue;\n@@:rep\nconst value = newValue;\n"
 				.to_owned(),
 		),
 		complete: true,
@@ -424,7 +422,7 @@ async fn returns_a_diff_for_an_applicable_section_and_an_error_for_a_miss() {
 	);
 
 	let miss = ArgSnapshot {
-		input: Some("*** Edit File: a.ts\n*** Find\nmissing();\n*** Replace\nnew();\n".to_owned()),
+		input: Some("@@:open a.ts\n@@:find\nmissing();\n@@:rep\nnew();\n".to_owned()),
 		complete: true,
 		..ArgSnapshot::default()
 	};
@@ -438,7 +436,7 @@ async fn returns_a_diff_for_an_applicable_section_and_an_error_for_a_miss() {
 	);
 
 	let partial = ArgSnapshot {
-		input: Some("*** Edit File: a.ts\n*** Find\nmissing".to_owned()),
+		input: Some("@@:open a.ts\n@@:find\nmissing".to_owned()),
 		..ArgSnapshot::default()
 	};
 	let preview = engine.preview(&partial, true, &mut files, &workspace.store);
@@ -451,14 +449,12 @@ async fn streaming_preview_keeps_finished_ops_while_the_next_find_streams() {
 	workspace.write("a.txt", "alpha\nbeta\ngamma\n");
 	let mut files = FileCache::new(workspace.config.policy.clone());
 	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
-	// The second Find is still streaming; its Replace has not arrived. The
+	// The second Find is still streaming; its insertion has not arrived. The
 	// preview keeps showing the finished first op: the unfinished one is
 	// neither guessed into an edit of the similar `gamma` line nor allowed to
 	// fail the whole section.
 	let partial = ArgSnapshot {
-		input: Some(
-			"*** Edit File: a.txt\n*** Find\nalpha\n*** Replace\nALPHA\n*** Find\ngamma2\n".to_owned(),
-		),
+		input: Some("@@:open a.txt\n@@:find\nalpha\n@@:rep\nALPHA\n@@:find\ngamma2\n".to_owned()),
 		..ArgSnapshot::default()
 	};
 	let preview = engine.preview(&partial, true, &mut files, &workspace.store);
@@ -469,35 +465,26 @@ async fn streaming_preview_keeps_finished_ops_while_the_next_find_streams() {
 }
 
 #[tokio::test]
-async fn streaming_preview_recovers_a_bare_find_in_a_closed_section() {
+async fn closed_find_only_section_previews_an_error_instead_of_a_rewrite() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "alpha one two three\n");
 	workspace.write("b.txt", "beta\n");
 	let mut files = FileCache::new(workspace.config.policy.clone());
 	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
-	// The `b.txt` header closes the a.txt section, so its bare Find is final
-	// and recovers exactly as it will on apply; only the last section may
-	// still be streaming.
+	// Starting b.txt closes the incomplete operation in a.txt.
 	let args = ArgSnapshot {
 		input: Some(
-			"*** Edit File: a.txt\n*** Find\nalpha one two threX\n*** Edit File: b.txt\n*** \
-			 Find\nbeta\n*** Replace\nBETA\n"
+			"@@:open a.txt\n@@:find\nalpha one two threX\n@@:open \
+			 b.txt\n@@:find\nbeta\n@@:rep\nBETA\n"
 				.to_owned(),
 		),
 		..ArgSnapshot::default()
 	};
 	let streaming = engine.preview(&args, true, &mut files, &workspace.store);
 	let finished = engine.preview(&args, false, &mut files, &workspace.store);
-	let a_txt = |preview: &[omp_edit::PreviewFile]| {
-		preview
-			.iter()
-			.find(|file| file.display == "a.txt")
-			.cloned()
-			.expect("a.txt previews")
-	};
-	let streamed = a_txt(&streaming);
-	assert_eq!(streamed.error, None, "{streamed:?}");
-	assert_eq!(streamed.diff, a_txt(&finished).diff);
+	assert_eq!(streaming, finished);
+	assert!(finished.iter().all(|file| file.diff.is_none()));
+	assert!(finished.iter().any(|file| file.error.is_some()));
 }
 
 #[test]
@@ -505,11 +492,8 @@ fn inspect_exposes_matcher_paths_and_entries() {
 	let engine = SloppyEngine { allow_fuzzy: false, fuzzy_threshold: 0.95 };
 	let args = ArgSnapshot {
 		input: Some(
-			concat!(
-				"*** Edit File: a.ts\n*** Find\na\n*** Replace\nb\n",
-				"*** Edit File: b.ts\n*** Find\nx\n*** Replace\ny\n",
-			)
-			.to_owned(),
+			concat!("@@:open a.ts\n@@:find\na\n@@:rep\nb\n", "@@:open b.ts\n@@:find\nx\n@@:rep\ny\n",)
+				.to_owned(),
 		),
 		complete: true,
 		..ArgSnapshot::default()
@@ -517,7 +501,8 @@ fn inspect_exposes_matcher_paths_and_entries() {
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.paths, ["a.ts", "b.ts"]);
 	assert_eq!(inspection.entries.len(), 2);
-	assert!(inspection.entries[0].1.contains('b'));
+	// Matchers see the edit itself, never the parser's internal markers.
+	assert!(inspection.entries[0].1.contains("@@:find\na\n@@:rep\nb"));
 }
 
 #[tokio::test]
@@ -531,7 +516,7 @@ async fn miss_with_cjk_content_returns_match_error_without_panicking() {
 	let error = workspace
 		.apply_json(
 			&json!({
-				"input": "*** Edit File: a.txt\n*** Find\nwxyz\n*** Replace\nnew();\n",
+				"input": "@@:open a.txt\n@@:find\nwxyz\n@@:rep\nnew();\n",
 			}),
 			&DiskWriter::default(),
 		)
@@ -541,20 +526,12 @@ async fn miss_with_cjk_content_returns_match_error_without_panicking() {
 }
 
 #[tokio::test]
-async fn overlapping_selection_spans_report_a_miss_without_panicking() {
-	// Garbled ⟪…⟫ marker glyphs can resolve overlapping selection spans.
-	// Splicing a multibyte (CJK) replacement into the mutated
-	// `content[start..end]` rewrite buffer then re-indexes it on a mid-char
-	// edge and panicked the worker instead of reporting the miss. The
-	// unmappable selection must surface as a match error. (#12529)
+async fn marker_glyphs_in_a_raw_pair_are_literal_file_text() {
 	let workspace = Workspace::new(EditMode::Sloppy);
-	workspace.write("a.txt", "d");
-	let writer = DiskWriter::default();
-	let error = workspace
-		.apply_raw("*** Edit File: a.txt\n*** Find\n⟫⟪⟫d⟪\n*** Replace\n戸", &writer)
+	workspace.write("a.txt", "⟫⟪⟫d⟪\n");
+	workspace
+		.apply_raw("@@:open a.txt\n@@:find\n⟫⟪⟫d⟪\n@@:rep\n戸", &DiskWriter::default())
 		.await
-		.expect_err("an unmappable selection reports a miss instead of panicking");
-	assert!(matches!(error, EditError::Match(_)));
-	assert!(writer.requests.lock().is_empty());
-	assert_eq!(workspace.read("a.txt").unwrap(), "d");
+		.expect("garbled-looking marker glyphs are still literal content");
+	assert_eq!(workspace.read("a.txt").unwrap(), "戸\n");
 }

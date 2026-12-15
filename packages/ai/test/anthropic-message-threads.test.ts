@@ -1,15 +1,6 @@
-/**
- * Anthropic message threads (`message-threads-2026-08-12`): a session's later
- * turns continue a server-held conversation and send only what they append.
- *
- * The client stays the source of truth: a turn continues only when its full
- * request extends the conversation the server holds and the thread's fixed
- * fields are unchanged, a refused continue replays the whole conversation in
- * the same turn, and a refused thread stops threading the session.
- */
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import type { ContentBlockParam, MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type {
 	AssistantMessage,
@@ -67,7 +58,12 @@ interface SentRequest {
 
 type Reply = Response | ((body: MessageCreateParams) => Response);
 
-function sseResponse(id: string, blocks: Array<Record<string, unknown>>, stopReason: string): Response {
+function sseResponse(
+	id: string,
+	blocks: Array<Record<string, unknown>>,
+	stopReason: string,
+	stopDetails?: Record<string, unknown>,
+): Response {
 	const events: Array<Record<string, unknown>> = [
 		{ type: "message_start", message: { id, usage: { input_tokens: 10, output_tokens: 0 } } },
 	];
@@ -82,7 +78,11 @@ function sseResponse(id: string, blocks: Array<Record<string, unknown>>, stopRea
 		events.push({ type: "content_block_stop", index });
 	});
 	events.push(
-		{ type: "message_delta", delta: { stop_reason: stopReason }, usage: { input_tokens: 10, output_tokens: 1 } },
+		{
+			type: "message_delta",
+			delta: { stop_reason: stopReason, stop_details: stopDetails },
+			usage: { input_tokens: 10, output_tokens: 1 },
+		},
 		{ type: "message_stop" },
 	);
 	const body = `${events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
@@ -164,90 +164,56 @@ afterEach(() => {
 });
 
 describe("anthropic message threads", () => {
-	it("creates a thread with the full request, then sends only appended messages", async () => {
-		const { fetch, sent } = endpoint();
-		const chat = session(fetch);
+	it.each(["pause_turn", "max_tokens", "server_timeout"])(
+		"returns a %s reply without sending a continuation",
+		async reason => {
+			const paused = sseResponse("msg_paused", [{ type: "text", text: "partial reply" }], reason, {
+				type: reason,
+				resumption: { type: "available", token: "unused-test-token" },
+			});
+			const { fetch, sent } = endpoint([paused]);
+			const chat = session(fetch, { apiKey: "sk-ant-oat01-test", isOAuth: true });
 
+			const reply = await chat.turn("first");
+			expect(sent).toHaveLength(1);
+			expect(sent[0].body).not.toHaveProperty("resumption");
+			expect(sent[0].betas).not.toContain("resumption-2026-10-08");
+			expect(reply).toMatchObject({
+				responseId: "msg_paused",
+				stopReason: reason === "pause_turn" ? "stop" : "length",
+				content: [{ type: "text", text: "partial reply" }],
+			});
+
+			await chat.turn("new prompt");
+			expect(sent).toHaveLength(2);
+			expect(userTexts(sent[1].body).at(-1)).toBe("new prompt");
+			expect(sent[1].body).not.toHaveProperty("resumption");
+		},
+	);
+
+	it.each(["sk-ant-api-test", "sk-ant-oat01-test"])("continues with only new messages for %s", async apiKey => {
+		const { fetch, sent } = endpoint();
+		const chat = session(fetch, { apiKey });
 		await chat.turn("first");
 		await chat.turn("second");
 
 		const [create, next] = sent;
 		expect(create.body.thread).toEqual({ type: "create" });
-		expect(create.body.system).toBeDefined();
-		expect(create.body.tools).toBeDefined();
+		expect(userTexts(create.body)).toEqual(["first"]);
 		expect(create.betas).toContain(THREADS_BETA);
-
+		expect([...next.betas].sort()).toEqual([...create.betas].sort());
 		expect(next.body.thread).toEqual({ type: "continue", previous_message_id: "msg_1" });
 		expect(userTexts(next.body)).toEqual(["second"]);
-		// The API-key contract: the thread keeps `system` and `tools` from the create.
-		expect(next.body.system).toBeUndefined();
-		expect(next.body.tools).toBeUndefined();
-		expect(next.betas).toContain(THREADS_BETA);
-		// Betas are a fixed field: the continue carries the create's set.
-		expect([...next.betas].sort()).toEqual([...create.betas].sort());
-	});
-
-	it("marks a continue's first and newest appended blocks within the thread's breakpoint limit", async () => {
-		// Twelve parallel calls: the stored response plus the results run past the
-		// ~20-block lookback of the newest block's breakpoint.
-		const calls = Array.from({ length: 12 }, (_, n) => ({ type: "tool_use", id: `toolu_${n}`, name: "lookup" }));
-		const { fetch, sent } = endpoint([textResponse("msg_1", "one"), sseResponse("msg_2", calls, "tool_use")]);
-		const chat = session(fetch);
-
-		await chat.turn("first");
-		await chat.turn("fan out");
-		for (const call of calls) {
-			chat.messages.push({
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.name,
-				content: [{ type: "text", text: `result ${call.id}` }],
-				isError: false,
-				timestamp: 9,
-			});
+		if (apiKey.includes("oat01")) {
+			// The billing block re-attests and re-attributes every request; the rest of system is fixed.
+			const system = (body: MessageCreateParams) => (Array.isArray(body.system) ? body.system.slice(1) : []);
+			expect(next.body.system?.[0]).not.toEqual(create.body.system?.[0]);
+			expect(system(next.body)).toEqual(system(create.body));
+			expect(next.body.tools).toEqual(create.body.tools);
+		} else {
+			expect(next.body.system).toBeUndefined();
+			expect(next.body.tools).toBeUndefined();
 		}
-		await chat.turn("third");
-
-		const marked = (body: MessageCreateParams): number[] =>
-			body.messages
-				.flatMap(message => (typeof message.content === "string" ? [] : message.content))
-				.flatMap((block, index) => ("cache_control" in block && block.cache_control ? [index] : []));
-		const breakpoints = (value: unknown): number =>
-			(JSON.stringify(value ?? null).match(/"cache_control":\{/g) ?? []).length;
-		const [create, short, long] = sent.map(request => request.body);
-		expect([short.thread?.type, long.thread?.type]).toEqual(["continue", "continue"]);
-		const appended = long.messages.reduce(
-			(count, message) => count + (typeof message.content === "string" ? 1 : message.content.length),
-			0,
-		);
-		// Continue breakpoints act on their own request only: the first appended block
-		// reads up to the previous request, the newest one writes this turn.
-		expect(appended).toBeGreaterThan(12);
-		expect(marked(long)).toEqual([0, appended - 1]);
-		expect(marked(short)).toEqual([0]);
-		// The create's system and tools breakpoints count again on every continue; a fifth is a 400.
-		for (const body of [long, short]) {
-			expect(
-				breakpoints(create.system) + breakpoints(create.tools) + breakpoints(body.messages),
-			).toBeLessThanOrEqual(4);
-		}
-	});
-
-	it("keeps system and tools on continues for Claude Code OAuth traffic", async () => {
-		const { fetch, sent } = endpoint();
-		const chat = session(fetch, { apiKey: "sk-ant-oat01-test" });
-
-		await chat.turn("first");
-		await chat.turn("second");
-
-		const next = sent[1].body;
-		expect(next.thread).toEqual({ type: "continue", previous_message_id: "msg_1" });
-		expect(userTexts(next)).toEqual(["second"]);
-		// The billing attestation hashes each body, so it differs per request.
-		const withoutAttestation = (body: MessageCreateParams) =>
-			JSON.stringify(body.system).replace(/cch=[0-9a-f]{5}/g, "cch");
-		expect(withoutAttestation(next)).toBe(withoutAttestation(sent[0].body));
-		expect(next.tools).toEqual(sent[0].body.tools);
 	});
 
 	it("starts a new thread when earlier history or a fixed field changed", async () => {
@@ -281,23 +247,60 @@ describe("anthropic message threads", () => {
 		expect(userTexts(sent[2].body)).toEqual(["first", "reply 1", "second", "reply 2", "third"]);
 	});
 
-	it("replays the full conversation in the same turn when the server refuses a continue", async () => {
-		const { fetch, sent } = endpoint([
-			textResponse("msg_a", "one"),
-			errorResponse(404, "thread not found", "thread_not_found"),
-			textResponse("msg_b", "two"),
-		]);
-		const chat = session(fetch);
+	it.each(["continue", "expire", "refuse"] as const)(
+		"keeps cache breakpoints reachable after fan-out: %s",
+		async mode => {
+			// A 12-call fan-out passes the newest breakpoint's lookback limit.
+			const calls = Array.from({ length: 12 }, (_, n) => ({ type: "tool_use", id: `toolu_${n}`, name: "lookup" }));
+			const replies = [textResponse("msg_1", "one"), sseResponse("msg_2", calls, "tool_use")];
+			if (mode === "refuse") replies.push(errorResponse(404, "thread not found", "thread_not_found"));
+			const { fetch, sent } = endpoint(replies);
+			const chat = session(fetch);
+			setSystemTime(new Date("2026-11-03T10:00:00Z"));
+			await chat.turn("first");
+			setSystemTime(new Date("2026-11-03T10:01:00Z"));
+			await chat.turn("fan out");
+			for (const call of calls) {
+				chat.messages.push({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [{ type: "text", text: `result ${call.id}` }],
+					isError: false,
+					timestamp: 9,
+				});
+			}
+			if (mode === "expire") setSystemTime(new Date("2026-11-03T10:09:00Z"));
+			const reply = await chat.turn("third");
+			expect(reply.stopReason).toBe("stop");
 
-		await chat.turn("first");
-		const reply = await chat.turn("second");
-
-		expect(reply.stopReason).toBe("stop");
-		expect(reply.errorMessage).toBeUndefined();
-		expect(sent.map(request => request.body.thread?.type)).toEqual(["create", "continue", "create"]);
-		expect(userTexts(sent[2].body)).toEqual(["first", "one", "second"]);
-		expect(sent[2].body.system).toBeDefined();
-	});
+			const continued = mode === "continue";
+			const bodies = sent.map(request => request.body);
+			const expected: Array<"create" | "continue"> =
+				mode === "refuse"
+					? ["create", "continue", "continue", "create"]
+					: ["create", "continue", continued ? "continue" : "create"];
+			expect(bodies.map(body => body.thread?.type)).toEqual(expected);
+			const blocks = (body: MessageCreateParams): ContentBlockParam[] =>
+				body.messages.flatMap(message =>
+					typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+				);
+			const marked = (body: MessageCreateParams) =>
+				blocks(body).flatMap((block, i) => ("cache_control" in block && block.cache_control ? [i] : []));
+			const last = bodies.at(-1)!;
+			const content = blocks(last);
+			const firstResult = content.findIndex(block => block.type === "tool_result");
+			expect(marked(last)).toEqual(
+				continued ? [0, content.length - 1] : expect.arrayContaining([firstResult, content.length - 1]),
+			);
+			if (continued) expect(marked(bodies[1])).toEqual([0]);
+			else expect(userTexts(last)).toEqual(expect.arrayContaining(["first", "one", "fan out", "third"]));
+			const fixed = continued ? bodies[0] : last;
+			const breakpoints =
+				JSON.stringify([fixed.system, fixed.tools, last.messages]).match(/"cache_control":\{/g) ?? [];
+			expect(breakpoints.length).toBeLessThanOrEqual(4);
+		},
+	);
 
 	it("stops threading the session after the server refuses threads", async () => {
 		const { fetch, sent } = endpoint([

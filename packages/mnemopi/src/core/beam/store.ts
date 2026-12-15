@@ -3,14 +3,17 @@ import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
-import { currentEmbeddingModel, embed, embeddingsDisabled } from "../embeddings";
+import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
 import { storeExtractedFactCategories } from "./consolidate";
 import {
+	authorFilter,
 	type EmbedItem,
+	embeddedTextDigest,
 	insertLiveEmbeddings,
+	recordRefusedEmbeddings,
 	type StagedEmbedding,
 	scheduleEmbedding,
 	vecAvailable,
@@ -232,6 +235,15 @@ function purgeWorkingMemoryArtifacts(db: BeamMemoryState["db"], ids: readonly st
  * marker with an old event timestamp (issue #4819). Rows flagged `IMPORTED`
  * are treated as durable and never trimmed, and trimmed rows cascade all linked
  * artifacts via `purgeWorkingMemoryArtifacts`.
+ *
+ * Rows are addressed by rowid, not `id`: `id TEXT PRIMARY KEY` admits NULL (a
+ * database rebuilt by SQLite's `.recover` can hold such rows), and one NULL id in
+ * the keep set makes `id NOT IN (...)` unknown for every row outside it, so the
+ * size half selects none of them. A rowid is never NULL. It is read and bound as
+ * decimal text because it can exceed 2^53. Only string ids reach
+ * `purgeWorkingMemoryArtifacts`. The `wm_ad` trigger removes a search entry by
+ * id, which cannot match a NULL id, so for each trimmed row with no id the trim
+ * removes one `fts_working` entry with no id and the same text.
  */
 function trimWorkingMemory(beam: BeamMemoryState): void {
 	const limit = beam.config.workingMemoryLimit;
@@ -240,30 +252,45 @@ function trimWorkingMemory(beam: BeamMemoryState): void {
 	const cutoff = toUtcIso(new Date(Date.now() - ttlHours * 3_600_000));
 	transaction(beam.db, () => {
 		using selectStatement = beam.db.prepare(`
-			SELECT id FROM working_memory
+			SELECT CAST(rowid AS TEXT) AS row_key, id,
+				CASE WHEN id IS NULL THEN COALESCE(embed_text, content) END AS unkeyed_text
+			FROM working_memory
 			WHERE session_id = ?
 			  AND consolidated_at IS NULL
 			  AND trust_tier IS NOT 'IMPORTED'
 			  AND (
 				timestamp < ? OR
-				id NOT IN (
-					SELECT id FROM working_memory
+				rowid NOT IN (
+					SELECT rowid FROM working_memory
 					WHERE session_id = ? AND consolidated_at IS NULL AND trust_tier IS NOT 'IMPORTED'
 					ORDER BY timestamp DESC
 					LIMIT ?
 				)
 			  )
 		`);
-		const ids = (selectStatement.all(beam.sessionId, cutoff, beam.sessionId, limit) as { id: string }[]).map(
-			row => row.id,
-		);
-		if (ids.length === 0) return;
-		const placeholders = ids.map(() => "?").join(", ");
-		beam.db.run(`DELETE FROM working_memory WHERE id IN (${placeholders}) AND session_id = ?`, [
-			...ids,
+		const trimmed = selectStatement.all(beam.sessionId, cutoff, beam.sessionId, limit) as {
+			row_key: string;
+			id: unknown;
+			unkeyed_text: string | Uint8Array | null;
+		}[];
+		if (trimmed.length === 0) return;
+		const rowKeys = trimmed.map(row => row.row_key);
+		const placeholders = rowKeys.map(() => "?").join(", ");
+		beam.db.run(`DELETE FROM working_memory WHERE rowid IN (${placeholders}) AND session_id = ?`, [
+			...rowKeys,
 			beam.sessionId,
 		]);
-		purgeWorkingMemoryArtifacts(beam.db, ids);
+		const unkeyed = trimmed.filter(row => row.id === null);
+		if (unkeyed.length > 0) {
+			using searchStatement = beam.db.prepare(
+				"DELETE FROM fts_working WHERE rowid = (SELECT rowid FROM fts_working WHERE id IS NULL AND content = ? LIMIT 1)",
+			);
+			for (const row of unkeyed) searchStatement.run(row.unkeyed_text);
+		}
+		purgeWorkingMemoryArtifacts(
+			beam.db,
+			trimmed.map(row => row.id).filter(id => typeof id === "string"),
+		);
 	});
 }
 
@@ -275,6 +302,23 @@ function addTemporalAnnotations(beam: BeamMemoryState, memoryId: string, timesta
 		}
 	} catch {
 		// Annotation enrichment is best-effort, matching Python's non-blocking path.
+	}
+}
+
+/** Budget of the link cleanup slice each write runs; see {@link compactGraphLinks}. */
+const WRITE_LINK_COMPACTION_MS = 20;
+
+/**
+ * Runs a slice of the one-time cleanup that caps links written before ingest limited them (#22061). Bounded by
+ * `budgetMs` so a write never stalls on it; a store whose cleanup finished pays one key lookup.
+ */
+export function compactGraphLinks(beam: BeamMemoryState, budgetMs: number): void {
+	if (!(beam.episodicGraph instanceof EpisodicGraph)) return;
+	try {
+		beam.episodicGraph.compactLinks(budgetMs);
+	} catch (error) {
+		// Maintenance only: a busy store resumes from its cursor on a later write.
+		logger.debug("Mnemopi: link compaction slice failed", { error: String(error) });
 	}
 }
 
@@ -353,6 +397,67 @@ function rowToDict(row: Row): Row {
 const EMBED_REBUILD_BATCH = 128;
 
 /**
+ * A live memory row as an embedding rebuild reads it, before its column types are checked. The
+ * rowid is read as decimal text: it is a signed 64-bit integer, which a JS number rounds past 2^53,
+ * and for a row with no id it is the only locator.
+ */
+interface LiveMemoryRow {
+	readonly tableName: string;
+	readonly rowid: string;
+	readonly memoryId: unknown;
+	readonly content: unknown;
+}
+
+/** How many skipped rows one embedding rebuild names one by one; one more line counts them all. */
+const SKIPPED_ROWS_LOGGED = 10;
+
+/**
+ * The rows an embedding rebuild can embed: those with a text id and text to embed.
+ *
+ * SQLite does not hold a row to its declared column types: a TEXT column keeps a BLOB as it
+ * was written, and `id TEXT PRIMARY KEY` on a rowid table admits NULL. A file rebuilt by
+ * SQLite's `.recover` can hold such a row. One of them must neither stop the store from
+ * opening nor abort the rebuild for every other memory, so it is skipped. A skipped row gets
+ * no vector, so a later open can select and skip it again: each open logs the first
+ * `SKIPPED_ROWS_LOGGED` skipped rows with the table and rowid that find them, and, when it
+ * skips more, one line with the total, so a badly damaged file cannot flood the log.
+ */
+function embeddableRows(rows: readonly LiveMemoryRow[]): EmbedItem[] {
+	const items: EmbedItem[] = [];
+	let skipped = 0;
+	for (const { tableName, rowid, memoryId, content } of rows) {
+		if (typeof memoryId === "string" && typeof content === "string") {
+			items.push({ memoryId, content });
+			continue;
+		}
+		skipped += 1;
+		if (skipped > SKIPPED_ROWS_LOGGED) continue;
+		logger.warn("mnemopi: embedding rebuild skipped a memory row that has no text id or no text", {
+			table: tableName,
+			rowid,
+			id: typeof memoryId === "string" ? memoryId : null,
+			idType: sqliteStorageClass(memoryId),
+			contentType: sqliteStorageClass(content),
+		});
+	}
+	if (skipped > SKIPPED_ROWS_LOGGED) {
+		logger.warn("mnemopi: embedding rebuild skipped more memory rows that have no text id or no text", {
+			skipped,
+			logged: SKIPPED_ROWS_LOGGED,
+		});
+	}
+	return items;
+}
+
+/** SQLite storage class of a value bun:sqlite returned. */
+function sqliteStorageClass(value: unknown): string {
+	if (value === null) return "null";
+	if (value instanceof Uint8Array) return "blob";
+	if (typeof value === "string") return "text";
+	return Number.isInteger(value) ? "integer" : "real";
+}
+
+/**
  * Reconcile stored embeddings against the active embedding model at store open.
  *
  * Every `memory_embeddings` row is stamped with the model that produced it (see
@@ -362,8 +467,10 @@ const EMBED_REBUILD_BATCH = 128;
  * it answers we embed the whole corpus under the new model in memory. Only when every
  * batch comes back do we replace the stored vectors (the `memory_embeddings` table, the
  * `episodic_memory.binary_vector` column, and the sqlite-vec `vec_episodes` index) in one
- * transaction, so a rejected batch leaves the old vectors in place. The work runs as a
- * tracked background task on `beam.pendingExtractions`, so `flushExtractions()` drains it.
+ * transaction, so a rejected batch leaves the old vectors in place. An input the provider
+ * refuses on its own does not hold the switch back: it stays unembedded under the new model. The
+ * work runs as a tracked background task on `beam.pendingExtractions`, so `flushExtractions()`
+ * drains it.
  *
  * Runs once per store open; a fresh store (no embeddings) or an already-current
  * store is a no-op. The destructive wipe is skipped whenever it could not be
@@ -395,26 +502,32 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
 			try {
-				const probe = await embed(["mnemopi embedding probe"]);
-				if (probe === null || probe.length !== 1) {
+				const probe = await embed([EMBEDDING_PROBE_TEXT]);
+				if (probe?.length !== 1 || probe[0] === null) {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
 				}
 				const staleModels = beam.db
 					.query("SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?")
 					.all(active) as { model: string | null }[];
-				const live = beam.db
-					.query(`
-						SELECT id AS memoryId, COALESCE(embed_text, content) AS content FROM working_memory WHERE superseded_by IS NULL
-						UNION ALL
-						SELECT id AS memoryId, content FROM episodic_memory WHERE superseded_by IS NULL
-					`)
-					.all() as EmbedItem[];
+				const live = embeddableRows(
+					beam.db
+						.query(`
+							SELECT 'working_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId,
+								COALESCE(embed_text, content) AS content
+							FROM working_memory WHERE superseded_by IS NULL
+							UNION ALL
+							SELECT 'episodic_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId, content
+							FROM episodic_memory WHERE superseded_by IS NULL
+						`)
+						.all() as LiveMemoryRow[],
+				);
 
 				// Embed the whole corpus before touching anything stored. embed() handles the provider's
 				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
 				const toEmbed = live.filter(item => item.content.trim() !== "");
 				const staged: StagedEmbedding[] = [];
+				const refused: EmbedItem[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
 					const vectors = await embed(chunk.map(item => item.content));
@@ -428,7 +541,9 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					}
 					chunk.forEach((item, index) => {
 						const vector = vectors[index];
-						if (vector !== undefined) {
+						if (vector === null) {
+							refused.push(item);
+						} else if (vector !== undefined) {
 							staged.push({
 								memoryId: item.memoryId,
 								content: item.content,
@@ -451,6 +566,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 						}
 					}
 					insertLiveEmbeddings(beam.db, staged, active);
+					recordRefusedEmbeddings(beam.db, refused, active);
 				});
 				beam.caches.queryCache?.invalidate();
 
@@ -458,6 +574,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					from: staleModels.map(row => row.model ?? "(unstamped)"),
 					to: active,
 					count: staged.length,
+					refused: refused.length,
 				});
 			} catch (error) {
 				// A store closed during shutdown lands here; the next open resumes from the stamps.
@@ -476,19 +593,58 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// No stale embeddings, but a previously-interrupted rebuild (a failed embed or a process
 	// exit after the wipe) can leave live memories with no active-model embedding. Treating an
 	// empty/partial table as "reconciled" would strand them FTS-only, so re-enqueue any live
-	// row still missing an active-model embedding.
-	const missing = beam.db
-		.query(`
-			SELECT id AS memoryId, COALESCE(embed_text, content) AS content FROM working_memory
-			WHERE superseded_by IS NULL AND id NOT IN (SELECT memory_id FROM memory_embeddings WHERE model = ?)
-			UNION ALL
-			SELECT id AS memoryId, content FROM episodic_memory
-			WHERE superseded_by IS NULL AND id NOT IN (SELECT memory_id FROM memory_embeddings WHERE model = ?)
-		`)
-		.all(active, active) as EmbedItem[];
+	// row still missing an active-model embedding. The anti-join is NOT EXISTS, not NOT IN:
+	// `x NOT IN (subquery)` is NULL, never true, when x is NULL and the subquery returns a row, or
+	// when the subquery returns a NULL. It would drop a row with no id before embeddableRows()
+	// reports it, and one active-model vector with no memory_id would hide every missing memory.
+	// A text the provider already refused under the active model is not re-sent on every open.
+	const unembedded = embeddableRows(
+		beam.db
+			.query(`
+				SELECT 'working_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId,
+					COALESCE(m.embed_text, m.content) AS content
+				FROM working_memory AS m
+				WHERE m.superseded_by IS NULL
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
+				UNION ALL
+				SELECT 'episodic_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, m.content
+				FROM episodic_memory AS m
+				WHERE m.superseded_by IS NULL
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
+			`)
+			.all(active) as LiveMemoryRow[],
+	);
+	const refusals = liveRefusals(beam, active);
+	const missing =
+		refusals.size === 0
+			? unembedded
+			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
 	rebuild(missing);
+}
+
+/**
+ * The active model's refusals by memory id, after dropping the rows that can no longer apply: another
+ * model's, and those of memories deleted or superseded since. The table holds only refused texts, so
+ * the sweep stays small.
+ */
+function liveRefusals(beam: BeamMemoryState, active: string): Map<string, string> {
+	beam.db
+		.query(`
+			DELETE FROM embedding_refusals
+			WHERE model IS NOT ?1
+				OR (
+					NOT EXISTS (SELECT 1 FROM working_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+					AND NOT EXISTS (SELECT 1 FROM episodic_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+				)
+		`)
+		.run(active);
+	const rows = beam.db.query("SELECT memory_id, content_digest FROM embedding_refusals").all() as {
+		memory_id: string;
+		content_digest: string;
+	}[];
+	return new Map(rows.map(row => [row.memory_id, row.content_digest]));
 }
 
 export function remember(beam: BeamMemoryState, content: string, options: StoreRememberOptions = {}): string {
@@ -593,6 +749,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 		Boolean(options.extractEntities ?? options.extract_entities),
 	);
 	trimWorkingMemory(beam);
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	emitEvent(beam, "MEMORY_ADDED", {
 		memoryId,
 		content,
@@ -679,6 +836,7 @@ export function rememberBatch(
 			scheduleFactExtraction(beam, id, item.content);
 		}
 	});
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	return ids;
 }
 
@@ -742,21 +900,7 @@ export function getWorkingStats(
 	authorType: string | null = null,
 	channelId: string | null = null,
 ): BeamStats {
-	const clauses: string[] = [];
-	const params: SQLQueryBindings[] = [];
-	if (authorId) {
-		clauses.push("author_id = ?");
-		params.push(authorId);
-	}
-	if (authorType) {
-		clauses.push("author_type = ?");
-		params.push(authorType);
-	}
-	if (channelId) {
-		clauses.push("channel_id = ?");
-		params.push(channelId);
-	}
-	const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+	const { where, params } = authorFilter(authorId, authorType, channelId);
 	using totalStatement = beam.db.prepare(`SELECT COUNT(*) AS total FROM working_memory${where}`);
 	const total = totalStatement.get(...params) as {
 		total: number;

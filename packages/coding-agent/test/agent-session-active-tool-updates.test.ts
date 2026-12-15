@@ -1,113 +1,64 @@
 /**
- * Focus rebuilds replay `AgentSession.activeToolExecutionUpdates()` to restore a
- * live task board (#10446). Snapshots stay cached until the overall call ends:
- * mixed blocking+async calls can report a settled async subset while blocking
- * work continues, while an already-returned background call uses that same
- * settled update as its terminal frame. Logical session transitions must clear
- * every snapshot.
+ * Focus rebuilds replay `activeToolExecutionUpdates()` to restore a live task board (#10446).
+ * Snapshots stay cached until the overall call ends (a settled async subset of a mixed call, or the
+ * terminal frame of an already-returned background call); session transitions clear them all.
  */
-import { afterEach, describe, expect, it } from "bun:test";
-import { Agent, type AgentEvent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { expect, it } from "bun:test";
+import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { useSessionHarness } from "./helpers/agent-session-9";
 
-function taskUpdate(state: "running" | "completed" | "failed", toolCallId = "task-1"): AgentEvent {
-	return {
-		type: "tool_execution_update",
-		toolCallId,
-		toolName: "task",
-		args: {},
-		partialResult: {
-			content: [{ type: "text", text: `Task ${state}` }],
-			details: {
-				projectAgentsDir: null,
-				results: [],
-				totalDurationMs: 5,
-				progress: [],
-				async: { state, jobId: "job-1", type: "task" },
-			},
-		},
-	} satisfies AgentEvent;
+type State = "running" | "completed" | "failed";
+const h = useSessionHarness();
+
+const result = (state: State) => ({
+	content: [{ type: "text" as const, text: `Task ${state}` }],
+	details: { async: { state, jobId: "job-1", type: "task" } },
+});
+const taskUpdate = (state: State, toolCallId = "task-1"): AgentEvent => ({
+	type: "tool_execution_update",
+	toolCallId,
+	toolName: "task",
+	args: {},
+	partialResult: result(state),
+});
+const taskEnd = (state: State, toolCallId = "task-1"): AgentEvent => ({
+	type: "tool_execution_end",
+	toolCallId,
+	toolName: "task",
+	result: result(state),
+});
+
+function setup() {
+	const { session } = h.create({ settings: {}, agentId: "Main" });
+	const emit = (...events: AgentEvent[]) => {
+		for (const event of events) session.agent.emitExternalEvent(event);
+	};
+	const cachedIds = () => session.activeToolExecutionUpdates().map(event => event.toolCallId);
+	return { session, emit, cachedIds };
 }
 
-function taskEnd(state: "running" | "completed" | "failed", toolCallId = "task-1"): AgentEvent {
-	return {
-		type: "tool_execution_end",
-		toolCallId,
-		toolName: "task",
-		result: {
-			content: [{ type: "text", text: `Task ${state}` }],
-			details: { async: { state, jobId: "job-1", type: "task" } },
-		},
-	} satisfies AgentEvent;
-}
+it("retains a settled async subset until its mixed task call ends", () => {
+	const { emit, cachedIds } = setup();
+	emit(taskUpdate("running"), taskUpdate("completed"));
+	expect(cachedIds()).toEqual(["task-1"]);
+	emit(taskEnd("completed"));
+	expect(cachedIds()).toEqual([]);
+});
 
-describe("AgentSession.activeToolExecutionUpdates cache lifecycle", () => {
-	let session: AgentSession;
-	const authStorages: AuthStorage[] = [];
+it("retains a terminal background snapshot after the original task call returned", () => {
+	const { emit, cachedIds } = setup();
+	emit(taskEnd("running"), taskUpdate("completed"));
+	expect(cachedIds()).toEqual(["task-1"]);
+});
 
-	afterEach(async () => {
-		if (session) await session.dispose();
-		for (const authStorage of authStorages.splice(0)) authStorage.close();
-	});
+it("clears snapshots across a new session", async () => {
+	const { session, emit, cachedIds } = setup();
+	emit(taskUpdate("running", "cached-call"), taskEnd("running", "returned-call"));
+	expect(cachedIds()).toHaveLength(1);
 
-	async function makeSession(): Promise<AgentSession> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			convertToLlm,
-			streamFn: mock.stream,
-		});
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		return new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated(),
-			modelRegistry: new ModelRegistry(authStorage),
-			agentId: "Main",
-		});
-	}
+	expect(await session.newSession()).toBe(true);
+	expect(cachedIds()).toEqual([]);
 
-	it("retains a settled async subset until its mixed task call ends", async () => {
-		session = await makeSession();
-
-		session.agent.emitExternalEvent(taskUpdate("running"));
-		session.agent.emitExternalEvent(taskUpdate("completed"));
-		expect(session.activeToolExecutionUpdates().map(event => event.toolCallId)).toEqual(["task-1"]);
-
-		session.agent.emitExternalEvent(taskEnd("completed"));
-		expect(session.activeToolExecutionUpdates()).toHaveLength(0);
-	});
-
-	it("retains a terminal background snapshot after the original task call returned", async () => {
-		session = await makeSession();
-
-		session.agent.emitExternalEvent(taskEnd("running"));
-		session.agent.emitExternalEvent(taskUpdate("completed"));
-		expect(session.activeToolExecutionUpdates().map(event => event.toolCallId)).toEqual(["task-1"]);
-	});
-
-	it("clears snapshots across a new session", async () => {
-		session = await makeSession();
-
-		session.agent.emitExternalEvent(taskUpdate("running", "cached-call"));
-		session.agent.emitExternalEvent(taskEnd("running", "returned-call"));
-		expect(session.activeToolExecutionUpdates()).toHaveLength(1);
-
-		expect(await session.newSession()).toBe(true);
-		expect(session.activeToolExecutionUpdates()).toHaveLength(0);
-
-		session.agent.emitExternalEvent(taskUpdate("completed", "returned-call"));
-		expect(session.activeToolExecutionUpdates().map(event => event.toolCallId)).toEqual(["returned-call"]);
-	});
+	emit(taskUpdate("completed", "returned-call"));
+	expect(cachedIds()).toEqual(["returned-call"]);
 });

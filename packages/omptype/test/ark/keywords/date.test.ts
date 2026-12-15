@@ -1,23 +1,15 @@
-import { expect, it } from "bun:test";
-import { type } from "@oh-my-pi/omptype/ark";
+import { it } from "bun:test";
+import { err, expectOutcome } from "../../helpers/tomptype1";
 
-it("string.date", () => {
-	const DateString = type("string.date");
-	expect(DateString("2023-01-01")).toEqual("2023-01-01");
-	expect(String(DateString("foo"))).toBe('must be a parsable date (was "foo")');
-	expect(String(DateString(new Date()))).toBe("must be a string (was Date)");
-});
+const iso = new Date().toISOString();
 
-it("string.date.parse", () => {
-	const parseDate = type("string.date.parse");
-	expect(parseDate("5/21/1993")).toEqual(new Date("5/21/1993"));
-	expect(String(parseDate("foo"))).toBe('must be a parsable date (was "foo")');
-	expect(String(parseDate(5))).toBe("must be a string (was a number)");
-});
-
-it("string.date.iso", () => {
-	const IsoDate = type("string.date.iso");
-	const d = new Date().toISOString();
-	expect(IsoDate(d)).toEqual(d);
-	expect(String(IsoDate("05-21-1993"))).toBe('must be an ISO 8601 date (was "05-21-1993")');
-});
+it.each([
+	["string.date", "2023-01-01", "2023-01-01"],
+	["string.date", "foo", err('must be a parsable date (was "foo")')],
+	["string.date", new Date(0), err("must be a string (was Date)")],
+	["string.date.parse", "5/21/1993", new Date("5/21/1993")],
+	["string.date.parse", "foo", err('must be a parsable date (was "foo")')],
+	["string.date.parse", 5, err("must be a string (was a number)")],
+	["string.date.iso", iso, iso],
+	["string.date.iso", "05-21-1993", err('must be an ISO 8601 date (was "05-21-1993")')],
+] as const)("%s(%p)", expectOutcome);

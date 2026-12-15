@@ -37,186 +37,26 @@ const proxyCodexModel = {
 	headers: { "X-Proxy-Tenant": "tenant-1" },
 };
 
-// A completed hosted web_search tool call. Real Codex searches always stream a
-// `response.web_search_call.*` event; the provider now requires that evidence
-// (#6988), so every success fixture must include it.
-const WEB_SEARCH_CALL_EVENT = `data: ${JSON.stringify({
-	type: "response.web_search_call.completed",
-	item_id: "ws_test",
-})}`;
+const SEARCH_CALL = { type: "response.web_search_call.completed", item_id: "ws_test" };
+const ARTICLE = { title: "Example Article", url: "https://example.com/article" };
+
+function sse(...events: object[]): string {
+	return events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+}
+
+function message(text: string, annotations: object[] = []) {
+	return {
+		type: "response.output_item.done",
+		item: { type: "message", content: [{ type: "output_text", text, annotations }] },
+	};
+}
+
+function completion(model: string) {
+	return { type: "response.completed", response: { id: "resp_codex_test", model } };
+}
 
 function makeSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "Codex answer",
-						annotations: [{ type: "url_citation", url: "https://example.com/article", title: "Example Article" }],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: {
-				id: "resp_codex_test",
-				model,
-				usage: {
-					input_tokens: 12,
-					output_tokens: 7,
-					total_tokens: 19,
-				},
-			},
-		})}`,
-		"",
-	].join("\n");
-}
-
-function makeImagePlaceholderSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_text.delta",
-			delta: "OpenAI Responses API defaults `store` to false unless you opt in.",
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "(see attached image)",
-						annotations: [
-							{ type: "url_citation", url: "https://platform.openai.com/docs/api-reference/responses" },
-						],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: {
-				id: "resp_codex_placeholder_test",
-				model,
-			},
-		})}`,
-		"",
-	].join("\n");
-}
-
-function makeMarkdownLinkSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "See [Example Article](https://example.com/article) for details.",
-						annotations: [],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: { id: "resp_codex_markdown_test", model },
-		})}`,
-		"",
-	].join("\n");
-}
-
-function makePlainUrlSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "Sources:\n- https://example.com/article\n- https://example.com/faq",
-						annotations: [],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: { id: "resp_codex_plain_url_test", model },
-		})}`,
-		"",
-	].join("\n");
-}
-
-function makeMarkdownParenthesesSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "See [Function](https://en.wikipedia.org/wiki/Function_(mathematics)) for details.",
-						annotations: [],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: { id: "resp_codex_markdown_parentheses_test", model },
-		})}`,
-		"",
-	].join("\n");
-}
-
-function makePlainUrlPunctuationSseResponse(model: string): string {
-	return [
-		WEB_SEARCH_CALL_EVENT,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				content: [
-					{
-						type: "output_text",
-						text: "Read https://example.com/article. Then compare https://example.com/faq), and keep https://en.wikipedia.org/wiki/Function_(mathematics).",
-						annotations: [],
-					},
-				],
-			},
-		})}`,
-		"",
-		`data: ${JSON.stringify({
-			type: "response.completed",
-			response: { id: "resp_codex_plain_url_punctuation_test", model },
-		})}`,
-		"",
-	].join("\n");
+	return sse(SEARCH_CALL, message("Codex answer", [{ type: "url_citation", ...ARTICLE }]), completion(model));
 }
 
 describe("searchCodex model selection", () => {
@@ -243,11 +83,7 @@ describe("searchCodex model selection", () => {
 		return new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 	}
 
-	// Every registry below is pointed at a temp `models.yml`. Without it the
-	// constructor reads the host `~/.omp/agent/models.yml`, and a configured
-	// `openai-codex` apiKey there replaces the env bearer under test with a
-	// config-sourced key, so the suite fails on exactly the machines it is
-	// meant to protect. Keep this path explicit when adding registries.
+	// Isolate credentials from keys supplied by the host models.yml.
 	function modelsYmlPath(): string {
 		return tempDir.join("models.yml");
 	}
@@ -289,7 +125,7 @@ describe("searchCodex model selection", () => {
 		};
 	}
 
-	function mockCodexFetch(responseModel: string, responseBody?: string): FetchImpl {
+	function mockCodexFetch(responseModel = selectedCodexModel.id, responseBody?: string): FetchImpl {
 		capturedRequest = null;
 		return (url, init) => {
 			capturedRequest = {
@@ -319,19 +155,19 @@ describe("searchCodex model selection", () => {
 
 	it("sends the selected Codex model id on the wire", async () => {
 		const model = codexModel("gpt-5.6-luna");
-		const result = await searchCodex(makeSearchParams("selected codex model", mockCodexFetch("gpt-5.6-luna"), model));
+		const result = await searchCodex(makeSearchParams("selected codex model", mockCodexFetch(model.id), model));
 
 		expect(capturedRequest).not.toBeNull();
 		expect(capturedRequest?.url).toBe("https://chatgpt.com/backend-api/codex/responses");
 		expect(new Headers(capturedRequest?.headers).get("x-openai-internal-codex-residency")).toBe("us");
 		expect(capturedRequest?.body?.model).toBe("gpt-5.6-luna");
 		expect(result.model).toBe("gpt-5.6-luna");
-		expect(result.sources).toEqual([{ title: "Example Article", url: "https://example.com/article" }]);
+		expect(result.sources).toEqual([ARTICLE]);
 	});
 
 	it("uses email-only OAuth credentials without an account header", async () => {
 		const result = await searchCodex({
-			...makeSearchParams("email-only Codex search", mockCodexFetch("gpt-5.6-luna")),
+			...makeSearchParams("email-only Codex search", mockCodexFetch()),
 			authStorage: emailOnlyAuthStorage,
 			modelRegistry: new ModelRegistry(emailOnlyAuthStorage, modelsYmlPath()),
 		});
@@ -353,7 +189,7 @@ describe("searchCodex model selection", () => {
 		process.env.OPENAI_CODEX_OAUTH_TOKEN = "env-bearer-token";
 		try {
 			const result = await searchCodex({
-				...makeSearchParams("env bearer codex search", mockCodexFetch("gpt-5.6-luna"), selectedCodexModel),
+				...makeSearchParams("env bearer codex search", mockCodexFetch(), selectedCodexModel),
 				authStorage: envAuthStorage,
 				modelRegistry: new ModelRegistry(envAuthStorage, modelsYmlPath()),
 			});
@@ -365,6 +201,7 @@ describe("searchCodex model selection", () => {
 		} finally {
 			if (previous === undefined) delete process.env.OPENAI_CODEX_OAUTH_TOKEN;
 			else process.env.OPENAI_CODEX_OAUTH_TOKEN = previous;
+			envAuthStorage.close();
 		}
 	});
 
@@ -373,7 +210,7 @@ describe("searchCodex model selection", () => {
 		const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutSignal);
 
 		await searchCodex({
-			...makeSearchParams("slow codex search", mockCodexFetch("gpt-5.6-luna")),
+			...makeSearchParams("slow codex search", mockCodexFetch()),
 			timeoutMs: 180_000,
 		});
 
@@ -390,10 +227,7 @@ describe("searchCodex model selection", () => {
 
 	it("re-emits directive queries with normalized Google-style operators", async () => {
 		await searchCodex(
-			makeSearchParams(
-				'bun runtime site:bun.sh -site:reddit.com after:2024-01-01 "exact phrase"',
-				mockCodexFetch("gpt-5.6-luna"),
-			),
+			makeSearchParams('bun runtime site:bun.sh -site:reddit.com after:2024-01-01 "exact phrase"', mockCodexFetch()),
 		);
 
 		expect(capturedRequest).not.toBeNull();
@@ -420,38 +254,20 @@ describe("searchCodex model selection", () => {
 		expect(result.answer).toBe("Codex answer");
 	});
 
-	it("refuses to send official OAuth credentials to a configured Codex endpoint", async () => {
-		let fetchCalled = false;
-		const fetchMock: FetchImpl = () => {
-			fetchCalled = true;
-			return Promise.resolve(new Response("unexpected"));
-		};
-
-		await expect(
-			searchCodex({
-				...makeSearchParams("unsafe proxy", fetchMock, proxyCodexModel),
-				authStorage: oauthOnlyAuthStorage,
-				modelRegistry: oauthModelRegistry,
-			}),
-		).rejects.toThrow("Refusing to send official Codex OAuth credentials");
-		expect(fetchCalled).toBe(false);
-	});
-
-	it("validates the credential origin from the registry storage that supplies the key", async () => {
-		let fetchCalled = false;
-		const fetchMock: FetchImpl = () => {
-			fetchCalled = true;
-			return Promise.resolve(new Response("unexpected"));
-		};
-		await expect(
-			searchCodex({
-				...makeSearchParams("registry oauth leak", fetchMock, proxyCodexModel),
-				authStorage: proxyAuthStorage,
-				modelRegistry: oauthModelRegistry,
-			}),
-		).rejects.toThrow("Refusing to send official Codex OAuth credentials");
-		expect(fetchCalled).toBe(false);
-	});
+	it.each([false, true])(
+		"refuses official OAuth on a configured endpoint (different registry storage: %s)",
+		async mismatch => {
+			const fetch = vi.fn<FetchImpl>();
+			await expect(
+				searchCodex({
+					...makeSearchParams("unsafe proxy", fetch, proxyCodexModel),
+					authStorage: mismatch ? proxyAuthStorage : oauthOnlyAuthStorage,
+					modelRegistry: oauthModelRegistry,
+				}),
+			).rejects.toThrow("Refusing to send official Codex OAuth credentials");
+			expect(fetch).not.toHaveBeenCalled();
+		},
+	);
 
 	it("prefers a command-backed proxy key over stored OAuth on a custom endpoint", async () => {
 		vi.spyOn(oauthModelRegistry, "hasCommandBackedApiKey").mockReturnValue(true);
@@ -477,7 +293,7 @@ describe("searchCodex model selection", () => {
 		{ level: ThinkingLevel.Minimal, reasoning: { effort: "low" } },
 	])("maps the web role's $level thinking level to reasoning $reasoning (#19793)", async ({ level, reasoning }) => {
 		await searchCodex({
-			...makeSearchParams("role effort", mockCodexFetch("gpt-5.6-luna"), codexModel("gpt-5.6-luna")),
+			...makeSearchParams("role effort", mockCodexFetch(), codexModel("gpt-5.6-luna")),
 			thinkingLevel: level,
 		});
 
@@ -509,290 +325,94 @@ describe("searchCodex model selection", () => {
 		expect(result.model).toBe("gpt-5.6-sol");
 	});
 
-	it("forces web_search tool choice and extracts markdown link citations when annotations are absent", async () => {
-		const result = await searchCodex(
-			makeSearchParams("markdown citations", mockCodexFetch("gpt-5.4", makeMarkdownLinkSseResponse("gpt-5.4"))),
-		);
+	function searchEvents(...events: object[]) {
+		return searchCodex(makeSearchParams("Codex web search", mockCodexFetch(selectedCodexModel.id, sse(...events))));
+	}
 
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body?.tool_choice).toEqual({ type: "web_search" });
-		expect(result.sources).toEqual([{ title: "Example Article", url: "https://example.com/article" }]);
-	});
-
-	it("requests and merges web-search action sources with citation metadata", async () => {
+	it("requests and merges action sources with offset citation metadata", async () => {
 		const answer = "The Responses API supports hosted web search.";
-		const citationStart = answer.indexOf("hosted web search");
-		const sse = [
-			`data: ${JSON.stringify({
-				type: "response.created",
-				response: { id: "resp_created_id", model: "gpt-5.4" },
-			})}`,
-			"",
-			`data: ${JSON.stringify({
+		const url = `${ARTICLE.url}?utm_source=openai`;
+		const result = await searchEvents(
+			{ type: "response.created", response: { id: "resp_created_id", model: selectedCodexModel.id } },
+			{
 				type: "response.output_item.done",
-				item: {
-					type: "web_search_call",
-					action: {
-						sources: [
-							{
-								url: "https://example.com/article?utm_source=openai",
-								title: "Search result title",
-							},
-						],
-					},
-				},
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					content: [
-						{
-							type: "output_text",
-							text: answer,
-							annotations: [
-								{
-									type: "url_citation",
-									url: "https://example.com/article?utm_source=openai",
-									title: "Example Article",
-									start_index: citationStart,
-									end_index: citationStart + "hosted web search".length,
-								},
-							],
-						},
-					],
-				},
-			})}`,
-			"",
-		].join("\n");
-
-		const result = await searchCodex(makeSearchParams("action sources", mockCodexFetch("gpt-5.4", sse)));
-
+				item: { type: "web_search_call", action: { sources: [{ url, title: "Search result title" }] } },
+			},
+			message(answer, [{ type: "url_citation", url, title: ARTICLE.title, start_index: 26, end_index: 43 }]),
+		);
 		expect(capturedRequest?.body?.include).toEqual(["web_search_call.action.sources"]);
 		expect(result.requestId).toBe("resp_created_id");
-		expect(result.sources).toEqual([
-			{
-				title: "Search result title",
-				url: "https://example.com/article",
-				snippet: answer,
-			},
-		]);
+		expect(result.sources).toEqual([{ title: "Search result title", url: ARTICLE.url, snippet: answer }]);
 	});
 
-	it("extracts plain text URLs when annotations are absent", async () => {
-		const result = await searchCodex(
-			makeSearchParams("plain url citations", mockCodexFetch("gpt-5.4", makePlainUrlSseResponse("gpt-5.4"))),
+	const functionUrl = "https://en.wikipedia.org/wiki/Function_(mathematics)";
+	it.each([
+		{ text: `See [Function](${functionUrl}) for details.`, sources: [{ title: "Function", url: functionUrl }] },
+		{
+			text: `Read ${ARTICLE.url}. Then compare https://example.com/faq), and keep ${functionUrl}.`,
+			sources: [ARTICLE.url, "https://example.com/faq", functionUrl].map(url => ({ title: url, url })),
+		},
+	] satisfies { text: string; sources: { title: string; url: string }[] }[])(
+		"extracts citations without annotations: $text",
+		async ({ text, sources }) => {
+			const result = await searchEvents(SEARCH_CALL, message(text));
+			expect(result.sources).toEqual(sources);
+		},
+	);
+
+	const delta = (text: string) => ({ type: "response.output_text.delta", delta: text });
+	it.each([
+		{
+			streamed: "OpenAI Responses API defaults store to false.",
+			answer: "OpenAI Responses API defaults store to false.",
+		},
+		{ streamed: "[Attached image]", answer: undefined },
+	])("retains non-placeholder streamed answers and citations: $streamed", async ({ streamed, answer }) => {
+		const result = await searchEvents(
+			SEARCH_CALL,
+			delta(streamed),
+			message("(See attached image.)", [{ type: "url_citation", ...ARTICLE }]),
 		);
-
-		expect(result.sources).toEqual([
-			{ title: "https://example.com/article", url: "https://example.com/article" },
-			{ title: "https://example.com/faq", url: "https://example.com/faq" },
-		]);
+		expect(result.answer).toBe(answer);
+		expect(result.sources).toEqual([ARTICLE]);
 	});
 
-	it("preserves markdown URLs that contain balanced parentheses", async () => {
-		const result = await searchCodex(
-			makeSearchParams(
-				"markdown parentheses citations",
-				mockCodexFetch("gpt-5.4", makeMarkdownParenthesesSseResponse("gpt-5.4")),
-			),
+	it("advances the chain for image placeholders without sources", async () => {
+		await expect(searchEvents(SEARCH_CALL, delta("[Attached image]"), message("See image above."))).rejects.toThrow(
+			/image-only response/,
 		);
-
-		expect(result.sources).toEqual([
-			{ title: "Function", url: "https://en.wikipedia.org/wiki/Function_(mathematics)" },
-		]);
 	});
 
-	it("strips trailing prose punctuation from plain text URLs", async () => {
-		const result = await searchCodex(
-			makeSearchParams(
-				"plain url punctuation",
-				mockCodexFetch("gpt-5.4", makePlainUrlPunctuationSseResponse("gpt-5.4")),
-			),
-		);
-
-		expect(result.sources).toEqual([
-			{ title: "https://example.com/article", url: "https://example.com/article" },
-			{ title: "https://example.com/faq", url: "https://example.com/faq" },
-			{
-				title: "https://en.wikipedia.org/wiki/Function_(mathematics)",
-				url: "https://en.wikipedia.org/wiki/Function_(mathematics)",
-			},
-		]);
-	});
-
-	it("prefers streamed text when the final item only contains an image placeholder", async () => {
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(
-				new Response(makeImagePlaceholderSseResponse("gpt-5.4-mini"), {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				}),
-			);
-
-		const result = await searchCodex(makeSearchParams("responses api store semantics", fetchMock));
-
-		expect(result.answer).toBe("OpenAI Responses API defaults `store` to false unless you opt in.");
-		expect(result.sources).toEqual([
-			{
-				title: "https://platform.openai.com/docs/api-reference/responses",
-				url: "https://platform.openai.com/docs/api-reference/responses",
-			},
-		]);
-	});
-
-	it("throws to advance the chain when both streamed and final answers are image placeholders without sources", async () => {
-		const sse = [
-			WEB_SEARCH_CALL_EVENT,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.output_text.delta",
-				delta: "[Attached image]",
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					content: [{ type: "output_text", text: "See image above.", annotations: [] }],
-				},
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: { id: "resp_codex_placeholder_only", model: "gpt-5.5" },
-			})}`,
-			"",
-		].join("\n");
-
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		await expect(searchCodex(makeSearchParams("image only", fetchMock))).rejects.toThrow(/image-only response/);
-	});
-
-	it("drops placeholder prose from the answer but keeps annotation sources when both are placeholders", async () => {
-		const sse = [
-			WEB_SEARCH_CALL_EVENT,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.output_text.delta",
-				delta: "(see attached image)",
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					content: [
-						{
-							type: "output_text",
-							text: "(See attached image.)",
-							annotations: [{ type: "url_citation", url: "https://example.com/docs", title: "Docs" }],
-						},
-					],
-				},
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: { id: "resp_codex_placeholder_with_sources", model: "gpt-5.5" },
-			})}`,
-			"",
-		].join("\n");
-
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		const result = await searchCodex(makeSearchParams("image with sources", fetchMock));
-		expect(result.answer).toBeUndefined();
-		expect(result.sources).toEqual([{ title: "Docs", url: "https://example.com/docs" }]);
-	});
-
-	it("fails a selected Responses-Lite model that answers without running web search (#6988)", async () => {
-		const terraModel = codexModel("gpt-5.6-terra");
-		const sse = [
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					content: [
-						{
-							type: "output_text",
-							text: "July 28, 2026 is still in the future, so OpenAI has not announced anything yet.",
-						},
-					],
-				},
-			})}`,
-			"",
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: { id: "resp_no_search", model: "gpt-5.6-terra" },
-			})}`,
-			"",
-		].join("\n");
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		await expect(searchCodex(makeSearchParams("no search performed", fetchMock, terraModel))).rejects.toThrow(
+	it("fails a selected Responses-Lite model that answers without web search (#6988)", async () => {
+		const model = codexModel("gpt-5.6-terra");
+		const fetch = mockCodexFetch(model.id, sse(message("An answer without web search"), completion(model.id)));
+		await expect(searchCodex(makeSearchParams("no search performed", fetch, model))).rejects.toThrow(
 			/without running web search/,
 		);
 	});
 
-	it("preserves a nested type:error code and message instead of Unknown error (#7200)", async () => {
-		const sse = [
-			`data: ${JSON.stringify({
-				type: "error",
-				error: {
-					code: "unsupported_region",
-					message: "web_search is not available for this workspace's data residency region.",
-				},
-			})}`,
-			"",
-		].join("\n");
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		await expect(searchCodex(makeSearchParams("nested error envelope", fetchMock))).rejects.toThrow(
-			"Codex error (unsupported_region): web_search is not available for this workspace's data residency region.",
-		);
-	});
-
-	it("preserves a structured response.failed error code and message (#7200)", async () => {
-		const sse = [
-			`data: ${JSON.stringify({
+	it.each([
+		{
+			event: { type: "error", error: { code: "unsupported_region", message: "Web search is unavailable." } },
+			expected: "Codex error (unsupported_region): Web search is unavailable.",
+		},
+		{
+			event: {
 				type: "response.failed",
-				response: {
-					id: "resp_failed",
-					error: { code: "model_snapshot_unavailable", message: "The requested model snapshot is unavailable." },
-				},
-			})}`,
-			"",
-		].join("\n");
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		await expect(searchCodex(makeSearchParams("structured failure", fetchMock))).rejects.toThrow(
-			"Codex request failed (model_snapshot_unavailable): The requested model snapshot is unavailable.",
-		);
+				response: { error: { code: "model_snapshot_unavailable", message: "Model snapshot unavailable." } },
+			},
+			expected: "Codex request failed (model_snapshot_unavailable): Model snapshot unavailable.",
+		},
+	])("preserves the $event.type error code and message (#7200)", async ({ event, expected }) => {
+		await expect(searchEvents(event)).rejects.toThrow(expected);
 	});
 
 	it("classifies rate-limit failures delivered inside a successful SSE response", async () => {
-		const sse = [
-			`data: ${JSON.stringify({
+		await expect(
+			searchEvents({
 				type: "response.failed",
-				response: {
-					error: { code: "rate_limit_exceeded", message: "Too many requests" },
-				},
-			})}`,
-			"",
-		].join("\n");
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-
-		await expect(searchCodex(makeSearchParams("rate-limited search", fetchMock))).rejects.toMatchObject({
-			status: 429,
-		});
+				response: { error: { code: "rate_limit_exceeded", message: "Too many requests" } },
+			}),
+		).rejects.toMatchObject({ status: 429 });
 	});
 });

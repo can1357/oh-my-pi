@@ -9,12 +9,7 @@ import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
  * Built-in providers whose discovery requires provider-specific credentials
  * or account expansion and therefore cannot use the standard descriptor path.
  */
-export const SPECIAL_MODEL_MANAGER_PROVIDER_IDS: readonly string[] = [
-	"google-antigravity",
-	"google-gemini-cli",
-	"kiro",
-	"openai-codex",
-];
+export const SPECIAL_MODEL_MANAGER_PROVIDER_IDS: readonly string[] = ["kiro", "openai-codex"];
 
 const STARTUP_MODEL_CACHE_PROVIDER_IDS_RECORD: Record<string, true> = Object.create(null);
 for (const providerId of [
@@ -41,12 +36,6 @@ const LOCAL_PROVIDER_PLACEHOLDERS = new Set<string>(
  * so a successful fast path does not leave an armed timeout signal for concurrent GC.
  */
 export const RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS = 15_000;
-// Built-in discovery preflight mirror of the catalog model-manager's private
-// cache timings (model-manager.ts: DEFAULT_CACHE_TTL_MS / NON_AUTHORITATIVE_RETRY_MS).
-// Built-in descriptors never override cacheTtlMs, so agreeing with these values
-// makes the OAuth-refresh preflight fire exactly when the manager will fetch.
-export const BUILT_IN_DISCOVERY_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
-export const BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS = 5 * 60 * 1000;
 export const kNoAuth = "N/A";
 
 export function isAuthenticated(apiKey: string | undefined | null): apiKey is string {
@@ -58,18 +47,27 @@ export function isDiscoveryBearerApiKey(apiKey: string | undefined | null): apiK
 }
 
 /**
- * Wraps a model-discovery operation with a hard timeout. Uses a cancellable
- * manual timer (not AbortSignal.timeout) so that a fast successful path does
- * not leave an armed timeout signal for concurrent GC. The inner operation
- * does not receive a signal because not every discovery contract accepts one.
+ * Wraps a model-discovery operation with a hard timeout and aborts an
+ * `AbortSignal` passed to `run` when the budget expires. Uses a cancellable
+ * manual timer (not `AbortSignal.timeout`) so that a fast successful path does
+ * not leave an armed timeout signal for concurrent GC.
  */
-export async function withModelDiscoveryTimeout<T>(timeoutMs: number, run: () => Promise<T>): Promise<T> {
+export async function withModelDiscoveryTimeout<T>(
+	timeoutMs: number,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const controller = new AbortController();
 	const { promise: timeoutPromise, reject: timeoutReject } = Promise.withResolvers<never>();
 	const timer = setTimeout(() => {
-		timeoutReject(new Error(`model discovery timed out after ${timeoutMs}ms`));
+		const error = new Error(`model discovery timed out after ${timeoutMs}ms`);
+		controller.abort(error);
+		timeoutReject(error);
 	}, timeoutMs);
 	try {
-		return await Promise.race([run(), timeoutPromise]);
+		const runPromise = Promise.resolve().then(() => run(controller.signal));
+		// Prevent an unhandled rejection if the aborted run settles after timeout.
+		runPromise.catch(() => {});
+		return await Promise.race([runPromise, timeoutPromise]);
 	} finally {
 		clearTimeout(timer);
 	}
@@ -94,43 +92,6 @@ export interface ProviderDiscoveryState {
 	models: string[];
 	error?: string;
 }
-export function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
-	}
-	return value;
-}
-
-/**
- * Pull the GCP project id out of a Google structured discovery key
- * (`{ token, projectId, ... }` or `{ token, project_id, ... }`). Runtime/config API-key overrides and
- * refreshed OAuth credentials carry the project inline; raw bare tokens do
- * not. Returns `undefined` when the value is not structured or omits the id.
- */
-export function extractGoogleOAuthProjectId(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { projectId?: unknown; project_id?: unknown };
-		const rawProjectId = typeof parsed.projectId === "string" ? parsed.projectId : parsed.project_id;
-		if (typeof rawProjectId === "string") {
-			const projectId = rawProjectId.trim();
-			return projectId.length > 0 ? projectId : undefined;
-		}
-	} catch {
-		// Raw (non-JSON) tokens carry no project id.
-	}
-	return undefined;
-}
 
 export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
 	const providerEntry = authStorage.credentials.all()[provider];
@@ -146,7 +107,7 @@ export type OAuthDiscoveryAccount = OAuthAccess & { apiKey: string };
 
 /**
  * Resolve every stored OAuth account of an account-scoped discovery provider
- * (Codex `/models`, Antigravity `fetchAvailableModels`, Kiro
+ * (Codex `/models`, Kiro
  * `ListAvailableModels`), refreshing each credential exactly once. Discovery
  * must fetch per account and union the results; resolving a single access
  * token hid models available only through a sibling account (#6265, #14924).

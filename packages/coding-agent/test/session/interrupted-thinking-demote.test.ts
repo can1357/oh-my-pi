@@ -1,94 +1,49 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { demoteInterruptedThinking } from "@oh-my-pi/pi-coding-agent/session/messages";
 
-function demoteContent(content: AssistantMessage["content"]) {
-	return demoteInterruptedThinking({ content });
-}
+type Content = AssistantMessage["content"];
+const signed = { type: "thinking", thinking: "Complete signed reasoning", thinkingSignature: "sig" } as const;
+const text = (text: string) => ({ type: "text", text }) as const;
+const thinking = (thinking: string) => ({ type: "thinking", thinking }) as const;
 
-describe("demoteInterruptedThinking", () => {
-	it("demotes a trailing run of non-empty thinking blocks and drops trailing empty text", () => {
-		const content: AssistantMessage["content"] = [
-			{ type: "text", text: "Visible answer." },
-			{ type: "thinking", thinking: " First thought " },
-			{ type: "thinking", thinking: "Second thought\n" },
-			{ type: "text", text: " \n\t" },
-		];
+it.each<[string, Content, Content, string, number]>([
+	[
+		"a trailing run of non-empty thinking, dropping trailing empty text",
+		[text("Visible answer."), thinking(" First thought "), thinking("Second thought\n"), text(" \n\t")],
+		[text("Visible answer.")],
+		"First thought\n\nSecond thought",
+		2,
+	],
+	[
+		"only the final contiguous thinking run",
+		[thinking("Earlier reasoning"), text("A visible checkpoint."), thinking("Interrupted tail")],
+		[thinking("Earlier reasoning"), text("A visible checkpoint.")],
+		"Interrupted tail",
+		1,
+	],
+	[
+		"only the unsigned tail after a signed block",
+		[signed, thinking("Interrupted tail")],
+		[signed],
+		"Interrupted tail",
+		1,
+	],
+])("demoteInterruptedThinking demotes %s", (_, content, strippedContent, reasoning, blockCount) => {
+	expect(demoteInterruptedThinking({ content })).toEqual({ reasoning, strippedContent, blockCount });
+});
 
-		expect(demoteContent(content)).toEqual({
-			reasoning: "First thought\n\nSecond thought",
-			strippedContent: [{ type: "text", text: "Visible answer." }],
-			blockCount: 2,
-		});
-	});
-
-	it("demotes only the final contiguous thinking run", () => {
-		const content: AssistantMessage["content"] = [
-			{ type: "thinking", thinking: "Earlier reasoning" },
-			{ type: "text", text: "A visible checkpoint." },
-			{ type: "thinking", thinking: "Interrupted tail" },
-		];
-
-		expect(demoteContent(content)).toEqual({
-			reasoning: "Interrupted tail",
-			strippedContent: [
-				{ type: "thinking", thinking: "Earlier reasoning" },
-				{ type: "text", text: "A visible checkpoint." },
-			],
-			blockCount: 1,
-		});
-	});
-
-	it("returns undefined when the meaningful tail is text or a tool call", () => {
-		expect(
-			demoteContent([
-				{ type: "thinking", thinking: "Do not demote" },
-				{ type: "text", text: "Visible final text" },
-			]),
-		).toBeUndefined();
-
-		expect(
-			demoteContent([
-				{ type: "thinking", thinking: "Do not demote" },
-				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "file.ts" } },
-			]),
-		).toBeUndefined();
-	});
-
-	it("returns undefined for empty, encrypted-only, and redacted thinking tails", () => {
-		expect(demoteContent([])).toBeUndefined();
-		expect(demoteContent([{ type: "text", text: "\n\t " }])).toBeUndefined();
-		expect(demoteContent([{ type: "thinking", thinking: "", thinkingSignature: "opaque" }])).toBeUndefined();
-		expect(
-			demoteContent([
-				{ type: "thinking", thinking: "Preserve visible reasoning" },
-				{ type: "thinking", thinking: "", thinkingSignature: "opaque" },
-				{ type: "text", text: "\n" },
-			]),
-		).toBeUndefined();
-		expect(demoteContent([{ type: "thinking", thinking: " \n\t" }])).toBeUndefined();
-		expect(demoteContent([{ type: "redactedThinking", data: "encrypted" }])).toBeUndefined();
-	});
-
-	it("preserves a non-empty signed thinking tail as native replayable reasoning", () => {
-		expect(
-			demoteContent([
-				{ type: "text", text: "Visible answer." },
-				{ type: "thinking", thinking: "Complete signed reasoning", thinkingSignature: "sig" },
-			]),
-		).toBeUndefined();
-	});
-
-	it("demotes only the unsigned tail and keeps an earlier signed thinking block", () => {
-		expect(
-			demoteContent([
-				{ type: "thinking", thinking: "Complete signed reasoning", thinkingSignature: "sig" },
-				{ type: "thinking", thinking: "Interrupted unsigned tail" },
-			]),
-		).toEqual({
-			reasoning: "Interrupted unsigned tail",
-			strippedContent: [{ type: "thinking", thinking: "Complete signed reasoning", thinkingSignature: "sig" }],
-			blockCount: 1,
-		});
-	});
+it.each<[string, Content]>([
+	["a text tail", [thinking("Do not demote"), text("Visible final text")]],
+	["a tool-call tail", [thinking("x"), { type: "toolCall", id: "call-1", name: "read", arguments: {} }]],
+	["empty content", []],
+	["whitespace text", [text("\n\t ")]],
+	["an encrypted-only tail", [{ type: "thinking", thinking: "", thinkingSignature: "opaque" }]],
+	["an encrypted tail over visible reasoning", [thinking("Preserve"), { ...signed, thinking: "" }, text("\n")]],
+	["whitespace thinking", [thinking(" \n\t")]],
+	["redacted thinking", [{ type: "redactedThinking", data: "encrypted" }]],
+	// Native replayable reasoning stays as-is.
+	["a non-empty signed tail", [text("Visible answer."), signed]],
+])("demoteInterruptedThinking leaves %s alone", (_, content) => {
+	expect(demoteInterruptedThinking({ content })).toBeUndefined();
 });

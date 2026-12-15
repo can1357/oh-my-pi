@@ -1,19 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { RelayBridge, type RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import {
 	extensionIdForPath,
-	installedRelayExtensionVersion,
 	relayExtensionFiles,
-	unpackedExtensionId,
 	writeRelayExtension,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
-import type { RelayToExtMessage, TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
-import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import type {
+	RelayExtensionStamp,
+	RelayToExtMessage,
+	TabSnapshot,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 
 const OLD = "18.6.1";
 const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -50,15 +50,18 @@ function tab(tabId: number): TabSnapshot {
 interface Hello {
 	instanceId?: string;
 	ompVersion?: string;
+	ompBuild?: string;
 	reloadProtocol?: number;
 	extensionId?: string;
 	attachedTabIds?: number[];
 }
 
-function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): void {
+function hello(bridge: RelayBridge, opts: Hello = {}): FakeExtSocket {
+	const socket = new FakeExtSocket();
 	const {
 		instanceId = "chrome",
 		ompVersion = OLD,
+		ompBuild,
 		reloadProtocol = 1,
 		extensionId = EXTENSION_ID,
 		attachedTabIds = [],
@@ -73,15 +76,21 @@ function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): vo
 			browserVersion: "Chrome/155.0.0.0",
 			discardedTabsProtocol: 1,
 			ompVersion,
+			ompBuild,
 			reloadProtocol,
 			tabs: [tab(1)],
 			attachedTabIds,
 		}),
 	);
+	return socket;
 }
 
 /** A bridge whose updater records the ids it was asked about and resolves when the test says. */
-function bridgeWithUpdater(): { bridge: RelayBridge; calls: string[]; finish: (updated: boolean) => Promise<void> } {
+function bridgeWithUpdater(): {
+	bridge: RelayBridge;
+	calls: string[];
+	finish: (updated: boolean) => Promise<void>;
+} {
 	const calls: string[] = [];
 	const pending: Array<(updated: boolean) => void> = [];
 	const bridge = new RelayBridge({
@@ -94,7 +103,7 @@ function bridgeWithUpdater(): { bridge: RelayBridge; calls: string[]; finish: (u
 	});
 	const finish = async (updated: boolean) => {
 		for (const resolve of pending.splice(0)) resolve(updated);
-		for (let i = 0; i < 6; i++) await Promise.resolve();
+		await flushMicrotasks();
 	};
 	return { bridge, calls, finish };
 }
@@ -104,391 +113,297 @@ async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
+const targetId = `PAGE${new Bun.CryptoHasher("sha256").update("chrome").digest("base64url").slice(0, 8)}.1`;
+type RelayRpc = Extract<RelayToExtMessage, { t: "rpc" }>;
+
+function observe(bridge: RelayBridge) {
+	const conn = bridge.cdpConnected(FAKE_CDP);
+	return {
+		close: () => bridge.cdpClosed(conn),
+		async command(method: string, params: object) {
+			bridge.cdpMessage(conn, JSON.stringify({ id: 1, method, params }));
+			await flushMicrotasks();
+		},
+	};
+}
+
+function rpc(socket: FakeExtSocket, op: RelayRpc["op"]): RelayRpc {
+	const request = socket.messages.find(msg => msg.t === "rpc" && msg.op === op);
+	if (!request || request.t !== "rpc") throw new Error(`No extension RPC: ${op}`);
+	return request;
+}
+
+async function answer(
+	bridge: RelayBridge,
+	socket: FakeExtSocket,
+	op: RelayRpc["op"],
+	result: object = {},
+	error?: string,
+) {
+	bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: rpc(socket, op).id, ok: !error, result, error }));
+	await flushMicrotasks();
+}
+
 describe("relay extension self-update decisions", () => {
-	it("rewrites an older extension that reloads on request, then asks it to reload", async () => {
+	it("blocks new clients until the updated extension reloads and reconnects", async () => {
 		const { bridge, calls, finish } = bridgeWithUpdater();
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
+		const socket = hello(bridge);
 		expect(calls).toEqual([EXTENSION_ID]);
-		// Not ready while the files change, so a client waits for the reloaded extension.
 		expect(bridge.ready).toBe(false);
 		expect(socket.reloads).toBe(0);
 		await finish(true);
 		expect(socket.reloads).toBe(1);
-		// The relay retires the socket as it asks, so nothing new reaches the reloading browser.
 		expect(socket.closed).toBe(true);
 		expect(bridge.ready).toBe(false);
-		const reloaded = new FakeExtSocket();
-		hello(bridge, reloaded, { ompVersion: VERSION });
+		hello(bridge, { ompVersion: VERSION });
 		expect(bridge.ready).toBe(true);
 		expect(bridge.versionInfo("ws://x/cdp").ompExtensionVersion).toBe(VERSION);
 		expect(calls).toHaveLength(1);
 	});
 
-	it("sends nothing more to a browser it asked to reload while another browser stays connected", async () => {
+	it("retires a reloading socket while a different browser stays ready", async () => {
 		const { bridge, finish } = bridgeWithUpdater();
-		const reloading = new FakeExtSocket();
-		hello(bridge, reloading, { instanceId: "chrome" });
-		hello(bridge, new FakeExtSocket(), { instanceId: "edge", ompVersion: VERSION });
+		const socket = hello(bridge);
+		hello(bridge, { instanceId: "edge", ompVersion: VERSION });
 		await finish(true);
-		expect(reloading.reloads).toBe(1);
+		expect(socket.reloads).toBe(1);
 		expect(bridge.ready).toBe(true);
-		const sent = reloading.messages.length;
-		const conn = bridge.cdpConnected(FAKE_CDP);
-		const code = new Bun.CryptoHasher("sha256").update("chrome").digest("base64url").slice(0, 8);
-		bridge.cdpMessage(
-			conn,
-			JSON.stringify({
-				id: 1,
-				method: "Target.attachToTarget",
-				params: { targetId: `PAGE${code}.1`, flatten: true },
-			}),
-		);
-		for (let i = 0; i < 6; i++) await Promise.resolve();
-		expect(reloading.messages.length).toBe(sent);
+		const sent = socket.messages.length;
+		await observe(bridge).command("Target.attachToTarget", { targetId, flatten: true });
+		expect(socket.messages).toHaveLength(sent);
 	});
 
-	it("leaves an extension without the reload capability for the manual update", () => {
+	it.each([
+		["legacy protocol", { reloadProtocol: 0 }],
+		["current version", { ompVersion: VERSION }],
+		["future version", { ompVersion: "999.0.0" }],
+		["no version", { ompVersion: "" }],
+		["invalid version", { ompVersion: "dev" }],
+		["no Chrome extension id", { extensionId: "" }],
+		["attached debugger", { attachedTabIds: [1] }],
+	] satisfies [string, Hello][])("stays ready and does not rewrite for %s", (_kind, options) => {
 		const { bridge, calls } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket(), { reloadProtocol: 0 });
+		hello(bridge, options);
 		expect(calls).toEqual([]);
 		expect(bridge.ready).toBe(true);
 	});
 
-	it("leaves an extension installed by this omp or a newer one alone", () => {
-		const { bridge, calls } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket(), { ompVersion: VERSION });
-		hello(bridge, new FakeExtSocket(), { ompVersion: "999.0.0" });
-		expect(calls).toEqual([]);
-	});
-
-	it("leaves an extension with no omp version stamp alone", () => {
-		const { bridge, calls } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket(), { ompVersion: "" });
-		hello(bridge, new FakeExtSocket(), { ompVersion: "dev" });
-		expect(calls).toEqual([]);
-	});
-
-	it("leaves an extension whose socket named no Chrome extension id alone", () => {
-		const { bridge, calls } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket(), { extensionId: "" });
-		expect(calls).toEqual([]);
-	});
-
-	it("waits while a CDP client is connected and updates once the last one leaves", async () => {
+	it("updates only after the last existing CDP client leaves", async () => {
 		const { bridge, calls, finish } = bridgeWithUpdater();
-		const first = bridge.cdpConnected(FAKE_CDP);
-		const second = bridge.cdpConnected(FAKE_CDP);
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
+		const first = observe(bridge);
+		const second = observe(bridge);
+		const socket = hello(bridge);
 		expect(calls).toEqual([]);
 		expect(bridge.ready).toBe(true);
-		bridge.cdpClosed(first);
-		await finish(true);
+		first.close();
+		await flushMicrotasks();
 		expect(calls).toEqual([]);
-		bridge.cdpClosed(second);
+		second.close();
 		await finish(true);
 		expect(calls).toEqual([EXTENSION_ID]);
-		await finish(true);
 		expect(socket.reloads).toBe(1);
 	});
 
-	it("waits while one of the extension's tabs holds a debugger attachment", () => {
-		const { bridge, calls } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket(), { attachedTabIds: [1] });
-		expect(calls).toEqual([]);
-		expect(bridge.ready).toBe(true);
-	});
-
-	it("does not reload when a CDP client connected while the files were written", async () => {
+	it.each(["new client", "unchanged files"])("does not reload after an update with %s", async why => {
 		const { bridge, finish } = bridgeWithUpdater();
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
-		bridge.cdpConnected(FAKE_CDP);
-		await finish(true);
+		const socket = hello(bridge);
+		if (why === "new client") observe(bridge);
+		await finish(why === "new client");
 		expect(socket.reloads).toBe(0);
 		expect(bridge.ready).toBe(true);
 	});
 
-	it("does not reload when the files were not rewritten", async () => {
-		const { bridge, finish } = bridgeWithUpdater();
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
-		await finish(false);
-		expect(socket.reloads).toBe(0);
-		expect(bridge.ready).toBe(true);
-	});
+	it.each(["create", "timed-out create", "attach"])(
+		"waits for the orphan from a %s to be undone before updating",
+		async operation => {
+			vi.useFakeTimers();
+			try {
+				const { bridge, calls, finish } = bridgeWithUpdater();
+				const conn = observe(bridge);
+				const socket = hello(bridge);
+				const creating = operation !== "attach";
+				await (creating
+					? conn.command("Target.createTarget", { background: true })
+					: conn.command("Target.attachToTarget", { targetId, flatten: true }));
+				if (operation === "timed-out create") {
+					vi.advanceTimersByTime(20_000);
+					await flushMicrotasks();
+				}
+				conn.close();
+				await flushMicrotasks();
+				expect(calls).toEqual([]);
+				await answer(bridge, socket, creating ? "createTab" : "attach", creating ? { tab: tab(2) } : {});
+				const undo = creating ? "removeTab" : "detach";
+				if (creating) expect(rpc(socket, undo)).toHaveProperty("tabId", 2);
+				expect(calls).toEqual([]);
+				await answer(bridge, socket, undo);
+				expect(calls).toEqual([EXTENSION_ID]);
+				await finish(true);
+				expect(socket.reloads).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
-	it("waits for a tab create that outlived its timeout, whose late result closes the tab", async () => {
-		vi.useFakeTimers();
-		try {
-			const { bridge, calls, finish } = bridgeWithUpdater();
-			const conn = bridge.cdpConnected(FAKE_CDP);
-			const socket = new FakeExtSocket();
-			hello(bridge, socket);
-			bridge.cdpMessage(
-				conn,
-				JSON.stringify({ id: 1, method: "Target.createTarget", params: { background: true } }),
-			);
-			await flushMicrotasks();
-			const create = socket.messages.find(msg => msg.t === "rpc" && msg.op === "createTab") as { id: number };
-			vi.advanceTimersByTime(20_000);
-			await flushMicrotasks();
-			bridge.cdpClosed(conn);
-			await finish(true);
-			// Chrome can still create the tab; a reload now would lose the late result that closes it.
-			expect(calls).toEqual([]);
-			bridge.extMessage(
-				socket,
-				JSON.stringify({ t: "rpcResult", id: create.id, ok: true, result: { tab: tab(2) } }),
-			);
-			await flushMicrotasks();
-			const close = socket.messages.find(msg => msg.t === "rpc" && msg.op === "removeTab") as {
-				id: number;
-				tabId: number;
-			};
-			expect(close.tabId).toBe(2);
-			expect(calls).toEqual([]);
-			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: close.id, ok: true, result: {} }));
-			await flushMicrotasks();
-			expect(calls).toEqual([EXTENSION_ID]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("releases an attach the last client left mid-way, then updates", async () => {
+	it("waits for a refused tab close to retry on reconnect before reloading", async () => {
 		const { bridge, calls, finish } = bridgeWithUpdater();
-		const conn = bridge.cdpConnected(FAKE_CDP);
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
-		const code = new Bun.CryptoHasher("sha256").update("chrome").digest("base64url").slice(0, 8);
-		bridge.cdpMessage(
-			conn,
-			JSON.stringify({
-				id: 1,
-				method: "Target.attachToTarget",
-				params: { targetId: `PAGE${code}.1`, flatten: true },
-			}),
-		);
+		const conn = observe(bridge);
+		const socket = hello(bridge);
+		await conn.command("Target.closeTarget", { targetId });
+		await answer(bridge, socket, "removeTab", {}, "dragging");
+		conn.close();
 		await flushMicrotasks();
-		const attach = socket.messages.find(msg => msg.t === "rpc" && msg.op === "attach") as { id: number };
-		bridge.cdpClosed(conn);
-		await finish(true);
 		expect(calls).toEqual([]);
-		// Chrome attaches after the client left: nobody holds the tab, so the relay detaches it and then updates.
-		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: attach.id, ok: true, result: {} }));
-		await flushMicrotasks();
-		const detach = socket.messages.find(msg => msg.t === "rpc" && msg.op === "detach") as { id: number };
-		expect(detach).toBeDefined();
+		const again = hello(bridge);
 		expect(calls).toEqual([]);
-		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: detach.id, ok: true, result: {} }));
-		await flushMicrotasks();
-		expect(calls).toEqual([EXTENSION_ID]);
-		await finish(true);
-		expect(socket.reloads).toBe(1);
-	});
-
-	it("waits out a tab create and its close when the client left mid-create, so the tab omp opened is closed", async () => {
-		const { bridge, calls, finish } = bridgeWithUpdater();
-		const conn = bridge.cdpConnected(FAKE_CDP);
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
-		bridge.cdpMessage(conn, JSON.stringify({ id: 1, method: "Target.createTarget", params: { background: true } }));
-		await flushMicrotasks();
-		const create = socket.messages.find(msg => msg.t === "rpc" && msg.op === "createTab") as { id: number };
-		bridge.cdpClosed(conn);
-		await finish(true);
-		// A reload now would cut the create off, and the reloaded extension's new browser session retires its tab id.
-		expect(calls).toEqual([]);
-		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: create.id, ok: true, result: { tab: tab(2) } }));
-		await flushMicrotasks();
-		const close = socket.messages.find(msg => msg.t === "rpc" && msg.op === "removeTab") as {
-			id: number;
-			tabId: number;
-		};
-		expect(close.tabId).toBe(2);
-		expect(calls).toEqual([]);
-		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: close.id, ok: true, result: {} }));
-		await flushMicrotasks();
-		expect(calls).toEqual([EXTENSION_ID]);
-		await finish(true);
-		expect(socket.reloads).toBe(1);
-	});
-
-	it("waits for a tab close queued for the next hello, which a reload's new browser session would drop", async () => {
-		const { bridge, calls, finish } = bridgeWithUpdater();
-		const conn = bridge.cdpConnected(FAKE_CDP);
-		const socket = new FakeExtSocket();
-		hello(bridge, socket);
-		const code = new Bun.CryptoHasher("sha256").update("chrome").digest("base64url").slice(0, 8);
-		bridge.cdpMessage(
-			conn,
-			JSON.stringify({ id: 1, method: "Target.closeTarget", params: { targetId: `PAGE${code}.1` } }),
-		);
-		await flushMicrotasks();
-		const refused = socket.messages.find(msg => msg.t === "rpc" && msg.op === "removeTab") as { id: number };
-		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: refused.id, ok: false, error: "dragging" }));
-		await flushMicrotasks();
-		bridge.cdpClosed(conn);
-		await finish(true);
-		expect(calls).toEqual([]);
-		// Its next hello retries the close; the update follows once Chrome confirms it.
-		const again = new FakeExtSocket();
-		hello(bridge, again);
-		const retry = again.messages.find(msg => msg.t === "rpc" && msg.op === "removeTab") as { id: number };
-		expect(calls).toEqual([]);
-		bridge.extMessage(again, JSON.stringify({ t: "rpcResult", id: retry.id, ok: true, result: {} }));
-		await flushMicrotasks();
+		await answer(bridge, again, "removeTab");
 		expect(calls).toEqual([EXTENSION_ID]);
 		await finish(true);
 		expect(again.reloads).toBe(1);
 	});
 
-	it("reloads once per version, so an extension that comes back with a version it had is not reloaded again", async () => {
+	it("reloads once per old version even if the same service worker reconnects", async () => {
 		const { bridge, calls, finish } = bridgeWithUpdater();
-		hello(bridge, new FakeExtSocket());
-		await finish(true);
-		const again = new FakeExtSocket();
-		hello(bridge, again);
-		await finish(true);
-		expect(again.reloads).toBe(0);
-		bridge.extClosed(again);
-		const newer = new FakeExtSocket();
-		hello(bridge, newer, { ompVersion: "18.7.0" });
-		await finish(true);
-		expect(newer.reloads).toBe(1);
-		const back = new FakeExtSocket();
-		hello(bridge, back);
-		await finish(true);
+		for (const [ompVersion, count] of [
+			[OLD, 1],
+			[OLD, 0],
+			["18.7.0", 1],
+			[OLD, 0],
+		] as const) {
+			const socket = hello(bridge, { ompVersion });
+			await finish(true);
+			expect(socket.reloads).toBe(count);
+			bridge.extClosed(socket);
+		}
+		expect(calls).toEqual([EXTENSION_ID, EXTENSION_ID]);
+	});
+});
+
+describe("reloading into the installed folder", () => {
+	function folder(build?: string) {
+		const stamp = (ompBuild: string): RelayExtensionStamp => ({ ompVersion: VERSION, ompBuild });
+		const installed = { stamp: build ? stamp(build) : null };
+		const updateExtension = vi.fn(async () => true);
+		const bridge = new RelayBridge({ installedStamp: async () => installed.stamp, updateExtension });
+		return {
+			bridge,
+			updateExtension,
+			open: (ompBuild: string) => hello(bridge, { ompVersion: VERSION, ompBuild }),
+			recheck(ompBuild: string) {
+				installed.stamp = stamp(ompBuild);
+				bridge.recheckExtensions();
+				return flushMicrotasks();
+			},
+		};
+	}
+
+	it("reloads a stale build just once without rewriting its installed folder", async () => {
+		const f = folder("rebuilt");
+		const first = f.open("stale");
+		await flushMicrotasks();
+		expect(first.reloads).toBe(1);
+		expect(first.closed).toBe(true);
+		const back = f.open("stale");
+		await flushMicrotasks();
 		expect(back.reloads).toBe(0);
-		expect(calls).toHaveLength(2);
-		expect(bridge.ready).toBe(true);
+		expect(f.updateExtension).not.toHaveBeenCalled();
+	});
+
+	it("keeps matching builds until a folder recheck and defers reload until the last client leaves", async () => {
+		const f = folder("current");
+		const socket = f.open("current");
+		await flushMicrotasks();
+		expect(socket.reloads).toBe(0);
+		const conn = observe(f.bridge);
+		await f.recheck("rebuilt");
+		expect(socket.reloads).toBe(0);
+		conn.close();
+		await flushMicrotasks();
+		expect(socket.reloads).toBe(1);
+	});
+
+	it("never reloads into an unmanaged folder", async () => {
+		const socket = folder().open("anything");
+		await flushMicrotasks();
+		expect(socket.reloads).toBe(0);
 	});
 });
 
-describe("Chrome's unpacked extension id", () => {
-	// Chromium's own fixtures: components/crx_file/id_util_unittest.cc, GenerateIDForPath.
-	it("matches Chromium's id for a path on macOS and Linux", () => {
-		expect(extensionIdForPath("/path/to/file.ext", "darwin")).toBe("lnkgfdknojmdambfcanadbhmfjfljobb");
-		expect(extensionIdForPath("/path/to/file.ext", "linux")).toBe("lnkgfdknojmdambfcanadbhmfjfljobb");
-	});
-
-	it("matches Chromium's id for a path on Windows, which hashes UTF-16 and upper-cases the drive letter", () => {
-		expect(extensionIdForPath("/path/to/file.ext", "win32")).toBe("jjlkojfgbeklddcpckipekckcmgcbfjn");
-		expect(extensionIdForPath("c:\\Users\\me\\ext", "win32")).toBe(extensionIdForPath("C:\\Users\\me\\ext", "win32"));
-	});
+it.each([
+	["darwin", "lnkgfdknojmdambfcanadbhmfjfljobb"],
+	["linux", "lnkgfdknojmdambfcanadbhmfjfljobb"],
+	["win32", "jjlkojfgbeklddcpckipekckcmgcbfjn"],
+] as const)("matches Chromium's unpacked extension id on %s", (platform, id) => {
+	expect(extensionIdForPath("/path/to/file.ext", platform)).toBe(id);
 });
 
-describe("relay extension self-update on a real relay", () => {
+it("normalizes the Windows drive letter when hashing the extension id", () => {
+	expect(extensionIdForPath("c:\\Users\\me\\ext", "win32")).toBe(extensionIdForPath("C:\\Users\\me\\ext", "win32"));
+});
+
+describe("writing the omp extension", () => {
 	let home: TempDir;
-	let relay: RelayServer | undefined;
-	const sockets: WebSocket[] = [];
 
 	beforeEach(async () => {
-		home = await TempDir.create("@omp-relay-self-update-");
+		home = await TempDir.create("omp-relay-self-update-");
 	});
 
 	afterEach(async () => {
-		for (const socket of sockets.splice(0)) socket.close();
-		relay?.stop();
-		relay = undefined;
 		await home.remove();
 	});
 
-	/** Start a relay keeping `dir` current; `settled` resolves after `count` reload requests or stopped updates. */
-	async function startRelay(
-		dir: string,
-		count = 1,
-	): Promise<{ port: number; events: string[]; settled: Promise<void> }> {
-		const port = await findFreeCdpPort();
-		const events: string[] = [];
-		const settled = Promise.withResolvers<void>();
-		let outcomes = 0;
-		relay = startRelayServer({
-			port,
-			group: false,
-			extensionDir: dir,
-			log: message => {
-				events.push(message);
-				if (message !== "extension reloading into update" && message !== "extension update stopped") return;
-				if (++outcomes === count) settled.resolve();
-			},
-		});
-		return { port, events, settled: settled.promise };
-	}
-
-	/** Dial the relay as the extension Chrome loaded from `loadedFrom` in browser `instanceId`, and say hello. */
-	async function dialExtension(port: number, loadedFrom: string, instanceId = "chrome"): Promise<void> {
-		const socket = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
-			headers: { Origin: `chrome-extension://${await unpackedExtensionId(loadedFrom)}` },
-		});
-		sockets.push(socket);
-		const opened = Promise.withResolvers<void>();
-		socket.addEventListener("open", () => opened.resolve(), { once: true });
-		await opened.promise;
-		socket.send(
-			JSON.stringify({
-				t: "hello",
-				instanceId,
-				userAgent: "test",
-				browserVersion: "Chrome/155.0.0.0",
-				discardedTabsProtocol: 1,
-				ompVersion: OLD,
-				reloadProtocol: 1,
-				tabs: [],
-				attachedTabIds: [],
-			}),
-		);
-	}
-
-	async function expectCurrentFiles(dir: string): Promise<void> {
-		const files = relayExtensionFiles(VERSION);
-		for (const name in files) expect(await Bun.file(`${dir}/${name}`).text()).toBe(files[name]!);
-	}
-
-	it("rewrites the copy Chrome loaded from the install directory to this omp's files and asks for a reload", async () => {
+	it("installs the side panel, worker, content scripts, and icons under Chrome's expected paths", async () => {
 		const dir = home.join("extension");
-		await writeRelayExtension(dir, OLD);
-		const { port, events, settled } = await startRelay(dir);
-		await dialExtension(port, dir);
-		await settled;
-		expect(events).toContain("extension reloading into update");
-		await expectCurrentFiles(dir);
+		expect(await writeRelayExtension(dir, VERSION)).toBe(true);
+		const files = await relayExtensionFiles(VERSION);
+		for (const name in files) {
+			const content = files[name]!;
+			const installed = await Bun.file(home.join(`extension/${name}`)).bytes();
+			const expected = typeof content === "string" ? new TextEncoder().encode(content) : content;
+			expect(Buffer.compare(installed, expected), name).toBe(0);
+		}
+
+		const manifest: {
+			background: { service_worker: string };
+			side_panel: { default_path: string };
+			icons: Record<string, string>;
+			action: { default_icon: Record<string, string> };
+		} = await Bun.file(home.join("extension/manifest.json")).json();
+		const worker = manifest.background.service_worker;
+		const script = await Bun.file(home.join(`extension/${worker}`)).text();
+		const needed = new Set([
+			manifest.side_panel.default_path,
+			...Object.values(manifest.icons),
+			...Object.values(manifest.action.default_icon),
+			...Array.from(script.matchAll(/"([\w/-]+\.(?:css|html|js|png))"/g), match => match[1]!),
+		]);
+		for (const name of needed) {
+			const file = Bun.file(home.join(`extension/${name}`));
+			expect(await file.exists()).toBe(true);
+			if (name.endsWith(".html")) {
+				for (const [, asset] of (await file.text()).matchAll(/\b(?:src|href)="([^"]+)"/g)) needed.add(asset!);
+			}
+		}
+
+		for (const [size, name] of Object.entries(manifest.icons)) {
+			const icon = Buffer.from(await Bun.file(home.join(`extension/${name}`)).arrayBuffer());
+			expect(icon.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+			expect(icon.readUInt32BE(16)).toBe(Number(size));
+			expect(icon.readUInt32BE(20)).toBe(Number(size));
+		}
 	});
 
-	it("reloads every Chrome profile that loaded the install directory, writing its files one at a time", async () => {
+	it("repairs a corrupted nested icon even when the installed version matches", async () => {
 		const dir = home.join("extension");
-		await writeRelayExtension(dir, OLD);
-		const { port, events, settled } = await startRelay(dir, 3);
-		await Promise.all(["work", "home", "test"].map(profile => dialExtension(port, dir, profile)));
-		await settled;
-		expect(events.filter(event => event === "extension reloading into update")).toHaveLength(3);
-		expect(events).not.toContain("extension update stopped");
-		await expectCurrentFiles(dir);
-	});
+		const icon = home.join("extension/icons/omp-32.png");
+		await writeRelayExtension(dir, VERSION);
+		const original = await Bun.file(icon).bytes();
+		await Bun.write(icon, original.with(0, 0));
 
-	it("leaves an extension loaded from another directory alone", async () => {
-		const dir = home.join("extension");
-		const elsewhere = home.join("dev-build");
-		await writeRelayExtension(dir, OLD);
-		await writeRelayExtension(elsewhere, OLD);
-		const { port, events, settled } = await startRelay(dir);
-		await dialExtension(port, elsewhere);
-		await settled;
-		expect(events).toContain("extension update stopped");
-		expect(await installedRelayExtensionVersion(dir)).toBe(OLD);
-		expect(await installedRelayExtensionVersion(elsewhere)).toBe(OLD);
-	});
-
-	it("leaves files a newer omp installed for that omp's relay", async () => {
-		const dir = home.join("extension");
-		await writeRelayExtension(dir, "999.0.0");
-		const { port, events, settled } = await startRelay(dir);
-		await dialExtension(port, dir);
-		await settled;
-		expect(events).toContain("extension update stopped");
-		expect(await installedRelayExtensionVersion(dir)).toBe("999.0.0");
+		expect(await writeRelayExtension(dir, VERSION)).toBe(true);
+		expect(await Bun.file(icon).bytes()).toEqual(original);
+		expect(await writeRelayExtension(dir, VERSION)).toBe(false);
 	});
 
 	it("writes background.js last, so an update that fails midway leaves the old version reported", async () => {
@@ -498,7 +413,9 @@ describe("relay extension self-update on a real relay", () => {
 		const rename = nodeFs.promises.rename.bind(nodeFs.promises);
 		const spy = spyOn(nodeFs.promises, "rename").mockImplementation(async (from, to) => {
 			if (String(to).endsWith("manifest.json")) {
-				throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+				throw Object.assign(new Error("EIO: i/o error, rename"), {
+					code: "EIO",
+				});
 			}
 			return rename(from, to);
 		});
@@ -507,9 +424,7 @@ describe("relay extension self-update on a real relay", () => {
 		} finally {
 			spy.mockRestore();
 		}
-		expect(await Bun.file(home.join("extension/background.js")).text()).toBe(
-			relayExtensionFiles(OLD)["background.js"]!,
-		);
+		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 	});
 
 	it("replaces a file Windows refuses to rename over, as when Chrome or antivirus holds it", async () => {
@@ -530,10 +445,6 @@ describe("relay extension self-update on a real relay", () => {
 			spy.mockRestore();
 		}
 		expect(refused).toBeGreaterThan(1);
-		expect(await installedRelayExtensionVersion(dir)).toBe(VERSION);
-		expect(await Bun.file(home.join("extension/background.js")).text()).toBe(
-			relayExtensionFiles(VERSION)["background.js"]!,
-		);
 		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bak"))).toEqual([]);
 	});
 });

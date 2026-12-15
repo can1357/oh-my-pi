@@ -20,7 +20,7 @@ import type {
 	ResetsApi,
 } from "./types";
 import type { UsageService } from "./usage";
-import type { UsageCache } from "./usage-cache";
+import type { SpentReset, UsageCache } from "./usage-cache";
 
 /** Dependencies for listing and redeeming stored-account reset credits. */
 export interface ResetCreditsDeps {
@@ -38,10 +38,14 @@ export class ResetCredits implements ResetsApi {
 	/** Manual and automatic attempts on one stored account share a mutation. */
 	#resetInFlight = new Map<string, { creditId?: string; promise: Promise<ResetCreditRedeemOutcome> }>();
 	#listInFlight = new Map<string, Promise<ResetCreditAccountStatus[]>>();
-	/** Ambiguous Claude claims retain their idempotency key until reconciled. */
+	/**
+	 * Ambiguous Claude claims retain their idempotency key until reconciled.
+	 * `startedAt` is when the first attempt under that key was sent: the earliest
+	 * moment the claim could have been spent.
+	 */
 	#pendingClaudeResets = new Map<
 		string,
-		{ creditId: string; requestId: string; program?: string; remainingCount?: number }
+		{ creditId: string; requestId: string; startedAt: number; program?: string; remainingCount?: number }
 	>();
 
 	constructor(deps: ResetCreditsDeps) {
@@ -156,6 +160,19 @@ export class ResetCredits implements ResetsApi {
 		return promise;
 	}
 
+	/** Drop the spent account's pre-reset quota locally and tell a shared store its usage is stale. */
+	async #invalidateAfterSpend(
+		provider: string,
+		options: { baseUrl?: string; signal?: AbortSignal },
+		spentReset: SpentReset,
+	): Promise<void> {
+		this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, spentReset);
+		if (!this.#deps.store.invalidateUsageCache) return;
+		await this.#deps.store.invalidateUsageCache(provider, options.signal).catch(err => {
+			logger.debug("Failed to notify store of stale usage", { err });
+		});
+	}
+
 	async #redeemAccountReset(
 		provider: string,
 		access: OAuthAccess,
@@ -167,6 +184,7 @@ export class ResetCredits implements ResetsApi {
 		let creditId = options.creditId;
 		let result: ResetCreditRedeemOutcome;
 		let report: UsageReport | null = null;
+		let spentAt: number | undefined;
 		if (provider === "anthropic") {
 			const list = await listClaudeResetCredits(auth);
 			if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
@@ -200,8 +218,10 @@ export class ResetCredits implements ResetsApi {
 					selected.remainingCount < pending.remainingCount
 				) {
 					this.#pendingClaudeResets.delete(accountKey);
-					this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, {
-						resetSpentCredentialId: access.credentialId,
+					await this.#invalidateAfterSpend(provider, options, {
+						credentialId: access.credentialId,
+						cleared: selected.clears,
+						spentAt: pending.startedAt,
 					});
 					return { ...identity, ok: false, code: "already_redeemed", creditId };
 				}
@@ -210,11 +230,13 @@ export class ResetCredits implements ResetsApi {
 				}
 			}
 			report = list.report ?? null;
+			spentAt = pending?.startedAt ?? Date.now();
 			const requestId = pending?.requestId ?? crypto.randomUUID();
 			options.signal?.throwIfAborted();
 			this.#pendingClaudeResets.set(accountKey, {
 				creditId,
 				requestId,
+				startedAt: spentAt,
 				program: selected.program,
 				remainingCount: selected.remainingCount,
 			});
@@ -258,14 +280,11 @@ export class ResetCredits implements ResetsApi {
 			result = { ...identity, ok: consumed.ok, code: consumed.code, creditId };
 		}
 		if (result.ok) {
-			this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, {
-				resetSpentCredentialId: access.credentialId,
+			await this.#invalidateAfterSpend(provider, options, {
+				credentialId: access.credentialId,
+				cleared: result.cleared,
+				spentAt,
 			});
-			if (this.#deps.store.invalidateUsageCache) {
-				await this.#deps.store.invalidateUsageCache(provider, options.signal).catch(err => {
-					logger.debug("Failed to notify store of stale usage", { err });
-				});
-			}
 			if (access.credentialId !== undefined) {
 				if (provider === "anthropic") {
 					// Partial resets must leave blocks for uncovered weekly/model limits intact.

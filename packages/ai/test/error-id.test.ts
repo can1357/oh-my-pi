@@ -2,25 +2,20 @@ import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 
+import { assistant } from "./helpers/tai7";
+
 function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "error",
-		timestamp: Date.now(),
-		...overrides,
-	};
+	return assistant([], { model: "claude-sonnet-4-5", stopReason: "error", ...overrides });
+}
+
+const classifyMessage = (errorMessage: string, extra?: Partial<AssistantMessage>) =>
+	AIError.classifyMessage(message({ errorMessage, ...extra }));
+const codex = { api: "openai-codex-responses", provider: "openai-codex" } as const;
+const bodyRead = "Transport error reading Codex response body: error decoding response body";
+
+function expectTransient(id: number | undefined, retry: boolean) {
+	expect(AIError.is(id, AIError.Flag.Transient)).toBe(retry);
+	expect(AIError.retriable(id)).toBe(retry);
 }
 
 describe("error-id classification", () => {
@@ -43,54 +38,37 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(true);
 	});
 
-	it("classifies provider connection failures as transient", () => {
-		for (const errorMessage of ["Unable to connect. Is the computer able to access the url?", "Socket is closed"]) {
-			const id = AIError.classifyMessage(message({ errorMessage }));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.retriable(id)).toBe(true);
-		}
-	});
+	it.each([bodyRead, `Anthropic stream error (api_error): ${bodyRead}`])(
+		"retries Codex HTTP body transport failures: %s",
+		errorMessage => {
+			const error = new AIError.ProviderResponseError(errorMessage, { provider: "anthropic", kind: "output" });
+			for (const id of [
+				AIError.classify(error, "anthropic-messages"),
+				AIError.classifyMessage(message({ errorMessage })),
+			]) {
+				expectTransient(id, true);
+				expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
+			}
+			expect(AIError.isProviderRetryableError(error)).toBe(true);
+			expect(AIError.isStreamReadErrorText(errorMessage)).toBe(false);
+		},
+	);
 
-	it.each([
-		"Transport error reading Codex response body: error decoding response body",
-		"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body",
-	])("retries Codex HTTP body transport failures: %s", errorMessage => {
-		const error = new AIError.ProviderResponseError(errorMessage, { provider: "anthropic", kind: "output" });
-		for (const id of [
-			AIError.classify(error, "anthropic-messages"),
-			AIError.classifyMessage(message({ errorMessage })),
-		]) {
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
-			expect(AIError.retriable(id)).toBe(true);
+	it.each([400, 401, 403, 408, 429, 500])("uses HTTP %s when classifying Codex body-read diagnostics", errorStatus => {
+		const error = new AIError.ProviderHttpError(bodyRead, errorStatus);
+		const retry = errorStatus === 408 || errorStatus === 429 || errorStatus >= 500;
+		expect(AIError.retriable(classifyMessage(bodyRead, { errorStatus }))).toBe(retry);
+		expect(AIError.isProviderRetryableError(error)).toBe(retry);
+		if (!retry) {
+			const wrapped = new AIError.ProviderHttpError("Request rejected", errorStatus, { cause: new Error(bodyRead) });
+			for (const id of [
+				AIError.classify(error, "anthropic-messages"),
+				AIError.classify(wrapped, "anthropic-messages"),
+				classifyMessage(`${errorStatus} ${bodyRead}`),
+			]) {
+				expectTransient(id, false);
+			}
 		}
-		expect(AIError.isProviderRetryableError(error)).toBe(true);
-		expect(AIError.isStreamReadErrorText(errorMessage)).toBe(false);
-	});
-
-	it.each([400, 401, 403])("keeps Codex body-read diagnostics on HTTP %s terminal", errorStatus => {
-		const errorMessage = "Transport error reading Codex response body: error decoding response body";
-		const error = new AIError.ProviderHttpError(errorMessage, errorStatus);
-		const wrapped = new AIError.ProviderHttpError("Request rejected", errorStatus, {
-			cause: new Error(errorMessage),
-		});
-		for (const id of [
-			AIError.classify(error, "anthropic-messages"),
-			AIError.classify(wrapped, "anthropic-messages"),
-			AIError.classifyMessage(message({ errorMessage, errorStatus })),
-			AIError.classifyMessage(message({ errorMessage: `${errorStatus} ${errorMessage}` })),
-		]) {
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-			expect(AIError.retriable(id)).toBe(false);
-		}
-		expect(AIError.isProviderRetryableError(error)).toBe(false);
-	});
-
-	it.each([408, 429, 500])("allows Codex body-read recovery on HTTP %s", errorStatus => {
-		const errorMessage = "Transport error reading Codex response body: error decoding response body";
-		const error = new AIError.ProviderHttpError(errorMessage, errorStatus);
-		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage, errorStatus })))).toBe(true);
-		expect(AIError.isProviderRetryableError(error)).toBe(true);
 	});
 
 	it.each([
@@ -106,41 +84,50 @@ describe("error-id classification", () => {
 		expect(AIError.isProviderRetryableError(error)).toBe(false);
 	});
 
-	it("classifies bare stream-truncation diagnostics as transient + retryable", () => {
-		for (const errorMessage of ["unexpected EOF", "unexpected end of json input", "eof while parsing"]) {
-			const id = AIError.classifyMessage(message({ errorMessage }));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.retriable(id)).toBe(true);
-		}
+	it.each([
+		["Unable to connect. Is the computer able to access the url?", true, undefined],
+		["Socket is closed", true, undefined],
+		["unexpected EOF", true, undefined],
+		["unexpected end of json input", true, undefined],
+		["eof while parsing", true, undefined],
+		["HTTP 400: unexpected EOF", false, undefined],
+		["400 Bad Request: eof while parsing", false, undefined],
+		["unexpected EOF", false, 400],
+		["unexpected EOF", true, 408],
+		["unexpected EOF", true, 429],
+		["truncated", false, undefined],
+		["end of file", false, undefined],
+		["The service is temporarily unavailable, please try again later", true, undefined],
+		["Model temporarily_unavailable", true, undefined],
+		["Temporary unavailable: capacity", true, undefined],
+		["403 This model is temporarily unavailable on your plan", false, 403],
+	] as const)("classifies supported transport wording %j as transient=%s (status %s)", (text, retry, errorStatus) => {
+		expectTransient(classifyMessage(text, { errorStatus }), retry);
 	});
 
-	it("keeps a truncation phrase riding on a terminal 4xx terminal", () => {
-		const messages = [
-			message({ errorStatus: 400, errorMessage: "unexpected EOF" }),
-			message({ errorMessage: "HTTP 400: unexpected EOF" }),
-			message({ errorMessage: "400 Bad Request: eof while parsing" }),
-		];
-		for (const assistant of messages) {
-			const id = AIError.classifyMessage(assistant);
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-			expect(AIError.retriable(id)).toBe(false);
+	it.each([
+		"ETIMEDOUT",
+		"EPROTO",
+		"ECONNRESET",
+		"ECONNREFUSED",
+		"ECONNABORTED",
+		"EPIPE",
+		"EAI_AGAIN",
+		"UND_ERR_BODY_TIMEOUT",
+		"UND_ERR_CLOSED",
+		"UND_ERR_CONNECT_TIMEOUT",
+		"UND_ERR_HEADERS_TIMEOUT",
+		"UND_ERR_SOCKET",
+	])("classifies relayed transport code %s as transient, not an operation timeout", code => {
+		const errorMessage = `Upstream stream failed before the response completed. (transport: ${code})`;
+		for (const id of [
+			classifyMessage(errorMessage),
+			AIError.classify(new Error(`Turn prefix summarization failed: ${errorMessage}`), "openai-completions"),
+		]) {
+			expectTransient(id, true);
+			expect(AIError.is(id, AIError.Flag.Timeout)).toBe(false);
 		}
-	});
-
-	it("keeps a truncation on a retryable 408/429 status transient + retryable", () => {
-		for (const errorStatus of [408, 429]) {
-			const id = AIError.classifyMessage(message({ errorStatus, errorMessage: "unexpected EOF" }));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.retriable(id)).toBe(true);
-		}
-	});
-
-	it("keeps low-signal truncation words unclassified on persisted text", () => {
-		for (const errorMessage of ["truncated", "end of file"]) {
-			const id = AIError.classifyMessage(message({ errorMessage }));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-			expect(AIError.retriable(id)).toBe(false);
-		}
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
 	});
 
 	it.each([
@@ -148,11 +135,19 @@ describe("error-id classification", () => {
 		"Upstream response stream was interrupted",
 		"Upstream stream ended before terminal chunk",
 		"Client network socket disconnected before secure TLS connection was established",
+		"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
 		expect(AIError.retriable(id)).toBe(true);
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it("does not retry a TLS handshake that completed without negotiating HTTP/2", () => {
+		const errorMessage =
+			'Cursor run transport could not negotiate HTTP/2 with https://api2.cursor.sh: "h2 is not supported". The TLS handshake did not negotiate h2 via ALPN, typically because a TLS-intercepting proxy stripped ALPN.';
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
 	});
 
 	it("retries a statusless gateway stream interruption but not a 400 rejection with the same wording", () => {
@@ -194,23 +189,6 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(true);
 	});
 
-	it.each([
-		"The service is temporarily unavailable, please try again later",
-		"Model temporarily_unavailable",
-		"Temporary unavailable: capacity",
-	])("classifies temporary-unavailability wording as transient + retryable: %s", errorMessage => {
-		const id = AIError.classifyMessage(message({ errorMessage }));
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.retriable(id)).toBe(true);
-	});
-
-	it("keeps temporary-unavailability wording on a terminal 4xx terminal", () => {
-		const id = AIError.classifyMessage(
-			message({ errorStatus: 403, errorMessage: "403 This model is temporarily unavailable on your plan" }),
-		);
-		expect(AIError.retriable(id)).toBe(false);
-	});
-
 	it("keeps authenticated connection rejections non-retryable", () => {
 		const assistant = message({
 			errorMessage: "Unable to connect: 401 Unauthorized",
@@ -250,65 +228,33 @@ describe("error-id classification", () => {
 	it("classifies only the matching Codex ChatGPT-account model entitlement denial as account policy", () => {
 		const errorMessage =
 			"The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)";
-		const denial = message({
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: "gpt-daybreak-blue-latest",
-			errorStatus: 400,
-			errorMessage,
-		});
-		const denialId = AIError.classifyMessage(denial);
-		expect(AIError.is(denialId, AIError.Flag.AccountPolicy)).toBe(true);
-		expect(AIError.is(denialId, AIError.Flag.ContentBlocked)).toBe(true);
-		expect(AIError.retriable(denialId)).toBe(false);
-		expect(AIError.isModelEntitlementDenial(denial, denial.provider, denial.model)).toBe(true);
-		expect(AIError.isMismatchedModelEntitlementDenial(denial, denial.provider, denial.model)).toBe(false);
+		const model = "gpt-daybreak-blue-latest";
+		const denial = message({ ...codex, model, errorStatus: 400, errorMessage });
+		const id = AIError.classifyMessage(denial);
+		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+		expect(AIError.isModelEntitlementDenial(denial, denial.provider, model)).toBe(true);
+		expect(AIError.isMismatchedModelEntitlementDenial(denial, denial.provider, model)).toBe(false);
 
 		for (const mismatch of [
-			message({
-				api: "openai-codex-responses",
-				provider: "openrouter",
-				model: "gpt-daybreak-blue-latest",
-				errorStatus: 400,
-				errorMessage,
-			}),
-			message({
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				model: "gpt-5.3-codex",
-				errorStatus: 400,
-				errorMessage,
-			}),
+			message({ ...denial, errorId: undefined, provider: "openrouter" }),
+			message({ ...denial, errorId: undefined, model: "gpt-5.3-codex" }),
 		]) {
-			const mismatchId = AIError.classifyMessage(mismatch);
-			expect(AIError.is(mismatchId, AIError.Flag.AccountPolicy)).toBe(false);
+			expect(AIError.is(AIError.classifyMessage(mismatch), AIError.Flag.AccountPolicy)).toBe(false);
 			expect(AIError.isModelEntitlementDenial(mismatch, mismatch.provider, mismatch.model)).toBe(false);
 			expect(AIError.isMismatchedModelEntitlementDenial(mismatch, mismatch.provider, mismatch.model)).toBe(true);
 		}
 
-		const genericUnsupported = message({
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: "some-unsupported-model",
-			errorStatus: 400,
-			errorMessage: "The 'some-unsupported-model' model is not supported. (code=invalid_request_error)",
-		});
-		const genericId = AIError.classifyMessage(genericUnsupported);
-		expect(AIError.is(genericId, AIError.Flag.AccountPolicy)).toBe(false);
-		expect(
-			AIError.isMismatchedModelEntitlementDenial(genericUnsupported, genericUnsupported.provider, "other-model"),
-		).toBe(false);
-
-		const oversizedModel = "m".repeat(257);
-		const oversized = message({
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: oversizedModel,
-			errorStatus: 400,
-			errorMessage: `The '${oversizedModel}' model is not supported when using Codex with a ChatGPT account.`,
-		});
-		expect(AIError.isMismatchedModelEntitlementDenial(oversized, oversized.provider, "other-model")).toBe(false);
-		expect(AIError.is(AIError.classifyMessage(oversized), AIError.Flag.AccountPolicy)).toBe(false);
+		const oversized = "m".repeat(257);
+		for (const [id, text] of [
+			["unsupported", "The 'unsupported' model is not supported. (code=invalid_request_error)"],
+			[oversized, `The '${oversized}' model is not supported when using Codex with a ChatGPT account.`],
+		]) {
+			const unrelated = message({ ...codex, model: id, errorStatus: 400, errorMessage: text });
+			expect(AIError.is(AIError.classifyMessage(unrelated), AIError.Flag.AccountPolicy)).toBe(false);
+			expect(AIError.isMismatchedModelEntitlementDenial(unrelated, unrelated.provider, "other-model")).toBe(false);
+		}
 	});
 
 	it("classifies Anthropic permission and oauth organization policy denials as account policy without content blocked", () => {
@@ -437,48 +383,24 @@ describe("error-id classification", () => {
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
 	});
 
-	it("retries remote Python HTTP/2 internal and refused stream resets", () => {
-		for (const code of [2, 7]) {
-			const assistant = message({
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				errorId: 0,
-				errorMessage: `Codex error event: <StreamReset stream_id:1283, error_code:${code}, remote_reset:True> (code=api_error)`,
-			});
-			expect(AIError.retriable(AIError.classifyMessage(assistant))).toBe(true);
-		}
+	it.each([
+		["error_code:2, remote_reset:True", true],
+		["error_code:7, remote_reset:True", true],
+		["error_code:8, remote_reset:True", false],
+		["error_code:20, remote_reset:True", false],
+		["error_code:2, remote_reset:False", false],
+		["error_code:2", false],
+	] as const)("classifies the remote Python HTTP/2 reset %s as retryable=%s", (details, expected) => {
+		const text = `Codex error event: <StreamReset stream_id:1283, ${details}> (code=api_error)`;
+		expect(AIError.retriable(classifyMessage(text, { ...codex, errorId: 0 }))).toBe(expected);
 	});
 
-	it("keeps other Python stream resets outside transient recovery", () => {
-		for (const details of [
-			"error_code:8, remote_reset:True",
-			"error_code:20, remote_reset:True",
-			"error_code:2, remote_reset:False",
-			"error_code:2",
-		]) {
-			const assistant = message({
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				errorMessage: `Codex error event: <StreamReset stream_id:1283, ${details}> (code=api_error)`,
-			});
-			expect(AIError.retriable(AIError.classifyMessage(assistant))).toBe(false);
-		}
-	});
-
-	it("keeps generic API and chunk-format errors outside transient recovery", () => {
-		for (const errorMessage of [
-			"Codex error event: invalid chunk header (code=api_error)",
-			"Codex error event: malformed chunk footer (code=api_error)",
-			"Codex error event: invalid request body (code=api_error)",
-		]) {
-			const assistant = message({
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				errorMessage,
-			});
-			expect(AIError.retriable(AIError.classifyMessage(assistant))).toBe(false);
-		}
-	});
+	it.each(["invalid chunk header", "malformed chunk footer", "invalid request body"])(
+		"does not retry the generic Codex error %s",
+		text => {
+			expect(AIError.retriable(classifyMessage(`Codex error event: ${text} (code=api_error)`, codex))).toBe(false);
+		},
+	);
 
 	it("merges existing cause-chain kinds with finalized error text kinds", () => {
 		const assistant = message({
@@ -489,5 +411,59 @@ describe("error-id classification", () => {
 		expect(AIError.is(id, AIError.Flag.ThinkingLoop)).toBe(true);
 		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(true);
 		expect(assistant.errorId).toBe(id);
+	});
+
+	it("classifies inflected stream-stall wording as timeout + transient while preserving word boundaries", () => {
+		for (const errorMessage of [
+			"pi-native stream stall while waiting for the next event",
+			"Anthropic stream stalled while waiting for the next event",
+			"Provider stream stalls while waiting for the next event",
+			"Provider stream stalling while waiting for the next event",
+		]) {
+			for (const id of [
+				AIError.classify(new Error(errorMessage), "anthropic-messages"),
+				AIError.classifyMessage(message({ errorMessage })),
+			]) {
+				expect(AIError.is(id, AIError.Flag.Timeout)).toBe(true);
+				expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+				expect(AIError.retriable(id)).toBe(true);
+			}
+		}
+
+		for (const nonMatch of ["upstream stalled", "stream stallone"]) {
+			const id = AIError.classify(new Error(nonMatch), "anthropic-messages");
+			expect(AIError.is(id, AIError.Flag.Timeout)).toBe(false);
+		}
+
+		const clientDenied = AIError.classifyMessage(
+			message({ errorStatus: 400, errorMessage: "Anthropic stream stalled while waiting for the next event" }),
+		);
+		expect(AIError.is(clientDenied, AIError.Flag.Timeout)).toBe(false);
+		expect(AIError.retriable(clientDenied)).toBe(false);
+	});
+});
+
+describe("gateway read-body-failed classification (#22302)", () => {
+	const gateway400 =
+		"The request is invalid: read body failed. Please check the request body, required fields, and request format. (type=invalid_request_error param=400001)";
+
+	it("classifies a 400 read body failed as context overflow", () => {
+		const id = classifyMessage(gateway400, { errorStatus: 400 });
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("reports a persisted read-body-failed 400 as overflow from its text and in-band status", () => {
+		// An assistant error stored before this classification carries no overflow flag in its id.
+		const message = { stopReason: "error" as const, errorMessage: `400 ${gateway400}` };
+		expect(AIError.isContextOverflow(message)).toBe(true);
+		expect(AIError.isContextOverflow({ ...message, errorMessage: `500 ${gateway400}` })).toBe(false);
+	});
+
+	it("does not flag non-400 statuses carrying the same phrase", () => {
+		for (const errorStatus of [408, 429, 500]) {
+			const id = classifyMessage(gateway400, { errorStatus });
+			expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(false);
+		}
 	});
 });

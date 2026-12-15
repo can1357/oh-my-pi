@@ -8,7 +8,7 @@
  * opt-in continuation driver keyed to agent lifecycle events instead of an
  * editor idle window.
  */
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal } from "../../tools/details/goal";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
@@ -38,6 +38,7 @@ export type RpcGoalSession = Pick<
 	| "getGoalModeState"
 	| "setGoalModeState"
 	| "getPlanModeState"
+	| "restrictToolNames"
 	| "getEnabledToolNames"
 	| "setActiveToolsByName"
 	| "sendGoalModeContext"
@@ -45,6 +46,7 @@ export type RpcGoalSession = Pick<
 	| "promptCustomMessage"
 	| "waitForIdle"
 	| "isStreaming"
+	| "isRunActive"
 	| "isDisposed"
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
@@ -235,6 +237,9 @@ export class RpcGoalController {
 		if (this.#session.getPlanModeState()?.enabled) {
 			throw new Error("Exit plan mode before starting a goal.");
 		}
+		if (this.#session.restrictToolNames) {
+			throw new Error("Goal mode is unavailable in a --no-tools session.");
+		}
 	}
 
 	async #create(command: RpcGoalCommand): Promise<RpcGoalResult> {
@@ -350,6 +355,11 @@ export class RpcGoalController {
 			this.#session.sessionManager.appendModeChange("none");
 			return;
 		}
+		// A --no-tools session cannot run the goal; leave it journaled for a session that can.
+		if (this.#session.restrictToolNames) {
+			runtime.clearAccounting();
+			return;
+		}
 		this.#session.setGoalModeState({ enabled: context.mode === "goal", mode: "active", goal });
 		const restored = await runtime.onThreadResumed({ preserveActiveGoal: options?.preserveActiveGoal });
 		if (!restored?.goal) return;
@@ -437,8 +447,11 @@ export class RpcGoalController {
 			}
 			this.#continuationScheduled = false;
 			const session = this.#session;
+			// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
+			// ends with its own agent_end, which counts the turn off and schedules the next continuation.
 			const idle =
 				!session.isStreaming &&
+				!session.isRunActive &&
 				!session.hasAdmittedSubmission &&
 				session.queuedMessageCount === 0 &&
 				!session.isSessionTransitioning;

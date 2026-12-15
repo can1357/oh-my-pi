@@ -470,7 +470,9 @@ fn ansi_seq_len_u16(data: &[u16], pos: usize) -> Option<usize> {
 			}
 			None
 		},
-		0x40..=0x7e => Some(2),
+		// Two-byte escapes: Fp private (`ESC 7` DECSC, `ESC 8` DECRC, `ESC =`),
+		// Fe and Fs.
+		0x30..=0x7e => Some(2),
 		_ => None,
 	}
 }
@@ -995,18 +997,19 @@ fn write_hyperlink_close(state: &WrapState, out: &mut Vec<u16>) {
 
 #[inline]
 fn write_line_end_reset(state: &WrapState, out: &mut Vec<u16>) {
-	let has_underline = state.sgr.attrs & ATTR_UNDERLINE != 0;
-	let has_strike = state.sgr.attrs & ATTR_STRIKE != 0;
-	if has_underline || has_strike {
+	let open = [(ATTR_UNDERLINE, b"24"), (ATTR_STRIKE, b"29"), (ATTR_INVERSE, b"27")];
+	if open.iter().any(|(attr, _)| state.sgr.attrs & attr != 0) {
 		out.extend_from_slice(&[ESC, b'[' as u16]);
-		if has_underline {
-			out.extend_from_slice(&[b'2' as u16, b'4' as u16]);
-			if has_strike {
+		let mut first = true;
+		for (attr, code) in open {
+			if state.sgr.attrs & attr == 0 {
+				continue;
+			}
+			if !first {
 				out.push(b';' as u16);
 			}
-		}
-		if has_strike {
-			out.extend_from_slice(&[b'2' as u16, b'9' as u16]);
+			first = false;
+			out.extend(code.iter().map(|byte| *byte as u16));
 		}
 		out.push(b'm' as u16);
 	}
@@ -1068,14 +1071,16 @@ fn trim_end_spaces_in_place(line: &mut Vec<u16>) {
 /// punctuation, small kana, and the prolonged sound mark never start a row,
 /// and opening punctuation never ends one (CSS `line-break: strict`). A break
 /// that would violate kinsoku is dropped, so the character travels with its
-/// neighbour instead.
+/// neighbour instead. Glue (no-break spaces, the word joiner) binds to both
+/// neighbours, so a wide glyph glued to a word wraps with it.
 #[derive(Clone, Copy)]
 struct BreakClass {
 	/// Wide grapheme that admits a break on either side.
 	ideographic: bool,
-	/// Must not start a row: closing punctuation or a zero-width grapheme.
+	/// Must not start a row: closing punctuation, glue, or a zero-width
+	/// grapheme.
 	no_start:    bool,
-	/// Must not end a row: opening punctuation.
+	/// Must not end a row: opening punctuation or glue.
 	no_end:      bool,
 }
 
@@ -1089,8 +1094,8 @@ impl BreakClass {
 			// Korean separates words with spaces, so its runs keep breaking only
 			// at spaces (CSS `word-break: keep-all`).
 			ideographic: width == 2 && !is_hangul(cp),
-			no_start:    width == 0 || is_kinsoku_no_start(cp),
-			no_end:      is_kinsoku_no_end(cp),
+			no_start:    width == 0 || is_glue(cp) || is_kinsoku_no_start(cp),
+			no_end:      is_glue(cp) || is_kinsoku_no_end(cp),
 		}
 	}
 
@@ -1098,6 +1103,12 @@ impl BreakClass {
 	const fn breaks_before(self, next: Self) -> bool {
 		(self.ideographic || next.ideographic) && !self.no_end && !next.no_start
 	}
+}
+
+/// No-break spaces and joiners (Unicode line-break classes GL and WJ): no break
+/// on either side.
+const fn is_glue(cp: u32) -> bool {
+	matches!(cp, 0xa0 | 0x2007 | 0x202f | 0x2060 | 0xfeff)
 }
 
 const fn is_hangul(cp: u32) -> bool {
@@ -1735,6 +1746,9 @@ fn slice_with_width_impl(
 				}
 
 				if current_col >= start_col {
+					// Escapes from before the slice come first: replayed after an
+					// in-range escape they would reopen the styles it closes.
+					flush_pending_ansi(&mut out, line, &mut pending_ansi);
 					out.extend_from_slice(&line[i..i + seq_len]);
 				} else {
 					pending_ansi.push((i, seq_len));
@@ -2206,6 +2220,12 @@ mod tests {
 	}
 
 	#[test]
+	fn test_cursor_save_restore_are_zero_width() {
+		let data = to_u16("\x1b7\x1b[2;3Hx\x1b8\u{2500}");
+		assert_eq!(visible_width_u16_up_to(&data, usize::MAX, DEFAULT_TAB_WIDTH).0, 2);
+	}
+
+	#[test]
 	fn test_slice_basic() {
 		let data = to_u16("hello world");
 		let (out, width) = slice_with_width_impl(&data, 0, 5, false, DEFAULT_TAB_WIDTH);
@@ -2328,6 +2348,21 @@ mod tests {
 	}
 
 	#[test]
+	fn test_wrap_text_with_ansi_resets_inverse_without_resetting_colors() {
+		let data = to_u16("\x1b[38;5;196m\x1b[7minverse content wraps\x1b[27m\x1b[0m");
+		let lines = wrap_text_with_ansi_impl(&data, 12, DEFAULT_TAB_WIDTH);
+		assert!(lines.len() > 1);
+
+		for line in &lines[..lines.len() - 1] {
+			assert!(String::from_utf16_lossy(line).ends_with("\x1b[27m"));
+		}
+
+		for line in &lines[1..] {
+			assert!(String::from_utf16_lossy(line).contains("38;5;196"));
+		}
+	}
+
+	#[test]
 	fn test_wrap_text_with_ansi_bel_terminated_apc_is_zero_width() {
 		// The TUI cursor marker is a BEL-terminated APC. A prior bug left it
 		// unrecognized, so it was counted as visible width and `break_long_word`
@@ -2422,6 +2457,14 @@ mod tests {
 	#[test]
 	fn test_wrap_text_with_ansi_breaks_between_latin_word_and_cjk() {
 		assert_eq!(wrap("我们使用TypeScript编写", 12), ["我们使用", "TypeScript编", "写"]);
+	}
+
+	#[test]
+	fn test_wrap_text_with_ansi_keeps_wide_glyph_glued_by_no_break_space() {
+		assert_eq!(wrap("see 📄\u{a0}src/a.ts:1", 14), ["see", "📄\u{a0}src/a.ts:1"]);
+		// Too long for a row: the unit starts a row of its own and breaks inside
+		// itself.
+		assert_eq!(wrap("see 📄\u{a0}abcdefghij", 8), ["see", "📄\u{a0}abcde", "fghij"]);
 	}
 
 	#[test]

@@ -4,22 +4,17 @@ import { resolveAnthropicPrewarmTarget } from "@oh-my-pi/pi-ai/providers/anthrop
 import { prewarmModelConnection, resetConnectionPrewarmForTesting } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { resetDispatchOriginsForTesting, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
+import { testModel } from "./helpers/uai7";
 
 function model<TApi extends Api>(provider: string, api: TApi, baseUrl: string): Model<TApi> {
-	return buildModel({
+	return testModel({
 		id: "test-model",
 		name: "Test Model",
 		api,
 		provider,
 		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 8_192,
 	});
 }
 
@@ -60,7 +55,7 @@ describe("prewarmModelConnection", () => {
 			extraBetas: [],
 		});
 		expect(calls).toHaveLength(1);
-		expect(calls[0].url).toBe("https://api.anthropic.com");
+		expect(calls[0].url).toBe("https://api.anthropic.com/api/hello");
 		expect(calls[0].init.method).toBe("HEAD");
 		expect(calls[0].init.tls).toEqual(real.fetchOptions?.tls);
 		const headers = new Headers(calls[0].init.headers);
@@ -87,7 +82,7 @@ describe("prewarmModelConnection", () => {
 		await prewarmModelConnection(COPILOT, { fetch });
 
 		expect(calls.map(call => call.url)).toEqual([
-			"https://api.anthropic.com",
+			"https://api.anthropic.com/api/hello",
 			"https://api.business.githubcopilot.com",
 		]);
 	});

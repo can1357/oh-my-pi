@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     # Off by default: posting requires commit-status write permission on the
     # PAT, and a missing scope would 403 (logged, swallowed) on every phase.
     pr_review_status_enabled: bool = Field(False, alias="ROBOMP_PR_REVIEW_STATUS_ENABLED")
+    # Bot logins (e.g. Forgejo `renovate-bot` — a plain user account with no
+    # `[bot]` suffix or `type: Bot`) whose PRs must never enter the review
+    # queue. Comma-separated; `@` prefix optional.
+    pr_review_skip_bots_raw: str = Field("", alias="ROBOMP_PR_REVIEW_SKIP_BOTS")
 
     # Release sentinel
     release_sentinel_enabled: bool = Field(False, alias="ROBOMP_RELEASE_SENTINEL_ENABLED")
@@ -77,6 +81,9 @@ class Settings(BaseSettings):
     task_timeout_seconds: float = Field(2400.0, alias="ROBOMP_TASK_TIMEOUT_SECONDS")
     task_timeout_hard_grace_seconds: float = Field(60.0, alias="ROBOMP_TASK_TIMEOUT_HARD_GRACE_SECONDS")
     request_timeout_seconds: float = Field(120.0, alias="ROBOMP_REQUEST_TIMEOUT_SECONDS")
+    # Cap on streamed agent events per RPC session. Big PRs can stream
+    # 100k+ events; raise it when reviews of very large PRs abort.
+    max_event_history: int = Field(50_000, alias="ROBOMP_MAX_EVENT_HISTORY", ge=1000)
 
     # Automatic retry of transiently-failed events. When an event handler
     # raises (and it isn't an operator cancel or a shutdown interrupt), the
@@ -314,6 +321,11 @@ class Settings(BaseSettings):
     @property
     def reviewer_bots(self) -> frozenset[str]:
         items = [piece.strip().lstrip("@").lower() for piece in self.reviewer_bots_raw.split(",")]
+        return frozenset(item for item in items if item)
+
+    @property
+    def pr_review_skip_bots(self) -> frozenset[str]:
+        items = [piece.strip().lstrip("@").lower() for piece in self.pr_review_skip_bots_raw.split(",")]
         return frozenset(item for item in items if item)
 
     @property
