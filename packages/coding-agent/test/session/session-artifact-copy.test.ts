@@ -642,22 +642,27 @@ describe("continuation artifacts", () => {
 		});
 	}, 30_000);
 
-	it("keeps a destination that appears during a failed exclusive copy", async () => {
+	it.each(["partial", "peer"])("cleans up only its own failed exclusive copy: %s", async state => {
 		using dir = TempDir.createSync("omp-raced-copy-");
 		const destination = dir.join("dest", "result.log");
 		await Bun.write(dir.join("source", "result.log"), "source");
 		const link = spyOn(fs, "linkSync").mockImplementation(() => {
 			throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
 		});
-		const copy = fs.copyFileSync.bind(fs);
-		const copying = spyOn(fs, "copyFileSync").mockImplementation((from, to, flags) => {
-			if (String(to) !== destination) return copy(from, to, flags);
-			fs.writeFileSync(destination, "peer", { flag: "wx" });
+		const write = fs.writeFileSync.bind(fs);
+		const copying = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+			if (typeof file !== "number" || !fs.existsSync(destination)) return write(file, data, options);
+			write(file, "incomplete");
+			if (state === "peer") {
+				write(destination + ".new", "peer");
+				fs.renameSync(destination + ".new", destination);
+			}
 			throw Object.assign(new Error("copy failed"), { code: "EIO" });
 		});
 		try {
 			await copySessionArtifacts(dir.join("source.jsonl"), dir.join("dest.jsonl"));
-			expect(await Bun.file(destination).text()).toBe("peer");
+			if (state === "peer") expect(await Bun.file(destination).text()).toBe("peer");
+			else expect(fs.existsSync(destination)).toBe(false);
 		} finally {
 			copying.mockRestore();
 			link.mockRestore();

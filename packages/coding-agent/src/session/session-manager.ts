@@ -231,17 +231,43 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
 }
 
+function copyToReservedFile(from: string, fd: number): void {
+	const source = fs.openSync(from, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(Math.min(fs.fstatSync(source).size, 64 * 1024));
+		for (;;) {
+			const n = fs.readSync(source, buffer);
+			if (!n) return;
+			fs.writeFileSync(fd, buffer.subarray(0, n));
+		}
+	} finally {
+		fs.closeSync(source);
+	}
+}
+
 function publishStagedFileSync(from: string, to: string): void {
 	try {
 		fs.linkSync(from, to);
-	} catch (linkError) {
-		if (isFsError(linkError) && linkError.code === "EEXIST") return;
-		try {
-			fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
-		} catch (copyError) {
-			if (isFsError(copyError) && copyError.code === "EEXIST") return;
-			throw copyError;
-		}
+		return;
+	} catch (error) {
+		if (isEexist(error)) return;
+	}
+	let fd: number;
+	try {
+		fd = fs.openSync(to, "wx", 0o600);
+	} catch (error) {
+		if (isEexist(error)) return;
+		throw error;
+	}
+	try {
+		copyToReservedFile(from, fd);
+	} catch (error) {
+		const held = fs.fstatSync(fd, { bigint: true });
+		const current = fs.lstatSync(to, { bigint: true, throwIfNoEntry: false });
+		if (current && current.ino === held.ino && current.dev === held.dev) fs.unlinkSync(to);
+		throw error;
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
