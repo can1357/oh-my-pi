@@ -893,7 +893,10 @@ export class FileSessionStorage implements SessionStorage {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					if (options?.commitGuard && !options.commitGuard()) {
+						throw new SessionFileReplacedError(target);
+					}
 				}
 			});
 		} catch (err) {

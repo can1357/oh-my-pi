@@ -1,6 +1,10 @@
 import { expect, it } from "bun:test";
 import * as fs from "node:fs";
-import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	SessionFileReplacedError,
+	SessionLockError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
@@ -79,6 +83,34 @@ it("restores the EPERM backup when the ownership guard throws after move-aside",
 			},
 		}),
 	).rejects.toThrow("enrollment refused");
+	expect(fs.readFileSync(file, "utf8")).toBe("original\n");
+	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
+}, 15_000);
+
+it("refuses a synchronous publish whose guard is lost during the EPERM fallback", async () => {
+	using dir = TempDir.createSync("omp-sync-eperm-guard-");
+	const file = dir.join("session.jsonl");
+	const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+	class SyncEpermStorage extends FileSessionStorage {
+		armed = false;
+
+		override renameSync(from: string, to: string): void {
+			if (this.armed && from.endsWith(".tmp") && to === file) throw eperm;
+			super.renameSync(from, to);
+		}
+	}
+	const storage = new SyncEpermStorage();
+	storage.writeTextSync(file, "original\n");
+	storage.armed = true;
+	let calls = 0;
+	expect(() =>
+		storage.writeTextSync(file, "replacement\n", {
+			commitGuard: () => {
+				calls++;
+				return calls < 2;
+			},
+		}),
+	).toThrow(SessionFileReplacedError);
 	expect(fs.readFileSync(file, "utf8")).toBe("original\n");
 	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
 }, 15_000);
