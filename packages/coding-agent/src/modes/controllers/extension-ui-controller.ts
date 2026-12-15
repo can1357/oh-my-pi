@@ -89,6 +89,11 @@ import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
+import {
+	type SecretPasteAnswer,
+	SecretPastePrompt,
+	type SecretPasteQuestion,
+} from "../../ui/overlays/panels/secret-paste-prompt";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
@@ -1631,6 +1636,21 @@ export class ExtensionUiController {
 	hideHookInput(): void {
 		this.ctx.hookInput?.close();
 		this.ctx.hookInput = undefined;
+	}
+
+	/**
+	 * Ask how to keep a secret the user pasted (see {@link SecretPastePrompt}); its `validate` refuses a typed
+	 * name in place. The user opened it, so it reports no blocked status. It is the open hook input meanwhile,
+	 * so the paste's input hold lets its keys through.
+	 */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined> {
+		return this.#presentDialog<SecretPasteAnswer>({ kind: "user", msg: question.title }, undefined, settle => {
+			this.ctx.hookInput = this.#showEditorAreaDialog(
+				() => SecretPastePrompt({ ...question, onAnswer: settle }),
+				focusKind("input"),
+			);
+			return () => this.hideHookInput();
+		});
 	}
 
 	/** Rows a dialog's editor may fill before it scrolls: the terminal's, less the room its chrome and the status rows take. */

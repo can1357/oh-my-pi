@@ -21,7 +21,7 @@ import {
 	shiftAudioAtoms,
 	shiftImageAtoms,
 } from "../../atoms";
-import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName } from "../../secrets/detect";
+import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName, secretEnds } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
@@ -208,11 +208,6 @@ function holdUntilSettled(hold: PasteHold): PasteHold {
 
 /** Longest a pasted video's probe and preview may take before its path lands as text instead. */
 const VIDEO_PASTE_TIMEOUT_MS = 30_000;
-
-/** Choices for a value the paste detector flagged; cancelling picks the session-only one. */
-const PASTED_SECRET_SESSION = "Protect for this session";
-const PASTED_SECRET_SAVE = "Save as named secret";
-const PASTED_SECRET_PLAIN = "Not a secret";
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
@@ -547,42 +542,22 @@ export class InputController {
 					);
 				} else {
 					const progress = total > 1 ? ` (${decided.size + 1}/${total})` : "";
-					const choice = await this.ctx.showHookSelector(
-						`Secret detected (${span.label}, ${span.value.length} chars)${progress}`,
-						[
-							{ label: PASTED_SECRET_SESSION, description: "Hide it from the model until this session ends" },
-							{ label: PASTED_SECRET_SAVE, description: "Store it as @s:<name> for later sessions too" },
-							{ label: PASTED_SECRET_PLAIN, description: "Paste it as ordinary text the model can read" },
-						],
-						{
-							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
+					const answer = await this.ctx.showSecretPastePrompt({
+						title: `Secret detected${progress}`,
+						secret: { kind: span.label, length: span.value.length, ...secretEnds(span.value) },
+						validate: name => {
+							if (!store) return "Can't save here; clear the name";
+							if (!normalizeSecretId(name)) return "Letters, digits, . - _";
+							if (isUnsafeSecretName(name, span.value)) return "Name gives the secret away";
+							return undefined;
 						},
-						{ kind: "user" },
-					);
+					});
 					if (session.sessionId !== sessionId) return [];
-					if (choice === PASTED_SECRET_PLAIN) {
+					if (answer?.kind === "plain") {
 						decided.set(span.value, undefined);
 						continue;
 					}
-					const name =
-						choice === PASTED_SECRET_SAVE
-							? await this.ctx.showHookInput(
-									"Name to save for @s:<name>, or Esc / blank for session-only",
-									span.suggestedName ?? "e.g. stripe-api-key",
-									undefined,
-									{ kind: "user" },
-								)
-							: undefined;
-					if (session.sessionId !== sessionId) return [];
-					let id = name?.trim() ? normalizeSecretId(name) : undefined;
-					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
-						this.ctx.showWarning("Invalid or unsafe secret name — using a session-only secret");
-						id = undefined;
-					}
-					if (id && !store) {
-						this.ctx.showWarning("Saved secret storage is unavailable — using a session-only secret");
-						id = undefined;
-					}
+					let id = answer?.name ? normalizeSecretId(answer.name) : undefined;
 					if (id && store?.has(id) && store.get(id) !== span.value) {
 						const overwrite = await this.ctx.showHookConfirm(
 							"Overwrite secret?",
@@ -3755,12 +3730,16 @@ export class InputController {
 			choice = await this.ctx.showHookSelector(
 				`Pasted ${lineCount} lines`,
 				[
-					{ label: WRAPPED_BLOCK, description: "Wrap the text in <attachment> tags, collapsed to a chip" },
+					{
+						label: WRAPPED_BLOCK,
+						description: "Wrap the text in <attachment> tags, collapsed to a chip",
+						icon: "code",
+					},
 					...(typeof content === "string"
-						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file" }]
+						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file", icon: "file" }]
 						: []),
-					{ label: INLINE, description: "Collapse the text to an inline chip" },
-					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed" },
+					{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
+					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
 				],
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,

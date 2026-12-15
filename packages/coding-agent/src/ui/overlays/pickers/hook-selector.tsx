@@ -53,6 +53,8 @@ import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/ma
 export interface HookSelectorOption {
 	label: string;
 	description?: string;
+	/** Icon name before the label (see `ExtensionUISelectOption.icon`). */
+	icon?: string;
 }
 
 export type HookSelectorOptionInput = string | HookSelectorOption;
@@ -102,7 +104,11 @@ const SEARCH_EXCLUDED_KEYS: Readonly<Record<string, true>> = { "ctrl+g": true };
 function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 	if (typeof option === "string") return { label: option };
 	const description = option.description?.trim();
-	return description ? { label: option.label, description } : { label: option.label };
+	return {
+		label: option.label,
+		...(description ? { description } : {}),
+		...(option.icon ? { icon: option.icon } : {}),
+	};
 }
 
 export function HookSelector(props: HookSelectorProps): JSXNode {
@@ -297,7 +303,13 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				props.selectionMarker && index < markable
 					? { kind: props.selectionMarker, checked: checked.has(index) }
 					: undefined;
-			return { label: option.label, description: option.description, disabled: disabled.has(index), marker };
+			return {
+				label: option.label,
+				description: option.description,
+				icon: option.icon ? currentTheme().symbols.icon(option.icon) || undefined : undefined,
+				disabled: disabled.has(index),
+				marker,
+			};
 		});
 		return {
 			look: "omp.hook",
@@ -322,6 +334,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			id: String(index),
 			label: plainInlineMarkdown(option.label),
 			...(option.description ? { detail: plainInlineMarkdown(option.description) } : {}),
+			...(option.icon ? { icon: option.icon } : {}),
 			...(disabled.has(index) ? { disabled: true as const } : {}),
 		}));
 		const showSearch = (): boolean => searchable || search().text.length > 0;
@@ -495,6 +508,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		return (
 			<item
 				key={String(index)}
+				icon={option.icon}
 				label={label}
 				detail={option.description ? [{ t: plainInlineMarkdown(option.description), s: "muted" }] : undefined}
 				disabled={isDisabled || undefined}

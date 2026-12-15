@@ -24,6 +24,7 @@
 - In Tern, the interactive Console can be minimized while its program runs; a bar above the composer shows it again or force-kills it
 - `composer.bar` (Settings › Appearance › Composer › Composer Bar) chooses and orders what Tern's composer bar shows
 - `glob` accepts `!glob` exclusion entries (`src/**/*.ts;!**/*.test.ts`) like `grep`; excluded folders are not walked
+- Extension select options take an `icon` (`file`, `lock`, `eye`, …) drawn before the label in the terminal and in Tern; the large-paste menu shows one per choice
 
 ### Changed
 
@@ -34,6 +35,7 @@
 - Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
 - In Tern, the paste menu, secret detection, confirmations and extension selectors and prompts appear right above the composer instead of replacing it: the composer folds to one row with your draft under the question (click it to keep typing) and opens again once you answer. Selectors are a card with Cancel and Select, and yes/no questions a single row with their answers as buttons
 - Confirmations you trigger yourself (clearing the prompt, exiting, stopping a turn, deleting a session, forking, dropping a goal, leaving plan mode) no longer post a "waiting for you" notification
+- A pasted secret is asked about in one prompt that shows its first and last characters around a censored middle: Enter keeps it hidden for this session, typing a name first saves it as `@s:<name>`, ↓ picks Not a secret, and Esc now pastes it as ordinary text
 - A compaction queued for your next message is a mark on the context line at its target, with the part it cuts dashed (press Backspace at the start of the draft, or in Tern click the mark, to cancel), instead of a label in front of your draft; Tern's `skips ask` chip is gone too, since Send already reads Skip & send
 - In the terminal, the status line shows the draft's mode in place of the omp brand, and its leading `!`, `$` or `?` takes the mode's color: bash and python drafts as their language icon (dimmed for a `!!` or `$$` run kept from the model), `/btw` drafts and follow-ups as `btw`, tangents as their id
 - Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
