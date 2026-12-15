@@ -117,7 +117,7 @@ export const launchHelp = {
 		}),
 		"wait-async": Flags.boolean({
 			description:
-				"Print and protocol (RPC/ACP) modes: before exiting, wait for this run's background jobs and wake the session with each result, even when async.printWake is off; no time limit unless --max-time is set",
+				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result, even when async.printWake is off; no time limit unless --max-time is set. Protocol (RPC/ACP) modes with --wait-async: only shell jobs with a finite timeout (or in strict scope) hold the session and wake it with their result",
 		}),
 		"external-thinking": Flags.boolean({
 			description:
