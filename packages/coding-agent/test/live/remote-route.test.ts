@@ -3,7 +3,11 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import type { LiveClientMessage, LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import {
+	buildSessionClose,
+	type LiveClientMessage,
+	type LiveServerEvent,
+} from "@oh-my-pi/pi-coding-agent/live/protocol";
 import {
 	type RemoteAudioEndpoints,
 	type RemoteAudioHandlers,
@@ -248,10 +252,19 @@ async function startRoutedCall(host: HostAudioDevices, history: AgentMessage[] =
 
 /** {@link startRoutedCall} before `start`, optionally over another remote audio service. */
 function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remoteAudio?: RemoteAudioEndpoints) {
+	const entries: {
+		type: string;
+		data: {
+			event?: string;
+			callId?: string;
+			estimate?: { usdBudgetEquivalent: number; paidCreditsEquivalent: number };
+		};
+	}[] = [];
 	const transports: {
 		options: LiveTransportOptions;
 		sent: LiveClientMessage[];
 		event(e: LiveServerEvent): void;
+		usage?: liveTransport.LiveTransport["usage"];
 		/** Resolves at the transport's first send. */
 		sending: Promise<void>;
 	}[] = [];
@@ -260,9 +273,9 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	};
 	transportSpy.mockImplementation(function (options: LiveTransportOptions) {
 		const first = Promise.withResolvers<void>();
-		const record = {
+		const record: (typeof transports)[number] = {
 			options,
-			sent: [] as LiveClientMessage[],
+			sent: [],
 			event: options.callbacks.onEvent,
 			sending: first.promise,
 		};
@@ -274,7 +287,12 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 				record.sent.push(message);
 				first.resolve();
 			},
-			close: async () => {},
+			close: async (graceful: boolean) => {
+				if (graceful) record.sent.push(buildSessionClose());
+			},
+			get usage() {
+				return record.usage;
+			},
 			sdpAnswer: options.sdpOffer === undefined ? undefined : `answer to ${options.sdpOffer}`,
 			voice: undefined,
 		};
@@ -307,7 +325,12 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			settings: Settings.isolated({}),
 			sessionId: "s1",
 			messages: history,
-			sessionManager: { appendCustomEntry: () => "" },
+			sessionManager: {
+				appendCustomEntry: (type: string, data: (typeof entries)[number]["data"]) => {
+					entries.push({ type, data });
+					return "";
+				},
+			},
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				emit = listener;
 				return () => {};
@@ -332,6 +355,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	});
 	return {
 		controller,
+		entries,
 		transports,
 		remoteCalls,
 		closed,
@@ -345,6 +369,28 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 }
 
 describe("live media routes", () => {
+	test("records one provider usage total for each switched media session", async () => {
+		const call = await startRoutedCall(HOST);
+		call.transports[0]!.usage = { usage: { seconds: 18 }, final: true };
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		call.transports[1]!.usage = { usage: { seconds: 7 }, final: false };
+		await call.controller.stop();
+		await call.controller.stop();
+
+		const entries = call.entries.filter(({ type }) => type === "live-call").map(({ data }) => data);
+		const callId = entries[0]!.callId;
+		expect(callId).toBeTruthy();
+		const usage = entries.filter(({ event }) => event === "usage");
+		const expected = [
+			{ event: "usage", callId, mediaIndex: 1, provider: "codex", usage: { seconds: 18 }, final: true },
+			{ event: "usage", callId, mediaIndex: 2, provider: "codex", usage: { seconds: 7 }, final: false },
+		];
+		expect(usage.map(({ estimate: _estimate, ...record }) => record)).toEqual(expected);
+		expect(usage[0]?.estimate?.usdBudgetEquivalent).toBeCloseTo(0.015, 8);
+		expect(usage[0]?.estimate?.paidCreditsEquivalent).toBeCloseTo(0.375, 8);
+		expect(entries.at(-1)).toMatchObject({ event: "end", callId });
+	});
+
 	test("a switch opens a new Codex call seeded with the conversation and retires old requests", async () => {
 		const call = await startRoutedCall(HOST, [
 			{ role: "user", content: "Fix the login test", attribution: "user", timestamp: 1 },

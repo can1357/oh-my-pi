@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/live` saves the call to the session file (your spoken turns, the voice's replies, call start and end) and logs each delegation, delivered answer and the call's audio stats
+- `/live` saves your spoken turns, the voice's replies, and the call's reported billable duration to the session file, with an estimated Codex budget equivalent where available
 - Starting `/live` partway through a session gives the voice the recent conversation, so it knows what you were discussing
 - `/live` keeps talking while the agent works: you can start another request or chat about something else, a request made while the agent is busy gets a short spoken reply right away, and results of background work are spoken when they finish
 - `/live` has Mic and Speaker buttons (`i`/`o`) that pick this machine's devices (`live.inputDevice`, `live.outputDevice`) or, in a remote Tern session, move the call's audio to a viewer (`Remote: <viewer>`); the viewer who typed `/live` gets its own audio by default
