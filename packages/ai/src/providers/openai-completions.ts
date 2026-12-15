@@ -1093,7 +1093,7 @@ const streamOpenAICompletionsOnce = (
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
-			let reasoningOpaqueReplay = false;
+			let requestCompat = model.compat;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1109,7 +1109,7 @@ const streamOpenAICompletionsOnce = (
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
-				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				requestCompat = builtParams.compat;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1286,6 +1286,7 @@ const streamOpenAICompletionsOnce = (
 			let currentBlock: OpenAIStreamBlock | undefined;
 			let messageThoughtSignature: GeminiMessageThoughtSignature | undefined;
 			let liteLLMThoughtSignatures: string[] | undefined;
+			let serverToolSignatures: Set<string> | undefined;
 			let reasoningOpaque: string | undefined;
 			// Content blocks are append-only for the lifetime of the stream, so each
 			// block's index is stable once pushed. Map block → index to keep the
@@ -1458,7 +1459,7 @@ const streamOpenAICompletionsOnce = (
 			// below misses and the snapshot gets re-emitted as a fresh thinking
 			// block after the answer has started.
 			const lastCumulativeReasoning: Partial<Record<ReasoningField, string>> = {};
-			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
+			const reasoningFields: readonly ReasoningField[] = requestCompat.reasoningOpaqueReplay
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
 
@@ -1725,12 +1726,22 @@ const streamOpenAICompletionsOnce = (
 				if (choice.delta) {
 					const deltaRecord = choice.delta as Record<string, unknown>;
 					const fields = deltaRecord.provider_specific_fields;
-					if (isRecord(fields) && Array.isArray(fields.thought_signatures)) {
-						for (const signature of fields.thought_signatures) {
-							if (typeof signature === "string" && signature) (liteLLMThoughtSignatures ??= []).push(signature);
+					if (requestCompat.liteLLMThoughtSignatureReplay && isRecord(fields)) {
+						if (Array.isArray(fields.thought_signatures)) {
+							for (const sig of fields.thought_signatures) {
+								if (typeof sig === "string" && sig) (liteLLMThoughtSignatures ??= []).push(sig);
+							}
+						}
+						if (Array.isArray(fields.server_side_tool_invocations)) {
+							for (const invocation of fields.server_side_tool_invocations) {
+								if (!isRecord(invocation)) continue;
+								for (const sig of [invocation.thought_signature, invocation.response_thought_signature]) {
+									if (typeof sig === "string" && sig) (serverToolSignatures ??= new Set()).add(sig);
+								}
+							}
 						}
 					}
-					if (reasoningOpaqueReplay) {
+					if (requestCompat.reasoningOpaqueReplay) {
 						const opaque = deltaRecord.reasoning_opaque;
 						// Interleaved reasoning can send a new state at each tool call, with
 						// or without its text. Empty values never clear the latest state.
@@ -2076,7 +2087,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			// LiteLLM can send Gemini signatures after the text, without a content delta.
-			// Its list also mirrors tool signatures already embedded in the call IDs.
+			// Only the first entry signs string content, so remove both server and client tool signatures.
 			if (!failedTurn && liteLLMThoughtSignatures) {
 				const text = output.content.find(
 					(block): block is TextContent => block.type === "text" && block.text.trim().length > 0,
@@ -2084,6 +2095,7 @@ const streamOpenAICompletionsOnce = (
 				if (text) {
 					const signatures = liteLLMThoughtSignatures.filter(
 						sig =>
+							!serverToolSignatures?.has(sig) &&
 							!output.content.some(block => block.type === "toolCall" && block.id.endsWith(`__thought__${sig}`)),
 					);
 					if (signatures.length) text.textSignature = JSON.stringify(signatures);
@@ -2417,7 +2429,7 @@ function buildParams(
 	toolStrictMode: AppliedToolStrictMode;
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
-	reasoningOpaqueReplay: boolean;
+	compat: ResolvedOpenAICompat;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2620,7 +2632,7 @@ function buildParams(
 		toolStrictMode,
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
-		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		compat,
 	};
 }
 
@@ -2984,7 +2996,7 @@ export function convertMessages(
 					})
 					.join("");
 				const signature = nonEmptyTextBlocks[0].textSignature;
-				if (signature && isSameModelTurn(msg, model)) {
+				if (compat.liteLLMThoughtSignatureReplay && signature && isSameModelTurn(msg, model)) {
 					const signatures = parseJsonStringArray(signature);
 					if (signatures?.length) assistantMsg.provider_specific_fields = { thought_signatures: signatures };
 				}

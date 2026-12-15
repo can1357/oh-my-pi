@@ -95,19 +95,15 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 });
 
 describe("openai-completions LiteLLM Gemini thought signatures", () => {
-	it("replays trailing signatures on text only to the issuing model and provider", async () => {
-		const model = completionsModel({
-			id: "gemini-4-neon",
-			provider: "workbench",
-			providerType: "litellm",
-			baseUrl: "https://example.com/v1",
-		});
-		const { result } = await runStream(model, userContext(), [
-			deltaStream([
-				{ role: "assistant", content: "63" },
-				{ provider_specific_fields: { thought_signatures: ["SIG"], unrelated: true } },
-			]),
-		]);
+	it("replays trailing signatures only on the issuing LiteLLM wire, model and provider", async () => {
+		const spec = { id: "gemini-4-neon", provider: "workbench", baseUrl: "https://example.com/v1" };
+		const model = completionsModel({ ...spec, providerType: "litellm" });
+		const plain = completionsModel(spec);
+		const deltas = [
+			{ role: "assistant", content: "63" },
+			{ provider_specific_fields: { thought_signatures: ["SIG"], unrelated: true } },
+		];
+		const { result } = await runStream(model, userContext(), [deltaStream(deltas)]);
 		const context = { messages: [...userContext().messages, result, ...userContext("next").messages] };
 		const { messages } = await capturePayload(model, context);
 		expect(messages[1]).toEqual({
@@ -115,9 +111,39 @@ describe("openai-completions LiteLLM Gemini thought signatures", () => {
 			content: "63",
 			provider_specific_fields: { thought_signatures: ["SIG"] },
 		});
-		for (const target of [{ ...model, id: "other" }, liteLLM(model.id)]) {
+		for (const target of [plain, { ...model, id: "other" }, liteLLM(model.id)]) {
 			expect((await capturePayload(target, context)).messages[1].provider_specific_fields).toBeUndefined();
 		}
+		const unsigned = await runStream(plain, userContext(), [deltaStream(deltas)]);
+		expect(unsigned.result.content).toEqual([{ type: "text", text: "63" }]);
+	});
+
+	it("keeps server-side call and response signatures off the following text", async () => {
+		const model = liteLLM("gemini-4-neon");
+		const { result } = await runStream(model, userContext(), [
+			deltaStream([
+				{
+					provider_specific_fields: {
+						thought_signatures: ["TOOL_SIG", "RESPONSE_SIG"],
+						server_side_tool_invocations: [
+							{
+								id: "search_1",
+								tool_type: "GOOGLE_SEARCH",
+								args: {},
+								response: {},
+								thought_signature: "TOOL_SIG",
+								response_thought_signature: "RESPONSE_SIG",
+							},
+						],
+					},
+				},
+				{ content: "63" },
+				{ provider_specific_fields: { thought_signatures: ["TEXT_SIG"] } },
+			]),
+		]);
+		expect(result.content).toMatchObject([{ type: "text", textSignature: JSON.stringify(["TEXT_SIG"]) }]);
+		const { messages } = await capturePayload(model, { messages: [...userContext().messages, result] });
+		expect(messages[1].provider_specific_fields).toEqual({ thought_signatures: ["TEXT_SIG"] });
 	});
 
 	it("keeps text and tool signatures on their respective parts", async () => {
