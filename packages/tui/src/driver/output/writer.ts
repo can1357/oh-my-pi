@@ -340,6 +340,7 @@ export class FrameWriter {
 	 * so a graceful stop mid-resize still leaves its history and viewport.
 	 */
 	#deferred: FramePlan | undefined;
+	#held = false;
 	/** The replay being written in chunks, if any. */
 	#fill: Fill | undefined;
 	/** A resize interrupted a fill: its settle replays the same way, whatever the policy. */
@@ -422,6 +423,7 @@ export class FrameWriter {
 		this.#inlineWritten = false;
 		this.#replayAppends = false;
 		this.#deferred = undefined;
+		this.#held = false;
 		this.#fill = undefined;
 		this.#refill = undefined;
 		this.#pushed = [];
@@ -448,8 +450,10 @@ export class FrameWriter {
 	 */
 	present(frame: FramePlan): number | undefined {
 		if (!this.#started) return undefined;
+		this.#held = false;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
+		this.#held = false;
 			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
 			return undefined;
 		}
@@ -475,6 +479,7 @@ export class FrameWriter {
 			return undefined;
 		}
 		this.#deferred = undefined;
+		this.#held = false;
 		return this.#paintInline(frame, prefix);
 	}
 
@@ -484,13 +489,20 @@ export class FrameWriter {
 	 * the writer stops, so a shutdown flush is not lost.
 	 */
 	hold(frame: FramePlan): void {
-		if (this.#started) this.#deferred = frame.fullscreen ? undefined : frame;
+		if (!this.#started) return;
+		this.#deferred = frame.fullscreen ? undefined : frame;
+		this.#held = !frame.fullscreen;
 	}
 
 	/** Whether a settled width change replays history (the policy rebuilds or appends it, not in place). */
 	replaysOnWidthChange(): boolean {
 		if (this.#options.inPlaceResize?.() || !(this.#options.canReplay?.() ?? false)) return false;
 		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
+	}
+
+	/** Immediately after presenting a frame: whether the inline viewport was accepted rather than held for backpressure. */
+	inlineFrameAccepted(): boolean {
+		return this.#started && !this.#held;
 	}
 
 	/** Write bytes that bypass frame diffing (protocol messages). */
@@ -625,6 +637,7 @@ export class FrameWriter {
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
 		const deferred = emergency && this.#alt ? undefined : this.#deferred;
 		this.#deferred = undefined;
+		this.#held = false;
 		const fill = emergency ? undefined : this.#fill;
 		this.#fill = undefined;
 		this.#refill = undefined;
@@ -717,6 +730,7 @@ export class FrameWriter {
 			this.#started = false;
 			this.#anchoring = false;
 			this.#deferred = undefined;
+		this.#held = false;
 			this.#fill = undefined;
 			this.#resize?.cancel?.();
 			this.#resize = undefined;

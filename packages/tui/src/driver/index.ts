@@ -579,6 +579,7 @@ export function createTerminalDriver(
 			return undefined;
 		},
 		viewportRow: row => writer.viewportRow(row),
+		inlineFrameAccepted: () => writer.inlineFrameAccepted(),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
 			if (!running) return;

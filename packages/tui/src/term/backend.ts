@@ -857,8 +857,9 @@ export class TermBackend {
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
 		const written = this.#driver.present(plan);
-		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
-		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;
+		// Remember only what was accepted for output, even for a viewport-only frame.
+		if ((!plan.history || written === plan.history.id) && this.#driver.inlineFrameAccepted?.() !== false)
+			this.#pin = this.#nextPin;
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
