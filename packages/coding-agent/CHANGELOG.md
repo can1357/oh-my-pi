@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
