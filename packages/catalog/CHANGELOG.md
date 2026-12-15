@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `streamFunctionCallArguments` compat flag, on for Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
