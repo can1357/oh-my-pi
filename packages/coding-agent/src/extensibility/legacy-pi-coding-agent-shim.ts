@@ -17,6 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	type AgentMessage,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	type MessageCountOptions,
@@ -196,6 +197,7 @@ export interface WriteToolOptions {
 const legacyBashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds" })),
+	pty: Type.Optional(Type.Boolean()),
 });
 
 const legacyReadSchema = Type.Object({
@@ -542,10 +544,11 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			return textRows(`${themedTitle(theme, "bash")} ${themedMuted(theme, command)}`);
 		},
 		renderResult: legacyRenderResult,
-		execute: (toolCallId, params, signal, onUpdate) => {
+		execute: (toolCallId, params, signal, onUpdate, ctx) => {
 			const rawCommand = stringField(params, "command") ?? "";
 			const command = options?.commandPrefix ? `${options.commandPrefix}\n${rawCommand}` : rawCommand;
 			const timeout = numberField(params, "timeout");
+			const pty = booleanField(params, "pty");
 			const spawn = options?.spawnHook?.({ command, cwd, env: process.env });
 			if (options?.operations) {
 				return executeLegacyBashOperations(
@@ -562,7 +565,18 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			// exec options.
 			const spawnCwd = spawn?.cwd ?? cwd;
 			const runner = spawnCwd === cwd ? tool : createRegistryTool(spawnCwd, "bash");
-			return runner.execute(toolCallId, { command: spawn?.command ?? command, timeout }, signal, onUpdate);
+			// ToolDefinition.execute receives an ExtensionContext; the built-in bash
+			// runner takes AgentToolContext, whose `ui`/`hasUI` gate the PTY overlay
+			// (bash-pty-selection.ts). Bridge through `toolContext` when present so
+			// the call's own UI reach wins over the extension runner's; a bare
+			// `{ hasUI, ui }` context is forwarded as-is. Absent either, the runner
+			// gets no context and `pty` falls back with its unavailable notice.
+			const agentContext: AgentToolContext | undefined = ctx?.toolContext
+				? (ctx.toolContext as AgentToolContext)
+				: ctx && ("hasUI" in ctx || "ui" in ctx)
+					? (ctx as unknown as AgentToolContext)
+					: undefined;
+			return runner.execute(toolCallId, { command: spawn?.command ?? command, timeout, pty }, signal, onUpdate, agentContext);
 		},
 	});
 }
