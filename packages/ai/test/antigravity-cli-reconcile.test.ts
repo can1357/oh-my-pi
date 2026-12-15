@@ -108,7 +108,7 @@ describe("antigravity-cli planTurn", () => {
 			role: "developer",
 			content: "delegate",
 			timestamp: 0,
-			[kTransientControl]: "vibe",
+			[kTransientControl]: "continuation",
 		};
 		const messages = turn();
 		const withControl = [messages[0]!, control, ...messages.slice(1)];
@@ -117,6 +117,54 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
 		// Present in both: still resumes past it without re-sending.
 		expect(planTurn([...withControl, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+	});
+
+	it("reseeds fresh (never restoring) when a dropped recorded plan directive held a checkpoint", () => {
+		const control: DeveloperMessage = {
+			role: "developer",
+			content: "plan mode directive",
+			timestamp: 0,
+			[kTransientControl]: "plan",
+		};
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const held: Message[] = [user("check"), control, answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(held),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
+		const rebuilt: Message[] = [user("check"), answer, user("next")];
+		// Without the ledger the checkpoint still restores (transient rows are excluded from its digest),
+		// so the fresh outcome proves the dropped directive bypassed restore.
+		expect(planTurn(rebuilt, undefined).kind).toBe("restore");
+		const plan = planTurn(rebuilt, ledger);
+		expect(plan.kind).toBe("fresh");
+		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
+	});
+
+	it("reseeds fresh (never restoring) when a dropped recorded vibe directive held a checkpoint", () => {
+		const control: DeveloperMessage = {
+			role: "developer",
+			content: "vibe mode directive",
+			timestamp: 0,
+			[kTransientControl]: "vibe",
+		};
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const held: Message[] = [user("check"), control, answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "original",
+			digest: transcriptDigest(held),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		const ledger = { entries: ledgerEntries(held), developers: ledgerDevelopers(held) };
+		const rebuilt: Message[] = [user("check"), answer, user("next")];
+		expect(planTurn(rebuilt, undefined).kind).toBe("restore");
+		const plan = planTurn(rebuilt, ledger);
+		expect(plan.kind).toBe("fresh");
+		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
 	});
 
 	it("reseeds on a changed or inserted durable developer mid-prefix", () => {

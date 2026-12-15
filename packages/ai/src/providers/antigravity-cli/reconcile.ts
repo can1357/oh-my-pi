@@ -40,8 +40,9 @@ export interface LedgerEntry {
  * A transient developer row the live conversation holds, placed after `afterIndex` durable rows
  * (the rows {@link ledgerEntries} counts, durable developers included).
  * Only transient rows are recorded here: durable developers carry ledger entries, so a changed or
- * inserted durable row already fails the prefix walk. A recorded transient row absent from a rebuilt
- * transcript is tolerated (agy already holds it); every other mismatch reseeds.
+ * inserted durable row already fails the prefix walk. A recorded continuation row absent from a rebuilt
+ * transcript is tolerated (agy already holds it); a dropped plan, vibe, or prewalk row forces a fresh
+ * reseed (see {@link midPrefixDevelopers}); every other mismatch reseeds.
  */
 export interface LedgerDeveloper {
 	afterIndex: number;
@@ -79,7 +80,7 @@ function transientControl(message: Message | undefined): DeveloperMessage[typeof
 /**
  * Length of the durable prefix `entries` holds, walking raw messages and skipping transient
  * developers (they stay in the resume tail when new, and are tolerated mid-prefix only when
- * recorded — see {@link midPrefixDevelopersMatch}). `-1` when an entry does not hold.
+ * recorded — see {@link midPrefixDevelopers}). `-1` when an entry does not hold.
  */
 function prefixLength(messages: readonly Message[], entries: readonly LedgerEntry[]): number {
 	let index = 0;
@@ -96,10 +97,14 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	if (ledger) {
 		// Agy holds exactly the ledger: durable entries in order, plus the transient
 		// developers recorded mid-prefix. A rebuilt transcript that drops a recorded
-		// transient row resumes (agy already got it); one that inserts, reorders, or
-		// changes a transient row mid-prefix, or touches any durable row, reseeds.
+		// continuation row resumes (agy already got it); one that drops a recorded plan,
+		// vibe, or prewalk row (mode exited) reseeds fresh, bypassing checkpoint restore,
+		// whose native history still holds the stale directive; one that inserts, reorders,
+		// or changes a transient row mid-prefix, or touches any durable row, reseeds.
 		const end = prefixLength(messages, ledger.entries);
-		if (end >= 0 && end < messages.length && midPrefixDevelopersMatch(messages, ledger)) {
+		const developers = midPrefixDevelopers(messages, ledger);
+		if (developers === "dropped-mode-context") return { kind: "fresh", replay: [...messages] };
+		if (end >= 0 && end < messages.length && developers === "match") {
 			const tail = messages.slice(end);
 			const first = tail[0];
 			const toolResult =
@@ -181,7 +186,7 @@ export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[
 	let afterIndex = 0;
 	for (const message of messages) {
 		// Count every durable row, durable developers included, so `afterIndex` shares the
-		// ledger-entry unit {@link midPrefixDevelopersMatch} compares it against.
+		// ledger-entry unit {@link midPrefixDevelopers} compares it against.
 		const transient = transientControl(message);
 		if (transient) developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message), transient });
 		else afterIndex++;
@@ -189,15 +194,28 @@ export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[
 	return developers;
 }
 
+/** Outcome of matching current mid-prefix transient rows against the recorded rows. */
+type MidPrefixDevelopers =
+	| "match"
+	/** A recorded plan, vibe, or prewalk row was dropped (mode exited): reseed fresh, never restore. */
+	| "dropped-mode-context"
+	| "mismatch";
+
 /**
  * Current mid-prefix transient rows must match the recorded rows as an ordered subsequence
- * (same afterIndex, kind, digest or shaken parts), and any recorded row left unmatched must
- * itself be transient — the dropped-row case agy already holds. Durable developers hold
- * entries, so they never appear here.
+ * (same afterIndex, kind, digest or shaken parts). Recorded rows the walk never consumes were
+ * dropped from the rebuilt transcript: a dropped continuation is tolerated (agy already holds
+ * it), while a dropped plan, vibe, or prewalk row yields `"dropped-mode-context"` so the caller
+ * reseeds fresh instead of resuming or restoring a checkpoint whose native history still holds
+ * the stale directive. Durable developers hold entries, so they never appear here.
  */
-function midPrefixDevelopersMatch(messages: readonly Message[], ledger: Ledger): boolean {
+function midPrefixDevelopers(messages: readonly Message[], ledger: Ledger): MidPrefixDevelopers {
 	const recorded = ledger.developers.filter(row => row.afterIndex < ledger.entries.length);
 	let cursor = 0;
+	let droppedModeContext = false;
+	const noteUnconsumed = (row: LedgerDeveloper): void => {
+		if (row.transient === "plan" || row.transient === "vibe" || row.transient === "prewalk") droppedModeContext = true;
+	};
 	for (const row of ledgerDevelopers(messages).filter(row => row.afterIndex < ledger.entries.length)) {
 		let matched = false;
 		while (cursor < recorded.length) {
@@ -210,10 +228,13 @@ function midPrefixDevelopersMatch(messages: readonly Message[], ledger: Ledger):
 				matched = true;
 				break;
 			}
+			noteUnconsumed(candidate);
 		}
-		if (!matched) return false;
+		if (!matched) return "mismatch";
 	}
-	return recorded.every(row => row.transient !== undefined);
+	while (cursor < recorded.length) noteUnconsumed(recorded[cursor++]!);
+	if (!recorded.every(row => row.transient !== undefined)) return "mismatch";
+	return droppedModeContext ? "dropped-mode-context" : "match";
 }
 
 /** Record `messages` as the transcript the live conversation now holds. Transient controls hold no entry (see {@link transcriptDigest}). */
