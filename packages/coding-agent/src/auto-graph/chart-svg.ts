@@ -63,6 +63,10 @@ const WIDTH = 720;
 const PAD = 12;
 const LABEL_SIZE = 13;
 const TICK_SIZE = 11;
+const HAN = /\p{Script=Han}/u;
+
+// Width calculations also pass unit-em and bold multipliers, so scale proportionally.
+const HAN_SCALE = 15 / LABEL_SIZE;
 /** Mean advance per em of the UI sans, for character budgets; {@link measure} estimates real widths. */
 const ADVANCE = 0.55;
 /**
@@ -274,12 +278,16 @@ export function renderChartSvg(spec: ChartSpec): string {
 		const shown = (["good", "warn", "bad", "pending"] as const).filter(state => spec.status!.includes(state));
 		const y = height + 14;
 		key = shown.map((state, at) => dot(PAD + 4 + at * 12, y, 4, STATUS_COLORS[state])).join("");
-		key += text(PAD + shown.length * 12 + 4, y, clip(spec.statusName, 60), { size: TICK_SIZE, fill: "muted" });
+		const x = PAD + shown.length * 12 + 4;
+		const name = fitText(clip(spec.statusName, 60), WIDTH - PAD - x, TICK_SIZE);
+		key += text(x, y, name, { size: TICK_SIZE, fill: "muted" });
 		height += 20;
 	}
 	let caption = "";
 	if (spec.caption) {
-		caption = text(PAD, height + 14, clip(spec.caption, Math.floor((WIDTH - 2 * PAD) / (TICK_SIZE * ADVANCE))), {
+		const room = WIDTH - 2 * PAD;
+		const content = clip(spec.caption, Math.floor(room / (TICK_SIZE * ADVANCE)));
+		caption = text(PAD, height + 14, fitText(content, room, TICK_SIZE), {
 			size: TICK_SIZE,
 			fill: "muted",
 		});
@@ -2663,8 +2671,9 @@ function sankeySide(
 		const slot = Math.max(LABEL_SIZE, height);
 		const count = figure(node.total);
 		heightSum += slot;
-		gutter = Math.max(gutter, measure(node.name, LABEL_SIZE) + measure(count, LABEL_SIZE) * SEMIBOLD_WIDTH + 4);
-		return { name: node.name, height, slot, figure: count };
+		const space = HAN.test(node.name) ? measure(" ", LABEL_SIZE * HAN_SCALE) : 4;
+		gutter = Math.max(gutter, measure(node.name, LABEL_SIZE) + measure(count, LABEL_SIZE) * SEMIBOLD_WIDTH + space);
+		return { name: node.name, height, slot, figure: count, space };
 	});
 	return { layout, heightSum, span: heightSum + gap * (nodes.length - 1), gutter: Math.min(WIDTH / 3 - PAD, gutter) };
 }
@@ -2722,9 +2731,9 @@ function drawSankey(spec: ChartSpec): Layer {
 			const nodeY = middle - node.height / 2;
 			y += node.slot + spacing;
 			nodes.push(rect(nodeX, nodeY, SANKEY_NODE_WIDTH, node.height, color(at), 1, Math.min(3, node.height / 2)));
-			const totalText = fitText(node.figure, side.gutter / SEMIBOLD_WIDTH, LABEL_SIZE);
-			const room = side.gutter - measure(totalText, LABEL_SIZE) * SEMIBOLD_WIDTH - 4;
-			let name = fitText(node.name, room, LABEL_SIZE);
+			const totalText = fitText(node.figure, (side.gutter - node.space) / SEMIBOLD_WIDTH, LABEL_SIZE);
+			const room = side.gutter - measure(totalText, LABEL_SIZE) * SEMIBOLD_WIDTH - node.space;
+			let name = fitCategoryText(node.name, room, LABEL_SIZE);
 			if (name !== node.name) {
 				for (let chars = name.length; chars >= 7; chars--) {
 					const candidate = clipMiddle(node.name, chars);
@@ -5247,7 +5256,8 @@ interface MatrixColumn {
 /** Each matrix column's heading, wrapped, and the width it takes (the heading's, or a dot's). */
 function matrixColumns(spec: ChartSpec): MatrixColumn[] {
 	return (spec.matrix ?? []).map(column => {
-		const lines = wrapHeader(column.name, MATRIX_HEAD_CHARS * TICK_SIZE * ADVANCE, TICK_SIZE);
+		const size = HAN.test(column.name) ? TICK_SIZE * HAN_SCALE : TICK_SIZE;
+		const lines = wrapHeader(column.name, MATRIX_HEAD_CHARS * size * ADVANCE, TICK_SIZE);
 		return { lines, width: Math.max(STATUS_WIDTH, ...lines.map(line => measure(line, TICK_SIZE))) + 12 };
 	});
 }
@@ -5679,7 +5689,7 @@ function measure(content: string, size: number): number {
 		const code = char.codePointAt(0)!;
 		em += ASCII_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
 	}
-	return em * size;
+	return em * size * (HAN.test(content) ? HAN_SCALE : 1);
 }
 
 function clip(content: string, chars: number): string {
@@ -5768,20 +5778,25 @@ interface TextRun {
 function text(x: number, y: number, content: string | readonly TextRun[], style: TextStyle): string {
 	const runs: readonly TextRun[] = typeof content === "string" ? [{ content }] : content;
 	if (!runs.some(run => run.content)) return "";
-	const size = style.size ?? LABEL_SIZE;
+	const han = runs.some(run => HAN.test(run.content));
+	const baseSize = style.size ?? LABEL_SIZE;
+	const size = han ? baseSize * HAN_SCALE : baseSize;
+	const weight = style.weight ?? (han ? 500 : undefined);
 	const attrs = [
 		`x="${num(x)}"`,
 		`y="${num(y + size * 0.35)}"`,
 		`fill="${token(style.fill)}"`,
-		size === LABEL_SIZE ? "" : `font-size="${size}"`,
+		size === LABEL_SIZE ? "" : `font-size="${num(size)}"`,
 		style.anchor && style.anchor !== "start" ? `text-anchor="${style.anchor}"` : "",
-		style.weight ? `font-weight="${style.weight}"` : "",
+		weight ? `font-weight="${weight}"` : "",
 		style.italic ? `font-style="italic"` : "",
 	].filter(Boolean);
 	const body = runs
 		.filter(run => run.content)
 		.map(run => {
+			// Layout measures each run separately. Keep numeric totals at their measured size beside Han names.
 			const own = [
+				han && runs.length > 1 && !HAN.test(run.content) ? ` font-size="${baseSize}"` : "",
 				run.fill ? ` fill="${token(run.fill)}"` : "",
 				run.weight ? ` font-weight="${run.weight}"` : "",
 			].join("");

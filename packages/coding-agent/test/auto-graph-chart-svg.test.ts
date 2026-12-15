@@ -123,6 +123,69 @@ it("draws an upper-bound gain as a bar with its bound shown", () => {
 	expect(svg).toContain('stroke-dasharray="3 2"');
 });
 
+it("keeps enlarged Han labels intact and clear of the bars", () => {
+	const rows = [
+		["单纯化疗", "32%", "68%"],
+		["免疫单药", "45%", "76%"],
+		["免疫联合化疗", "64%", "89%"],
+		["双免疫联合化疗", "71%", "93%"],
+	];
+	const table = analyzeTable(["治疗方案", "客观缓解率", "疾病控制率"], rows);
+	const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+	const painted = labels(svg);
+	for (const [name] of rows) {
+		const label = painted.find(item => item.content === name);
+		expect(label?.size).toBeGreaterThan(13);
+	}
+	expectClear(svg, label => label.content.length * 13);
+});
+
+describe("Han chart typography", () => {
+	const table = analyzeTable(
+		["Group", "Count"],
+		[
+			["東京", "3"],
+			["臺灣", "5"],
+			["上海", "8"],
+		],
+	);
+	const spec = buildChart(table, planChart(table)!)!;
+
+	it("inherits the chart font across locales and preserves explicit title emphasis", () => {
+		const svg = renderChartSvg({ ...spec, title: "地区分布" });
+		const root = /<svg [^>]*font-family="([^"]+)"/.exec(svg)![1]!;
+		expect(root).not.toMatch(/PingFang SC|Noto Sans CJK SC/);
+		for (const name of ["東京", "臺灣", "上海", "地区分布"]) {
+			const attrs = new RegExp(`<text ([^>]*)>${name}</text>`).exec(svg)![1]!;
+			expect(attrs).not.toContain("font-family=");
+			expect(attrs).toContain(`font-weight="${name === "地区分布" ? 600 : 500}"`);
+		}
+	});
+
+	it("fits full-width captions and status keys after the status dots", () => {
+		const svg = renderChartSvg({
+			...spec,
+			caption: "注".repeat(60),
+			statusName: "状".repeat(60),
+			status: ["good", "warn", "bad"],
+		});
+		const notes = [...svg.matchAll(/<text x="([\d.]+)"[^>]*font-size="([\d.]+)"[^>]*>([注状]+…?)<\/text>/g)];
+		expect(notes).toHaveLength(2);
+		for (const [, x, size, content] of notes) {
+			expect(content).toEndWith("…");
+			expect(Number(x) + Number(size) * content!.length).toBeLessThanOrEqual(720 - 12);
+		}
+	});
+
+	it("keeps a six-character matrix heading intact", () => {
+		const svg = renderChartSvg({
+			...spec,
+			matrix: [{ name: "严重不良反应", statuses: ["good", "bad", "warn"] }],
+		});
+		expect(svg).toContain(">严重不良反应</text>");
+	});
+});
+
 describe("calendar chart", () => {
 	it("draws daily counts in Monday-first weeks with month labels and an outlined peak", () => {
 		const table = analyzeTable(["Day", "Commits"], DAILY_COMMITS.toReversed());
@@ -630,6 +693,24 @@ describe("tradeoff chart", () => {
 });
 
 describe("Sankey charts", () => {
+	it("keeps long numeric totals at their measured size beside enlarged Han names", () => {
+		const table = analyzeTable(
+			["From", "To", "Jobs"],
+			[
+				["待处理", "运行中", "123,456,789,012"],
+				["运行中", "已完成", "987,654,321,012"],
+				["运行中", "已失败", "2"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		for (const [name, count] of Object.entries({ 待处理: "123,456,789,012", 已完成: "987,654,321,012" })) {
+			const label = new RegExp(`<text ([^>]*)>${name} <tspan ([^>]*)>${count}</tspan>`).exec(svg)!;
+			expect(label[1]).toContain('font-size="15"');
+			expect(label[2]).toContain('font-size="13"');
+			expect(label[2]).toContain('font-weight="600"');
+		}
+	});
+
 	it("draws correctly sized verdict flows with readable totals on both sides", () => {
 		const table = analyzeTable(
 			["参考变化", "对数"],
