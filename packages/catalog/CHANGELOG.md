@@ -8,6 +8,7 @@
 
 ### Added
 
+- Amazon Bedrock now lists the models and cross-region inference profiles your AWS region offers, including ones released after this version, using your Bedrock API key or AWS credentials
 - Added the `streamFunctionCallArguments` compat flag, marking Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API as able to stream tool-call arguments when the caller asks.
 - Added the `drop-unparsed-tool-calls` compatibility flag, on for Gemini, so replays leave out tool calls whose arguments never parsed.
 - Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go: OpenCode Go was verified live to pass `additional_tools` input items through, and OpenAI is enabled per its documented API

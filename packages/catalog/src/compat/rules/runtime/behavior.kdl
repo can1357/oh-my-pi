@@ -443,9 +443,10 @@ behavior {
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
 	// Bedrock lists conversational SKUs OMP cannot drive over Converse
-	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
+	// tool-calling: Jamba, Titan Text Express, Mistral 7B v0, and TwelveLabs
+	// Pegasus (video analysis over InvokeModel only).
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
-		prefix="mistral.mistral-7b-instruct-v0"
+		prefix="mistral.mistral-7b-instruct-v0" prefix="twelvelabs.pegasus"
 	model-limits provider="alibaba-token-plan" {
 		limits "qwen3.6-plus" context=1000000 max-tokens=65536
 		limits "qwen3.8-max" context=1000000 max-tokens=131072
