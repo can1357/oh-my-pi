@@ -1,7 +1,7 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import { AudioCapture } from "@oh-my-pi/pi-natives";
+import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -49,6 +49,15 @@ type CaptureFactory = (
 	onAudio: (error: Error | null, samples: Float32Array) => void,
 	signal: AbortSignal,
 ) => Promise<CaptureHandle>;
+
+/** Closes a microphone that opened after its start was cancelled; the capture is already torn down. */
+function stopLateRecorder(recorder: CaptureHandle): void {
+	try {
+		recorder.stop();
+	} catch (err) {
+		logger.debug("stt: late recorder stop failed", { error: err instanceof Error ? err.message : String(err) });
+	}
+}
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
@@ -109,7 +118,7 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			this.#createCapture = (onAudio, signal) => AudioCapture.start(16_000, onAudio, signal);
+			this.#createCapture = openMicrophone;
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
@@ -346,9 +355,9 @@ export class STTController {
 			return;
 		}
 		if (signal.aborted) {
-			recorder.stop();
 			this.#streamAbort?.abort();
 			this.#cleanupCloud();
+			stopLateRecorder(recorder);
 			return;
 		}
 		this.#streamRecorder = recorder;
@@ -533,9 +542,9 @@ export class STTController {
 			return;
 		}
 		if (signal.aborted) {
-			recorder.stop();
 			stream.cancel();
 			this.#cleanupStream();
+			stopLateRecorder(recorder);
 			return;
 		}
 		this.#streamRecorder = recorder;

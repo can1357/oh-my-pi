@@ -66,7 +66,10 @@ function sttHarness(
 	provider: string,
 	id: string,
 	apiKey: string,
-	openMic: (onAudio: (error: Error | null, samples: Float32Array) => void) => Promise<{ stop(): void }>,
+	openMic: (
+		onAudio: (error: Error | null, samples: Float32Array) => void,
+		signal: AbortSignal,
+	) => Promise<{ stop(): void }>,
 	settingsOverrides?: Record<string, unknown>,
 ) {
 	const model = getBundledModel(provider, id);
@@ -238,6 +241,32 @@ describe("RpcDictationBridge", () => {
 		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
 		expect(openMic).not.toHaveBeenCalled();
 		expect(frames.at(-1)).toEqual(end("preflight", ""));
+	});
+
+	test("stopping while the microphone is still opening ends without a warning and closes a late recorder", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		const stream = { pushAudio: vi.fn(), cancel: vi.fn(), stop: vi.fn(async () => "never transcribed") };
+		vi.spyOn(asr.sttClient, "startStream").mockReturnValue(stream);
+		const opening = Promise.withResolvers<AbortSignal>();
+		const late = Promise.withResolvers<{ stop(): void }>();
+		const recorder = { stop: vi.fn() };
+		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", (_onAudio, signal) => {
+			opening.resolve(signal);
+			return late.promise;
+		});
+		const started = bridge.start("pending").catch((error: unknown) => error);
+		const signal = await opening.promise;
+		const stopped = bridge.stop();
+		expect(signal.aborted).toBe(true);
+		// The OS answers the open only after the stop.
+		late.resolve(recorder);
+		expect(await stopped).toEqual({ text: "" });
+		expect(await started).toHaveProperty("message", "Dictation start cancelled");
+		expect(recorder.stop).toHaveBeenCalledTimes(1);
+		expect(stream.cancel).toHaveBeenCalled();
+		expect(stream.stop).not.toHaveBeenCalled();
+		expect(frames).toEqual([state("pending", "starting"), end("pending", "")]);
 	});
 
 	test("uses the configured cloud STT engine and never submits a spoken submit trigger", async () => {

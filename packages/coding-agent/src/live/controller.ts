@@ -1,7 +1,8 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { AudioCapture } from "@oh-my-pi/pi-natives";
+import type { AudioCapture } from "@oh-my-pi/pi-natives";
+import { openMicrophone } from "../utils/microphone";
 import { prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
@@ -214,17 +215,13 @@ export class LiveSessionController {
 				this.#refreshAudioPhase();
 				return;
 			}
-			const recorder = await AudioCapture.start(
-				16_000,
-				(error, samples) => {
-					if (error) {
-						this.#reportFailure(error);
-						return;
-					}
-					this.#handleMicrophoneAudio(samples);
-				},
-				this.#captureAbort.signal,
-			);
+			const recorder = await openMicrophone((error, samples) => {
+				if (error) {
+					this.#reportFailure(error);
+					return;
+				}
+				this.#handleMicrophoneAudio(samples);
+			}, this.#captureAbort.signal);
 			if (this.#stopped) {
 				try {
 					recorder.stop();

@@ -5,7 +5,7 @@
 ### Breaking Changes
 
 - `DesktopSession.axQuery` is replaced by `axFind`, which returns `{ nodes, complete, visited, truncated, unread }` so an empty result from a partial walk is distinguishable from absence
-- `AudioCapture` opens with `await AudioCapture.start(sampleRate, onAudio, signal?)` instead of its constructor: the microphone starts off the JS thread, and aborting `signal` stops waiting for a start the OS has not answered
+- `AudioCapture` opens with `AudioCapture.open(sampleRate, onAudio)`, whose `wait()` resolves with the capture and whose `cancel()` stops waiting, instead of its constructor: the microphone opens off the JS thread, one open at a time, and a cancelled open releases `onAudio` and closes a microphone the OS opens later ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko))
 
 ### Added
 

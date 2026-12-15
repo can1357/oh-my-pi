@@ -4,25 +4,78 @@
 //! lives in `omp_voice::audio`; these classes adapt its mono `f32` contract to
 //! TypeScript callbacks and `Float32Array` buffers.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, mpsc};
 
 use napi::{
-	Env,
-	bindgen_prelude::{Float32Array, PromiseRaw, Result, Unknown},
+	Env, Error,
+	bindgen_prelude::{Float32Array, PromiseRaw, Result},
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
 use omp_voice::audio::{CaptureStream, PlaybackState, PlaybackStream};
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use crate::task::{self, AbortReason, CancelToken};
+use crate::task::{self, AbortReason};
 
 type CaptureCallback = ThreadsafeFunction<Float32Array, UnknownReturnValue>;
 
-/// How a microphone start settled for the caller still waiting on it.
-enum CaptureStart {
-	Opened(CaptureStream),
-	Aborted(AbortReason),
+/// The JS audio callback, shared with the capture closure so that cancelling
+/// an open releases it while the OS still holds the device start.
+type CallbackSlot = Arc<Mutex<Option<CaptureCallback>>>;
+
+type OpenResult = std::result::Result<CaptureStream, String>;
+
+struct OpenRequest {
+	sample_rate: u32,
+	callback:    CallbackSlot,
+	cancelled:   CancellationToken,
+	done:        oneshot::Sender<OpenResult>,
+}
+
+/// One thread opens every microphone in turn. The OS can hold a capture start
+/// indefinitely (macOS does while a microphone permission prompt is
+/// unanswered); such an open holds this thread alone, and later opens queue
+/// behind it instead of each stranding a thread of their own.
+static OPENER: LazyLock<std::result::Result<mpsc::Sender<OpenRequest>, String>> =
+	LazyLock::new(|| {
+		let (requests, queue) = mpsc::channel::<OpenRequest>();
+		std::thread::Builder::new()
+			.name("pi-audio-open".into())
+			.stack_size(256 * 1024)
+			.spawn(move || {
+				for request in queue {
+					open_requested(request);
+				}
+			})
+			.map(|_| requests)
+			.map_err(|error| format!("Failed to start the microphone opener: {error}"))
+	});
+
+fn open_requested(request: OpenRequest) {
+	let OpenRequest { sample_rate, callback, cancelled, done } = request;
+	if cancelled.is_cancelled() {
+		return;
+	}
+	let started = CaptureStream::start(sample_rate, move |samples| {
+		if let Some(on_audio) = callback.lock().as_ref() {
+			on_audio
+				.call(Ok(Float32Array::new(samples.to_vec())), ThreadsafeFunctionCallMode::NonBlocking);
+		}
+	});
+	match started {
+		Ok(mut stream) if cancelled.is_cancelled() => {
+			let _ = stream.stop();
+		},
+		started => {
+			// The caller stopped waiting: release the microphone it no longer
+			// wants.
+			if let Err(Ok(mut stream)) = done.send(started) {
+				let _ = stream.stop();
+			}
+		},
+	}
 }
 
 /// Default-microphone capture converted to mono `f32` at the requested sample
@@ -34,28 +87,34 @@ pub struct AudioCapture {
 
 #[napi]
 impl AudioCapture {
-	/// Open the default microphone and deliver low-latency mono PCM chunks.
+	/// Start opening the default microphone, which delivers low-latency mono
+	/// PCM chunks to `onAudio` once open.
 	///
-	/// The device opens on its own thread: the OS audio service can hold a
-	/// capture start indefinitely (macOS does while a microphone permission
-	/// prompt is unanswered), and the JS thread must stay free meanwhile.
-	/// Aborting `signal` rejects at once; a start that completes afterwards
-	/// releases the microphone on that thread.
-	#[napi(ts_return_type = "Promise<AudioCapture>")]
-	pub fn start<'env>(
-		env: &'env Env,
+	/// The device opens off the JS thread, one open at a time: the OS can hold
+	/// a capture start indefinitely (macOS does while a microphone permission
+	/// prompt is unanswered). `wait()` on the returned handle resolves with the
+	/// capture; `cancel()` stops waiting and releases `onAudio`.
+	#[napi]
+	pub fn open(
 		sample_rate: u32,
 		#[napi(ts_arg_type = "(error: Error | null, samples: Float32Array) => void")]
 		on_audio: CaptureCallback,
-		signal: Option<Unknown<'env>>,
-	) -> Result<PromiseRaw<'env, Self>> {
-		let cancel = CancelToken::new(None, signal);
-		env.spawn_future_with_callback(open_capture(sample_rate, on_audio, cancel), |env, started| {
-			match started {
-				CaptureStart::Opened(stream) => Ok(Self { stream: Mutex::new(Some(stream)) }),
-				CaptureStart::Aborted(reason) => Err(task::abort_error(*env, reason)),
-			}
-		})
+	) -> Result<AudioCaptureOpening> {
+		let opener = OPENER
+			.as_ref()
+			.map_err(|error| Error::from_reason(error.clone()))?;
+		let callback = Arc::new(Mutex::new(Some(on_audio)));
+		let cancelled = CancellationToken::new();
+		let (done, opened) = oneshot::channel();
+		opener
+			.send(OpenRequest {
+				sample_rate,
+				callback: Arc::clone(&callback),
+				cancelled: cancelled.clone(),
+				done,
+			})
+			.map_err(|_| Error::from_reason("The microphone opener has stopped"))?;
+		Ok(AudioCaptureOpening { callback, cancelled, opened: Mutex::new(Some(opened)) })
 	}
 
 	/// Stop capture immediately and release the microphone.
@@ -65,45 +124,59 @@ impl AudioCapture {
 		let Some(mut stream) = stream else {
 			return Ok(());
 		};
-		stream.stop().map_err(napi::Error::from_reason)
+		stream.stop().map_err(Error::from_reason)
 	}
 }
 
-/// Start capture on a dedicated thread, not Tokio's bounded blocking pool: a
-/// start the OS never answers keeps its thread for good.
-async fn open_capture(
-	sample_rate: u32,
-	on_audio: CaptureCallback,
-	cancel: CancelToken,
-) -> Result<CaptureStart> {
-	let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-	std::thread::Builder::new()
-		.name("pi-audio-capture-start".into())
-		.stack_size(256 * 1024)
-		.spawn(move || {
-			let started = CaptureStream::start(sample_rate, move |samples| {
-				on_audio.call(
-					Ok(Float32Array::new(samples.to_vec())),
-					ThreadsafeFunctionCallMode::NonBlocking,
-				);
-			});
-			// The caller stopped waiting: release the microphone it no longer
-			// wants.
-			if let Err(Ok(mut stream)) = done_tx.send(started) {
-				let _ = stream.stop();
-			}
-		})
-		.map_err(|error| {
-			napi::Error::from_reason(format!("Failed to start microphone capture: {error}"))
-		})?;
-	tokio::select! {
-		started = done_rx => {
-			let stream = started
-				.map_err(|_| napi::Error::from_reason("Microphone capture start ended without a result"))?
-				.map_err(napi::Error::from_reason)?;
-			Ok(CaptureStart::Opened(stream))
-		},
-		reason = cancel.wait() => Ok(CaptureStart::Aborted(reason)),
+/// A microphone open in progress, from [`AudioCapture::open`].
+#[napi]
+pub struct AudioCaptureOpening {
+	callback:  CallbackSlot,
+	cancelled: CancellationToken,
+	opened:    Mutex<Option<oneshot::Receiver<OpenResult>>>,
+}
+
+#[napi]
+impl AudioCaptureOpening {
+	/// Wait for the microphone. Rejects with an `AbortError` once `cancel()`
+	/// runs, whether the open is queued, held by the OS, or done but not yet
+	/// delivered; a microphone opened meanwhile is closed again.
+	#[napi(ts_return_type = "Promise<AudioCapture>")]
+	pub fn wait<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, AudioCapture>> {
+		let opened = self
+			.opened
+			.lock()
+			.take()
+			.ok_or_else(|| Error::from_reason("AudioCaptureOpening.wait() was already called"))?;
+		let cancelled = self.cancelled.clone();
+		let settled = self.cancelled.clone();
+		env.spawn_future_with_callback(
+			async move {
+				tokio::select! {
+					biased;
+					() = cancelled.cancelled() => Ok(None),
+					result = opened => result
+						.map_err(|_| Error::from_reason("The microphone opener stopped before opening the microphone"))?
+						.map(Some)
+						.map_err(Error::from_reason),
+				}
+			},
+			move |env, opened| match opened {
+				Some(stream) if !settled.is_cancelled() => {
+					Ok(AudioCapture { stream: Mutex::new(Some(stream)) })
+				},
+				// Dropping a stream that lost to cancellation closes it.
+				_ => Err(task::abort_error(*env, AbortReason::Signal)),
+			},
+		)
+	}
+
+	/// Stop waiting and release `onAudio`; a microphone the OS opens later is
+	/// closed again. Idempotent.
+	#[napi]
+	pub fn cancel(&self) {
+		self.cancelled.cancel();
+		drop(self.callback.lock().take());
 	}
 }
 
