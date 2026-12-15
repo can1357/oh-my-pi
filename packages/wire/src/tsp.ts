@@ -814,7 +814,19 @@ export interface TspButtonsProps {
 	label?: string;
 }
 export interface TspTabsProps {
-	items: readonly { id: string; label: TspText }[];
+	items: readonly {
+		id: string;
+		label: TspText;
+		/** A decorative icon whose ink follows `tone`. */
+		icon?: string;
+		tone?: TspTone;
+		/** Quiet text after the label, e.g. a count or duration. */
+		badge?: string;
+		title?: string;
+		aria?: string;
+		/** Accessible name and tooltip for an × button. Clicking it sends `close-tab` with this tab's id as `value`. */
+		close?: string;
+	}[];
 	active?: string;
 	/** `underline` (default): an accent underline under the active tab; `segmented`: a well with a raised thumb. */
 	variant?: "underline" | "segmented";

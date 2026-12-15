@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	type JobsPanelDetail,
@@ -105,7 +104,7 @@ const GROUPED_JOBS: JobsPanelSnapshot = {
 	recent: [],
 };
 
-const LIST_PATH = "split/master/jobs";
+const TABS_PATH = "bar/tabs";
 
 function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: string[]) => void): void {
 	createRoot(dispose => {
@@ -119,67 +118,20 @@ function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: st
 			};
 			const [root] = resolveChildren(<JobsPanel source={source} selected="audit-2" now={() => NOW} />)();
 			if (!root) throw new Error("missing jobs panel");
-			const list = (): UiNode => {
-				const node = nodeAtKeypath(root, LIST_PATH);
-				if (!node) throw new Error("missing jobs list");
+			const tabs = (): UiNode => {
+				const node = nodeAtKeypath(root, TABS_PATH);
+				if (!node) throw new Error("missing jobs tabs");
 				return node;
 			};
-			check(root, list, cancelled);
+			check(root, tabs, cancelled);
 		} finally {
 			dispose();
 		}
 	});
 }
 
-test("describes subagents without task jobs as plain headings in tree order", () => {
-	withGroupedJobs((_root, list) => {
-		const theme = currentTheme();
-		const branch = theme.symbols.symbol("tree.branch");
-		const last = theme.symbols.symbol("tree.last");
-		expect(describeTree(list(), staticEnvironment(theme))).toEqual({
-			k: "list",
-			key: "jobs",
-			p: { selected: "audit-2", max: { lines: 12 }, actions: { click: "select", dblclick: "activate" } },
-			c: [
-				{
-					k: "text",
-					key: expect.any(String),
-					p: { role: "omp.jobs.group", spans: [{ t: "Audit" }], wrap: "none" },
-				},
-				expect.objectContaining({
-					k: "item",
-					key: "audit-1",
-					p: expect.objectContaining({
-						label: [
-							{ t: `${branch} `, s: "mono dim" },
-							{ t: "read ledger", s: "mono" },
-						],
-					}),
-				}),
-				expect.objectContaining({ k: "item", key: "audit-2" }),
-				{
-					k: "text",
-					key: expect.any(String),
-					p: { role: "omp.jobs.group", spans: [{ t: "Verify" }], wrap: "none" },
-				},
-				expect.objectContaining({
-					k: "item",
-					key: "verify",
-					p: expect.objectContaining({
-						label: [
-							{ t: `${last} `, s: "mono dim" },
-							{ t: "check diff", s: "mono" },
-						],
-					}),
-				}),
-				expect.objectContaining({ k: "item", key: "main" }),
-			],
-		});
-	});
-});
-
-test("moves selection across a painted heading and keeps row actions keyed by job", () => {
-	withGroupedJobs((root, list, cancelled) => {
+test("moves selection across a painted heading and cancels a tab without selecting it", () => {
+	withGroupedJobs((root, tabs, cancelled) => {
 		const theme = currentTheme();
 		const env = staticEnvironment(theme);
 		const last = theme.symbols.symbol("tree.last");
@@ -199,10 +151,14 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 			"  running  bash 10.0s  run suite",
 		]);
 
-		expect(bubbleEvent(pathTo([root], list()), { type: "activate", key: LIST_PATH, item: "main" })).toBe(true);
+		const strip = pathTo([root], tabs());
+		bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "main", mods: [] });
+		expect(cancelled).toEqual(["main"]);
+		expect(groupRows()[2]).toBe(`> ${last} running  bash 7.0s  check diff`);
+		expect(bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" })).toBe(true);
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
 		bubbleKey([root], keyFromRaw("x"));
-		expect(cancelled).toEqual(["main"]);
+		expect(cancelled).toEqual(["main", "main"]);
 	});
 });
 
@@ -308,14 +264,14 @@ pickerSuite({
 			view: () => <JobsPanel source={source} selected={selected} refresh={refresh} now={() => clock()} />,
 			focus: d => d.root,
 			steps: {
-				"select bash-2": d => void d.emit({ type: "select", key: "split/master/jobs", item: "bash-2" }),
+				"select bash-2": d => void d.emit({ type: "select", key: TABS_PATH, item: "bash-2" }),
 				"time +1.5s": () => {
 					clock.set(clock() + 1_500);
 				},
 				follow: action("follow"),
 				"source pick": action("source:output"),
-				"select bash-1": d => void d.emit({ type: "activate", key: "split/master/jobs", item: "bash-1" }),
-				cancel: action("cancel"),
+				"select bash-1": d => void d.emit({ type: "select", key: TABS_PATH, item: "bash-1" }),
+				cancel: d => d.press("x"),
 				"command event": action("view:steps"),
 				evict: () => {
 					evicted = true;
