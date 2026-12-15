@@ -603,6 +603,7 @@ export class AppFrame {
 	#mountDock(): void {
 		const { dock } = this.shell;
 		const hud = this.hud;
+		dock.held = () => hud.status.current()?.kind === "working";
 		dock.slot("pendingShell").set(() => <PendingShellRuns runs={this.pendingShellRuns} />);
 		dock.slot("pendingMessages").set(() => <QueuedMessages model={hud.queue} />);
 		dock.slot("todo").set(() => <TodoHud model={hud.todo} />);

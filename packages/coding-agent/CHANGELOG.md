@@ -35,6 +35,9 @@
 
 ### Fixed
 
+- The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
+- The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
+- Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
 - Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
 - The mention picker (`^`, `@`) spans the full width like slash completion, with its scrollbar on the right edge and facts such as context and price aligned against it
 - `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.

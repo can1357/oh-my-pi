@@ -188,7 +188,10 @@ popup) draw over the transcript instead of taking room from it: the room for
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and
-allocation never count them. The dock stays on the bottom row when the backend
+allocation never count them. A surface whose `holdDock` reads false (the coding
+agent's, while no work runs) keeps no padding, replays included: the dock rises
+under the content, the viewport keeps its top, and the vacated rows go blank
+below the dock. Otherwise the dock stays on the bottom row when the backend
 replays history because previously emitted rows changed or retired blocks were
 replaced. A caller rebuilding the same transcript can request the same behavior
 with `replayHistory({ preserveDock: true })`, as the coding agent does during

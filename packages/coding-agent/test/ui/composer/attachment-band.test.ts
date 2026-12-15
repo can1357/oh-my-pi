@@ -122,8 +122,8 @@ describe("attachment band", () => {
 			const images = new TerminalImages({ capabilities: caps, placeholders });
 			const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
 			const glyph = currentTheme().symbols.symbol("chip.image");
-			/** The four rows between the card's top and bottom borders. */
-			const interior = (): string[] => paintNode(env, band, 40).rows.slice(1, 5);
+			/** The four rows between the card's top and bottom borders (under the band's blank row). */
+			const interior = (): string[] => paintNode(env, band, 40).rows.slice(2, 6);
 
 			// Placements address the screen and cannot sit between borders: the glyph, and nothing is sent.
 			expect(interior().join("\n")).toContain(glyph);
