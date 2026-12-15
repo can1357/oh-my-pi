@@ -51,6 +51,13 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 	let mut rows = section.diff.lines().peekable();
 	let mut replacements = Vec::new();
 	let mut spans = Vec::new();
+	let mut next_start = 0;
+	let starts = xutf::lines_str(source, xutf::LineEnds::Lf).map_while(|line| {
+		let row = line.with_end();
+		next_start += row.len();
+		row.ends_with('\n').then_some(next_start)
+	});
+	let mut starts = std::iter::once(0).chain(starts);
 	let mut line_offsets = Vec::new();
 	while let Some(header) = rows.next() {
 		if header.is_empty() {
@@ -72,10 +79,6 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 			Ok(())
 		};
 		if let Some(numbers) = header.strip_prefix("SUB ") {
-			if line_offsets.is_empty() {
-				line_offsets.push(0);
-				line_offsets.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-			}
 			for number in numbers.split(',') {
 				let index = number
 					.trim()
@@ -83,6 +86,13 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 					.ok()
 					.and_then(|n| n.checked_sub(1))
 					.ok_or_else(|| EditError::parse("Use positive line numbers: SUB 2,9"))?;
+				// Stop at the target's end; later targets can be out of order.
+				while line_offsets.len() <= index + 1 {
+					let Some(start) = starts.next() else {
+						break;
+					};
+					line_offsets.push(start);
+				}
 				let Some(&start) = line_offsets.get(index) else {
 					return Err(EditError::matched(format!(
 						"SUB: line {number} outside {}.",
@@ -98,12 +108,18 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 		replacements.push(new);
 	}
 	spans.sort_unstable();
-	let mut output = String::with_capacity(source.len());
+	let mut size = source.len();
 	let mut cursor = 0;
-	for (start, end, replacement) in spans {
+	for &(start, end, replacement) in &spans {
 		if start < cursor {
 			return Err(EditError::apply("SUB targets overlap. Combine them into one replacement."));
 		}
+		size = size - (end - start) + replacements[replacement].len();
+		cursor = end;
+	}
+	let mut output = String::with_capacity(size);
+	cursor = 0;
+	for (start, end, replacement) in spans {
 		output.push_str(&source[cursor..start]);
 		output.push_str(&replacements[replacement]);
 		cursor = end;

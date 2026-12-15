@@ -97,11 +97,11 @@ struct PathState {
 
 /// Extend `path` along its diagonal while tokens match, recording the common
 /// run. Returns the new-token position (mirrors jsdiff `extractCommon`).
-fn extract_common(
+fn extract_common<T: Eq>(
 	arena: &mut ComponentArena,
 	path: &mut PathState,
-	new: &[u32],
-	old: &[u32],
+	new: &[T],
+	old: &[T],
 	diagonal: isize,
 ) -> isize {
 	let new_len = new.len() as isize;
@@ -186,12 +186,17 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 /// Bounds both time, `O((N + M) · max_edits)`, and frontier memory, for
 /// callers that can do without a diff of a wholesale rewrite.
 pub fn myers_diff_within(old: &[u32], new: &[u32], max_edits: usize) -> Option<Vec<Run>> {
+	myers_within(old, new, max_edits)
+}
+
+fn myers_within<T: Eq>(old: &[T], new: &[T], max_edits: usize) -> Option<Vec<Run>> {
 	let old_len = old.len() as isize;
 	let new_len = new.len() as isize;
-	let max_edit = max_edits.min(old.len() + new.len()) as isize;
+	let limit = max_edits.min(old.len() + new.len());
+	let max_edit = limit as isize;
 	let offset = max_edit + 1;
 	let mut best: Vec<Option<PathState>> = vec![None; (2 * max_edit + 3) as usize];
-	let mut arena = ComponentArena::with_capacity((old.len() + new.len()).clamp(16, 4096));
+	let mut arena = ComponentArena::with_capacity(limit.clamp(16, 4096));
 
 	// Seed edit length 0: the content may start with common tokens.
 	let mut seed = PathState { old_pos: -1, last: NO_COMPONENT };
@@ -342,6 +347,28 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 	xutf::lines_str(text, xutf::LineEnds::Lf)
 		.map(|line| line.with_end())
 		.collect()
+}
+
+/// Compare small changes directly, without hashing every line or allocating a
+/// full frontier. Larger changes use the same Myers walk over interned IDs.
+pub fn diff_line_tokens_within<T: Eq + Hash>(
+	old: &[T],
+	new: &[T],
+	max_edits: usize,
+) -> Option<Vec<Run>> {
+	const DIRECT_EDITS: usize = 8;
+	let minimum = old.len().abs_diff(new.len());
+	if minimum > max_edits {
+		return None;
+	}
+	if minimum <= DIRECT_EDITS {
+		let runs = myers_within(old, new, max_edits.min(DIRECT_EDITS));
+		if runs.is_some() || max_edits <= DIRECT_EDITS {
+			return runs;
+		}
+	}
+	let (old_ids, new_ids) = intern(old, new);
+	myers_diff_within(&old_ids, &new_ids, max_edits)
 }
 
 /// Myers runs over pre-split line tokens, so callers that also need the token
@@ -1076,6 +1103,23 @@ mod tests {
 		assert_eq!(line_tokens_str(&text), text.split_inclusive('\n').collect::<Vec<_>>());
 		assert!(line_tokens_u16(&[]).is_empty());
 		assert!(line_tokens_str("").is_empty());
+	}
+
+	#[test]
+	fn bounded_diff_preserves_repeated_line_alignment_across_the_direct_limit() {
+		let old = ["a", "b", "a", "c", "d", "f", "g", "h", "a"];
+		let small = ["a", "a", "b", "d", "h", "a"];
+		let large = ["a", "a", "b", "b", "e", "z", "a", "w", "a"];
+		for new in [small.as_slice(), large.as_slice(), &[]] {
+			let expected = diff_line_tokens(&old, new);
+			let edits = expected
+				.iter()
+				.filter(|run| run.removed || run.added)
+				.map(|run| run.count as usize)
+				.sum::<usize>();
+			assert_eq!(diff_line_tokens_within(&old, new, edits - 1), None);
+			assert_eq!(diff_line_tokens_within(&old, new, edits), Some(expected));
+		}
 	}
 
 	#[test]

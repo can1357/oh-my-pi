@@ -55,6 +55,18 @@ async fn substitutes_original_ranges_and_preserves_encoding() {
 }
 
 #[tokio::test]
+async fn substitutions_resolve_unsorted_rows_before_expanding_and_shrinking() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "one π\nkeep\nthree π\nfour π");
+	let input = "[a.txt]\nSUB 3,1\n-π\n+longer\nSUB 4\n-four π\n+x";
+	workspace
+		.apply_raw(input, &common::DiskWriter::default())
+		.await
+		.unwrap();
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("one longer\nkeep\nthree longer\nx"));
+}
+
+#[tokio::test]
 async fn invalid_substitutions_never_commit_a_partial_batch() {
 	let workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.write("a.txt", "first");
