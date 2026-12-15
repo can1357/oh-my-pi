@@ -3,6 +3,24 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+
+/**
+ * Pins the environment the PTY decision reads for one test body: `PI_NO_PTY`
+ * is cleared (and restored after), so a stray export cannot flip PTY runs
+ * non-PTY. The shell itself is pinned through the isolated settings'
+ * `shellPath` by the caller, never through a mocked `getShellConfig`, which
+ * `resolveUserShellConfig` can replace with `$SHELL` when `shellPath` is unset.
+ */
+async function withPtyEnv(body: () => Promise<void>): Promise<void> {
+	const noPty = Bun.env.PI_NO_PTY;
+	delete Bun.env.PI_NO_PTY;
+	try {
+		await body();
+	} finally {
+		if (noPty === undefined) delete Bun.env.PI_NO_PTY;
+		else Bun.env.PI_NO_PTY = noPty;
+	}
+}
 import type { BashPtyOptions, BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -34,7 +52,10 @@ function bashResult(workingDir: string | undefined, fields: Partial<BashResult> 
 	};
 }
 
-function createCwdContext(sourceDir: string, options: { streaming?: boolean; showImages?: boolean } = {}) {
+function createCwdContext(
+	sourceDir: string,
+	options: { streaming?: boolean; showImages?: boolean; shellPath?: string } = {},
+) {
 	const state = {
 		cwd: sourceDir,
 		workspaceCwd: sourceDir,
@@ -78,7 +99,10 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 				state.artifactCwd = snapshot.cwd;
 			}),
 		},
-		settings: Settings.isolated({ "terminal.showImages": options.showImages ?? true }),
+		settings: Settings.isolated({
+			"terminal.showImages": options.showImages ?? true,
+			...(options.shellPath ? { shellPath: options.shellPath } : {}),
+		}),
 		// Defaults for the PTY interceptor registered before executeBash runs (#21727);
 		// individual tests may override these via Object.assign.
 		composer: { field: composerField, setKeyPassthrough: vi.fn() },
@@ -229,10 +253,10 @@ describe("bash shortcut command", () => {
 		expect(rows()).toContain("[Image: [image/png] 1x1]");
 	});
 
-	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () => {
-		const { ctx, executeBash, run } = createCwdContext("/tmp");
+	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () =>
+		withPtyEnv(async () => {
+		const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/zsh" });
 		// This run must take the PTY path, so its resolved shell is supported.
-		ctx.settings.getShellConfig = () => ({ shell: "/bin/zsh", args: [], env: {}, prefix: undefined });
 		let interceptors: ((event: InputEvent) => boolean)[] = [];
 		let globalExpansions = 0;
 		const ctrlO = key("ctrl+o", "\x0f");
@@ -259,17 +283,41 @@ describe("bash shortcut command", () => {
 		const written: string[] = [];
 		const pressed: Record<string, boolean> = {};
 		let onStdin: BashPtyOptions["onStdin"];
+		let armPty: BashPtyOptions["onPtyArming"];
 		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
 			onStdin = options?.pty?.onStdin;
-			// Before the native writer exists, keys are taken by the interceptor
-			// (not the draft) and buffered until onStdin assigns the writer (#21727).
+			armPty = options?.pty?.onPtyArming;
+			// The interceptor arms only when the executor commits to the PTY:
+			// nothing is registered (and passthrough is off) until then, so a
+			// hook-supplied result or an executor throw never takes the draft.
+			expect(passthrough).toBe(false);
+			expect(interceptors).toHaveLength(0);
+			// The executor's writer queues keys typed before the native session
+			// spawns; the controller arms its interceptor from onPtyArming.
+			const queued: string[] = [];
+			// The mock stands in for the executor's queuing writer: keys it is
+			// handed before the native start land in `queued`; at start the
+			// executor flushes them through the starter writer (here `written`).
+			let started = false;
+			const executorWrite = (data: string): void => {
+				if (!started) queued.push(data);
+				else written.push(data);
+			};
+			armPty?.(executorWrite);
 			expect(passthrough).toBe(true);
 			expect(interceptors).toHaveLength(1);
 			pressed.earlyAnswer = press({ type: "key", key: key("a", "a", "a") });
 			pressed.earlyPaste = press({ type: "paste", paste: { text: "early" } });
 			expect(written).toEqual([]);
-			onStdin?.(data => written.push(data));
+			expect(queued).toEqual(["a", "\x1b[200~early\x1b[201~"]);
+			// Native start: the queue flushes in order and later keys go direct.
+			started = true;
+			written.push(...queued.splice(0));
+			onStdin?.(executorWrite);
 			expect(written).toEqual(["a", "\x1b[200~early\x1b[201~"]);
+			executorWrite("z");
+			expect(written.at(-1)).toBe("z");
+			written.pop();
 			expect(passthrough).toBe(true);
 			// The command is blocked on `read` while the user types in the composer.
 			pressed.answer = press({ type: "key", key: key("y", "y", "y") });
@@ -313,12 +361,16 @@ describe("bash shortcut command", () => {
 		onStdin?.(data => written.push(data));
 		expect(passthrough).toBe(false);
 		expect(interceptors).toHaveLength(0);
-	});
+		// A late arming notification must not reclaim it either.
+		armPty?.(data => written.push(data));
+		expect(passthrough).toBe(false);
+		expect(interceptors).toHaveLength(0);
+		}));
 
-	it("leaves keys to the composer for a non-PTY run", async () => {
-		const { ctx, executeBash, run } = createCwdContext("/tmp");
-		// A bash shell never takes the PTY path, so this run stays non-PTY.
-		ctx.settings.getShellConfig = () => ({ shell: "/bin/bash", args: [], env: {}, prefix: undefined });
+	it("leaves keys to the composer for a non-PTY run", async () =>
+		withPtyEnv(async () => {
+		const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/bash" });
+		// A bash shell never takes the PTY path, so the executor never arms.
 		let interceptors: ((event: InputEvent) => boolean)[] = [];
 		const field = {};
 		let passthrough = false;
@@ -344,9 +396,11 @@ describe("bash shortcut command", () => {
 		const written: string[] = [];
 		const pressed: Record<string, boolean> = {};
 		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
-			// No interceptor was registered and passthrough never engaged, so keys
-			// fall through to the draft instead of being buffered for a PTY.
-			expect(options?.pty).toBeUndefined();
+			// The executor hands PTY options but never arms (bash shell), so no
+			// interceptor is registered and passthrough never engages: keys fall
+			// through to the draft instead of being buffered for a PTY.
+			expect(options?.pty).toBeDefined();
+			expect(options?.pty?.onPtyArming).toBeDefined();
 			expect(passthrough).toBe(false);
 			expect(passthroughCalls).toEqual([]);
 			expect(interceptors).toHaveLength(0);
@@ -364,7 +418,7 @@ describe("bash shortcut command", () => {
 		expect(pressed).toEqual({ answer: false, paste: false });
 		expect(written).toEqual([]);
 		expect(interceptors).toHaveLength(0);
-	});
+		}));
 
 	it("finalizes successful output before reporting a standalone cd refresh failure", async () => {
 		await withDirs(async (sourceDir, childDir) => {
