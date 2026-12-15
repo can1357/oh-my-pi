@@ -468,6 +468,13 @@ export interface PersistedSessionInit {
 	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
+	/**
+	 * The original explicit tool grant (the spawn's post-derivation `toolNames` copy), persisted separately from the
+	 * enabled snapshot in `tools`: that snapshot is taken before extensions emit `session_start`, so a named extension
+	 * tool registered there is absent from it and only this grant lets a cold revive activate it. Absent on older
+	 * files and when the spawn had no explicit list; revival then falls back to `tools`.
+	 */
+	namedTools?: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
 	/** Agent definition name (for example `scout` or `reviewer`). */

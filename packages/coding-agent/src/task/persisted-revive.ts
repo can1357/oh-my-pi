@@ -522,9 +522,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			taskDepth,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
-			toolNames: init.tools,
-			// `init.tools` is the enabled set the spawn ended with, replayed either way; only the
-			// spawn-time mark says it was an explicit agent list (#22394).
+			// `init.tools` is the enabled snapshot, replayed either way. Union in `namedTools`
+			// (the original grant, absent on older files): the snapshot predates `session_start`,
+			// so a named tool registered there is missing from it and must still activate here.
+			toolNames: init.namedTools ? [...new Set([...init.tools, ...init.namedTools])] : init.tools,
+			// Only the spawn-time mark says the replayed set was an explicit agent list (#22394).
 			limitExtensionToolsToNamed: init.limitExtensionToolsToNamed === true,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.

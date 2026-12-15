@@ -6304,6 +6304,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				task,
 				context: sessionSpec.prompt.context || undefined,
 				tools: persistedSubagentTools,
+				// Original grant, separate from the enabled snapshot above: it is taken before
+				// `initializeExtensions` emits `session_start`, so a named tool registered there
+				// is missing from `tools` and only this copy lets a cold revive activate it.
+				...(toolNames !== undefined ? { namedTools: [...toolNames] } : undefined),
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
