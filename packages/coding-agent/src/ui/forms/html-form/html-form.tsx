@@ -249,10 +249,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 		const detail: TspSpan[] | undefined =
 			saved === undefined
 				? undefined
-				: [
-						{ s: "dim", t: "  ✎ " },
-						...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: saved }]),
-					];
+				: [{ s: "dim", t: "  ✎ " }, ...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: saved }])];
 		return (
 			<item
 				key={`o${i}`}

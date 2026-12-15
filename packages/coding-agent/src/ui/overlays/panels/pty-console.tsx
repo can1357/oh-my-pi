@@ -317,10 +317,7 @@ export function PtyConsole(props: {
  * A minimized console (Tern only): one row above the composer naming the command and its state,
  * with Show (the sheet again) and Force kill.
  */
-export function PtyConsoleBar(props: {
-	readonly model: PtyConsoleModel;
-	readonly onShow: () => void;
-}): JSXNode {
+export function PtyConsoleBar(props: { readonly model: PtyConsoleModel; readonly onShow: () => void }): JSXNode {
 	const { model, onShow } = props;
 	return (
 		<row
