@@ -783,6 +783,11 @@ export interface InteractiveModeContext {
 	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
+	/**
+	 * Release terminal title, program status, and Tern session chrome; idempotent via the `#ownsTerminalChrome` latch.
+	 * Pass `clearTernSession: false` to preserve Tern's `omp_session_file` resume var on signals/crashes, and
+	 * `write: false` to latch state without writing when the terminal is already declared dead.
+	 */
 	releaseTerminalChrome(options?: { clearTernSession?: boolean; write?: boolean }): void;
 	checkShutdownRequested(): Promise<void>;
 

@@ -2591,6 +2591,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.releaseTerminalChrome({ clearTernSession: false, write: false });
 				return;
 			}
+			// `terminal-restore` in `driver/session.ts` also calls `emergencyTerminalRestore()` on EXIT; calling it here ensures restore precedes the title pop because postmortem runs callbacks in reverse registration order (`terminal-chrome` registers after `terminal-restore`).
 			if (reason === postmortem.Reason.EXIT) emergencyTerminalRestore();
 			this.releaseTerminalChrome({ clearTernSession: false, write: true });
 		});
@@ -7165,6 +7166,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} finally {
 			setTerminalTitleHandoff(false);
 			// The handoff left enhanced paste off with the other input modes.
+			// `#ownsTerminalChrome` is cleared by both `stop()` and postmortem teardown so neither re-enables enhanced paste on exit.
 			if (this.#ownsTerminalChrome) {
 				this.#inputController.enableEnhancedPaste();
 			}
