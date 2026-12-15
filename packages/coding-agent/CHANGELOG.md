@@ -91,6 +91,7 @@
 
 ### Fixed
 
+- Advisor notes that arrive after a final answer no longer trigger another routine review ([#23046](https://github.com/can1357/oh-my-pi/pull/23046) by [@thaiphucc](https://github.com/thaiphucc))
 - `/live` no longer marks the window ready or sends a completion notification after every delegated turn
 - In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
 - In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
