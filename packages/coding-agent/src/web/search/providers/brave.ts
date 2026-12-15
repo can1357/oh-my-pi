@@ -12,7 +12,7 @@ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { classifyProviderHttpError, readLimitedText, withHardTimeout } from "./utils";
+import { classifyProviderHttpError, readLimitedText, siteHosts, withHardTimeout } from "./utils";
 
 const BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_NUM_RESULTS = 10;
@@ -119,7 +119,9 @@ async function callBraveSearch(
 ): Promise<{ response: BraveSearchResponse; requestId?: string }> {
 	const numResults = Math.floor(clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS));
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	const query = parsed.hasDirectives ? formatQuery(parsed, BRAVE_QUERY_SYNTAX) : params.query;
+	/* Brave only filters by domain/subdomain; path-scoped site: is enforced centrally by the post-filter. */
+	const braveParsed = { ...parsed, sites: siteHosts(parsed.sites), excludedSites: siteHosts(parsed.excludedSites) };
+	const query = parsed.hasDirectives ? formatQuery(braveParsed, BRAVE_QUERY_SYNTAX) : params.query;
 	if (query.length > MAX_QUERY_CHARACTERS) {
 		throw new SearchProviderError(
 			"brave",
