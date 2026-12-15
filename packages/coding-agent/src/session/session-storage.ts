@@ -16,6 +16,7 @@ import {
 	localLeaseHeld,
 	localLeaseLost,
 	localLeaseOwnerFile,
+	localSessionGeneration,
 	probeSessionLeases,
 	reclaimLocalLease,
 	revalidateLocalLease,
@@ -321,6 +322,7 @@ export interface SessionStorage {
 	hasSessionClaim?(sessionId: string, sessionPath?: string): boolean;
 	/** Distinguish a failed local reclaim from a first claim refused by another writer. */
 	isSessionClaimLost?(sessionId: string): boolean;
+	sessionGeneration?(sessionId: string): number | undefined;
 	/** Re-prove broker ownership at publish time; false when another connection holds the session key. */
 	sessionClaimRevalidated?(sessionId: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
@@ -1292,6 +1294,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	isSessionClaimLost(sessionId: string): boolean {
 		return localLeaseLost(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	}
+
+	sessionGeneration(sessionId: string): number | undefined {
+		return localSessionGeneration(this.profile ?? getSessionsDir(), sessionId);
 	}
 
 	sessionClaimRevalidated(sessionId: string): boolean {

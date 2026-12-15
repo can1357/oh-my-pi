@@ -417,6 +417,10 @@ export function localLeaseHeld(profile: string, key: string): boolean {
 	return lease !== undefined && !bindingLost(lease);
 }
 
+export function localSessionGeneration(profile: string, sessionId: string): number | undefined {
+	return localWriterLease(profile, `session:${sessionId}`)?.generation;
+}
+
 export function localLeaseLost(profile: string, key: string): boolean {
 	const lease = localWriterLease(profile, key);
 	return lease !== undefined && bindingLost(lease);

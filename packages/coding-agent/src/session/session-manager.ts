@@ -1237,6 +1237,7 @@ export interface SessionClaimHandle {
  */
 interface OwnedSessionClaim {
 	readonly sessionId: string;
+	generation?: number;
 	release: (() => void) | undefined;
 	refs: number;
 }
@@ -1844,6 +1845,7 @@ export class SessionManager {
 					draftCwd: this.#cwd,
 					draftDirectories: this.#additionalDirectories,
 				}) ?? undefined,
+			generation: this.#storage.sessionGeneration?.(sessionId),
 			refs: 1,
 		};
 	}
@@ -2305,6 +2307,15 @@ export class SessionManager {
 		this.#refreshRelocationSourceIdentity(target);
 	}
 
+	#claimRebound(): boolean {
+		const claim = this.#sessionClaim;
+		if (claim?.generation === undefined) return false;
+		const generation = this.#storage.sessionGeneration?.(claim.sessionId);
+		if (generation === claim.generation) return false;
+		claim.generation = generation;
+		return true;
+	}
+
 	#appendWriter(): SessionStorageWriter {
 		if (!this.#sessionFile) throw new Error("Cannot open a session writer before a session file exists");
 
@@ -2327,6 +2338,7 @@ export class SessionManager {
 	}
 
 	#recordFullRewrite(sessionFile: string, bytes: number, { entryCount, lastEntry }: SessionBodyStamp): void {
+		if (this.#sessionClaim) this.#sessionClaim.generation = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#landedRewrite = { sessionFile, entryCount, lastEntry };
 		this.#expectedDiskSize = bytes;
 		this.#unpublishedRefusedRewrite = false;
@@ -2992,6 +3004,7 @@ export class SessionManager {
 		let unreconciled = false;
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
+				const opening = !this.#writer?.isOpen();
 				const writer = this.#appendWriter();
 				if (!writer.appendSync || this.#storage.defersSyncPublish) {
 					this.#appendAndConfirm(writer, text);
@@ -2999,6 +3012,7 @@ export class SessionManager {
 				}
 				const generation = writer.bindingGeneration?.();
 				if (generation !== undefined && this.#continueIfUnowned()) return;
+				if (opening && this.#claimRebound()) unreconciled = true;
 				if (unreconciled) {
 					if (!this.#reconcileReopenedJournal(entries)) {
 						this.#continueAfterReplacement();
@@ -3125,6 +3139,7 @@ export class SessionManager {
 					};
 					let lineLanded = this.#landedRewriteHolds(sessionFile, entry);
 					if (!lineLanded && canPublish()) {
+						if (!this.#writer?.isOpen() && this.#claimRebound()) throw new SessionFileReplacedError(sessionFile);
 						const writer = this.#appendWriter();
 						if (canPublish()) {
 							await writer.append(line);

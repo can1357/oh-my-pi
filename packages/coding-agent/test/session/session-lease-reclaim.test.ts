@@ -652,7 +652,7 @@ describe("session leases after a daemon restart", () => {
 		release?.();
 	}, 30_000);
 
-	it.each(["revised", "after!"])(
+	it.each(["revised", "after!", "edited"])(
 		"recovers the first manager after a second manager rewrites the journal to %s",
 		async revision => {
 			await using daemon = await IsolatedDaemon.running();
@@ -661,6 +661,7 @@ describe("session leases after a daemon restart", () => {
 			const first = SessionManager.create(dir.path(), dir.path(), storage);
 			try {
 				const { file, entryId } = await openJournal(first);
+				if (revision === "edited") await first.rewriteEntries();
 				const second = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
 					suppressBreadcrumb: true,
 				});
