@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import { parseGitBool } from "../../utils/git-config";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -318,10 +319,12 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		else byPath.set(rel, [record]);
 	}
 
-	const [statusText, staged] = await Promise.all([
+	const [statusText, staged, symlinksValue] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
+		repo.configGet("core.symlinks", source.signal),
 	]);
+	const worktree = { root, symlinks: parseGitBool(symlinksValue) ?? true };
 	const dirty = parseDirtyPathsWithStatus(statusText);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
@@ -335,7 +338,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const load = (entry: { path: string }) =>
 		loadFile(
 			repo,
-			root,
+			worktree,
 			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
 			byPath.get(entry.path) ?? [],
@@ -475,19 +478,19 @@ async function headMovedSince(
 
 /**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
- * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
- * for content compared in its git form.
+ * when HEAD lacks the path); `worktree.symlinks` is git's `core.symlinks`. `"skip"` for submodules
+ * and other directories; a {@link PendingFile} for content compared in its git form.
  */
 async function loadFile(
 	repo: VcsGitRepo,
-	root: string,
+	worktree: { root: string; symlinks: boolean },
 	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
-	const absolute = path.join(root, file);
+	const absolute = path.join(worktree.root, file);
 	if (head.mode === "160000") {
 		const stat = await fs.lstat(absolute).catch(error => {
 			if (!isEnoent(error)) throw error;
@@ -514,14 +517,19 @@ async function loadFile(
 	}
 	let workBytes: Uint8Array | null = null;
 	let mode: string | null = null;
+	let isLink = false;
 	try {
 		const stat = await fs.lstat(absolute);
 		if (stat.isSymbolicLink()) {
+			isLink = true;
 			mode = SYMLINK_MODE;
 			workBytes = await fs.readlink(absolute, { encoding: "buffer" });
 		} else if (!stat.isFile()) return "skip";
 		else {
-			mode = stat.mode & 0o111 ? "100755" : "100644";
+			// Without `core.symlinks` git checks a link out as a plain file holding its target, and
+			// `git add` keeps the indexed link mode for it; the draft builds on HEAD, so it keeps HEAD's.
+			if (!worktree.symlinks && head.mode === SYMLINK_MODE) mode = SYMLINK_MODE;
+			else mode = stat.mode & 0o111 ? "100755" : "100644";
 			workBytes = await fs.readFile(absolute);
 		}
 	} catch (error) {
@@ -556,10 +564,10 @@ async function loadFile(
 		return { ...base, head: null, work: null, whole: { reason, before, after } };
 	};
 	// Symlinks commit as their link target, whole; this also covers a file replaced by a link and back.
-	// The link target stays literal; a regular file that replaced a link is stored in its git form.
+	// A link's target stays literal; a regular file, even one standing in for a link, is stored in its git form.
 	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) {
 		const stored =
-			mode === SYMLINK_MODE || workBytes === null
+			isLink || workBytes === null
 				? workBytes
 				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
 		return whole("symlink", stored);

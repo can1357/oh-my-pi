@@ -19,6 +19,7 @@
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
+- With `core.symlinks=false` (git's default on Windows), eval `commit` keeps a symlink that is checked out as a plain file a symlink when its target text is edited, as `git add` does, instead of committing it as a regular file ([#22923](https://github.com/can1357/oh-my-pi/issues/22923))
 
 ## [19.6.1] - 2026-12-14
 
