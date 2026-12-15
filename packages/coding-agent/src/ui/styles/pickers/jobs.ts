@@ -1,15 +1,15 @@
 /**
- * The jobs sheet in the terminal (`term.role = "omp.jobs.sheet"`): a heading
- * with the running count, the job tree (`>` marks the selected job), then
- * the selected job's caption or command, its facts on one line, its widget
- * and the tail of the output it shows.
+ * The jobs sheet in the terminal (`term.role = "omp.jobs.sheet"`): a box
+ * titled with the running count around the job tree (`>` marks the selected
+ * job), then the selected job's caption or command, its facts on one line,
+ * its widget and the tail of the output it shows.
  */
-import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { jobTreeGuide, type JobTreePlace } from "../../../modes/view-model/overlays/job-tree";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { jobWidgetRows } from "../tools/jobs/widget";
-import { termOf } from "../panels/common";
+import { boxRows, termOf } from "../panels/common";
 
 /** A job or subagent heading in the job tree. */
 export type JobsTermRow = {
@@ -35,6 +35,8 @@ export interface JobsTermDetail {
 /** The sheet's term facts. */
 export type JobsSheetTerm = {
 	readonly role: "omp.jobs.sheet";
+	/** Terminal rows sit at the bottom of the screen, as other terminal sheets do (Tern centers its sheet). */
+	readonly anchor: "bottom";
 	readonly running: number;
 	readonly rows: readonly JobsTermRow[];
 	/** Index of the selected job, not counting headings (-1: none). */
@@ -52,14 +54,16 @@ const DETAIL_INDENT = "   ";
 const WIDGET_MAX_WIDTH = 80;
 
 defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
+	if (cx.width < 6) return EMPTY_BLOCK;
 	const term = termOf<JobsSheetTerm>(node);
-	const width = cx.width;
+	const width = cx.width - 4;
 	const theme = cx.theme;
-	const rows = [truncate(` Background jobs · ${term.running ?? 0} running`, width)];
+	const title = `Background jobs · ${term.running ?? 0} running`;
+	const rows: string[] = [];
 	const entries = term.rows ?? [];
 	if (entries.length === 0) {
-		rows.push(truncate(" No background jobs", width));
-		return { rows };
+		rows.push("No background jobs");
+		return { rows: boxRows(theme, title, rows, cx.width) };
 	}
 	let jobIndex = 0;
 	for (const entry of entries) {
@@ -72,7 +76,7 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 		rows.push(truncate(`${marker}${guide}${entry.status}  ${entry.type} ${entry.age}  ${entry.label}`, width));
 	}
 	const detail = term.detail;
-	if (!detail) return { rows };
+	if (!detail) return { rows: boxRows(theme, title, rows, cx.width) };
 	const inner = Math.max(1, width - DETAIL_INDENT.length);
 	const indent = (line: string): string => truncate(`${DETAIL_INDENT}${line}`, width);
 	if (detail.caption) for (const line of wrap(detail.caption, inner)) rows.push(indent(theme.fg("muted", line)));
@@ -87,5 +91,5 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 			rows.push(indent(line));
 	const output = (detail.output ?? "").replace(/\n+$/, "");
 	if (output) for (const line of output.split("\n").slice(-OUTPUT_TAIL_LINES)) rows.push(indent(replaceTabs(line)));
-	return { rows };
+	return { rows: boxRows(theme, title, rows, cx.width) };
 });
