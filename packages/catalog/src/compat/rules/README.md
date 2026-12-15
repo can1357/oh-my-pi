@@ -83,6 +83,7 @@ revision skip-bare "o1" "o3" "o4"
 ```
 
 - `prefix=` adds a lowercased extraction prefix. Without `anywhere=#true`, it must begin the bare name. With it, the first occurrence may appear anywhere in the bare name.
+- `collapsed=#true` reads two lone digits as major and minor, for hosts that drop the dot: `claude-opus-45` produces `4.5.0` and `gpt-52-codex` produces `5.2.0`. The digits must not be followed by another digit, a letter, or `.`, so `gpt-oss-20b` keeps no revision. Rules therefore match these ids by their real revision, with no separate two-digit ranges.
 - Prefixes are tried in declaration order; the first matching prefix is used.
 - `skip-bare` takes one or more bare names that intentionally carry no revision and overrides extraction.
 - After removing or locating the prefix, extraction starts at the first ASCII digit. It reads at most three unsigned 8-bit numeric components separated by `.` or by `-` followed by a digit. Missing components become zero. Thus `claude-opus-4-6` produces `4.6.0`.
