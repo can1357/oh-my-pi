@@ -3519,6 +3519,61 @@ async function driveSessionToResult(
 	};
 }
 
+interface ResultDirectory {
+	readonly dir: string;
+	readonly parent?: ArtifactManagerApi;
+}
+
+// A later turn can still name the original directory after the parent has moved.
+// Only a directory shared at launch follows the parent; nested and custom outputs stay put.
+const sessionResultDirectories = new WeakMap<AgentSession, ResultDirectory>();
+
+function bindResultDirectory(
+	dir: string | undefined,
+	parent: ArtifactManagerApi | undefined,
+): ResultDirectory | undefined {
+	return dir ? { dir, parent: parent?.sessionDir === dir ? parent : undefined } : undefined;
+}
+
+function turnResultDirectory(session: AgentSession, dir: string | undefined): ResultDirectory | undefined {
+	if (!dir) return undefined;
+	const bound = sessionResultDirectories.get(session);
+	return bound?.dir === dir ? bound : bindResultDirectory(dir, session.sessionManager.getArtifactManager?.());
+}
+
+/** Once the markdown changes, agent://<id>/<field> must never serve a superseded sidecar. */
+async function updateResultSidecar(
+	id: string,
+	sidecarPath: string,
+	structured: StructuredSubagentOutput | undefined,
+): Promise<void> {
+	if (structured && Object.hasOwn(structured, "data")) {
+		try {
+			const serialized = JSON.stringify(structured.data, null, 2);
+			if (serialized !== undefined) {
+				await writeArtifact(sidecarPath, `${serialized}\n`);
+				return;
+			}
+		} catch (error) {
+			logger.warn("Failed to persist subagent structured output sidecar", {
+				agentId: id,
+				path: sidecarPath,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+	// Missing, unserializable, or unwritable data all invalidate the previous turn's sidecar.
+	try {
+		await fs.rm(sidecarPath, { force: true });
+	} catch (error) {
+		logger.warn("Failed to drop stale subagent structured output sidecar", {
+			agentId: id,
+			path: sidecarPath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	/**
@@ -3555,7 +3610,7 @@ interface FinalizeRunArgs {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
 	signal?: AbortSignal;
-	artifactsDir?: string;
+	resultDirectory?: ResultDirectory;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	parentToolCallId?: string;
@@ -3654,66 +3709,39 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
 	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
-	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
-		const candidatePath = path.join(args.artifactsDir, `${id}.md`);
-		try {
-			await writeArtifact(candidatePath, rawOutput);
+	if (args.resultDirectory && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
+		const { parent } = args.resultDirectory;
+		// A continuation may start during either write. Publish the pair again in
+		// that case, and report only the path in the root that stayed current.
+		for (;;) {
+			const dir = parent ? parent.sessionDir : args.resultDirectory.dir;
+			if (!dir) break;
+			const candidatePath = path.join(dir, `${id}.md`);
+			try {
+				// A late copy of the old sidecar must not undo its removal.
+				if (parent?.waitForReady) {
+					await parent.waitForReady();
+					if (dir !== parent.sessionDir) continue;
+				}
+				await writeArtifact(candidatePath, rawOutput);
+			} catch (error) {
+				if (parent && dir !== parent.sessionDir) continue;
+				logger.warn("Failed to persist subagent output artifact", {
+					agentId: id,
+					path: candidatePath,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				break;
+			}
+			if (parent && dir !== parent.sessionDir) continue;
+			await updateResultSidecar(id, path.join(dir, `${id}.json`), finalized.structuredOutput);
+			if (parent && dir !== parent.sessionDir) continue;
 			outputPath = candidatePath;
 			outputMeta = {
 				lineCount: rawOutput.split("\n").length,
 				charCount: rawOutput.length,
 			};
-		} catch (error) {
-			logger.warn("Failed to persist subagent output artifact", {
-				agentId: id,
-				path: candidatePath,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-		const structured = finalized.structuredOutput;
-		const sidecarPath = path.join(args.artifactsDir, `${id}.json`);
-		if (outputPath && structured && Object.hasOwn(structured, "data")) {
-			try {
-				const serialized = JSON.stringify(structured.data, null, 2);
-				// `structured.data === undefined` (an own "data" key holding
-				// `undefined`) makes JSON.stringify return `undefined` too —
-				// neither a write nor a removal, which would leave a stale
-				// sidecar from an earlier turn answering agent://<id>/<field>
-				// with superseded data (PR #10625 review).
-				if (serialized !== undefined) await writeArtifact(sidecarPath, `${serialized}\n`);
-				else await fs.rm(sidecarPath, { force: true });
-			} catch (error) {
-				logger.warn("Failed to persist subagent structured output sidecar", {
-					agentId: id,
-					path: sidecarPath,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				// A stale sidecar from an earlier turn must not outlive this
-				// turn's <id>.md just because the replacement write failed —
-				// agent://<id>/<field> would keep answering with superseded data.
-				try {
-					await fs.rm(sidecarPath, { force: true });
-				} catch (rmError) {
-					logger.warn("Failed to drop stale subagent structured output sidecar", {
-						agentId: id,
-						path: sidecarPath,
-						error: rmError instanceof Error ? rmError.message : String(rmError),
-					});
-				}
-			}
-		} else if (outputPath) {
-			// This turn republished <id>.md; a stale sidecar from an earlier
-			// turn would keep answering agent://<id>/<field> with the
-			// superseded payload, so it must not outlive its <id>.md.
-			try {
-				await fs.rm(sidecarPath, { force: true });
-			} catch (error) {
-				logger.warn("Failed to drop stale subagent structured output sidecar", {
-					agentId: id,
-					path: sidecarPath,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
+			break;
 		}
 	}
 
@@ -4168,6 +4196,15 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
  * without replying" verdict until the relay has been delivered.
  */
 export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWakeTurnMonitorOptions): void {
+	observeWakeTurns(session, options, turnResultDirectory(session, options.artifactsDir));
+}
+
+function observeWakeTurns(
+	session: AgentSession,
+	options: IrcWakeTurnMonitorOptions,
+	resultDirectory: ResultDirectory | undefined,
+): void {
+	if (resultDirectory) sessionResultDirectories.set(session, resultDirectory);
 	const { id, agent } = options;
 	const index = options.index ?? 0;
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
@@ -4382,7 +4419,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					outputSchema: options.outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
-					artifactsDir: options.artifactsDir,
+					resultDirectory,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
 					parentToolCallId: options.parentToolCallId,
@@ -4757,6 +4794,7 @@ async function driveFollowUpTurn(
 	startTime: number,
 ): Promise<SingleResult> {
 	const { id, agent, message, signal } = options;
+	const resultDirectory = turnResultDirectory(live, options.artifactsDir);
 	const index = options.index ?? 0;
 	let session = live;
 	// Acquire turn ownership before mutating the shared yield contract: installing
@@ -4907,7 +4945,7 @@ async function driveFollowUpTurn(
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
 			signal,
-			artifactsDir: options.artifactsDir,
+			resultDirectory,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -5140,6 +5178,7 @@ interface WarmReviveCapture {
 	/** Todos are parent-owned and stripped from subagents, except under prewalk (its todo gate needs them). */
 	keepTodo: boolean;
 	wake: IrcWakeTurnMonitorOptions;
+	resultDirectory: ResultDirectory | undefined;
 	/** Exact agent name the live `task.agentAccountPools` entry is looked up by on revive. */
 	agentName: string;
 	/**
@@ -5375,7 +5414,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			capture.spec.prompt.reviving = false;
 		}
 		AgentRegistry.global().syncSessionStatus(id, revived);
-		attachIrcWakeTurnMonitor(revived, capture.wake);
+		observeWakeTurns(revived, capture.wake, capture.resultDirectory);
 		return revived;
 	};
 }
@@ -5505,6 +5544,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined;
 	const driver = { publishing: true };
+	const resultDirectory = bindResultDirectory(options.artifactsDir, options.parentArtifactManager);
 	if (options.artifactsDir) {
 		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
 	}
@@ -5663,7 +5703,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,
-		artifactsDir: options.artifactsDir,
 	};
 
 	/**
@@ -6262,6 +6301,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentArtifactManager: options.parentArtifactManager,
 					keepTodo: prewalk !== undefined,
 					wake: wakeOptions,
+					resultDirectory,
 					agentName: agent.name,
 					pendingCacheCandidate: undefined,
 				};
@@ -6518,7 +6558,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (session) {
 				monitor.captureSalvage(session);
 				if (options.keepAlive !== false) {
-					attachIrcWakeTurnMonitor(session, wakeOptions);
+					observeWakeTurns(session, wakeOptions, resultDirectory);
 				}
 				await finalizeSubagentLifecycle({
 					id,
@@ -6624,7 +6664,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
 			signal,
-			artifactsDir: options.artifactsDir,
+			resultDirectory,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,

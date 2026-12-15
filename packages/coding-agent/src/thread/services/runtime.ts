@@ -103,6 +103,7 @@ function serveEventBus(peer: WorkerPeer, subscriptions: PeerCleanups): RpcServe<
 const serveArtifactManager: RpcServe<ArtifactManager, ArtifactManagerProtocol> = {
 	dir: manager => manager.dir,
 	sessionDir: manager => manager.sessionDir,
+	waitForReady: manager => manager.waitForReady(),
 	allocatePath: manager => manager.allocatePath(),
 	exists: (manager, id) => manager.exists(id),
 	getPath: (manager, id) => manager.getPath(id),

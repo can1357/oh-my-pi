@@ -19,6 +19,7 @@ import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
@@ -36,7 +37,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
+import { executorOptions, fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const AGENT_ID = "accepted-result";
 const ACCEPTED = '{"report":"accepted verdict"}';
@@ -266,6 +267,80 @@ describe("runSubprocess result acceptance", () => {
 
 	const runOnce = (signal?: AbortSignal) =>
 		runSubprocess({ cwd: "/tmp", agent: taskAgent, task: "do the work", index: 0, id: AGENT_ID, signal });
+
+	it("publishes both result files when a parent continuation starts during the sidecar write", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+		const data = { report: "new verdict" };
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitTerminalYield(data);
+			return true;
+		});
+		// The old root is still current when publication starts. The copy misses
+		// both files, and the parent switches before the last write returns.
+		const persist = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await persist(file, content);
+			if (file === path.join(artifactsDir, `${AGENT_ID}.json`)) {
+				parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			}
+			return bytes;
+		});
+
+		const result = await runSubprocess(
+			executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
+		);
+
+		expect(result.outputPath).toBe(path.join(next, `${AGENT_ID}.md`));
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).json()).toEqual(data);
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
+	});
+
+	it("replaces a kept-alive child's markdown and sidecar on a wake after a parent continuation", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		harness.session.sessionManager.getArtifactManager = () => parent;
+		const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA });
+		await writeAccepted(artifactsDir);
+		await writeAccepted(next);
+		parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+
+		const finish = observer([ircRecord("Parent", "review again")]);
+		harness.emitTerminalYield({ report: "revised verdict" });
+		await finish?.();
+
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).json()).toEqual({ report: "revised verdict" });
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual({ report: "revised verdict" });
+		await expectAcceptedKept(artifactsDir);
+	});
+
+	it("clears the copied sidecar when a message follow-up publishes after a parent continuation", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		harness.session.sessionManager.getArtifactManager = () => parent;
+		idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
+		await writeAccepted(next);
+		parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitAssistantText("revised verdict");
+			return true;
+		});
+
+		const result = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: taskAgent, message: "revise", artifactsDir });
+
+		expect(result.outputPath).toBe(path.join(next, `${AGENT_ID}.md`));
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.md`)).text()).toBe("revised verdict");
+		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).exists()).toBe(false);
+		await expectAcceptedKept(artifactsDir);
+	});
 
 	it("terminalizes the ref and stamps the run lifecycle when the yield is accepted", async () => {
 		const harness = createHarness();

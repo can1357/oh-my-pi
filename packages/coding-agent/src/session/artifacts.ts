@@ -73,8 +73,9 @@ export interface ArtifactManagerApi {
 	 * `getArtifactsDir()` and `resolveLocalRoot` key off; null without a session file.
 	 */
 	readonly sessionDir: string | null;
+	waitForReady?(): Promise<void>;
 	/** Claim the next spill id and its file without writing content. */
-	allocatePath(): Promise<{ id: string; path: string }>;
+	allocatePath(): Promise<{ id: string; path: string; finishSpill?(): Promise<string> }>;
 	/** Save `content` as a new spill; returns its id. */
 	save(content: string): Promise<string>;
 	exists(id: string): Promise<boolean>;
@@ -134,6 +135,14 @@ export class ArtifactManager implements ArtifactManagerApi {
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
 		this.#initPromise = null;
+	}
+
+	async waitForReady(): Promise<void> {
+		let ready: Promise<void> | undefined;
+		do {
+			ready = this.#ready;
+			await ready;
+		} while (ready !== this.#ready);
 	}
 
 	async #initialize(dir: string): Promise<void> {

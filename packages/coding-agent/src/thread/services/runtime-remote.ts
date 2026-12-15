@@ -49,6 +49,7 @@ export type EventBusProtocol = {
 export type ArtifactManagerProtocol = {
 	dir: RpcMethod<[], string>;
 	sessionDir: RpcMethod<[], string | null>;
+	waitForReady: RpcMethod<[], void>;
 	allocatePath: RpcMethod<[], SpillAllocation>;
 	exists: RpcMethod<[id: string], boolean>;
 	getPath: RpcMethod<[id: string], string | null>;
@@ -228,7 +229,7 @@ export class RemoteEventBus extends EventBus {
 
 /** Worker-side {@link ArtifactManagerApi}: ids and paths come from main; content is written here. */
 export class RemoteArtifactManager
-	extends remoteClass<ArtifactManagerProtocol>()({ exists: "call", getPath: "call" })
+	extends remoteClass<ArtifactManagerProtocol>()({ waitForReady: "call", exists: "call", getPath: "call" })
 	implements ArtifactManagerApi
 {
 	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
