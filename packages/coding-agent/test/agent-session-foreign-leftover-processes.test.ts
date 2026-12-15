@@ -82,7 +82,9 @@ await Bun.sleep(300_000);
 		/** Resume interactively with the same session id and no registered services. */
 		const disposeSession = async () => {
 			const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
-			const listing = vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+			const listing = vi
+				.spyOn(services, "listRegisteredServices")
+				.mockResolvedValue({ pids: [], services: new Set() });
 			try {
 				await h
 					.create({

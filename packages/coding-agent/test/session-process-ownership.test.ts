@@ -14,10 +14,10 @@ it("keeps its own jobs and adopts orphaned ones, but skips live owners and inval
 	const other = proc(14, 1000, `s2@${process.pid}`);
 	const legacy = proc(15, 1000, "s1");
 	const malformed = proc(16, 1000, "s1@abc");
+	// A service's processes: the owner is the pid before the service id.
+	const ownService = proc(17, 1000, `s1@${process.pid}/h:svc`);
+	const foreignService = proc(18, 1000, "s1@4242/h:svc");
 	const owners = [proc(4242, 500), proc(6161, 2000)];
-	expect(ownedTagged("s1", [own, foreign, orphan, reused, other, legacy, malformed], () => owners)).toEqual([
-		own,
-		orphan,
-		reused,
-	]);
+	const tagged = [own, foreign, orphan, reused, other, legacy, malformed, ownService, foreignService];
+	expect(ownedTagged("s1", tagged, () => owners)).toEqual([own, orphan, reused, ownService]);
 });

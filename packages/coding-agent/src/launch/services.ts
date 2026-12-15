@@ -20,6 +20,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "../daemon/protocol";
+import { BASH_SESSION_ENV, type LeftoverExclusions, serviceSessionTag } from "../exec/session-processes";
 import { shellProcessCommand } from "../exec/shell-process";
 import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
@@ -93,13 +94,22 @@ async function sessionScope(session: ToolSession): Promise<UnitScope> {
 	return projectScope(await canonicalProjectDir(session.cwd));
 }
 
-/** Directory of the daemon-side files omp keeps for one named service in one project. */
-function serviceFilesDir(scope: UnitScope, name: string): string {
-	const scopeHash = Bun.hash
+/** Hash naming `scope` in daemon-side paths and service ids. */
+function scopeHash(scope: UnitScope): string {
+	return Bun.hash
 		.wyhash(scope.kind === "project" ? scope.dir : scope.kind)
 		.toString(16)
 		.padStart(16, "0");
-	return path.join(daemonDir(), "services", scopeHash, name);
+}
+
+/** Id of the service `name` in `scope` among every registered service, as its processes' tag names it. */
+function serviceId(scope: UnitScope, name: string): string {
+	return `${scopeHash(scope)}:${name}`;
+}
+
+/** Directory of the daemon-side files omp keeps for one named service in one project. */
+function serviceFilesDir(scope: UnitScope, name: string): string {
+	return path.join(daemonDir(), "services", scopeHash(scope), name);
 }
 
 /** Write the script `name`'s shell sources at each start, where a daemon-side relaunch finds it again. */
@@ -286,11 +296,17 @@ async function serviceRef(
 	return { kind: SERVICE_KIND, scope: await sessionScope(session), key: name };
 }
 
-/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. */
-export async function listRegisteredServicePids(signal: AbortSignal): Promise<number[]> {
+/**
+ * Exclusions for leftover cleanup, across projects: the running services' pids and ids. Does not
+ * subscribe or change a session's owned units.
+ */
+export async function listRegisteredServices(signal: AbortSignal): Promise<LeftoverExclusions> {
 	const client = await untilAborted(signal, daemonClient);
 	const { units } = await client.request({ op: "list", kind: SERVICE_KIND }, signal);
-	return units.flatMap(unit => unit.pids);
+	return {
+		pids: units.flatMap(unit => unit.pids),
+		services: new Set(units.filter(unit => unit.pids.length > 0).map(unit => serviceId(unit.scope, unit.key))),
+	};
 }
 
 export async function listServices(session: ToolSession, signal?: AbortSignal): Promise<UnitSnapshot[]> {
@@ -440,13 +456,20 @@ export async function startService(
 	// its script makes. A URL directory is entered by that shell; the process starts on the host.
 	const urlCwd = params.cwd !== undefined && isUrlPath(params.cwd) ? params.cwd : undefined;
 	const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
+	// The starting call's session tag names the service too: its processes stay the service's
+	// for the leftover scan after they leave its tree (session-processes.ts).
+	const tag = params.env?.[BASH_SESSION_ENV];
 	const proc: ProcSpec = {
 		...shellProcessCommand({
 			command: `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`,
 			source,
 			cwd: urlCwd,
 		}),
-		env: { ...shell.env, ...params.env },
+		env: {
+			...shell.env,
+			...params.env,
+			...(tag ? { [BASH_SESSION_ENV]: serviceSessionTag(tag, serviceId(scope, params.name)) } : {}),
+		},
 		cwd: serviceDirectory(urlCwd === undefined ? params.cwd : undefined, session.cwd),
 		pty: params.pty ?? true,
 		ready: ready
