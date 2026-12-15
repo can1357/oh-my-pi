@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import {
 	FileSessionStorage,
 	SessionFileReplacedError,
@@ -154,6 +155,35 @@ it("refuses a synchronous publish whose guard is lost during the EPERM fallback"
 			},
 		}),
 	).toThrow(SessionFileReplacedError);
-	expect(fs.readFileSync(file, "utf8")).toBe("original\n");
-	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
+	expect(fs.existsSync(file)).toBe(false);
+	const names = fs.readdirSync(dir.path());
+	expect(names).toHaveLength(1);
+	expect(names[0]?.endsWith(".bak")).toBe(true);
+	expect(fs.readFileSync(path.join(dir.path(), names[0] as string), "utf8")).toBe("original\n");
+}, 15_000);
+
+it("keeps a peer journal recreated after move-aside when the fallback replace fails", async () => {
+	using dir = TempDir.createSync("omp-eperm-rollback-");
+	const file = dir.join("session.jsonl");
+	const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+	class RollbackStorage extends FileSessionStorage {
+		armed = false;
+		tempAttempts = 0;
+
+		override renameSync(from: string, to: string): void {
+			if (this.armed && from.endsWith(".tmp") && to === file) {
+				this.tempAttempts++;
+				if (this.tempAttempts === 1) throw eperm;
+				fs.writeFileSync(file, "peer\n");
+				throw new Error("replace failed");
+			}
+			super.renameSync(from, to);
+		}
+	}
+	const storage = new RollbackStorage();
+	storage.writeTextSync(file, "original\n");
+	storage.armed = true;
+	await expect(storage.writeTextAtomic(file, "replacement\n")).rejects.toThrow("replace failed");
+	expect(fs.readFileSync(file, "utf8")).toBe("peer\n");
+	expect(fs.readdirSync(dir.path()).some(name => name.endsWith(".bak"))).toBe(true);
 }, 15_000);

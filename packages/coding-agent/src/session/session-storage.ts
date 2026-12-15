@@ -1103,11 +1103,27 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Restore a moved-aside backup only when no peer recreated the target in
-	 * the meantime. The restore links instead of renaming so a peer journal
-	 * created after the move-aside keeps its path; the backup stays beside it.
+	 * Restore a moved-aside backup only under a still-valid ownership guard
+	 * and only when no peer recreated the target in the meantime. The restore
+	 * links instead of renaming so a peer journal created after the move-aside
+	 * keeps its path; the backup stays beside it on any refusal.
 	 */
-	#restoreEpermBackupSync(backupPath: string, targetPath: string): void {
+	#restoreEpermBackupSync(backupPath: string, targetPath: string, commitGuard?: () => boolean): void {
+		if (commitGuard) {
+			let allowed = false;
+			try {
+				allowed = commitGuard();
+			} catch {
+				allowed = false;
+			}
+			if (!allowed) {
+				logger.warn("Kept EPERM backup after ownership guard refusal on restore", {
+					sessionFile: targetPath,
+					backupPath,
+				});
+				return;
+			}
+		}
 		try {
 			fs.linkSync(backupPath, targetPath);
 		} catch (err) {
@@ -1161,32 +1177,25 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			publish = !(commitGuard && !commitGuard());
 		} catch (err) {
-			this.#restoreEpermBackupSync(backupPath, targetPath);
+			this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
 			throw toError(err);
 		}
 		if (!publish) {
-			// A concurrent synchronous rewrite published a fresh body between the
-			// move-aside and this point. Restore the moved-aside file so we do
-			// not overwrite it with our staged (stale) body, and drop the temp
-			// so `writeTextAtomic`'s "discard on abandon" contract holds.
-			this.#restoreEpermBackupSync(backupPath, targetPath);
+			// The guard refused, so ownership may have moved: retain the
+			// moved-aside backup beside the target instead of restoring it
+			// over a possible peer journal, and drop the temp so
+			// `writeTextAtomic`'s "discard on abandon" contract holds.
+			logger.warn("Kept EPERM backup after commitGuard rejection", {
+				sessionFile: targetPath,
+				backupPath,
+			});
 			this.#discardTemp(tempPath, targetPath);
 			return;
 		}
 		try {
 			this.renameSync(tempPath, targetPath);
 		} catch (replaceError) {
-			try {
-				this.renameSync(backupPath, targetPath);
-			} catch (rollbackErr) {
-				const rollbackError = toError(rollbackErr);
-				throw new Error(
-					`Failed to replace session file after EPERM (original: ${toError(renameError).message}; retry: ${
-						toError(replaceError).message
-					}; rollback: ${rollbackError.message})`,
-					{ cause: toError(renameError) },
-				);
-			}
+			this.#restoreEpermBackupSync(backupPath, targetPath, commitGuard);
 			throw toError(replaceError);
 		}
 		try {
