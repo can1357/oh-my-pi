@@ -3366,6 +3366,14 @@ export class Composer {
 					maxLines={this.#autocompleteMaxVisible()}
 					term={popupTerm}
 					onPick={index => this.#accept(open, "complete", index)}
+					onRun={index => {
+						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
+						// before an edit run nothing (Enter would send the draft as typed).
+						if (open.revision !== this.#revision) return;
+						const chosen: Completion = { ...open, selected: index, chosen: true };
+						this.#completion.set(chosen);
+						this.#accept(chosen, "enter", index);
+					}}
 				/>
 			);
 		};
