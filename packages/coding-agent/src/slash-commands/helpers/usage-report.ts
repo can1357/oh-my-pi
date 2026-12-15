@@ -1,5 +1,5 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { sanitizeText, withTimeout } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import {
@@ -35,10 +35,21 @@ export async function requestUsageReports(session: {
 	return session.fetchUsageReports();
 }
 
-/** Display lines for the manually disabled OAuth logins; empty when the credential store is unavailable. */
+/** How long usage views wait for the manually disabled logins; the list is optional, so a slow broker skips it. */
+export const MANUAL_USAGE_DISABLES_TIMEOUT_MS = 1_500;
+
+/**
+ * Display lines for the manually disabled OAuth logins; empty when the credential store is
+ * unavailable or does not answer within {@link MANUAL_USAGE_DISABLES_TIMEOUT_MS}.
+ */
 export async function listManualUsageDisables(authStorage: AuthStorage | undefined): Promise<string[]> {
+	if (!authStorage) return [];
 	try {
-		const rows = (await authStorage?.credentials.listDisabled()) ?? [];
+		const rows = await withTimeout(
+			authStorage.credentials.listDisabled(),
+			MANUAL_USAGE_DISABLES_TIMEOUT_MS,
+			"Disabled-account lookup timed out",
+		);
 		return rows.filter(isManuallyDisabledOAuthAccount).map(formatManuallyDisabledOAuthAccount);
 	} catch {
 		// Usage can still display reports if the credential store is temporarily unavailable.
