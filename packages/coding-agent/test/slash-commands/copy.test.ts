@@ -18,12 +18,14 @@ const call = (name: string, args: Record<string, unknown>) =>
 function harness(messages: AgentMessage[], viewMessages = messages) {
 	const copied = spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 	const opened = spyOn(opener, "openPath").mockImplementation(() => {});
+	const showCodeBlockSelector = vi.fn();
 	const h = tuiSlash({
 		session: { messages },
 		viewSession: { messages: viewMessages },
 		showCopySelector: vi.fn(),
+		showCodeBlockSelector,
 	});
-	return { ...h, copied, opened };
+	return { ...h, copied, opened, showCodeBlockSelector };
 }
 
 afterEach(() => {
@@ -86,6 +88,41 @@ describe("/copy slash command", () => {
 		const h = harness([text("answer")]);
 		expect(await h.run("/copy")).toBe(true);
 		expect(h.showCopySelector).toHaveBeenCalledTimes(1);
+		expect(h.copied).not.toHaveBeenCalled();
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
+	});
+
+	it("strips trailing spaces per line when copying code blocks", async () => {
+		const h = harness([text("```ts\nconst a = 1;   \n  const b = 2;\t\n```")]);
+
+		expect(await h.run("/copy code")).toBe(true);
+
+		expect(h.copied).toHaveBeenCalledWith("const a = 1;\n  const b = 2;");
+	});
+
+	it("copies a specific 1-based code block from the latest reply with /copy code <n>", async () => {
+		const h = harness([
+			text("old\n```ts\nconst old = 1;\n```"),
+			text("first\n```sh\necho first   \n```\nsecond\n````md\n```ts\nconst nested = 2;  \n```\n````"),
+		]);
+
+		expect(await h.run("/copy code 1")).toBe(true);
+		expect(h.copied).toHaveBeenLastCalledWith("echo first");
+		expect(h.showStatus).toHaveBeenLastCalledWith("Copied sh code block #1 to clipboard", expect.anything());
+
+		expect(await h.run("/copy code 2")).toBe(true);
+		expect(h.copied).toHaveBeenLastCalledWith("```ts\nconst nested = 2;\n```");
+		expect(h.showStatus).toHaveBeenLastCalledWith("Copied md code block #2 to clipboard", expect.anything());
+
+		expect(await h.run("/copy code 3")).toBe(true);
+		expect(h.showStatus).toHaveBeenLastCalledWith("Code block #3 not found (latest reply has 2 code blocks).");
+	});
+
+	it("opens the interactive code-block selector with /copy code pick", async () => {
+		const h = harness([text("```sh\necho one\n```\n```ts\nconst two = 2;\n```")]);
+
+		expect(await h.run("/copy code pick")).toBe(true);
+		expect(h.showCodeBlockSelector).toHaveBeenCalledTimes(1);
 		expect(h.copied).not.toHaveBeenCalled();
 		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});

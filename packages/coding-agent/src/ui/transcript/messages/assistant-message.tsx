@@ -47,7 +47,13 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { markCodeCopied } from "@oh-my-pi/pi-tui/term/painters/md";
+import {
+	CODE_COPY_ACT_PREFIX,
+	extractFencedCodeBlocks,
+	holdPartialTableRow,
+	speculativeStreamingSource,
+} from "@oh-my-pi/pi-tui/text/markdown/index";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -705,6 +711,24 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			}}
 			term={() => ({ thinkingDots: thinkingDots() })}
 			onAction={(act, event) => {
+				if (act.startsWith(CODE_COPY_ACT_PREFIX)) {
+					if (!model.onAction) return;
+					const payload = act.slice(CODE_COPY_ACT_PREFIX.length);
+					const hash = payload.split(":")[0]!;
+					const sources: string[] = [];
+					for (const part of parts().values()) {
+						if (part.kind === "text") sources.push(part.source);
+					}
+					for (const source of sources) {
+						const match = extractFencedCodeBlocks(source, { includeQuotes: true }).find(b => b.hash === hash);
+						if (match) {
+							model.onAction("copy-code", match.code);
+							markCodeCopied(payload);
+							return;
+						}
+					}
+					return;
+				}
 				if (act === "fleet.thread") {
 					// A mention chip in the prose: open that item.
 					if (event.value) model.fleet?.openMention(event.value);
@@ -753,6 +777,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						tone={() => read(model.tone)}
 						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
 						fleet={model.fleet}
+						codeCopy={Boolean(model.onAction)}
 					/>
 				)}
 			</For>
@@ -857,6 +882,7 @@ function ReplyPart(props: {
 	tone: () => TspTone | undefined;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
+	codeCopy: boolean;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
@@ -881,6 +907,7 @@ function ReplyPart(props: {
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}
+				codeCopy={props.codeCopy ? true : undefined}
 				tone={props.tone}
 				term={() => ({
 					source: text()?.source,
