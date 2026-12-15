@@ -126,19 +126,7 @@ class PeerClaimStorage extends FileSessionStorage {
 	override writeLinesSync(...args: Parameters<FileSessionStorage["writeLinesSync"]>) {
 		if (this.armed) {
 			this.armed = false;
-			this.child = Bun.spawn(
-				[process.execPath, "-e", PEER_CLAIM_SCRIPT, this.peerId, args[0], this.peerBody, this.readyPath],
-				{
-					stdout: "ignore",
-					stderr: "ignore",
-				},
-			);
-			const deadline = Date.now() + 10_000;
-			const stamp = new Int32Array(new SharedArrayBuffer(4));
-			while (!fs.existsSync(this.readyPath)) {
-				if (Date.now() > deadline) throw new Error("Peer claim child did not become ready");
-				Atomics.wait(stamp, 0, 0, 5);
-			}
+			this.child = launchPeer(this, args[0]);
 		}
 		return super.writeLinesSync(...args);
 	}
@@ -146,10 +134,10 @@ class PeerClaimStorage extends FileSessionStorage {
 
 class ReboundAppendStorage extends FileSessionStorage {
 	armed = false;
-	peerTookOver = false;
+	peerFile?: string;
 
 	override hasSessionClaim(...args: Parameters<FileSessionStorage["hasSessionClaim"]>) {
-		return this.peerTookOver ? false : super.hasSessionClaim(...args);
+		return this.peerFile && args[1] === this.peerFile ? false : super.hasSessionClaim(...args);
 	}
 
 	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
@@ -158,12 +146,12 @@ class ReboundAppendStorage extends FileSessionStorage {
 		const bindingGeneration = writer.bindingGeneration?.bind(writer);
 		if (appendSync && bindingGeneration) {
 			const before = bindingGeneration() ?? 0;
-			writer.bindingGeneration = () => (this.peerTookOver ? before + 1 : bindingGeneration());
+			writer.bindingGeneration = () => (this.peerFile === args[0] ? before + 1 : bindingGeneration());
 			writer.appendSync = (line: string) => {
 				const result = appendSync(line);
 				if (this.armed) {
 					this.armed = false;
-					this.peerTookOver = true;
+					this.peerFile = args[0];
 				}
 				return result;
 			};
@@ -186,24 +174,17 @@ async function replaceOpenJournal(daemon: IsolatedDaemon, storage: FileSessionSt
 
 const ORCHESTRATOR_SCRIPT = `import * as fs from "node:fs"; import { daemonClient } from "${PEER_CLIENT_MODULE}"; import { daemonEndpoint } from "${ORCHESTRATOR_PATHS_MODULE}"; import { SESSION_LEASES_KIND } from "${PEER_KIND_MODULE}"; import { FileSessionStorage } from "${PEER_STORAGE_MODULE}"; import { getSessionsDir } from "@oh-my-pi/pi-utils"; const [pidText, id, file, body, ready] = process.argv.slice(1); process.kill(Number(pidText), "SIGKILL"); const deadline = Date.now() + 10000; while (fs.existsSync(daemonEndpoint()) && Date.now() < deadline) { await Bun.sleep(10); } const peer = await daemonClient(); const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: "session:" + id, session: { id, file } }); if (granted !== true) process.exit(2); const storage = new FileSessionStorage(); storage.writeTextSync(file, body); await Bun.write(ready, "ready"); setInterval(() => {}, 1000);`;
 
-function launchPeerOrchestrator(
-	peer: { daemonPid: number; peerId: string; peerBody: string; readyPath: string },
+function launchPeer(
+	peer: { daemonPid?: number; peerId: string; peerBody: string; readyPath: string },
 	file: string,
 ): { kill(): void } {
-	const child = Bun.spawn(
-		[
-			process.execPath,
-			"-e",
-			ORCHESTRATOR_SCRIPT,
-			String(peer.daemonPid),
-			peer.peerId,
-			file,
-			peer.peerBody,
-			peer.readyPath,
-		],
-		{ stdout: "ignore", stderr: "ignore" },
-	);
-	const deadline = performance.now() + 20_000;
+	const restart = peer.daemonPid !== undefined;
+	const script = restart ? [ORCHESTRATOR_SCRIPT, String(peer.daemonPid)] : [PEER_CLAIM_SCRIPT];
+	const child = Bun.spawn([process.execPath, "-e", ...script, peer.peerId, file, peer.peerBody, peer.readyPath], {
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	const deadline = performance.now() + (restart ? 20_000 : 10_000);
 	const stamp = new Int32Array(new SharedArrayBuffer(4));
 	while (!fs.existsSync(peer.readyPath)) {
 		if (performance.now() > deadline) {
@@ -231,7 +212,7 @@ class PeerGuardStorage extends FileSessionStorage {
 			this.guardCalls++;
 			const allowed = inner();
 			if (this.guardCalls === 2 && allowed) {
-				this.child = launchPeerOrchestrator(this, args[0]);
+				this.child = launchPeer(this, args[0]);
 			}
 			return allowed;
 		};
@@ -252,7 +233,7 @@ class PeerOpenStorage extends FileSessionStorage {
 	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
 		if (this.armed) {
 			this.armed = false;
-			this.child = launchPeerOrchestrator(this, args[0]);
+			this.child = launchPeer(this, args[0]);
 		}
 		return super.openWriter(...args);
 	}
