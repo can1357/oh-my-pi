@@ -9,6 +9,9 @@
 
 ### Added
 
+- `LiveWebRtcPeer.stats()` reports per-call audio diagnostics: packet loss, concealed frames, Opus mode and bandwidth, bitrate, jitter, arrival gaps, playback depth and underruns
+- `listAudioDevices()` lists microphones and speakers; `AudioCapture.open(rate, onAudio, { deviceId })` and `new LiveWebRtcPeer(…, { outputDeviceId })` open a specific one
+- `PI_LIVE_AUDIO_DUMP=<dir>` makes `LiveWebRtcPeer` write each call's decoded and played audio there as WAV files, for diagnosing playback
 - `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
 - A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
 - Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.
