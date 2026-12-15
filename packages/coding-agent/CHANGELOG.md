@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token.
+- Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.7.0] - 2026-12-15
 
