@@ -449,7 +449,7 @@ describe("ModelRegistry", () => {
 			const rejection = { error: { code: "api_key_expired", message: "This API key has expired." } };
 			let expired = false;
 			const fetch: FetchImpl = async (input, init) => {
-				const request = new Request(input, init);
+				const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 				const current = request.headers.get("authorization") === `Bearer ${currentKey}`;
 				switch (request.url) {
 					case "https://opencode.ai/zen/go/v1/usage":
