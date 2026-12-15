@@ -2305,6 +2305,7 @@ export class SessionManager {
 
 		this.#writer = this.#storage.openWriter(this.#sessionFile, {
 			flags: "a",
+			appendExistingOnly: true,
 			managed: true,
 			onError: err => this.#noteDiskFailure(err),
 		});

@@ -874,6 +874,43 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
+	it.each(["deleted", "moved", "directory removed"] as const)(
+		"recovers a closed writer after restart with the established journal %s",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-reclaim-closed-");
+			const sessionDir = dir.join("sessions");
+			const manager = SessionManager.create(dir.path(), sessionDir);
+			try {
+				const { file, id } = await openJournal(manager);
+				await manager.rewriteEntries();
+				const moved = dir.join("moved.jsonl");
+				await daemon.restart(async () => {
+					if (kind === "moved") await fs.promises.rename(file, moved);
+					else if (kind === "deleted") await fs.promises.unlink(file);
+					else await fs.promises.rm(sessionDir, { recursive: true });
+				});
+				manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+				if (kind === "directory removed") {
+					await expect(manager.flush()).rejects.toThrow();
+					expect(fs.existsSync(sessionDir)).toBe(false);
+					return;
+				}
+				await manager.flush();
+				await manager.close();
+				expect(journal(await Bun.file(file).text())).toEqual({
+					id,
+					continuationOf: undefined,
+					turns: ["before", "after"],
+				});
+				if (kind === "moved") expect(journal(await Bun.file(moved).text()).turns).toEqual(["before"]);
+			} finally {
+				await manager.close().catch(() => undefined);
+			}
+		},
+		30_000,
+	);
+
 	it("keeps a deleted journal directory deleted after a lease loss", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-deleted-journal-");

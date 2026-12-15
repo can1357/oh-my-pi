@@ -35,8 +35,15 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
+function openExistingJournal(file: string): number {
+	try {
+		return fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+	} catch (error) {
+		if (isEnoent(error)) throw new SessionFileMissingError(file);
+		throw error;
+	}
+}
+
 const utf8Decoder = new TextDecoder("utf-8");
 
 /**
@@ -354,6 +361,7 @@ export interface SessionStorage {
 
 interface SessionWriterOptions {
 	flags?: "a" | "w";
+	appendExistingOnly?: boolean;
 	onError?: (err: Error) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
 	managed?: boolean;
@@ -434,19 +442,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#lease = lease;
 		this.#leaseGeneration = lease?.bindingGeneration() ?? 0;
 		this.#onError = options?.onError;
-		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
+		const truncate = options?.flags === "w";
+		const appendExisting = !truncate && options?.appendExistingOnly;
 		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
+		if (!appendExisting && !fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
 		const dirStat = fs.statSync(dir, { bigint: true });
 		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
-		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		const create = fs.constants.O_WRONLY | fs.constants.O_CREAT;
+		this.#fd = appendExisting
+			? openExistingJournal(fpath)
+			: fs.openSync(fpath, create | (truncate ? fs.constants.O_TRUNC : fs.constants.O_APPEND));
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, { fd: this.#fd, lease }, this);
 	}
@@ -512,7 +519,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		const nextFd = openExistingJournal(this.#fpath);
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
