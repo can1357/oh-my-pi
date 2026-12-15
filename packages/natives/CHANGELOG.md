@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed concurrent `commitCreate` calls overwriting the shared `.git/COMMIT_EDITMSG` that a `commit-msg` hook reads, so a legacy hook could validate another call's message ([#20626](https://github.com/can1357/oh-my-pi/pull/20626) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
