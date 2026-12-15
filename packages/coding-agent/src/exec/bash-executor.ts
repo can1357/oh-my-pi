@@ -860,6 +860,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
 	// color when stdout is one. bash keeps the snapshot + embedded-shell path;
 	// `cd` keeps the persistent shell so the session cwd can follow it.
+	const ptyRequest = options?.pty;
 	const usePty = willUsePty(command, settings, options);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
