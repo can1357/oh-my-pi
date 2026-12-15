@@ -14,7 +14,7 @@
 
 ### Fixed
 
-- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward.
+- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.6.1] - 2026-12-14
 
