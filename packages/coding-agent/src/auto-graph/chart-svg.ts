@@ -63,6 +63,11 @@ const WIDTH = 720;
 const PAD = 12;
 const LABEL_SIZE = 13;
 const TICK_SIZE = 11;
+const HAN = /\p{Script=Han}/u;
+const HAN_FONT = "'PingFang SC', 'Noto Sans CJK SC', sans-serif";
+
+// Width calculations also pass unit-em and bold multipliers, so scale proportionally.
+const HAN_SCALE = 15 / LABEL_SIZE;
 /** Mean advance per em of the UI sans, for character budgets; {@link measure} estimates real widths. */
 const ADVANCE = 0.55;
 /**
@@ -5679,7 +5684,7 @@ function measure(content: string, size: number): number {
 		const code = char.codePointAt(0)!;
 		em += ASCII_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
 	}
-	return em * size;
+	return em * size * (HAN.test(content) ? HAN_SCALE : 1);
 }
 
 function clip(content: string, chars: number): string {
@@ -5768,14 +5773,18 @@ interface TextRun {
 function text(x: number, y: number, content: string | readonly TextRun[], style: TextStyle): string {
 	const runs: readonly TextRun[] = typeof content === "string" ? [{ content }] : content;
 	if (!runs.some(run => run.content)) return "";
-	const size = style.size ?? LABEL_SIZE;
+	const han = runs.some(run => HAN.test(run.content));
+	const baseSize = style.size ?? LABEL_SIZE;
+	const size = han ? baseSize * HAN_SCALE : baseSize;
+	const weight = style.weight ?? (han ? 500 : undefined);
 	const attrs = [
 		`x="${num(x)}"`,
 		`y="${num(y + size * 0.35)}"`,
 		`fill="${token(style.fill)}"`,
-		size === LABEL_SIZE ? "" : `font-size="${size}"`,
+		size === LABEL_SIZE ? "" : `font-size="${num(size)}"`,
 		style.anchor && style.anchor !== "start" ? `text-anchor="${style.anchor}"` : "",
-		style.weight ? `font-weight="${style.weight}"` : "",
+		han ? `font-family="${HAN_FONT}"` : "",
+		weight ? `font-weight="${weight}"` : "",
 		style.italic ? `font-style="italic"` : "",
 	].filter(Boolean);
 	const body = runs

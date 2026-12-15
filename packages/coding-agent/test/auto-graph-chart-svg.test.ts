@@ -123,6 +123,23 @@ it("draws an upper-bound gain as a bar with its bound shown", () => {
 	expect(svg).toContain('stroke-dasharray="3 2"');
 });
 
+it("keeps enlarged Han labels intact and clear of the bars", () => {
+	const rows = [
+		["单纯化疗", "32%", "68%"],
+		["免疫单药", "45%", "76%"],
+		["免疫联合化疗", "64%", "89%"],
+		["双免疫联合化疗", "71%", "93%"],
+	];
+	const table = analyzeTable(["治疗方案", "客观缓解率", "疾病控制率"], rows);
+	const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+	const painted = labels(svg);
+	for (const [name] of rows) {
+		const label = painted.find(item => item.content === name);
+		expect(label?.size).toBeGreaterThan(13);
+	}
+	expectClear(svg, label => label.content.length * 13);
+});
+
 describe("calendar chart", () => {
 	it("draws daily counts in Monday-first weeks with month labels and an outlined peak", () => {
 		const table = analyzeTable(["Day", "Commits"], DAILY_COMMITS.toReversed());
