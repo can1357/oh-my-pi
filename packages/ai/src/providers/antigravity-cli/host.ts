@@ -204,6 +204,8 @@ export class AgyHost implements ProviderSessionState {
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
 	#loading: object | undefined;
+	/** The in-flight #configure operation, tracked apart from the #setup race so an abort can drain it. */
+	#configuring: Promise<void> | undefined;
 	#idleStop: AgyTimer | undefined;
 	#contextTokens = 0;
 	/**
@@ -293,6 +295,12 @@ export class AgyHost implements ProviderSessionState {
 			void (async () => {
 				try {
 					if (this.#turn) await this.#cancelTurn();
+					// A configure racing this abort still lands its cache writes once the RPC settles;
+					// draining it here (before `aborting` resolves) makes a retry re-configure against
+					// the model's actual native state instead of prompting on the abandoned model.
+					// A rejected drain keeps cache and native in agreement (writes follow a successful
+					// RPC only), and the retry re-attempts the configuration, so it is not a host failure.
+					if (this.#configuring) await this.#configuring.catch(() => undefined);
 					// Keep the settled call as a detached token: the caller's actual tool
 					// result reaches agy exactly once via the late-result prompt on retry,
 					// instead of downgrading the retry to a fresh replay.
@@ -350,14 +358,30 @@ export class AgyHost implements ProviderSessionState {
 				}
 			};
 			let replay: ContentBlock[] | undefined;
-			// The fallback replay (all supplied messages) is what a failed checkpoint fork
-			// or load falls back to; validate it before any teardown clears the ledger,
-			// so an oversized replay rejects while process and ledger are still live.
-			let fallbackReplay: ContentBlock[] | undefined;
-			if (plan.kind !== "resume") {
-				replay = buildReplay(plan.replay);
-				if (plan.kind === "restore") fallbackReplay = buildReplay(context.messages);
-			}
+			if (plan.kind !== "resume") replay = buildReplay(plan.replay);
+			// The fallback replay (all supplied messages) is built only where restoration
+			// actually falls back to it (fork or load failure): a healthy checkpoint restore
+			// sends only its suffix, so an oversized full transcript must not block it.
+			// #abandonTurn has already cleared the ledger by then, so snapshot it (and the
+			// process, and the absence of a parked call it would settle) to restore on a
+			// ReplayLimitError, keeping the pre-send rejection free of any host fail-wipe.
+			const restoreLedger = plan.kind === "restore" ? this.#ledger : undefined;
+			const restoreProcess = this.#process;
+			const buildFallbackReplay = (): ContentBlock[] => {
+				try {
+					return buildReplay(context.messages);
+				} catch (error) {
+					if (
+						error instanceof ReplayLimitError &&
+						restoreLedger &&
+						!restoreLedger.pendingToolCallId &&
+						this.#process === restoreProcess &&
+						!this.#pending
+					)
+						this.#ledger = restoreLedger;
+					throw error;
+				}
+			};
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -385,7 +409,7 @@ export class AgyHost implements ProviderSessionState {
 					loadId = forkId;
 				} else {
 					plan = { kind: "fresh", replay: [...context.messages] };
-					replay = fallbackReplay;
+					replay = buildFallbackReplay();
 				}
 			}
 			if (loadId) {
@@ -394,9 +418,9 @@ export class AgyHost implements ProviderSessionState {
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
-					// Validate the fallback replay before stopping the process, so an oversized
-					// replay rejects while the live process and ledger are still intact.
-					fallbackReplay ??= buildReplay(context.messages);
+					// Build the fallback replay before stopping the process, so an oversized
+					// replay rejects while the live process is still intact.
+					const fallbackReplay = buildFallbackReplay();
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
@@ -690,6 +714,19 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	async #configure(model: Model, effort: string | undefined): Promise<void> {
+		// Track the underlying operation, not the #setup race over it: an abort rejects
+		// the race at once, but the RPC and its cache writes continue on the retained
+		// transport, and the abort drain awaits this promise before a retry may proceed.
+		const operation = this.#configureSession(model, effort);
+		this.#configuring = operation;
+		try {
+			await operation;
+		} finally {
+			if (this.#configuring === operation) this.#configuring = undefined;
+		}
+	}
+
+	async #configureSession(model: Model, effort: string | undefined): Promise<void> {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const connection = this.#requireProcess().connection;

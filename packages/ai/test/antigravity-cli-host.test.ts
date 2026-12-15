@@ -9,12 +9,17 @@ import {
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	forkConversation,
+	readConversationCheckpoint,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
+import { Database } from "bun:sqlite";
 
 interface FakeTimer {
 	delayMs: number;
@@ -99,6 +104,28 @@ class Harness {
 
 	armedIdleStop(idleStopMs: number): FakeTimer | undefined {
 		return this.timers.find(timer => timer.delayMs === idleStopMs && !timer.cancelled);
+	}
+}
+
+/** Fabricate a minimal agy conversation store readConversationCheckpoint/forkConversation accept. */
+function seedConversationStore(geminiDir: string, id: string): void {
+	const store = path.join(geminiDir, "antigravity-cli", "conversations", `${id}.db`);
+	fs.mkdirSync(path.dirname(store), { recursive: true });
+	const db = new Database(store, { create: true });
+	try {
+		db.exec("PRAGMA journal_mode=WAL");
+		db.exec("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+		db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, data TEXT)");
+		db.exec("CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data TEXT)");
+		db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data TEXT)");
+		db.exec("CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data TEXT)");
+		db.exec("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+		db.exec("INSERT INTO steps VALUES (0, 's0')");
+		db.exec("INSERT INTO parent_references VALUES (0, 'p0')");
+		db.exec("INSERT INTO gen_metadata VALUES (0, 'g0')");
+		db.exec("INSERT INTO executor_metadata VALUES (0, 'e0')");
+	} finally {
+		db.close();
 	}
 }
 
@@ -651,6 +678,144 @@ it("does not kill the transport or conversation when the stale-replay fallback i
 		expect(harness.transports[0]!.closed).toBe(false);
 		expect(host.conversationId).toBe(conversationId);
 	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("restore: a valid checkpoint restores an over-limit transcript and sends only the suffix", async () => {
+	const harness = new Harness();
+	const prompts: string[] = [];
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const controller = new AbortController();
+			const connection = {
+				signal: controller.signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string; prompt: { type: string; text?: string }[] }) => {
+					prompts.push(params.prompt.map(block => block.text ?? "").join("\n"));
+					harness.emitText(options, params.sessionId, "restored");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => ({}),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const first = await harness.step([user("first request")], host);
+		expect(first.output.stopReason).toBe("stop");
+		const conversationId = host.conversationId!;
+		seedConversationStore(harness.geminiDir, conversationId);
+		const oversized = assistantMessage([{ type: "text", text: "\u00e9".repeat(75_000) }], { stopReason: "stop" });
+		const small = assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" });
+		const prefix: Message[] = [oversized, small];
+		const checkpoint = readConversationCheckpoint(harness.geminiDir, conversationId, transcriptDigest(prefix));
+		const forkId = forkConversation(harness.geminiDir, conversationId, checkpoint, transcriptDigest(prefix));
+		const payload = { type: "antigravityCli" as const, conversationId, digest: transcriptDigest(prefix), checkpoint };
+		const forged = { ...small, providerPayload: payload };
+		const restored = await harness.step([oversized, forged, user("tiny suffix")], host);
+		expect(restored.output.stopReason).toBe("stop");
+		// The host forks again inside the step (a fresh id); it loaded that fork, not the source.
+		expect(forkId).not.toBe(conversationId);
+		expect(harness.loadSessions).toHaveLength(1);
+		expect(harness.loadSessions[0]).not.toBe(conversationId);
+		expect(harness.loadSessions[0]).not.toBe(forkId);
+		expect(prompts.at(-1)).toBe("tiny suffix");
+		expect(prompts.at(-1)).not.toContain("é");
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("abort during configure: a retry for A reconfigures to A before prompting", async () => {
+	const harness = new Harness();
+	const modelA = harness.model;
+	const modelB = testModel("antigravity-acp", "antigravity-cli", "agy-test-b");
+	const configGate = Promise.withResolvers<void>();
+	const calls: string[] = [];
+	const promptsOn: string[] = [];
+	let nativeModel: string | undefined;
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: options => {
+			const controller = new AbortController();
+			const connection = {
+				signal: controller.signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async () => ({ configOptions: [] }),
+				closeSession: async () => ({}),
+				setSessionConfigOption: async (params: { configId: string; value: string }) => {
+					calls.push(`${params.configId}=${params.value}`);
+					if (params.configId === "model") {
+						if (params.value === modelB.id) await configGate.promise;
+						nativeModel = params.value;
+					}
+					return { configOptions: [] };
+				},
+				prompt: async (params: { sessionId: string }) => {
+					promptsOn.push(nativeModel ?? "(unset)");
+					harness.emitText(options, params.sessionId, "ok");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => ({}),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const first = await harness.step([user("first request")], host);
+		expect(first.output.stopReason).toBe("stop");
+		const conversationId = host.conversationId;
+		calls.length = 0;
+		promptsOn.length = 0;
+		const controller = new AbortController();
+		const writerB = new StepWriter(modelB, new AssistantMessageEventStream());
+		const steppingB = host.step(
+			modelB,
+			{ messages: [user("first request"), first.output, user("second request")] } as Context,
+			{ signal: controller.signal },
+			writerB,
+		);
+		while (!calls.includes(`model=${modelB.id}`)) await Promise.resolve();
+		controller.abort();
+		const retryWriter = harness.writer();
+		const retryPromise = host
+			.step(modelA, { messages: [user("first request"), first.output, user("retry request")] } as Context, {}, retryWriter)
+			.then(() => retryWriter);
+		configGate.resolve();
+		await expect(steppingB).rejects.toThrow("Request was aborted");
+		const retried = await retryPromise;
+		expect(retried.output.stopReason).toBe("stop");
+		expect(calls).toEqual([`model=${modelB.id}`, `model=${modelA.id}`]);
+		expect(promptsOn).toEqual([modelA.id]);
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+	} finally {
+		configGate.resolve();
 		host.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 	}
