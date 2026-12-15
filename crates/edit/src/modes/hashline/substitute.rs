@@ -4,7 +4,12 @@
 use std::{borrow::Cow, iter::Peekable, str::Lines};
 
 use super::input::PatchSection;
-use crate::error::{EditError, EditResult};
+use crate::{
+	error::{EditError, EditResult},
+	store::MAX_TAGGED_FILE_BYTES,
+};
+
+const MAX_COUNTED_MATCHES: usize = 4096;
 
 pub(super) fn is_header(row: &str) -> bool {
 	row == "SUB" || row.starts_with("SUB ")
@@ -51,6 +56,7 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 	let mut rows = section.diff.lines().peekable();
 	let mut replacements = Vec::new();
 	let mut spans = Vec::new();
+	let mut counted = 0;
 	let mut next_start = 0;
 	let starts = xutf::lines_str(source, xutf::LineEnds::Lf).map_while(|line| {
 		let row = line.with_end();
@@ -78,7 +84,42 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 			spans.push((start, start + old.len(), replacements.len()));
 			Ok(())
 		};
-		if let Some(numbers) = header.strip_prefix("SUB ") {
+		if let Some(raw) = header.strip_prefix("SUB *") {
+			let expected = raw
+				.parse::<usize>()
+				.ok()
+				.filter(|_| matches!(raw.as_bytes().first(), Some(b'1'..=b'9')))
+				.ok_or_else(|| EditError::parse("Use an exact positive count: SUB *3"))?;
+			if expected > MAX_COUNTED_MATCHES - counted {
+				return Err(EditError::parse(format!(
+					"SUB *N allows at most {MAX_COUNTED_MATCHES} matches per file."
+				)));
+			}
+			counted += expected;
+			let first = spans.len();
+			let mut cursor = 0;
+			let mut previous_end = 0;
+			// A one-character advance also finds overlapping UTF-8 matches.
+			let step = old.chars().next().expect("nonblank original").len_utf8();
+			while let Some(offset) = source[cursor..].find(old.as_ref()) {
+				let start = cursor + offset;
+				if start < previous_end {
+					return Err(EditError::matched("SUB: overlapping matches. Specify more context."));
+				}
+				previous_end = start + old.len();
+				spans.push((start, previous_end, replacements.len()));
+				if spans.len() - first > expected {
+					break;
+				}
+				cursor = start + step;
+			}
+			if spans.len() - first != expected {
+				return Err(EditError::matched(format!(
+					"SUB: expected exactly {expected} matches in {}. Check with grep.",
+					section.path
+				)));
+			}
+		} else if let Some(numbers) = header.strip_prefix("SUB ") {
 			for number in numbers.split(',') {
 				let index = number
 					.trim()
@@ -114,8 +155,13 @@ pub(super) fn apply(section: &PatchSection, source: &str) -> EditResult<String> 
 		if start < cursor {
 			return Err(EditError::apply("SUB targets overlap. Combine them into one replacement."));
 		}
-		size = size - (end - start) + replacements[replacement].len();
+		size = (size - (end - start))
+			.checked_add(replacements[replacement].len())
+			.ok_or_else(|| EditError::apply("SUB output size overflow."))?;
 		cursor = end;
+	}
+	if counted > 0 && size as u64 > MAX_TAGGED_FILE_BYTES {
+		return Err(EditError::apply("SUB *N exceeds the tagged file size limit."));
 	}
 	let mut output = String::with_capacity(size);
 	cursor = 0;

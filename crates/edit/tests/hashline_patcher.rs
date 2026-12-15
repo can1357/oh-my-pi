@@ -67,12 +67,75 @@ async fn substitutions_resolve_unsorted_rows_before_expanding_and_shrinking() {
 }
 
 #[tokio::test]
+async fn counted_substitutions_match_original_bytes_before_any_replacements() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "β β\r\nβ\r\nend");
+	let input = "[a.txt]\nSUB *3\n-β\n+ββ\nSUB 3\n-end\n+β";
+	workspace
+		.apply_raw(input, &common::DiskWriter::default())
+		.await
+		.unwrap();
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("ββ ββ\r\nββ\r\nβ"));
+}
+
+#[tokio::test]
+async fn counted_substitutions_limit_expansion_across_a_file() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", &"xy".repeat(2049));
+	let writer = common::DiskWriter::default();
+	let input = "[a.txt]\nSUB *2049\n-x\n+a\nSUB *2049\n-y\n+b";
+	let err = workspace.apply_raw(input, &writer).await.unwrap_err();
+	assert!(err.to_string().contains("4096 matches"));
+	let input = format!("[a.txt]\nSUB *2049\n-x\n+{}", "a".repeat(32769));
+	let err = workspace.apply_raw(&input, &writer).await.unwrap_err();
+	assert!(err.to_string().contains("size limit"));
+	assert!(writer.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn counted_substitution_rejects_drift_since_preview() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "old old");
+	let mut session = workspace.session();
+	session.set_args_json(&json!({"input":"[a.txt]\nSUB *2\n-old\n+new"}).to_string());
+	session.finish();
+	assert!(
+		session.preview().files[0]
+			.diff
+			.as_deref()
+			.unwrap()
+			.contains("new new")
+	);
+	workspace.write("a.txt", "old old old");
+	let writer = common::DiskWriter::default();
+	let error = session
+		.apply(omp_edit::ApplyRequest::default(), &writer)
+		.await
+		.unwrap_err();
+	assert_eq!(error.kind(), "no_match");
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("old old old"));
+}
+
+#[tokio::test]
 async fn invalid_substitutions_never_commit_a_partial_batch() {
 	let workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.write("a.txt", "first");
 	workspace.write("b.txt", "ababa\nβββ\nsecond\n");
 	let writer = common::DiskWriter::default();
 	for invalid in [
+		"[b.txt]\nSUB *\n-a\n+x",
+		"[b.txt]\nSUB *0\n-a\n+x",
+		"[b.txt]\nSUB *03\n-a\n+x",
+		"[b.txt]\nSUB *+3\n-a\n+x",
+		"[b.txt]\nSUB *2,3\n-a\n+x",
+		"[b.txt]\nSUB *2\n-a\n+x",
+		"[b.txt]\nSUB *4\n-a\n+x",
+		"[b.txt]\nSUB *1\n-missing\n+x",
+		"[b.txt]\nSUB *1\n-aba\n+x",
+		"[b.txt]\nSUB *2\n-ββ\n+x",
+		"[b.txt]\nSUB *3\n-a\n+x\nSUB 1\n-ababa\n+y",
+		"[b.txt#ABCD]\nSUB *3\n-a\n+x",
 		"[b.txt]\nSUB\n-aba\n+x",
 		"[b.txt]\nSUB 2\n-ββ\n+x",
 		"[b.txt]\nSUB 3,2\n-second\n+x",

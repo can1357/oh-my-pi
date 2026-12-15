@@ -101,6 +101,18 @@ it("a quoted change does not grant access to distant unshown rows", async () => 
 	);
 });
 
+it("checks the exact count before replacing and credits only displayed lines", async () => {
+	const source = ["old old", ...lineCount(60), "old"].join("\n");
+	const file = await write("count.txt", source);
+	const wrong = await editTool.execute("wrong", { input: "[count.txt]\nSUB *2\n-old\n+new" });
+	expect(wrong.details?.errorKind).toBe("no_match");
+	expect(await Bun.file(file).text()).toBe(source);
+	const result = await editTool.execute("right", { input: "[count.txt]\nSUB *3\n-old\n+new" });
+	expect(result.isError).not.toBe(true);
+	expect(await put(headerOf(textOutput(result)), 30, "unseen")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source.replaceAll("old", "new"));
+});
+
 it.each(["function", "freeform"] as const)("applies the compact %s example with a real snapshot", async wire => {
 	const description = resolveEditToolDescription("hashline", {
 		editPromptVariant: "compact",

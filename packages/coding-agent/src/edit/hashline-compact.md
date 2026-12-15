@@ -1,4 +1,4 @@
-Quoted changes: [path] then SUB, -old and +new rows. Exact substring once per file or listed line (SUB 2,9). Otherwise copy latest read/grep/edit header. Batch disjoint original targets; create with write.
+Quoted changes: [path] then SUB, -old and +new rows. Exact substring once per file or listed line (SUB 2,9). SUB *N only for explicit replace-all with exactly N matches. Otherwise copy latest read/grep/edit header. Batch disjoint original targets; create with write.
 
 ```text
 *** Begin Patch
