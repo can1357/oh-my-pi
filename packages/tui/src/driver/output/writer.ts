@@ -963,7 +963,9 @@ export class FrameWriter {
 		const height = this.#rows;
 		const top = this.#topLo;
 		const existing = height - top;
-		const current = Array.from({ length: existing }, (_, row) => this.#shown[row] ?? "");
+		// The terminal can still hold text below the old viewport. A DL can bring those
+		// rows into view; only a line feed at the bottom is known to introduce a blank.
+		const current = Array.from({ length: existing }, (_, row) => this.#shown[row] ?? UNKNOWN_ROW);
 		const pen = new Pen(this.#cursorRow, existing);
 		const scroll = Math.max(0, top + h + n - height);
 		const pushed = Math.max(0, scroll - top);
@@ -980,7 +982,9 @@ export class FrameWriter {
 		const regionHeight = height - regionTop;
 		// Region row r shows content row r + pushed: an old row still on screen, or a blank a line feed brought.
 		const before = Array.from({ length: regionHeight }, (_, row) => current[row + pushed] ?? "");
-		const after = Array.from({ length: regionHeight }, (_, row) => stream[row + pushed] ?? "");
+		// Simulate shifts all the way to the bottom, but paint only rows we own or are taking over.
+		const owned = Math.max(this.#shown.length, stream.length) - pushed;
+		const after = Array.from({ length: owned }, (_, row) => stream[row + pushed] ?? "");
 		// Region row r is content row r + pushed.
 		const plan = planShift(before, after, {
 			topIsScreenTop: regionTop === 0,

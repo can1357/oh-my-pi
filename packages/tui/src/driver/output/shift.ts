@@ -48,8 +48,8 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
 }
 
 /**
- * Plan the steps from `current` to `target` (equal lengths: the region's
- * rows from its top to the screen bottom). With `topIsScreenTop` no line is
+ * Plan the steps from `current` (the region to the screen bottom) to
+ * `target` (the prefix we own after the shifts). With `topIsScreenTop` no line is
  * ever deleted at region row 0: some terminals (Terminal.app) archive a
  * line deleted on the screen's first row into scrollback; a row that must
  * move up to row 0 is deleted from below it and rewritten there instead.
@@ -62,7 +62,7 @@ export function planShift(
 	target: readonly string[],
 	{ topIsScreenTop, avoidDuplicates }: { readonly topIsScreenTop: boolean; readonly avoidDuplicates: boolean },
 ): ShiftStep[] {
-	const length = target.length;
+	const length = current.length;
 	// Simulated region: indexes into `current`, -1 for a blank row.
 	const sim: number[] = current.map((_, index) => index);
 	const steps: ShiftStep[] = [];
@@ -88,7 +88,7 @@ export function planShift(
 		}
 	}
 	const shown = (row: number): string => (sim[row]! < 0 ? "" : current[sim[row]!]!);
-	for (let row = 0; row < length; row++) {
+	for (let row = 0; row < target.length; row++) {
 		const text = target[row]!;
 		if (shown(row) === text) continue;
 		if (avoidDuplicates) {
@@ -101,6 +101,10 @@ export function planShift(
 			}
 		}
 		steps.push({ kind: "write", row });
+	}
+	// IL can push an old owned row past the target. Erase that copy, not unrelated host rows.
+	for (let row = target.length; row < length; row++) {
+		if (sim[row]! >= 0 && sim[row]! < target.length && shown(row) !== "") steps.push({ kind: "clear", row });
 	}
 	return steps;
 }
