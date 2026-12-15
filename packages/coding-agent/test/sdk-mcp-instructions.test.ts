@@ -29,11 +29,11 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 // section for every mounted MCP tool plus any server instructions.
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
 const MCP_TOOL_NAME = "mcp__instr_do_thing";
-/** Route line for the fixture's backtick-named tool: escaped label, normalized mount path. */
-const DO_THING_ROUTE = '- "do\\u0060thing" → `mcp__instr_do_thing`';
+/** Route line for the fixture's backtick-named tool: mount path first, escaped MCP name in parentheses. */
+const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP name: "do\\u0060thing")';
 const MCP_ROUTE_SECTION = "## MCP Tool Commands";
 const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
-const CONTEXT_MODE_ROUTE = '- "ctx_execute" → `mcp__context_mode_ctx_execute`';
+const CONTEXT_MODE_ROUTE = '- `mcp__context_mode_ctx_execute` (MCP name: "ctx_execute")';
 const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
 
@@ -194,11 +194,17 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
 			);
 			const lines = prompt.split("\n");
-			const renderedMappings = lines.filter(line => line.startsWith('- "row_'));
+			const renderedMappings = lines.filter(line => line.startsWith('- `mcp__instr_row_') && line.includes("(MCP name:"));
 			expect(renderedMappings).toHaveLength(64);
-			expect(renderedMappings[0]).toBe('- "row_aa" → `mcp__instr_row_aa` — Bounded guidance fixture tool aa.');
-			expect(renderedMappings[63]).toBe('- "row_cl" → `mcp__instr_row_cl` — Bounded guidance fixture tool cl.');
+			expect(renderedMappings[0]).toBe('- `mcp__instr_row_aa` (MCP name: "row_aa") — Bounded guidance fixture tool aa.');
+			expect(renderedMappings[63]).toBe('- `mcp__instr_row_cl` (MCP name: "row_cl") — Bounded guidance fixture tool cl.');
+			// <command> binds to the path shown first on each line, not the raw MCP name (#22794).
+			expect(prompt).toContain(
+				"Run the registered command, not the MCP name, including for --help: before first use run `<command> --help` where <command> is the command shown first on each line.",
+			);
 			expect(prompt).toContain("omitted");
+			expect(prompt).toContain("`mcp__<server>_<tool>`");
+			expect(prompt).not.toContain("`mcp__<server>__<tool-name>`");
 			// The tool the bound omits still appears once, on its catalog line.
 			const omittedLine = lines.find(
 				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
