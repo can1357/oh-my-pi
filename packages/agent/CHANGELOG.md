@@ -12,6 +12,10 @@
 - `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
 - `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
 
+### Fixed
+
+- Remote Compaction V2 now counts retained text with the model's tokenizer so Chinese and other token-dense messages no longer exceed the retention budget ([#22941](https://github.com/can1357/oh-my-pi/pull/22941) by [@xiyihan0](https://github.com/xiyihan0)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
