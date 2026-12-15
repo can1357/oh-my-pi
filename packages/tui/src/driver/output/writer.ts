@@ -856,6 +856,7 @@ export class FrameWriter {
 		}
 		// Compare plain rows before adding one-shot control sequences: a resize
 		// can already have scrolled some of these rows beyond the writer's reach.
+		const plainPast = history?.marks ? past.slice() : undefined;
 		if (history?.marks) {
 			for (const { row, before, after } of history.marks) {
 				const index = row - skipped;
@@ -905,7 +906,7 @@ export class FrameWriter {
 			}
 		}
 		const pen = shift
-			? this.#shifted(stream, past.length, viewport.length, streamWidths, !sync)
+			? this.#shifted(stream, past.length, viewport.length, streamWidths, !sync, plainPast)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
@@ -965,6 +966,7 @@ export class FrameWriter {
 		n: number,
 		widths: readonly (number | undefined)[],
 		avoidDuplicates: boolean,
+		plainPast?: readonly string[],
 	): Pen {
 		const height = this.#rows;
 		const top = this.#topLo;
@@ -981,9 +983,11 @@ export class FrameWriter {
 			if (current[row] === text) continue;
 			// Unlike the rows that stay on-screen, these rows are painted before the shift plan.
 			// Clear their stale live copy first and let that plan see the erase.
-			if (avoidDuplicates && text !== "") {
+			const plain = plainPast?.[row] ?? text;
+			if (avoidDuplicates && plain !== "") {
 				for (let other = row + 1; other < current.length; other++) {
-					if (current[other] !== text || stream[other] === text) continue;
+					const otherStream = plainPast?.[other] ?? stream[other];
+					if (current[other] !== plain || otherStream === plain) continue;
 					pen.goto(other);
 					pen.out += drawRow("", this.#columns);
 					current[other] = "";

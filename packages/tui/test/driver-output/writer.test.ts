@@ -191,6 +191,19 @@ describe("unsynchronized frames", () => {
 		expect(vt.transcript()).toEqual(["shared", ...viewport]);
 	});
 
+	it("clears an old live row before duplicating an OSC 133-marked retiring row", () => {
+		const vt = new Vt({ rows: 4, sync: false });
+		vt.present({ viewport: ["work", "shared", "old", "dock"], cursor: null });
+		const viewport = ["still working", "new", "old", "dock"];
+		const { screens } = vt.presentObserved({
+			history: { id: 1, rows: ["shared"], marks: [{ row: 0, before: "\x1b]133;A\x07", after: "" }] },
+			viewport,
+			cursor: null,
+		});
+		for (const screen of screens) expect(duplicated(screen)).toEqual([]);
+		expect(vt.transcript()).toEqual(["shared", ...viewport]);
+	});
+
 	it("never shows a row twice while content scrolls under fixed chrome", () => {
 		const vt = new Vt({ columns: 24, rows: 8, sync: false });
 		vt.present({ viewport: [...lines("line ", 1, 6), "status", "editor"], cursor: null });
