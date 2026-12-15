@@ -4,6 +4,7 @@ import type {
 	CredentialRankingStrategy,
 	UsageFetchContext,
 	UsageFetchParams,
+	UsageLimit,
 	UsageModelShare,
 	UsageProvider,
 	UsageReport,
@@ -90,8 +91,24 @@ export const googleAiUltraUsageProvider: UsageProvider = {
 		params.provider === PROVIDER && params.credential.type === "oauth" && Boolean(params.credential.accessToken),
 };
 
+function monthlyAllowanceLimits(report: UsageReport): UsageLimit[] {
+	return report.limits.filter(
+		limit =>
+			limit.id === "monthly" &&
+			limit.scope.modelId === undefined &&
+			typeof limit.amount.usedFraction === "number" &&
+			Number.isFinite(limit.amount.usedFraction),
+	);
+}
+
 /** Rank every model on the account's single monthly window, never its share of usage. */
 export const googleAiUltraRankingStrategy: CredentialRankingStrategy = {
+	healsGlobalBlocks: true,
 	findWindowLimits: report => ({ secondary: report.limits[0] }),
+	healableBlockScopes(report) {
+		const limits = monthlyAllowanceLimits(report);
+		if (limits.length === 0) return [];
+		return [{ blockScope: "", limits }];
+	},
 	windowDefaults: { primaryMs: MONTH_MS, secondaryMs: MONTH_MS },
 };
