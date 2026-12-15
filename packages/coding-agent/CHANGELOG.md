@@ -93,6 +93,7 @@
 
 ### Fixed
 
+- ACP session replay no longer shows internal reminders as user messages ([#23047](https://github.com/can1357/oh-my-pi/issues/23047)).
 - `/live` no longer marks the window ready or sends a completion notification after every delegated turn
 - Reopening a session shows the saved `/live` conversation alongside the delegations and typed replies
 - In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
