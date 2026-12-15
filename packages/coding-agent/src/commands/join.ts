@@ -7,9 +7,8 @@ import { Args, Command } from "@oh-my-pi/pi-utils/cli";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { parseArgs } from "../cli/args";
 import { joinHelp as commandHelp } from "../cli/command-help";
-import { CollabJoinError } from "../collab/guest";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
-import { runRootCommand } from "../main";
+import { CollabJoinError, runRootCommand } from "../main";
 
 export default class Join extends Command {
 	static description = commandHelp.description;

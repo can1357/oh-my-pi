@@ -199,7 +199,23 @@ function omittedStreamDeltas(
 	return omitted;
 }
 
-export class CollabJoinError extends Error {}
+/**
+ * Join `link` as a guest of `ctx`, shared by `/join` and `omp join`. Stops a
+ * stale or pending local host first but never a live room. With
+ * `onDisconnect`, the guest is dedicated: it never restores a local session
+ * and reports its end through the callback instead.
+ */
+export async function joinCollabSession(
+	ctx: InteractiveModeContext,
+	link: string,
+	onDisconnect?: (message: string) => void,
+): Promise<void> {
+	// Stop stale/ending ownership and cancel pending starts, not a live room.
+	if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
+	// Recheck after teardown: a concurrent manual start may have won.
+	if (ctx.collabController.host) throw new Error("Stop hosting first (/collab stop)");
+	await new CollabGuestLink(ctx, onDisconnect).join(link);
+}
 
 export class CollabGuestLink {
 	#ctx: InteractiveModeContext;
@@ -344,7 +360,7 @@ export class CollabGuestLink {
 			key = await importRoomKey(parsed.key);
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
-			await this.#restoreLocalSession(this.#onDisconnect === undefined);
+			await this.#restoreLocalSession();
 			throw err;
 		}
 
@@ -474,7 +490,7 @@ export class CollabGuestLink {
 		} catch (err) {
 			this.#joinReject = null;
 			try {
-				await this.#restoreLocalSession(this.#onDisconnect === undefined);
+				await this.#restoreLocalSession();
 			} catch (restoreError) {
 				throw new AggregateError([err, restoreError], `${err}; local restoration failed: ${restoreError}`);
 			}
@@ -486,8 +502,15 @@ export class CollabGuestLink {
 		}
 	}
 
-	/** User-initiated leave (or post-disconnect cleanup): restore the previous session. */
-	async leave(_reason: string): Promise<void> {
+	/**
+	 * User-initiated leave (or post-disconnect cleanup): restore the previous
+	 * session, or end a dedicated guest through its disconnect callback.
+	 */
+	async leave(reason: string): Promise<void> {
+		if (this.#onDisconnect) {
+			await this.#endDedicated(this.#onDisconnect, `Left collab session (${reason})`);
+			return;
+		}
 		await this.#restoreLocalSession();
 	}
 
@@ -981,13 +1004,8 @@ export class CollabGuestLink {
 	}
 
 	#endAfterDisconnect(message: string, showStatus = true): void {
-		const onDisconnect = this.#onDisconnect;
-		if (onDisconnect) {
-			// A dedicated guest has no local conversation to fall back to.
-			void this.#restoreLocalSession(false).then(
-				() => onDisconnect(message),
-				err => onDisconnect(`${message}; cleanup failed: ${toError(err).message}`),
-			);
+		if (this.#onDisconnect) {
+			void this.#endDedicated(this.#onDisconnect, message);
 			return;
 		}
 		if (showStatus) this.#ctx.showStatus(message);
@@ -997,8 +1015,19 @@ export class CollabGuestLink {
 		});
 	}
 
-	#restoreLocalSession(restoreLocal = true): Promise<boolean> {
+	/** Tear down a dedicated guest, then report its end; it has no local conversation to fall back to. */
+	#endDedicated(onDisconnect: (message: string) => void, message: string): Promise<void> {
+		return this.#restoreLocalSession().then(
+			() => onDisconnect(message),
+			err => onDisconnect(`${message}; cleanup failed: ${toError(err).message}`),
+		);
+	}
+
+	#restoreLocalSession(): Promise<boolean> {
 		if (this.#restoration) return this.#restoration;
+		// Derived per instance, so every teardown path (leave, bye, close,
+		// failed join) agrees on whether a local session comes back.
+		const restoreLocal = this.#onDisconnect === undefined;
 		this.#left = true;
 		this.#joinReject?.(new Error("Collab join cancelled"));
 		this.#clearWelcomeTimer();

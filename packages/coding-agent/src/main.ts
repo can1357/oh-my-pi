@@ -45,7 +45,6 @@ import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
-import { CollabGuestLink, CollabJoinError } from "./collab/guest";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
@@ -886,11 +885,10 @@ async function runInteractiveMode(
 
 		if (join) {
 			if (guestEnded) {
+				// Collab guest graph loads only for `omp join`.
+				const { joinCollabSession } = await import("./collab/guest");
 				try {
-					if (mode.collabController.host) throw new Error("Stop hosting first (/collab stop)");
-					await mode.collabController.stop("joining another session");
-					if (mode.collabController.host) throw new Error("Stop hosting first (/collab stop)");
-					await new CollabGuestLink(mode, guestEnded.resolve).join(join.link);
+					await joinCollabSession(mode, join.link, guestEnded.resolve);
 				} catch (error) {
 					throw new CollabJoinError(`Failed to join collab session: ${errorMessage(error)}`, { cause: error });
 				}
@@ -1003,6 +1001,9 @@ async function keepSessionInPlace(): Promise<SessionPromptResult> {
  * Friendly CLI failure for session-resolution flags (`--resume`/`--fork`/move prompts) that cannot be
  * satisfied; {@link runRootCommand} prints it cleanly instead of an uncaught exception (#2084).
  */
+/** `omp join --no-local-fallback` could not join, or its shared session ended: the CLI exits with this message. */
+export class CollabJoinError extends Error {}
+
 export class SessionResolutionError extends Error {
 	readonly hint?: string;
 	constructor(message: string, hint?: string) {
