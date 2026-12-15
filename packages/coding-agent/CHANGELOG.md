@@ -5,6 +5,10 @@
 ### Fixed
 
 - Session lease claims against a silent or stuck daemon now fail fast to the offline path at a per-method soft budget instead of freezing every storage write for 10s and tearing down the bridge, so one hung endpoint no longer poisons every held lease in the realm ([#22868](https://github.com/can1357/oh-my-pi/issues/22868) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Late session lease grants are now released even when the cancel races the reply, so a claim granted after the caller gave up no longer leaks on the live daemon connection ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- GC exclusive session reservations now fail closed on an indeterminate claim instead of going local-only: when a daemon endpoint exists but timed out, the session is treated as live rather than deleted unlocked ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- Session owner updates now require acknowledgement, so a move fence cannot be bypassed during a stuck-lease window by silently queueing the update behind a hung request ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- Session lease probes now report unknown instead of free when a daemon endpoint answers nothing, so a silent endpoint is no longer read as "nobody holds this" ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
 - A silent endpoint no longer tears down and recreates the session lease bridge on every claim: a hello timeout before any connection exists is treated as no daemon, backed off for 1s, and retried on the same bridge instead of paying a fresh connection and poisoned leases each time.
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
