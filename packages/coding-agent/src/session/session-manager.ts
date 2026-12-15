@@ -1250,6 +1250,8 @@ interface SessionManagerStateSnapshot {
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
 	expectedDiskSize: number | null;
+	journalGeneration: number | undefined;
+	publishedIdentity: { ino: bigint; dev: bigint } | undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
@@ -3509,6 +3511,8 @@ export class SessionManager {
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
 			expectedDiskSize: this.#expectedDiskSize,
+			journalGeneration: this.#journalGeneration,
+			publishedIdentity: this.#publishedIdentity,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
 			unpublishedRefusedRewrite: this.#unpublishedRefusedRewrite,
@@ -3557,6 +3561,8 @@ export class SessionManager {
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
+		this.#journalGeneration = snapshot.journalGeneration;
+		this.#publishedIdentity = snapshot.publishedIdentity;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#unpublishedRefusedRewrite = snapshot.unpublishedRefusedRewrite;
@@ -3744,6 +3750,7 @@ export class SessionManager {
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
 			this.#expectedDiskSize = relocatedDiskSize;
+			this.#recordJournalBaseline(this.#sessionFile);
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
 			await this.#rewriteAtomically();

@@ -652,6 +652,39 @@ describe("session leases after a daemon restart", () => {
 		release?.();
 	}, 30_000);
 
+	it.each(["clone", "switch rollback"])(
+		"retains the journal baseline through %s",
+		async kind => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-rebound-snapshot-");
+			const storage = new FileSessionStorage();
+			const owner = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, original, entryId, id } = await openJournal(owner);
+				const manager = kind === "clone" ? owner.cloneCurrentSession() : owner;
+				const snapshot = manager.captureState();
+				if (kind === "switch rollback") await manager.setSessionFile(await emptyJournal(dir));
+				const peer = await replaceOpenJournal(daemon, storage, file, original);
+				if (kind === "switch rollback") manager.restoreState(snapshot);
+				const entry = manager.getEntry(entryId);
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing turn");
+				entry.message.content = "local revision";
+				await manager.rewriteEntries();
+				await manager.close();
+				expect(await Bun.file(file).text()).toBe(peer);
+				const saved = manager.getSessionFile();
+				if (!saved) throw new Error("Missing continuation");
+				expect(journal(await Bun.file(saved).text())).toMatchObject({
+					continuationOf: id,
+					turns: ["local revision"],
+				});
+			} finally {
+				await owner.close();
+			}
+		},
+		30_000,
+	);
+
 	it.each(["loaded replacement", "in-place rename"])(
 		"protects a peer's %s on the first rewrite",
 		async kind => {

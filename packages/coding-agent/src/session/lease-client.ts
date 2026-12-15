@@ -166,6 +166,7 @@ interface HeldLease {
 	generation: number;
 	error?: Error;
 }
+let nextBindingGeneration = 1;
 const heldKeys = new Map<string, HeldLease>();
 const offline = new Map<HeldLease, string>();
 // A managed descriptor can outlive the session's initial offline registration.
@@ -199,7 +200,7 @@ function enrollOffline(client: LeaseBridge): void {
 			if (granted === null) return; // Endpoint present but still no running daemon.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
-			lease.generation++;
+			lease.generation = nextBindingGeneration++;
 		} catch (error) {
 			failEnrollment(lease, error);
 		}
@@ -274,7 +275,7 @@ function rebindLease(held: HeldLease, allowQuarantined = false): "held" | "conte
 	}
 	held.client = client;
 	held.quarantined = false;
-	held.generation++;
+	held.generation = nextBindingGeneration++;
 	return "held";
 }
 
@@ -291,7 +292,7 @@ function enrollOfflineLease(lease: HeldLease): void {
 		});
 		if (granted === true && !client.lost) {
 			lease.client = client;
-			lease.generation++;
+			lease.generation = nextBindingGeneration++;
 		} else if (granted === false) failEnrollment(lease, new Error(`Another writer holds ${lease.key}`));
 	}
 	assertProfile(lease.profile);
@@ -353,7 +354,7 @@ export function claimLease(
 			client: granted === true ? client : undefined,
 			refs: 1,
 			rawHolders: 0,
-			generation: granted === true ? 1 : 0,
+			generation: nextBindingGeneration++,
 			share,
 		};
 		heldKeys.set(key, held);
