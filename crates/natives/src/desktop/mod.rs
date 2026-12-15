@@ -346,9 +346,10 @@ enum Request {
 		reply:   Reply,
 	},
 	MenuItems {
-		target: Target,
-		path:   Vec<String>,
-		reply:  Reply,
+		target:     Target,
+		path:       Vec<String>,
+		tree_limit: Option<u32>,
+		reply:      Reply,
 	},
 	MenuSelect {
 		target: Target,
@@ -2235,9 +2236,14 @@ impl Worker {
 			Request::OpenApplication { id, options, .. } => {
 				Ok(Response::OpenedApplication(applications::open(id, options.clone())?))
 			},
-			Request::MenuItems { target, path, .. } => {
+			Request::MenuItems { target, path, tree_limit, .. } => {
 				let window = self.explicit_window(target)?;
-				Ok(Response::MenuItems(self.backend()?.menu_items(&window, path)?))
+				let backend = self.backend()?;
+				let items = match tree_limit {
+					Some(limit) => backend.menu_tree(&window, path, *limit)?,
+					None => backend.menu_items(&window, path)?,
+				};
+				Ok(Response::MenuItems(items))
 			},
 			Request::MenuSelect { target, path, .. } => {
 				let window = self.explicit_window(target)?;
@@ -3172,19 +3178,40 @@ impl DesktopSession {
 		target: String,
 		path: Option<Vec<String>>,
 	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path.unwrap_or_default(), None))
+	}
+
+	/// Lists exposed menu descendants in one window context on macOS.
+	#[napi]
+	pub fn menu_tree(
+		&self,
+		target: String,
+		path: Vec<String>,
+		limit: u32,
+	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path, Some(limit)))
+	}
+
+	fn read_menu(
+		&self,
+		target: String,
+		path: Vec<String>,
+		tree_limit: Option<u32>,
+	) -> task::Promise<Vec<DesktopMenuItem>> {
 		let c = Arc::clone(&self.core);
 		let token = c.cancellation.token();
-		Ok(task::blocking("desktop.menuItems", (), move |_| {
+		task::blocking("desktop.menuItems", (), move |_| {
 			match c.call(token, |reply| Request::MenuItems {
 				target: Target::parse(&target),
-				path: path.unwrap_or_default(),
+				path,
+				tree_limit,
 				reply,
 			})? {
 				Response::MenuItems(value) => Ok(value),
 				_ => Err(DesktopError::internal("unexpected response")),
 			}
 			.map_err(Into::into)
-		}))
+		})
 	}
 
 	#[napi]
@@ -6088,8 +6115,12 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		call(&mut worker, |reply| Request::MenuItems { target, path: Vec::new(), reply }, &source)
-			.unwrap();
+		call(
+			&mut worker,
+			|reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply },
+			&source,
+		)
+		.unwrap();
 		assert!(!free.load(Ordering::SeqCst), "the menu read ran without the input lease");
 	}
 
@@ -6102,7 +6133,7 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		let read = |reply| Request::MenuItems { target, path: Vec::new(), reply };
+		let read = |reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply };
 		let error = call(&mut worker, read, &source)
 			.err()
 			.map(|error| error.code);

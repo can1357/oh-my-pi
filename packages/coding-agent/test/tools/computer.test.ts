@@ -4016,6 +4016,22 @@ describe("menu.items beneath a named menu", () => {
 		return (entries as Array<{ path: string[] }>).map(entry => entry.path.join("/"));
 	}
 
+	it("uses the Quartz tree when available and still reads only one level for the bar", async () => {
+		class QuartzMenuSession extends MenuSession {
+			override backend = "quartz";
+			async menuTree(target: string, path: string[], limit: number) {
+				if (target !== "42" || path.join("/") !== "Edit" || limit !== 150) {
+					throw new Error("unexpected tree request");
+				}
+				return [item(path, "Insert", true), item([...path, "Insert"], "Date")];
+			}
+		}
+
+		const native = new QuartzMenuSession();
+		expect(await items(native)).toEqual(["Edit/Insert", "Edit/Insert/Date"]);
+		expect(await items(native, "")).toEqual(["Edit", "View"]);
+	});
+
 	it("lists descendants depth-first, stops expansion after an unreadable submenu retaining siblings, and keeps the bar one level", async () => {
 		const native = new MenuSession();
 		expect(await items(native)).toEqual([

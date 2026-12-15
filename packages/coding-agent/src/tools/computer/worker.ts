@@ -103,7 +103,8 @@ type NativeFeatureSurface = Pick<
 	| "systemAudioStop"
 >;
 
-export interface NativeDesktopSession extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis">> {
+export interface NativeDesktopSession
+	extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis" | "menuTree">> {
 	readonly capabilities: DesktopCapabilities;
 	/** Lock and display-sleep state, read without waiting behind queued native work. */
 	readonly screenState: DesktopScreenState;
@@ -1391,8 +1392,8 @@ class WindowAccess {
 					path.length <= 1 && path[0] === undefined
 						? undefined
 						: menuPath("menu.items", path, { allowEmpty: true });
-				const items = await nativeCall(context.signal, () => this.#session.menuItems(this.id, segments));
-				return segments?.length ? await this.#menuTree(items, context.signal) : items;
+				if (segments?.length) return this.#menuTree(segments, context.signal);
+				return nativeCall(context.signal, () => this.#session.menuItems(this.id, segments));
 			},
 			select: async (...path: [string, ...string[]] | [string[]]): Promise<void> => {
 				const context = this.#getContext();
@@ -1403,7 +1404,12 @@ class WindowAccess {
 		};
 	}
 
-	async #menuTree(items: MenuItem[], signal: AbortSignal): Promise<MenuItem[]> {
+	async #menuTree(path: string[], signal: AbortSignal): Promise<MenuItem[]> {
+		const { menuTree } = this.#session;
+		if (this.#session.capabilities.backend === "quartz" && menuTree) {
+			return nativeCall(signal, () => menuTree.call(this.#session, this.id, path, MENU_TREE_LIMIT));
+		}
+		const items = await nativeCall(signal, () => this.#session.menuItems(this.id, path));
 		const listed: MenuItem[] = [];
 		let budget = MENU_TREE_LIMIT - items.length;
 		const visit = async (level: MenuItem[]): Promise<void> => {
