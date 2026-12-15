@@ -832,21 +832,14 @@ fn run_capture(
 					// this client.
 					let samples =
 						unsafe { slice::from_raw_parts(data.cast::<f32>(), frames as usize * channels) };
-					if channels == 1 {
-						sink(samples);
-					} else {
-						let Some(mono) = mono.get_mut(..frames as usize) else {
-							// SAFETY: release balances the successful buffer
-							// acquisition.
-							let _ = unsafe {
-								(stream.capture.vtable().release_buffer)(stream.capture.as_void(), frames)
-							};
-							return Err(RunError::Other(
-								"WASAPI capture packet exceeds the endpoint buffer".to_owned(),
-							));
+					if !deliver_mono(samples, channels, &mut mono, sink) {
+						// SAFETY: release balances the successful buffer acquisition.
+						let _ = unsafe {
+							(stream.capture.vtable().release_buffer)(stream.capture.as_void(), frames)
 						};
-						downmix(samples, channels, mono);
-						sink(mono);
+						return Err(RunError::Other(
+							"WASAPI capture packet exceeds the endpoint buffer".to_owned(),
+						));
 					}
 				}
 			}
@@ -890,12 +883,28 @@ fn mix_channel_layout(client: &ComPtr<AudioClientVtable>) -> VoiceResult<(u16, O
 	Ok((base.nChannels, mask))
 }
 
-/// Fold interleaved frames to mono by averaging their channels.
-fn downmix(interleaved: &[f32], channels: usize, mono: &mut [f32]) {
+/// Hand one packet of interleaved frames to `sink` as one mono sample per
+/// frame, averaging multi-channel frames into `mono`. Returns false, without
+/// calling `sink`, when the packet holds more frames than `mono`.
+fn deliver_mono(
+	interleaved: &[f32],
+	channels: usize,
+	mono: &mut [f32],
+	sink: &mut impl FnMut(&[f32]),
+) -> bool {
+	if channels == 1 {
+		sink(interleaved);
+		return true;
+	}
+	let Some(mono) = mono.get_mut(..interleaved.len() / channels) else {
+		return false;
+	};
 	let scale = (channels as f32).recip();
 	for (sample, frame) in mono.iter_mut().zip(interleaved.chunks_exact(channels)) {
 		*sample = frame.iter().sum::<f32>() * scale;
 	}
+	sink(mono);
+	true
 }
 
 // We deliberately omit `IMMNotificationClient`: a live endpoint stays selected
@@ -977,5 +986,44 @@ fn check_run_hresult(hr: HRESULT, what: &str) -> Result<(), RunError> {
 		Err(RunError::DeviceInvalidated)
 	} else {
 		check_hresult(hr, what).map_err(RunError::Other)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::deliver_mono;
+
+	#[test]
+	fn multichannel_packets_reach_the_sink_as_one_mono_sample_per_frame() {
+		// Four channels, the Scarlett Solo layout. The second frame carries
+		// signal only on the last channel, so reading just the first channel
+		// would drop it.
+		let frames = [[0.5, -0.5, 0.25, 0.25], [0.0, 0.0, 0.0, 0.75], [-1.0; 4]];
+		let mut mono = [f32::NAN; 8];
+		let mut packets = Vec::new();
+		assert!(deliver_mono(frames.as_flattened(), 4, &mut mono, &mut |samples: &[f32]| {
+			packets.push(samples.to_vec());
+		}));
+		assert_eq!(packets, [vec![0.125, 0.1875, -1.0]]);
+	}
+
+	#[test]
+	fn stereo_frames_average_both_channels() {
+		let frames = [[0.5, 0.25], [0.0, -0.5]];
+		let mut mono = [f32::NAN; 2];
+		let mut packets = Vec::new();
+		assert!(deliver_mono(frames.as_flattened(), 2, &mut mono, &mut |samples: &[f32]| {
+			packets.push(samples.to_vec());
+		}));
+		assert_eq!(packets, [vec![0.375, -0.25]]);
+	}
+
+	#[test]
+	fn packets_larger_than_the_mono_buffer_are_refused() {
+		let interleaved = [0.5; 6];
+		let mut mono = [0.0; 2];
+		let mut calls = 0;
+		assert!(!deliver_mono(&interleaved, 2, &mut mono, &mut |_: &[f32]| calls += 1));
+		assert_eq!(calls, 0);
 	}
 }
