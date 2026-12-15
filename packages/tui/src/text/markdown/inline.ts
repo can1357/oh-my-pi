@@ -3,7 +3,9 @@
  * soft line breaks; the block renderer wraps it).
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { languageKey } from "../../theme/symbols";
 import { SgrState, sgrParams } from "../ansi";
+import { languageFromPath } from "../lang";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { visibleWidth } from "../width";
 import { INLINE_TAGS, type InlineTagToken, type LocationToken, type MathToken, type Token, type Tokens } from "./lexer";
@@ -362,7 +364,8 @@ export function renderInline(
 						: activeCtx().text(location.text);
 					break;
 				}
-				const glyph = styles.theme.symbols.symbol("icon.file");
+				const language = languageKey(languageFromPath(location.path));
+				const glyph = styles.theme.symbols.symbol(language === undefined ? "icon.file" : `lang.${language}`);
 				const target = env.hyperlinks ? env.linkTarget?.(location.text) : undefined;
 				// A no-break space: the glyph wraps with the start of its label.
 				const chip = styles.code(glyph ? `${glyph}\u00a0${location.text}` : location.text);
