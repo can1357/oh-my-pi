@@ -11,6 +11,7 @@
 ### Changed
 
 - The ASCII symbol set draws the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+- Annotation review wraps long lines of unstyled ASCII text faster ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 

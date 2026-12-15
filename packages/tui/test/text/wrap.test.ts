@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
+import { sliceCells, visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 
 const UNDERLINE_ON = "\x1b[4m";
 const UNDERLINE_OFF = "\x1b[24m";
@@ -51,6 +51,27 @@ describe("wrapChars", () => {
 	it("hard-wraps at exact columns keeping every space", () => {
 		expect(wrapChars("ab cd ef", 3)).toEqual(["ab ", "cd ", "ef"]);
 		expect(wrapChars("a\n\nb", 4)).toEqual(["a", "", "b"]);
+		expect(wrapChars("", 4)).toEqual([""]);
+		expect(wrapChars("", 0)).toEqual([]);
+	});
+
+	it("matches cell slices across narrow symbols, spaces and empty lines", () => {
+		const line = "Δ→é │abc".repeat(17);
+		for (const width of [1, 8, 13]) {
+			const expected: string[] = [];
+			for (let column = 0; column < line.length; column += width) {
+				expected.push(sliceCells(line, column, width).text);
+			}
+			expect(wrapChars(`${line}\n\nZ\n`, width)).toEqual([...expected, "", "Z", ""]);
+		}
+	});
+
+	it("uses whole columns for fractional widths without accumulating rounding errors", () => {
+		expect(wrapChars("abcdef", 2.5)).toEqual(["ab", "cd", "ef"]);
+	});
+
+	it("keeps graphemes intact when wide and combining text balance out to the string length", () => {
+		expect(wrapChars("e\u0301界x", 2)).toEqual(["e\u0301", "界", "x"]);
 	});
 
 	it("never splits a wide grapheme; one wider than the row gets its own row", () => {
