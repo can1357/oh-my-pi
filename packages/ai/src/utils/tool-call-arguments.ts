@@ -12,18 +12,25 @@ export function parseToolCallArguments(json: string | undefined): ToolCall["argu
 	}
 }
 
+/** Max `function_call.arguments` length OpenAI accepts on replay; larger valid JSON is compacted on replay. */
+export const REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH = 1_048_576;
+
 /**
  * Native Responses `function_call.arguments` to persist for replay.
  *
  * {@link parseToolCallArguments} repairs some invalid JSON (e.g. `"name": ,`) and the tool runs with the
  * repaired value; replay must carry what was executed (#14155), not the {@link invalidToolCallArguments}
  * diagnostic it substitutes for stored arguments that do not parse (#15568).
- * Returns `raw` when it already parses or the arguments were unrepairable, else the executed arguments.
+ * Returns `raw` when it already parses within the replay cap or the arguments were unrepairable, the
+ * compacted executed arguments when valid `raw` exceeds the cap, else the executed arguments.
  */
+
 export function replayableToolCallArguments(raw: string, executed: ToolCall["arguments"]): string {
 	try {
 		JSON.parse(raw);
-		return raw;
+		// Replaying >1MiB of insignificant whitespace trips `string_above_max_length` (#22900);
+		// stringifying the executed arguments strips it while preserving string values verbatim.
+		return raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? JSON.stringify(executed) : raw;
 	} catch {
 		return executed && typeof executed === "object" && "__parseError" in executed ? raw : JSON.stringify(executed);
 	}
