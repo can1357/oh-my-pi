@@ -523,6 +523,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
 			toolNames: init.tools,
+			// `init.tools` is the enabled set the spawn ended with, replayed either way; only the
+			// spawn-time mark says it was an explicit agent list (#22394).
+			limitExtensionToolsToNamed: init.limitExtensionToolsToNamed === true,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
 			mountedToolNames: init.mountedTools,

@@ -6332,6 +6332,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				// Spawn-time explicitness, persisted because revival replays the enabled set as
+				// `toolNames` and would misread it as an explicit agent list (#22394).
+				limitExtensionToolsToNamed: toolNames !== undefined || undefined,
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only

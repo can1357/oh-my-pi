@@ -497,6 +497,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** The spawn ran under an explicit agent `tools:` list, so extension-registered tools stay limited to named ones on revival (#22394). Absent on older files and when the spawn had no explicit list; revival replays `tools` either way, so this mark, not the replayed list, decides. */
+	limitExtensionToolsToNamed?: boolean;
 	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
 	mcpServers?: string[];
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */
