@@ -3129,11 +3129,17 @@ export class SessionManager {
 	}
 
 	#appendAndConfirm(writer: SessionStorageWriter, text: string): void {
+		const id = this.#sessionId;
+		const file = this.#sessionFile;
+		const current = () => id === this.#sessionId && file === this.#sessionFile;
 		writer.appendSync?.(text);
 		const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
 		void confirmed
-			.then(() => this.#recordDurableAppend(text))
+			.then(() => {
+				if (current()) this.#recordDurableAppend(text);
+			})
 			.catch(err => {
+				if (!current()) return;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				this.#noteDiskFailure(err);

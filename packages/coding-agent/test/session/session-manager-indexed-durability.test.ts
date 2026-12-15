@@ -117,6 +117,29 @@ describe("SessionManager + indexed backend durability", () => {
 		await expectDurable("pending body", "after restore");
 	});
 
+	it("does not charge a previous hot append to the restored session", async () => {
+		const { backend, manager, user, settle, expectDurable } = await setup(true);
+		const snapshot = manager.captureState();
+		await manager.newSession();
+		await manager.ensureOnDisk();
+		await settle();
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const append = backend.append.bind(backend);
+		backend.append = async (path, line) => {
+			entered.resolve();
+			await gate.promise;
+			await append(path, line);
+		};
+		user("other session");
+		await entered.promise;
+		manager.restoreState(snapshot);
+		gate.resolve();
+		await settle();
+		await manager.rewriteEntries();
+		await expectDurable();
+	});
+
 	it("does not apply an old deferred acknowledgement to a new session", async () => {
 		const { backend, manager, assistant, sessionFile } = await setup(false);
 		const gate = Promise.withResolvers<void>();
