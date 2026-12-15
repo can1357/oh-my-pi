@@ -9,10 +9,12 @@ import {
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import {
+	claimStage1Jobs,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	listStage1OutputsForGlobal,
 	markGlobalPhase2Succeeded,
+	markStage1SucceededWithOutput,
 	normalizeScopeCwd,
 	openMemoryDb,
 	tryClaimGlobalPhase2Job,
@@ -43,6 +45,16 @@ function linkWorktree(commonDir: string, worktree: string): void {
 	fs.writeFileSync(path.join(adminDir, "commondir"), "../..\n");
 	fs.writeFileSync(path.join(adminDir, "gitdir"), `${path.join(worktree, ".git")}\n`);
 	fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${adminDir}\n`);
+}
+
+/**
+ * The scope of `cwd`, which has to be its own scope: thread rows and job keys are normalized again wherever they are
+ * read back, so a key that moved on the second pass would split one project's phases over two keys.
+ */
+function scopeOf(cwd: string): string {
+	const scope = normalizeScopeCwd(cwd);
+	expect(normalizeScopeCwd(scope)).toBe(scope);
+	return scope;
 }
 
 const claimKind = (db: Database, cwd: string, nowSec: number) =>
@@ -109,14 +121,14 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 	});
 
 	it("maps a linked worktree and every folder in it onto the primary checkout", () => {
-		expect(normalizeScopeCwd(worktree)).toBe(keyOf(main));
-		expect(normalizeScopeCwd(path.join(worktree, web))).toBe(keyOf(path.join(main, web)));
+		expect(scopeOf(worktree)).toBe(keyOf(main));
+		expect(scopeOf(path.join(worktree, web))).toBe(keyOf(path.join(main, web)));
 	});
 
 	it("maps a worktree reached through a link to its parent folder", () => {
 		const parentLink = path.join(root, "worktrees-link");
 		fs.symlinkSync(path.dirname(worktree), parentLink, "junction");
-		expect(normalizeScopeCwd(path.join(parentLink, path.basename(worktree), web))).toBe(keyOf(path.join(main, web)));
+		expect(scopeOf(path.join(parentLink, path.basename(worktree), web))).toBe(keyOf(path.join(main, web)));
 	});
 
 	it("keeps a cwd that is not inside a linked worktree as it is", () => {
@@ -135,14 +147,14 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.symlinkSync(path.join(main, web), link, "junction");
 
 		for (const cwd of [trailing, path.join(main, web), link, submodule, unrelated, worktree]) {
-			expect(normalizeScopeCwd(cwd)).toBe(keyOf(cwd));
+			expect(scopeOf(cwd)).toBe(keyOf(cwd));
 		}
 	});
 
 	it("keeps the cwd of a worktree folder reached through a link", () => {
 		const link = path.join(root, "worktree-web-link");
 		fs.symlinkSync(path.join(worktree, web), link, "junction");
-		expect(normalizeScopeCwd(link)).toBe(keyOf(link));
+		expect(scopeOf(link)).toBe(keyOf(link));
 	});
 
 	it("keeps the cwd of a directory the repository does not list as a worktree", () => {
@@ -165,7 +177,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.writeFileSync(path.join(jjWorkspace, ".jj", "repo"), path.relative(path.join(jjWorkspace, ".jj"), jjRepo));
 
 		for (const cwd of [pointsAtPrimary, copy, moved, jjWorkspace]) {
-			expect(normalizeScopeCwd(cwd)).toBe(keyOf(cwd));
+			expect(scopeOf(cwd)).toBe(keyOf(cwd));
 		}
 	});
 
@@ -178,7 +190,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const vendor = path.join(worktree, "vendor", "lib");
 		fs.mkdirSync(path.join(vendor, "src"), { recursive: true });
 
-		for (const cwd of [vendor, path.join(vendor, "src")]) expect(normalizeScopeCwd(cwd)).toBe(keyOf(cwd));
+		for (const cwd of [vendor, path.join(vendor, "src")]) expect(scopeOf(cwd)).toBe(keyOf(cwd));
 	});
 
 	it("keeps the cwd of a checkout whose repository cannot be read, and still records the other threads", () => {
@@ -188,7 +200,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		fs.writeFileSync(path.join(broken, ".git"), Buffer.from([0xff, 0xfe, 0x00, 0x80]));
 		const agentDir = temp.join("agent");
 
-		expect(normalizeScopeCwd(broken)).toBe(keyOf(broken));
+		expect(scopeOf(broken)).toBe(keyOf(broken));
 		const memoryRoot = getMemoryRoot(agentDir, broken);
 		fs.rmSync(path.join(broken, ".git"));
 		expect(memoryRoot).toBe(getMemoryRoot(agentDir, broken));
@@ -217,8 +229,129 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		linkWorktree(bare, first);
 		linkWorktree(bare, second);
 
-		expect(normalizeScopeCwd(first)).toBe(keyOf(bare));
-		expect(normalizeScopeCwd(path.join(second, "src"))).toBe(keyOf(path.join(bare, "src")));
+		expect(scopeOf(first)).toBe(keyOf(bare));
+		expect(scopeOf(path.join(second, "src"))).toBe(keyOf(path.join(bare, "src")));
+	});
+
+	it("keeps the cwd of a worktree folder where the primary checkout holds a worktree of its own", () => {
+		// Re-rooted onto the primary checkout, the folder would sit inside that worktree, which maps one level up.
+		linkWorktree(path.join(main, ".git"), path.join(main, ".worktrees", "x"));
+		const plain = path.join(worktree, ".worktrees", "x", "y");
+		fs.mkdirSync(plain, { recursive: true });
+
+		expect(scopeOf(plain)).toBe(keyOf(plain));
+	});
+
+	it("consolidates the sessions of a bare repository's checkout kept inside another repository's linked worktree", () => {
+		// The checkout would map onto `<outer worktree>/inner.git`, which maps onto the outer primary checkout's folder in turn.
+		const outer = path.join(root, "outer");
+		const outerWorktree = path.join(root, "outer-worktree");
+		initRepository(path.join(outer, ".git"));
+		linkWorktree(path.join(outer, ".git"), outerWorktree);
+		const bare = path.join(outerWorktree, "inner.git");
+		initRepository(bare);
+		const checkout = path.join(root, "inner-checkout");
+		linkWorktree(bare, checkout);
+		const db = openMemoryDb(":memory:");
+		try {
+			// Phase 1 of a later session: it records the thread, extracts it, and marks the consolidation dirty under the
+			// key of the scope the claim carries.
+			upsertThreads(db, [
+				{ id: "in-bare", updatedAt: 1000, rolloutPath: "/b.jsonl", cwd: checkout, sourceKind: "cli" },
+			]);
+			const [claim] = claimStage1Jobs(db, {
+				nowSec: 5000,
+				threadScanLimit: 10,
+				maxRolloutsPerStartup: 5,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 0,
+				leaseSeconds: 60,
+				runningConcurrencyCap: 5,
+				workerId: "test",
+			});
+			markStage1SucceededWithOutput(db, {
+				threadId: claim.threadId,
+				ownershipToken: claim.ownershipToken,
+				sourceUpdatedAt: claim.sourceUpdatedAt,
+				rawMemory: "bare memory",
+				rolloutSummary: "bare summary",
+				rolloutSlug: null,
+				nowSec: 5001,
+				cwd: claim.cwd,
+			});
+
+			// Phase 2 reads the scope back from the session's own cwd.
+			expect(listStage1OutputsForGlobal(db, 100, checkout).map(output => output.rawMemory)).toEqual(["bare memory"]);
+			expect(claimKind(db, checkout, 5002)).toBe("claimed");
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("keeps the scope its threads were filed under when their worktree is removed", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			// Checkouts that share one session folder (`--session-dir`): every startup records all its sessions again,
+			// from the cwd their headers name.
+			const startup = (): void =>
+				upsertThreads(db, [
+					{ id: "in-main", updatedAt: 1000, rolloutPath: "/main.jsonl", cwd: main, sourceKind: "cli" },
+					{ id: "extracted", updatedAt: 1001, rolloutPath: "/x.jsonl", cwd: worktree, sourceKind: "cli" },
+					{ id: "waiting", updatedAt: 1002, rolloutPath: "/w.jsonl", cwd: worktree, sourceKind: "cli" },
+				]);
+			startup();
+			db.run(
+				"INSERT INTO stage1_outputs VALUES ('extracted', 1001, 'worktree memory', 'worktree summary', null, 999)",
+			);
+			enqueueGlobalWatermark(db, 1001, main);
+			consolidate(db, main, 6000);
+
+			// `git worktree remove`: the checkout and the repository's entry for it are gone, the sessions' headers are not.
+			fs.rmSync(worktree, { recursive: true });
+			fs.rmSync(path.join(main, ".git", "worktrees", path.basename(worktree)), { recursive: true });
+			startup();
+
+			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
+				{ id: "extracted", cwd: keyOf(main) },
+				{ id: "in-main", cwd: keyOf(main) },
+				{ id: "waiting", cwd: keyOf(main) },
+			]);
+			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.rawMemory)).toEqual(["worktree memory"]);
+			// Nothing moved, so there is nothing to consolidate again.
+			expect(claimKind(db, main, 6001)).toBe("skipped_not_dirty");
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("files a thread under its new project when the directory it recorded still exists", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			upsertThreads(db, [
+				{ id: "moved", updatedAt: 1000, rolloutPath: "/m.jsonl", cwd: worktree, sourceKind: "cli" },
+				{ id: "moved-in", updatedAt: 1000, rolloutPath: "/i.jsonl", cwd: worktree, sourceKind: "cli" },
+			]);
+			// `/move` rewrites a session's header cwd: the thread belongs to the folder it moved to from then on, whether that
+			// is a project of its own or a worktree folder the primary checkout does not have.
+			const elsewhere = path.join(root, "notes");
+			const onlyHere = path.join(worktree, "only-here");
+			fs.mkdirSync(elsewhere);
+			fs.mkdirSync(onlyHere);
+			upsertThreads(db, [
+				{ id: "moved", updatedAt: 1001, rolloutPath: "/m.jsonl", cwd: elsewhere, sourceKind: "cli" },
+				{ id: "moved-in", updatedAt: 1001, rolloutPath: "/i.jsonl", cwd: onlyHere, sourceKind: "cli" },
+			]);
+
+			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
+				{ id: "moved", cwd: keyOf(elsewhere) },
+				{ id: "moved-in", cwd: keyOf(path.join(main, "only-here")) },
+			]);
+			// They have no output, so no consolidation has anything new to do for them.
+			expect(claimKind(db, elsewhere, 6000)).toBe("skipped_not_dirty");
+			expect(claimKind(db, onlyHere, 6000)).toBe("skipped_not_dirty");
+		} finally {
+			closeMemoryDb(db);
+		}
 	});
 
 	it("reads in one checkout what a session in the other learned", async () => {

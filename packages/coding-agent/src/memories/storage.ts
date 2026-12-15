@@ -51,8 +51,9 @@ const DEFAULT_RETRY_REMAINING = 3;
  * repository's worktrees map under the bare repository itself. Everything else
  * keeps its cwd: plain checkouts, submodules, jj workspaces, other directories,
  * removed worktrees, and any directory the repository does not confirm as one
- * of its worktrees (a thread recorded while its worktree existed already
- * carries the primary path).
+ * of its worktrees, or whose re-rooted path would not be a scope of its own
+ * (a thread recorded while its worktree existed already carries the primary
+ * path, and {@link upsertThreads} keeps it there once the worktree is gone).
  *
  * On win32 the key is also case-folded.
  *
@@ -74,12 +75,24 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
 }
 
 /**
- * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. Discovery
- * accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms it: it lists the worktree, and
- * the same folder of the primary checkout is not another repository's (a submodule checked out there). jj workspaces
- * are not re-rooted: the natives expose nothing that confirms a workspace belongs to its repository.
+ * `cwd` re-rooted under its repository's primary checkout, or `undefined` when it keeps its own scope. A scope key is
+ * normalized again wherever it is read back (thread rows, job keys), so the result has to be its own scope: a re-rooted
+ * path that would be re-rooted again is not one, and the folder keeps its cwd. That happens to the checkouts of a bare
+ * repository kept inside another repository's linked worktree, and to a worktree folder where the primary checkout
+ * holds a worktree of its own.
  */
 function primaryCheckoutPath(cwd: string): string | undefined {
+	const scope = rerootedPath(cwd);
+	return scope !== undefined && rerootedPath(scope) === undefined ? scope : undefined;
+}
+
+/**
+ * One re-rooting step. Discovery accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms
+ * it: it lists the worktree, and the same folder of the primary checkout is not another repository's (a submodule
+ * checked out there). jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace belongs to
+ * its repository.
+ */
+function rerootedPath(cwd: string): string | undefined {
 	// Discovery throws on "" (a session file without a header cwd) and reads a relative path against the process cwd.
 	if (!path.isAbsolute(cwd)) return undefined;
 	try {
@@ -203,6 +216,11 @@ export function clearMemoryData(db: Database, cwd: string): void {
 	clear();
 }
 
+/**
+ * Record threads under their project scope ({@link normalizeScopeCwd} of the cwd their session header names). A thread
+ * whose directory is gone keeps the scope it was filed under, and an extracted output that moves into another scope
+ * marks that scope's consolidation dirty.
+ */
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
 	if (threads.length === 0) return;
 	const stmt = db.prepare(`
@@ -214,9 +232,9 @@ ON CONFLICT(id) DO UPDATE SET
 	cwd = excluded.cwd,
 	source_kind = excluded.source_kind
 `);
-	const stored = db.prepare<{ cwd: string; sourceUpdatedAt: number }, [string]>(`
+	const stored = db.prepare<{ cwd: string; sourceUpdatedAt: number | null }, [string]>(`
 SELECT t.cwd AS cwd, o.source_updated_at AS sourceUpdatedAt
-FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
+FROM threads t LEFT JOIN stage1_outputs o ON o.thread_id = t.id
 WHERE t.id = ?
 `);
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
@@ -229,10 +247,16 @@ WHERE t.id = ?
 				scopes.set(row.cwd, scope);
 			}
 			const before = stored.get(row.id);
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, scope, row.sourceKind);
+			// The directory the thread recorded is gone (a worktree removed after its sessions were filed under the primary
+			// checkout), so it cannot be re-rooted any more. That is no evidence that the thread changed projects: it keeps the
+			// scope it was filed under. A directory that exists is a project of its own, as after a session's `/move`.
+			const filedUnder = before && before.cwd !== scope && !fs.existsSync(row.cwd) ? before.cwd : scope;
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind);
 			// An extracted output that moves into another scope (a worktree's rows re-keyed onto the primary checkout)
 			// now belongs to that scope's consolidation, which nothing else marks dirty: the output is not re-extracted.
-			if (before && before.cwd !== scope) markMovedOutput(db, scope, before.sourceUpdatedAt);
+			if (before?.sourceUpdatedAt != null && before.cwd !== filedUnder) {
+				markMovedOutput(db, filedUnder, before.sourceUpdatedAt);
+			}
 		}
 	});
 	// The transaction reads before it writes. A deferred one already holds a read lock when it reaches the write, and SQLite

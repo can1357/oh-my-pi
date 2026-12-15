@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Local memory is shared by every linked git worktree of a repository: a worktree session reads, feeds and consolidates the same memory as the main checkout instead of starting with an empty one of its own, and the worktrees of a bare repository share one memory under the bare repository; a worktree's own memory folder from earlier versions is no longer read ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+- Local memory is shared by every linked git worktree of a repository: a worktree session reads, feeds and consolidates the same memory as the main checkout instead of starting with an empty one of its own, and the worktrees of a bare repository share one memory under the bare repository; removing a worktree keeps what its sessions already added; a worktree's own memory folder from earlier versions is no longer read ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.7.1] - 2026-12-17
 
