@@ -45,7 +45,7 @@ import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
-import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentCompactionThresholdOverrides, cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 type Request = Partial<StructuredSubagentRequest>;
 type Config = Record<string, unknown>;
@@ -357,6 +357,82 @@ describe("structured subagent policy", () => {
 			"Eval-defined tools are unavailable in plan mode.",
 		);
 		expect(discover).not.toHaveBeenCalled();
+	});
+
+	it("skips unrelated overrides on sibling spawns without sharing mutable policy records", async () => {
+		mockDiscovery();
+		const parent = session({
+			config: {
+				"task.agentCompactionThresholdOverrides": { worker: "80%", other: 90000 },
+				"task.agentAccountPools": { worker: { mock: [] } },
+			},
+		});
+		const thresholds = cfgTaskAgentCompactionThresholdOverrides.get(parent.settings);
+		let visits = 0;
+		Object.defineProperty(thresholds, "other", {
+			enumerable: true,
+			get() {
+				visits++;
+				return 90000;
+			},
+		});
+		const call = request({ session: parent });
+		const [first, sibling] = await Promise.all([
+			resolveEffectiveSubagentPolicy(call),
+			resolveEffectiveSubagentPolicy({ ...call, invocationKind: "eval" }),
+		]);
+		if (!first.compactionThresholdOverride || !first.oauthAccountPools) throw new Error("Missing worker overrides");
+		first.compactionThresholdOverride.thresholdPercent = 1;
+		Reflect.deleteProperty(first.oauthAccountPools, "mock");
+
+		const expected = { compactionThresholdOverride: PERCENT_80, oauthAccountPools: { mock: [] } };
+		expect(sibling).toMatchObject(expected);
+		expect(await resolveEffectiveSubagentPolicy(call)).toMatchObject(expected);
+		expect(visits).toBeLessThanOrEqual(1);
+	});
+
+	it("keeps session overlays separate and follows parent changes after clearing an override", async () => {
+		mockDiscovery();
+		const root = Settings.isolated({ "task.agentCompactionThresholdOverrides": {} });
+		const child = root.overlay({ "task.agentCompactionThresholdOverrides": { worker: 90000 } });
+		const parentCall = request({ session: session({ settings: root }) });
+		const childCall = request({ session: session({ settings: child }) });
+		const [parent, overlay] = await Promise.all([
+			resolveEffectiveSubagentPolicy(parentCall),
+			resolveEffectiveSubagentPolicy(childCall),
+		]);
+		expect(parent.compactionThresholdOverride).toBeUndefined();
+		expect(overlay.compactionThresholdOverride).toEqual({ thresholdPercent: -1, thresholdTokens: 90000 });
+
+		cfgTaskAgentCompactionThresholdOverrides.clearOverride(child);
+		expect((await resolveEffectiveSubagentPolicy(childCall)).compactionThresholdOverride).toBeUndefined();
+		cfgTaskAgentCompactionThresholdOverrides.override(root, { worker: "80%" });
+		expect((await resolveEffectiveSubagentPolicy(childCall)).compactionThresholdOverride).toEqual(PERCENT_80);
+		cfgTaskAgentCompactionThresholdOverrides.override(root, { worker: null });
+		expect((await resolveEffectiveSubagentPolicy(childCall)).compactionThresholdOverride).toBeUndefined();
+	});
+
+	it("applies changed and cleared overrides to the next batch after a file reload", async () => {
+		mockDiscovery();
+		await using live = await liveSettings(
+			"task:\n  agentCompactionThresholdOverrides: { worker: 90000 }\n  agentCacheRetentionOverrides: { worker: long }\n  agentAccountPools: { worker: { mock: [alpha] } }\n",
+		);
+		const call = request({ session: session({ cwd: live.projectDir, settings: live.settings }) });
+		expect(await resolveEffectiveSubagentPolicy(call)).toMatchObject({
+			compactionThresholdOverride: { thresholdPercent: -1, thresholdTokens: 90000 },
+			cacheRetentionOverride: "long",
+			oauthAccountPools: { mock: ["alpha"] },
+		});
+		await Bun.write(
+			live.configPath,
+			'task:\n  agentCompactionThresholdOverrides: { worker: "80%" }\n  agentCacheRetentionOverrides: { worker: null }\n  agentAccountPools: { worker: { __proto__: [] } }\n',
+		);
+		const batch = await Promise.all([resolveEffectiveSubagentPolicy(call), resolveEffectiveSubagentPolicy(call)]);
+		for (const policy of batch) {
+			expect(policy.compactionThresholdOverride).toEqual(PERCENT_80);
+			expect(policy.cacheRetentionOverride).toBeUndefined();
+			expect(Object.getOwnPropertyDescriptor(policy.oauthAccountPools, "__proto__")?.value).toEqual([]);
+		}
 	});
 
 	it("reloads project task, retry, and service-tier policy before each launch", async () => {

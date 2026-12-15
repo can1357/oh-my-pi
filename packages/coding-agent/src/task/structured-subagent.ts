@@ -24,6 +24,7 @@ import {
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import type { Derived } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -487,6 +488,27 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 	return promise;
 }
 
+// Sibling spawns share normalization until the corresponding setting changes.
+function agentOverride<T>(setting: Derived<Record<string, unknown>>, validate: (value: unknown) => Record<string, T>) {
+	const overrides = setting.map(raw => {
+		// The default empty record needs neither a normalized copy nor a lookup per spawn.
+		for (const _ in raw) return validate(raw);
+		return undefined;
+	});
+	return (settings: Settings, name: string) => {
+		const values = overrides.get(settings);
+		return values && Object.hasOwn(values, name) ? values[name] : undefined;
+	};
+}
+
+const serviceTierFor = agentOverride(cfgTaskAgentServiceTierOverrides, validateAgentServiceTierOverrides);
+const compactionThresholdFor = agentOverride(
+	cfgTaskAgentCompactionThresholdOverrides,
+	validateAgentCompactionThresholdOverrides,
+);
+const cacheRetentionFor = agentOverride(cfgTaskAgentCacheRetentionOverrides, validateAgentCacheRetentionOverrides);
+const accountPoolsFor = agentOverride(cfgTaskAgentAccountPools, validateAgentAccountPools);
+
 /**
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
@@ -545,26 +567,14 @@ export async function resolveEffectiveSubagentPolicy(
 		}
 	}
 	const agentModelOverrides = cfgTaskAgentModelOverrides.get(request.session.settings);
-	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
-		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
-	);
-	const serviceTierOverride =
-		agent.serviceTier ??
-		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
-	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
-		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
-	);
-	const compactionThresholdOverride = Object.hasOwn(compactionThresholdOverrides, agentName)
-		? compactionThresholdOverrides[agentName]
-		: undefined;
-	const cacheRetentionOverrides = validateAgentCacheRetentionOverrides(
-		cfgTaskAgentCacheRetentionOverrides.get(request.session.settings),
-	);
-	const cacheRetentionOverride = Object.hasOwn(cacheRetentionOverrides, agentName)
-		? cacheRetentionOverrides[agentName]
-		: undefined;
-	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
-	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
+	const configuredTier = serviceTierFor(request.session.settings, agentName);
+	const serviceTierOverride = agent.serviceTier ?? configuredTier;
+	// Each policy owns its threshold pair and provider map, not the cached records.
+	const threshold = compactionThresholdFor(request.session.settings, agentName);
+	const compactionThresholdOverride = threshold && { ...threshold };
+	const cacheRetentionOverride = cacheRetentionFor(request.session.settings, agentName);
+	const pools = accountPoolsFor(request.session.settings, agentName);
+	const oauthAccountPools: OAuthAccountPools | undefined = pools && Object.assign(Object.create(null), pools);
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
