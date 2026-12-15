@@ -18,35 +18,17 @@ import {
 	markStage1SucceededWithOutput,
 	normalizeScopeCwd,
 	openMemoryDb,
+	rekeyStoredThreads,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
+import { initRepository, linkWorktree } from "../helpers/worktree-layout";
 
 const learnedLessonWorker = path.join(import.meta.dir, "..", "fixtures", "learned-lesson-worker.ts");
 
 /** The key `normalizeScopeCwd` gives a path that keeps its own scope: win32 also folds the separators and the casing. */
 const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.replaceAll("/", "\\").toLowerCase() : cwd);
-
-/** The git directory of a repository (`<checkout>/.git`, or a bare repository itself), as far as discovery looks. */
-function initRepository(gitDir: string): void {
-	fs.mkdirSync(gitDir, { recursive: true });
-	fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
-}
-
-/**
- * What `git worktree add` leaves behind: the worktree's `.git` pointer, and its entry under the common dir, which
- * records the worktree's `.git` file in `gitdir`. The test container has no git, so the layout is written by hand.
- */
-function linkWorktree(commonDir: string, worktree: string): void {
-	const adminDir = path.join(commonDir, "worktrees", path.basename(worktree));
-	fs.mkdirSync(adminDir, { recursive: true });
-	fs.mkdirSync(worktree, { recursive: true });
-	fs.writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feature\n");
-	fs.writeFileSync(path.join(adminDir, "commondir"), "../..\n");
-	fs.writeFileSync(path.join(adminDir, "gitdir"), `${path.join(worktree, ".git")}\n`);
-	fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${adminDir}\n`);
-}
 
 /**
  * The scope of `cwd`, which has to be its own scope: thread rows and job keys are normalized again wherever they are
@@ -62,8 +44,9 @@ const claimKind = (db: Database, cwd: string, nowSec: number) =>
 	tryClaimGlobalPhase2Job(db, { workerId: "test", leaseSeconds: 60, nowSec, cwd }).kind;
 
 /**
- * Run `hook` once, right after the lookup of a thread's previous scope returns inside `upsertThreads`: the moment a
- * session on another connection could commit between that read and the write that follows it.
+ * Run `hook` once, right after the lookup of a thread's previous scope (or of its output) returns inside `upsertThreads`
+ * or `rekeyStoredThreads`: the moment a session on another connection could commit between that read and the write that
+ * follows it.
  */
 function afterScopeLookup(db: Database, hook: () => void): void {
 	const prepare = db.prepare.bind(db);
@@ -86,6 +69,24 @@ function afterScopeLookup(db: Database, hook: () => void): void {
 			return statement;
 		},
 	});
+}
+
+/**
+ * Have `other` try to commit a row in the middle of `db`'s lookup. The other session gives up at once instead of waiting
+ * for the write lock, so a lock `db` holds shows. Returns what became of the attempt.
+ */
+function writeDuringLookup(db: Database, other: Database): () => string {
+	other.exec("PRAGMA busy_timeout = 0");
+	let result = "not attempted";
+	afterScopeLookup(db, () => {
+		try {
+			other.run("INSERT INTO threads VALUES ('other', 1, '/other.jsonl', '/elsewhere', 'cli')");
+			result = "committed";
+		} catch (error) {
+			result = isSqliteBusyError(error) ? "refused" : `failed: ${error}`;
+		}
+	});
+	return () => result;
 }
 
 /** Claim the consolidation of `cwd` and fail it, as a run does when its model errors: the next attempt waits `delaySec`. */
@@ -633,17 +634,7 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		const file = temp.join("agent.db");
 		const db = openMemoryDb(file);
 		const other = openMemoryDb(file);
-		// The other session gives up at once instead of waiting for the write lock, so a lock the upsert holds shows.
-		other.exec("PRAGMA busy_timeout = 0");
-		let otherWrite = "not attempted";
-		afterScopeLookup(db, () => {
-			try {
-				other.run("INSERT INTO threads VALUES ('other', 1, '/other.jsonl', '/elsewhere', 'cli')");
-				otherWrite = "committed";
-			} catch (error) {
-				otherWrite = isSqliteBusyError(error) ? "refused" : `failed: ${error}`;
-			}
-		});
+		const otherWrite = writeDuringLookup(db, other);
 		try {
 			upsertThreads(db, [
 				{ id: "in-worktree", updatedAt: 1000, rolloutPath: "/w.jsonl", cwd: worktree, sourceKind: "cli" },
@@ -651,7 +642,83 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 
 			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "in-worktree", cwd: keyOf(main) }]);
 			// The upsert held the write lock when it looked the thread up, so the other session had to wait.
-			expect(otherWrite).toBe("refused");
+			expect(otherWrite()).toBe("refused");
+		} finally {
+			closeMemoryDb(other);
+			closeMemoryDb(db);
+		}
+	});
+
+	it("re-keys the stored rows an older version filed under a worktree's path", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			const removed = path.join(root, "worktrees", "removed");
+			const notes = path.join(root, "notes");
+			fs.mkdirSync(notes);
+			const filings: Array<[id: string, cwd: string]> = [
+				["in-worktree", worktree],
+				["in-subfolder", path.join(worktree, web)],
+				["in-main", main],
+				["in-removed", removed],
+				["in-notes", notes],
+			];
+			for (const [id, cwd] of filings) {
+				db.run("INSERT INTO threads VALUES (?, 1000, '/t.jsonl', ?, 'cli')", [id, cwd]);
+			}
+
+			rekeyStoredThreads(db);
+
+			// The worktree's rows follow it onto the primary checkout; a plain checkout, a directory that is gone and an
+			// unrelated folder keep their filing (win32 also folds the key of each).
+			expect(db.query("SELECT id, cwd FROM threads ORDER BY id").all()).toEqual([
+				{ id: "in-main", cwd: keyOf(main) },
+				{ id: "in-notes", cwd: keyOf(notes) },
+				{ id: "in-removed", cwd: keyOf(removed) },
+				{ id: "in-subfolder", cwd: keyOf(path.join(main, web)) },
+				{ id: "in-worktree", cwd: keyOf(main) },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	it("re-keys the stored rows without waiting for a write lock when none has to move", () => {
+		const file = temp.join("agent.db");
+		const db = openMemoryDb(file);
+		const other = openMemoryDb(file);
+		try {
+			for (const [id, cwd] of [
+				["in-main", keyOf(main)],
+				["in-removed", keyOf(path.join(root, "worktrees", "removed"))],
+			]) {
+				db.run("INSERT INTO threads VALUES (?, 1000, '/t.jsonl', ?, 'cli')", [id, cwd]);
+			}
+			db.exec("PRAGMA busy_timeout = 0");
+			// Every startup runs the pass, and other sessions write to the same database at the same time.
+			other.exec("BEGIN IMMEDIATE");
+
+			expect(() => rekeyStoredThreads(db)).not.toThrow();
+		} finally {
+			other.exec("ROLLBACK");
+			closeMemoryDb(other);
+			closeMemoryDb(db);
+		}
+	});
+
+	it("re-keys the stored rows under the write lock when another session commits while it looks up their output", () => {
+		const file = temp.join("agent.db");
+		const db = openMemoryDb(file);
+		const other = openMemoryDb(file);
+		const otherWrite = writeDuringLookup(db, other);
+		try {
+			db.run("INSERT INTO threads VALUES ('in-worktree', 1000, '/w.jsonl', ?, 'cli')", [worktree]);
+
+			rekeyStoredThreads(db);
+
+			expect(db.query("SELECT id, cwd FROM threads WHERE id = 'in-worktree'").all()).toEqual([
+				{ id: "in-worktree", cwd: keyOf(main) },
+			]);
+			expect(otherWrite()).toBe("refused");
 		} finally {
 			closeMemoryDb(other);
 			closeMemoryDb(db);

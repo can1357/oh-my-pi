@@ -265,6 +265,39 @@ WHERE t.id = ?
 	tx.immediate(threads);
 }
 
+/**
+ * Re-key the thread rows already stored to the scope their cwd resolves to now. A startup scans the session folder of its
+ * own checkout only, while claims and the listing of a consolidation read the whole table, so the rows an earlier version
+ * filed under a worktree's own path (a worktree that has not started since) would be extracted into the primary
+ * checkout's scope yet stay out of its listing, and that consolidation would run without them. They move onto the
+ * primary checkout's scope with the rules of {@link upsertThreads}: a directory that is gone keeps its filing, and an
+ * extracted output that moves marks the target scope's consolidation dirty. Rows under their own scope are not written,
+ * and each distinct stored cwd is resolved once, not once per row.
+ */
+export function rekeyStoredThreads(db: Database): void {
+	const moves: Array<[from: string, to: string]> = [];
+	for (const { cwd } of db.prepare<{ cwd: string }, []>("SELECT DISTINCT cwd FROM threads").all()) {
+		const scope = normalizeScopeCwd(cwd);
+		if (scope !== cwd) moves.push([cwd, scope]);
+	}
+	if (moves.length === 0) return;
+	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string]>(`
+SELECT MAX(o.source_updated_at) AS sourceUpdatedAt
+FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
+WHERE t.cwd = ?
+`);
+	const move = db.prepare("UPDATE threads SET cwd = ? WHERE cwd = ?");
+	const tx = db.transaction(() => {
+		for (const [from, to] of moves) {
+			const sourceUpdatedAt = newestOutput.get(from)?.sourceUpdatedAt ?? null;
+			move.run(to, from);
+			if (sourceUpdatedAt !== null) markMovedOutput(db, to, sourceUpdatedAt);
+		}
+	});
+	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.
+	tx.immediate();
+}
+
 function ensureStage1Job(db: Database, threadId: string): void {
 	db.prepare(`
 INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark)

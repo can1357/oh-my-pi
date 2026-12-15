@@ -53,6 +53,7 @@ import {
 	markStage1SucceededWithOutput,
 	normalizeScopeCwd,
 	openMemoryDb,
+	rekeyStoredThreads,
 	type Stage1Claim,
 	type Stage1OutputRow,
 	tryClaimGlobalPhase2Job,
@@ -446,6 +447,8 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
+		// The claims below and the listing of phase 2 read every row, not only the ones this checkout's session folder gave.
+		rekeyStoredThreads(db);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,

@@ -1,0 +1,171 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getMemoryRoot, startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
+import { closeMemoryDb, listStage1OutputsForGlobal, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "../helpers/settings-test-state";
+import { initRepository, linkWorktree } from "../helpers/worktree-layout";
+
+/** The key an unchanged path gets: win32 also folds the separators and the casing. */
+const keyOf = (cwd: string): string => (process.platform === "win32" ? cwd.replaceAll("/", "\\").toLowerCase() : cwd);
+
+function answer(payload: object): AssistantMessage {
+	return {
+		stopReason: "end_turn",
+		content: [{ type: "text", text: JSON.stringify(payload) }],
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+	} as unknown as AssistantMessage;
+}
+
+describe("memory startup takes in the threads an older version filed under a worktree path", () => {
+	let temp: TempDir;
+	let agentDir: string;
+	let main: string;
+	let worktree: string;
+	let rollout: string;
+	let savedXdgData: string | undefined;
+	let savedXdgState: string | undefined;
+
+	beforeEach(() => {
+		savedXdgData = process.env.XDG_DATA_HOME;
+		savedXdgState = process.env.XDG_STATE_HOME;
+		process.env.XDG_DATA_HOME = "/nonexistent-xdg-data";
+		process.env.XDG_STATE_HOME = "/nonexistent-xdg-state";
+		temp = TempDir.createSync("omp-memory-startup-rekey-");
+		const root = fs.realpathSync.native(temp.path());
+		agentDir = path.join(root, "agent");
+		main = path.join(root, "projects", "app");
+		worktree = path.join(root, "worktrees", "feature-x");
+		initRepository(path.join(main, ".git"));
+		linkWorktree(path.join(main, ".git"), worktree);
+		// The worktree's session lives in its own folder, which a startup in the main checkout never reads.
+		rollout = path.join(agentDir, "sessions", "worktree", "thread-w.jsonl");
+		fs.mkdirSync(path.dirname(rollout), { recursive: true });
+		fs.writeFileSync(
+			rollout,
+			[
+				{ type: "session", id: "thread-w", cwd: worktree },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		restoreEnvValue("XDG_DATA_HOME", savedXdgData);
+		restoreEnvValue("XDG_STATE_HOME", savedXdgState);
+		temp.removeSync();
+	});
+
+	/** What a version without repository-wide scopes left in the agent database: the thread filed under the worktree's path. */
+	function storeThread(extracted: boolean): void {
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			const updatedAt = Math.floor(Date.now() / 1000) - 120;
+			db.run("INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, ?, ?, ?, 'cli')", [
+				"thread-w",
+				updatedAt,
+				rollout,
+				worktree,
+			]);
+			if (extracted) {
+				db.run(
+					"INSERT INTO stage1_outputs VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+					["thread-w", updatedAt, updatedAt],
+				);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+	}
+
+	/** One startup of a session in the main checkout; resolves once its pipeline has run. */
+	async function startInMain(): Promise<void> {
+		const sessionDir = path.join(agentDir, "sessions", "main");
+		const sessionFile = path.join(sessionDir, "current-session.jsonl");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: main })}\n`);
+		const settings = Settings.isolated({
+			"memory.backend": "local",
+			"memories.minRolloutIdleHours": 0,
+			"memories.phase2HeartbeatSeconds": 1,
+		});
+		const model = { provider: "openai", id: "test-model", name: "test-model", contextWindow: 32_000 } as Model;
+		const modelRegistry = {
+			find: vi.fn(() => model),
+			getAll: vi.fn(() => [model]),
+			getApiKey: vi.fn(async () => "test-api-key"),
+			resolver: vi.fn(() => async () => "test-api-key"),
+		};
+		const settled = Promise.withResolvers<void>();
+		const session = {
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getSessionDir: () => sessionDir,
+				getSessionId: () => "current-thread",
+				getCwd: () => main,
+				getBranch: () => [],
+				appendCustomEntry: () => "",
+			},
+			settings,
+			model,
+			modelRegistry,
+			proposeHeadRefresh: vi.fn(async () => settled.resolve()),
+		};
+		startMemoryStartupTask({
+			session: session as unknown as AgentSession,
+			settings,
+			modelRegistry: modelRegistry as unknown as ModelRegistry,
+			agentDir,
+			taskDepth: 0,
+		});
+		await settled.promise;
+	}
+
+	it.each([
+		["not extracted yet", false],
+		["extracted before the upgrade", true],
+	] as const)("consolidates a thread %s into the main checkout's memory", async (_label, extracted) => {
+		storeThread(extracted);
+		// The main checkout has consolidated memory of its own, from a time before its rows were in the database.
+		const root = getMemoryRoot(agentDir, main);
+		fs.mkdirSync(root, { recursive: true });
+		fs.writeFileSync(path.join(root, "MEMORY.md"), "# Old memory");
+		fs.writeFileSync(path.join(root, "memory_summary.md"), "Old summary");
+		const phase2 = answer({ memory_md: "# New memory", memory_summary: "New summary", skills: [] });
+		const complete = vi.spyOn(ai, "completeSimple");
+		if (!extracted) {
+			complete.mockResolvedValueOnce(
+				answer({
+					rollout_summary: "Worktree summary",
+					rollout_slug: "worktree",
+					raw_memory: "Worktree raw memory",
+				}),
+			);
+		}
+		complete.mockResolvedValueOnce(phase2);
+
+		await startInMain();
+
+		// Extraction (when it was due) and the consolidation of the main checkout, which has the thread's output to read.
+		expect(complete).toHaveBeenCalledTimes(extracted ? 1 : 2);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			expect(db.query("SELECT id, cwd FROM threads").all()).toEqual([{ id: "thread-w", cwd: keyOf(main) }]);
+			expect(listStage1OutputsForGlobal(db, 100, main).map(output => output.threadId)).toEqual(["thread-w"]);
+		} finally {
+			closeMemoryDb(db);
+		}
+		expect(fs.readdirSync(path.join(root, "rollout_summaries"))).toEqual(["thread-w-worktree.md"]);
+		expect(fs.readFileSync(path.join(root, "MEMORY.md"), "utf8").trim()).toBe("# New memory");
+		expect(fs.readFileSync(path.join(root, "memory_summary.md"), "utf8").trim()).toBe("New summary");
+	});
+});
