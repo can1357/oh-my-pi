@@ -50,7 +50,7 @@ function visibleRows(...keys: string[]): string {
 }
 
 describe("tree selector entry labels", () => {
-	it("shows and searches a structured Spotlight delta in the default tree rather than hiding it as bookkeeping", () => {
+	it.each(["spotlight", "spotlit"])("finds a structured Spotlight delta by %s in the default tree", query => {
 		const root = messageNode("user", "start");
 		const delta = treeNode(
 			{
@@ -68,7 +68,7 @@ describe("tree selector entry labels", () => {
 			{ columns: 120, rows: 24 },
 		);
 		try {
-			term.type("spotlight");
+			term.type(query);
 			const rows = term.screen().join("\n");
 			expect(rows).toContain("Spotlit · on model switch · 710 → 220 tokens");
 			expect(rows).not.toContain("shake-delta-v1");
