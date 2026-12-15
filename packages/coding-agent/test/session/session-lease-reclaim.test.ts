@@ -132,7 +132,7 @@ try {
 	fs.writeFileSync(ready, "ready");
 	setInterval(() => {}, 1000);
 } catch (error) {
-	fs.writeFileSync(ready + ".failed", String(error));
+	fs.writeFileSync(ready + ".failed", error instanceof Error && error.stack ? error.stack : String(error));
 	process.exit(1);
 }
 `;
