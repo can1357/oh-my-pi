@@ -59,6 +59,7 @@ export interface PythonToolInvokeOptions {
 	sessionId: string;
 	interpreter?: string;
 	kernelOwnerId?: string;
+	kernelIdleTtlMs?: number;
 	toolSession: ToolSession;
 	parentToolCallId?: string;
 	signal?: AbortSignal;
@@ -89,6 +90,8 @@ export interface PythonExecutorOptions {
 	kernelOwnerId?: string;
 	/** Kernel mode (session reuse vs per-call) */
 	kernelMode?: PythonKernelMode;
+	/** Idle TTL (ms) for retained session kernels; 0/absent disables expiry. */
+	kernelIdleTtlMs?: number;
 	/**
 	 * Explicit interpreter path (`python.interpreter` resolved from the
 	 * session's settings). Skips automatic runtime discovery when set.
@@ -504,6 +507,7 @@ async function invokePythonToolRequest(
 		sessionId: options.sessionId,
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
+		kernelIdleTtlMs: options.kernelIdleTtlMs,
 	});
 	if (!kernel) throw new EvalKernelNotRunningError("Python");
 
@@ -512,6 +516,7 @@ async function invokePythonToolRequest(
 		sessionId: options.sessionId,
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
+		kernelIdleTtlMs: options.kernelIdleTtlMs,
 		toolSession: options.toolSession,
 		signal: options.signal,
 	};
@@ -529,6 +534,13 @@ async function invokePythonToolRequest(
 		return { execution, envelope: execution.reply };
 	} finally {
 		unregister();
+		sessionRegistry.touchLiveKernel(cwd, {
+			cwd,
+			sessionId: options.sessionId,
+			interpreter: options.interpreter,
+			kernelOwnerId: options.kernelOwnerId,
+			kernelIdleTtlMs: options.kernelIdleTtlMs,
+		});
 	}
 }
 

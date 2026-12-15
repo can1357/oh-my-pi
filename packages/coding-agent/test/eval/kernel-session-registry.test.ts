@@ -9,6 +9,7 @@ interface TestOptions {
 	signal?: AbortSignal;
 	deadlineMs?: number;
 	claimKernelRestartNotice?: () => boolean;
+	kernelIdleTtlMs?: number;
 }
 
 interface TestResult {
@@ -396,6 +397,67 @@ describe("kernel restart notice claim", () => {
 			expect(fake.kernels).toHaveLength(2);
 		},
 	);
+
+	it("expires an idle kernel proactively and reports the loss once", async () => {
+		await using fake = claimingRegistry();
+		const ttl = { kernelIdleTtlMs: 30 };
+		expect(await fake.cell("first", ttl)).toBe("none");
+		await Bun.sleep(80);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
+		expect(fake.kernels[0]?.alive).toBe(false);
+		expect(await fake.cell("after idle expiry", ttl)).toBe("notice");
+		expect(await fake.cell("after notice", ttl)).toBe("none");
+		expect(fake.kernels).toHaveLength(2);
+	});
+
+	it("with ttl 0 never expires and use resets the idle clock", async () => {
+		await using fake = claimingRegistry();
+		expect(await fake.cell("no ttl", { kernelIdleTtlMs: 0 })).toBe("none");
+		await Bun.sleep(70);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+		const ttl = { kernelIdleTtlMs: 50 };
+		expect(await fake.cell("arm", ttl)).toBe("none");
+		await Bun.sleep(30);
+		expect(await fake.cell("reuse", ttl)).toBe("none");
+		await Bun.sleep(30);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+		await Bun.sleep(70);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
+		expect(await fake.cell("after expiry", ttl)).toBe("notice");
+	});
+
+	it("does not expire mid-cell; expires one ttl after the cell settles", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const fake = createFakeRegistry(async (_kernel, code, runOptions) => {
+			const restarted = runOptions.claimKernelRestartNotice?.() ?? false;
+			if (code === "long") {
+				started.resolve();
+				await release.promise;
+			}
+			return { cancelled: false, value: restarted ? "notice" : "none" };
+		});
+		try {
+			const ttl = { kernelIdleTtlMs: 30 };
+			const running = fake.run("long", { sessionId: "mid-cell", ...ttl });
+			await started.promise;
+			await Bun.sleep(80);
+			expect(fake.kernels[0]?.shutdowns).toBe(0);
+			release.resolve();
+			expect((await running).value).toBe("none");
+			await Bun.sleep(15);
+			expect(fake.kernels[0]?.shutdowns).toBe(0);
+			await Bun.sleep(70);
+			expect(fake.kernels[0]?.shutdowns).toBe(1);
+			const next = await fake.run("next", { sessionId: "mid-cell", ...ttl });
+			expect(next.value).toBe("notice");
+			const after = await fake.run("after", { sessionId: "mid-cell", ...ttl });
+			expect(after.value).toBe("none");
+		} finally {
+			release.resolve();
+			await fake.registry.disposeAll();
+		}
+	});
 
 	it("gives no notice after disposeAll or an explicit reset", async () => {
 		await using fake = claimingRegistry();
