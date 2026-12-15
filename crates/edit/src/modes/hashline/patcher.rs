@@ -966,8 +966,15 @@ pub fn stage_patch(
 			},
 			// An unresolved URL stays typed and trailer-free (apply_patch's
 			// `wrap_file_error` precedent) so the host can resolve it and
-			// retry; it must not be swallowed into the unseen-lines aggregate.
-			Err(err @ EditError::UnresolvedUrl(_)) => return Err(err),
+			// retry. But when an unseen-lines reply is already pending, its
+			// rows were recorded as seen before the diagnostic was built:
+			// returning the bare URL would discard that diagnostic, and the
+			// host's retry of the same payload would then pass the guard on
+			// rows the model never saw. Defer to the aggregate below (the
+			// URL is already recorded in `files.unresolved` when it missed
+			// the resolution table; the walk ends there, so nothing writes).
+			Err(err @ EditError::UnresolvedUrl(_)) if replies.is_empty() => return Err(err),
+			Err(EditError::UnresolvedUrl(_)) => break,
 			Err(err) if replies.is_empty() => return Err(append_rejection_trailer(err, patch)),
 			// Unseen-line replies name their file; `InFile` would repeat its
 			// atomicity trailer once per file.
@@ -1043,10 +1050,6 @@ fn append_multi_section_trailer(message: String, patch: &Patch) -> String {
 
 fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
 	match err {
-		// Leave an unresolved URL completely intact (no trailer, no
-		// conversion) so the host retry fires, even when other sections
-		// were staged: `apply_patch`'s `wrap_file_error` precedent.
-		EditError::UnresolvedUrl(_) => err,
 		EditError::Rejected { reason, message } => {
 			EditError::rejected(reason, append_multi_section_trailer(message, patch))
 		},

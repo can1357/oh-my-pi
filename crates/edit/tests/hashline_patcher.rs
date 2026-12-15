@@ -1,7 +1,7 @@
 mod common;
 
 use omp_edit::{
-	EditMode, ModeEngine,
+	EditError, EditMode, ModeEngine, UrlAnswer,
 	modes::hashline::{
 		HashlineEngine,
 		patcher::{no_change_diagnostic, no_change_loop_diagnostic},
@@ -1158,8 +1158,12 @@ async fn multi_section_duplicate_target_rejection_names_sibling_and_keeps_apply_
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the duplicate-target diagnostic
+	// already names the rejected section (a.txt) before the trailer lists
+	// every section in input order.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
 	assert!(
-		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
 	assert!(error.contains("carry forward"), "{error}");
@@ -1196,8 +1200,11 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the unseen-lines diagnostic already
+	// names the rejected section (a.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
 	assert!(
-		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
 	assert!(error.contains("carry forward"), "{error}");
@@ -1215,4 +1222,107 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 		.expect("identical resend applies after the reply revealed the unseen rows");
 	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
 	assert_eq!(workspace.read("b.txt").as_deref(), Some("B\n"));
+}
+
+/// Regression: with seen-line enforcement on, an unseen anchor in the first
+/// section records its rows as seen when its diagnostic is built. A later
+/// unresolved-URL section must not discard that diagnostic for the bare
+/// `UnresolvedUrl`: the reply must stay the unseen-lines aggregate (with
+/// trailer), so the rows are only credited once the model has seen the
+/// reply. When no reply is pending, the typed URL return is unchanged.
+#[tokio::test]
+async fn unseen_reply_is_not_discarded_for_a_later_unresolved_url() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	workspace.config.policy.url_schemes = vec!["local".into()];
+	let a_text = numbered_lines(30);
+	workspace.write("a.txt", &a_text);
+	// Only rows 1-3 were displayed, so line 20 is unseen.
+	let a_tag = workspace.snapshot("a.txt", &a_text, Some(&[1, 2, 3]));
+	// The quoted header is what inspection misses: preflight keeps the quotes
+	// around the path, staging strips them, so `begin_apply_url_targets`
+	// never asks for this URL and only staging meets it unresolved.
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[{url}#{a_tag}]\nPUT 1.=1:\n+B\n",
+		url = "\"local://b.md\""
+	);
+	let writer = common::DiskWriter::default();
+	let mut session = workspace.session();
+	session.set_args_json(&json!({ "input": input }).to_string());
+	session.finish();
+	assert_eq!(
+		session.begin_apply_url_targets(),
+		Vec::<String>::new(),
+		"inspection keeps the quoted header, so preflight misses the URL"
+	);
+	let error = session
+		.apply(omp_edit::ApplyRequest::default(), &writer)
+		.await
+		.expect_err("the unseen-line reply must survive the unresolved URL");
+	assert_eq!(error.kind(), "unseen_lines", "{error}");
+	assert_eq!(session.take_unresolved(), ["local://b.md"]);
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
+	assert!(
+		trailer.find("a.txt").expect("a.txt named")
+			< trailer.find("local://b.md").expect("the URL section named"),
+		"{error}"
+	);
+	assert!(!error.contains("Internal URL not resolved yet"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(a_text.as_str()));
+
+	// Nothing was credited invisibly: the reply already recorded the rows it
+	// showed, so resolving the URL and resending the identical payload now
+	// applies both sections — the unseen diagnostic reached the model first.
+	let sandbox = tempfile::tempdir().expect("sandbox");
+	let backing = sandbox.path().join("b.md");
+	std::fs::write(&backing, "b\n").expect("write backing file");
+	let mut retry = workspace.session();
+	retry.set_args_json(&json!({ "input": input }).to_string());
+	retry.finish();
+	// Enter the apply phase first (as the native caller does): a later
+	// `begin_apply` would forget this answer.
+	assert_eq!(retry.begin_apply_url_targets(), Vec::<String>::new());
+	retry.provide(
+		"local://b.md".into(),
+		UrlAnswer::Backed { path: backing.clone(), plan_writable: false },
+	);
+	retry
+		.apply(omp_edit::ApplyRequest::default(), &writer)
+		.await
+		.expect("resend applies once the unseen reply was returned and the URL resolved");
+	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert_eq!(std::fs::read_to_string(&backing).expect("backing file"), "B\n");
+}
+
+/// Companion: with no unseen-lines reply pending, a later unresolved URL
+/// keeps its typed, trailer-free return so the host retry fires as before.
+#[tokio::test]
+async fn unresolved_url_without_a_pending_reply_stays_typed() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.policy.url_schemes = vec!["local".into()];
+	workspace.write("a.txt", "a\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[{url}#{a_tag}]\nPUT 1.=1:\n+B\n",
+		url = "\"local://b.md\""
+	);
+	let mut session = workspace.session();
+	session.set_args_json(&json!({ "input": input }).to_string());
+	session.finish();
+	let error = session
+		.apply(omp_edit::ApplyRequest::default(), &common::DiskWriter::default())
+		.await
+		.expect_err("the unresolved URL must reject the whole patch");
+	assert!(
+		matches!(&error, EditError::UnresolvedUrl(url) if url == "local://b.md"),
+		"{error}"
+	);
+	assert_eq!(error.kind(), "unresolved_url");
+	assert!(!error.to_string().contains("Sections not applied:"), "{error}");
+	assert_eq!(session.take_unresolved(), ["local://b.md"]);
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
 }
