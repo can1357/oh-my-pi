@@ -671,35 +671,65 @@ describe("session leases after a daemon restart", () => {
 		release?.();
 	}, 30_000);
 
-	it("recovers the first manager after a second manager rewrites the journal", async () => {
-		await using daemon = await IsolatedDaemon.running();
-		using dir = TempDir.createSync("omp-two-managers-");
-		const storage = new FileSessionStorage();
-		const first = SessionManager.create(dir.path(), dir.path(), storage);
-		try {
-			const { file, entryId } = await openJournal(first);
-			const second = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
-				suppressBreadcrumb: true,
-			});
+	it.each(["revised", "after!"])(
+		"recovers the first manager after a second manager rewrites the journal to %s",
+		async revision => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-two-managers-");
+			const storage = new FileSessionStorage();
+			const first = SessionManager.create(dir.path(), dir.path(), storage);
 			try {
-				await daemon.restart();
-				const entry = second.getEntry(entryId);
-				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
-				entry.message.content = "revised";
-				await second.rewriteEntries();
-				second.flushSync();
+				const { file, entryId } = await openJournal(first);
+				const second = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					await daemon.restart();
+					const entry = second.getEntry(entryId);
+					if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+					entry.message.content = revision;
+					await second.rewriteEntries();
+					second.flushSync();
 
-				first.appendMessage({ role: "user", content: "from first", timestamp: 3 });
-				first.flushSync();
-				expect(first.getSessionFile()).toBe(file);
-				const saved = journal(await Bun.file(file).text());
-				expect(saved.turns).toContain("revised");
-				expect(saved.turns).toContain("from first");
+					first.appendMessage({ role: "user", content: "from first", timestamp: 3 });
+					first.flushSync();
+					expect(first.getSessionFile()).toBe(file);
+					const saved = journal(await Bun.file(file).text());
+					expect(saved.turns).toContain(revision);
+					expect(saved.turns).toContain("from first");
+					await first.rewriteEntries();
+					expect(journal(await Bun.file(file).text()).turns).toEqual([revision, "from first"]);
+				} finally {
+					await second.close();
+				}
 			} finally {
-				await second.close();
+				await first.close();
 			}
+		},
+		30_000,
+	);
+
+	it("continues separately when the replacement has a different history", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-diverged-history-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, original, entryId } = await openJournal(manager);
+			const divergent = original.replace(`"id":"${entryId}"`, `"id":"${Bun.randomUUIDv7()}"`);
+			expect(divergent).not.toBe(original);
+			const peer = await replaceOpenJournal(daemon, storage, file, divergent);
+			manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+			await manager.rewriteEntries();
+			expect(await Bun.file(file).text()).toBe(peer);
+			const sibling = manager.getSessionFile();
+			if (!sibling) throw new Error("Missing continuation");
+			expect(journal(await Bun.file(sibling).text())).toMatchObject({
+				continuationOf: id,
+				turns: ["before", "after"],
+			});
 		} finally {
-			await first.close();
+			await manager.close();
 		}
 	}, 30_000);
 

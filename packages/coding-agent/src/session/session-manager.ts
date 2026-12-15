@@ -2935,6 +2935,36 @@ export class SessionManager {
 		return true;
 	}
 
+	#reconcileReopenedJournal(pending: readonly SessionEntry[]): boolean {
+		const file = this.#sessionFile;
+		if (!file || !this.#storage.readTextSync) return false;
+		const content = this.#storage.readTextSync(file);
+		if (!content.endsWith("\n") || !content.startsWith(this.#titleSlotLine() + this.#lineFor(this.#header)))
+			return false;
+		const { entries, malformedRecords } = parseSessionContent(content);
+		const retained = this.#entries.length - pending.length;
+		if (malformedRecords || entries.length !== retained + 1) return false;
+		for (let i = 0; i < retained; i++) {
+			const previous = this.#entries[i];
+			const replacement = entries[i + 1];
+			if (
+				replacement.type !== previous.type ||
+				replacement.id !== previous.id ||
+				replacement.parentId !== previous.parentId
+			)
+				return false;
+		}
+		resolveBlobRefsInEntriesSync(entries, this.#blobs);
+		const history = entries.slice(1) as SessionEntry[];
+		history.push(...pending);
+		this.#entries = history;
+		this.#index.rebuild(history);
+		this.#bodyRevision++;
+		this.#cold = undefined;
+		this.#expectedDiskSize = Buffer.byteLength(content, "utf8");
+		return true;
+	}
+
 	/**
 	 * Write `entries` on the append writer as one append. Prefer appendSync so
 	 * write failures latch `#diskFailure` before this call returns (not via a
@@ -2956,6 +2986,13 @@ export class SessionManager {
 				}
 				const generation = writer.bindingGeneration?.();
 				if (generation !== undefined && this.#continueIfUnowned()) return;
+				if (attempt !== 0 && !this.#reconcileReopenedJournal(entries)) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#unpublishedRefusedRewrite = true;
+					this.#rewriteSynchronously("replaced");
+					return;
+				}
 				writer.appendSync(text);
 				if (generation !== undefined && writer.bindingGeneration?.() !== generation && this.#continueIfUnowned())
 					return;
