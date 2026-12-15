@@ -16,6 +16,7 @@
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
 - Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.
 - Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fixed omp returning to its startup width about half a second after a pane resize on native Windows inside a Herdr desktop terminal ([#22990](https://github.com/can1357/oh-my-pi/issues/22990)).
 
 ## [19.6.1] - 2026-12-14
 

@@ -687,6 +687,37 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			expect(h.input.columns).toBe(140);
 			expect(h.resizes).toEqual([[140, 30]]);
 		});
+
+		it("returns to the native console's size, not stdout's startup size", async () => {
+			// Resizes of a native Windows console reach only its batch reader; stdout keeps the startup 100×30.
+			let deliver: ((text: string) => void) | undefined;
+			let resize: ((columns: number, rows: number) => void) | undefined;
+			const h = setup({
+				...WIN32,
+				env: HERDR,
+				consoleMode: {
+					enable: () => 7,
+					restore: () => {},
+					read: (onText, onResize) => {
+						deliver = onText;
+						resize = onResize;
+						return () => {};
+					},
+				},
+			});
+			const done = h.input.start();
+			deliver!(`${DA1}${DA1}${DA1}`);
+			await done;
+			deliver!("\x1b[?2048;2$y");
+			resize!(90, 30);
+			deliver!("\x1b[48;30;90;600;900t");
+			h.clock.advance(600);
+			expect([h.input.rows, h.input.columns]).toEqual([30, 90]);
+			// A peek report still returns to the console's size.
+			deliver!("\x1b[48;20;80;400;800t");
+			h.clock.advance(600);
+			expect([h.input.rows, h.input.columns]).toEqual([30, 90]);
+		});
 	});
 
 	it("refreshes tmux's background cache from the outer terminal before asking it", async () => {
