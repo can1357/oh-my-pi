@@ -554,4 +554,37 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(delivered.split("<restore>").length - 1).toBe(1);
 		expect(delivered).not.toContain("<input-restore>");
 	});
+
+	it("uses syncWrites('drop') instead of dropQueued() when handBack() times out on a stalled stream", async () => {
+		let delivered = "";
+		let syncDropCalls = 0;
+		let dropQueuedCalls = 0;
+		const sink: StreamSink = {
+			write: data => {
+				delivered += data;
+			},
+			flush: () => new Promise(() => {}),
+			pending: () => 4096,
+			onDrain: () => {},
+			syncWrites: mode => {
+				if (mode === "drop") syncDropCalls++;
+				return "dropped";
+			},
+			dropQueued: () => {
+				dropQueuedCalls++;
+				return "dropped";
+			},
+			asyncWrites: () => {},
+		};
+
+		const { driver } = await setup({}, sink, {}, (_driver, fakeInput) => {
+			fakeInput.drainInput = async () => {};
+		});
+		driver.present({ viewport: ["inline"], cursor: null });
+		await driver.stop();
+
+		expect(syncDropCalls).toBe(1);
+		expect(dropQueuedCalls).toBe(0);
+		expect(delivered).toContain("<restore>");
+	}, 10000);
 });

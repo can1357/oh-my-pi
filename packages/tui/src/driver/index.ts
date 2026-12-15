@@ -439,12 +439,12 @@ export function createTerminalDriver(
 							if (!flushed && !restoredNow) {
 								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
 								const nativeClose = pendingNativeClose;
-								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
+								const outcome = stream?.syncWrites ? stream.syncWrites("drop") : stream?.dropQueued?.();
 								if (outcome === "dropped" || outcome === "in-flight") {
 									reemitPostStopRestore(outcome === "in-flight", nativeClose);
 								}
-								// A kept tail still drains asynchronously; give it the same bounded wait.
-								if (outcome !== undefined && stream?.dropQueued) {
+								// A kept tail still drains asynchronously on streams without syncWrites; give it a bounded wait.
+								if (outcome !== undefined && !stream?.syncWrites && stream?.dropQueued) {
 									await waitBounded(250, sink.flush());
 								}
 							}

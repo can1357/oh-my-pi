@@ -809,6 +809,7 @@ type PlanPreModelState = {
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	#ownsTerminalChrome = false;
+	#chromeCleanupUnsubscribe?: () => void;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -2584,6 +2585,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#bindShellHost();
 		pushTerminalTitle();
 		this.#ownsTerminalChrome = true;
+		this.#chromeCleanupUnsubscribe?.();
+		this.#chromeCleanupUnsubscribe = postmortem.register("terminal-chrome", () => {
+			this.#releaseTerminalChrome();
+		});
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
@@ -6685,19 +6690,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		return "deny";
 	}
 
+	#releaseTerminalChrome(): void {
+		if (!this.#ownsTerminalChrome) return;
+		this.#ownsTerminalChrome = false;
+		disposeProgramResume();
+		// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
+		disposeTerminalTitleState();
+		disposeProgramStatus();
+		popTerminalTitle();
+	}
+
 	stop(): void {
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
-		if (this.#ownsTerminalChrome) {
-			this.#ownsTerminalChrome = false;
-			disposeProgramResume();
-			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
-			disposeTerminalTitleState();
-			disposeProgramStatus();
-			popTerminalTitle();
-		}
+		this.#releaseTerminalChrome();
+		this.#chromeCleanupUnsubscribe?.();
+		this.#chromeCleanupUnsubscribe = undefined;
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();
@@ -7147,8 +7157,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		} finally {
 			// The handoff left enhanced paste off with the other input modes.
-			setTerminalTitleHandoff(false);
-			this.#inputController.enableEnhancedPaste();
+			if (this.#ownsTerminalChrome) {
+				setTerminalTitleHandoff(false);
+				this.#inputController.enableEnhancedPaste();
+			}
 		}
 	}
 

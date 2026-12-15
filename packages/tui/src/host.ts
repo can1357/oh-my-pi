@@ -544,19 +544,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
+				if (stopped) return await run();
 				backend.renderNow();
 				backend.stop();
 				await driver.stop();
 				try {
 					return await run();
 				} finally {
-					await driver.start();
-					// A fullscreen session that never wrote history has nothing to redraw on the normal
-					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
-					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
-					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
-					backend.start();
+					if (!stopped) {
+						await driver.start();
+						// A fullscreen session that never wrote history has nothing to redraw on the normal
+						// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
+						const fullscreen = options.screen?.() === "fullscreen";
+						if (fullscreen) driver.setMouse(mouse, true);
+						if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
+						backend.start();
+					}
 				}
 			},
 			stop() {

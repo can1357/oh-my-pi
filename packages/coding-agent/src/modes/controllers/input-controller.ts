@@ -5,6 +5,9 @@ import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { disposeProgramResume } from "../startup-composer";
+import { disposeProgramStatus } from "../utils/program-status";
+import { disposeTerminalTitleState, popTerminalTitle } from "../utils/terminal-title";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
@@ -2247,6 +2250,10 @@ export class InputController {
 			// postmortem cleanups, so hand the terminal back first: shutdown() has
 			// not stopped the terminal driver yet, and a kitty keyboard frame left pushed
 			// makes the parent shell receive Ctrl+C as `CSI 99;5u` (prints `9;5u`).
+			disposeProgramResume();
+			disposeTerminalTitleState();
+			disposeProgramStatus();
+			popTerminalTitle();
 			emergencyTerminalRestore();
 			postmortem.exitProcess(130); // 128 + SIGINT
 		}
