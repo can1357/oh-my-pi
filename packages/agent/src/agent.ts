@@ -724,7 +724,12 @@ export class Agent {
 		const pinned = this.#wireTools;
 		const model = this.#state.model;
 		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
-		const options = this.#toolOptions(pinned.dialect);
+		// New names take the pinned head's intent mode and description pruning, so they match what it declares.
+		const options: NormalizeToolsOptions = {
+			...this.#toolOptions(pinned.dialect),
+			injectIntent: pinned.intentTracing,
+			pruneDescriptions: pinned.pruned,
+		};
 		const known = new Map<string, Tool>();
 		for (const tool of pinned.standby) known.set(tool.name, tool);
 		for (const tool of pinned.tools) known.set(tool.name, tool);
@@ -1112,7 +1117,7 @@ export class Agent {
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
-	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
+	 * cache. Never touches the tool-choice queue. Owned/
 	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller.

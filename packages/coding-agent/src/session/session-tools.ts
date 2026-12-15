@@ -539,6 +539,8 @@ interface RenderedHead {
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
 export interface PersistedHeadData {
+	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
+	readonly version?: string;
 	readonly modelKey: string;
 	readonly systemPrompt: string[];
 	readonly wire: WireTools | undefined;
@@ -568,9 +570,11 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			parameterHashes[name] = hash;
 		}
 	}
+	const version = typeof data.version === "string" ? data.version : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
+			version,
 			modelKey: data.modelKey,
 			systemPrompt,
 			wire: undefined,
@@ -591,6 +595,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	// Written by this module from `Agent.commitWireTools()`; the specs are replayed verbatim, not interpreted.
 	const restored = wire as unknown as WireTools;
 	return {
+		version,
 		modelKey: data.modelKey,
 		systemPrompt,
 		wire: restored,
@@ -2016,7 +2021,8 @@ export class SessionTools {
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
+			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -3125,8 +3131,10 @@ export class SessionTools {
 	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */
 	#carries(model: Model): boolean {
 		if (!carriesToolChanges(model) || this.#carryRefused.has(`${model.provider}\0${model.id}`)) return false;
-		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it.
-		return this.#heads.get(wireModelKey(model))?.wire?.dialect === undefined;
+		const wire = this.#heads.get(wireModelKey(model))?.wire;
+		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it. Pruned
+		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed.
+		return wire?.dialect === undefined && wire?.pruned !== true;
 	}
 
 	/**

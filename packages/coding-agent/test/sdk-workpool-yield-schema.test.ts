@@ -15,22 +15,18 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const POOL = [{ id: "pool#1", index: 1 }];
 
-/** Asserts a yield JSON schema is the keyed workpool shape (`pooled`) or the ordinary `type` shape. */
-function expectSchemaShape(parameters: unknown, pooled: boolean): void {
+/** Asserts a yield JSON schema is the one shape pooled and unpooled turns share: `type` and an optional `key`. */
+function expectSchemaShape(parameters: unknown): void {
 	const properties = Reflect.get(parameters as object, "properties");
-	expect(properties).toHaveProperty(pooled ? "key" : "type");
-	expect(properties).not.toHaveProperty(pooled ? "type" : "key");
-	if (pooled) expect(Reflect.get(parameters as object, "required")).toEqual(["key"]);
+	expect(properties).toHaveProperty("type");
+	expect(properties).toHaveProperty("key");
+	expect(Reflect.get(parameters as object, "required") ?? []).not.toContain("key");
 }
 
-async function expectProviderYieldContract(
-	session: AgentSession,
-	dialect: "native" | "gemini",
-	pooled: boolean,
-): Promise<void> {
+async function expectProviderYieldContract(session: AgentSession, dialect: "native" | "gemini"): Promise<void> {
 	const providerContext = await session.agent.buildSideRequestContext([]);
 	if (dialect === "native") {
-		expectSchemaShape(providerContext.tools?.find(candidate => candidate.name === "yield")?.parameters, pooled);
+		expectSchemaShape(providerContext.tools?.find(candidate => candidate.name === "yield")?.parameters);
 		return;
 	}
 	const providerPrompt = providerContext.systemPrompt!.join("\n");
@@ -41,8 +37,8 @@ async function expectProviderYieldContract(
 	const yieldEnd = nextType < 0 || (namespaceEnd >= 0 && namespaceEnd < nextType) ? namespaceEnd : nextType;
 	expect(yieldEnd).toBeGreaterThan(yieldStart);
 	const yieldDeclaration = providerPrompt.slice(yieldStart, yieldEnd);
-	expect(yieldDeclaration).toContain(pooled ? "key: number," : "type?:");
-	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key:");
+	expect(yieldDeclaration).toContain("type?:");
+	expect(yieldDeclaration).toContain("key?:");
 }
 
 describe("SDK workpool yield schema", () => {
@@ -97,22 +93,30 @@ describe("SDK workpool yield schema", () => {
 			return session;
 		}
 
-		it(`keeps the provider yield contract synchronized through a pooled turn (${dialect})`, async () => {
+		it(`keeps one provider yield contract in and out of a pooled turn (${dialect})`, async () => {
 			const session = await openWorker("workpool-worker");
 			const tool = session.getToolByName("yield")!;
-			expectSchemaShape(tool.parameters, false);
-			await expectProviderYieldContract(session, dialect, false);
+			const unpooled = JSON.stringify(tool.parameters);
+			expectSchemaShape(tool.parameters);
+			await expectProviderYieldContract(session, dialect);
 
 			await session.setWorkPoolYieldItems(POOL);
-			expectSchemaShape(tool.parameters, true);
-			expectSchemaShape(session.agent.state.tools.find(candidate => candidate.name === "yield")?.parameters, true);
-			await expectProviderYieldContract(session, dialect, true);
+			expect(JSON.stringify(tool.parameters)).toBe(unpooled);
+			await expectProviderYieldContract(session, dialect);
 			const result = await tool.execute("yield-pool-1", { key: 1, data: { answer: 42 } });
 			expect(result.details).toMatchObject({ type: ["pool#1"], complete: true });
 
 			await session.setWorkPoolYieldItems([]);
-			expectSchemaShape(tool.parameters, false);
-			await expectProviderYieldContract(session, dialect, false);
+			expect(JSON.stringify(tool.parameters)).toBe(unpooled);
+			await expectProviderYieldContract(session, dialect);
+		});
+
+		it(`refuses a workpool key outside a batch (${dialect})`, async () => {
+			const session = await openWorker("workpool-idle");
+			const tool = session.getToolByName("yield")!;
+			await expect(tool.execute("yield-idle-key", { key: 1, data: { "pool#1": "x" } })).rejects.toThrow(
+				"only for workpool batches",
+			);
 		});
 
 		it(`keeps the pooled yield bytes identical across batches of different sizes (${dialect})`, async () => {
@@ -142,7 +146,7 @@ describe("SDK workpool yield schema", () => {
 			const clear = session.setWorkPoolYieldItems([]);
 			await Promise.all([install, clear, session.whenWorkPoolYieldSettled()]);
 			expect(session.getWorkPoolYieldItems()).toEqual([]);
-			await expectProviderYieldContract(session, dialect, false);
+			await expectProviderYieldContract(session, dialect);
 		});
 
 		it(`re-renders the pooled instructions from the live yield contract (${dialect})`, async () => {

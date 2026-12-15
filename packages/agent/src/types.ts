@@ -361,9 +361,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 
 	/**
-	 * Optional transform applied to the final provider context after conversion,
-	 * normalization, and append-only context handling, but before telemetry capture
-	 * and provider send.
+	 * Optional transform applied to the final provider context after conversion
+	 * and normalization, but before telemetry capture and provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 

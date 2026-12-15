@@ -113,11 +113,13 @@ describe("YieldTool", () => {
 		it("accepts one workpool item per yield and completes on the final item", async () => {
 			let items: Array<{ id: string; index: number }> = [];
 			const tool = makeTool(undefined, { getWorkPoolYieldItems: () => items });
+			const unpooled = JSON.stringify(tool.parameters);
 			expect(toRecord(tool.parameters).required).toEqual([]);
 
 			items = twoItems;
-			expect(toRecord(tool.parameters).required).toEqual(["key"]);
-			expect(tool.description).toContain("ONE workpool item at a time");
+			// One schema in and out of a batch: `key` stays optional, the executor enforces the mode.
+			expect(JSON.stringify(tool.parameters)).toBe(unpooled);
+			expect(tool.description).toContain("ONE item at a time");
 			const first = await tool.execute("pool-1", { key: 1, data: "one" });
 			expect(first.content).toEqual([{ type: "text", text: "Item 1 submitted. Remaining item(s): 2." }]);
 			expect(first.details).toMatchObject({ status: "success", type: ["review#1"], complete: undefined });
