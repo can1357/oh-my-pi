@@ -3624,6 +3624,15 @@ export class SessionManager {
 		this.#hasTitleSlot = snapshot.hasTitleSlot;
 		const artifacts = this.#artifactSnapshots.get(snapshot);
 		this.#artifactManager = artifacts?.owned ?? null;
+		const sessionDir = artifactsDirectoryFor(snapshot.sessionFile);
+		if (this.#artifactManager && this.#artifactManager.sessionDir !== sessionDir) {
+			const root = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => snapshot.sessionId });
+			this.#artifactManager.adoptContinuation(
+				root,
+				sessionDir,
+				this.#pendingArtifactCopy?.done ?? Promise.resolve(),
+			);
+		}
 		this.#artifactManagerLocalRoot = this.#artifactManager?.dir ?? null;
 		this.#adoptedArtifactManager = artifacts?.adopted ?? null;
 

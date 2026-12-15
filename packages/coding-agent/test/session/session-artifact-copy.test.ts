@@ -324,6 +324,30 @@ describe("continuation artifacts", () => {
 		},
 	);
 
+	it("rebinds live children when rollback undoes a continuation", async () => {
+		using dir = TempDir.createSync("omp-rollback-continuation-");
+		const { manager } = await openContested(dir);
+		const child = SessionManager.inMemory(dir.path());
+		child.adoptArtifactManager(manager.getArtifactManager());
+		try {
+			const snapshot = manager.captureState();
+			await manager.rewriteEntries();
+			await manager.flush();
+			manager.restoreState(snapshot);
+			expect(child.getArtifactsDir()).toBe(manager.getArtifactsDir());
+			await manager.rewriteEntries();
+			await manager.flush();
+			const id = await child.saveArtifact("after rollback");
+			if (!id) throw new Error("missing spill");
+			const file = await manager.getArtifactPath(id);
+			if (!file) throw new Error("unreachable child spill");
+			expect(await Bun.file(file).text()).toBe("after rollback");
+		} finally {
+			await child.close();
+			await manager.close();
+		}
+	});
+
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");
 		const { manager, id } = await openContested(dir);
