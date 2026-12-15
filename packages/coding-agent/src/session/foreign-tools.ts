@@ -37,6 +37,7 @@ import type { EvalCellResult, EvalStatusEvent, EvalToolDetails } from "../tools/
 import type { ReadToolDetails } from "../tools/details/read";
 import type { TodoItem, TodoPhase, TodoStatus, TodoToolDetails } from "../tools/details/todo";
 import type { ToolCommandRenderDispatch } from "../tools/details/tool-commands";
+import { boundLoadedFileChanges } from "../tools/file-change-limits";
 import { formatNumberedLines } from "../tools/hashline-format";
 import { DEFAULT_INIT_PHASE, formatTodoSummary } from "../tools/todo";
 import { quotePosixArgument } from "../utils/shell-quote";
@@ -689,6 +690,7 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
 				...(changes.length > 0 ? { changes } : {}),
 				...(failed ? { isError: true } : {}),
 			};
+			boundLoadedFileChanges("eval", details);
 			return {
 				content: [
 					{ type: "text", text: output },
