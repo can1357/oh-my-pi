@@ -829,6 +829,7 @@ fn end_run(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, run: &super::proc::Run) 
 		k.run_usage.insert(run.id, *usage);
 	}
 	k.done.push_back((run.id, status));
+	k.release_run(cx.host, run.id);
 }
 
 /// Park `vp` on `key` (emitting `Blocked` when the key changes).

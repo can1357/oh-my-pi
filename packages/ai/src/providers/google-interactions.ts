@@ -290,7 +290,8 @@ export function buildInteractionsRequest(
 			}))
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
-	const streamCallArguments = tools && toolChoice !== "none" && model.compat.streamFunctionCallArguments;
+	const streamCallArguments =
+		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
 		model: model.id,
 		store: false,

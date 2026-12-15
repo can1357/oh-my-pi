@@ -219,6 +219,13 @@ export async function materializeImageChipLinks(
 	);
 }
 
+const kActiveModelNotice = Symbol("omp.activeModelNotice");
+
+/** Focus preserves each session's last announcement; /new can reuse the handle with a different id. */
+interface NoticeSession extends AgentViewSession {
+	[kActiveModelNotice]?: { sessionId: string; provider: string; id: string };
+}
+
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
 interface ViewKey {
 	readonly sessionId: string;
@@ -359,8 +366,6 @@ export class UiHelpers {
 	#lastStatus: TranscriptBlock | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
-	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
-	#activeModelNoticeKey: string | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -1517,14 +1522,19 @@ export class UiHelpers {
 	 * plan · Acme 2", once per model the viewed session switches to or first runs.
 	 */
 	showActiveModelNotice(): void {
-		const session = this.ctx.viewSession;
+		const session: NoticeSession = this.ctx.viewSession;
+		// Focus replays an open run's agent_start while the outgoing transcript is still on screen.
+		if (session !== (this.#shown ?? this.ctx.session)) return;
+		const last = session[kActiveModelNotice];
 		const model = session.model;
-		const notice = model ? providerActiveNotice(model.provider) : undefined;
-		const key =
-			model && notice ? `${session.sessionManager.getSessionId()}\n${model.provider}/${model.id}` : undefined;
-		if (key === this.#activeModelNoticeKey) return;
-		this.#activeModelNoticeKey = key;
-		if (!model || !notice) return;
+		const notice = model && providerActiveNotice(model.provider);
+		if (!model || !notice) {
+			if (last) session[kActiveModelNotice] = undefined;
+			return;
+		}
+		const sessionId = session.sessionManager.getSessionId();
+		if (last?.sessionId === sessionId && last.provider === model.provider && last.id === model.id) return;
+		session[kActiveModelNotice] = { sessionId, provider: model.provider, id: model.id };
 		const text = `${notice} · ${model.name}`;
 		this.#presentNotice(() =>
 			jsx(StatusBlock, {

@@ -21,11 +21,14 @@ afterEach(async () => {
 	await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-const harness = (activeSessionId: string, sessionDir = tempDir) =>
-	tuiSlash({
-		sessionManager: { getCwd: () => tempDir, getSessionDir: () => sessionDir, getSessionId: () => activeSessionId },
-		applySessionPin: vi.fn(),
-	});
+const harness = (activeSessionId: string, sessionDir = tempDir) => {
+	const sessionManager = {
+		getCwd: () => tempDir,
+		getSessionDir: () => sessionDir,
+		getSessionId: () => activeSessionId,
+	};
+	return tuiSlash({ session: { sessionManager }, sessionManager, applySessionPin: vi.fn() });
+};
 const pinned = async (id: string) => (await loadPinnedSessionIds(path.join(tempDir, "agent"))).has(id);
 
 describe("/pin and /unpin slash commands", () => {

@@ -733,6 +733,14 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Gemini: stream function-call arguments as they are generated, on models whose
+	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
+	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
+	 * calls with long arguments as `malformed_tool_call` far more often. Ignored
+	 * elsewhere.
+	 */
+	streamFunctionCallArguments?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's
@@ -2181,6 +2189,12 @@ export type ToolExample<TArgs = Record<string, unknown>> =
 	| ToolCompareExample<TArgs>
 	| ToolNoteExample;
 
+/** The grammar a custom (freeform) tool's raw input follows; see {@link Tool.customFormat}. */
+export interface CustomToolFormat {
+	syntax: "lark" | "regex";
+	definition: string;
+}
+
 export interface Tool<TParameters extends TSchema = TSchema> {
 	name: string;
 	description: string;
@@ -2196,7 +2210,7 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 * this tool as `{type: "custom", format: {type: "grammar", …}}` instead of a
 	 * JSON function tool. Other providers ignore the field.
 	 */
-	customFormat?: { syntax: "lark" | "regex"; definition: string };
+	customFormat?: CustomToolFormat;
 	/**
 	 * Optional wire-level name used when this tool is emitted as a custom tool
 	 * (e.g. OpenAI's `{type: "custom"}` shape). Models trained on specific tool

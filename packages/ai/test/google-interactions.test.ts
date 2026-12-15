@@ -229,7 +229,6 @@ describe("Gemini Interactions request", () => {
 			thinking_level: "xhigh",
 			thinking_summaries: "auto",
 			tool_choice: { allowed_tools: { mode: "any", tools: ["read_file"] } },
-			stream_function_call_arguments: true,
 		});
 		expect(body.tools).toEqual([
 			{
@@ -300,10 +299,16 @@ describe("Gemini Interactions request", () => {
 		expect(captured.headers[0]!.get("user-agent")).toMatch(/^omp\/\d/);
 	});
 
-	it("maps reasoning-off to the model's lowest level and forwards an explicit output cap", async () => {
+	it("maps reasoning-off to the model's lowest level and forwards an output cap and the streamed-arguments opt-in", async () => {
 		const { fetch, captured } = scripted([() => sse(SUMMARY_TURN)]);
 
-		await streamSimple(flashLite, userTurn, { apiKey: "k", fetch, disableReasoning: true, maxTokens: 4096 }).result();
+		await streamSimple(flashLite, userTurn, {
+			apiKey: "k",
+			fetch,
+			disableReasoning: true,
+			maxTokens: 4096,
+			streamFunctionCallArguments: true,
+		}).result();
 
 		expect(captured.bodies[0]!.generation_config).toEqual({
 			thinking_level: "minimal",

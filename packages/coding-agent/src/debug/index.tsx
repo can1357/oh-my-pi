@@ -15,6 +15,8 @@ import * as url from "node:url";
 import { getWorkProfile } from "@oh-my-pi/pi-natives";
 import { type JSXNode, nativeRendering, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { isNotificationSuppressed, type TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
+import { padTo } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatBytes, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { getKeybindings } from "../config/keybindings/keybindings";
@@ -29,7 +31,7 @@ import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import type { Composer } from "../ui/composer";
 import type { StatusHudModel } from "../ui/dock/status";
 import { actionKey } from "../ui/keys/hints";
-import { SelectCard } from "../ui/overlays/panels/select-card";
+import { HookSelector } from "../ui/overlays/pickers/hook-selector";
 import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
@@ -70,8 +72,6 @@ export interface DebugHost {
 	showError(message: string): void;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	handleDebugTranscriptCommand(): Promise<void>;
-	/** Reopen the debug menu (a viewer closed). */
-	showDebugSelector(): Promise<void>;
 	/** Show a closable report panel (`/debug request`). */
 	showCommandReport(options: { title: string; body: () => JSXNode }): void;
 }
@@ -175,12 +175,9 @@ function reportLines(title: string, result: { path: string; files: readonly stri
 /** The debug tools against one host. */
 export class DebugTools {
 	readonly #host: DebugHost;
-	readonly #fromMenu: boolean;
 
-	/** `fromMenu`: the tools run from the debug menu, so closing a viewer reopens it. */
-	constructor(host: DebugHost, options: { fromMenu?: boolean } = {}) {
+	constructor(host: DebugHost) {
 		this.#host = host;
-		this.#fromMenu = options.fromMenu === true;
 	}
 
 	/** Run debug tool `tool` (a menu entry or a `/debug` subcommand). */
@@ -374,14 +371,12 @@ export class DebugTools {
 			});
 			return { view: () => <LogViewer model={model} />, done: done.promise };
 		});
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
 	async #viewRawSse(): Promise<void> {
 		await presentRawSseViewer(this.#host.shell, this.#host.viewSession.rawSseDebugBuffer, message =>
 			this.#host.showStatus(message, { dim: true }),
 		);
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
 	/** Every live agent's latest provider request, refreshed until the report closes. */
@@ -550,32 +545,42 @@ export interface DebugSelectorProps {
 }
 
 /**
- * The debug tools menu: in a Tern terminal a card in the composer's place (focus its `list`), on
- * terminal rows a select sheet (focus its `picker` child).
+ * The debug tools menu: in a Tern terminal the hook selector's card in the composer's place (focus
+ * its `list`), on terminal rows a select sheet (focus its `picker` child).
  */
 export function DebugSelector(props: DebugSelectorProps): JSXNode {
-	const tools = new DebugTools(props.host, { fromMenu: true });
+	const tools = new DebugTools(props.host);
 	if (props.host.shell.native()) {
 		return (
-			<SelectCard
+			<HookSelector
 				title="Debug Tools"
-				items={DEBUG_TOOLS.map(item => ({ value: item.id, label: item.label, description: item.detail }))}
-				maxVisible={7}
-				onPick={id => {
+				options={DEBUG_TOOLS.map(item => ({ label: item.label, description: item.detail, icon: item.icon }))}
+				inline
+				onSelect={label => {
 					props.onDone();
-					if (isDebugTool(id)) void tools.run(id);
+					const tool = DEBUG_TOOLS.find(item => item.label === label);
+					if (tool) void tools.run(tool.id);
 				}}
 				onCancel={() => props.onDone()}
 			/>
 		);
 	}
+	// The sheet's rows lead with each tool's glyph, padded to the widest (an emoji) so the labels line
+	// up; the ascii preset has none worth drawing.
+	const symbols = currentTheme().symbols;
+	const labels = Object.fromEntries(
+		DEBUG_TOOLS.map(item => {
+			const glyph = symbols.preset === "ascii" ? "" : symbols.icon(item.icon);
+			return [item.id, { label: glyph ? `${padTo(glyph, 2)} ${item.label}` : item.label, detail: item.detail }];
+		}),
+	);
 	return (
 		<SelectSheet
 			title="Debug Tools"
 			icon="bug"
 			noun="tools"
-			items={DEBUG_TOOLS.map(item => ({ id: item.id, label: item.label, detail: item.detail }))}
-			term={{ maxRows: 7 }}
+			items={DEBUG_TOOLS.map(item => ({ id: item.id, label: item.label, detail: item.detail, icon: item.icon }))}
+			term={{ maxRows: 7, labels }}
 			onPick={id => {
 				props.onDone();
 				if (isDebugTool(id)) void tools.run(id);

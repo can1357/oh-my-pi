@@ -6,10 +6,33 @@
  * rate.
  */
 export declare class AudioCapture {
-  /** Open the default microphone and deliver low-latency mono PCM chunks. */
-  constructor(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void)
+  /**
+   * Start opening the default microphone, which delivers low-latency mono
+   * PCM chunks to `onAudio` once open.
+   *
+   * The device opens off the JS thread, one open at a time: the OS can hold
+   * a capture start indefinitely (macOS does while a microphone permission
+   * prompt is unanswered). `wait()` on the returned handle resolves with the
+   * capture; `cancel()` stops waiting and releases `onAudio`.
+   */
+  static open(sampleRate: number, onAudio: (error: Error | null, samples: Float32Array) => void): AudioCaptureOpening
   /** Stop capture immediately and release the microphone. */
   stop(): void
+}
+
+/** A microphone open in progress, from [`AudioCapture::open`]. */
+export declare class AudioCaptureOpening {
+  /**
+   * Wait for the microphone. Rejects with an `AbortError` once `cancel()`
+   * runs, whether the open is queued, held by the OS, or done but not yet
+   * delivered; a microphone opened meanwhile is closed again.
+   */
+  wait(): Promise<AudioCapture>
+  /**
+   * Stop waiting and release `onAudio`; a microphone the OS opens later is
+   * closed again. Idempotent.
+   */
+  cancel(): void
 }
 
 /** Gapless mono `f32` playback through the default speaker. */
@@ -2858,6 +2881,8 @@ export interface EditFileOutcome {
   text: string
   /** The file parsed before the edit and no longer does. */
   parseRegressed: boolean
+  /** Operations rejected while the payload's others applied. */
+  rejection?: string
 }
 
 /** One file's streamed diff preview. */
@@ -3268,6 +3293,13 @@ export interface GlobOptions {
    * mention them.
    */
   includeNodeModules?: boolean
+  /**
+   * Glob patterns of files and directories to leave out, relative to `path`:
+   * one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
+   * `/` anchors it to `path` (`/vendor`); a matched directory is not
+   * entered.
+   */
+  exclude?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -5411,8 +5443,8 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
-   * Filesystem for this run only, replacing the session's; the session's
-   * filesystem applies again to later runs.
+   * Filesystem for this run and the background jobs it leaves, replacing
+   * the session's; later runs see the session's filesystem again.
    */
   filesystem?: ShellFilesystem
   /**
@@ -5421,9 +5453,10 @@ export interface ShellRunOptions {
    */
   speech?: ShellSpeech
   /**
-   * Host-provided commands installed for this run only, resolved after
-   * the shell's builtins, pi's shell tools and in-process utilities, and
-   * before shell functions, aliases and `PATH`.
+   * Host-provided commands installed for this run and the background jobs
+   * it leaves (until the last of them ends), resolved after the shell's
+   * builtins, pi's shell tools and in-process utilities, and before shell
+   * functions, aliases and `PATH`.
    */
   commands?: ShellCommands
   /** Receives a copy of every byte crossing the run's pipeline pipes. */

@@ -5,9 +5,10 @@
  * terminal everything stacks above the composer, most transient last, so it
  * reads next to the prompt; the draft's attachments go above the status row,
  * so the working row and its idle trailer stay put on the composer as cards
- * come and go. Tern leads with the HUD pills, keeps queued
- * messages next to the composer, and flows the deferred shell runs, running
- * tangents and a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
+ * come and go. Tern leads with the HUD pills, shows queued messages above
+ * the activity rows (progress, working row, jobs) so those stay on the
+ * tray and composer, and flows the deferred shell runs, running tangents and
+ * a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
  */
 import { type Accessor, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
@@ -83,12 +84,12 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"errorBanner",
 	"modelCycle",
 	"deferredCommand",
+	"pendingMessages",
 	"progress",
 	"widgetsAbove",
 	"status",
 	"jobs",
 	"tray",
-	"pendingMessages",
 	"composer",
 	"widgetsBelow",
 ];
