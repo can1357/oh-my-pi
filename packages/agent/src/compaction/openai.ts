@@ -309,7 +309,14 @@ export function trimRemoteCompactionInputToContextWindow<T>(
 	for (let index = input.length - 1; index >= 0 && !after.fits; index--) {
 		const item = input[index];
 		if (!isRecord(item)) break;
-		if (isToolResultImageAttachment(item)) continue;
+		// Tool and effort updates can follow the last result without starting another turn.
+		if (
+			item.type === "additional_tools" ||
+			item.type === "configuration_update" ||
+			isToolResultImageAttachment(item)
+		) {
+			continue;
+		}
 		const rewritten = rewriteToolOutputForContextWindow(item);
 		if (!rewritten) break;
 		rewrittenInput ??= input.slice();

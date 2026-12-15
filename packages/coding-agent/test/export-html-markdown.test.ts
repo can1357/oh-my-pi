@@ -130,7 +130,7 @@ describe("HTML export Markdown", () => {
 			expect(text).toContain("☁️ Server compacted");
 			expect(text).toContain("🤝 Handed off");
 			expect(text).toContain("Continue here");
-			expect(text).toContain("🔦 Spotlighted ❄️ · 900 → 500 tokens");
+			expect(text).toContain("🔦 Spotlit ❄️ · 900 → 500 tokens");
 			expect(text).toContain("🫨 Shaken · while idle · 900 → 500 tokens");
 			expect(text).not.toContain("stale label");
 		}

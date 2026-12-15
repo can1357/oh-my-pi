@@ -53,7 +53,11 @@ import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
-import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
+import {
+	DEFAULT_USAGE_ITEMS,
+	type TurnUsageSummary,
+	type UsageItem,
+} from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
 import { isSilentAbort } from "../../../session/transcript/messages";
@@ -144,6 +148,8 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** Usage facts to draw ({@link turnUsage}'s `turn.*` ones); the turn defaults. The copy action stays either way. */
+	readonly usageItems?: Reactive<ReadonlySet<UsageItem>>;
 	/** The provider request the reply streams from, while the connection line follows it. */
 	readonly request?: Reactive<RequestTrace | undefined>;
 	/** Show the connection line's details (the transcript-wide expand). */
@@ -168,7 +174,7 @@ export interface AssistantMessageModel {
 	readonly thinkingRenderers?: Reactive<readonly AssistantThinkingRenderer[]>;
 	/** Index in the full reply of this segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
-	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
+	/** The session's fleet: `agent://<id>` / `proc://<id>` references in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
 }
 
@@ -323,18 +329,30 @@ function errorParts(text: string): { code?: string; detail: string } {
 	return { code: code?.[1], detail: detail.join("\n") || "Unknown error" };
 }
 
-/** `12.4s · 20K tok this turn` and its exact title. */
-export function formatTurnUsage(summary: TurnUsageSummary): {
-	text: string;
-	title: string;
-} {
+const DEFAULT_USAGE_ITEM_SET: ReadonlySet<UsageItem> = new Set(DEFAULT_USAGE_ITEMS);
+
+/** `12.4s · 20K tok this turn` (the selected `turn.*` items) and its exact title; undefined when none shows. */
+export function formatTurnUsage(
+	summary: TurnUsageSummary,
+	items: ReadonlySet<UsageItem> = DEFAULT_USAGE_ITEM_SET,
+): { text: string; title: string } | undefined {
 	const tokens = summary.input + summary.output;
-	const cost = summary.cost > 0 ? (summary.cost < 0.005 ? "<$0.01" : `$${summary.cost.toFixed(2)}`) : undefined;
-	const seconds = summary.elapsedMs === undefined ? undefined : formatDuration(summary.elapsedMs);
-	const text = [seconds, `${formatNumber(tokens)} tok`, cost].filter(part => part !== undefined).join(" · ");
-	const exact = `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`;
+	const cost =
+		items.has("turn.cost") && summary.cost > 0
+			? summary.cost < 0.005
+				? "<$0.01"
+				: `$${summary.cost.toFixed(2)}`
+			: undefined;
+	const seconds =
+		items.has("turn.time") && summary.elapsedMs !== undefined ? formatDuration(summary.elapsedMs) : undefined;
+	const counted = items.has("turn.tokens");
+	const text = [seconds, counted ? `${formatNumber(tokens)} tok` : undefined, cost].filter(part => part !== undefined);
+	if (text.length === 0) return undefined;
+	const exact = counted
+		? `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`
+		: undefined;
 	const title = [seconds, exact, cost].filter(part => part !== undefined).join(" · ");
-	return { text: `${text} this turn`, title: `This turn: ${title}` };
+	return { text: `${text.join(" · ")} this turn`, title: `This turn: ${title}` };
 }
 
 /** "Thought for 12s" once the thought's time is known, else "Thought". */
@@ -761,30 +779,31 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			{() => {
 				const summary = usage();
 				if (!summary) return undefined;
-				const line = formatTurnUsage(summary);
+				const copy = answered() && actions();
+				const line = formatTurnUsage(summary, read(model.usageItems));
+				if (!line && !copy) return undefined;
 				const message = reply()?.raw;
-				const facts = message && requestFacts(message);
+				const facts = line && message && requestFacts(message);
 				return (
 					<row
 						key="turn-usage"
 						role="omp.turn.usage"
 						gap="xs"
 						align="center"
-						title={facts ? `${line.title} · ${facts}` : line.title}
+						title={facts ? `${line.title} · ${facts}` : line?.title}
 					>
-						{answered() &&
-							actions() && [
-								<icon
-									key="copy"
-									name="copy"
-									role="omp.turn.copy"
-									title="Copy answer"
-									aria="Copy answer"
-									actions={{ click: "copy-answer" }}
-								/>,
-								<text key="dot" text="·" />,
-							]}
-						<text key="text" text={line.text} />
+						{copy && [
+							<icon
+								key="copy"
+								name="copy"
+								role="omp.turn.copy"
+								title="Copy answer"
+								aria="Copy answer"
+								actions={{ click: "copy-answer" }}
+							/>,
+							line && <text key="dot" text="·" />,
+						]}
+						{line && <text key="text" text={line.text} />}
 					</row>
 				);
 			}}
@@ -847,21 +866,18 @@ function ReplyPart(props: {
 			const part = props.part();
 			return part?.kind === "text" ? part : undefined;
 		};
+		// Settled prose only: a streaming tail may hold half a reference.
+		const prose = computed(() => {
+			const part = text();
+			if (!part) return undefined;
+			const fleet = part.stream ? undefined : props.fleet?.mentions(part.native, part.marks);
+			return fleet ?? { text: part.native, marks: part.marks };
+		});
 		return (
 			<md
 				key={slot}
-				text={() => text()?.native ?? ""}
-				// Settled prose only: a streaming tail would re-scan for names on every delta.
-				marks={() => {
-					const part = text();
-					if (!part) return undefined;
-					const own = part.marks;
-					// A mention inside one of the text's own marks stays that mark's text.
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
-					if (!own?.length) return fleet;
-					if (!fleet?.length) return own;
-					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-				}}
+				text={() => prose()?.text ?? ""}
+				marks={() => prose()?.marks}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}

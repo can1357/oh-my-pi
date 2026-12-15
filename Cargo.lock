@@ -5712,7 +5712,7 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -5847,14 +5847,14 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -5874,7 +5874,7 @@ dependencies = [
 
 [[package]]
 name = "omp-iso"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -5887,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "omp-natives"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5909,6 +5909,7 @@ dependencies = [
  "libc",
  "libm",
  "log",
+ "mach2",
  "memchr",
  "memmap2",
  "napi",
@@ -5938,6 +5939,7 @@ dependencies = [
  "png",
  "prost",
  "ptts",
+ "pulldown-cmark",
  "rayon",
  "regex",
  "reis",
@@ -5971,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "omp-predict"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5989,7 +5991,7 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6027,7 +6029,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vcs"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "futures",
  "gix",
@@ -6045,7 +6047,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -6059,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "omp-voice"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6070,12 +6072,13 @@ dependencies = [
  "rtc",
  "tokio",
  "webrtc",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "omp-web"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -6094,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.5.1"
+version = "19.6.1"
 dependencies = [
  "async-trait",
  "flume",
@@ -6675,6 +6678,24 @@ dependencies = [
  "tracing",
  "xn",
 ]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "pulldown-cmark-escape",
+ "unicase",
+]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pulley-interpreter"

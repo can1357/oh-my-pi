@@ -24,7 +24,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
-import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -126,7 +126,6 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
-import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
@@ -582,7 +581,6 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -724,15 +722,6 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Edit Rejections:")} ${total} ${currentTheme().fg("dim", `(${breakdown})`)}\n`;
 		}
 		info += `${currentTheme().fg("dim", "Total:")} ${stats.totalMessages}\n\n`;
-		// Append-only context
-		{
-			const setting = cfgProviderAppendOnlyContext.get(this.ctx.settings);
-			const model = this.ctx.session.model;
-			const mode = shouldEnableAppendOnlyContext(setting, model);
-			const activeLabel = mode ? currentTheme().fg("success", "active") : currentTheme().fg("dim", "inactive");
-			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
-			info += `${currentTheme().fg("dim", "Append-Only:")} ${activeLabel} (setting: ${settingLabel})\n`;
-		}
 		info += `${bold("Tokens")}\n`;
 		info += `${currentTheme().fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
 		info += `${currentTheme().fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
@@ -1178,7 +1167,8 @@ export class CommandController {
 		if (action === "reset" || action === "clear") {
 			try {
 				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				await this.ctx.session.refreshBaseSystemPrompt();
+				// Cleared memory must leave the prompt now, even while the cache is warm.
+				await this.ctx.session.forceHeadFold();
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1608,6 +1598,8 @@ export class CommandController {
 					: `Session forked`,
 			),
 		);
+		const modelPresetWarning = unsavedModelPresetWarning(this.ctx.settings);
+		if (modelPresetWarning) this.ctx.showWarning(modelPresetWarning);
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
@@ -1632,6 +1624,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) return;
 		}
@@ -1654,6 +1648,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Confirm destination shell compatibility",
 				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) {
 				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
@@ -1875,6 +1871,8 @@ export class CommandController {
 				const confirmed = await this.ctx.showHookConfirm(
 					"Create directory?",
 					`"${path.basename(resolvedPath)}" does not exist. Create it?`,
+					undefined,
+					{ kind: "user" },
 				);
 				if (!confirmed) return false;
 				try {
@@ -2379,7 +2377,8 @@ export class CommandController {
 		}
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
-		this.ctx.showStatus(formatShakeSummary(result, label));
+		// The shake's token divider confirms it; the counts are text-terminal detail.
+		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
 	}
 
 	async executeCompaction(
@@ -2457,17 +2456,15 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				const hasDivider = method !== "shake" && method !== "spotlight";
-				if (hasDivider) {
+				// Shakes edit only the model context and append their own divider; the transcript stays.
+				if (method !== "shake" && method !== "spotlight") {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(
-					compactionLabel(method, "done", currentTheme().symbols),
-					hasDivider ? feedback.state : undefined,
-				);
+				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {
