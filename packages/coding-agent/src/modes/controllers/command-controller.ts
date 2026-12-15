@@ -2100,7 +2100,34 @@ export class CommandController {
 		// Provisional until the session records the run.
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
+		let ptyWrite: ((data: string) => void) | undefined;
+		let waitingForInput = false;
+		let passthrough = false;
 		let finished = false;
+		const setPassthrough = (on: boolean): void => {
+			if (passthrough === on) return;
+			passthrough = on;
+			this.ctx.composer.setKeyPassthrough(on);
+		};
+		/** Route keys into the PTY only while its program waits for them. */
+		const syncInput = (): void => {
+			if (finished) return;
+			if (waitingForInput && ptyWrite !== undefined) {
+				if (!detachInput) {
+					// A TSP field without a mode handles printable keys itself and sends
+					// `edit` packets instead of raw input. Mark it while the PTY owns
+					// the keyboard so Tern delivers those keys to the interceptor.
+					detachInput = this.#forwardKeysToPty(run, ptyWrite);
+					setPassthrough(true);
+				}
+				return;
+			}
+			if (detachInput) {
+				detachInput();
+				detachInput = undefined;
+				setPassthrough(false);
+			}
+		};
 
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
@@ -2112,13 +2139,16 @@ export class CommandController {
 				pty: {
 					...this.#ptyViewport(),
 					onChunk: chunk => void run.appendPtyChunk(chunk),
+					cursorAfterText: () => run.cursorAfterText(),
 					onStdin: write => {
 						if (finished) return;
-						// A TSP field without a mode handles printable keys itself and sends
-						// `edit` packets instead of raw input. Mark it while the PTY owns
-						// the keyboard so Tern delivers those keys to the interceptor.
-						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
+						ptyWrite = write;
+						syncInput();
+					},
+					onInputWaitChange: waiting => {
+						if (finished) return;
+						waitingForInput = waiting;
+						syncInput();
 					},
 				},
 			});
@@ -2145,8 +2175,10 @@ export class CommandController {
 			this.ctx.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
 		} finally {
 			finished = true;
+			waitingForInput = false;
 			detachInput?.();
-			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
+			detachInput = undefined;
+			setPassthrough(false);
 			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
 			// The recorded run is context now (the context meter counts it), and it may have moved HEAD.
 			this.ctx.statusLine.refreshVcs();

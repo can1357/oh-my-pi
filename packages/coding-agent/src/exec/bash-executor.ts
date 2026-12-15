@@ -40,6 +40,7 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import { createPtyInputWaitDetector, PTY_INPUT_POLL_MS } from "./pty-input-wait";
 import {
 	hasShellJobTransport,
 	shellJobController,
@@ -183,6 +184,18 @@ export interface BashPtyOptions {
 	 * can answer prompts (`read`, shell-startup questions). Writes after exit are dropped.
 	 */
 	onStdin?: (write: (data: string) => void) => void;
+	/**
+	 * Called when the program starts or stops waiting for keys. Callers should
+	 * route the keyboard to the PTY only while `waiting` is true; a command that
+	 * never reads stdin leaves the composer usable.
+	 */
+	onInputWaitChange?: (waiting: boolean) => void;
+	/**
+	 * Whether the rendered screen's cursor sits after text, the fallback for
+	 * line prompts where the OS cannot tell (macOS and Windows). Omit when no
+	 * screen is available; only the native signal is used.
+	 */
+	cursorAfterText?: () => boolean;
 }
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
@@ -766,49 +779,63 @@ async function executeUserShellPty(run: {
 }): Promise<BashResult> {
 	const session = new PtySession();
 	const newlines = new StreamNewlineNormalizer();
+	const inputWait = createPtyInputWaitDetector(session, {
+		cursorAfterText: () => run.pty.cursorAfterText?.() ?? false,
+	});
+	let inputWaitTimer: NodeJS.Timeout | undefined;
 	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
 	// waits out its reply timeout (#10214). Answer its queries from the output.
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
-	const result = await session.startArgv(
-		{
-			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
-			cwd: run.cwd,
-			env: run.env,
-			timeoutMs: run.timeoutMs,
-			signal: run.signal,
-			cols: run.pty.cols,
-			rows: run.pty.rows,
-		},
-		(err, chunk) => {
-			if (err || !chunk) return;
-			const reply = responder.feed(chunk);
-			if (reply) {
-				try {
-					session.write(reply);
-				} catch {
-					// The command exited between its output and the reply.
+	const result = await session
+		.startArgv(
+			{
+				application: run.shell,
+				args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
+				cwd: run.cwd,
+				env: run.env,
+				timeoutMs: run.timeoutMs,
+				signal: run.signal,
+				cols: run.pty.cols,
+				rows: run.pty.rows,
+			},
+			(err, chunk) => {
+				if (err || !chunk) return;
+				inputWait.output();
+				const reply = responder.feed(chunk);
+				if (reply) {
+					try {
+						session.write(reply);
+					} catch {
+						// The command exited between its output and the reply.
+					}
 				}
-			}
-			run.pty.onChunk(chunk);
-			// Preserve raw bytes for the terminal display, but extract graphics
-			// before the transcript sink sanitizes or truncates the clean text.
-			const clean = run.graphics.push(chunk);
-			if (clean) run.sink.push(newlines.push(clean));
-		},
-		err => {
-			if (err) return;
-			run.pty.onStdin?.(data => {
-				try {
-					session.write(data);
-				} catch {
-					// The command exited between the keystroke and the write.
-				}
-			});
-		},
-	);
+				run.pty.onChunk(chunk);
+				// Preserve raw bytes for the terminal display, but extract graphics
+				// before the transcript sink sanitizes or truncates the clean text.
+				const clean = run.graphics.push(chunk);
+				if (clean) run.sink.push(newlines.push(clean));
+			},
+			err => {
+				if (err) return;
+				run.pty.onStdin?.(data => {
+					try {
+						session.write(data);
+					} catch {
+						// The command exited between the keystroke and the write.
+					}
+				});
+				inputWaitTimer = setInterval(() => {
+					const change = inputWait.poll();
+					if (change !== undefined) run.pty.onInputWaitChange?.(change);
+				}, PTY_INPUT_POLL_MS);
+				inputWaitTimer.unref?.();
+			},
+		)
+		.finally(() => {
+			clearInterval(inputWaitTimer);
+		});
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
