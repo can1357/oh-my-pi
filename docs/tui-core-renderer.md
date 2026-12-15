@@ -81,7 +81,9 @@ resolving each block's reference links only against the definitions before it
 settled). Under row pressure only the first live block may move rows into
 history (a settled block's rows, a streaming block's stable head), and only as
 many as the pressure asks; the separator written with its first rows counts,
-and may be all that leaves.
+and may be all that leaves. An anchored image is an exception: its reserved rows
+and the final row that draws it retire in one batch, or all stay live until
+the drawing is stable.
 
 The backend remembers the rows of that block it wrote and checks every frame
 that the block still starts with them; a block that changed them anyway (a

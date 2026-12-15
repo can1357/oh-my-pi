@@ -32,7 +32,7 @@ import type {
 	TerminalCapabilities,
 	TerminalDriver,
 } from "../driver/contract";
-import { dropCutImages, holdsImage } from "../driver/images/anchor";
+import { anchoredRise, dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
@@ -373,6 +373,18 @@ function sliceAfter(text: string, column: number): string {
 		index += segment.length;
 	}
 	return Bun.stripANSI(text).slice(index);
+}
+
+/**
+ * Keep an anchored image's reserved rows and its drawing in the same history batch.
+ * Commit the whole image if stable, otherwise leave the whole image live.
+ */
+function atomicImageBoundary(rows: readonly string[], stop: number, stable: number, height: number): number {
+	for (let row = stop; row < Math.min(rows.length, stop + height - 1); row++) {
+		const first = row - anchoredRise(rows[row]!);
+		if (first < stop) return row < stable ? row + 1 : first;
+	}
+	return stop;
 }
 
 /** Whether `rows` start with the `count` rows of `emitted` in history. */
@@ -1405,7 +1417,8 @@ export class TermBackend {
 					// alone; the block's rows then stay live).
 					const lead = leadAt(live);
 					const overflow = Math.max(0, liveRows - capacity - lead);
-					const take = overflow === 0 ? 0 : rowWise ? Math.min(stable - skip, overflow) : stable - skip;
+					let take = overflow === 0 ? 0 : rowWise ? Math.min(stable - skip, overflow) : stable - skip;
+					if (take > 0) take = Math.max(0, atomicImageBoundary(block.rows, skip + take, stable, height) - skip);
 					if (settled && skip + take >= block.rows.length) retireWhole();
 					else if (take > 0 || lead > 0) {
 						for (let i = lead; i > 0; i--) rows.push("");

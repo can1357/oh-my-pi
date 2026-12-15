@@ -507,30 +507,22 @@ describe("TermBackend main surface", () => {
 		expect(main()).toEqual([...IMAGE, "a1"]);
 	});
 
-	// The stable head (through the image's first row) goes to history over a full screen: that row is off
-	// the screen, so the live image (and a later batch cut through it) would draw from the top row, over the
-	// rows below. Later batches leave it out too: when the rows after the head retire, or the flush retires the rest.
-	it.each([
-		{ after: "rows after the head retire", stable: -3, flush: false, batch: [R, R, "t0", "t1"] },
-		{ after: "flush retires the block", stable: 3, flush: true, batch: [R, R, "t0", "t1", "t2"] },
-	])("leaves out a live image whose head went to history, also when the $after", ({ stable, flush, batch }) => {
+	it("does not retire a streaming image until its drawing is stable, even when its first row is stable", () => {
 		const reply = signal(["h0", "h1", ...IMAGE, "t0", "t1", "t2"]);
+		const stable = signal(3);
 		const { driver, backend } = mount(() => ({
-			main: <rows key="reply" role="test.image" lines={reply} term={{ stable }} />,
+			main: <rows key="reply" role="test.image" lines={reply} term={() => ({ stable: stable() })} />,
 			dock: <rows key="dock" lines={["dock"]} />,
 		}));
-		expect(driver.history).toEqual(["h0", "h1", ""]);
-		expect(driver.frames.at(-1)!.history?.rows).toEqual(["h0", "h1", R]);
+		expect(driver.frames.at(-1)!.history?.rows).toEqual(["h0", "h1"]);
 		expect(driver.frames.at(-1)!.viewport).toEqual([R, R, "t0", "t1", "t2", "dock"]);
-		if (flush) backend.flush();
-		else {
-			reply.set([...reply(), "t3", "t4", "t5", "t6"]);
-			backend.renderNow();
-		}
-		expect(driver.frames.at(-1)!.history?.rows).toEqual(batch);
+		stable.set(5);
+		backend.renderNow();
+		expect(driver.frames.at(-1)!.history?.rows).toEqual(IMAGE);
+		expect(driver.frames.at(-1)!.viewport).not.toContain(IMAGE.at(-1)!);
 	});
 
-	it("keeps leaving out that image once the tail shrinks under a viewport with no dock to hold it down", () => {
+	it("restores a clipped but unretired image when the live tail becomes shorter", () => {
 		const tail = signal(lines("t", 4));
 		const { driver, backend } = mount(() => ({
 			main: (
@@ -542,12 +534,11 @@ describe("TermBackend main surface", () => {
 				/>
 			),
 		}));
-		expect(driver.history).toEqual(["h0", "h1", "h2", ""]);
+		expect(driver.history).toEqual(["h0", "h1", "h2"]);
 		expect(driver.frames.at(-1)!.viewport.slice(0, 2)).toEqual([R, R]);
-		// The viewport shrinks in place: its top stays, so the image's first row is still off the screen.
 		tail.set(["t0"]);
 		backend.renderNow();
-		expect(driver.frames.at(-1)!.viewport).toEqual([R, R, "t0"]);
+		expect(driver.frames.at(-1)!.viewport).toEqual([...IMAGE, "t0"]);
 	});
 
 	/**
