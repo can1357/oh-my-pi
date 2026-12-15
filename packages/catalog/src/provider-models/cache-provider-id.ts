@@ -278,8 +278,9 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// scoped-v4: rich rows that borrowed another provider's reasoning-effort
 			// pin from a bundled or models.dev reference.
+			// scoped-v5: rosters cached before runner-capable groups were discoverable.
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
-			return `litellm:scoped-v4:${Bun.hash(scope).toString(36)}`;
+			return `litellm:scoped-v5:${Bun.hash(scope).toString(36)}`;
 		}
 		case "gmi-cloud":
 		case "siliconflow":

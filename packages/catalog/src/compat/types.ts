@@ -312,10 +312,10 @@ export interface CompiledExcludeModels {
 	match: CompiledMatchList;
 }
 
-/** Exact upstream discovery modes excluded from one provider's coding-model roster. */
-export interface CompiledExcludeDiscoveryModes {
+/** Exact upstream discovery modes that name a runner API or are excluded (`null`). */
+export interface CompiledDiscoveryModes {
 	provider: string;
-	modes: string[];
+	modes: Partial<Record<string, Api | null>>;
 }
 
 /** Provider plan-requirement tiers keyed by matcher token lists. */
@@ -351,7 +351,7 @@ export interface CompiledBehavior {
 	hostedDefaults: CompiledHostedDefault[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
-	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
+	discoveryModes: CompiledDiscoveryModes[];
 	excludeModels: CompiledExcludeModels[];
 	planRequirements: CompiledPlanRequirement[];
 	pricingPeers: CompiledPricingPeer[];
