@@ -1145,15 +1145,21 @@ describe("requestCompactionV2Streaming", () => {
 		expect(textsOf(result.replacementHistory)).toEqual([recent]);
 	});
 
-	test("keeps a valid prefix when the budget cannot fit a truncation marker", async () => {
+	test.each([
+		{ text: "abc𠮷𠮷𠮷", budget: 1, prefix: "abc" },
+		// The first character costs two tokens, but the pair costs one.
+		{ text: "苹果 more words", budget: 1, prefix: "苹果" },
+		// The marker fits, but neither supplementary character fits beside it.
+		{ text: "𠮷hello world𠮷", budget: 7, prefix: "𠮷hello world" },
+	])("retains a readable prefix of $text with $budget tokens", async ({ text, budget, prefix }) => {
 		const model = v2Model({ tokenizer: "o200k" });
-		const input = [userInput("abc𠮷𠮷𠮷")];
+		const input = [userInput("old"), userInput(text)];
 		const request = buildCompactionV2Request(model, turnBody(model, input, "instructions"), {
-			retainedMessageBudget: 1,
+			retainedMessageBudget: budget,
 		});
 		const { fetch } = recordFetch();
 		const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, { fetch });
-		expect(textsOf(result.replacementHistory)).toEqual(["abc"]);
+		expect(textsOf(result.replacementHistory)).toEqual([prefix]);
 	});
 
 	test.each([

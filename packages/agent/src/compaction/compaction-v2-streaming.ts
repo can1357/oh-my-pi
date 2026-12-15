@@ -604,8 +604,8 @@ function finishCompactionV2Collection(
 	const { replacementHistory, retainedImageCount } = buildCompactionV2ReplacementHistory(
 		request.retainedUserItems,
 		compactionItem,
-		request.retainedMessageBudget,
 		new Tokenizer(model),
+		request.retainedMessageBudget,
 	);
 	return {
 		compactionItem,
@@ -737,8 +737,8 @@ function isRetryableCompactionError(error: Error): boolean {
 export function buildCompactionV2ReplacementHistory(
 	input: unknown[],
 	compactionItem: Record<string, unknown>,
+	tokenizer: Tokenizer,
 	retainedMessageBudget = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
-	tokenizer = new Tokenizer(),
 ): { replacementHistory: Array<Record<string, unknown>>; retainedImageCount: number } {
 	const retained = input.filter(
 		(item): item is Record<string, unknown> => isRecord(item) && isRetainedUserMessageForCompactionV2(item),
@@ -860,19 +860,41 @@ function truncateMessageTextToTokenBudget(
 
 function truncateTextToTokenBudget(text: string, tokens: number, budget: number, tokenizer: Tokenizer): string {
 	const marker = `…${tokens - budget} tokens truncated…`;
-	const keepBothEnds = tokenizer.countTokens(marker, "strict") + 2 <= budget;
-	// Only the boundary part needs a search. Count the assembled text: joining
-	// the marker and the slices can change token boundaries on either side.
+	if (tokenizer.countTokens(marker, "strict") < budget) {
+		const marked = fitRetainedText(text, budget, tokenizer, marker);
+		if (marked) return marked;
+	}
+	const prefix = fitRetainedText(text, budget, tokenizer);
+	if (prefix) return prefix;
+
+	// BPE counts can fall as a prefix grows (o200k: 苹 → 苹果). If the search
+	// missed every fit, probe the first token's span before dropping the turn.
+	// Bound the scan even for arbitrarily long input (o200k tokens span up to 128 bytes).
+	for (let end = 1; end < text.length && end <= 128; end++) {
+		if (text.codePointAt(end - 1)! > 0xffff) continue;
+		const candidate = text.slice(0, end);
+		if (tokenizer.countTokens(candidate, "strict") <= budget) return candidate;
+	}
+	return "";
+}
+
+// Count the assembled text because the marker can change either token boundary.
+function fitRetainedText(text: string, budget: number, tokenizer: Tokenizer, marker = ""): string {
 	let best = "";
 	let low = 1;
 	let high = text.length - 1;
 	while (low <= high) {
 		const length = Math.floor((low + high) / 2);
-		let end = keepBothEnds ? Math.ceil(length / 2) : length;
+		let end = marker ? Math.ceil(length / 2) : length;
 		let start = text.length - (length - end);
 		if (text.codePointAt(end - 1)! > 0xffff) end--;
-		if (text.codePointAt(start - 1)! > 0xffff) start++;
-		const candidate = keepBothEnds ? text.slice(0, end) + marker + text.slice(start) : text.slice(0, end);
+		if (marker && text.codePointAt(start - 1)! > 0xffff) start++;
+		if (!end || (marker && start === text.length)) {
+			// A marked cut needs real text on both sides, not just the marker.
+			low = length + 1;
+			continue;
+		}
+		const candidate = marker ? text.slice(0, end) + marker + text.slice(start) : text.slice(0, end);
 		if (tokenizer.countTokens(candidate, "strict") <= budget) {
 			best = candidate;
 			low = length + 1;
