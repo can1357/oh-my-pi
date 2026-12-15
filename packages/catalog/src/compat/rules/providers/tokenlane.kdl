@@ -6,19 +6,39 @@ provider "tokenlane" {
 	skip-cross-provider-reference-fills #true
 	discovery label="Tokenlane"
 
-	// https://api.tokenlane.de/v1/models, USD estimates before fees (1.082 USD/EUR, 2026-12-11).
+	// Tokenlane lists active levels separately from the "none" switch. Mandatory
+	// models use the stream layer's required-effort handling.
+	reasoning-disable-mode "none-effort"
+	// EUR rates depend on routing and workspace fees. No fixed USD quote.
+	pricing-status "unknown"
+
 	seed api="openai-completions" base-url="https://api.tokenlane.de/v1" bundle="always" precedence="seed" {
 		model "deepseek/deepseek-v4.1-flash-1017" name="DeepSeek V4.1 Flash 1017" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.2000000 output=0.8000000 cache-read=0.006000000 cache-write=0
+			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=384000
 		}
 		model "moonshotai/kimi-k3.1-pro" name="Kimi K3.1 PRO" {
 			reasoning #true
 			input "text" "image"
-			cost input=1.93678000000 output=9.68390000000 cache-read=0.19476000000 cache-write=0
+			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
+		}
+	}
+
+	// Served levels and defaults from https://api.tokenlane.de/v1/models.
+	models "deepseek/deepseek-v4.1-flash-1017" {
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		thinking-default-level "low"
+		thinking-requires-effort #false
+	}
+	models "moonshotai/kimi-k3.1-pro" {
+		thinking-efforts "low" "medium" "high" "max"
+		thinking-default-level "low"
+		thinking-requires-effort #false
+		reasoning-effort-map {
+			medium "medium"
 		}
 	}
 }

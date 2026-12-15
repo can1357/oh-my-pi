@@ -11,6 +11,7 @@
  *
  * Terminal look: `omp.divider` / `omp.marker.*` (`src/ui/styles/messages/divider.ts`).
  */
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -108,17 +109,18 @@ export interface ServedModelMismatch {
 /** The served-model marker. */
 export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode {
 	const { requested, served, provider } = props.info;
+	const providerName = providerDisplayName(provider);
 	return (
 		<MessageDivider
 			glyph="status.warning"
-			label={`served ${served} · requested ${requested} · via ${provider}`}
+			label={`served ${served} · requested ${requested} · via ${providerName}`}
 			labelColor="warning"
 			ruleColor="dim"
 			ruleWidth={10}
 			role="omp.marker.served-model"
 			native={{
 				icon: "warn",
-				label: `Served ${served} · requested ${requested} · via ${provider}`,
+				label: `Served ${served} · requested ${requested} · via ${providerName}`,
 			}}
 		/>
 	);

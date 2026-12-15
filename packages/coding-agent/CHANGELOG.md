@@ -4,6 +4,7 @@
 
 ### Added
 
+- In Tern, clicking a pasted-text chip or its inline label in the composer opens its text to edit in place on the chip
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
@@ -32,7 +33,7 @@
 - `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
 - Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
 - Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
-- Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
+- When one bash run or eval cell has 10 or more file previews, they share one expandable card with per-file line counts. Smaller edits keep their individual diffs.
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
 - In Tern, Background jobs uses scrollable tabs; use a running job’s × to cancel it, and read its command and output together below.
@@ -67,6 +68,9 @@
 - When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
 - Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
 - `/debug` rows lead with an icon per tool, in the terminal and in Tern, where the menu opens as the same card over the composer as other menus
+- Provider labels use friendly names in model pickers, account screens, and usage reports, falling back to the provider ID for unknown providers
+- The terminal's `/switch` picker shows model display names followed by their providers, searches by name or ID, and shows the highlighted model's exact `provider/id` below the list
+- Searching `/tree` for Spotlight finds entries labeled “Spotlit”
 
 ### Removed
 
