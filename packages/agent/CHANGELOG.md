@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AppendOnlyContextManager` and `InheritedToolDescriptions` have been removed; pin tool specs with `Agent.commitWireTools()` instead.
+
+### Added
+
+- `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
+- `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
+- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
+
+### Fixed
+
+- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
 ### Added
 
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
@@ -9,6 +31,8 @@
 ### Fixed
 
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.1] - 2026-12-11
 

@@ -174,12 +174,13 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
-		syncAfterModelChange: async () => {},
+		reconcileHead: async () => {},
+		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
-		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: <T>(operation: () => T): T => operation(),
 	};
 }
 
