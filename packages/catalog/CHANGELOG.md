@@ -5,7 +5,6 @@
 ### Fixed
 
 - Fixed Vercel AI Gateway `meta/muse-spark-1.3-contributor` requests failing with HTTP 400: its output budget is capped to 131072 tokens like `1.2-contributor`, and the 1M context window is unchanged ([#10705](https://github.com/can1357/oh-my-pi/issues/10705), [#19948](https://github.com/can1357/oh-my-pi/pull/19948) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
 ## [19.7.0] - 2026-12-15
 
 ### Added
