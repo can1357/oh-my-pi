@@ -300,8 +300,10 @@ describe("session leases after a daemon restart", () => {
 		const manager = SessionManager.create(dir.path(), dir.path(), storage);
 		try {
 			const { file, id } = await openJournal(manager);
+			expect(storage.sessionClaimRevalidated(id)).toBe(true);
 			const { peer, replacement } = await restartWithForeignJournal(daemon, file, id);
 			const held = storage.hasSessionClaim(id);
+			expect(storage.sessionClaimRevalidated(id)).toBe(false);
 			await expectPeerCanClaim(peer, `session:${id}`);
 			expect(held).toBe(false);
 			await expectLeaseLostOnAppend(manager, file, id, replacement);
@@ -611,6 +613,43 @@ describe("session leases after a daemon restart", () => {
 			}
 		} finally {
 			await manager.close();
+		}
+	}, 30_000);
+
+	it("fences a stale writer after a refused recovery without revoking the new publisher", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-writer-rebound-refused-");
+		const storage = new FileSessionStorage();
+		const file = dir.join("session.jsonl");
+		const id = Bun.randomUUIDv7();
+		const original = `${JSON.stringify({ type: "session", id })}\n`;
+		await Bun.write(file, original);
+		const release = storage.claimSession(id, file, { managed: true });
+		if (!release) throw new Error("Missing session claim");
+		try {
+			const stale = storage.openWriter(file, { managed: true });
+			try {
+				const peer = await daemon.restart();
+				await expectPeerCanClaim(peer, `session:${id}`, async () => {
+					// The pathname and inode still match, but only the publication was recovered.
+					const current = storage.openWriter(file, { managed: true });
+					try {
+						expect(storage.hasSessionClaim(id, file)).toBe(false);
+						expect(() => stale.appendSync!("corrupt\n")).toThrow();
+						expect(await Bun.file(file).text()).toBe(original);
+						const publish = { profile: getSessionsDir(), key: `publish:${file}` };
+						expect(await peer.call(SESSION_LEASES_KIND, "claim", publish)).toBe(false);
+					} finally {
+						await current.close();
+					}
+					await expectPeerCanClaim(peer, `publish:${file}`);
+				});
+				expect(storage.hasSessionClaim(id, file)).toBe(true);
+			} finally {
+				await stale.close().catch(() => undefined);
+			}
+		} finally {
+			release();
 		}
 	}, 30_000);
 

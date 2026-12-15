@@ -162,7 +162,9 @@ interface HeldLease {
 	share: boolean;
 	refs: number;
 	rawHolders: number;
-	quarantined?: boolean;
+	// Handles predating the last publish rebind, excluding independent new publishers.
+	reboundRefs?: number;
+	quarantined?: { before: number; refs: number };
 	generation: number;
 	error?: Error;
 }
@@ -236,7 +238,7 @@ function assertProfile(profile: string): void {
 }
 
 function bindingLost(lease: HeldLease): boolean {
-	return lease.quarantined === true || lease.client === null || lease.client?.lost === true;
+	return lease.client === null || lease.client?.lost === true;
 }
 
 function releaseBinding(lease: HeldLease): void {
@@ -257,7 +259,7 @@ export function sameJournalPath(left: string, right: string): boolean {
 }
 
 function rebindLease(held: HeldLease, allowQuarantined = false): "held" | "contended" | "unavailable" {
-	if (held.quarantined && !allowQuarantined) return "unavailable";
+	if (held.quarantined?.refs === held.refs && !allowQuarantined) return "unavailable";
 	if (!bindingLost(held)) return "held";
 	if (!held.share || held.refs === 0) return "unavailable";
 	const client = bridge();
@@ -274,7 +276,7 @@ function rebindLease(held: HeldLease, allowQuarantined = false): "held" | "conte
 		throw error;
 	}
 	held.client = client;
-	held.quarantined = false;
+	if (held.key.startsWith("publish:")) held.reboundRefs = held.refs;
 	held.generation = nextBindingGeneration++;
 	return "held";
 }
@@ -363,10 +365,14 @@ export function claimLease(
 	const raw = session !== undefined && !managed;
 	if (raw) held.rawHolders++;
 	const claim = held;
+	const openedAt = claim.generation;
 	let released = false;
 	return {
 		assertHeld: () => {
 			assertProfile(profile);
+			if (claim.quarantined && openedAt < claim.quarantined.before) {
+				throw new Error("Session lease daemon connection was lost");
+			}
 			if (claim.client === undefined) enrollOfflineLease(claim);
 			const state = rebindLease(claim);
 			if (state === "contended") throw new Error(`Another writer holds ${key}`);
@@ -377,7 +383,14 @@ export function claimLease(
 			if (released) return;
 			released = true;
 			if (raw) claim.rawHolders--;
-			if (--claim.refs !== 0) return;
+			if (claim.reboundRefs && openedAt < claim.generation) claim.reboundRefs--;
+			const quarantine = claim.quarantined;
+			if (quarantine && openedAt < quarantine.before && --quarantine.refs === 0) claim.quarantined = undefined;
+			if (--claim.refs !== 0) {
+				// Fenced handles must not keep the journal locked after the last new writer closes.
+				if (claim.quarantined?.refs === claim.refs) releaseBinding(claim);
+				return;
+			}
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
 			if (claim.error) {
@@ -427,12 +440,12 @@ export function localLeaseLost(profile: string, key: string): boolean {
 	return lease !== undefined && bindingLost(lease);
 }
 
-/** Undo a provisional publish rebind without dropping the managed writers' references, and quarantine the binding so no surviving writer can silently reacquire it. Only storage's validated recovery may lift the quarantine. */
+/** Fence only handles that survived the loss, even if another writer already rebound publication. */
 export function forfeitPublishLease(profile: string, key: `publish:${string}`): void {
 	const lease = localWriterLease(profile, key);
-	if (!lease) return;
-	lease.quarantined = true;
-	releaseBinding(lease);
+	if (!lease?.reboundRefs) return;
+	lease.quarantined = { before: lease.generation, refs: lease.reboundRefs };
+	if (lease.reboundRefs === lease.refs) releaseBinding(lease);
 }
 
 /** The journal path stored owner metadata names for a held session lease, if any. */
@@ -452,17 +465,24 @@ export function localSessionOwnerInfo(profile: string, sessionId: string): Sessi
 	return session ? { ...session } : undefined;
 }
 
-/** Rebind an existing writer in place, without taking another reference. */
-export function reclaimLocalLease(profile: string, key: string): boolean {
+/** A validated session reclaim also restores its surviving publish handles. */
+export function reclaimLocalLease(profile: string, key: string, publishKey?: `publish:${string}`): boolean {
 	const lease = localWriterLease(profile, key);
-	return lease !== undefined && rebindLease(lease) === "held";
+	if (!lease || rebindLease(lease) !== "held") return false;
+	const publish = publishKey && localWriterLease(profile, publishKey);
+	if (publish) {
+		publish.reboundRefs = 0;
+		publish.quarantined = undefined;
+	}
+	return true;
 }
 
 /** Re-prove broker ownership with a balanced claim/release pair; false when another connection holds the key or the broker is unreachable mid-binding. */
 export function revalidateLocalLease(profile: string, key: string): boolean {
 	const lease = localWriterLease(profile, key);
 	if (!lease) return false;
-	if (bindingLost(lease)) return rebindLease(lease) === "held";
+	// Only storage can recover a lost session after checking its journal path and header.
+	if (bindingLost(lease)) return !key.startsWith("session:") && rebindLease(lease) === "held";
 	const client = lease.client;
 	if (!client) return true;
 	try {

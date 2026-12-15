@@ -1324,14 +1324,13 @@ export class FileSessionStorage implements SessionStorage {
 		// A lost session key says nothing about who now publishes to its old path.
 		const target = path.resolve(sessionPublishTarget(sessionPath));
 		const publishKey = `publish:${target}` as const;
-		const publishWasLost = localLeaseLost(profile, publishKey);
 		const publish = claimLease(profile, publishKey, { share: true, recoverQuarantined: true });
 		if (!publish) return false;
 		let reclaimed = false;
 		try {
 			const onDisk = readSessionHeaderIdSync(sessionPath);
 			if (onDisk !== sessionId && this.existsSync(sessionPath)) return false;
-			reclaimed = reclaimLocalLease(profile, key);
+			reclaimed = reclaimLocalLease(profile, key, publishKey);
 			return reclaimed;
 		} finally {
 			try {
@@ -1339,8 +1338,7 @@ export class FileSessionStorage implements SessionStorage {
 			} catch {
 				// Dropping the scoped reference must not skip the quarantine below.
 			}
-			// The scoped reference is gone, but an idle writer can still hold the restored binding.
-			if (publishWasLost && !reclaimed) forfeitPublishLease(profile, publishKey);
+			if (!reclaimed) forfeitPublishLease(profile, publishKey);
 		}
 	}
 
