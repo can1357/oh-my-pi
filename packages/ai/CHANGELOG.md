@@ -98,6 +98,7 @@
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
+- Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls padded with over 1MiB of insignificant whitespace by compacting whitespace outside JSON strings in the replayed arguments ([#22945](https://github.com/can1357/oh-my-pi/pull/22945) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.7.0] - 2026-12-15
 
@@ -118,9 +119,6 @@
 - When an Anthropic API key runs out of credit, requests can switch to another key or a configured usage-limit fallback instead of stopping on HTTP 400 ([#22952](https://github.com/can1357/oh-my-pi/issues/22952)).
 - Reduced Claude prompt-cache invalidations in conversations with more than 20 images by keeping previously downscaled images at a consistent size.
 - Reduced prompt-cache invalidations on models that require a thinking block on every turn, such as DeepSeek through an Anthropic-compatible endpoint, by preserving the placeholder for turns without reasoning.
-- A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
-- Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
-- Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls padded with over 1MiB of insignificant whitespace by compacting whitespace outside JSON strings in the replayed arguments ([#22945](https://github.com/can1357/oh-my-pi/pull/22945) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.6.1] - 2026-12-14
 

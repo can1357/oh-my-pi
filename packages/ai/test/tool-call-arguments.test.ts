@@ -93,7 +93,7 @@ describe("replayableToolCallArguments", () => {
 
 describe("persisted-history replay", () => {
 	it("compacts a stored oversized-whitespace call under the cap and keeps its paired result intact", () => {
-		const raw = `{\n\t"path" : "/tmp/file" ,\n"limit" : 1.50,${" ".repeat(CAP)}}`;
+		const raw = `{\n\t"path" : "/tmp/file" ,\n"limit" : 1.50${" ".repeat(CAP)}}`;
 		const items: Array<Record<string, unknown>> = [
 			{ type: "function_call", call_id: "call_1", name: "read", arguments: raw },
 			{ type: "function_call_output", call_id: "call_1", output: "file contents\nwith  spaces" },
