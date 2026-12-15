@@ -157,6 +157,32 @@ describe("collectSubSessions", () => {
 		expect(html).not.toContain(subPreviousPath);
 	});
 
+	test("leaves committed system prompts out of standalone HTML and nested sessions, keeping the tree", async () => {
+		const committedHead = (id: string, parentId: string, prompt: string) =>
+			`${JSON.stringify({
+				type: "custom",
+				id,
+				parentId,
+				timestamp: "2026-06-12T00:00:01.000Z",
+				customType: "committed-head",
+				data: { modelKey: "test\u0000model\u0000", systemPrompt: [prompt], wire: undefined },
+			})}\n`;
+		await Bun.write(mainFile, `${sessionJsonl("main", ["m1"])}${committedHead("mh", "m1", "private-main-rules")}`);
+		await Bun.write(
+			path.join(root, "main/Alpha.jsonl"),
+			`${sessionJsonl("alpha", ["a1"])}${committedHead("ah", "a1", "private-sub-rules")}`,
+		);
+		const outputPath = path.join(root, "heads.html");
+
+		await exportFromFile(mainFile, { outputPath });
+
+		const data = await readExportData(outputPath);
+		expect(JSON.stringify(data)).not.toContain("private-");
+		expect(data.entries.find(entry => entry.id === "mh")).toMatchObject({ parentId: "m1" });
+		expect(data.leafId).toBe("mh");
+		expect(data.subSessions?.Alpha.entries.find(entry => entry.id === "ah")).toMatchObject({ parentId: "a1" });
+	});
+
 	for (const source of ["file", "manager"] as const) {
 		test(`${source} export embeds nested trace snapshots and honors includeSubSessions`, async () => {
 			const startedAt = Date.parse("2026-06-12T00:00:00.000Z");
@@ -303,13 +329,14 @@ describe("collectSubSessions", () => {
 		]);
 	});
 
-	test("validates archived headers and keeps corruption diagnostics through the central parser", async () => {
+	test("reports corrupt archived transcripts but not the change journal", async () => {
 		await writeSubs({
 			"Partial.jsonl.gz": `${sessionJsonl("partial", ["p1"])}{bad\n`,
 			"NoHeader.jsonl.gz": '{"type":"message","id":"orphan"}\n',
 			"Empty.jsonl.gz": "",
 			"Current.jsonl": sessionJsonl("current", ["c1"]),
 			"Current.jsonl.gz": sessionJsonl("old", ["old1"]),
+			"changes.jsonl": '{"type":"change","agent":"Main","tool":"write"}\n',
 		});
 		const unreadable: string[] = [];
 
