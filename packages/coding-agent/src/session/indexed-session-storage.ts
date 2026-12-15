@@ -227,10 +227,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#trackFrame(path, mtimeMs, write);
 	}
 
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		options?: { commitGuard?: () => boolean },
+	): Promise<void> {
 		await this.#awaitPath(path);
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
+		if (options?.commitGuard && !options.commitGuard()) return;
 		const mtimeMs = this.#allocMtimeMs();
 		const next = {
 			...previous,

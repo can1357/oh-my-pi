@@ -1688,7 +1688,12 @@ export class MemorySessionStorage implements SessionStorage {
 		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
 	}
 
-	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		update: SessionTitleUpdate,
+		options?: { commitGuard?: () => boolean },
+	): Promise<void> {
+		if (options?.commitGuard && !options.commitGuard()) return;
 		const entry = this.#requireEntry(path);
 		this.#files.set(
 			path,

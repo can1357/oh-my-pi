@@ -11,11 +11,14 @@ import {
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { overlayTitleSlotContent } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
+
 const unused = async (): Promise<never> => {
 	throw new Error("not exercised by these tests");
 };
@@ -56,8 +59,12 @@ class FakeBackend implements SessionStorageBackend {
 		}
 		this.files.set(path, content);
 	}
-	// The manager paths under test never title, truncate, remove, or move a session.
-	updateSessionTitle = unused;
+	async updateSessionTitle(path: string, title: Parameters<typeof overlayTitleSlotContent>[1]): Promise<void> {
+		const current = this.files.get(path);
+		if (current === undefined) throw new Error("missing session");
+		this.files.set(path, overlayTitleSlotContent(current, title));
+	}
+	// The manager paths under test never truncate, remove, or move a session.
 	truncate = unused;
 	remove = unused;
 	move = unused;
@@ -191,5 +198,37 @@ describe("SessionManager + indexed backend durability", () => {
 		// The rejected append this test is named for ran.
 		expect(backend.failAppends).toBeLessThanOrEqual(0);
 		await expectDurable("fenced append", "after fenced append", "later turn 1", "later turn 2");
+	});
+
+	it("honors the commit guard on indexed title writes", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		await storage.drain();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session journal");
+
+		await storage.updateSessionTitle(
+			file,
+			{ title: "Refused", source: "user", updatedAt: "t2" },
+			{
+				commitGuard: () => false,
+			},
+		);
+		await storage.drain();
+		expect(parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title).not.toBe("Refused");
+
+		await storage.updateSessionTitle(
+			file,
+			{ title: "Allowed", source: "user", updatedAt: "t3" },
+			{
+				commitGuard: () => true,
+			},
+		);
+		await storage.drain();
+		expect(parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title).toBe("Allowed");
+		await manager.close();
 	});
 });
