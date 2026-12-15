@@ -17,6 +17,7 @@ interface Capture {
 	/** Throttles this capture's `dictation_levels`, so no level crosses into another capture. */
 	levels: RpcLevelsThrottle<number>;
 	error?: string;
+	warning?: string;
 	stopping: boolean;
 	ended: boolean;
 	startDone: Promise<void>;
@@ -117,6 +118,9 @@ export class RpcDictationBridge {
 			onLevel: level => {
 				// Levels describe an open microphone, so none are sent outside `recording`.
 				if (!capture.ended && capture.controller.state === "recording") capture.levels.queue(level);
+			},
+			showAdvisory: message => {
+				if (!capture.ended) capture.warning = message;
 			},
 			onStateChange: state => {
 				if (capture.ended) return;
