@@ -43,7 +43,7 @@ it("binds a streaming load to the file actually opened", async () => {
 	}
 });
 
-it("binds a small native load to the descriptor actually read when the journal is replaced after the routing stat", async () => {
+it("binds a small native load to the descriptor actually read when the journal is replaced at open", async () => {
 	using dir = TempDir.createSync("omp-small-inode-");
 	const file = dir.join("small.jsonl");
 	const next = dir.join("new.jsonl");
@@ -54,17 +54,11 @@ it("binds a small native load to the descriptor actually read when the journal i
 	fs.writeFileSync(file, original);
 	fs.writeFileSync(next, replacement);
 	const originalIno = fs.statSync(file, { bigint: true }).ino;
-	const realStatSync = fs.statSync.bind(fs);
-	const swap = spyOn(fs, "statSync").mockImplementationOnce(((path: fs.PathLike, options?: { bigint?: boolean }) => {
-		if (options?.bigint) {
-			const stat = realStatSync(path, { bigint: true });
-			fs.renameSync(next, file);
-			return stat;
-		}
-		const stat = realStatSync(path, { bigint: false });
+	const open = fs.promises.open.bind(fs.promises);
+	const swap = spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
 		fs.renameSync(next, file);
-		return stat;
-	}) as typeof fs.statSync);
+		return open(...args);
+	});
 	try {
 		const loaded = await loadSessionFile(file);
 		const current = fs.statSync(file, { bigint: true });

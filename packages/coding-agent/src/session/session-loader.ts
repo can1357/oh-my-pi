@@ -210,9 +210,10 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 	}
 }
 
-/** Parse session JSONL and visit each entry without retaining prior entries. */
-export async function visitEntriesFromFileStream(
-	filePath: string,
+type JournalSource = string | { handle: fs.promises.FileHandle; stat: fs.BigIntStats };
+
+async function visitEntriesFromFileStreamSource(
+	source: JournalSource,
 	visit: (entry: FileEntry) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
 ): Promise<SessionTitleUpdate | undefined> {
@@ -369,8 +370,8 @@ export async function visitEntriesFromFileStream(
 		// so the next read may overwrite it. Reading stops at the size the file had
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
-		handle = await fs.promises.open(filePath, "r");
-		const stat = await handle.stat({ bigint: true });
+		handle = typeof source === "string" ? await fs.promises.open(source, "r") : source.handle;
+		const stat = typeof source === "string" ? await handle.stat({ bigint: true }) : source.stat;
 		options.onOpen?.({ ino: stat.ino, dev: stat.dev });
 		let unread = Math.min(maxBytes, Number(stat.size));
 		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
@@ -439,22 +440,28 @@ export async function visitEntriesFromFileStream(
 		}
 		throw err;
 	} finally {
-		await handle?.close();
+		if (typeof source === "string") await handle?.close();
 	}
 
 	return titleSlot;
 }
-/** Exported for testing — the ≥8MiB streaming path (works on any file size). */
-export async function loadEntriesFromFileStream(
+/** Parse session JSONL and visit each entry without retaining prior entries. */
+export async function visitEntriesFromFileStream(
 	filePath: string,
+	visit: (entry: FileEntry) => void | boolean,
+	options: VisitEntriesFromFileStreamOptions = {},
+): Promise<SessionTitleUpdate | undefined> {
+	return visitEntriesFromFileStreamSource(filePath, visit, options);
+}
+async function loadEntriesFromFileStreamSource(
+	source: JournalSource,
 	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
-	let sourceIdentity: SessionLoadResult["sourceIdentity"];
-	const titleSlot = await visitEntriesFromFileStream(
-		filePath,
+	const titleSlot = await visitEntriesFromFileStreamSource(
+		source,
 		entry => {
 			entries.push(entry);
 		},
@@ -463,9 +470,6 @@ export async function loadEntriesFromFileStream(
 				malformedRecords++;
 			},
 			throwIfMissing: options?.throwIfMissing,
-			onOpen: identity => {
-				sourceIdentity = identity;
-			},
 			onBytesConsumed: bytes => {
 				bytesConsumed += bytes;
 			},
@@ -476,9 +480,15 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
-		sourceIdentity,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
+}
+/** Exported for testing — the ≥8MiB streaming path (works on any file size). */
+export async function loadEntriesFromFileStream(
+	filePath: string,
+	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+): Promise<SessionLoadResult> {
+	return loadEntriesFromFileStreamSource(filePath, options);
 }
 /** Exported for compaction.test.ts */
 export function parseSessionEntries(content: string): FileEntry[] {
@@ -505,14 +515,16 @@ async function loadWithKnownSize(
 }
 
 const nativeFileSessionStorageReadText = FileSessionStorage.prototype.readText;
+const nativeFileSessionStorageStatSync = FileSessionStorage.prototype.statSync;
 
-async function loadSmallFromOpenedFile(filePath: string): Promise<SessionLoadResult> {
+async function loadFromOpenedFile(filePath: string): Promise<SessionLoadResult> {
 	const handle = await fs.promises.open(filePath, "r");
 	try {
 		const stat = await handle.stat({ bigint: true });
 		const size = Number(stat.size);
 		if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
-			const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: true });
+			const loaded = await loadEntriesFromFileStreamSource({ handle, stat }, { throwIfMissing: true });
+			loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 			return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 		}
 		const buffer = Buffer.allocUnsafe(size);
@@ -558,19 +570,19 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
+		if (
+			customSessionStorage(storage) === undefined &&
+			storage.statSync === nativeFileSessionStorageStatSync &&
+			storage.readText === nativeFileSessionStorageReadText
+		) {
+			return await loadFromOpenedFile(filePath);
+		}
 		const stat =
 			storage.statSync === FileSessionStorage.prototype.statSync
 				? fs.statSync(filePath, { bigint: true })
 				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
-		const boundToDescriptor =
-			stat !== undefined &&
-			customSessionStorage(storage) === undefined &&
-			size < STREAM_LOAD_THRESHOLD_BYTES &&
-			storage.readText === nativeFileSessionStorageReadText;
-		const loaded = boundToDescriptor
-			? await loadSmallFromOpenedFile(filePath)
-			: await loadWithKnownSize(filePath, storage, size, options);
+		const loaded = await loadWithKnownSize(filePath, storage, size, options);
 		if (stat && !loaded.sourceIdentity) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 		return loaded;
 	} catch (caught) {
