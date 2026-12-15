@@ -15,12 +15,28 @@ export type LeaseRequest =
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
+export const LEASE_INDETERMINATE = "indeterminate" as const;
+export type LeaseReply =
+	| { id: number; result: boolean | boolean[] | null | undefined | typeof LEASE_INDETERMINATE }
+	| { id: number; error: string };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
-	| ({ type: "request" } & LeaseRequest)
+	| { type: "prewarm" }
+	| ({ type: "request"; id: number } & LeaseRequest)
+	| { type: "cancel"; id: number }
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+
+// Release gets 3s because it is the only thing dropping a daemon ref: a fast
+// timeout returns undefined while the reply is abandoned and discarded, leaking
+// the ref on the live connection. updateOwner gets 1s because owner info is an
+// informational snapshot for the move coordinator and a later update supersedes it.
+const SOFT_BUDGET_MS: Record<LeaseRequest["method"], number> = {
+	claim: 3_000,
+	release: 3_000,
+	probe: 1_000,
+	updateOwner: 1_000,
+};
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
@@ -30,6 +46,18 @@ class LeaseBridge {
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
+	#nextId = 0;
+	// Requests that timed out (or were posted behind a timed-out request)
+	// while the worker is still busy. Their late replies are discarded by id
+	// before any new awaited request is posted, so replies never shift.
+	readonly #abandoned = new Set<number>();
+	// Full claim requests behind timed-out ids, so a late grant (result true)
+	// can be released from main even when the worker's cancel raced the reply
+	// and its own release never fired.
+	readonly #abandonedClaims = new Map<number, LeaseRequest>();
+	// Fire-and-forget releases posted for discarded grants; their replies are
+	// discarded by id and must not block draining.
+	readonly #orphanReplies = new Set<number>();
 
 	constructor(
 		readonly endpoint: string,
@@ -54,6 +82,9 @@ class LeaseBridge {
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
 			[port2],
 		);
+		// Warm the daemon connection/listener in the worker before the first
+		// synchronous claim pays the whole preamble inside a storage write.
+		this.#worker.postMessage({ type: "prewarm" } satisfies LeaseWorkerInput);
 	}
 
 	async #apply(id: string, control: MoveControl): Promise<void> {
@@ -96,23 +127,139 @@ class LeaseBridge {
 		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}
 
-	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		this.assertConnected();
-		const seen = Atomics.load(this.#state, 0);
-		Atomics.store(this.#state, 2, 0);
-		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
-			const handoff = Atomics.load(this.#state, 2);
-			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
-				// The daemon could still have acquired a lease. Closing its connection reclaims it.
-				this.close();
-				throw new Error(`Session lease ${request.method} timed out`);
+	/** Release a grant main discarded: the worker may have missed the cancel. */
+	#releaseDiscardedGrant(params: { profile: string; key: string }): void {
+		if (this.#closed || this.lost) return;
+		const rid = ++this.#nextId;
+		this.#orphanReplies.add(rid);
+		this.#worker.postMessage({
+			type: "request",
+			id: rid,
+			method: "release",
+			params,
+		} satisfies LeaseWorkerInput);
+	}
+
+	/** Handle one discarded reply: release a late claim grant, drop orphan replies. Returns true if consumed below. */
+	#discardReply(reply: LeaseReply): boolean {
+		if (this.#orphanReplies.delete(reply.id)) return true;
+		if (this.#abandoned.delete(reply.id)) {
+			const claim = this.#abandonedClaims.get(reply.id);
+			this.#abandonedClaims.delete(reply.id);
+			if (claim && "result" in reply && reply.result === true && claim.method === "claim") {
+				this.#releaseDiscardedGrant(claim.params);
 			}
+			return true;
 		}
-		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
-		if (!reply) throw new Error("Session lease daemon connection was lost");
-		if ("error" in reply) throw new Error(reply.error);
-		return reply.result;
+		return false;
+	}
+
+	/** Next queued reply for `id`, discarding stale replies from timed-out requests. */
+	#takeReply(id: number): LeaseReply | undefined {
+		for (;;) {
+			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
+			if (!reply) return undefined;
+			if (this.#discardReply(reply)) continue;
+			if (reply.id === id) return reply;
+		}
+	}
+
+	/** True once every abandoned request's late reply has been consumed and discarded. */
+	#drainAbandoned(): boolean {
+		while (this.#abandoned.size) {
+			const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
+			if (!reply) return false;
+			this.#discardReply(reply);
+		}
+		return true;
+	}
+
+	#timeout(request: LeaseRequest): boolean | boolean[] | null | undefined | typeof LEASE_INDETERMINATE {
+		// A claim that timed out on the main side was posted (or queued behind a
+		// stuck posted claim) and abandoned: the daemon may have granted it.
+		// That is indeterminate, unlike a worker null reply, which means no
+		// daemon answered hello / the probe is backed off (determinate offline).
+		if (request.method === "claim") return LEASE_INDETERMINATE;
+		if (request.method === "probe") throw new Error(`Session lease ${request.method} timed out`);
+		if (request.method === "updateOwner") throw new Error("Session lease updateOwner timed out");
+		return undefined;
+	}
+
+	request(request: LeaseRequest): boolean | boolean[] | null | undefined | typeof LEASE_INDETERMINATE {
+		this.assertConnected();
+		if (!this.#drainAbandoned()) {
+			// The worker is still busy with a timed-out request (e.g. stuck in the
+			// cold preamble against a silent endpoint). Queueing claim/probe work
+			// behind it only re-pays that wait, so those fail fast through the
+			// existing offline / unknown / reconcile paths. A release/updateOwner
+			// is not safe to drop, though: the daemon would retain the lease (or
+			// the stale owner) on this live connection forever. Post it behind
+			// the stuck request, mark its id abandoned, and return at once --
+			// the synchronous contract (no wait in the stuck window) holds and
+			// its late reply is discarded by id. updateOwner is the exception: it is
+			// not queued behind the stuck request, so #timeout throws for it without
+			// posting, preserving the caller's barrier (held.session is only
+			// overwritten after the request returns).
+			if (request.method === "release") {
+				const id = ++this.#nextId;
+				this.#abandoned.add(id);
+				this.#worker.postMessage({ type: "request", id, ...request } satisfies LeaseWorkerInput);
+			}
+			return this.#timeout(request);
+		}
+		const id = ++this.#nextId;
+		Atomics.store(this.#state, 2, 0);
+		this.#worker.postMessage({ type: "request", id, ...request } satisfies LeaseWorkerInput);
+		const softMs = SOFT_BUDGET_MS[request.method];
+		const start = Date.now();
+		const hardDeadline = start + 30_000;
+		let deadline = start + softMs;
+		let heartbeat = 0;
+		let heartbeatSeenAt = 0;
+		for (;;) {
+			// Snapshot before checking the queue: a reply posted between the
+			// queue check and a later load would move the counter past `seen`,
+			// so Atomics.wait would sleep a full 500ms on an already-queued reply.
+			const seen = Atomics.load(this.#state, 0);
+			const reply = this.#takeReply(id);
+			if (reply) {
+				if ("error" in reply) throw new Error(reply.error);
+				return reply.result;
+			}
+			if (this.lost) throw new Error("Session lease daemon connection was lost");
+			const now = Date.now();
+			const live = Atomics.load(this.#state, 2);
+			if (live > 0 && live !== heartbeat) {
+				heartbeat = live;
+				heartbeatSeenAt = now;
+			}
+			if (now >= deadline) {
+				// Only a claim may ride a live worker preamble/handoff past its soft
+				// budget, and only while the heartbeat the worker stamped is fresh.
+				if (request.method === "claim" && heartbeat > 0 && now < hardDeadline) {
+					// The worker encodes progress >= 5_000_000 as a monotonic sequence
+					// (fresh for 5s after last seen); smaller values are a legacy
+					// wait-ms window used directly.
+					const windowMs = heartbeat >= 5_000_000 ? 5_000 : heartbeat;
+					const freshUntil = heartbeatSeenAt + windowMs;
+					if (now < freshUntil) {
+						deadline = Math.min(hardDeadline, freshUntil);
+						continue;
+					}
+				}
+				break;
+			}
+			Atomics.wait(this.#state, 0, seen, Math.min(500, deadline - now));
+		}
+		this.#abandoned.add(id);
+		if (request.method === "claim") this.#abandonedClaims.set(id, request);
+		if (request.method === "claim") {
+			// Let the worker release a claim it grants after we gave up, instead of
+			// leaking it on the live connection. The bridge stays open: closing it
+			// would poison every held lease and repay the cold preamble forever.
+			this.#worker.postMessage({ type: "cancel", id } satisfies LeaseWorkerInput);
+		}
+		return this.#timeout(request);
 	}
 }
 
@@ -179,7 +326,9 @@ function enrollOffline(client: LeaseBridge): void {
 				method: "claim",
 				params: { profile: lease.profile, key: lease.key, session: lease.session },
 			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
+			// Null (no daemon answered / backed off) and indeterminate (a claim
+			// timed out main-side) both stay offline and retry on the next tick.
+			if (granted === null || granted === LEASE_INDETERMINATE) return;
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 		} catch (error) {
@@ -238,6 +387,12 @@ export function claimLease(
 			assertProfile(profile);
 		}
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
+		// Determinate offline (null: no daemon answered hello, or probe backoff;
+		// or no client at all) may proceed with a local-only lease. Indeterminate
+		// (LEASE_INDETERMINATE: a claim was posted and abandoned main-side while
+		// the daemon may have granted it) fails an exclusive GC reservation
+		// closed; writers still fall back offline exactly as for null.
+		if (granted === LEASE_INDETERMINATE && !share) return null;
 		if (granted === false) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
 		heldKeys.set(key, held);
@@ -283,7 +438,19 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 			assertProfile(profile);
 		}
 	}
-	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	try {
+		held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	} catch (error) {
+		// A posted updateOwner that timed out (or failed in flight) may still be
+		// applied daemon-side after its late reply is discarded, while the caller
+		// aborts the location change. Fence the lease via the existing
+		// failEnrollment mechanism so assertHeld() fails instead of writing
+		// against owner info this realm no longer matches. The not-posted timeout
+		// path in request() never reaches the daemon; fencing there too is the
+		// conservative choice and matches the caller's aborted change.
+		if (held.client) failEnrollment(held, error);
+		throw error;
+	}
 	held.session = session;
 }
 
@@ -314,6 +481,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 			if (client && offline.size) enrollOffline(client);
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
+			else if (client) failed = true;
 		} catch {
 			failed = true;
 		}

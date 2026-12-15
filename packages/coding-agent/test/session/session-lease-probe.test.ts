@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import {
 	FileSessionStorage,
@@ -9,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
+import { DAEMON_TCP_ENV } from "../../src/daemon/protocol";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -146,6 +148,64 @@ describe("session lease bridge", () => {
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();
+	}, 30_000);
+
+	it("keeps a silent endpoint offline without tearing down and recreating the lease bridge", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		// Writer claims go offline on indeterminate; bridge survival is what is under test.
+		using dir = TempDir.createSync("omp-lease-silent-");
+		const storage = new FileSessionStorage();
+		// A listener that accepts and never replies: the hello is never answered,
+		// so every probe dial pays the full hello timeout before the client gives up.
+		let connections = 0;
+		let closed = 0;
+		const sockets = new Set<net.Socket>();
+		const server = net.createServer(socket => {
+			connections++;
+			sockets.add(socket);
+			socket.on("data", () => {});
+			socket.on("close", () => {
+				closed++;
+				sockets.delete(socket);
+			});
+		});
+		const listening = Promise.withResolvers<void>();
+		server.once("error", listening.reject);
+		server.listen(0, "127.0.0.1", listening.resolve);
+		await listening.promise;
+		const address = server.address();
+		if (typeof address !== "object" || address === null) throw new Error("Silent listener has no port");
+		process.env[DAEMON_TCP_ENV] = `127.0.0.1:${address.port}`;
+		try {
+			const first = storage.claimSession(Bun.randomUUIDv7(), dir.join("draft.jsonl"), { draftCwd: dir.path() });
+			expect(first).not.toBeNull();
+			// The first claim returns offline at its soft budget while the worker's
+			// probe is still outstanding; wait for the hello timeout to destroy that
+			// connection, which is when a teardown would recreate the bridge.
+			await waitFor(() => closed > 0, "silent endpoint hello timeout", 30_000);
+			// Snapshot at the timeout close: the worker's 1s re-probe backoff starts
+			// now. A torn-down bridge would be recreated by the next claim and dial
+			// again at once; a surviving bridge stays backed off and does not dial.
+			const afterFirst = connections;
+			const second = storage.claimSession(Bun.randomUUIDv7(), dir.join("draft.jsonl"), { draftCwd: dir.path() });
+			expect(second).not.toBeNull();
+			const third = storage.claimSession(Bun.randomUUIDv7(), dir.join("draft.jsonl"), { draftCwd: dir.path() });
+			expect(third).not.toBeNull();
+			// Settle inside the backoff window: long enough for a recreated
+			// bridge's prewarm dial to land, short enough that no legitimate
+			// re-probe can have fired yet.
+			await Bun.sleep(400);
+			expect(connections).toBe(afterFirst);
+			third!();
+			second!();
+			first!();
+		} finally {
+			delete process.env[DAEMON_TCP_ENV];
+			for (const socket of sockets) socket.destroy();
+			const closing = Promise.withResolvers<void>();
+			server.close(() => closing.resolve());
+			await closing.promise;
+		}
 	}, 30_000);
 
 	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
