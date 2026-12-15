@@ -337,14 +337,16 @@ export function clampAutoThinkingEffort(
 /** Coarse per-spawn effort selectors accepted by the task tool. */
 export const TASK_EFFORTS = ["lo", "med", "hi"] as const;
 
-/** Coarse task-spawn effort: the lowest, middle, or highest thinking level the target model supports. */
+/** Coarse task-spawn effort relative to the allowed reasoning depths. */
 export type TaskEffort = (typeof TASK_EFFORTS)[number];
 
 /**
  * Maps a coarse task effort onto the model's supported thinking range:
  * `lo` = lowest supported depth, `hi` = highest (high, xhigh, or max, never
  * the opt-in persistent mode), `med` = the middle (lower of the two middles for
- * an even-sized range). Without a model, maps over the full canonical range.
+ * an even-sized range). When capped, keep the midpoint below the highest
+ * allowed depth if there is room for three distinct choices. Without a
+ * model, maps over the full canonical range.
  * Returns `undefined` when the model has no controllable effort surface, so
  * callers fall back to their default selector (e.g. `auto`). Throws when the
  * configured ceiling is below the model's lowest supported effort.
@@ -373,7 +375,13 @@ export function resolveTaskEffortLevel(
 	const maxIndex = THINKING_EFFORTS.indexOf(maxEffort);
 	// Without a model the full canonical range always holds `maxEffort` itself.
 	const ceiling = supported.findLast(candidate => THINKING_EFFORTS.indexOf(candidate) <= maxIndex) ?? maxEffort;
-	return THINKING_EFFORTS.indexOf(resolved) > THINKING_EFFORTS.indexOf(ceiling) ? ceiling : resolved;
+	const ceilingIndex = THINKING_EFFORTS.indexOf(ceiling);
+	if (THINKING_EFFORTS.indexOf(resolved) < ceilingIndex) return resolved;
+	if (effort === "med") {
+		const below = supported.findLast(candidate => THINKING_EFFORTS.indexOf(candidate) < ceilingIndex);
+		if (below !== undefined && THINKING_EFFORTS.indexOf(below) > THINKING_EFFORTS.indexOf(supported[0])) return below;
+	}
+	return ceiling;
 }
 
 /**

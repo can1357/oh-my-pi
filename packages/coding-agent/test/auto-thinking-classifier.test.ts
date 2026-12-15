@@ -298,6 +298,23 @@ describe("auto thinking classifier helpers", () => {
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
 	});
 
+	it("keeps med below a capped hi when there is an intermediate depth", () => {
+		const model = ladder([...XHIGH_LADDER, Effort.Max]);
+		expect(resolveTaskEffortLevel(model, "med")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, "med", Effort.High)).toBe(Effort.Medium);
+		expect(resolveTaskEffortLevel(model, "hi", Effort.High)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, "med", Effort.Medium)).toBe(Effort.Medium);
+		expect(resolveTaskEffortLevel(undefined, "med", Effort.High)).toBe(Effort.Medium);
+	});
+
+	it("respects the ceiling even when custom depths are out of order", () => {
+		const model = ladder([Effort.Max, Effort.High, Effort.Low]);
+		expect(resolveTaskEffortLevel(model, "lo", Effort.Low)).toBe(Effort.Low);
+		expect(resolveTaskEffortLevel(model, "med", Effort.Low)).toBe(Effort.Low);
+		const clampedFloor = ladder([Effort.Medium, Effort.High, Effort.Minimal, Effort.Low]);
+		expect(resolveTaskEffortLevel(clampedFloor, "med", Effort.Low)).toBe(Effort.Low);
+	});
+
 	it("maps task effort selectors onto each model's supported thinking range", () => {
 		// hi = model ceiling; lo = floor; med = lower-middle of the supported range.
 		const xhigh = ladder(XHIGH_LADDER);
