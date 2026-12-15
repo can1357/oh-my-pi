@@ -478,6 +478,19 @@ Never retransmit full base64 image data on every frame. Kitty Unicode
 placeholders remain capability-gated and can be overridden with the existing
 image environment settings.
 
+A Kitty transmit carries either the PNG as chunked base64 (`t=d`) or the
+canonical path of a file holding it (`t=f`, one command of a few hundred
+bytes). File transfer needs two things: the host installed blob files
+(`setBlobFiles` in `@oh-my-pi/pi-tui/native/blobs`; the coding agent backs
+them with its content-addressed blob store, converted non-PNG images
+included), and the terminal answered OK to a startup `a=q` query naming a
+1×1 PNG from them, fenced by DA1 alongside the cursor probe (after Ghostty's
+startup graphics hold). The query is never sent over SSH, inside a terminal
+multiplexer, without Kitty graphics, or with `PI_NO_KITTY_FILES=1`. An
+image's rows stay reserved until its file is found or written; an upload
+whose file went missing, changed size, or whose path exceeds one command
+sends the data instead.
+
 ## 7. Core invariants
 
 1. Programs decide finality (`settle`); only settled blocks and declared stable

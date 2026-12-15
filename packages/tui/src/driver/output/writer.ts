@@ -83,13 +83,26 @@ export type Invalidation =
 /** Which screen a write draws on. */
 export type Screen = "main" | "alternate";
 
+/** Image sequences for one write, in order: `uploads`, then `commands`. */
+export interface ImageSequences {
+	/**
+	 * Image data that changes nothing on screen: sent ahead of the write's
+	 * synchronized update unless the write first switches or erases the
+	 * screen the data is meant for.
+	 */
+	readonly uploads: string;
+	/** Deletes and placements, after `uploads`, inside the update that draws the rows. */
+	readonly commands: string;
+}
+
 /** Image sequences written before a frame's rows (see `driver/images`). */
 export interface FrameImages {
 	/**
-	 * Sequences to write before rows drawn on `screen`. kitty and Ghostty keep
-	 * one image store per screen, so data sent on one is unknown to the other.
+	 * Sequences for a write drawing `rows` on `screen`: only images those rows
+	 * draw are sent. kitty and Ghostty keep one image store per screen, so data
+	 * sent on one is unknown to the other.
 	 */
-	takeSequences(screen: Screen): string;
+	takeSequences(screen: Screen, rows: readonly string[]): ImageSequences;
 	/** The alternate screen was entered: kitty and Ghostty start it with an empty image store. */
 	enteredAlternate?(): void;
 	/**
@@ -824,7 +837,7 @@ export class FrameWriter {
 		this.#cursorRow = target.row;
 		this.#cursorCol = col;
 		this.#extent = Math.max(1, pen.limit);
-		this.#write(body, park, show, lead);
+		this.#write(body, park, show, lead, stream);
 		// Acknowledged only once the sink took the bytes (a failed write threw above).
 		if (history) this.#written = history.id;
 		return offered?.id;
@@ -1022,7 +1035,7 @@ export class FrameWriter {
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
-		this.#write(body, park, show, lead);
+		this.#write(body, park, show, lead, next);
 	}
 
 	/**
@@ -1197,19 +1210,26 @@ export class FrameWriter {
 	// ── output ────────────────────────────────────────────────────────────
 
 	/**
-	 * One frame write: `lead` (a screen switch and erase), images, rows with
-	 * autowrap off, cursor parked and shown/hidden inside the update.
+	 * One frame write: `lead` (a screen switch and erase), images for `rows`
+	 * (the rows the write draws), rows with autowrap off, cursor parked and
+	 * shown/hidden inside the update. Image data streams ahead of the update
+	 * when nothing in `lead` switches or erases its screen first, so a long
+	 * upload never holds a synchronized update open.
 	 */
-	#write(body: string, park: string, show: boolean, lead = ""): void {
-		const images = this.#options.images?.takeSequences(this.#alt ? "alternate" : "main") ?? "";
+	#write(body: string, park: string, show: boolean, lead: string, rows: readonly string[]): void {
+		const images = this.#options.images?.takeSequences(this.#alt ? "alternate" : "main", rows);
+		const uploads = images?.uploads ?? "";
+		const commands = images?.commands ?? "";
 		const visibility = show === this.#visible ? "" : show ? CURSOR_SHOW : CURSOR_HIDE;
-		if (!lead && !images && !body && !park && !visibility) return;
+		if (!lead && !uploads && !commands && !body && !park && !visibility) return;
 		const sync = this.#options.synchronizedOutput();
-		let out = sync ? SYNC_BEGIN : "";
+		let out = lead ? "" : uploads;
+		if (sync) out += SYNC_BEGIN;
 		const hide = !sync && (body !== "" || lead !== "") && this.#visible !== false;
 		if (hide) out += CURSOR_HIDE;
 		out += lead;
-		out += images;
+		if (lead) out += uploads;
+		out += commands;
 		if (body) {
 			out += `${AUTOWRAP_OFF}${sync && this.#options.renewsSynchronizedOutput?.() ? renewSync(body) : body}${AUTOWRAP_ON}`;
 		}
