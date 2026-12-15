@@ -19,7 +19,7 @@
 
 ### Changed
 
-- Git diff statistics (`numstat`) use less memory for large text changes, especially added and deleted files ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Git diff statistics (`numstat`) use less memory for large text changes, especially added and deleted files ([#23027](https://github.com/can1357/oh-my-pi/pull/23027) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
