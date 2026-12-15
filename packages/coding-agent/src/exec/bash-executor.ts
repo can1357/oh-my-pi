@@ -112,6 +112,13 @@ export interface BashExecutorOptions {
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
 	pty?: BashPtyOptions;
 	/**
+	 * Settings to resolve the shell and executor preferences from. Callers that
+	 * already hold a settings instance (the session runner) pass it so the
+	 * executor decides from the same settings the caller sees; omitted, the
+	 * global singleton the executor has always used.
+	 */
+	settings?: Settings;
+	/**
 	 * Refuse git commands that discard or move shared work (`bash.gitGuard`),
 	 * enforced by the embedded shell's `git` builtin.
 	 */
@@ -183,6 +190,15 @@ export interface BashPtyOptions {
 	 * can answer prompts (`read`, shell-startup questions). Writes after exit are dropped.
 	 */
 	onStdin?: (write: (data: string) => void) => void;
+	/**
+	 * Invoked by the executor just before it starts the PTY, with a writer that
+	 * queues keys until the native session exists and then flushes them in
+	 * order. The command controller arms its key interceptor from here, after
+	 * any `user_bash` hook has declined: if this never fires (hook-supplied
+	 * result, non-PTY run, executor throws before the PTY arm), the composer
+	 * keeps its draft untouched.
+	 */
+	onPtyArming?: (write: (data: string) => void) => void;
 }
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
@@ -730,12 +746,13 @@ function resolveUserShellConfig(settings: Settings, baseConfig: ShellConfig): Sh
 }
 
 /**
- * Whether this `!` run will execute on a PTY, decided from the same resolved
- * user-shell config {@link executeBash} uses. The controller asks before the
- * run starts so it forwards keys to that PTY (buffering early ones) only when
- * one will exist; a non-PTY run must leave keystrokes to the composer.
+ * Whether this run will execute on a PTY, decided from the same resolved
+ * user-shell config {@link executeBash} uses. Internal only: callers must not
+ * predict the outcome (a `user_bash` hook or a settings mismatch can still
+ * change it); the executor arms key-forwarding itself once the PTY is
+ * committed ({@link BashPtyOptions.onPtyArming}).
  */
-export function willUsePty(
+function willUsePty(
 	command: string,
 	settings: Settings,
 	options?: Pick<BashExecutorOptions, "pty" | "useUserShell">,
@@ -783,6 +800,32 @@ async function executeUserShellPty(run: {
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 }): Promise<BashResult> {
 	const session = new PtySession();
+	// Keys armed before the native session spawns queue here (bounded) and
+	// flush in order when it starts; after that they write straight through.
+	let ptyStarted = false;
+	const queuedPtyInput: string[] = [];
+	let queuedPtyBytes = 0;
+	const maxQueuedPtyBytes = 64 * 1024;
+	const writeToPty = (data: string): void => {
+		if (!ptyStarted) {
+			if (queuedPtyBytes + data.length > maxQueuedPtyBytes) return;
+			queuedPtyBytes += data.length;
+			queuedPtyInput.push(data);
+			return;
+		}
+		try {
+			session.write(data);
+		} catch {
+			// The command exited between the keystroke and the write.
+		}
+	};
+	if (run.pty.onPtyArming) {
+		try {
+			run.pty.onPtyArming(writeToPty);
+		} catch {
+			// Arming is best-effort key forwarding; a failed arm must not fail the run.
+		}
+	}
 	const newlines = new StreamNewlineNormalizer();
 	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
 	// waits out its reply timeout (#10214). Answer its queries from the output.
@@ -818,13 +861,11 @@ async function executeUserShellPty(run: {
 		},
 		err => {
 			if (err) return;
-			run.pty.onStdin?.(data => {
-				try {
-					session.write(data);
-				} catch {
-					// The command exited between the keystroke and the write.
-				}
-			});
+			ptyStarted = true;
+			for (const chunk of queuedPtyInput) writeToPty(chunk);
+			queuedPtyInput.length = 0;
+			queuedPtyBytes = 0;
+			run.pty.onStdin?.(writeToPty);
 		},
 	);
 	if (result.timedOut) {
@@ -850,7 +891,7 @@ async function executeUserShellPty(run: {
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
-	const settings = await Settings.init();
+	const settings = options?.settings ?? (await Settings.init());
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
@@ -860,7 +901,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
 	// color when stdout is one. bash keeps the snapshot + embedded-shell path;
 	// `cd` keeps the persistent shell so the session cwd can follow it.
-	const ptyRequest = options?.pty;
 	const usePty = willUsePty(command, settings, options);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
@@ -953,7 +993,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		};
 	}
 
-	if (usePty && ptyRequest) {
+	if (usePty) {
+		if (!options?.pty) throw new Error("PTY run requires pty options");
 		const requestedMs = options?.timeout;
 		try {
 			return await executeUserShellPty({
@@ -962,7 +1003,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				command: preflight.command,
 				cwd: commandCwd,
 				env: buildUserShellPtyEnv(shellEnv, commandEnv),
-				pty: ptyRequest,
+				pty: options.pty,
 				timeoutMs: requestedMs === 0 ? undefined : Math.max(1_000, requestedMs ?? 300_000),
 				signal: options?.signal,
 				sink,
