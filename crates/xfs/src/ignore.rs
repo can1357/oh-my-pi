@@ -70,9 +70,8 @@ struct Rule {
 /// The compiled rules of one gitignore-format file.
 ///
 /// Like the `ignore` crate,
-/// parsing strips one leading BOM run, splits on `\n` or `\r\n`, skips
-/// comments and invalid rules, and stops at the first line that is not valid
-/// UTF-8.
+/// parsing strips a BOM run only from the first physical line, splits on `\n`
+/// or `\r\n`, and skips comments, invalid rules, and non-UTF-8 lines.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
 	rules:    Vec<Rule>,
@@ -99,12 +98,12 @@ impl Rules {
 				},
 				None => std::mem::take(&mut data),
 			};
+			let strip_bom = std::mem::take(&mut first);
 			let Ok(mut line) = std::str::from_utf8(raw) else {
 				continue;
 			};
-			if first {
+			if strip_bom {
 				line = line.trim_start_matches('\u{feff}');
-				first = false;
 			}
 			if !keep(line) {
 				continue;
