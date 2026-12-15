@@ -38,7 +38,9 @@ async function runCase(extraArgs: string[]) {
 		await client.start();
 		await client.promptAndWait("run the job");
 		// Without the wake the first agent_end is the end; with it, a second
-		// agent_start/agent_end pair follows when the job completes (~1s later).
+		// agent_start/agent_end pair follows when the job completes. The job
+		// is gated on the fixture observing the first loop end, so completion
+		// lands at idle however long the first loop took — no timing assumption.
 		// Poll for the wake turn, then settle briefly so a late passive
 		// delivery would also be caught.
 		const deadline = Date.now() + 8_000;

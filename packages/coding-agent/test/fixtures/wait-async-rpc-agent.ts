@@ -14,10 +14,16 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 // model, and calls through to the real SDK creator (no fake session).
 //
 // The mock's first reply runs a finite-timeout backgrounded shell job whose
-// child finishes after the first turn; a later reply answers WOKE_AFTER_JOB
-// only when the context carries the session's "async-result" wake message
-// (delivered only for holding jobs), so a pass proves the model was woken,
-// not merely that the marker appeared in a tool result.
+// child polls for a gate marker instead of sleeping a fixed duration: the
+// marker is created only when the fixture's injected createAgentSession
+// wrapper observes the first loop end from the real session, so the job
+// completes at idle however long the first loop took (relative sleeps raced
+// a slow first loop: completion could land at a live-step boundary, where
+// passive and holding results drain without an idle wake). A later reply
+// answers WOKE_AFTER_JOB only when the context carries the session's
+// "async-result" wake message (delivered only for holding jobs), so a pass
+// proves the model was woken, not merely that the marker appeared in a
+// tool result.
 //
 // argv: <temp-root> --mode rpc [--wait-async] ... (RpcClient appends --mode rpc
 // etc. via its command builder; the root is our own first argument).
@@ -27,6 +33,11 @@ if (!root || root.startsWith("-"))
 const rest = process.argv.slice(3);
 process.chdir(root);
 const cwd = process.cwd();
+
+const gatePath = path.join(cwd, "wait-async-first-agent-end.gate");
+fs.rmSync(gatePath, { force: true });
+const gateArg = `'${gatePath.replace(/'/g, "'\\''")}'`;
+const jobCommand = `(while ! test -f ${gateArg}; do sleep 0.05; done; echo JOB_DONE_42) & sleep 0.3`;
 
 registerMockApi();
 let bashCalls = 0;
@@ -54,7 +65,7 @@ const mock = createMockModel({
 					type: "toolCall",
 					id: "bash-1",
 					name: "bash",
-					arguments: { command: "(echo JOB_DONE_42; sleep 1) & sleep 0.3", timeout: 2 },
+					arguments: { command: jobCommand, timeout: 30 },
 				},
 			],
 		};
@@ -88,6 +99,25 @@ await runRootCommand(parsed, rawArgs, {
 	discoverAuthStorage: async () => authStorage,
 	createAgentSession: async (options = {}) => {
 		writeCapture({ waitShellJobs: options.waitShellJobs === true, waitAsync: parsed.waitAsync === true });
-		return createAgentSession({ ...options, model: mock.model, modelPattern: undefined, scopedModels: [] });
+		const result = await createAgentSession({
+			...options,
+			model: mock.model,
+			modelPattern: undefined,
+			scopedModels: [],
+		});
+		let gateArmed = false;
+		result.session.subscribe(event => {
+			// Gate on the observed first loop end, whichever form it takes:
+			// agent_pause when a holding job keeps the run open awaiting a
+			// wake, agent_end when no job holds it. Let the idle transition
+			// settle briefly before opening the gate: completing inside the
+			// dispatch itself lands while the session is still leaving the
+			// turn, where the result drains without an idle wake.
+			if ((event.type === "agent_pause" || event.type === "agent_end") && !gateArmed) {
+				gateArmed = true;
+				setTimeout(() => fs.writeFileSync(gatePath, ""), 750);
+			}
+		});
+		return result;
 	},
 });
