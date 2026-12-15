@@ -69,6 +69,16 @@ function hoists(node: UiNode): boolean {
 	if (!HOISTED_KINDS[node.kind]) return false;
 	return !(node.kind === "picker" && (node.props() as { size?: unknown }).size === "screen");
 }
+
+/**
+ * Whether `node` draws nothing where it is declared: it hoists into `layer`, or so does every child it
+ * has (a sheet's key-handling wrapper). The app frame asks it of a dialog in the composer's place.
+ */
+export function floats(node: UiNode): boolean {
+	if (hoists(node)) return true;
+	const children = node.children();
+	return children.length > 0 && children.every(floats);
+}
 /** Kinds whose wire props name a child by its wire id (see `#wireProps`). */
 const CHILD_REF_KINDS: Readonly<Record<string, true>> = { list: true, card: true, section: true };
 /** The document's top-level regions, children of the surface's root. */
@@ -499,6 +509,12 @@ export class Reconciler {
 		// Tern gets it again even when it describes the same.
 		rec.sent = undefined;
 		this.#markDirty(rec);
+	}
+
+	/** Whether a described id lost its UI node while a replacement frame is pending. */
+	awaitsRebind(id: string): boolean {
+		const rec = this.#byId.get(id);
+		return this.dirty && !!rec?.node?.disposed && !rec.released;
 	}
 
 	/** Resolve a terminal UI event to the node it names; null for unknown ids. */
