@@ -10,7 +10,11 @@
 
 - `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
 - `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
-- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
+- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate; the loop callback receives the provider context the request is built from.
+
+### Fixed
+
+- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result is delivered after the conversation instead of replacing the placeholder that request sent.
 
 ### Fixed
 

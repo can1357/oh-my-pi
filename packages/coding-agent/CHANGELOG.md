@@ -4,7 +4,7 @@
 
 ### Added
 
-- Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips, a commit icon before the hash, like file:line chips
+- Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
 - `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
@@ -29,9 +29,13 @@
 
 ### Changed
 
+- `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
+- Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
+- Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
+- In Tern, Background jobs uses scrollable tabs; use a running job’s × to cancel it, and read its command and output together below.
 - In Tern, queued messages drop the "2 queued" count and show Edit once, on the first message
 - Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
 - In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note
@@ -47,7 +51,7 @@
 - In Tern, a tool approval rises out of the composer like the other questions, the composer folded to your draft under it: the call shows as a small terminal (the tool's icon, then `$` and the command drawn as the chat draws it), each choice appears once, and Show all appears only when the full call holds more
 - A compaction queued for your next message is a mark on the context line at its target, with the part it cuts dashed (press Backspace at the start of the draft, or in Tern click the mark, to cancel), instead of a label in front of your draft; Tern's `skips ask` chip is gone too, since Send already reads Skip & send
 - In the terminal, the status line shows the draft's mode in place of the omp brand, and its leading `!`, `$` or `?` takes the mode's color: bash and python drafts as their language icon (dimmed for a `!!` or `$$` run kept from the model), `/btw` drafts and follow-ups as `btw`, tangents as their id
-- Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, when history is rewritten (compaction, shake, Spotlight), on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
+- Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, when history is rewritten (compaction, shake, Spotlight), on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. Models whose prompt cache does not expire (ChatGPT sign-in) apply every change immediately. A change that lands while a reply is still streaming waits like one made on a warm cache, except while the session's first request is under way. A resumed session keeps the prompt and tool definitions it was cached with; after an omp update it re-renders them once and breaks the cache only if they changed
 - Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
 - After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
 - `edit` fuzzy matching forgives only whitespace and punctuation, never different words, numbers or letter case, and says when it matched approximately
@@ -75,9 +79,22 @@
 
 ### Fixed
 
+- Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
+- In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
+- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
+- Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
+- Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held
+- With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
+- A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
+- Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
+- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
+- In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
+- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
+- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
+- `/live` and dictation no longer freeze omp when macOS holds the microphone (for example behind an unanswered permission prompt); Escape still ends the call and stopping cancels the dictation ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko))
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
 - The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
 - Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
