@@ -27,6 +27,7 @@ import {
 	isRecord,
 	logger,
 	pathIsWithin,
+	peekFileSync,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -105,6 +106,7 @@ import {
 	type SessionMessageEntry,
 	type SessionOrigin,
 	type SessionTitleSource,
+	SESSION_TITLE_SLOT_BYTES,
 	type SessionSpend,
 	type SessionTreeNode,
 	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
@@ -1255,7 +1257,7 @@ interface SessionManagerStateSnapshot {
 	sessionFile: string | undefined;
 	expectedDiskSize: number | null;
 	journalGeneration: number | undefined;
-	publishedIdentity: { ino: bigint; dev: bigint; entryCount: number } | undefined;
+	publishedIdentity: { ino: bigint; dev: bigint; entryCount: number; loadedSlot?: string } | undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
@@ -1864,7 +1866,7 @@ export class SessionManager {
 	}
 
 	/** A local reopen can fail to reclaim this realm's lost lease before it gets its own release handle. */
-	#continuationReason(): "open-elsewhere" | "lease-lost" | undefined {
+	#continuationReason(): "open-elsewhere" | "lease-lost" | "replaced" | undefined {
 		if (this.#released || this.#sessionFileRelocating) return;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
@@ -1873,6 +1875,18 @@ export class SessionManager {
 			return this.#storage.isSessionClaimLost?.(claim.sessionId) ? "lease-lost" : "open-elsewhere";
 		}
 		if (this.#storage.hasSessionClaim?.(claim.sessionId, this.#sessionFile) === false) return "lease-lost";
+		const baseline = this.#publishedIdentity;
+		if (baseline?.loadedSlot && this.#sessionFile && this.#expectedDiskSize !== null) {
+			try {
+				const slot = peekFileSync(this.#sessionFile, SESSION_TITLE_SLOT_BYTES, bytes =>
+					new TextDecoder().decode(bytes),
+				);
+				if (slot !== baseline.loadedSlot) return "replaced";
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			baseline.loadedSlot = undefined;
+		}
 	}
 
 	/**
@@ -3880,7 +3894,11 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
-		this.#publishedIdentity = loaded.sourceIdentity && { ...loaded.sourceIdentity, entryCount: this.#entries.length };
+		this.#publishedIdentity = loaded.sourceIdentity && {
+			...loaded.sourceIdentity,
+			entryCount: this.#entries.length,
+			loadedSlot: titleSlot && serializeTitleSlot(titleSlot),
+		};
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];

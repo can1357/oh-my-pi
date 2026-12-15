@@ -506,6 +506,23 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		if (operation === "append") expect(await fs.readFile(fileOf(reader), "utf8")).toContain("new turn");
 	});
 
+	it("preserves a slot-only rename before the reader's first rewrite", async () => {
+		using dir = TempDir.createSync("omp-slot-only-");
+		const { file } = await createSession(dir.path());
+		const reader = await openFile(file, dir.path());
+		const size = (await fs.stat(file)).size;
+		await new FileSessionStorage().updateSessionTitle(file, {
+			title: "peer slot",
+			source: "user",
+			updatedAt: new Date().toISOString(),
+		});
+		const peer = await fs.readFile(file, "utf8");
+		expect(Buffer.byteLength(peer)).toBe(size);
+		await reader.rewriteEntries();
+		await reader.close();
+		expect(await fs.readFile(file, "utf8")).toBe(peer);
+	});
+
 	it("keeps the user source when a peer confirms an automatic title", async () => {
 		using dir = TempDir.createSync("omp-peer-source-");
 		const { file } = await createSession(dir.path());
