@@ -18,7 +18,7 @@
 - Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
 ### Added
 
-- Added the Xiaomi MiMo TTS model `mimo-v2.5-tts` on the new `openai-chat-audio` runner API.
+- Added the Xiaomi MiMo TTS model `mimo-v2.5-tts` on the new `openai-chat-audio` runner API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
 ## [19.6.0] - 2026-12-12
 

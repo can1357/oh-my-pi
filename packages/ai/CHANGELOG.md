@@ -7,7 +7,7 @@
 - Gemini 3+ on Vertex AI and Google AI Ultra now stream tool-call arguments as they are generated, so large tool calls show progress instead of going silent until the whole call is written.
 ### Added
 
-- Added a `openai-chat-audio` speech transport that reads synthesized audio from Chat Completions responses (first provider: Xiaomi MiMo TTS).
+- Added a `openai-chat-audio` speech transport that reads synthesized audio from Chat Completions responses (first provider: Xiaomi MiMo TTS) ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
 ### Fixed
 
