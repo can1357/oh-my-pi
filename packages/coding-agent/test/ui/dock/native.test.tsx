@@ -7,13 +7,14 @@
  * pills), written out here.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, type JSXNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree, firstDiff } from "@oh-my-pi/pi-tui/testing/corpus";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	BackgroundCompactionModel,
+	type ConsoleLine,
 	HudPills,
 	HudPillsModel,
 	type JobLine,
@@ -587,6 +588,52 @@ describe("job lines", () => {
 		expect(queued?.p?.status).toBe("queued");
 		expect(queued?.c?.map(node => node.key)).toEqual(["dot", "name", "tail", "time"]);
 		expect(queued?.c?.[0]?.p?.role).toBe("omp.hud.job.dot.queued");
+	});
+
+	test("a minimized console leads the lines; a click shows it and its menu force-kills it", () => {
+		const calls: string[] = [];
+		const entry: ConsoleLine = {
+			id: "console-1",
+			command: "bun run dev",
+			state: () => ({ tone: "warning", text: "running" }),
+			start: NOW - 5000,
+			show: () => calls.push("show"),
+			kill: () => calls.push("kill"),
+		};
+		const consoles = signal<readonly ConsoleLine[]>([entry]);
+		const model = new JobLinesModel(() => "working", consoles);
+		model.lines.set([line("a")]);
+		const tree = described(() => <JobLines model={model} now={() => NOW} />);
+		const [first, second] = tree.c ?? [];
+		expect(first?.p?.actions).toEqual({
+			click: "console.show=console-1",
+			menu: [
+				{ id: "console.show=console-1", label: "Show console" },
+				{ id: "console.kill=console-1", label: "Force kill", danger: true },
+				{ id: "copy", hidden: true },
+			],
+		});
+		expect(first?.c?.map(node => [node.key, node.p?.role])).toEqual([
+			["hook", "omp.hud.job.hook"],
+			["icon", "omp.hud.job.icon"],
+			["name", "omp.hud.job.name"],
+			["tail", "omp.hud.job.tail"],
+			["time", "omp.hud.job.time"],
+		]);
+		expect(first?.c?.[3]?.p?.spans).toEqual([{ s: "dim", t: "running" }]);
+		expect(second?.p?.ref).toBe("a");
+		createRoot(dispose => {
+			const root = resolveChildren(<JobLines model={model} />)()[0]!;
+			for (const act of ["console.show", "console.kill"]) {
+				root.handlers.onAction?.(act, { type: "action", key: "", act, value: "console-1", mods: [] });
+			}
+			dispose();
+		});
+		expect(calls).toEqual(["show", "kill"]);
+		model.lines.set([]);
+		expect(model.occupied()).toBe(true);
+		consoles.set([]);
+		expect(model.occupied()).toBe(false);
 	});
 });
 

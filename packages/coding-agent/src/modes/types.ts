@@ -35,6 +35,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
@@ -1282,6 +1283,8 @@ export interface InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
+	/** Ask how to keep a pasted secret: protect it (named or for this session) or paste it as text. */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(

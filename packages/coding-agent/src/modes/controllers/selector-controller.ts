@@ -2906,7 +2906,7 @@ export class SelectorController {
 		const { DebugSelector } = await import("../../debug");
 		this.#showInEditorArea(
 			done => DebugSelector({ host: this.ctx, onDone: done }),
-			// A card's `list` in Tern, the sheet's `picker` on terminal rows.
+			// The hook card's `list` in Tern, the sheet's `picker` on terminal rows.
 			root => firstOfKind(root, "list", "picker"),
 		);
 	}

@@ -89,52 +89,92 @@ const ask = (text: string): MentionQuery => parseMentionQuery(text)!;
 const inserts = (r: { items: readonly MentionItem[] } | null | undefined) => r?.items.map(item => item.insertText);
 const signal = () => new AbortController().signal;
 
-it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
+/**
+ * Runs `body` against a session bucket holding one header-only transcript per entry of
+ * `sessions`, with only the `indexed` ones in the title index.
+ */
+async function withSessionBucket(
+	sessions: readonly { id: string; title: string; indexed?: boolean }[],
+	body: (cwd: string) => Promise<void>,
+): Promise<void> {
 	const temp = TempDir.createSync("pi-session-mentions-");
 	const cwd = temp.path();
-	const indexed = "01900000-0000-7000-8000-000000000001";
-	const unindexed = "01900000-0000-7000-8000-000000000002";
+	const titles = new Map(sessions.filter(s => s.indexed).map((s): [string, string] => [s.id, s.title]));
 	const spies = [
 		spyOn(sessionPaths, "sessionDirForCwd").mockReturnValue(cwd),
-		spyOn(sessionIndex, "listSessionTitles").mockReturnValue(new Map([[indexed, "Indexed session"]])),
+		spyOn(sessionIndex, "listSessionTitles").mockReturnValue(titles),
 		spyOn(sessionIndex, "recordSessionTitles").mockImplementation(() => {}),
 	];
 	try {
-		for (const [id, title] of [
-			[indexed, "Indexed session"],
-			[unindexed, "Unindexed session"],
-		]) {
-			const timestamp = "2026-06-27T00:00:00.000Z";
+		const timestamp = "2026-06-27T00:00:00.000Z";
+		for (const { id, title } of sessions) {
 			await Bun.write(
 				path.join(cwd, `2026-06-27T00-00-00-000Z_${id}.jsonl`),
 				`${JSON.stringify({ type: "session", id, cwd, title, timestamp })}\n`,
 			);
 		}
-		const other: MeshPeer = {
-			pid: 4812,
-			project: "/work/other",
-			title: "Reindexed",
-			sessionFile: null,
-			status: "idle",
-			agents: [],
-		};
-		const source = new ChatMentionSource({
-			getCwd: () => cwd,
-			mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
-		});
-		await source.warm();
-		const query = ask("@chat:Indexed");
-		expect(inserts(source.querySync(query))).toEqual(["agent://4812", `session://${indexed}`]);
-		expect(inserts(await source.queryAsync(query, signal()))).toEqual([
-			"agent://4812",
-			`session://${indexed}`,
-			`session://${unindexed}`,
-		]);
-		expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
+		await body(cwd);
 	} finally {
 		for (const spy of spies) spy.mockRestore();
 		await temp.remove();
 	}
+}
+
+it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
+	const indexed = "01900000-0000-7000-8000-000000000001";
+	const unindexed = "01900000-0000-7000-8000-000000000002";
+	await withSessionBucket(
+		[
+			{ id: indexed, title: "Indexed session", indexed: true },
+			{ id: unindexed, title: "Unindexed session" },
+		],
+		async cwd => {
+			const other: MeshPeer = {
+				pid: 4812,
+				project: "/work/other",
+				title: "Reindexed",
+				sessionFile: null,
+				status: "idle",
+				agents: [],
+			};
+			const source = new ChatMentionSource({
+				getCwd: () => cwd,
+				mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
+			});
+			await source.warm();
+			const query = ask("@chat:Indexed");
+			expect(inserts(source.querySync(query))).toEqual(["agent://4812", `session://${indexed}`]);
+			expect(inserts(await source.queryAsync(query, signal()))).toEqual([
+				"agent://4812",
+				`session://${indexed}`,
+				`session://${unindexed}`,
+			]);
+			expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
+		},
+	);
+});
+
+it("lists a live peer's session once, as the peer, and as history again once the peer is not listed", async () => {
+	const id = "01900000-0000-7000-8000-000000000003";
+	await withSessionBucket([{ id, title: "PROF: Investigate slowness", indexed: true }], async cwd => {
+		const peer: MeshPeer = {
+			pid: 5150,
+			project: cwd,
+			title: "PROF: Investigate slowness",
+			sessionId: id,
+			sessionFile: null,
+			status: "running",
+			agents: [],
+		};
+		const source = new ChatMentionSource({ getCwd: () => cwd, mesh: () => ({ project: cwd, peers: () => [peer] }) });
+		await source.warm();
+		const query = ask("@PROF");
+		expect(inserts(source.querySync(query))).toEqual(["agent://5150"]);
+		expect(inserts(await source.queryAsync(query, signal()))).toEqual(["agent://5150"]);
+		// A plain `@` lists only running and idle peers: a parked one's session stays reachable as history.
+		peer.status = "parked";
+		expect(inserts(source.querySync(query))).toEqual([`session://${id}`]);
+	});
 });
 
 describe("parseMentionQuery", () => {
