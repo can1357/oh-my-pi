@@ -1,6 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { statSync } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -362,14 +361,14 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
-	let handle: fs.FileHandle | undefined;
+	let handle: fs.promises.FileHandle | undefined;
 	try {
 		// One reused buffer read through the file handle, not Bun.file().stream(),
 		// whose chunk size depends on the platform. sink.append copies each chunk,
 		// so the next read may overwrite it. Reading stops at the size the file had
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
-		handle = await fs.open(filePath, "r");
+		handle = await fs.promises.open(filePath, "r");
 		let unread = Math.min(maxBytes, (await handle.stat()).size);
 		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
 		let readSize = STREAM_FIRST_READ_BYTES;
@@ -507,7 +506,7 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 	let current = path.resolve(filePath);
 	for (;;) {
 		try {
-			return !(await fs.stat(current)).isDirectory();
+			return !(await fs.promises.stat(current)).isDirectory();
 		} catch {
 			// Missing component: climb to the first existing ancestor.
 		}
@@ -524,7 +523,7 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		const stat = storage instanceof FileSessionStorage ? statSync(filePath, { bigint: true }) : undefined;
+		const stat = storage instanceof FileSessionStorage ? fs.statSync(filePath, { bigint: true }) : undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		const loaded = await loadWithKnownSize(filePath, storage, size, options);
 		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
