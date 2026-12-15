@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -14,12 +15,17 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 /** Kit whose sessions discover rules from disk (`rules` left unset). */
 const newKit = () => new LeanSessionKit("pi-rules-reload-", { keys: ["openai"] });
 
-/** Points the process-global agent dir (where user-scope `RULES.md` resolves, not `agentDir`) at `dir` until disposed. */
+/**
+ * Points the process-global agent dir (where user-scope `RULES.md` resolves, not `agentDir`) at `dir` until
+ * disposed. Disposal also releases the shared `<agent-dir>/models.db` handle opened under `dir`, so Windows can
+ * delete it.
+ */
 function redirectAgentDir(dir: string): Disposable {
 	const original = process.env.PI_CODING_AGENT_DIR;
 	setAgentDir(dir);
 	return {
 		[Symbol.dispose]() {
+			closeModelCache();
 			setAgentDir(original || path.join(getConfigRootDir(), "agent"));
 			if (!original) delete process.env.PI_CODING_AGENT_DIR;
 		},
@@ -40,7 +46,7 @@ describe("AgentSession sticky RULES.md reload on session reset", () => {
 		const rulesMd = scope === "user" ? kit.dir.join("RULES.md") : kit.dir.join(".omp", "RULES.md");
 		if (seedInitial) await Bun.write(rulesMd, "ORIGINAL_STICKY");
 		const session = await kit.start();
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		expect(session.systemPrompt.join("\n").includes("ORIGINAL_STICKY")).toBe(seedInitial);
 
 		await Bun.write(rulesMd, "UPDATED_STICKY");
@@ -61,7 +67,7 @@ it("resolves rule://<name> for a rulebook rule created after startup once the co
 			.getToolByName("read")!
 			.execute("read-rule", { path: "rule://reload-book" }, new AbortController().signal)
 			.then(result => JSON.stringify(result.content), String);
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	expect(await readRule()).not.toContain("RULEBOOK_BODY");
 
 	await Bun.write(
@@ -138,12 +144,12 @@ it("keeps a Settings-only extension rule across rebuilds only in the session tha
 		disableExtensionDiscovery: false,
 	});
 
-	await enabled.refreshBaseSystemPrompt();
+	await enabled.proposeHeadRefresh();
 	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
 	expect(await enabled.resetSessionContext()).toBeTruthy();
 	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
 
 	// The newer, enabled session still owns the process binding.
-	await disabled.refreshBaseSystemPrompt();
+	await disabled.proposeHeadRefresh();
 	expect(disabled.systemPrompt.join("\n")).not.toContain("OVERLAY_EXT_RULE");
 });

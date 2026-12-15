@@ -5,6 +5,7 @@ pub(super) mod open_menu;
 mod placement;
 mod popup;
 mod selection;
+pub(super) mod settle;
 pub(crate) mod type_ahead;
 
 use std::{
@@ -32,9 +33,9 @@ pub(super) use selection::select_dragged;
 use super::{
 	super::{
 		ax::{
-			AxBounds, AxHandle, AxProps, AxReadAs, WalkBounds, bounded_number, confirm_read_as,
-			decimal_value, normalize_role_macos, performable_names, plain_decimal, real_reached,
-			require_read_as, text_readback, truncate_chars,
+			AxBounds, AxHandle, AxProps, AxReadAs, UNKNOWN_UNREAD_CHILDREN, WalkBounds,
+			bounded_number, confirm_read_as, decimal_value, normalize_role_macos, performable_names,
+			plain_decimal, real_reached, require_read_as, text_readback, truncate_chars,
 		},
 		backend::{AxBackend, DeliveryMode, KeyboardFocus, is_raise_action, native_action_name},
 		control,
@@ -106,8 +107,9 @@ const POSITION: usize = 16;
 const SIZE: usize = 17;
 
 /// The [`NODE_ATTRIBUTES`] read only to tell an element apart in its window
-/// ([`read_identity`]) or to name an element by its placeholder or linked
-/// label. A batch that fails as a whole skips them, so a hung app costs no
+/// ([`read_identity`]), to name an element by its placeholder or linked
+/// label, or to show where it leads (`AXURL`). A batch that fails as a whole
+/// skips them, so a hung app costs no
 /// more lone reads, each with its own timeout, than the element's role,
 /// labels, state and children; the element then has no identity, and an
 /// element without a label of its own no name.
@@ -162,10 +164,45 @@ enum NodeBatch {
 }
 
 impl NodeValues {
-	fn read(element: &AXUIElement, read: NodeRead) -> Self {
-		Self::from_batch(Self::batch(element, read), read.attributes(), |index| {
-			copy_attribute_result(element, NODE_ATTRIBUTES[index])
-		})
+	fn read(element: &AXUIElement, read: NodeRead) -> CoreResult<Self> {
+		Self::recover(
+			|| Self::batch(element, read),
+			read,
+			|index| copy_attribute_result(element, NODE_ATTRIBUTES[index]),
+		)
+	}
+
+	/// After a timed-out batch, ask for the one attribute no node can do
+	/// without. An app slow on just one field still yields a usable node;
+	/// one that cannot answer even the role must not cost another timeout
+	/// per field and then per sibling.
+	fn recover(
+		batch: impl FnMut() -> Result<CFRetained<CFArray<CFType>>, AXError>,
+		read: NodeRead,
+		mut lone: impl FnMut(usize) -> Result<Option<CFRetained<CFType>>, AXError>,
+	) -> CoreResult<Self> {
+		let batch = retry_busy_read(batch);
+		if !matches!(batch, Err(AXError::CannotComplete)) {
+			return Ok(Self::from_batch(batch, read.attributes(), lone));
+		}
+		control::check()?;
+		let mut role = match lone(ROLE) {
+			Err(AXError::CannotComplete) => {
+				return Err(DesktopError::timeout(
+					"the application did not answer the accessibility read or the AXRole probe",
+				));
+			},
+			Err(error) => return Err(ax_error(error, "copying AXRole failed")),
+			Ok(value) => value,
+		};
+		control::check()?;
+		Ok(Self::from_batch(batch, read.attributes(), |index| {
+			if index == ROLE {
+				Ok(role.take())
+			} else {
+				lone(index)
+			}
+		}))
 	}
 
 	/// `read`'s attributes from `element` in one batched read.
@@ -1163,7 +1200,7 @@ impl AxBackend for MacAx {
 	fn props(&mut self, h: &AxHandle) -> CoreResult<AxProps> {
 		let element = mac_handle(h)?;
 		type_ahead::settle_read(element)?;
-		let values = NodeValues::read(element, NodeRead::Props);
+		let values = NodeValues::read(element, NodeRead::Props)?;
 		let mut count: CFIndex = 0;
 		// SAFETY: `count` is writable and the retained element outlives the
 		// query.
@@ -1183,11 +1220,28 @@ impl AxBackend for MacAx {
 		Ok(props)
 	}
 
+	fn click_point(
+		&mut self,
+		h: &AxHandle,
+		bounds: AxBounds,
+		mode: DeliveryMode,
+	) -> CoreResult<(f64, f64)> {
+		if !click_judges_placement(mode) {
+			return Ok(bounds.center());
+		}
+		let element = mac_handle(h)?;
+		let pid = element_pid(element)?;
+		let Some(app) = probe_application(pid) else {
+			return Ok(bounds.center());
+		};
+		placement::click_point(&AppPlacement { app, pid }, &Node(element.retain()), bounds)
+	}
+
 	fn walk_node(
 		&mut self,
 		h: &AxHandle,
 		read_bounds: WalkBounds,
-		_max_children: u32,
+		max_children: u32,
 	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
 		let element = mac_handle(h)?;
 		type_ahead::settle_read(element)?;
@@ -1195,18 +1249,16 @@ impl AxBackend for MacAx {
 			WalkBounds::Read => NodeRead::WalkWithBounds,
 			WalkBounds::Skip => NodeRead::Walk,
 		};
-		let values = NodeValues::read(element, read);
-		let children = values.get(CHILDREN);
-		let children_read = answered(&children);
-		let children = children
-			.ok()
-			.flatten()
-			.and_then(element_array)
-			.unwrap_or_default();
-		let mut props = element_props(&values, children.len(), read_bounds)?;
+		// A timeout set on the application or window does not apply to
+		// the child handles returned by AXChildren.
+		set_timeout(element)?;
+		let values = NodeValues::read(element, read)?;
+		let mut props = element_props(&values, 0, read_bounds)?;
+		let children = walk_children(&mut props, values.get(CHILDREN), max_children, |name| {
+			copy_attribute_result(element, name)
+		});
 		props.actions = copy_strings_from_action_names(element).unwrap_or_default();
-		props.partial |= !children_read;
-		Ok((props, children.into_iter().map(AxHandle::Mac).collect()))
+		Ok((props, children))
 	}
 
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -1295,7 +1347,7 @@ impl AxBackend for MacAx {
 			control::intervention::check_press()?;
 			set_string_value(element, "AXValue", value)?;
 			verify_text_value(element, value, value)?;
-			confirm_read_as("the text", || read_as(element))
+			confirm_read_as("the text", Some(value), |holds| read_as(element, holds))
 		})
 	}
 
@@ -1509,6 +1561,7 @@ fn own_props(
 			.map(|value| value.as_bool())
 	};
 	let value = nonempty(read(VALUE).map(|value| stringify_value(&value)));
+	let url = nonempty(read(URL).map(|url| stringify_value(&url))).and_then(location);
 	let identity = read_identity(values, &native_role, [&title, &value, &description]);
 	let selected = selected(values, &native_role);
 	Ok((
@@ -1519,6 +1572,7 @@ fn own_props(
 			title,
 			value,
 			description,
+			url,
 			enabled: boolean(ENABLED).unwrap_or(true),
 			focused: boolean(FOCUSED).unwrap_or(false),
 			bounds: match read_bounds {
@@ -1538,6 +1592,15 @@ fn own_props(
 		},
 		has_own_label,
 	))
+}
+
+/// `AXURL` text as the place an element leads, or `None` for an inline
+/// `data:` payload: an image's bytes, not a location, and unboundedly long.
+fn location(url: String) -> Option<String> {
+	(!url
+		.get(..5)
+		.is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")))
+	.then_some(url)
 }
 
 /// An absent string is an answer; an error or a value of another type is
@@ -1580,14 +1643,16 @@ fn linked_label(
 /// cells, buttons, and the file icons of Finder's icon view count: Finder's
 /// icon list reports a section rather than the icons as its selected
 /// children.
-fn selected(values: &NodeValues, native_role: &str) -> bool {
-	matches!(native_role, "AXRow" | "AXCell" | "AXButton" | "AXImage")
-		&& values
-			.get(SELECTED)
-			.ok()
-			.flatten()
-			.and_then(|value| value.downcast::<CFBoolean>().ok())
-			.is_some_and(|value| value.as_bool())
+fn selected(values: &NodeValues, native_role: &str) -> Option<bool> {
+	if !matches!(native_role, "AXRow" | "AXCell" | "AXButton" | "AXImage") {
+		return None;
+	}
+	values
+		.get(SELECTED)
+		.ok()
+		.flatten()
+		.and_then(|value| value.downcast::<CFBoolean>().ok())
+		.map(|value| value.as_bool())
 }
 
 /// The name a window's own button, which has no title or description, takes
@@ -1694,7 +1759,7 @@ fn perform_choosing(
 	if raise {
 		// Raising explicitly changes the front window; only its ref's
 		// identity, not the background-input boundary, constrains it.
-		require_read_as(|| read_as(element))?;
+		require_read_as(|| read_as(element, None))?;
 	} else {
 		require_element_read_as(element)?;
 	}
@@ -1924,14 +1989,8 @@ const fn judges_placement(native: &str) -> bool {
 /// first: a takeover click brings the real pointer there before it clicks,
 /// which shows a control drawn only while the pointer is over it, while a
 /// background click reaches whatever the window shows at that moment.
-pub(super) const fn click_judges_placement(mode: DeliveryMode) -> bool {
+const fn click_judges_placement(mode: DeliveryMode) -> bool {
 	matches!(mode, DeliveryMode::Background)
-}
-
-/// Refuses an element action that a person could not make
-/// ([`placement::require_shown`]).
-pub(super) fn require_shown(element: &AXUIElement) -> CoreResult<()> {
-	require_shown_in(element_pid(element)?, element, true)
 }
 
 fn require_shown_in(pid: libc::pid_t, element: &AXUIElement, hit_test: bool) -> CoreResult<()> {
@@ -1939,6 +1998,81 @@ fn require_shown_in(pid: libc::pid_t, element: &AXUIElement, hit_test: bool) -> 
 		return Ok(());
 	};
 	placement::require_shown(&AppPlacement { app, pid }, &Node(element.retain()), hit_test)
+}
+
+/// Brings `element`, about to take a background pointer click, into its
+/// scroll view when its center is clipped there and no other point of it
+/// takes the click ([`placement::scroll_into_view`]). Before anything is
+/// sent, a click checked for opening a menu (`refuse_menu`) is refused on a
+/// menu or popup button, whose final point could not be judged unscrolled.
+/// Returns whether it scrolled; the caller then reads the element anew.
+pub(super) fn scroll_clipped_for_click(
+	element: &AXUIElement,
+	mode: DeliveryMode,
+	refuse_menu: bool,
+) -> CoreResult<bool> {
+	if !click_judges_placement(mode) {
+		return Ok(false);
+	}
+	let pid = element_pid(element)?;
+	let Some(app) = probe_application(pid) else {
+		return Ok(false);
+	};
+	let node = Node(element.retain());
+	let mut app = AppPlacement { app, pid };
+	let Some(bounds) = placement::Placement::bounds(&app, &node) else {
+		return Ok(false);
+	};
+	if placement::pointer_place(&app, &node, bounds)? != placement::Place::Clipped {
+		return Ok(false);
+	}
+	if refuse_menu && open_menu::may_open("AXPress", || open_menu::role_of(element)) {
+		return Err(DesktopError::ax_failed(
+			"the menu button is scrolled out of view, so nothing was clicked: a background click \
+			 would open its menu. Scroll it into view (el.perform(\"scrolltovisible\") if \
+			 el.actions() offers it), read the window again, then click it with takeover",
+		));
+	}
+	Ok(placement::scroll_into_view(&mut app, &node)?.is_some())
+}
+
+/// What [`placement::Scroll`] holds across a scroll: role, title and
+/// description, and window number.
+#[derive(PartialEq)]
+struct ScrollIdentity {
+	role:        String,
+	title:       Option<String>,
+	description: Option<String>,
+	window:      u32,
+}
+
+impl placement::Scroll for AppPlacement {
+	type Identity = ScrollIdentity;
+
+	fn identity(&self, element: &Node) -> Option<ScrollIdentity> {
+		Some(ScrollIdentity {
+			role:        copy_string(&element.0, "AXRole")?,
+			title:       copy_string(&element.0, "AXTitle"),
+			description: copy_string(&element.0, "AXDescription"),
+			window:      element_window(&element.0).as_deref().and_then(window_id)?,
+		})
+	}
+
+	fn scroll(&mut self, element: &Node, action: &str) -> CoreResult<()> {
+		control::check()?;
+		control::dispatching()?;
+		let error = send_action(&element.0, action);
+		ax_result(error, format!("AX action '{action}' answered {error:?}"))
+	}
+
+	fn intervention(&mut self) -> CoreResult<()> {
+		control::check()?;
+		control::intervention::check_press()
+	}
+
+	fn wait(&mut self, duration: Duration) -> CoreResult<()> {
+		control::wait(duration)
+	}
 }
 
 /// An element compared by `CFEqual`.
@@ -2035,7 +2169,11 @@ impl placement::Placement for AppPlacement {
 	}
 
 	fn web_content(&self, element: &Node) -> bool {
-		process::is_chromium(self.pid) || text_surface(&element.0) == TextSurface::Web
+		self.chromium() || text_surface(&element.0) == TextSurface::Web
+	}
+
+	fn chromium(&self) -> bool {
+		process::is_chromium(self.pid)
 	}
 
 	fn actions(&self, element: &Node) -> Vec<String> {
@@ -2155,7 +2293,7 @@ fn verify_text_value(element: &AXUIElement, sent: &str, expected: &str) -> CoreR
 /// even on paths whose longer-lived background guard starts after the probe.
 pub(super) fn require_element_read_as(element: &AXUIElement) -> CoreResult<()> {
 	require_read_as(|| {
-		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element)?)))
+		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element, None)?)))
 	})
 }
 
@@ -2174,13 +2312,20 @@ fn checked_ref_read(
 }
 
 /// What `element` reads as now, for [`require_read_as`]: its role and labels
-/// from one batched read. `None` when the app does not answer the batch or
-/// the role, as when it is too busy: that cannot tell, and it costs none of
-/// the lone reads a walk falls back on, each with its own timeout. A
-/// destroyed element is `StaleRef`, as from the action itself.
-pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
+/// from one batched read. A messaging failure gets a bounded retry, never
+/// a pass on an unchecked target. Other missing fields can still leave the
+/// identity unknown. There is no per-attribute fallback on this path. A
+/// destroyed element is `StaleRef`, as from the action itself. After a write,
+/// `holds` is compared with the element's value.
+pub(super) fn read_as(element: &AXUIElement, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	let read = NodeRead::Props;
-	let batch = NodeValues::batch(element, read);
+	let batch = retry_busy_read(|| NodeValues::batch(element, read));
+	if matches!(batch, Err(AXError::CannotComplete)) {
+		return Err(DesktopError::ax_failed(
+			"the application did not answer the element identity check (CannotComplete); read the \
+			 window again before acting",
+		));
+	}
 	if batch
 		.as_ref()
 		.is_err_and(|error| *error != AXError::InvalidUIElement)
@@ -2188,17 +2333,25 @@ pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
 		return Ok(None);
 	}
 	let values = NodeValues::from_batch(batch, read.attributes(), |_| Err(AXError::CannotComplete));
-	read_as_values(&values)
+	read_as_values(&values, holds)
 }
 
-fn read_as_values(values: &NodeValues) -> CoreResult<Option<AxReadAs>> {
+fn read_as_values(values: &NodeValues, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	match element_labels(values) {
 		Ok(labels) => Ok(labels.complete.then(|| {
-			AxReadAs::from_labels(normalize_role_macos(&labels.native_role), [
-				labels.title,
-				labels.description,
-				labels.role_name,
-			])
+			AxReadAs::from_labels(
+				normalize_role_macos(&labels.native_role),
+				[labels.title, labels.description, labels.role_name],
+				holds,
+				|holds| {
+					values
+						.get(VALUE)
+						.ok()
+						.flatten()
+						.and_then(|value| value.downcast::<CFString>().ok())
+						.is_some_and(|value| *value == *CFString::from_str(holds))
+				},
+			)
 		})),
 		Err(error) if error.code == ErrorCode::StaleRef => Err(error),
 		Err(_) => Ok(None),
@@ -2464,7 +2617,7 @@ impl NumberField for LiveNumber<'_> {
 	}
 
 	fn confirm(&self) -> CoreResult<()> {
-		confirm_read_as("the number", || read_as(self.element))
+		confirm_read_as("the number", None, |holds| read_as(self.element, holds))
 	}
 }
 
@@ -2797,7 +2950,7 @@ fn insert_selected_text(
 		control::intervention::check_press()?;
 		set_string_value(element, "AXSelectedText", text)?;
 		verify_text_value(element, text, &expected)?;
-		confirm_read_as("the text", || read_as(element))
+		confirm_read_as("the text", Some(&expected), |holds| read_as(element, holds))
 	})?;
 	Ok(true)
 }
@@ -2987,7 +3140,7 @@ impl TextField for LiveField<'_> {
 	fn insert(&self, text: &str) -> CoreResult<()> {
 		set_string_value(self.element, "AXSelectedText", text)?;
 		verify_text_value(self.element, text, text)?;
-		confirm_read_as("the text", || read_as(self.element))
+		confirm_read_as("the text", Some(text), |holds| read_as(self.element, holds))
 	}
 }
 
@@ -3131,10 +3284,35 @@ fn create_system_wide() -> CFRetained<AXUIElement> {
 }
 
 fn set_timeout(element: &AXUIElement) -> CoreResult<()> {
+	let timeout = budgeted_timeout(AX_TIMEOUT_SECONDS, control::time_left()).ok_or_else(|| {
+		DesktopError::timeout(
+			"the desktop operation ran out of time while reading accessibility; read the window again",
+		)
+	})?;
 	// SAFETY: The retained AX element remains valid for the synchronous timeout
 	// update.
-	let error = unsafe { element.set_messaging_timeout(AX_TIMEOUT_SECONDS) };
-	ax_result(error, "AXUIElementSetMessagingTimeout(2.0) failed")
+	let error = unsafe { element.set_messaging_timeout(timeout) };
+	ax_result(error, "AXUIElementSetMessagingTimeout failed")
+}
+
+/// Shortest messaging timeout worth setting: zero would restore the system
+/// default, far longer than any remaining budget.
+const MIN_TIMEOUT_SECONDS: f32 = 0.001;
+
+/// `normal` capped by the operation's remaining reply budget; `None` when
+/// that budget cannot fund a positive timeout, so the read must not start.
+fn budgeted_timeout(normal: f32, left: Option<Duration>) -> Option<f32> {
+	let Some(left) = left else {
+		return Some(normal);
+	};
+	let left = left.as_secs_f32();
+	(left >= MIN_TIMEOUT_SECONDS).then(|| normal.min(left))
+}
+
+/// Whether a read that failed after `took` may be retried: only a short
+/// failure, and only while the remaining budget covers another as long.
+fn may_retry_busy_read(took: Duration, left: Option<Duration>) -> bool {
+	took.as_secs_f32() < PROBE_TIMEOUT_SECONDS && left.is_none_or(|left| left > took)
 }
 
 #[cfg(test)]
@@ -3142,6 +3320,21 @@ thread_local! {
 	// Includes failed lone AX calls, so the projection regression does not
 	// depend on the test process having Accessibility permission.
 	static SINGLE_ATTRIBUTE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Retry a transient messaging failure once on the same object. Never
+/// reissue a mutation or spend a second full timeout on a stalled app.
+fn retry_busy_read<T>(mut read: impl FnMut() -> Result<T, AXError>) -> Result<T, AXError> {
+	let started = Instant::now();
+	match read() {
+		Err(AXError::CannotComplete)
+			if may_retry_busy_read(started.elapsed(), control::time_left())
+				&& control::check().is_ok() =>
+		{
+			read()
+		},
+		result => result,
+	}
 }
 
 fn copy_attribute_result(
@@ -3291,8 +3484,10 @@ fn copy_elements(
 	element: &AXUIElement,
 	attribute: &str,
 ) -> CoreResult<Vec<CFRetained<AXUIElement>>> {
-	copy_elements_optional(element, attribute)
-		.ok_or_else(|| DesktopError::ax_failed(format!("copying {attribute} failed")))
+	retry_busy_read(|| copy_attribute_result(element, attribute))
+		.map_err(|error| ax_error(error, format!("copying {attribute} failed")))?
+		.and_then(element_array)
+		.ok_or_else(|| DesktopError::ax_failed(format!("copying {attribute} returned no elements")))
 }
 
 fn copy_elements_optional(
@@ -3302,16 +3497,76 @@ fn copy_elements_optional(
 	element_array(copy_attribute(element, attribute)?)
 }
 
-fn element_array(value: CFRetained<CFType>) -> Option<Vec<CFRetained<AXUIElement>>> {
+fn element_list(value: CFRetained<CFType>) -> Option<CFRetained<CFArray<CFType>>> {
 	let array = value.downcast::<CFArray>().ok()?;
-	// SAFETY: AXWindows/AXChildren are documented CFArray<AXUIElement> values.
-	let array = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(array) };
+	// SAFETY: AXWindows, AXChildren and visible subsets contain CF objects.
+	Some(unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(array) })
+}
+
+fn element_array(value: CFRetained<CFType>) -> Option<Vec<CFRetained<AXUIElement>>> {
 	Some(
-		array
+		element_list(value)?
 			.iter()
 			.filter_map(|value| value.downcast::<AXUIElement>().ok())
 			.collect(),
 	)
+}
+
+/// Keep the provider's visible portion when a full child list cannot fit
+/// in this walk. A subset never proves uniqueness or removal. The array
+/// from the batch stays borrowed until the chosen handles are retained.
+fn walk_children(
+	props: &mut AxProps,
+	mut children: Result<Option<CFRetained<CFType>>, AXError>,
+	limit: u32,
+	mut read: impl FnMut(&str) -> Result<Option<CFRetained<CFType>>, AXError>,
+) -> Vec<AxHandle> {
+	if matches!(children, Err(AXError::CannotComplete)) && limit > 0 && control::check().is_ok() {
+		children = read("AXChildren");
+	}
+	props.partial |= !answered(&children);
+	if matches!(children, Err(AXError::CannotComplete)) {
+		props.unread_children = UNKNOWN_UNREAD_CHILDREN;
+	}
+	let Ok(Some(value)) = children else {
+		return Vec::new();
+	};
+	let Some(all) = element_list(value) else {
+		props.partial = true;
+		props.unread_children = UNKNOWN_UNREAD_CHILDREN;
+		return Vec::new();
+	};
+	props.child_count = u32::try_from(all.len()).unwrap_or(u32::MAX);
+	if limit == 0 {
+		props.unread_children = props.child_count;
+		return Vec::new();
+	}
+	let mut visible = |attribute| {
+		read(attribute)
+			.ok()
+			.flatten()
+			.and_then(element_list)
+			.filter(|list| !list.is_empty())
+	};
+	let subset = if props.child_count > limit {
+		visible("AXVisibleChildren").or_else(|| match props.native_role.as_str() {
+			"AXTable" | "AXOutline" => visible("AXVisibleRows"),
+			_ => None,
+		})
+	} else {
+		None
+	};
+	let handles: Vec<_> = subset
+		.as_deref()
+		.unwrap_or(&all)
+		.iter()
+		.take(limit as usize)
+		.filter_map(|value| value.downcast::<AXUIElement>().ok().map(AxHandle::Mac))
+		.collect();
+	// The number collected is bounded by the caller's u32 limit.
+	props.unread_children =
+		props.child_count - u32::try_from(handles.len()).expect("bounded child count");
+	handles
 }
 
 fn copy_attribute_names(element: &AXUIElement) -> CoreResult<Vec<CFRetained<CFType>>> {
@@ -3390,6 +3645,10 @@ fn retained_element(pointer: *const AXUIElement) -> CoreResult<CFRetained<AXUIEl
 	// SAFETY: Successful AX copy operations return their output element at +1
 	// retain count.
 	Ok(unsafe { CFRetained::from_raw(pointer) })
+}
+
+pub(in crate::desktop) fn viewer_subrole(handle: &AxHandle) -> Option<String> {
+	copy_string(mac_handle(handle).ok()?, "AXSubrole")
 }
 
 // The test-only handle variants make this fallible under `cfg(test)`; keep one
@@ -3614,6 +3873,96 @@ mod tests {
 	}
 
 	#[test]
+	fn a_transient_batch_failure_recovers_the_whole_identity_but_a_gone_element_stays_stale() {
+		let role = CFString::from_static_str("AXButton");
+		let title = CFString::from_static_str("Save");
+		// SAFETY: kCFNull is a process-lifetime constant.
+		let null: &CFType = unsafe { kCFNull }.unwrap();
+		let mut entries = [null; NodeRead::Walk.attributes().end];
+		entries[ROLE] = &role;
+		entries[TITLE] = &title;
+		let read = |error| {
+			let mut replies = [Err(error), Ok(CFArray::from_objects(&entries))].into_iter();
+			let node = NodeValues::recover(
+				|| replies.next().unwrap(),
+				NodeRead::Walk,
+				|_| unreachable!("no lossy per-field reads needed"),
+			)?;
+			super::element_props(&node, 0, super::WalkBounds::Skip)
+		};
+		let button = read(AXError::CannotComplete).unwrap();
+		assert_eq!(button.title.as_deref(), Some("Save"));
+		assert!(button.identity.is_some());
+		assert_eq!(read(AXError::InvalidUIElement).unwrap_err().code, ErrorCode::StaleRef);
+	}
+
+	#[test]
+	fn a_silent_batch_and_role_stop_the_walk_instead_of_timing_out_on_every_field() {
+		let result = NodeValues::recover(
+			|| Err(AXError::CannotComplete),
+			NodeRead::Walk,
+			|index| {
+				assert_eq!(index, ROLE, "a silent app should not be asked for optional fields");
+				Err(AXError::CannotComplete)
+			},
+		);
+		assert_eq!(result.err().map(|error| error.code), Some(ErrorCode::Timeout));
+	}
+
+	fn table_props() -> super::AxProps {
+		let role = CFString::from_static_str("AXTable");
+		// SAFETY: kCFNull is a process-lifetime constant.
+		let null: &CFType = unsafe { kCFNull }.unwrap();
+		let mut entries = [null; NodeRead::Walk.attributes().end];
+		entries[ROLE] = &role;
+		let values = NodeValues::from_batch(
+			Ok(CFArray::from_objects(&entries)),
+			NodeRead::Walk.attributes(),
+			|_| unreachable!(),
+		);
+		super::element_props(&values, 0, super::WalkBounds::Skip).unwrap()
+	}
+
+	fn child_list(children: &[&AXUIElement]) -> CFRetained<CFType> {
+		let list = CFArray::from_objects(children);
+		let value: &CFType = list.as_opaque();
+		value.retain()
+	}
+
+	#[test]
+	fn an_oversized_table_yields_the_visible_rows_but_never_a_complete_tree() {
+		let first = create_system_wide();
+		let visible = super::create_application(std::process::id().cast_signed()).unwrap();
+		let mut props = table_props();
+		let all = child_list(&[&first, &visible]);
+		let children = super::walk_children(&mut props, Ok(Some(all)), 1, |name| match name {
+			"AXVisibleChildren" => Err(AXError::AttributeUnsupported),
+			"AXVisibleRows" => Ok(Some(child_list(&[&visible]))),
+			_ => unreachable!(),
+		});
+		assert!(children == [super::AxHandle::Mac(visible)]);
+		assert_eq!((props.child_count, props.unread_children), (2, 1));
+	}
+
+	#[test]
+	fn a_busy_children_reply_is_retried_and_a_persistent_failure_is_not_an_empty_tree() {
+		let child = create_system_wide();
+		let mut props = table_props();
+		let children = super::walk_children(&mut props, Err(AXError::CannotComplete), 1, |name| {
+			assert_eq!(name, "AXChildren");
+			Ok(Some(child_list(&[&child])))
+		});
+		assert!(children == [super::AxHandle::Mac(child)]);
+		assert_eq!(props.unread_children, 0);
+		let mut props = table_props();
+		let children = super::walk_children(&mut props, Err(AXError::CannotComplete), 1, |_| {
+			Err(AXError::CannotComplete)
+		});
+		assert!(children.is_empty() && props.partial);
+		assert_eq!(props.unread_children, super::UNKNOWN_UNREAD_CHILDREN);
+	}
+
+	#[test]
 	fn fingerprint_decoding_does_not_query_an_ax_element_value() {
 		use super::{SINGLE_ATTRIBUTE_READS, read_as_values};
 		let role = CFString::from_static_str("AXRadioGroup");
@@ -3638,8 +3987,59 @@ mod tests {
 			|_| unreachable!("an answered batch needs no lone reads"),
 		);
 		SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
-		assert!(read_as_values(&values).unwrap().is_some());
+		assert!(read_as_values(&values, None).unwrap().is_some());
 		assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
+	}
+
+	#[test]
+	fn a_field_named_by_its_text_confirms_a_write_only_when_its_value_reads_it() {
+		use super::{
+			MacAx, SINGLE_ATTRIBUTE_READS, WalkBounds, element_props, read_as_values, require_read_as,
+		};
+		use crate::desktop::ax::{AxHandle, AxRegistry, Uniqueness, confirm_read_as};
+		let role = CFString::from_static_str("AXTextField");
+		let before = CFString::from_static_str("A1");
+		let written = CFString::from_static_str("E1");
+		let other = CFString::from_static_str("E2");
+		let batch = |title: &CFType, value: &CFType| {
+			// SAFETY: kCFNull is a process-lifetime constant.
+			let null = unsafe { kCFNull }.unwrap();
+			let entries: Vec<&CFType> = NodeRead::Props
+				.attributes()
+				.map(|index| match index {
+					ROLE => &role,
+					TITLE => title,
+					VALUE => value,
+					_ => null,
+				})
+				.collect();
+			NodeValues::from_batch(
+				Ok(CFArray::from_objects(&entries)),
+				NodeRead::Props.attributes(),
+				|_| unreachable!("an answered batch needs no lone reads"),
+			)
+		};
+		let read = batch(&before, &before);
+		let registered = element_props(&read, 0, WalkBounds::Skip).unwrap();
+		for (value, confirmed) in [(&written, true), (&other, false)] {
+			let mut registry = AxRegistry::default();
+			let reference = registry.register(
+				&mut MacAx,
+				"fixture",
+				1,
+				AxHandle::Test(1),
+				&registered,
+				Uniqueness::Unknown,
+			);
+			let _scope = registry.expect_read_as(&reference).unwrap();
+			require_read_as(|| read_as_values(&read, None)).unwrap();
+			let after = batch(&written, value);
+			SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
+			let result =
+				confirm_read_as("the text", Some("E1"), |holds| read_as_values(&after, holds));
+			assert_eq!(result.is_ok(), confirmed, "{result:?}");
+			assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
+		}
 	}
 
 	#[test]
@@ -3760,7 +4160,7 @@ mod tests {
 				Uniqueness::Unknown,
 			);
 			let scope = registry.expect_read_as(&reference).unwrap();
-			let error = require_read_as(|| read_as_values(&changed_values)).unwrap_err();
+			let error = require_read_as(|| read_as_values(&changed_values, None)).unwrap_err();
 			assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 			assert!(scope.finish());
 		}
@@ -3921,7 +4321,7 @@ mod tests {
 			}
 		})
 		.unwrap();
-		(props, super::read_as_values(&values).unwrap().unwrap())
+		(props, super::read_as_values(&values, None).unwrap().unwrap())
 	}
 
 	fn check_linked_field(
@@ -4103,10 +4503,14 @@ mod tests {
 		};
 		let marked = walk(yes);
 		for role in ["AXRow", "AXCell", "AXButton", "AXImage"] {
-			assert!(selected(&marked, role), "{role}");
+			assert_eq!(selected(&marked, role), Some(true), "{role}");
 		}
-		assert!(!selected(&marked, "AXStaticText"));
-		assert!(!selected(&walk(null), "AXRow"));
+		assert_eq!(selected(&marked, "AXStaticText"), None);
+		assert_eq!(selected(&walk(null), "AXRow"), None);
+		assert_eq!(
+			selected(&walk(objc2_core_foundation::CFBoolean::new(false)), "AXRow"),
+			Some(false)
+		);
 	}
 
 	#[test]
@@ -4500,6 +4904,22 @@ mod tests {
 	}
 
 	#[test]
+	fn messaging_timeouts_and_busy_retries_fit_the_remaining_reply_budget() {
+		use super::{budgeted_timeout, may_retry_busy_read};
+		let ms = Duration::from_millis;
+		let near = |got: Option<f32>, want: f32| got.is_some_and(|got| (got - want).abs() < 1e-6);
+		assert!(near(budgeted_timeout(2.0, None), 2.0));
+		assert!(near(budgeted_timeout(2.0, Some(ms(5_000))), 2.0));
+		assert!(near(budgeted_timeout(2.0, Some(ms(300))), 0.3));
+		// Zero would restore the system default, so no timeout is set at all.
+		assert_eq!(budgeted_timeout(2.0, Some(Duration::ZERO)), None);
+		assert!(may_retry_busy_read(ms(100), None));
+		assert!(may_retry_busy_read(ms(100), Some(ms(150))));
+		assert!(!may_retry_busy_read(ms(100), Some(ms(80))));
+		assert!(!may_retry_busy_read(ms(600), None));
+	}
+
+	#[test]
 	fn a_value_that_did_not_answer_reads_no_range_bound() {
 		// An app that stops answering after the setter: the setter and the
 		// first read-back each take the whole messaging timeout, and the call
@@ -4700,6 +5120,18 @@ mod tests {
 		let (first, second) = (url(), url());
 		assert_eq!(stringify_value(&first), "https://example.com/a");
 		assert_eq!(stringify_value(&first), stringify_value(&second));
+	}
+
+	#[test]
+	fn inline_data_is_not_shown_as_where_an_element_leads() {
+		use super::location;
+		assert_eq!(
+			location("https://example.com/a".into()).as_deref(),
+			Some("https://example.com/a")
+		);
+		assert_eq!(location("file:///tmp/a.pdf".into()).as_deref(), Some("file:///tmp/a.pdf"));
+		assert_eq!(location("DATA:image/png;base64,iVBOR".into()), None);
+		assert_eq!(location("data:".into()), None);
 	}
 
 	#[test]
