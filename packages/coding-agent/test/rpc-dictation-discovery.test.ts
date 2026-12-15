@@ -205,6 +205,40 @@ describe("rpc dictation discovery wait", () => {
 		expect(startStream).not.toHaveBeenCalled();
 	});
 
+	test("waits for a gateway fallback behind a skipped local primary", async () => {
+		// The resolver tags the resolved local fallback with only the first qualified miss
+		// (`local/not-in-the-catalog`); the gateway miss earlier in the fallback chain must
+		// still hold the start for discovery instead of dictating on the local model at once.
+		await using h = await discoveryHarness({
+			dictationRole: "local/not-in-the-catalog",
+			fallbackChain: ["gw/whisper-gw", "local/fluid-speech-pro"],
+		});
+		const { isCached, download, startStream } = spyLocalFallback();
+		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "gateway transcript",
+			usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
+		});
+		const started = h.bridge.start("local-primary-gw-fallback");
+		// Discovery is still held, so the start must still be pending instead of having
+		// proceeded with the resolved local fallback (which needs no discovery).
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(startStream).not.toHaveBeenCalled();
+		expect(transcribe).not.toHaveBeenCalled();
+		expect(isCached).not.toHaveBeenCalled();
+		expect(download).not.toHaveBeenCalled();
+		h.releaseDiscovery();
+		await started;
+		expect(await h.bridge.stop()).toEqual({ text: "gateway transcript" });
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		const model = transcribe.mock.calls[0]?.[0];
+		expect(`${model.provider}/${model.id}`).toBe("gw/whisper-gw");
+		expect(startStream).not.toHaveBeenCalled();
+		expect(isCached).not.toHaveBeenCalled();
+		expect(download).not.toHaveBeenCalled();
+	});
+
 	test("does not wait indefinitely when no background discovery ever starts for a supplied registry", async () => {
 		// SDK-hosted: no `refreshInBackground` pass runs, so `awaitInitialBackgroundRefresh`
 		// would stay pending forever; the stale qualified selector must fall back at once.
