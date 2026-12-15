@@ -6,7 +6,14 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	logger,
+	parseJsonStringArray,
+	parseStreamingJson,
+	parseStreamingJsonThrottled,
+} from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -463,6 +470,7 @@ type OpenAICompletionsAssistantMessageParam = ChatCompletionAssistantMessagePara
 		reasoning_details?: unknown[];
 		reasoning_opaque?: string;
 		thinking_blocks?: LiteLLMThinkingBlock[];
+		provider_specific_fields?: { thought_signatures: string[] };
 	};
 
 type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
@@ -1277,6 +1285,7 @@ const streamOpenAICompletionsOnce = (
 			};
 			let currentBlock: OpenAIStreamBlock | undefined;
 			let messageThoughtSignature: GeminiMessageThoughtSignature | undefined;
+			let liteLLMThoughtSignatures: string[] | undefined;
 			let reasoningOpaque: string | undefined;
 			// Content blocks are append-only for the lifetime of the stream, so each
 			// block's index is stable once pushed. Map block → index to keep the
@@ -1715,6 +1724,12 @@ const streamOpenAICompletionsOnce = (
 
 				if (choice.delta) {
 					const deltaRecord = choice.delta as Record<string, unknown>;
+					const fields = deltaRecord.provider_specific_fields;
+					if (isRecord(fields) && Array.isArray(fields.thought_signatures)) {
+						for (const signature of fields.thought_signatures) {
+							if (typeof signature === "string" && signature) (liteLLMThoughtSignatures ??= []).push(signature);
+						}
+					}
 					if (reasoningOpaqueReplay) {
 						const opaque = deltaRecord.reasoning_opaque;
 						// Interleaved reasoning can send a new state at each tool call, with
@@ -2060,6 +2075,20 @@ const streamOpenAICompletionsOnce = (
 				output.stopReason === "aborted" ||
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
+			// LiteLLM can send Gemini signatures after the text, without a content delta.
+			// Its list also mirrors tool signatures already embedded in the call IDs.
+			if (!failedTurn && liteLLMThoughtSignatures) {
+				const text = output.content.find(
+					(block): block is TextContent => block.type === "text" && block.text.trim().length > 0,
+				);
+				if (text) {
+					const signatures = liteLLMThoughtSignatures.filter(
+						sig =>
+							!output.content.some(block => block.type === "toolCall" && block.id.endsWith(`__thought__${sig}`)),
+					);
+					if (signatures.length) text.textSignature = JSON.stringify(signatures);
+				}
+			}
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
@@ -2954,6 +2983,11 @@ export function convertMessages(
 						return isDemotedThinking(b) && i < nonEmptyTextBlocks.length - 1 ? `${text}\n` : text;
 					})
 					.join("");
+				const signature = nonEmptyTextBlocks[0].textSignature;
+				if (signature && isSameModelTurn(msg, model)) {
+					const signatures = parseJsonStringArray(signature);
+					if (signatures?.length) assistantMsg.provider_specific_fields = { thought_signatures: signatures };
+				}
 			}
 
 			// Handle thinking blocks

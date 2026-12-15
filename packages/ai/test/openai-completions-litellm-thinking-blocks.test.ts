@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { completionsModel, deltaStream, replayToolTurn } from "./helpers/tai8";
+import { capturePayload, completionsModel, deltaStream, replayToolTurn, runStream, userContext } from "./helpers/tai8";
 
 // LiteLLM serving Anthropic with thinking streams `thinking_blocks` (plus a
 // `provider_specific_fields` mirror) and requires them back verbatim on the
@@ -91,5 +91,50 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 	it("leaves plain reasoning_content turns without thinking_blocks", async () => {
 		const { replayed } = await replay([{ role: "assistant", reasoning_content: "plain" }]);
 		expect(replayed.thinking_blocks).toBeUndefined();
+	});
+});
+
+describe("openai-completions LiteLLM Gemini thought signatures", () => {
+	it("replays trailing signatures on text only to the issuing model and provider", async () => {
+		const model = completionsModel({
+			id: "gemini-4-neon",
+			provider: "workbench",
+			providerType: "litellm",
+			baseUrl: "https://example.com/v1",
+		});
+		const { result } = await runStream(model, userContext(), [
+			deltaStream([
+				{ role: "assistant", content: "63" },
+				{ provider_specific_fields: { thought_signatures: ["SIG"], unrelated: true } },
+			]),
+		]);
+		const context = { messages: [...userContext().messages, result, ...userContext("next").messages] };
+		const { messages } = await capturePayload(model, context);
+		expect(messages[1]).toEqual({
+			role: "assistant",
+			content: "63",
+			provider_specific_fields: { thought_signatures: ["SIG"] },
+		});
+		for (const target of [{ ...model, id: "other" }, liteLLM(model.id)]) {
+			expect((await capturePayload(target, context)).messages[1].provider_specific_fields).toBeUndefined();
+		}
+	});
+
+	it("keeps text and tool signatures on their respective parts", async () => {
+		const { replayed } = await replayToolTurn(
+			liteLLM("gemini-4-neon"),
+			deltaStream(
+				[
+					{ content: "Checking.", provider_specific_fields: { thought_signatures: ["TEXT"] } },
+					{
+						tool_calls: [{ ...toolCallDelta.tool_calls[0], id: "call_1__thought__SIG" }],
+						provider_specific_fields: { thought_signatures: ["SIG"] },
+					},
+				],
+				"tool_calls",
+			),
+		);
+		expect(replayed.tool_calls?.[0].id).toBe("call_1__thought__SIG");
+		expect(replayed.provider_specific_fields).toEqual({ thought_signatures: ["TEXT"] });
 	});
 });
