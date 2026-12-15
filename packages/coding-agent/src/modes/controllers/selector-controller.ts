@@ -3,7 +3,7 @@ import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -446,10 +446,21 @@ export class SelectorController {
 	/**
 	 * Show a picker in the composer's place until it calls `done`; the composer
 	 * and its focus come back then. Keys go to the screen's first picker.
+	 *
+	 * A picker is a menu the user opened, not a question waiting on an answer: once the composer takes
+	 * the keys back (in Tern, a click on its row folded under the picker) the picker closes, as a menu
+	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
 	 */
 	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
 		const done = (): void => handle.close();
-		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus });
+		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
+		const { shell, composer } = this.ctx;
+		const stopDismiss = createRoot(dispose => {
+			effect(() => {
+				if (shell.focused() === composer.field) done();
+			});
+			return dispose;
+		});
 	}
 
 	/**
