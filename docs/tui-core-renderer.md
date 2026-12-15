@@ -125,9 +125,14 @@ The writer (`FrameWriter`):
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
-append stream; viewport rows are replaceable. A replay is one write: the clear
-(for `rebuild`/display resets) fused with the replayed ledger and the viewport.
-No block-at-a-time replay frames are observable.
+append stream; viewport rows are replaceable. A replay that fits one fill
+chunk is one write: the clear (for `rebuild`/display resets) fused with the
+replayed ledger and the viewport. A longer one is a fill: the first write
+draws the screen it ends with (the newest history above the viewport), then
+the older history goes into scrollback oldest first, one drain-paced chunk per
+synchronized update, each followed by the same screen, so the screen never
+changes while scrollback grows. Scrollback is partial until the fill ends; a
+resize drops the fill and replays again.
 
 Without synchronized output (Terminal.app ignores DEC 2026) the terminal may
 present any prefix of a frame's write, so those frames never repaint through
