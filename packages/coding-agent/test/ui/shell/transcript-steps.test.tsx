@@ -5,6 +5,7 @@ import { presentUsageRow } from "../../../src/modes/controllers/event-blocks";
 import type { Shell, Transcript } from "../../../src/ui/shell";
 import "../../../src/ui/tools/ast-edit";
 import "../../../src/ui/tools/edit";
+import "../../../src/ui/tools/web-search";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 
@@ -88,6 +89,28 @@ describe("native step groups", () => {
 		const head = JSON.stringify(ui.tree(root().id)).replaceAll("\u00a0", " ");
 		for (const text of ["Updated retries; tests failed", "exit 1", "Edit ×2", "1 thought", "+3", "−2", "2.5s"])
 			expect(head).toContain(text);
+	});
+
+	it("keeps a web search failure visible when only the presenter reports the error", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		const call = new ToolCall({ id: "search", name: "web_search", args: { query: "weather" } });
+		const error = "All web search providers failed";
+		call.updateResult(
+			{ content: [{ type: "text", text: error }], details: { response: { provider: "none", sources: [] }, error } },
+			false,
+		);
+		call.seal();
+		transcript.append(() => <ToolBlock call={call} />);
+		answer(transcript);
+		const step = ui.surface().main[0]!;
+		expect(step.p).toMatchObject({ role: "omp.step", collapsed: true, tone: "error" });
+		const meta = ui.children(ui.children(step)[0]!).find(node => node.p.role === "omp.step.meta")!;
+		expect(ui.children(meta).find(node => node.p.role === "omp.step.tools")?.p.spans).toContainEqual({
+			s: "error",
+			t: "failed",
+		});
 	});
 
 	it("retains thinking time in the folded heading without a request usage row", async () => {

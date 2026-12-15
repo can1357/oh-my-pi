@@ -108,7 +108,7 @@ function heading(step: Step) {
 				latest = Math.max(latest, start + took);
 			}
 			live ||= tool.status === "pending" || tool.status === "running";
-			if (tool.status === "error" || tool.exit) {
+			if (tool.status === "error" || tool.tone === "error" || tool.exit) {
 				failed++;
 				if (tool.exit) exit = tool.exit;
 			}
