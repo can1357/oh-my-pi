@@ -1103,9 +1103,10 @@ export class TermBackend {
 					right: left + overlayCols,
 					firstHit: hits.length,
 				});
-			const restore = this.#options.images
-				? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
-				: undefined;
+			const restore =
+				this.#options.images && block.rows.length > 0
+					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
+					: undefined;
 			composite(rows, block, top, left, width);
 			restore?.();
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };

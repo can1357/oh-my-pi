@@ -19,10 +19,13 @@ const shell = "old shell output\r\npartial> ";
 
 async function session(
 	protocol: "kitty" | "sixel" | "iterm",
-	exitTranscript = true,
-	placeholders = false,
-	screen: "inline" | "fullscreen" = "fullscreen",
+	options: {
+		exitTranscript?: boolean;
+		placeholders?: boolean;
+		screen?: "inline" | "fullscreen";
+	} = {},
 ) {
+	const { exitTranscript = true, placeholders = false, screen = "fullscreen" } = options;
 	const vt = KittyTerminal.createSync({ columns: 16, rows: 6, scrollback: 100 });
 	if (screen === "fullscreen") vt.write(shell);
 	const tail = signal<readonly string[]>([]);
@@ -120,7 +123,7 @@ const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row
 
 describe("inline sheets over images", () => {
 	it("redraws an image when a sheet which only covered the upper rows closes", async () => {
-		await using s = await session("sixel", true, false, "inline");
+		await using s = await session("sixel", { screen: "inline" });
 		const raster = (bytes: string) => /\x1bP[\d;]*q[\s\S]*?\x1b\\/.exec(bytes)?.[0];
 		await s.host.driver.images.whenEncoded();
 		await s.next();
@@ -133,7 +136,7 @@ describe("inline sheets over images", () => {
 	});
 
 	it("preserves the image and placement IDs to the right of a narrow sheet", async () => {
-		await using s = await session("kitty", true, true, "inline");
+		await using s = await session("kitty", { placeholders: true, screen: "inline" });
 		s.resize(10, 6);
 		await s.next();
 		const right = s.vt.cell(7, 0);
@@ -143,6 +146,23 @@ describe("inline sheets over images", () => {
 		await s.next(() => s.sheet.set(true));
 		expect(s.vt.cell(3, 0)?.ch).not.toBe(right?.ch);
 		expect(s.vt.cell(7, 0)).toEqual(right);
+	});
+
+	it("retires only covered direct Kitty placements on inline sheet open and restores them on close", async () => {
+		await using s = await session("kitty", { screen: "inline" });
+		const placed = (): number[][] => {
+			const visible = new Map<string, number[]>();
+			for (const p of s.vt.graphicsPlacements())
+				visible.set(`${p.imageId}:${p.placementId}`, [p.row, p.numCols, p.numRows]);
+			return [...visible.values()].sort((a, b) => a[0]! - b[0]!);
+		};
+		expect(placed()).toEqual(bands(8, [0, 1, 2, 3]));
+		const opened = await s.next(() => s.sheet.set(true));
+		expect(s.vt.line(0)).toContain("sheet");
+		expect(opened).not.toMatch(/\x1b_Ga=d,d=I/);
+		expect(placed()).toEqual(bands(8, [2, 3]));
+		expect(await s.next(() => s.sheet.set(false))).not.toContain(UPLOAD);
+		expect(placed()).toEqual(bands(8, [0, 1, 2, 3]));
 	});
 });
 
@@ -182,7 +202,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 	});
 
 	it("keeps Kitty placeholder image and placement IDs on either side of a sheet", async () => {
-		await using s = await session("kitty", true, true);
+		await using s = await session("kitty", { placeholders: true });
 		await s.next(() => s.resize(10, 6));
 		const right = s.vt.cell(7, 0);
 		const left = s.vt.cell(0, 0);
@@ -244,7 +264,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 
 describe("fullscreen handoff on a real terminal grid", () => {
 	it("suspends onto the original shell cursor, then reuploads in the fresh alternate buffer and can quit without dumping", async () => {
-		await using s = await session("kitty", false);
+		await using s = await session("kitty", { exitTranscript: false });
 		s.host.setMouse("drag");
 		const mark = s.terminal.output.length;
 		await s.host.suspend(async () => {

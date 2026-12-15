@@ -35,7 +35,7 @@ import { widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch } from "../contract";
 import { dropCutImages, RESERVED_ROW } from "../images/anchor";
 import { kittyReferences } from "../images/kitty";
-import { alternatePlacement, rasterDamage } from "../images/viewport";
+import { alternatePlacement, inlinePlacementDeletion, rasterDamage } from "../images/viewport";
 import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
@@ -306,6 +306,7 @@ export class FrameWriter {
 	#altShown: string[] | null = null;
 	/** Deletes for direct Kitty bands on alt. Resizing invalidates row diffs but need not discard placements. */
 	#altPlacements?: Set<string>;
+	#inlinePlacements?: Set<string>;
 	#altAnchors = false;
 	#altShownGraphics = false;
 	#altNormalized = new Map<string, NormalizedRow>();
@@ -412,6 +413,7 @@ export class FrameWriter {
 		this.#alt = false;
 		this.#fullscreen = false;
 		this.#altShown = null;
+		this.#inlinePlacements = undefined;
 		this.#altShownGraphics = false;
 		this.#altNormalized.clear();
 		this.#altNormalizedWidth = 0;
@@ -806,6 +808,7 @@ export class FrameWriter {
 			this.#options.images?.cleared?.();
 			this.#pendingClear = false;
 			this.#shown = [];
+			this.#inlinePlacements = undefined;
 			this.#cursorRow = 0;
 			this.#topLo = this.#topHi = 0;
 			this.#extent = height;
@@ -904,6 +907,22 @@ export class FrameWriter {
 				}
 			}
 		}
+		let nextPlacements: Set<string> | undefined;
+		for (const row of viewport) {
+			const deletion = inlinePlacementDeletion(row);
+			if (deletion) (nextPlacements ??= new Set()).add(deletion);
+		}
+		if (this.#inlinePlacements) {
+			let retiredPlacements: Set<string> | undefined;
+			for (const row of past) {
+				const deletion = inlinePlacementDeletion(row);
+				if (deletion) (retiredPlacements ??= new Set()).add(deletion);
+			}
+			for (const deletion of this.#inlinePlacements) {
+				if (!nextPlacements?.has(deletion) && !retiredPlacements?.has(deletion)) lead += deletion;
+			}
+		}
+		this.#inlinePlacements = nextPlacements;
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
