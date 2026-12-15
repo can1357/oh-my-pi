@@ -4,6 +4,7 @@
  * in order, keyed by content index so streamed deltas reach a native terminal
  * as appends to the same node.
  *
+ * - A `label` heads the turn as a badge in its tone (`/live`'s spoken reply).
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
  *   (once the block closes). A settled reply's ```svg fences become rasters
@@ -141,6 +142,8 @@ export interface AssistantMessageModel {
 	readonly linkTargets?: Reactive<ReadonlyMap<string, string>>;
 	/** Tone of the reply's prose (`/live`'s spoken reply reads in the accent); undefined keeps the theme's text. */
 	readonly tone?: Reactive<TspTone | undefined>;
+	/** Badge heading the reply (who spoke `/live`'s spoken reply). */
+	readonly label?: string;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded?: Reactive<boolean>;
 	/** The same error is pinned above the composer (the terminal then keeps only the expanded inline copy). */
@@ -739,6 +742,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				toggled.set(next);
 			}}
 		>
+			{model.label !== undefined && (
+				<badge key="label" text={model.label} tone={() => read(model.tone) ?? "muted"} role="omp.assistant.label" />
+			)}
 			<For each={slots}>
 				{slot => (
 					<ReplyPart

@@ -7,12 +7,15 @@ import { vocalizer } from "../../tts/vocalizer";
 import type { AssistantView, InteractiveModeContext } from "../types";
 import type { OverlayHandle } from "../../ui/shell";
 import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../ui/apps/live-visualizer";
+import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
 import { cfgLiveSleepPrevention, resolveLiveVoice } from "../../live/settings";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
+/** Badge heading GPT-Live's spoken replies, apart from the agent's typed answers. */
+const SPOKEN_REPLY_LABEL = "gpt-live · voice";
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
 /** A started session, or the connect failure `#finish` has already shown and cleaned up. */
 type LiveStartOutcome = { session: LiveSessionController } | { error: Error };
@@ -50,6 +53,8 @@ export class LiveCommandController {
 	#assistantTranscript: AssistantView | undefined;
 	#assistantTranscriptTurn = 0;
 	#assistantTranscriptStartedAt = 0;
+	/** The user's last spoken turn shown in the transcript. */
+	#userTranscriptTurn = 0;
 	/** Sleep hold (`live.sleepPrevention`) taken once a call connects and released when it ends. */
 	#powerAssertion: PowerAssertionHandle | undefined;
 
@@ -139,6 +144,7 @@ export class LiveCommandController {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
+		this.#userTranscriptTurn = 0;
 		const visualizer = createLiveCallModel();
 		this.#mountVisualizer(visualizer);
 
@@ -165,6 +171,7 @@ export class LiveCommandController {
 						visualizer.clearTranscript();
 					} else if (transcript.role === "user") {
 						visualizer.setTranscript(transcript.text);
+						if (transcript.final) this.#presentUserTranscript(transcript);
 					} else {
 						this.#presentAssistantTranscript(transcript);
 					}
@@ -200,6 +207,17 @@ export class LiveCommandController {
 		return { session };
 	}
 
+	/**
+	 * Shows the user's finished spoken turn as its own row. Its transcription settles after the
+	 * reply to it may have started streaming, so it goes above a spoken reply still in flight.
+	 */
+	#presentUserTranscript(transcript: LiveTranscript): void {
+		if (transcript.turn <= this.#userTranscriptTurn) return;
+		this.#userTranscriptTurn = transcript.turn;
+		const { text } = transcript;
+		this.#ctx.present(() => SpokenTurnBlock({ text }), { before: this.#assistantTranscript?.block });
+	}
+
 	#presentAssistantTranscript(transcript: LiveTranscript): void {
 		if (
 			transcript.turn < this.#assistantTranscriptTurn ||
@@ -223,8 +241,10 @@ export class LiveCommandController {
 			stopReason: "stop",
 			timestamp: this.#assistantTranscriptStartedAt,
 		};
-		// The spoken reply reads in the accent, apart from typed turns.
-		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { tone: "accent" });
+		// The spoken reply reads in the accent under its badge, apart from typed turns.
+		const view =
+			this.#assistantTranscript ??
+			this.#ctx.presentAssistant(message, { tone: "accent", label: SPOKEN_REPLY_LABEL });
 		this.#assistantTranscript = view;
 		batch(() => {
 			view.message.set(message);

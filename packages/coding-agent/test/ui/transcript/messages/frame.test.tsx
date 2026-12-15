@@ -14,7 +14,6 @@ interface FrameInputs {
 	role: string;
 	collapseAfterLines?: number;
 	icon?: string;
-	hideHeader?: boolean;
 	borderColor?: string;
 	customRenderer?: string;
 }
@@ -55,7 +54,6 @@ screenSuite("message-frame", corpusCase => {
 				message={inputs.message}
 				role={inputs.role}
 				{...icon}
-				hideHeader={inputs.hideHeader}
 				borderColor={inputs.borderColor}
 				collapseAfterLines={inputs.collapseAfterLines}
 				renderer={renderer(inputs.customRenderer)}

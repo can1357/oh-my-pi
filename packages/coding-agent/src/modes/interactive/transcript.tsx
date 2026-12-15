@@ -415,6 +415,7 @@ export class TranscriptPresenter {
 					!view.transient.peek() &&
 					view.model.contentOffset === options?.contentOffset &&
 					view.model.tone === options?.tone &&
+					view.model.label === options?.label &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
@@ -486,6 +487,7 @@ export class TranscriptPresenter {
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
 			...(options?.tone ? { tone: options.tone } : {}),
+			...(options?.label !== undefined ? { label: options.label } : {}),
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
 			cacheInvalidation: signals.cacheInvalidation,

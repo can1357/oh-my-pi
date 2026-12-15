@@ -314,6 +314,8 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
 	readonly tone?: TspTone;
+	/** Badge heading the reply, in its tone (`/live`'s spoken reply: who spoke it). */
+	readonly label?: string;
 }
 
 /** A tool call about to get its transcript block. */
