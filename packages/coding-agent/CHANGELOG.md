@@ -432,7 +432,7 @@
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
 ### Fixed
 
-- Hashline multi-section edits that are rejected now name every section that was dropped, so a valid section is not mistaken for applied ([#22968](https://github.com/can1357/oh-my-pi/issues/22968)).
+- Hashline multi-section edits that are rejected now name every section that was dropped, so a valid section is not mistaken for applied ([#22968](https://github.com/can1357/oh-my-pi/issues/22968), [#23071](https://github.com/can1357/oh-my-pi/pull/23071) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.7.0] - 2026-12-15
 

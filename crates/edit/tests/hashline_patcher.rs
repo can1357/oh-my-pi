@@ -806,14 +806,17 @@ async fn multi_section_rejection_names_every_section_and_says_none_applied() {
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
-		.expect_err("the unknown-tag section must reject the whole patch")
-		.to_string();
+		.expect_err("the unknown-tag section must reject the whole patch");
+	assert_eq!(error.kind(), "unknown_tag");
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	assert!(
-		error.contains(
-			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
-		),
+		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
+	assert!(error.contains("carry forward"), "{error}");
 	assert!(writer.requests.lock().is_empty(), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
 	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
@@ -1094,15 +1097,18 @@ async fn multi_section_noop_rejection_names_every_section_and_says_none_applied(
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
-		.expect_err("the no-op section must reject the whole patch")
-		.to_string();
+		.expect_err("the no-op section must reject the whole patch");
+	assert_eq!(error.kind(), "no_change");
+	let error = error.to_string();
 	assert!(error.contains("produced no change"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	assert!(
-		error.contains(
-			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
-		),
+		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
+	assert!(error.contains("carry forward"), "{error}");
 	assert!(writer.requests.lock().is_empty(), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
 	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
@@ -1124,19 +1130,109 @@ async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_
 	let error = workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
-		.expect_err("the non-UTF8 section must reject the whole patch")
-		.to_string();
+		.expect_err("the non-UTF8 section must reject the whole patch");
+	assert_eq!(error.kind(), "invalid_utf8");
+	let error = error.to_string();
 	assert!(error.contains("is not valid UTF-8"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
 	assert!(
-		error.contains(
-			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
-		),
+		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
+	assert!(error.contains("carry forward"), "{error}");
 	assert!(writer.requests.lock().is_empty(), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
 	assert_eq!(
 		std::fs::read(workspace.cwd().join("b.txt")).expect("b.txt still on disk"),
 		invalid
 	);
+}
+
+/// Regression (f): two sections resolve to the same canonical file (`a.txt`
+/// and `./a.txt`) while a valid sibling section for `b.txt` stages fine. The
+/// duplicate-canonical rejection is `Apply`, so it returned without the
+/// trailer and `b.txt` — never named — could look applied. The reply must
+/// keep kind `apply`, name the dropped sibling in the trailer, and write
+/// nothing.
+#[tokio::test]
+async fn multi_section_duplicate_target_rejection_names_sibling_and_keeps_apply_kind() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[./a.txt#{a_tag}]\nPUT 1.=1:\n+AA\n\
+		 [b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
+	);
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("duplicate canonical targets must reject the whole patch");
+	assert_eq!(error.kind(), "apply");
+	let error = error.to_string();
+	assert!(error.contains("resolve to the same file"), "{error}");
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	assert!(
+		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+/// Regression (c): the unseen-lines aggregate names the unseen file itself,
+/// so a valid sibling section (`b.txt`) that staged `Ok` but was dropped was
+/// never mentioned. The trailer must name `b.txt` (not as a `[b.txt]:`
+/// rejected prefix), keep kind `unseen_lines`, leave both files unchanged,
+/// and the identical resend — now that the reply revealed the unseen rows —
+/// must apply both sections.
+#[tokio::test]
+async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_applies_both() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let a_text = numbered_lines(30);
+	workspace.write("a.txt", &a_text);
+	let a_tag = workspace.snapshot("a.txt", &a_text, Some(&[1, 2, 3]));
+	workspace.write("b.txt", "b\n");
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!(
+		"[a.txt#{a_tag}]\nPUT 20.=20:\n+X\n[b.txt#{b_tag}]\nPUT 1.=1:\n+B\n"
+	);
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the unseen-line section must reject the whole patch");
+	assert_eq!(error.kind(), "unseen_lines");
+	let error = error.to_string();
+	assert!(error.contains("No file was modified"), "{error}");
+	assert!(error.contains("Sections not applied:"), "{error}");
+	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	assert!(
+		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		"{error}"
+	);
+	assert!(error.contains("carry forward"), "{error}");
+	assert!(!error.contains("[b.txt]:"), "{error}");
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(a_text.as_str()));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+
+	// The unseen-lines reply showed the rows around line 20, so the identical
+	// resend applies both sections — the recovery contract the trailer's
+	// carry-forward advice relies on.
+	workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect("identical resend applies after the reply revealed the unseen rows");
+	assert!(workspace.read("a.txt").unwrap().contains("line 19\nX\nline 21\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("B\n"));
 }

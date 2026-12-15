@@ -970,6 +970,10 @@ pub fn stage_patch(
 			Err(EditError::Rejected { reason: Rejection::UnseenLines, message }) => {
 				replies.push(message);
 			},
+			// An unresolved URL stays typed and trailer-free (apply_patch's
+			// `wrap_file_error` precedent) so the host can resolve it and
+			// retry; it must not be swallowed into the unseen-lines aggregate.
+			Err(err @ EditError::UnresolvedUrl(_)) => return Err(err),
 			Err(err) if replies.is_empty() => return Err(append_rejection_trailer(err, patch)),
 			// Unseen-line replies name their file; `InFile` would repeat its
 			// atomicity trailer once per file.
@@ -1019,15 +1023,19 @@ fn multi_section_rejection_trailer(patch: &Patch) -> String {
 	if patch.sections.len() <= 1 {
 		return String::new();
 	}
-	let mut paths: Vec<&str> = Vec::with_capacity(patch.sections.len());
+	// `Patch::parse` already coalesced identical authored paths
+	// (`merge_same_path_sections`), so sections are unique in order: append
+	// each path directly instead of rescanning a second list.
+	let mut paths = String::new();
 	for section in &patch.sections {
-		if !paths.contains(&section.path.as_str()) {
-			paths.push(&section.path);
+		if !paths.is_empty() {
+			paths.push_str(", ");
 		}
+		paths.push_str(&section.path);
 	}
 	format!(
-		"No file was modified. Sections not applied: {}. Resend all of them.",
-		paths.join(", ")
+		"No file was modified. Sections not applied: {paths}. If retrying, carry forward every \
+		 intended change after addressing the specific error above."
 	)
 }
 
@@ -1041,8 +1049,18 @@ fn append_multi_section_trailer(message: String, patch: &Patch) -> String {
 
 fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
 	match err {
+		// Leave an unresolved URL completely intact (no trailer, no
+		// conversion) so the host retry fires, even when other sections
+		// were staged: `apply_patch`'s `wrap_file_error` precedent.
+		EditError::UnresolvedUrl(_) => err,
 		EditError::Rejected { reason, message } => {
 			EditError::rejected(reason, append_multi_section_trailer(message, patch))
+		},
+		// Duplicate-canonical and MV-same-destination sections fail as
+		// `Apply`; keep that kind and append the trailer to its message so
+		// a valid sibling is not mistaken for applied.
+		EditError::Apply(message) => {
+			EditError::apply(append_multi_section_trailer(message, patch))
 		},
 		// Keep the `InvalidUtf8` variant (and its `invalid_utf8` kind) intact:
 		// the trailer rides in its own field, displayed after the original
