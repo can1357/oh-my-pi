@@ -7877,6 +7877,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
 	 */
 	async foldHead(): Promise<boolean> {
+		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
+		resetCapabilities();
 		if (!(await this.#tools.liveHeadDiffers())) return false;
 		await this.forceHeadFold();
 		return true;
