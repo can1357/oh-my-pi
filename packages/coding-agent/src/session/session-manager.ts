@@ -1255,7 +1255,7 @@ interface SessionManagerStateSnapshot {
 	sessionFile: string | undefined;
 	expectedDiskSize: number | null;
 	journalGeneration: number | undefined;
-	publishedIdentity: { ino: bigint; dev: bigint } | undefined;
+	publishedIdentity: { ino: bigint; dev: bigint; entryCount: number } | undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
@@ -1511,7 +1511,7 @@ export class SessionManager {
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
 	#journalGeneration: number | undefined;
-	#publishedIdentity?: { ino: bigint; dev: bigint };
+	#publishedIdentity: SessionManagerStateSnapshot["publishedIdentity"];
 	/**
 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
 	 * backend. A deferred-rewrite confirmation older than the latest queued
@@ -1906,10 +1906,13 @@ export class SessionManager {
 			current &&
 			this.#publishedIdentity &&
 			(current.ino !== this.#publishedIdentity.ino || current.dev !== this.#publishedIdentity.dev);
+		const retained = replaced ? this.#publishedIdentity!.entryCount : 0;
+		if (entries.length <= retained) return undefined;
 		const foreign: SessionEntry[] = [];
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as SessionEntry;
 			const existing = this.#index.get(entry.id);
+			if (i <= retained && (!existing || existing !== this.#entries[i - 1])) return undefined;
 			if (!existing) foreign.push(entry);
 			else if (replaced && this.#lineFor(existing) !== this.#lineFor(entry)) return undefined;
 		}
@@ -2365,8 +2368,9 @@ export class SessionManager {
 		);
 	}
 
-	#recordJournalBaseline(file: string): void {
-		this.#publishedIdentity = this.#journalIdentity(file);
+	#recordJournalBaseline(file: string, entryCount = this.#entries.length): void {
+		const identity = this.#journalIdentity(file);
+		this.#publishedIdentity = identity && { ino: identity.ino, dev: identity.dev, entryCount };
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 	}
 
@@ -2388,11 +2392,12 @@ export class SessionManager {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
 	#recordDurableAppend(line: string): void {
+		if (this.#publishedIdentity) this.#publishedIdentity.entryCount = this.#entries.length;
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
 	}
 
 	#recordFullRewrite(sessionFile: string, bytes: number, { entryCount, lastEntry }: SessionBodyStamp): void {
-		this.#recordJournalBaseline(sessionFile);
+		this.#recordJournalBaseline(sessionFile, entryCount);
 		this.#landedRewrite = { sessionFile, entryCount, lastEntry };
 		this.#expectedDiskSize = bytes;
 		this.#unpublishedRefusedRewrite = false;
@@ -3535,7 +3540,7 @@ export class SessionManager {
 			sessionFile: this.#sessionFile,
 			expectedDiskSize: this.#expectedDiskSize,
 			journalGeneration: this.#journalGeneration,
-			publishedIdentity: this.#publishedIdentity,
+			publishedIdentity: this.#publishedIdentity && { ...this.#publishedIdentity },
 			onDisk: this.#fileIsCurrent,
 			forceFileCreation: this.#forceFileCreation,
 			needsRewrite: this.#rewriteRequired,
@@ -3586,7 +3591,7 @@ export class SessionManager {
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#journalGeneration = snapshot.journalGeneration;
-		this.#publishedIdentity = snapshot.publishedIdentity;
+		this.#publishedIdentity = snapshot.publishedIdentity && { ...snapshot.publishedIdentity };
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#unpublishedRefusedRewrite = snapshot.unpublishedRefusedRewrite;
@@ -3850,7 +3855,7 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
-		this.#publishedIdentity = loaded.sourceIdentity;
+		this.#publishedIdentity = loaded.sourceIdentity && { ...loaded.sourceIdentity, entryCount: this.#entries.length };
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];

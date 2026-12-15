@@ -467,6 +467,29 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	it("leaves a peer replacement that discarded a previously durable turn intact", async () => {
+		using dir = TempDir.createSync("omp-peer-discard-");
+		const { file } = await createSession(dir.path());
+		const manager = await openFile(file, dir.path());
+		const original = await fs.readFile(file, "utf8");
+		const peer = original
+			.split("\n")
+			.map(line => {
+				if (!line.includes(before)) return line;
+				const entry = JSON.parse(line);
+				entry.id = "peer-turn";
+				entry.message.content = "peer replacement with a different size";
+				return JSON.stringify(entry);
+			})
+			.join("\n");
+		await fs.writeFile(file + ".peer", peer);
+		await fs.rename(file + ".peer", file);
+		await manager.rewriteEntries();
+		await manager.close();
+		expect(await fs.readFile(file, "utf8")).toBe(peer);
+		expect(fileOf(manager)).not.toBe(file);
+	});
+
 	it("does not pair bytes from a pending load with a replacement identity", async () => {
 		using dir = TempDir.createSync("omp-loading-replacement-");
 		const { file } = await createSession(dir.path());
