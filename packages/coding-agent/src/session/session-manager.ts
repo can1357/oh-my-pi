@@ -2417,9 +2417,9 @@ export class SessionManager {
 	 */
 	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
 		const generation = ++this.#deferredPublishGen;
-		const entries = this.#entries;
+		const id = this.#sessionId;
 		const current = () =>
-			generation === this.#deferredPublishGen && entries === this.#entries && sessionFile === this.#sessionFile;
+			generation === this.#deferredPublishGen && id === this.#sessionId && sessionFile === this.#sessionFile;
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
 		if (!confirmed) return;
 		void confirmed

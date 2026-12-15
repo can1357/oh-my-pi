@@ -102,6 +102,21 @@ async function setup(materialize: boolean) {
 }
 
 describe("SessionManager + indexed backend durability", () => {
+	it("keeps the confirmed size after restoring a pending snapshot", async () => {
+		const { backend, manager, assistant, settle, expectDurable } = await setup(false);
+		const gate = Promise.withResolvers<void>();
+		backend.holdNextWrite = gate;
+		assistant("pending body");
+		await backend.writeHeld.promise;
+		const snapshot = manager.captureState();
+		manager.restoreState(snapshot);
+		gate.resolve();
+		await settle();
+		assistant("after restore");
+		await manager.flush();
+		await expectDurable("pending body", "after restore");
+	});
+
 	it("does not apply an old deferred acknowledgement to a new session", async () => {
 		const { backend, manager, assistant, sessionFile } = await setup(false);
 		const gate = Promise.withResolvers<void>();
