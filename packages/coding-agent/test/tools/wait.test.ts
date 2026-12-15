@@ -1205,6 +1205,39 @@ describe("wait", () => {
 			},
 		);
 
+		test("a long first reply wait drops to 5s once another agent waits on the caller", async () => {
+			const { registry } = registerParentAndChild();
+			await ask();
+			vi.useFakeTimers();
+			const tool = cached(quietManager(), "Child", 600_000);
+			let settled = false;
+			const waiting = tool.execute("idle-wait", {}).finally(() => {
+				settled = true;
+			});
+			await flushMicrotasks();
+			vi.advanceTimersByTime(2_000);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			registry.register({
+				id: "Grandchild",
+				displayName: "Grandchild",
+				kind: "sub",
+				parentId: "Child",
+				session: new LiveSession().session,
+				status: "running",
+			});
+			const release = registry.awaits.hold("Grandchild", ["Child"], { interruptible: true, message: true });
+			await flushMicrotasks();
+			vi.advanceTimersByTime(2_999);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			vi.advanceTimersByTime(1);
+			await flushMicrotasks();
+			expect(settled).toBe(true);
+			expect((await waiting).useless).toBe(true);
+			release();
+		});
+
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
