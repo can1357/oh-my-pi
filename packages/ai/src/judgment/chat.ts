@@ -55,12 +55,19 @@ function answerTool(schema: AnswerSchema): Tool {
 	};
 }
 
+// Wire normalization strips a trailing Ark comment suffix from a schema property key (see `normalizeArkPropertyComments` in `utils/schema/wire.ts`), so the model answers under the renamed key; the literal id must map back.
+function wireRenamedKey(id: string): string {
+	const match = /^(.*?)\s*\/\*\*\s*[\s\S]*?\s*\*\/\s*$/.exec(id);
+	return match ? match[1].trim() : id;
+}
+
 /** Schema answers as the keyword text `TextJudge` parses: the bare answer for one question, `<id>: <answer>` lines for several. */
 function answerText(schema: AnswerSchema, args: Record<string, unknown>): string {
 	const ids = Object.keys(schema.properties);
 	const lines: string[] = [];
 	for (const id of ids) {
-		const value = args[id];
+		const renamed = wireRenamedKey(id);
+		const value = Object.hasOwn(args, id) ? args[id] : args[renamed];
 		if (typeof value !== "string" && typeof value !== "number") continue;
 		lines.push(ids.length === 1 ? String(value) : `${id}: ${value}`);
 	}

@@ -1702,6 +1702,31 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(transport.requests).toHaveLength(1);
 	});
 
+	it("maps a wire-renamed comment-suffixed question id back to the original id", async () => {
+		// Wire normalization strips a trailing `/** note */` from the property and required keys,
+		// so the model answers under `risk`; the answer must still land on `risk /** note */`.
+		const renamed = "risk /** note */" as const;
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? anthropicReply([
+						{ type: "tool_use", name: "submit_judgment_answers", input: { risk: 2, ok: "yes" } },
+					])
+				: anthropicReply([{ type: "text", text: "2" }]),
+		);
+		const result = await new TextJudge(
+			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({
+			state: { text: "a request" },
+			questions: { [renamed]: risk, ok },
+		});
+		expect(Object.keys(transport.requests[0].tools?.[0].input_schema.properties ?? {}).sort()).toEqual([
+			"ok",
+			"risk",
+		]);
+		expect(result.answers[renamed]).toMatchObject({ type: "score", score: 2 });
+		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
+	});
+
 	it("retries a parse failure without the answer schema tool, so the retry offers only submit_judgment", async () => {
 		const transport = recordAnthropic((index, _body) =>
 			anthropicReply([{ type: "text", text: index === 0 ? "unsure" : "high" }]),
