@@ -146,12 +146,13 @@ behavior {
 	retry-reset-timezone provider="zai" offset="+08:00"
 	retry-reset-timezone provider="zhipu-coding-plan" base-url="https://open.bigmodel.cn/api/coding/paas/v4" offset="+08:00"
 
-	// Cloudflare AI Gateway namespace routing. The Workers AI prefix remains
-	// on the request id; the upstream namespaces are stripped.
+	// Cloudflare's native routes take bare model ids. The account REST API
+	// accepts Google's catalog ids, which the legacy /compat route rejects.
 	api-routes provider="cloudflare-ai-gateway" {
 		route "anthropic-messages" prefix="anthropic/" strip-prefix=#true
-		route "openai-completions" prefix="openai/" strip-prefix=#true
-		route "openai-completions" prefix="workers-ai/" strip-prefix=#false
+		route "openai-completions" prefix="openai/" endpoint="openai" strip-prefix=#true
+		route "openai-completions" prefix="google/" endpoint="rest"
+		route "openai-completions" prefix="workers-ai/" endpoint="compat"
 	}
 	// GitLab Duo aliases route through GitLab's provider-specific proxy
 	// transports. Upstream model-id translation remains catalog identity data.

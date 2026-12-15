@@ -24,6 +24,7 @@ const gatewayModel = (id: string): Model =>
 		maxTokens: 64_000,
 	});
 const ANTHROPIC_MODEL = gatewayModel("anthropic/claude-sonnet-4.5");
+const GOOGLE_MODEL = gatewayModel("google/gemini-4-neon");
 const OPENAI_MODEL = gatewayModel("openai/gpt-5.4");
 const WORKERS_MODEL = gatewayModel("workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct");
 const CREDENTIAL = serializeCloudflareCredential({
@@ -129,8 +130,23 @@ describe("Cloudflare AI Gateway", () => {
 		expect(prepared?.options.apiKey).toBe("N/A");
 	});
 
+	test("streams Gemini through the account REST API with the selected gateway", async () => {
+		const request = await streamedRequest({
+			...GOOGLE_MODEL,
+			headers: {
+				Authorization: "Bearer upstream-token",
+				"CF-AIG-Authorization": "Bearer stale-token",
+				"CF-AIG-Gateway-Id": "stale-gateway",
+			},
+		});
+		expect(request.url).toBe("https://api.cloudflare.com/client/v4/accounts/account-id/ai/v1/chat/completions");
+		expect(request.model).toBe("google/gemini-4-neon");
+		expect(request.headers.get("authorization")).toBe("Bearer gateway-token");
+		expect(request.headers.get("cf-aig-gateway-id")).toBe("my-gateway");
+		expect(request.headers.has("cf-aig-authorization")).toBe(false);
+	});
+
 	test.each([
-		// Workers AI keeps its provider namespace on the compat route.
 		[WORKERS_MODEL, `${GATEWAY}/compat/chat/completions`, "workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct"],
 		[OPENAI_MODEL, `${GATEWAY}/openai/chat/completions`, "gpt-5.4"],
 	])("streams %#: gateway auth only, no upstream bearer", async (model, url, wireModel) => {

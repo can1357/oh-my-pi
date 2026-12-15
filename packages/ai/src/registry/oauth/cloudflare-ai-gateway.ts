@@ -2,7 +2,7 @@ import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudfl
 import * as AIError from "../../error";
 import type { OAuthController } from "./types";
 
-const AUTH_URL = "https://developers.cloudflare.com/ai-gateway/configuration/authentication/";
+const AUTH_URL = "https://developers.cloudflare.com/ai-gateway/usage/rest-api/#authentication";
 
 /** Collect the gateway credential used by CLI, setup-wizard, and TUI login callers. */
 export async function loginCloudflareAiGateway(options: OAuthController): Promise<string> {
@@ -11,7 +11,7 @@ export async function loginCloudflareAiGateway(options: OAuthController): Promis
 	}
 	options.onAuth?.({
 		url: AUTH_URL,
-		instructions: "Create an AI Gateway token with Run permission, then copy it here.",
+		instructions: "Grant the token AI Gateway Run and, for Gemini, Workers AI Read on the same account.",
 	});
 
 	const apiKey = await options.onPrompt({
