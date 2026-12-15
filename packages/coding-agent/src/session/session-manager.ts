@@ -1615,7 +1615,10 @@ export class SessionManager {
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerLocalRoot: string | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
-	readonly #artifactSnapshots = new WeakMap<SessionManagerStateSnapshot, ArtifactManager>();
+	readonly #artifactSnapshots = new WeakMap<
+		SessionManagerStateSnapshot,
+		{ owned: ArtifactManager | null; adopted: ArtifactManagerApi | null }
+	>();
 
 	#suppressBreadcrumb = false;
 	/**
@@ -3557,7 +3560,9 @@ export class SessionManager {
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
 		};
-		if (this.#artifactManager) this.#artifactSnapshots.set(snapshot, this.#artifactManager);
+		if (this.#artifactManager || this.#adoptedArtifactManager) {
+			this.#artifactSnapshots.set(snapshot, { owned: this.#artifactManager, adopted: this.#adoptedArtifactManager });
+		}
 		return snapshot;
 	}
 
@@ -3611,9 +3616,10 @@ export class SessionManager {
 		this.#titleSource = snapshot.titleSource;
 		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
 		this.#hasTitleSlot = snapshot.hasTitleSlot;
-		this.#artifactManager = this.#artifactSnapshots.get(snapshot) ?? null;
+		const artifacts = this.#artifactSnapshots.get(snapshot);
+		this.#artifactManager = artifacts?.owned ?? null;
 		this.#artifactManagerLocalRoot = this.#artifactManager?.dir ?? null;
-		this.#adoptedArtifactManager = null;
+		this.#adoptedArtifactManager = artifacts?.adopted ?? null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 	}
