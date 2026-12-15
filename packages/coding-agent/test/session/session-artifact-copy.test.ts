@@ -292,6 +292,27 @@ describe("continuation artifacts", () => {
 		});
 	});
 
+	it.each(["async", "sync"])(
+		"keeps unrelated artifacts when a destination directory is occupied during %s copy",
+		async mode => {
+			using dir = TempDir.createSync("omp-artifact-overlap-");
+			const { manager, id } = await openContested(dir);
+			try {
+				await Bun.write(dir.join("source", "z-plan.md"), "inherited plan");
+				manager.appendMessage({ role: "user", content: "start", timestamp: 1 });
+				const root = continuationRoot(manager, id);
+				fs.mkdirSync(root, { recursive: true });
+				fs.writeFileSync(path.join(root, "local"), "new file");
+				if (mode === "sync") manager.flushSync();
+				else await manager.flush();
+				expect(fs.readFileSync(path.join(root, "local"), "utf8")).toBe("new file");
+				expect(fs.readFileSync(path.join(root, "z-plan.md"), "utf8")).toBe("inherited plan");
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
 	it("publishes a normal append without blocking on a recursive copy and makes spills available at flush", async () => {
 		using dir = TempDir.createSync("omp-artifacts-append-");
 		const { manager, id } = await openContested(dir);

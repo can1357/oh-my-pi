@@ -246,9 +246,14 @@ function publishStagedFileSync(from: string, to: string): void {
 	}
 }
 
-function publishStagedEntry(operation: StagedOperation): void {
+function publishStagedEntry(operation: StagedOperation): boolean {
 	if (operation.kind === "dir") {
-		fs.mkdirSync(operation.to, { recursive: true });
+		try {
+			fs.mkdirSync(operation.to);
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+			return fs.lstatSync(operation.to).isDirectory();
+		}
 	} else if (operation.kind === "symlink") {
 		try {
 			fs.symlinkSync(operation.target, operation.to);
@@ -258,6 +263,7 @@ function publishStagedEntry(operation: StagedOperation): void {
 	} else {
 		publishStagedFileSync(operation.from, operation.to);
 	}
+	return true;
 }
 
 function publishStagedArtifactsSync(stagingDir: string, destinationArtifactsDir: string): void {
@@ -265,8 +271,7 @@ function publishStagedArtifactsSync(stagingDir: string, destinationArtifactsDir:
 		const from = path.join(stagingDir, entry.name);
 		const to = path.join(destinationArtifactsDir, entry.name);
 		if (entry.isDirectory()) {
-			publishStagedEntry({ kind: "dir", to });
-			publishStagedArtifactsSync(from, to);
+			if (publishStagedEntry({ kind: "dir", to })) publishStagedArtifactsSync(from, to);
 		} else if (entry.isSymbolicLink()) {
 			publishStagedEntry({ kind: "symlink", to, target: fs.readlinkSync(from) });
 		} else if (entry.isFile()) {
@@ -347,9 +352,11 @@ async function publishStagedArtifacts(
 		}
 	};
 	await collect(stagingDir, destinationArtifactsDir);
+	let skipped: string | undefined;
 	for (const operation of operations) {
 		if (shouldPublish && !shouldPublish()) return;
-		publishStagedEntry(operation);
+		if (skipped && operation.to.startsWith(skipped)) continue;
+		skipped = publishStagedEntry(operation) ? undefined : operation.to + path.sep;
 	}
 }
 
