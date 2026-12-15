@@ -77,6 +77,13 @@ pub trait Host {
 	fn defers_to_path(&mut self, _name: &BStr, _argv: &[BString]) -> bool {
 		false
 	}
+	/// Whether a command that [`Host::defers_to_path`] sent to `PATH` falls
+	/// back to the host's own command when `PATH` has no such program. `true`
+	/// (the default): `PATH` missing it runs the host's command. `false`:
+	/// missing from `PATH` stays not-found.
+	fn has_path_fallback(&mut self, _name: &BStr, _argv: &[BString]) -> bool {
+		true
+	}
 	/// Whether an in-process command should give an executable of the same
 	/// name on `PATH` precedence when it is the sole command of a background
 	/// job. This lets `$!` name a process OS tools can inspect or signal.

@@ -55,8 +55,8 @@
 //! nothing could reach them afterwards. A job that is just an external runs
 //! on as its own process, as in bash.
 //!
-//! **Tools.** `timeout`, `nohup` and (with `PI_SMART_GIT`/`PI_GIT_GUARD`)
-//! `git` are host callouts: the driver hands them to its
+//! **Tools.** `timeout`, `nohup` and `git` (when `PI_SMART_GIT`/`PI_GIT_GUARD`
+//! are active or on `git worktree` invocations) are host callouts: the driver
 //! [`ToolCalls`](crate::tools::ToolCalls), routes the `Done` of their
 //! subshells there, polls them every turn, and parks no longer than their
 //! next deadline.
@@ -239,17 +239,19 @@ pub struct RunStdio {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOutcome {
 	/// Exit status, bash semantics (127 not found, 128 + n for a signal).
-	pub status:    i32,
+	pub status:            i32,
 	/// The run was stopped by its cancellation token.
-	pub cancelled: bool,
+	pub cancelled:         bool,
 	/// `exit` or `set -e` ended the command (rather than its end): a caller
 	/// running one command as several runs stops here, as bash would have.
-	pub exited:    bool,
+	pub exited:            bool,
 	/// The shell's working directory after the command.
-	pub cwd:       BString,
+	pub cwd:               BString,
 	/// `errexit` was on when the command ended.
-	pub errexit:   bool,
-	pub units:     Vec<UnitInfo>,
+	pub errexit:           bool,
+	pub units:             Vec<UnitInfo>,
+	/// Worktree paths created by `git worktree add` during the command.
+	pub created_worktrees: Vec<String>,
 }
 
 /// Failure of a [`Session`] call.
@@ -1130,6 +1132,7 @@ impl Driver {
 			vproc: VprocSel::Root,
 			..Script::command(command.as_bytes())
 		});
+		self.tools.begin_worktree_run(run);
 		if let Some(sink) = &events {
 			sink.run_submitted(run);
 		}
@@ -1221,9 +1224,10 @@ impl Driver {
 		self.image.publish(&mut self.store);
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
+		let created_worktrees = self.tools.take_created_worktrees(run);
 		// The caller may have stopped waiting (dropped future).
 		if reply
-			.send(RunOutcome { status, cancelled, exited, cwd, errexit, units })
+			.send(RunOutcome { status, cancelled, exited, cwd, errexit, units, created_worktrees })
 			.is_err()
 		{
 			self.discard_units(origin);

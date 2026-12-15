@@ -605,9 +605,11 @@ impl EventSink for RunTrace {
 			return;
 		}
 		let mut inner = self.inner.lock();
-		// The writer is bound to this capture generation. Child vprocs'
-		// genuine engine tags carry run=0 (their run queue is empty), so
-		// comparing tag.run with the root RunId would discard their bytes.
+		// The writer is bound to this capture generation. Foreground child
+		// vprocs inherit the owning foreground `RunId` via `fg_run`, while
+		// background/detached child vprocs carry `run=0` (their run queue
+		// is empty), so comparing `tag.run` with the root `RunId` would
+		// discard their bytes.
 		inner.seq += 1;
 		inner.t_ns = t_ns.saturating_sub(inner.origin.unwrap_or(t_ns));
 		let seq = inner.seq;

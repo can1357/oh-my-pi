@@ -57,6 +57,10 @@ pub struct Vproc {
 	pub parent:          Option<Vpid>,
 	/// Scripts queued on this vproc (root only); the front one runs.
 	pub runs:            VecDeque<Run>,
+	/// Owning foreground top-level [`RunId`] for non-background, non-detached
+	/// child vprocs; `None` on root (which reads `runs.front()`) and on
+	/// background/detached trees.
+	pub fg_run:          Option<RunId>,
 	/// Activation stack.
 	pub frames:          Vec<Frame>,
 	/// Function-local scopes, innermost last.
@@ -284,6 +288,15 @@ impl VprocZsh {
 }
 
 impl Vproc {
+	/// The owning foreground top-level [`RunId`], if this vproc belongs to one.
+	pub(super) fn fg_run(&self) -> Option<RunId> {
+		if self.parent.is_none() {
+			self.runs.front().map(|r| r.id)
+		} else {
+			self.fg_run
+		}
+	}
+
 	/// Count `usage` (a waited-for external's, an ended child's) into
 	/// [`Self::usage`].
 	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage) {

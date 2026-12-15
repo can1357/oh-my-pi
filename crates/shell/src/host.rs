@@ -30,7 +30,7 @@ use crate::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
 		JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage, ResolveCtx, Resolved,
 		Rlimit, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
-		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
+		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict, Via,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -788,6 +788,9 @@ impl crate::bash::Host for PiHost {
 			};
 		}
 		if let Some(tool) = self.tools.lookup(name) {
+			if name == "git" && !self.tools.git.any() && why.via == Via::Type {
+				return Resolved::NotFound;
+			}
 			return Resolved::Tool(tool);
 		}
 		if let Some(native) = self.tools.native_extra(name) {
@@ -812,8 +815,15 @@ impl crate::bash::Host for PiHost {
 		if crate::sys::shebang::is_self_shell(name) {
 			return loopback::needs_program(argv, self.launcher.streams.on_terminal());
 		}
+		if name == "git" && !self.tools.git.any() && !crate::git::is_worktree_add_subcommand(argv) {
+			return true;
+		}
 		crate::extras::defers_to_path(name, argv)
 			|| (!cfg!(windows) && crate::tools::lacks_option(name, argv))
+	}
+
+	fn has_path_fallback(&mut self, name: &BStr, _argv: &[BString]) -> bool {
+		name != "git" || self.tools.git.any()
 	}
 
 	/// [`crate::extras::prefers_background_program`]. `nohup` stays the tool:
