@@ -342,6 +342,11 @@ describe("job lines", () => {
 			["late", "bun run dev", "30%", false, false],
 			["waiting", "waiting", "queued", true, true],
 		]);
+		// The name's tooltip holds what the job runs, whole: under its intent, or past where the name is cut.
+		expect(lines[0]!.label).toBe("cargo check");
+		const long = `cargo nextest run ${"--features gpu ".repeat(6)}--release`;
+		const [cut] = jobLines([job("long", { label: long })], noWidget);
+		expect([cut!.name.length < long.length, cut!.label]).toEqual([true, long]);
 	});
 
 	test("over the cap the jobs the turn waits on win, then the newest; the rest are counted", () => {
