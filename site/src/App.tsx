@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { Nav } from "./components/Nav";
 import { NotFound } from "./routes/docs/NotFound";
@@ -30,14 +30,22 @@ function DocsShellFallback() {
 export function App() {
 	const { hash, pathname } = useLocation();
 	const navigationType = useNavigationType();
+	/* useNavigationType() is "POP" on the initial load too, so only the
+	   first effect run may treat a POP's hash as an anchor to jump to;
+	   later history traversals must leave browser scroll restoration alone. */
+	const isInitialNavigation = useRef(true);
 	const ogArtboard = import.meta.env.DEV && pathname === "/og";
 
 	/* honor #anchor inside routes; otherwise scroll to top on path change */
 	useEffect(() => {
+		const isInitial = isInitialNavigation.current;
+		isInitialNavigation.current = false;
 		if (hash) {
 			const el = document.getElementById(hash.slice(1));
 			if (el) {
-				el.scrollIntoView();
+				if (navigationType !== "POP" || isInitial) {
+					el.scrollIntoView();
+				}
 				return;
 			}
 		}
