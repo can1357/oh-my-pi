@@ -79,7 +79,7 @@
 
 ### Fixed
 
-- `omp join --no-local-fallback` exits on a failed join or permanent disconnect instead of opening a local session.
+- `omp join --no-local-fallback` exits on a failed join or permanent disconnect instead of opening a local session ([#23072](https://github.com/can1357/oh-my-pi/pull/23072) by [@yukimemi](https://github.com/yukimemi)).
 - Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
 - In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
 - Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
