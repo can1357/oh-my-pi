@@ -799,6 +799,9 @@ export class FrameWriter {
 			else this.#pendingClear = true;
 		}
 		const clearing = this.#pendingClear;
+		// A replay starts a new ledger even when it takes the fill path, which returns early.
+		// Rows pushed by a previous shrink do not count against its next append.
+		if (clearing || history?.kind === "replay") this.#dropPushed();
 		let lead = prefix;
 		if (this.#pendingClear) {
 			// Switch buffers and erase before uploading pictures to the destination buffer.
@@ -837,7 +840,6 @@ export class FrameWriter {
 			}
 		}
 		let skipped = 0;
-		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
 			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
 			// original identity of rows whose cut image was replaced, not the replacement's bytes.
