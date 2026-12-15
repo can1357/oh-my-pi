@@ -504,6 +504,33 @@ async function loadWithKnownSize(
 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
 
+const nativeFileSessionStorageReadText = FileSessionStorage.prototype.readText;
+
+async function loadSmallFromOpenedFile(filePath: string): Promise<SessionLoadResult> {
+	const handle = await fs.promises.open(filePath, "r");
+	try {
+		const stat = await handle.stat({ bigint: true });
+		const size = Number(stat.size);
+		if (size >= STREAM_LOAD_THRESHOLD_BYTES) {
+			const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: true });
+			return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
+		}
+		const buffer = Buffer.allocUnsafe(size);
+		let offset = 0;
+		while (offset < size) {
+			const { bytesRead } = await handle.read(buffer, offset, size - offset, null);
+			if (bytesRead === 0) break;
+			offset += bytesRead;
+		}
+		const reader = sessionContentReader(buffer.subarray(0, offset).toString("utf8"));
+		const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+		loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * Windows reports ENOENT when a path component is a regular file, where POSIX
  * yields ENOTDIR. Inspecting the leaf itself and then climbing to the first
@@ -536,7 +563,14 @@ export async function loadSessionFile(
 				? fs.statSync(filePath, { bigint: true })
 				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
-		const loaded = await loadWithKnownSize(filePath, storage, size, options);
+		const boundToDescriptor =
+			stat !== undefined &&
+			customSessionStorage(storage) === undefined &&
+			size < STREAM_LOAD_THRESHOLD_BYTES &&
+			storage.readText === nativeFileSessionStorageReadText;
+		const loaded = boundToDescriptor
+			? await loadSmallFromOpenedFile(filePath)
+			: await loadWithKnownSize(filePath, storage, size, options);
 		if (stat && !loaded.sourceIdentity) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 		return loaded;
 	} catch (caught) {
