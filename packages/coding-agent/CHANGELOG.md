@@ -20,6 +20,7 @@
 - `/btw` notes in Tern have Follow up and Steer with this, and right-click copies the whole conversation
 - Typing `@` completes file paths, with ghost text, in ask form answers, `n` notes and other dialog editors, as in the main composer
 - In kitty and Ghostty, inline images are sent as paths of their files in the blob store instead of their data once the terminal confirms it can read them, so resizes and redraws with images stay fast. Not used over SSH or inside tmux, screen or zellij; `PI_NO_KITTY_FILES=1` turns it off
+- In Tern, the interactive Console can be minimized while its program runs; a bar above the composer shows it again or force-kills it
 
 ### Changed
 

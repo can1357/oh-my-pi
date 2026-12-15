@@ -1333,7 +1333,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * leading a terminal of its own, so its programs own that terminal.
 	 */
 	async #runOnTerminal(
-		ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+		ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom" | "setWidget">,
 		run: {
 			command: string;
 			/** Host directory the process starts in. */
