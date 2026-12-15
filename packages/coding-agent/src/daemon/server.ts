@@ -124,13 +124,14 @@ class DaemonConnection implements UnitConnection {
 	}
 }
 
-/** Whether a thrown lookup error means the uid has no user record (libuv `uv_os_get_passwd` surfaces a missing uid as ENOENT). Code wins when present; the message is the fallback for runtimes that omit it. */
+/** Whether a thrown lookup error means the uid has no user record (libuv `uv_os_get_passwd` surfaces a missing uid as ENOENT). Bun/Node wrap it as `ERR_SYSTEM_ERROR` with `errno` -2 and `info.code` ENOENT, so any ENOENT signal wins; a present non-`ERR_SYSTEM_ERROR` code vetoes first, and the message is the fallback when no code decides. */
 function isMissingUserError(error: unknown): boolean {
-	const code =
-		typeof error === "object" && error !== null && "code" in error
-			? (error as NodeJS.ErrnoException).code
+	const record =
+		typeof error === "object" && error !== null
+			? (error as { code?: unknown; errno?: unknown; info?: { code?: unknown } })
 			: undefined;
-	if (typeof code === "string" && code !== "") return code === "ENOENT";
+	if (record?.code === "ENOENT" || record?.info?.code === "ENOENT" || record?.errno === -2) return true;
+	if (typeof record?.code === "string" && record.code !== "" && record.code !== "ERR_SYSTEM_ERROR") return false;
 	return /ENOENT|no user exists/i.test(errorMessage(error));
 }
 
