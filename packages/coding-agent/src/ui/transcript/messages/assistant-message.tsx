@@ -174,7 +174,7 @@ export interface AssistantMessageModel {
 	readonly thinkingRenderers?: Reactive<readonly AssistantThinkingRenderer[]>;
 	/** Index in the full reply of this segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
-	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
+	/** The session's fleet: `agent://<id>` / `proc://<id>` references in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
 }
 
@@ -866,21 +866,18 @@ function ReplyPart(props: {
 			const part = props.part();
 			return part?.kind === "text" ? part : undefined;
 		};
+		// Settled prose only: a streaming tail may hold half a reference.
+		const prose = computed(() => {
+			const part = text();
+			if (!part) return undefined;
+			const fleet = part.stream ? undefined : props.fleet?.mentions(part.native, part.marks);
+			return fleet ?? { text: part.native, marks: part.marks };
+		});
 		return (
 			<md
 				key={slot}
-				text={() => text()?.native ?? ""}
-				// Settled prose only: a streaming tail would re-scan for names on every delta.
-				marks={() => {
-					const part = text();
-					if (!part) return undefined;
-					const own = part.marks;
-					// A mention inside one of the text's own marks stays that mark's text.
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
-					if (!own?.length) return fleet;
-					if (!fleet?.length) return own;
-					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-				}}
+				text={() => prose()?.text ?? ""}
+				marks={() => prose()?.marks}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}

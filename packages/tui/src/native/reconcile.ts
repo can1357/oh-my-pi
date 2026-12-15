@@ -511,6 +511,12 @@ export class Reconciler {
 		this.#markDirty(rec);
 	}
 
+	/** Whether a described id lost its UI node while a replacement frame is pending. */
+	awaitsRebind(id: string): boolean {
+		const rec = this.#byId.get(id);
+		return this.dirty && !!rec?.node?.disposed && !rec.released;
+	}
+
 	/** Resolve a terminal UI event to the node it names; null for unknown ids. */
 	resolve(event: { readonly id: string }): readonly UiNode[] | null {
 		const rec = this.#byId.get(event.id);

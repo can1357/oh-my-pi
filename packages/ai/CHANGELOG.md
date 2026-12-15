@@ -4,18 +4,24 @@
 
 ### Changed
 
+- Custom (grammar) tools on OpenAI Responses and Codex accept the `*** End Patch` row GPT models like to close with, and the tool receives its input without it; a tool whose grammar spells `End Patch` itself receives the row as written
 - Gemini 3+ on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated (the `streamFunctionCallArguments` stream option, off by default), so large tool calls show progress instead of going silent until the whole call is written. It stays off unless asked for because Gemini fails long streamed calls as malformed far more often.
 ### Added
 
 - Added a `openai-chat-audio` speech transport that reads synthesized audio from Chat Completions responses (first provider: Xiaomi MiMo TTS) ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
+- On GPT-5.4 and later through OpenAI and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
 
 ### Fixed
 
+- Streamed custom tool input no longer shows the trailing `*** End Patch` row in live previews; it is dropped as the final input is
+- An OpenAI Codex tool call whose input keeps repeating the same few lines is cut off after about a thousand lines and retried, instead of streaming until the model's output budget runs out
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.
 - When an Anthropic API key runs out of credit, omp can switch to another key or a configured usage-limit fallback instead of stopping on HTTP 400 ([#22952](https://github.com/can1357/oh-my-pi/issues/22952)).
+- Fewer prompt-cache breaks on Claude when a conversation passes 20 images: earlier large images are downscaled once and stay that size, instead of growing back when older images are dropped.
+- Fewer prompt-cache breaks on models that require a thinking block on every turn (such as DeepSeek through an Anthropic-compatible endpoint): an assistant turn without reasoning keeps its placeholder after the next prompt is sent.
 
 ## [19.6.1] - 2026-12-14
 

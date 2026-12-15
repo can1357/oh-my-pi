@@ -2,9 +2,9 @@
  * `default`: the generic tool card (tools without a presenter of their own).
  *
  * A state-tinted block padded by one cell and one row: the status glyph and
- * the label, then (collapsed) the args summary under a `└─` and the output's
- * first four lines with an expand hint, or (expanded) an `Args` tree and the
- * whole output.
+ * the label, then (collapsed) the args summary under a `└─` (on the label's
+ * row for an `inline` card) and the output's first four lines with an expand
+ * hint, or (expanded) an `Args` tree and the whole output.
  *
  * Reads: `title`, `status`, `tone`, `collapsed`, `term.args`, `term.expanded`;
  * the body's `ansi` (output) or `text` (a note such as "(no output)"), and
@@ -61,20 +61,26 @@ export interface DefaultCard {
 	readonly tint?: string;
 	readonly args?: unknown;
 	readonly expanded: boolean;
+	/** Collapsed, the args summary follows the title on its one, cut row (a call listed inside another tool's frame). */
+	readonly inline?: boolean;
 	/** Body nodes: `ansi` output, `text` notes. */
 	readonly body: readonly UiNode[];
 }
 
-/** Wrapped title rows of the card at the content width. */
+/** The card's title rows at the content width: wrapped, or one cut row carrying the args summary when `inline`. */
 function titleRows(card: DefaultCard, theme: Theme, content: number): string[] {
-	return wrap(`${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`, content);
+	const head = `${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`;
+	const args = card.inline && !card.expanded ? argsRecord(card.args) : undefined;
+	if (!args || visibleArgKeys(args).length === 0) return wrap(head, content);
+	const budget = Math.max(MIN_SUMMARY, content - visibleWidth(head) - 1);
+	return [truncate(`${head} ${theme.fg("dim", argsSummaryCells(args, budget))}`, content)];
 }
 
 /** Wrapped body rows of the card at the content width. */
 function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 	const rows: string[] = [];
 	const args = argsRecord(card.args);
-	if (!card.expanded && args && visibleArgKeys(args).length > 0) {
+	if (!card.expanded && !card.inline && args && visibleArgKeys(args).length > 0) {
 		const branch = theme.symbols.symbol("tree.last");
 		const budget = Math.max(MIN_SUMMARY, content - visibleWidth(branch) - 2);
 		rows.push(` ${theme.fg("dim", branch)} ${theme.fg("dim", argsSummaryCells(args, budget))}`);
