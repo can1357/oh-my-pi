@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Fixed graceful shutdown leaving only the last screen of a long replay held back by slow terminal output or a resize.
 - Fixed newly committed lines disappearing after a long replay when they matched rows a prior resize had pushed into scrollback.
 - Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.

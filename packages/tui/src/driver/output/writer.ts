@@ -823,7 +823,8 @@ export class FrameWriter {
 		let viewport = framed.rows;
 		let viewportWidths: (number | undefined)[] = framed.widths;
 		const cursor = framed.cursor;
-		if (history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
+		// A replay held for stop must stream in one write: no fill timer will run after shutdown.
+		if (this.#started && history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
 			return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
 		}
 		const past: string[] = [];

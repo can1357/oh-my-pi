@@ -236,6 +236,19 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("transcript");
 	});
 
+	it("writes the entire backlogged replay on shutdown, without waiting for a fill timer", async () => {
+		let pending = 0;
+		const { driver, output } = await setup({}, { pending: () => pending, onDrain: () => {} });
+		const labels = Array.from({ length: 900 }, (_, i) => `row${i}:`);
+		const rows = labels.map(label => label.padEnd(19, "."));
+		pending = 1 << 20;
+		expect(
+			driver.present({ history: { id: 1, rows, kind: "replay" }, viewport: ["dock"], cursor: null }),
+		).toBeUndefined();
+		await driver.stop();
+		expect(Array.from(output().matchAll(/row\d+:/g), match => match[0])).toEqual(labels);
+	});
+
 	it("probes the anchor after a resize on ConPTY inside a multiplexer (the mux answers), not outside", async () => {
 		vi.useFakeTimers();
 		try {
