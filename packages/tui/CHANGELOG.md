@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Fixed retiring lines flashing twice while entering scrollback on terminals without synchronized output.
 - Fixed stale terminal text appearing in blank lines or entering scrollback when the inline viewport grows or a repaint shifts rows.
 - Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.

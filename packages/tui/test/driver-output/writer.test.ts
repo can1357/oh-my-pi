@@ -182,6 +182,15 @@ describe("unsynchronized frames", () => {
 		expect(vt.screen().slice(0, 3)).toEqual(["new", "old", "host"]);
 	});
 
+	it("clears an old live row before duplicating it above the scrollback boundary", () => {
+		const vt = new Vt({ rows: 4, sync: false });
+		vt.present({ viewport: ["work", "shared", "old", "dock"], cursor: null });
+		const viewport = ["still working", "new", "old", "dock"];
+		const { screens } = vt.presentObserved({ history: { id: 1, rows: ["shared"] }, viewport, cursor: null });
+		for (const screen of screens) expect(duplicated(screen)).toEqual([]);
+		expect(vt.transcript()).toEqual(["shared", ...viewport]);
+	});
+
 	it("never shows a row twice while content scrolls under fixed chrome", () => {
 		const vt = new Vt({ columns: 24, rows: 8, sync: false });
 		vt.present({ viewport: [...lines("line ", 1, 6), "status", "editor"], cursor: null });

@@ -905,7 +905,7 @@ export class FrameWriter {
 			}
 		}
 		const pen = shift
-			? this.#shifted(stream, past.length, viewport.length, streamWidths)
+			? this.#shifted(stream, past.length, viewport.length, streamWidths, !sync)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
@@ -959,21 +959,38 @@ export class FrameWriter {
 	 * push them out, then surviving rows shift into place and only rows
 	 * that still differ are rewritten. Returns a pen in viewport-top rows.
 	 */
-	#shifted(stream: readonly string[], h: number, n: number, widths: readonly (number | undefined)[]): Pen {
+	#shifted(
+		stream: readonly string[],
+		h: number,
+		n: number,
+		widths: readonly (number | undefined)[],
+		avoidDuplicates: boolean,
+	): Pen {
 		const height = this.#rows;
 		const top = this.#topLo;
 		const existing = height - top;
 		// The terminal can still hold text below the old viewport. A DL can bring those
 		// rows into view; only a line feed at the bottom is known to introduce a blank.
-		const current = this.#shown;
+		const current = avoidDuplicates ? this.#shown.slice() : this.#shown;
 		const pen = new Pen(this.#cursorRow, existing);
 		const scroll = Math.max(0, top + h + n - height);
 		const pushed = Math.max(0, scroll - top);
 		// Rows past the screen bottom are reached with line feeds there, which scroll.
 		for (let row = 0; row < pushed; row++) {
-			if (current[row] === stream[row]) continue;
+			const text = stream[row]!;
+			if (current[row] === text) continue;
+			// Unlike the rows that stay on-screen, these rows are painted before the shift plan.
+			// Clear their stale live copy first and let that plan see the erase.
+			if (avoidDuplicates && text !== "") {
+				for (let other = row + 1; other < current.length; other++) {
+					if (current[other] !== text || stream[other] === text) continue;
+					pen.goto(other);
+					pen.out += drawRow("", this.#columns);
+					current[other] = "";
+				}
+			}
 			pen.goto(row);
-			pen.out += drawRow(stream[row]!, this.#columns, 0, widths[row]);
+			pen.out += drawRow(text, this.#columns, 0, widths[row]);
 		}
 		// Line feeds on the bottom row push the rest out (pen rows are content rows: the bottom is existing - 1 + scroll).
 		if (scroll > 0) pen.goto(existing - 1 + scroll);
@@ -990,7 +1007,7 @@ export class FrameWriter {
 		// Region row r is content row r + pushed.
 		const plan = planShift(before, after, {
 			topIsScreenTop: regionTop === 0,
-			avoidDuplicates: !this.#options.synchronizedOutput(),
+			avoidDuplicates,
 		});
 		for (const step of plan) {
 			pen.goto(step.row + pushed);
