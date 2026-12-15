@@ -3533,6 +3533,16 @@ function turnResultDirectory(session: AgentSession, dir: string | undefined): Re
 	return bound?.dir === dir ? bound : bindResultDirectory(dir, session.sessionManager.getArtifactManager?.());
 }
 
+type ParentSessionDirRead = { ok: true; dir: string | null } | { ok: false; error: unknown };
+
+function readParentSessionDir(parent: ArtifactManagerApi): ParentSessionDirRead {
+	try {
+		return { ok: true, dir: parent.sessionDir };
+	} catch (error) {
+		return { ok: false, error };
+	}
+}
+
 /** Once the markdown changes, agent://<id>/<field> must never serve a superseded sidecar. */
 async function updateResultSidecar(
 	id: string,
@@ -3706,18 +3716,36 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		// A continuation may start during either write. Publish the pair again in
 		// that case, and report only the path in the root that stayed current.
 		for (;;) {
-			const dir = parent ? parent.sessionDir : args.resultDirectory.dir;
+			let dir: string | null;
+			if (parent) {
+				const current = readParentSessionDir(parent);
+				if (!current.ok) {
+					logger.warn("Failed to read parent session directory for subagent output artifact", {
+						agentId: id,
+						error: current.error instanceof Error ? current.error.message : String(current.error),
+					});
+					break;
+				}
+				dir = current.dir;
+			} else {
+				dir = args.resultDirectory.dir;
+			}
 			if (!dir) break;
 			const candidatePath = path.join(dir, `${id}.md`);
 			try {
 				// A late copy of the old sidecar must not undo its removal.
 				if (parent?.waitForReady) {
 					await parent.waitForReady();
-					if (dir !== parent.sessionDir) continue;
+					const current = readParentSessionDir(parent);
+					if (!current.ok) throw current.error;
+					if (dir !== current.dir) continue;
 				}
 				await writeArtifact(candidatePath, rawOutput);
 			} catch (error) {
-				if (parent && dir !== parent.sessionDir) continue;
+				if (parent) {
+					const current = readParentSessionDir(parent);
+					if (current.ok && dir !== current.dir) continue;
+				}
 				logger.warn("Failed to persist subagent output artifact", {
 					agentId: id,
 					path: candidatePath,
@@ -3727,7 +3755,17 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			}
 			// Finish the pair wherever the markdown landed, even if we must republish it in a new root.
 			await updateResultSidecar(id, path.join(dir, `${id}.json`), finalized.structuredOutput);
-			if (parent && dir !== parent.sessionDir) continue;
+			if (parent) {
+				const current = readParentSessionDir(parent);
+				if (!current.ok) {
+					logger.warn("Failed to read parent session directory for subagent output artifact", {
+						agentId: id,
+						error: current.error instanceof Error ? current.error.message : String(current.error),
+					});
+					break;
+				}
+				if (dir !== current.dir) continue;
+			}
 			outputPath = candidatePath;
 			outputMeta = {
 				lineCount: rawOutput.split("\n").length,

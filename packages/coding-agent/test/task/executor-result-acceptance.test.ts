@@ -301,6 +301,41 @@ describe("runSubprocess result acceptance", () => {
 		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
 	});
 
+	it("keeps a completed result when the remote parent sessionDir getter throws during finalization", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		let closed = false;
+		Object.defineProperty(parent, "sessionDir", {
+			get() {
+				if (closed) throw new Error("remote parent closed");
+				return artifactsDir;
+			},
+		});
+		const harness = createHarness();
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+		const data = { report: "accepted verdict" };
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitTerminalYield(data);
+			closed = true;
+			return true;
+		});
+		const setHistory = vi.spyOn(AgentRegistry.global(), "setHistory");
+
+		const result = await runSubprocess(
+			executorOptions({ id: AGENT_ID, artifactsDir, parentArtifactManager: parent, outputSchema: REPORT_SCHEMA }),
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(result.structuredOutput).toMatchObject({ status: "valid", data });
+		expect(result.output).toContain("accepted verdict");
+		expect(result.outputPath).toBeUndefined();
+		expect(setHistory).toHaveBeenCalledWith(AGENT_ID, { outputPath: undefined });
+		expectTerminalized();
+		expect(AgentRegistry.global().staleAcceptedRuns()).toEqual([]);
+	});
+
 	it("finishes the old result pair when a parent continuation starts during the markdown write", async () => {
 		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
 		const next = path.join(artifactsDir, "next");
