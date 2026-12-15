@@ -162,7 +162,10 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
 	return turndown.turndown(root);
 }
 
-/** Ghostty wraps color runs within a line in `<div style="display: inline; ...">`. */
+/**
+ * Whether a node starts its own line in preformatted text. An explicit `display: inline`
+ * keeps it on the current line, as with Ghostty's color runs.
+ */
 function startsLine(node: TurndownNode): boolean {
 	return LINE_ELEMENTS[node.nodeName] === true && !INLINE_DISPLAY_STYLE.test(node.getAttribute("style") ?? "");
 }
