@@ -69,6 +69,7 @@ function createRuntime() {
 		setTitleSystemPrompt: () => {},
 		refreshSkillsAndCommands: async () => {},
 		refreshProjectScope: async () => {},
+		reloadMCPServers: async () => undefined,
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,
 		isSlowModeEnabled: () => false,

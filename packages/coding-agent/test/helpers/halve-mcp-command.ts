@@ -199,7 +199,8 @@ export function acpRuntime(options: {
 	const outputs: string[] = [];
 	const waiters: Array<{ predicate: (line: string) => boolean; resolve: (line: string) => void }> = [];
 	const runtime = {
-		session: { modelRegistry: { authStorage: options.authStorage ?? {} } },
+		// ACP sessions own no config-discovered MCP manager: config edits reload nothing.
+		session: { modelRegistry: { authStorage: options.authStorage ?? {} }, reloadMCPServers: async () => undefined },
 		sessionManager: {},
 		settings: Settings.isolated(),
 		cwd: options.cwd,

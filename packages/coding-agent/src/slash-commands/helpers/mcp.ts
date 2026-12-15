@@ -10,7 +10,7 @@ import {
 	setMcpServerEnabled,
 } from "../../mcp/config-writer";
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
-import { MCPManager } from "../../mcp/manager";
+import { type MCPLoadResult, MCPManager } from "../../mcp/manager";
 import {
 	findMcpServerForAuth,
 	MCPOAuthCancelledError,
@@ -209,10 +209,36 @@ async function handleAddCommand(rest: string, runtime: SlashCommandRuntime): Pro
 	if (!parsed.name || !config) return usage(MCP_ADD_USAGE, runtime);
 	try {
 		await addMCPServer(getMCPConfigPath(parsed.scope, runtime.cwd), parsed.name, config);
-		await runtime.output(`Added MCP server "${parsed.name}" (${parsed.scope}).`);
 	} catch (err) {
 		return usage(`Failed to add server: ${errorMessage(err)}`, runtime);
 	}
+	await outputWithReload(runtime, `Added MCP server "${parsed.name}" (${parsed.scope}).`);
+}
+
+/**
+ * Reconnect the servers of the session's own MCP manager and rebind its MCP tools, so config edits
+ * take effect without a restart (the TUI's `/mcp` does the same via `reloadServers`). Returns the
+ * outcome, or `undefined` when the session owns no manager: ACP sessions load no config-file
+ * servers (their manager holds client-declared ones) and subagents borrow their parent's.
+ */
+async function reloadSessionServers(runtime: SlashCommandRuntime): Promise<string | undefined> {
+	let result: MCPLoadResult | undefined;
+	try {
+		result = await runtime.session.reloadMCPServers();
+	} catch (err) {
+		return `MCP reload failed: ${errorMessage(err)}`;
+	}
+	if (!result) return undefined;
+	await runtime.refreshCommands();
+	const lines = [`Reloaded MCP servers: ${result.connectedServers.length} connected.`];
+	for (const [name, error] of result.errors) lines.push(`  ${name}: ${error}`);
+	return lines.join("\n");
+}
+
+/** Report a config edit, followed by the outcome of applying it to the live session. */
+async function outputWithReload(runtime: SlashCommandRuntime, message: string): Promise<void> {
+	const reloaded = await reloadSessionServers(runtime);
+	await runtime.output(reloaded ? `${message}\n${reloaded}` : message);
 }
 
 /** Where a configured server lives, without leaking credentials carried in a URL's query or userinfo. */
@@ -276,7 +302,8 @@ async function handleEnableDisableCommand(
 			name,
 			enabled,
 		});
-		await runtime.output(
+		await outputWithReload(
+			runtime,
 			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
 		);
 	} catch (err) {
@@ -290,10 +317,10 @@ async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): 
 	if (!parsed.name) return usage("Usage: /mcp remove <name> [--scope project|user]", runtime);
 	try {
 		await removeMCPServer(getMCPConfigPath(parsed.scope, runtime.cwd), parsed.name);
-		await runtime.output(`Removed server "${parsed.name}" from ${parsed.scope} config.`);
 	} catch (err) {
 		return usage(`Failed to remove MCP server: ${errorMessage(err)}`, runtime);
 	}
+	await outputWithReload(runtime, `Removed server "${parsed.name}" from ${parsed.scope} config.`);
 }
 
 const RECONNECT_SUFFIX = {
@@ -423,10 +450,16 @@ async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRunt
 			return handleReauthCommand(rest, runtime);
 		case "add":
 			return handleAddCommand(rest, runtime);
-		case "reload":
-			await runtime.refreshCommands();
-			await runtime.output("MCP runtime reload requested.");
+		case "reload": {
+			const reloaded = await reloadSessionServers(runtime);
+			if (!reloaded) {
+				await runtime.refreshCommands();
+				await runtime.output("This session has no config-file MCP servers to reload; refreshed commands.");
+				return;
+			}
+			await runtime.output(reloaded);
 			return;
+		}
 		case "list":
 			return handleListCommand(runtime);
 		case "enable":
