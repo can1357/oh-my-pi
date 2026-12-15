@@ -127,6 +127,7 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * callers derive the exact snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
+	onOpen?: (identity: { ino: bigint; dev: bigint }) => void;
 }
 
 /** Controls how a missing session file is handled. */
@@ -369,7 +370,9 @@ export async function visitEntriesFromFileStream(
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
 		handle = await fs.promises.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const stat = await handle.stat({ bigint: true });
+		options.onOpen?.({ ino: stat.ino, dev: stat.dev });
+		let unread = Math.min(maxBytes, Number(stat.size));
 		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
 		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
@@ -449,6 +452,7 @@ export async function loadEntriesFromFileStream(
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
+	let sourceIdentity: SessionLoadResult["sourceIdentity"];
 	const titleSlot = await visitEntriesFromFileStream(
 		filePath,
 		entry => {
@@ -459,6 +463,9 @@ export async function loadEntriesFromFileStream(
 				malformedRecords++;
 			},
 			throwIfMissing: options?.throwIfMissing,
+			onOpen: identity => {
+				sourceIdentity = identity;
+			},
 			onBytesConsumed: bytes => {
 				bytesConsumed += bytes;
 			},
@@ -469,6 +476,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
+		sourceIdentity,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -529,7 +537,7 @@ export async function loadSessionFile(
 				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		const loaded = await loadWithKnownSize(filePath, storage, size, options);
-		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		if (stat && !loaded.sourceIdentity) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
 		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running

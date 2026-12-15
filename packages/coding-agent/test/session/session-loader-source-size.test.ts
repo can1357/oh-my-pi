@@ -1,4 +1,6 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
@@ -15,6 +17,30 @@ it("loads a virtual journal through a file storage subclass without requiring a 
 	const loaded = await loadSessionFile("/virtual/session.jsonl", new VirtualStorage());
 	expect(loaded.entries[0]?.id).toBe("virtual");
 	expect(loaded.sourceIdentity).toBeUndefined();
+});
+
+it("binds a streaming load to the file actually opened", async () => {
+	using dir = TempDir.createSync("omp-stream-inode-");
+	const file = dir.join("stream.jsonl");
+	const next = dir.join("new.jsonl");
+	fs.writeFileSync(file, "");
+	fs.truncateSync(file, 8 * 1024 * 1024);
+	fs.writeFileSync(
+		next,
+		JSON.stringify({ type: "session", id: "replacement", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
+	);
+	const open = fs.promises.open.bind(fs.promises);
+	const swap = spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
+		fs.renameSync(next, file);
+		return open(...args);
+	});
+	try {
+		const loaded = await loadSessionFile(file);
+		expect(loaded.entries[0]?.id).toBe("replacement");
+		expect(loaded.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
+	} finally {
+		swap.mockRestore();
+	}
 });
 
 /** Storage whose stat lags its content, simulating an interleaving appender. */
