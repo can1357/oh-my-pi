@@ -223,20 +223,6 @@ export async function materializeImageChipLinks(
 	);
 }
 
-/** A detached tool may start one job, several jobs, or report IDs per child. */
-function hasRunningJob(details: unknown, running: ReadonlySet<string>): boolean {
-	if (!running.size || !isRecord(details)) return false;
-	const job = details.async;
-	if (isRecord(job)) {
-		if (typeof job.jobId === "string" && running.has(job.jobId)) return true;
-		if (Array.isArray(job.jobIds) && job.jobIds.some(id => typeof id === "string" && running.has(id))) return true;
-	}
-	return (
-		Array.isArray(details.progress) &&
-		details.progress.some(row => isRecord(row) && typeof row.jobId === "string" && running.has(row.jobId))
-	);
-}
-
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
 interface ViewKey {
 	readonly sessionId: string;
@@ -350,6 +336,20 @@ export function imageLinksForMessage(
 		}
 		return materializeImageReferenceLinksSync([image], putBlobSync)?.[0];
 	});
+}
+
+/** A detached tool may start one job, several jobs, or report IDs per child. */
+function hasRunningJob(details: unknown, running: ReadonlySet<string>): boolean {
+	if (!running.size || !isRecord(details)) return false;
+	const job = details.async;
+	if (isRecord(job)) {
+		if (typeof job.jobId === "string" && running.has(job.jobId)) return true;
+		if (Array.isArray(job.jobIds) && job.jobIds.some(id => typeof id === "string" && running.has(id))) return true;
+	}
+	return (
+		Array.isArray(details.progress) &&
+		details.progress.some(row => isRecord(row) && typeof row.jobId === "string" && running.has(row.jobId))
+	);
 }
 
 export class UiHelpers {
