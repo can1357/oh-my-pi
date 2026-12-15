@@ -5665,6 +5665,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				const confirmed = await this.showHookConfirm(
 					"Exit plan mode?",
 					"This exits plan mode without approving a plan.",
+					undefined,
+					{ kind: "user" },
 				);
 				if (!confirmed) return false;
 			}
@@ -6136,6 +6138,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const confirmed = await this.showHookConfirm(
 			"Drop goal?",
 			"This removes the goal record. Accumulated usage stays in the session log.",
+			undefined,
+			{ kind: "user" },
 		);
 		if (!confirmed) return;
 		await this.session.goalRuntime.dropGoal();
@@ -8068,8 +8072,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		await runProviderSetupWizard(this);
 	}
 
-	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean> {
-		return this.#extensionUiController.showHookConfirm(title, message, dialogOptions);
+	showHookConfirm(
+		title: string,
+		message: string,
+		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<boolean> {
+		return this.#extensionUiController.showHookConfirm(title, message, dialogOptions, extra);
 	}
 
 	handleCtrlC(): void {

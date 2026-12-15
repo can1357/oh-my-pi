@@ -24,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
+import { floats } from "@oh-my-pi/pi-tui/native/reconcile";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -167,8 +168,21 @@ export class AppFrame {
 	readonly pendingShellRuns = new ViewList();
 	/** The welcome card's block, while shown. */
 	welcomeBlock: TranscriptBlock | undefined;
-	/** A dialog shown in the composer's place (extension prompts, approvals); the composer while undefined. */
+	/**
+	 * A dialog shown in the composer's place (extension prompts, selectors); the composer while undefined.
+	 * The terminal swaps the composer out for it; Tern keeps the composer and draws the dialog over it
+	 * (see {@link dialogInPlace}).
+	 */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
+	/**
+	 * In Tern, whether the dialog in {@link editorArea} is drawn in the dock (`omp.dock.dialog`, the card
+	 * rising out of the composer, which folds under it while it holds the keys) rather than as a sheet
+	 * hoisted over the pane (a picker, an overlay), which leaves the composer as it is.
+	 */
+	readonly dialogInPlace: Accessor<boolean> = computed(() => {
+		const dialog = this.editorArea();
+		return dialog !== undefined && this.shell.native() && !floats(dialog);
+	});
 	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
 	#barLine: Signal<StatusLineView> | undefined;
 	/** The session's part of the bar; undefined while the bar is a startup prediction. */
@@ -213,6 +227,8 @@ export class AppFrame {
 				const state = this.dictation();
 				return state === "recording" || state === "transcribing";
 			},
+			// Folded under a dialog drawn over it until a click on the folded row gives it the keys back.
+			held: () => this.dialogInPlace() && this.shell.focused() !== this.composer.field,
 			...(options.autocompleteMaxVisible !== undefined
 				? { autocompleteMaxVisible: options.autocompleteMaxVisible }
 				: {}),
@@ -638,10 +654,11 @@ export class AppFrame {
 		dock.slot("widgetsAbove").set(() => <HookWidgets model={hud.widgets} placement="aboveEditor" />);
 		dock.slot("widgetsBelow").set(() => <HookWidgets model={hud.widgets} placement="belowEditor" />);
 		dock.slot("composer").set(() => (
-			<col key="composer">
+			<col key="composer" transition="layout">
 				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
 				{dock.slot("approval").view}
-				{() => this.editorArea() ?? this.composer.node}
+				{() => this.#dialogView()}
+				{() => (this.shell.native() ? this.composer.node : (this.editorArea() ?? this.composer.node))}
 				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
 				{() => (this.shell.native() ? undefined : this.#statusPanel())}
 			</col>
@@ -649,6 +666,22 @@ export class AppFrame {
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
 		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
+	}
+
+	/**
+	 * Tern's dialog over the composer, which stays: a sheet as it is (hoisted over the pane), anything else
+	 * in `omp.dock.dialog`, keyed for the composer column's layout transition so it fades in and out over its
+	 * place. The terminal draws the dialog in the composer's place instead.
+	 */
+	#dialogView(): JSXNode {
+		const dialog = this.editorArea();
+		if (!dialog || !this.shell.native()) return undefined;
+		if (floats(dialog)) return dialog;
+		return (
+			<col key="dialog" role="omp.dock.dialog" motionKey="dialog">
+				{dialog}
+			</col>
+		);
 	}
 }
 

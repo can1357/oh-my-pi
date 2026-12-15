@@ -355,6 +355,8 @@ export interface ComposerOptions {
 	readonly disableSubmit?: boolean;
 	/** Recording or transcription still owns the draft. Its own submit trigger may send; the user may not. */
 	readonly dictating?: Accessor<boolean>;
+	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
+	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -3435,14 +3437,16 @@ export class Composer {
 		);
 
 		const view = (
+			// Keyed: a dialog or an approval drawn before it in the dock leaves its wire id (Tern's element) as it is.
 			<col
+				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
 					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
-				folded={() => (this.#faint() ? true : undefined)}
+				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
 					if (act === "submit") {

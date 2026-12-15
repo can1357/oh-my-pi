@@ -1511,12 +1511,16 @@ export class ExtensionUiController {
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
 
-	/** Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. */
+	/**
+	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. Tern draws it as
+	 * a card over the composer (`inline`) unless the caller says otherwise; `extra.confirm` asks a yes/no
+	 * question there with the options as buttons.
+	 */
 	showHookSelector(
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; confirm?: boolean },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
@@ -1531,6 +1535,8 @@ export class ExtensionUiController {
 				() =>
 					HookSelector({
 						...dialogOptions,
+						inline: dialogOptions?.inline ?? this.ctx.shell.native(),
+						confirm: extra?.confirm,
 						initialIndex: dialogOptions?.initialIndex,
 						title,
 						options,
@@ -1567,6 +1573,7 @@ export class ExtensionUiController {
 						onCancel: () => settle(undefined),
 						maxVisible,
 						helpText: dialogOptions?.helpText,
+						anchor: this.ctx.shell.native() ? "composer" : undefined,
 						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
@@ -1580,14 +1587,16 @@ export class ExtensionUiController {
 		this.ctx.hookSelector = undefined;
 	}
 
-	/** Show a Yes/No confirmation dialog for hooks. */
+	/** Show a Yes/No confirmation dialog for hooks; it reports a `permission` unless `extra.kind` says otherwise. */
 	async showHookConfirm(
 		title: string,
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<boolean> {
 		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: "permission",
+			kind: extra?.kind ?? "permission",
+			confirm: true,
 		});
 		return result === "Yes";
 	}

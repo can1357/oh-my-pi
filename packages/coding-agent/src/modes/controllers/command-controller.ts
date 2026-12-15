@@ -1624,6 +1624,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) return;
 		}
@@ -1646,6 +1648,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Confirm destination shell compatibility",
 				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) {
 				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
@@ -1867,6 +1871,8 @@ export class CommandController {
 				const confirmed = await this.ctx.showHookConfirm(
 					"Create directory?",
 					`"${path.basename(resolvedPath)}" does not exist. Create it?`,
+					undefined,
+					{ kind: "user" },
 				);
 				if (!confirmed) return false;
 				try {
