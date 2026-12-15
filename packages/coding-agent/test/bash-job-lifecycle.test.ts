@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager, holdsOwnerRun } from "../src/async";
+import { buildJobResult } from "../src/async/job-control";
 import { computeOwnerWake } from "../src/session/owner-wake";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
@@ -112,6 +113,19 @@ it("publishes the still-live child of a handed-off unit to its current owner", a
 	expect(manager.cancel(inner.id, { ownerId: "worker" })).toBe(false);
 	expect(manager.cancel(inner.id, { ownerId: "parent" })).toBe(true);
 	await inner.promise;
+});
+
+it("lists an auto-backgrounded finite-timeout command with its deadline, not as unbounded", async () => {
+	const tool = new BashTool(session());
+	// A 1.2s timeout leaves a 0.2s foreground window before the call backgrounds the run.
+	const result = await tool.execute("timed", { command: "sleep 30", timeout: 1.2 });
+	const jobId = result.details?.async?.jobId;
+	const job = jobId && manager.getJob(jobId);
+	if (!job) throw new Error("expected a backgrounded job");
+	const snapshot = buildJobResult(session(), manager, "wait", [job], []).content[0];
+	const row = (snapshot?.type === "text" ? snapshot.text : "").split("\n").find(line => line.includes(job.id));
+	expect(row).toMatch(/; deadline in \S+;/);
+	expect(row).not.toContain("no deadline");
 });
 
 it("keeps the absolute finite deadline after the root spent part of it in the foreground", async () => {
