@@ -215,6 +215,7 @@ export function createInputContext<C extends object = object, S extends object =
 		addMessageToChat: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
 		resetDisplayAfterAppearanceRefresh: vi.fn(),
 		clearEditor: vi.fn(),
