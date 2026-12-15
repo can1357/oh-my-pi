@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "../src/build";
 import { getBundledModelReferenceIndex } from "../src/identity/bundled";
-import { inheritReferenceThinking, resolveModelReference } from "../src/identity/reference";
+import { buildModelReferenceIndex, inheritReferenceThinking, resolveModelReference } from "../src/identity/reference";
 import { spec } from "./helpers/ucatalog2";
 
 const index = getBundledModelReferenceIndex();
@@ -15,6 +15,27 @@ describe("Bundled model references", () => {
 
 	test("Portkey @modal ids do not fuzzy-match bundled catalog entries", () => {
 		expect(resolveModelReference("@modal/GLM-5-2-FP8", index)).toBeUndefined();
+	});
+
+	test("a normalized wire id wins over its suffix alias, which wins over the stripped base", () => {
+		const base = buildModel(spec("openai-completions", "base", "gpt-5.5"));
+		const scoped = buildModel(spec("openai-completions", "scoped", "vendor/gpt-5.5-search"));
+		const exact = buildModel(spec("openai-completions", "exact", "gpt-5.5-search"));
+		const references = buildModelReferenceIndex([base, scoped, exact]);
+		expect(resolveModelReference(" GPT-5.5-SEARCH ", references)?.provider).toBe("exact");
+		references.exact.delete(exact.id);
+		expect(resolveModelReference(exact.id, references)?.provider).toBe("scoped");
+		expect(resolveModelReference(`[proxy] ${exact.id}`, references)?.provider).toBe("scoped");
+		expect(resolveModelReference("gpt:5.5:search", references)?.provider).toBe("scoped");
+	});
+
+	test("blank and opaque gateway ids cannot borrow metadata even from an exact entry", () => {
+		const references = buildModelReferenceIndex([
+			buildModel(spec("openai-completions", "gateway", " ")),
+			buildModel(spec("openai-completions", "gateway", "@vendor/gpt-5.5")),
+		]);
+		expect(resolveModelReference("  ", references)).toBeUndefined();
+		expect(resolveModelReference("@vendor/gpt-5.5", references)).toBeUndefined();
 	});
 
 	test.each(["fp8", "search", "thinking", "free"])("strips the compiled -%s marker for proxy recovery", marker => {

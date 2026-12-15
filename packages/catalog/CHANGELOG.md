@@ -12,6 +12,10 @@
 - Added the `drop-unparsed-tool-calls` compatibility flag, on for Gemini, so replays leave out tool calls whose arguments never parsed.
 - Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go: OpenCode Go was verified live to pass `additional_tools` input items through, and OpenAI is enabled per its documented API
 
+### Changed
+
+- Sped up catalog lookups for proxy model IDs that match entries or their aliases ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism))
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
