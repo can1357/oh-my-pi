@@ -202,6 +202,19 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
 	});
 
+	it("stamps the configured user on every span, as a Judgment end user only with judgmentAttributes", async () => {
+		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const names = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
+		for (const span of [chat!, ...names]) {
+			expect(span.attributes["user.id"]).toBe("u-1");
+			expect(span.attributes[JudgmentAttr.CustomerUserId]).toBeUndefined();
+		}
+
+		exporter.reset();
+		await run([{ content: ["ok"] }], { telemetry: { userId: "u-1", judgmentAttributes: true } });
+		expect(spansByName("invoke_agent")[0]!.attributes[JudgmentAttr.CustomerUserId]).toBe("u-1");
+	});
+
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {
 		const google = await run([{ content: ["ok"] }], {}, { model: { id: "gemini-mock", provider: "google" } });
 		expect(google.chat?.attributes[GenAIAttr.ProviderName]).toBe("gcp.gemini");
