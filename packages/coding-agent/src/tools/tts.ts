@@ -5,7 +5,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { DEFAULT_XAI_VOICE_ID, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { DEFAULT_XAI_VOICE_ID, isSpeechApi, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -50,7 +50,7 @@ interface TtsToolDetails {
 	bytes: number;
 	voiceId: string;
 	codec: TtsCodec;
-	backend: "local-inference" | "xai-tts" | "openai-speech";
+	backend: "local-inference" | "xai-tts" | "openai-speech" | "openai-chat-audio";
 }
 
 /** Resolve speech candidates while preserving every explicitly configured slot. */
@@ -182,7 +182,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					bytes: result.audio.length,
 					voiceId,
 					codec: modelCodec,
-					backend: xai ? "xai-tts" : "openai-speech",
+					backend: isSpeechApi(model.api) ? model.api : "openai-speech",
 				},
 			);
 		};
@@ -199,7 +199,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			}
 			try {
 				if (model.api === "local-inference") return await synthesizeLocal(model);
-				if (model.api !== "xai-tts" && model.api !== "openai-speech") {
+				if (model.api !== "xai-tts" && model.api !== "openai-speech" && model.api !== "openai-chat-audio") {
 					throw new Error(`Unsupported speech model API: ${model.api}`);
 				}
 				const modelCodec = resolveCloudCodec(model, codec);

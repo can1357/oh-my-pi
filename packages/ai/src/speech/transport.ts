@@ -14,12 +14,18 @@ export class SpeechApiError extends AIError.ProviderHttpError {
 	override readonly name = "SpeechApiError";
 }
 
+/** What a JSON speech reply carried: the audio bytes plus the usage it reported. */
+export interface SpeechJsonAudio {
+	audio: Uint8Array;
+	usage?: Usage;
+}
+
 /**
  * Error for a 2xx response that carries JSON instead of audio: some gateways
  * report failures that way. The status is the 4xx/5xx `status`/`code` the body
  * reports (in `error` or at the top level), else {@link UNREPORTED_ERROR_BODY_STATUS}.
  */
-function jsonBodyError(label: string, text: string, headers: Headers): SpeechApiError {
+export function jsonBodyError(label: string, text: string, headers: Headers): SpeechApiError {
 	let body: Record<string, unknown> = {};
 	try {
 		const parsed: unknown = JSON.parse(text);
@@ -44,12 +50,14 @@ export async function postSpeechRequest(
 	payload: Record<string, unknown>,
 	format: SpeechFormat,
 	options: SpeechOptions,
+	/** 2xx body decoder for wires that answer JSON instead of raw audio. */
+	parseJsonBody?: (text: string, headers: Headers) => SpeechJsonAudio,
 ): Promise<SpeechResult> {
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	const fetchImpl = options.fetch ?? fetch;
 	const label = `${model.provider}/${model.id}`;
-	const audio = await withAuth(
+	const decoded = await withAuth(
 		options.apiKey,
 		async key => {
 			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
@@ -74,16 +82,16 @@ export async function postSpeechRequest(
 					},
 				);
 			}
+			if (parseJsonBody) return parseJsonBody(await response.text(), response.headers);
 			if (response.headers.get("content-type")?.includes("json")) {
 				throw jsonBodyError(label, await response.text(), response.headers);
 			}
-			return new Uint8Array(await response.arrayBuffer());
+			return { audio: new Uint8Array(await response.arrayBuffer()) };
 		},
 		{ signal },
 	);
-	// Speech endpoints return only audio bytes. OpenRouter exposes a generation id,
-	// but neither it nor the OpenAI/xAI wires report token or billable-unit usage.
-	const usage: Usage = {
+	// Raw-audio wires report no usage; JSON wires hand theirs to `parseJsonBody`.
+	const usage: Usage = decoded.usage ?? {
 		input: 0,
 		output: 0,
 		cacheRead: 0,
@@ -92,5 +100,5 @@ export async function postSpeechRequest(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);
-	return { audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage };
+	return { audio: decoded.audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage };
 }
