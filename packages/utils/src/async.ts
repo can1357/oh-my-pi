@@ -1,4 +1,4 @@
-import { scheduler } from "node:timers/promises";
+import { scheduler, setTimeout as waitTimeout } from "node:timers/promises";
 
 /**
  * Largest delay `setTimeout` (and `timers/promises` `scheduler.wait`)
@@ -17,14 +17,25 @@ export const MAX_TIMER_DELAY_MS = 2_147_483_647;
  *
  * Uses a monotonic deadline so a timer that wakes prematurely is re-armed for
  * the unelapsed duration instead of shortening the requested sleep.
+ *
+ * `options.unref` lets the wait not hold the process open. `scheduler.wait`
+ * exposes no `ref` option, so that path uses `timers/promises` `setTimeout`
+ * with `ref: false`, which it does support.
  */
-export async function sleepLong(delayMs: number, signal?: AbortSignal): Promise<void> {
+export async function sleepLong(
+	delayMs: number,
+	signal?: AbortSignal,
+	options?: { unref?: boolean },
+): Promise<void> {
 	signal?.throwIfAborted();
+	const unref = options?.unref === true;
 	const deadline = performance.now() + delayMs;
 	while (true) {
 		const remaining = deadline - performance.now();
 		if (!(remaining > 0)) return;
-		await scheduler.wait(Math.min(remaining, MAX_TIMER_DELAY_MS), { signal });
+		const chunk = Math.min(remaining, MAX_TIMER_DELAY_MS);
+		if (unref) await waitTimeout(chunk, undefined, { signal, ref: false });
+		else await scheduler.wait(chunk, { signal });
 		signal?.throwIfAborted();
 	}
 }
