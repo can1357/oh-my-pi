@@ -1484,9 +1484,22 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
  * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
  * (`reason: "revive"`, result discarded).
  */
-export interface BeforeAgentStartEvent {
+export type BeforeAgentStartEvent = BeforeAgentStartBase & BeforeAgentStartKind;
+
+/** Why `before_agent_start` fired; `origin` exists only for `reason: "prompt"`. */
+export type BeforeAgentStartKind =
+	| {
+			reason: "prompt";
+			/**
+			 * `"direct"`: an explicit `prompt()` call (including explicit synthetic prompts) or a user-authored wake.
+			 * `"queued"`: a steering or follow-up batch, whether it was submitted while idle or dequeued mid-run.
+			 */
+			origin: "direct" | "queued";
+	  }
+	| { reason: "revive" };
+
+interface BeforeAgentStartBase {
 	type: "before_agent_start";
-	reason: "prompt" | "revive";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
