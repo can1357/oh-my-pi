@@ -1862,6 +1862,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Holds the turn's sleep prevention while it has work to do: a prompt in flight, not parked, and not
+	 * {@link #onlyWaitingForUser}. Re-run whenever one of those changes.
+	 */
+	#syncPowerAssertion(): void {
+		if (this.#promptInFlightCount > 0 && !this.agent.isPaused && !this.#onlyWaitingForUser) {
+			this.#acquirePowerAssertion();
+		} else {
+			this.#releasePowerAssertion();
+		}
+	}
+
+	/**
+	 * Whether the turn is only waiting for the user's answer: a {@link waitForUser} dialog is open, no response
+	 * streams, and every running tool call can be one a dialog blocks (`ask`, a tool approval). A call running beside
+	 * the dialog (a build) is work, so it keeps the hold.
+	 */
+	get #onlyWaitingForUser(): boolean {
+		const { streamMessage, pendingToolCalls } = this.agent.state;
+		return this.#userWaitCount > 0 && streamMessage === null && pendingToolCalls.size <= this.#userWaitCount;
+	}
+
 	/** Suspend turn-scoped sleep prevention only once the agent has actually parked. */
 	#onAgentPauseChange(paused: boolean): void {
 		this.#projectMoveWake?.();
@@ -1869,7 +1891,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePowerAssertion();
 			this.#endComputerTurn();
 		} else if (this.#promptInFlightCount > 0) {
-			this.#acquirePowerAssertion();
+			this.#syncPowerAssertion();
 			this.#resumeComputerTurn();
 		}
 	}
@@ -1877,7 +1899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#beginInFlight(): number {
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
-			this.#acquirePowerAssertion();
+			this.#syncPowerAssertion();
 			this.#beginComputerTurn();
 		}
 		return this.#inFlightEpoch;
@@ -1947,15 +1969,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Runs `dialog`, which waits for the user's answer (`ask`, a tool approval, an extension prompt), with the
 	 * computer turn ended, so an unattended Mac sleeps and locks on its own timer rather than showing the pending
-	 * question. Once the last open dialog settles, if a prompt is still in flight, the turn goes on: the run still active
-	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. While it is open,
-	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
+	 * question; sleep prevention is released too while the turn only waits for the answer
+	 * ({@link #onlyWaitingForUser}). Once the last open dialog settles, if a prompt is still in flight, the turn goes
+	 * on: the run still active in it (a dialog can be that run's control confirmation) and later runs hold the display
+	 * again. While it is open, the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for
+	 * its reply ends.
 	 */
 	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
 		}
+		this.#syncPowerAssertion();
 		const releaseUserHold = this.#agentId
 			? this.#agentRegistry?.awaits.hold(this.#agentId, [USER_AWAIT_ID], { interruptible: false })
 			: undefined;
@@ -1963,7 +1988,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return await dialog();
 		} finally {
 			releaseUserHold?.();
-			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
+			this.#userWaitCount--;
+			this.#syncPowerAssertion();
+			if (this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();
 			}
@@ -4048,11 +4075,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoQaEnabled = isAutoQaEnabled(this.settings);
 		cfgPowerSleepPrevention.listen(this, () => {
 			// Swap the held assertion for the new mode mid-prompt; idle sessions
-			// pick the mode up when the next prompt begins, and a parked one when
-			// it resumes (see #onAgentPauseChange).
-			if (this.#promptInFlightCount === 0 || this.agent.isPaused) return;
+			// pick the mode up when the next prompt begins, a parked one when it
+			// resumes (see #onAgentPauseChange), and one waiting only for the user
+			// once work goes on (see #onlyWaitingForUser).
 			this.#releasePowerAssertion();
-			this.#acquirePowerAssertion();
+			this.#syncPowerAssertion();
 		});
 		cfgWorkspacePromptInputs.listen(this, async () => {
 			const rootsChanged = await this.#syncSettingsWorkspaceDirectories();
@@ -5270,6 +5297,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		// A response or tool call starting or ending beside an open dialog decides whether the turn still works.
+		if (this.#userWaitCount > 0) this.#syncPowerAssertion();
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});

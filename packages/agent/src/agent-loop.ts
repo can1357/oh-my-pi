@@ -3852,6 +3852,7 @@ async function executeToolCalls(
 	const emitToolResult = (record: (typeof records)[number], result: AgentToolResult<any>, isError: boolean): void => {
 		if (record.resultEmitted) return;
 		const { toolCall } = record;
+		if (record.started) config.onToolCallRunning?.(toolCall.id, false);
 		if (!record.started) {
 			stream.push({
 				type: "tool_execution_start",
@@ -3959,6 +3960,7 @@ async function executeToolCalls(
 		}
 		const observableArgs = record.args;
 		record.started = true;
+		config.onToolCallRunning?.(toolCall.id, true);
 		stream.push({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,

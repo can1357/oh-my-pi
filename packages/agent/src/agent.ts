@@ -2190,6 +2190,10 @@ export class Agent {
 				this.#isPaused = paused;
 				this.#emitPauseChanged(paused);
 			},
+			onToolCallRunning: (toolCallId, running) => {
+				if (running) this.#state.pendingToolCalls.add(toolCallId);
+				else this.#state.pendingToolCalls.delete(toolCallId);
+			},
 			getToolChoice,
 			softToolRequirementState: this.#softToolRequirementState,
 			onToolChoiceRejected: () => {
@@ -2287,14 +2291,6 @@ export class Agent {
 						}
 						this.#state.streamMessage = null;
 						this.appendMessage(event.message);
-						break;
-
-					case "tool_execution_start":
-						this.#state.pendingToolCalls.add(event.toolCallId);
-						break;
-
-					case "tool_execution_end":
-						this.#state.pendingToolCalls.delete(event.toolCallId);
 						break;
 
 					case "turn_end":
