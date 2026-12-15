@@ -57,8 +57,10 @@ pub enum Match {
 /// Cap on how much of one ignore file is read.
 const MAX_IGNORE_BYTES: u64 = 16 << 20;
 
-/// Glob dialect of gitignore rules: an unclosed `[` is a literal.
-const RULE_DIALECT: Dialect = Dialect { allow_unclosed_class: true };
+/// Glob dialect of gitignore rules: an unclosed `[` is a literal and empty
+/// alternatives are dropped, as in the `ignore` crate.
+const RULE_DIALECT: Dialect =
+	Dialect { allow_unclosed_class: true, drop_empty_alternatives: true };
 
 #[derive(Clone, Debug)]
 struct Rule {
