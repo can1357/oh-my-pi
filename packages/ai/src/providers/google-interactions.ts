@@ -107,6 +107,7 @@ export interface InteractionsRequest {
 		max_output_tokens?: number;
 		stop_sequences?: string[];
 		tool_choice?: InteractionToolChoice;
+		stream_function_call_arguments?: boolean;
 	};
 	input: InteractionStep[];
 }
@@ -289,6 +290,7 @@ export function buildInteractionsRequest(
 			}))
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
+	const streamCallArguments = tools && toolChoice !== "none" && model.compat.streamFunctionCallArguments;
 	return {
 		model: model.id,
 		store: false,
@@ -301,6 +303,7 @@ export function buildInteractionsRequest(
 			...(options.maxTokens !== undefined ? { max_output_tokens: options.maxTokens } : {}),
 			...(options.stopSequences?.length ? { stop_sequences: [...options.stopSequences] } : {}),
 			...(toolChoice ? { tool_choice: toolChoice } : {}),
+			...(streamCallArguments ? { stream_function_call_arguments: true } : {}),
 		},
 		input: convertInteractionSteps(model, context),
 	};

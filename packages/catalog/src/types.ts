@@ -1490,6 +1490,12 @@ export interface GoogleCompat {
 	base64SkipThoughtSignature?: boolean;
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
+	/**
+	 * Request `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
+	 * Gemini 3+), so a call's arguments stream as `partialArgs` instead of the
+	 * stream going silent until the whole call is generated.
+	 */
+	streamFunctionCallArguments?: boolean;
 	/** Stream-watchdog first-event timeout in ms; 0 disables it. */
 	streamFirstEventTimeoutMs?: number;
 	/** Stream-watchdog idle-timeout floor in ms. */
@@ -1523,6 +1529,7 @@ export type ResolvedGoogleCompat = Required<
 		| "supportsSamplingParams"
 		| "samplingParameters"
 		| "base64SkipThoughtSignature"
+		| "streamFunctionCallArguments"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
 	>
@@ -1532,6 +1539,7 @@ export type ResolvedGoogleCompat = Required<
 	supportsSamplingParams?: boolean;
 	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
+	streamFunctionCallArguments?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
 };
@@ -1546,6 +1554,18 @@ export interface OllamaCompat {
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
 	Pick<OllamaCompat, "supportsSamplingParams">;
+
+/** Gemini Interactions API compatibility resolved by the catalog. */
+export interface GoogleInteractionsCompat {
+	/**
+	 * Request `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
+	 * so a call's arguments stream as `arguments_delta` chunks instead of the stream
+	 * going silent until the whole call is generated.
+	 */
+	streamFunctionCallArguments?: boolean;
+}
+
+export type ResolvedGoogleInteractionsCompat = Required<GoogleInteractionsCompat>;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
@@ -1564,9 +1584,11 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 				? DevinCompat
 				: TApi extends "google-generative-ai" | "google-vertex"
 					? GoogleCompat
-					: TApi extends "ollama-chat"
-						? OllamaCompat
-						: undefined;
+					: TApi extends "google-interactions"
+						? GoogleInteractionsCompat
+						: TApi extends "ollama-chat"
+							? OllamaCompat
+							: undefined;
 
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
@@ -1586,9 +1608,11 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 							? ResolvedDevinCompat
 							: TApi extends "google-generative-ai" | "google-vertex"
 								? ResolvedGoogleCompat
-								: TApi extends "ollama-chat"
-									? ResolvedOllamaCompat
-									: undefined;
+								: TApi extends "google-interactions"
+									? ResolvedGoogleInteractionsCompat
+									: TApi extends "ollama-chat"
+										? ResolvedOllamaCompat
+										: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name
