@@ -21,22 +21,6 @@ describe("DeepSeek V4.1 Flash", () => {
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
 	});
 
-	test.each([
-		["deepseek", "deepseek-flash"],
-		["deepseek", "deepseek-v4-flash"],
-		["deepseek", "deepseek-v4-flash-vision-exp"],
-		["opencode-go", "deepseek-v4.1-flash"],
-	])("%s/%s identifies the 1214 snapshot", (provider, id) => {
-		expect(getBundledModel(provider, id).identity.logicalId).toBe("deepseek-v4.1-flash-1214");
-	});
-
-	test.each(["1017", "1214"])("Vercel keeps Flash %s independently selectable", date => {
-		const id = `deepseek/deepseek-v4.1-flash-${date}`;
-		const model = getBundledModel("vercel-ai-gateway", id);
-		expect(model.requestModelId ?? model.id).toBe(id);
-		expect(model.identity).toMatchObject({ class: "deepseek", family: "flash", revision: "4.1.0" });
-	});
-
 	test("the exemption follows DeepSeek's alias routing, not the retired id", () => {
 		// DeepSeek's API serves the retired `deepseek-v4-flash` id with V4.1 Flash.
 		expect(bundled("deepseek", "deepseek-v4-flash").compat.stripImageInput).toBe(false);

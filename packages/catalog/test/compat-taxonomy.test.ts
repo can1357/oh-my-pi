@@ -9,6 +9,7 @@ import {
 import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
+	const flash1214 = { class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1214" };
 	test.each([
 		// Anthropic dashed revisions extract as dotted triples, also under aggregator namespaces.
 		["anthropic", "claude-opus-4-6", { class: "anthropic", family: "opus", revision: "4.6.0" }],
@@ -26,11 +27,10 @@ describe("classifyModel", () => {
 		["openai", "o3", { class: "openai", family: "o-series" }],
 		["openai", "o3-mini", { class: "openai", family: "o-series", revision: "3.0.0" }],
 		// Reviewed DeepSeek Flash aliases resolve to V4.1 on declared providers only.
-		[
-			"deepseek",
-			"deepseek-flash",
-			{ class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1214" },
-		],
+		["deepseek", "deepseek-flash", flash1214],
+		["deepseek", "deepseek-v4-flash", flash1214],
+		["deepseek", "deepseek-v4-flash-vision-exp", flash1214],
+		["opencode-go", "deepseek-v4.1-flash", flash1214],
 		["opencode-go", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
 		["custom", "deepseek-flash", { class: "deepseek", family: "flash" }],
 		["deepseek", "deepseek-r1", { class: "deepseek", family: "r1" }],
