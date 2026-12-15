@@ -336,7 +336,7 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, model);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(

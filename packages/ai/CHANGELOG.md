@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Antigravity CLI replay and compaction now use the same text limit, including on custom provider aliases ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism)).
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.

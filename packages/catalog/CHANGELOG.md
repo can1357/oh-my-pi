@@ -5,6 +5,7 @@
 ### Fixed
 
 - Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+- Antigravity CLI models now report their replay text limit for compaction and handoffs ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism))
 
 ### Added
 

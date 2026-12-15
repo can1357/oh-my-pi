@@ -1,6 +1,11 @@
 // Catalog entry for "antigravity-cli": Google's Antigravity CLI (`agy acp`)
 // driven as a local subprocess over the Agent Client Protocol.
 
+// agy 1.5.25 truncated replay at 152,227 characters. Count framed UTF-8 bytes conservatively.
+on-api "antigravity-acp" {
+	replay-byte-limit 150000
+}
+
 provider "antigravity-cli" {
 	// `gemini-4-carbon` is the bundled default. Rosters vary by account: `agy acp`
 	// 1.5.12 advertises `gemini-4-carbon-disabled` on accounts that no longer

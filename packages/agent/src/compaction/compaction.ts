@@ -16,6 +16,7 @@ import {
 	type FetchImpl,
 	type Message,
 	type MessageAttribution,
+	messageImageBlocks,
 	type Model,
 	type OneshotRetryOptions,
 	type ProviderPayload,
@@ -27,7 +28,12 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { planTurn, replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	planTurn,
+	ReplayLimitError,
+	replayPrompt,
+	summaryReplayByteBudget,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -94,6 +100,7 @@ import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md"
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
+import compactionWindowUpdatePrompt from "./prompts/compaction-window-update.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
@@ -950,35 +957,50 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
-// A single user text block leaves 5 kB for framing under replayPrompt's 150 kB ceiling.
-const ACP_SUMMARY_BYTES = 145_000;
-const MIN_ACP_HISTORY_BYTES = 1024;
+const MIN_HISTORY_BYTES = 1024;
+const TRUNCATION_MARKER = "\n\n[... truncated]";
+const TRUNCATION_BYTES = Buffer.byteLength(TRUNCATION_MARKER);
 const CONVERSATION_OPEN = "<conversation>\n";
 const CONVERSATION_CLOSE = "\n</conversation>\n\n";
 
 function clampReplayText(text: string, bytes: number): string {
 	if (Buffer.byteLength(text) <= bytes) return text;
-	const marker = "\n\n[... truncated]";
-	if (bytes < marker.length) throw new Error("Not enough room for Antigravity CLI summary input");
-	const { read } = new TextEncoder().encodeInto(text, new Uint8Array(bytes - marker.length));
-	return text.slice(0, read) + marker;
+	if (bytes < TRUNCATION_BYTES) throw new Error("Not enough room for summary input");
+	const { read } = new TextEncoder().encodeInto(text, new Uint8Array(bytes - TRUNCATION_BYTES));
+	return text.slice(0, read) + TRUNCATION_MARKER;
 }
 
 /** Size the rendered frame before packing messages, including the escaped answer from the last window. */
-function summaryFrame(instructions: string, previous: string | undefined, bounded: boolean) {
+function summaryFrame(
+	instructions: (updating: boolean) => string,
+	previous: string | undefined,
+	byteBudget: number | undefined,
+) {
 	let summary = previous && escapeSummaryBoundaryTags(previous);
-	const before = CONVERSATION_CLOSE + (summary ? "<previous-summary>\n" : "");
-	const after = (summary ? "\n</previous-summary>\n\n" : "") + instructions;
+	let before = CONVERSATION_CLOSE;
+	let after = instructions(!!summary);
 	let bytes = Infinity;
-	if (bounded) {
-		bytes = ACP_SUMMARY_BYTES - Buffer.byteLength(CONVERSATION_OPEN + before + after);
-		// Preserve the instructions and reserve space for new input even with a very large prior summary.
-		if (bytes < MIN_ACP_HISTORY_BYTES) {
-			throw new Error("Shorten the compaction instructions to leave room for Antigravity CLI history");
-		}
+	if (summary) {
+		before += "<previous-summary>\n";
+		after = "\n</previous-summary>\n\n" + after;
+	}
+	if (byteBudget !== undefined) {
+		bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
 		if (summary) {
-			summary = clampReplayText(summary, bytes - MIN_ACP_HISTORY_BYTES);
-			bytes -= Buffer.byteLength(summary);
+			const room = bytes - MIN_HISTORY_BYTES;
+			// A marker alone carries no information. Drop the wrapper and its update instructions too.
+			if (room <= TRUNCATION_BYTES && Buffer.byteLength(summary) > room) {
+				summary = undefined;
+				before = CONVERSATION_CLOSE;
+				after = instructions(false);
+				bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
+			} else {
+				summary = clampReplayText(summary, room);
+				bytes -= Buffer.byteLength(summary);
+			}
+		}
+		if (bytes < MIN_HISTORY_BYTES) {
+			throw new Error("Shorten the compaction instructions to leave room for history");
 		}
 	}
 	return { summary, suffix: before + (summary ?? "") + after, bytes };
@@ -1005,7 +1027,7 @@ export async function generateSummary(
 		maxTokens,
 		signal,
 		previousSummary,
-		model.api === "antigravity-acp" && !options?.remoteEndpoint,
+		options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model),
 		updating => {
 			let base = options?.promptOverride || (updating ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
 			if (customInstructions) base += `\n\nAdditional focus: ${customInstructions}`;
@@ -1021,10 +1043,11 @@ async function summarizeWindows(
 	maxTokens: number,
 	signal: AbortSignal | undefined,
 	previousSummary: string | undefined,
-	bounded: boolean,
+	byteBudget: number | undefined,
 	instructions: (updating: boolean) => string,
-	complete: (promptText: string) => Promise<string>,
+	complete: (promptText: string, messages: Message[]) => Promise<string>,
 ): Promise<string> {
+	const bounded = byteBudget !== undefined;
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
@@ -1045,7 +1068,8 @@ async function summarizeWindows(
 		if (start === 0 && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
 			const budget = checkBudget(text, budgetTokens);
-			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+			if (budget.fits || llmMessages.length <= 1)
+				return { text, budget, messages: llmMessages, end: llmMessages.length };
 		}
 		messageTokens ??= [];
 		let tokens = 0;
@@ -1063,9 +1087,10 @@ async function summarizeWindows(
 		// Separators can make the packed conversation larger than the sum of
 		// its parts. Split at a message boundary rather than discard its tail.
 		for (;;) {
-			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
+			const messages = llmMessages.slice(start, end);
+			const text = serializeConversationForSummary(messages, dialect, dropThinking);
 			const budget = checkBudget(text, budgetTokens);
-			if (budget.fits || end <= start + 1) return { text, budget, end };
+			if (budget.fits || end <= start + 1) return { text, budget, messages, end };
 			end--;
 		}
 	}
@@ -1074,18 +1099,18 @@ async function summarizeWindows(
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
-		const frame = summaryFrame(instructions(!!carriedSummary), carriedSummary, bounded);
+		const frame = summaryFrame(instructions, carriedSummary, byteBudget);
 		const carriedTokens = frame.summary ? tokenizer.countTokens(frame.summary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
 		const windowBudget = Math.min(frame.bytes, budgetTokens);
-		const { text, budget, end } = nextWindow(windowBudget);
+		const { text, budget, messages, end } = nextWindow(windowBudget);
 		const conversation = budget.fits
 			? text
 			: bounded
 				? clampReplayText(text, windowBudget)
 				: clampConversationToBudget(text, budgetTokens, budget.tokens);
 		try {
-			carriedSummary = await complete(CONVERSATION_OPEN + conversation + frame.suffix);
+			carriedSummary = await complete(CONVERSATION_OPEN + conversation + frame.suffix, messages);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
@@ -1278,16 +1303,25 @@ export interface HandoffFromContextOptions {
 	conversationShaped?: boolean;
 }
 
-/** Only the provider encoder knows the framing cost of a handoff's replayable tail. */
-function handoffReplayTooLarge(messages: Message[]): boolean {
-	const plan = planTurn(messages, undefined);
-	try {
-		replayPrompt(plan.kind === "restore" ? plan.replay : messages);
+function windowInstructions(instructions: string) {
+	return (updating: boolean) =>
+		updating ? prompt.render(compactionWindowUpdatePrompt, { instructions }) : instructions;
+}
+
+const HANDOFF_FAILURE = "Handoff generation failed";
+
+// The stream returns a formatted message, not the original exception. Verify the exact rejection
+// against the full transcript only after a failed restore, never on a successful checkpoint hit.
+function matchesFullReplayRejection(error: unknown, context: Context, model: Model): boolean {
+	if (!(error instanceof Error) || !error.message.startsWith(HANDOFF_FAILURE) || AIError.status(error) !== undefined) {
 		return false;
-	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("Antigravity CLI conversation replay is ")) return true;
-		throw error;
 	}
+	try {
+		replayPrompt(context.messages, model);
+	} catch (rejection) {
+		return rejection instanceof ReplayLimitError && error.message === `${HANDOFF_FAILURE}: ${rejection.message}`;
+	}
+	return false;
 }
 
 /**
@@ -1308,22 +1342,41 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	if (model.api === "antigravity-acp" && handoffReplayTooLarge(context.messages)) {
-		const last = context.messages.at(-1);
-		if (last?.role !== "user") throw new Error("Missing handoff instructions");
-		const instructions = typeof last.content === "string" ? last.content : joinTextContent(last.content);
-		return summarizeWindows(
-			context.messages.slice(0, -1),
-			model,
-			MAX_SUMMARY_TOKENS,
-			options.streamOptions.signal,
-			undefined,
-			true,
-			() => instructions,
-			content => completeHandoff({ ...context, messages: [{ ...last, content }] }, model, options),
-		);
+	const byteBudget = summaryReplayByteBudget(model);
+	if (byteBudget === undefined) return completeHandoff(context, model, options);
+
+	// A matching checkpoint may still fail to fork or load. In that case the
+	// host encodes the entire transcript, not just the tail measured here.
+	const plan = planTurn(context.messages, undefined);
+	try {
+		replayPrompt(plan.kind === "restore" ? plan.replay : context.messages, model);
+		return await completeHandoff(context, model, options);
+	} catch (error) {
+		if (
+			!(error instanceof ReplayLimitError) &&
+			!(plan.kind === "restore" && matchesFullReplayRejection(error, context, model))
+		) {
+			throw error;
+		}
 	}
-	return completeHandoff(context, model, options);
+
+	const last = context.messages.at(-1);
+	if (last?.role !== "user") throw new Error("Missing handoff instructions");
+	const instructions = typeof last.content === "string" ? last.content : joinTextContent(last.content);
+	const images = Array.from(messageImageBlocks([last]));
+	return summarizeWindows(
+		context.messages.slice(0, -1),
+		model,
+		MAX_SUMMARY_TOKENS,
+		options.streamOptions.signal,
+		undefined,
+		byteBudget,
+		windowInstructions(instructions),
+		(text, messages) => {
+			const content = [{ type: "text" as const, text }, ...messageImageBlocks(messages), ...images];
+			return completeHandoff({ ...context, messages: [{ ...last, content }] }, model, options);
+		},
+	);
 }
 
 async function completeHandoff(context: Context, model: Model, options: HandoffFromContextOptions): Promise<string> {
@@ -1360,10 +1413,10 @@ async function completeHandoff(context: Context, model: Model, options: HandoffF
 	}
 
 	if (response.stopReason === "error") {
-		throw createSummarizationError("Handoff generation failed", response);
+		throw createSummarizationError(HANDOFF_FAILURE, response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Handoff generation failed"));
+		throw new Error(incompleteOutputError(HANDOFF_FAILURE));
 	}
 
 	return joinTextContent(response.content);
@@ -1431,9 +1484,9 @@ async function generateShortSummary(
 	let outcome: ShortSummaryOutcome;
 	try {
 		const frame = summaryFrame(
-			formatAdditionalContext(options?.extraContext) + SHORT_SUMMARY_PROMPT,
+			() => formatAdditionalContext(options?.extraContext) + SHORT_SUMMARY_PROMPT,
 			historySummary,
-			model.api === "antigravity-acp" && !options?.remoteEndpoint,
+			options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model),
 		);
 		const text = frame.bytes === Infinity ? conversationText : clampReplayText(conversationText, frame.bytes);
 		const promptText = CONVERSATION_OPEN + text + frame.suffix;
@@ -2740,15 +2793,16 @@ async function generateTurnPrefixSummary(
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
 	const instructions = formatAdditionalContext(options?.extraContext) + TURN_PREFIX_SUMMARIZATION_PROMPT;
-	if (model.api === "antigravity-acp") {
+	const byteBudget = summaryReplayByteBudget(model);
+	if (byteBudget !== undefined) {
 		return summarizeWindows(
 			llmMessages,
 			model,
 			maxTokens,
 			signal,
 			undefined,
-			true,
-			() => instructions,
+			byteBudget,
+			windowInstructions(instructions),
 			text => completeTurnPrefix(text, model, maxTokens, apiKey, signal, options),
 		);
 	}
