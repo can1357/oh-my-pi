@@ -76,4 +76,15 @@ describe("htmlToPaste", () => {
 	])("pastes %s", (_name, html, paste) => {
 		expect(htmlToPaste(html)).toEqual(paste);
 	});
+
+	it.each([
+		["display:inline;display:block", "first\nsecond\nlast"],
+		["display:block!important;display:inline", "first\nsecond\nlast"],
+		["display:inline!important;display:block!important", "first\nsecond\nlast"],
+		["display:block;display:inline", "firstsecondlast"],
+		["display:INLINE ! IMPORTANT;display:block", "firstsecondlast"],
+	])("honors display precedence for %s", (style, text) => {
+		const html = `<div style="white-space:pre">first<div style="${style}">second</div>last</div>`;
+		expect(htmlToPaste(html)).toEqual([text]);
+	});
 });

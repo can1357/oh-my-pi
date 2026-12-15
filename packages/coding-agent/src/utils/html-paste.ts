@@ -30,7 +30,8 @@ export type HtmlPasteParts = HtmlPastePart[] & {
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
-const INLINE_DISPLAY_STYLE = /(?:^|;)\s*display\s*:\s*inline\s*(?:!\s*important\s*)?(?:;|$)/i;
+const DISPLAY_DECLARATION = /(?:^|;)\s*display\s*:([^;]+)/gi;
+const IMPORTANT = /!\s*important$/i;
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
@@ -168,7 +169,22 @@ function convert(root: TurndownNode, images: ImageContent[]): string {
  * keeps it on the current line, as with Ghostty's color runs.
  */
 function startsLine(node: TurndownNode): boolean {
-	return LINE_ELEMENTS[node.nodeName] === true && !INLINE_DISPLAY_STYLE.test(node.getAttribute("style") ?? "");
+	if (LINE_ELEMENTS[node.nodeName] !== true) return false;
+	const style = node.getAttribute("style");
+	if (!style) return true;
+
+	let inline = false;
+	let important = false;
+	for (const match of style.matchAll(DISPLAY_DECLARATION)) {
+		const declaration = match[1].trim();
+		const priority = IMPORTANT.exec(declaration);
+		const value = priority ? declaration.slice(0, priority.index).trimEnd() : declaration;
+		if (!value || (important && !priority)) continue;
+		// Later declarations win at equal priority.
+		inline = value.toLowerCase() === "inline";
+		important = priority !== null;
+	}
+	return !inline;
 }
 
 /** The text of `node` as written, line elements on their own lines and `data:` images as slots. */
