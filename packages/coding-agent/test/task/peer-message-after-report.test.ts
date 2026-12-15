@@ -554,16 +554,18 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 
 	const session = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
 	await session.setSkillHidden("hidden-on-refresh", true);
-	await session.refreshBaseSystemPrompt();
+	await session.foldHead();
 	expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("woken");
 	await settle();
 	const lastPrompt = requestPrompt(child.mock.calls.length - 1);
 	expect(lastPrompt).not.toContain("- hidden-on-refresh:");
 	expect(lastPrompt).toContain("- hidden-later:");
 
-	// This hide has not been rendered yet; reviving alone must not rewrite the listing.
+	// The mock keeps no prompt cache, so this hide folds into the committed listing at once.
 	await session.setSkillHidden("hidden-later", true);
-	// A second park also checks that the replay rebuild committed the same listing it rendered.
+	expect(session.headChangeHeld).toBe(false);
+	// Each revival sends the committed listing it was parked with; a second park checks the
+	// revived head committed the listing it rendered.
 	for (let wake = 0; wake < 2; wake++) {
 		await AgentLifecycleManager.global().park(AGENT_ID);
 		const warmCall = child.mock.calls.length;
@@ -571,11 +573,11 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 		await settle();
 		expect(child.mock.calls[warmCall]!.context.tools?.map(tool => tool.name)).toContain("late_tool");
 		expect(requestPrompt(warmCall)).not.toContain("- hidden-on-refresh:");
-		expect(requestPrompt(warmCall)).toContain("- hidden-later:");
+		expect(requestPrompt(warmCall)).not.toContain("- hidden-later:");
 	}
 
 	const revived = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
-	await revived.refreshBaseSystemPrompt();
+	await revived.foldHead();
 	const refreshedCall = child.mock.calls.length;
 	expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("woken");
 	await settle();

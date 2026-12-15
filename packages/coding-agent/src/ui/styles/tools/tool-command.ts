@@ -4,7 +4,7 @@ import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { ToolCommandTerm } from "../../tools/tool-command";
-import { defaultCard, tint } from "./default";
+import { defaultCard, defaultCardRows, tint } from "./default";
 import { legacyPartRows } from "./legacy";
 import { statusGlyph, statusIcon, statusLine } from "./frame";
 import { defineToolLook, isExpanded, toolLook, toolProps } from "./look";
@@ -30,21 +30,18 @@ export function toolCommandRows(node: UiNode, cx: PaintContext, width: number, e
 	// The wrapped tool's look at the nested card's width (getters keep reading the paint environment).
 	if (inner)
 		return [...inner.paint(node, Object.create(cx, { width: { value: Math.max(1, width), enumerable: true } })).rows];
-	const failed = term.exitCode !== 0;
-	return [
-		...defaultCard(
-			cx.theme,
-			{
-				glyph: statusIcon(cx, failed ? "error" : "success"),
-				title: term.commandLabel,
-				tint: failed ? "toolErrorBg" : "toolSuccessBg",
-				args: term.args,
-				expanded,
-				body: node.children().slice(1),
-			},
-			width,
-		).rows,
-	];
+	// Inside the shell frame the card is bare: the frame already boxes it, so no tint or pad.
+	return defaultCardRows(
+		cx.theme,
+		{
+			glyph: statusIcon(cx, term.exitCode === 0 ? "success" : "error"),
+			title: term.commandLabel,
+			args: term.args,
+			expanded,
+			body: node.children().slice(1),
+		},
+		width,
+	);
 }
 
 function paintToolCommand(node: UiNode, cx: PaintContext): Block {

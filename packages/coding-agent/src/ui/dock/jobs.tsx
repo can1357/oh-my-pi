@@ -37,6 +37,8 @@ export interface JobLine {
 	readonly id: string;
 	/** What it is for: the intent of the call that started it, else its label. */
 	readonly name: string;
+	/** What it runs, whole: its label (a bash job's command line), which the name's tooltip shows. */
+	readonly label: string;
 	/** Its newest output line, or a live widget's figure or stage; empty before it prints anything. */
 	readonly tail: string;
 	/** Epoch ms its clock counts from. */
@@ -117,6 +119,7 @@ export function jobLines<J extends JobLineSource>(
 		.map(job => ({
 			id: job.id,
 			name: rowText(jobDisplayLabel(job), TRUNCATE_LENGTHS.TITLE),
+			label: replaceTabs(sanitizeText(job.label)),
 			tail: jobTail(job, widget(job)),
 			start: job.startTime,
 			queued: job.queued === true,
@@ -133,6 +136,7 @@ export function sameJobLines(a: readonly JobLine[], b: readonly JobLine[]): bool
 		return (
 			line.id === other.id &&
 			line.name === other.name &&
+			line.label === other.label &&
 			line.tail === other.tail &&
 			line.start === other.start &&
 			line.queued === other.queued &&
@@ -193,7 +197,15 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 						{/* The host draws both: the tree's branch to this line, and the job's state dot. */}
 						{hangs && <text key="hook" role="omp.hud.job.hook" spans={[]} />}
 						<text key="dot" role={line.queued ? "omp.hud.job.dot.queued" : "omp.hud.job.dot"} spans={[]} />
-						<text key="name" role="omp.hud.job.name" text={line.name} wrap="none" truncate="end" shrink={1} />
+						<text
+							key="name"
+							role="omp.hud.job.name"
+							text={line.name}
+							title={line.label}
+							wrap="none"
+							truncate="end"
+							shrink={1}
+						/>
 						<text
 							key="tail"
 							role="omp.hud.job.tail"

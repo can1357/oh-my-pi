@@ -120,7 +120,7 @@ export interface MemoryBackend {
 
 	/**
 	 * Markdown injected as the system-prompt append section.
-	 * Returned on every prompt rebuild via `refreshBaseSystemPrompt()`.
+	 * Returned on every prompt rebuild via `proposeHeadRefresh()`.
 	 * `cwd` is the session's project directory and selects project-scoped memory.
 	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
 	 * session). The first rebuild runs before `start`, so a backend whose instructions

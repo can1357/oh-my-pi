@@ -39,7 +39,7 @@ async function forkFixture(tempDir: TempDir) {
 async function withSession(
 	tempDir: TempDir,
 	options: CreateAgentSessionOptions,
-	check: (session: AgentSession) => void,
+	check: (session: AgentSession) => void | Promise<void>,
 ): Promise<void> {
 	const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
 	authStorage.keys.setRuntime("openai", "test-key");
@@ -63,7 +63,7 @@ async function withSession(
 			enableMCP: false,
 			enableLsp: false,
 		}));
-		check(session);
+		await check(session);
 	} finally {
 		await session?.dispose();
 		authStorage.close();
@@ -155,5 +155,30 @@ describe("provider prompt-cache key session affinity", () => {
 		} finally {
 			authStorage.close();
 		}
+	});
+
+	it("keeps the parent prompt-cache key across a forced rebuild that reproduces the wire bytes", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-rebuild-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { cwd, sessionManager: manager }, async session => {
+			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
+			// The first apply records the applied signature; the second is the rebuild under test.
+			for (let rebuild = 0; rebuild < 2; rebuild++) {
+				await session.proposeHeadRefresh();
+			}
+			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
+			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
+		});
+	});
+
+	it("drops the parent prompt-cache key from the header once a model switch diverges the prefix", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-diverge-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { cwd, sessionManager: manager }, async session => {
+			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
+			await session.setModel(getBundledModel("openai", "gpt-4o"));
+			expect(session.agent.promptCacheKey).toBeUndefined();
+			expect(manager.getHeader()?.providerPromptCacheKey).toBeUndefined();
+		});
 	});
 });

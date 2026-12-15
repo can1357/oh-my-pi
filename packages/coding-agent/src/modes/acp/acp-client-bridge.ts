@@ -38,7 +38,12 @@ export function createAcpClientBridge(
 		requestPermission: true,
 	};
 
-	const bridge: ClientBridge = { capabilities, deferAgentInitiatedTurns: true };
+	const bridge: ClientBridge = {
+		capabilities,
+		deferAgentInitiatedTurns: true,
+		finishPermissionToolCall: (toolCallId, status) =>
+			connection.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status } }),
+	};
 
 	if (capabilities.readTextFile) {
 		bridge.readTextFile = async params => {
@@ -67,8 +72,8 @@ export function createAcpClientBridge(
 			createTerminalHandle(connection, sessionId, params);
 	}
 
-	bridge.requestPermission = (toolCall, options, signal, steeringSignal) =>
-		requestPermission(connection, sessionId, toolCall, options, signal, steeringSignal);
+	bridge.requestPermission = (toolCall, options, signal) =>
+		requestPermission(connection, sessionId, toolCall, options, signal);
 
 	return bridge;
 }
@@ -119,11 +124,10 @@ async function requestPermission(
 	toolCall: ClientBridgePermissionToolCall,
 	options: ClientBridgePermissionOption[],
 	signal: AbortSignal | undefined,
-	steeringSignal: AbortSignal | undefined,
 ): Promise<ClientBridgePermissionOutcome> {
 	const update: ToolCallUpdate = {
 		toolCallId: toolCall.toolCallId,
-		title: toolCall.title,
+		...(toolCall.title !== undefined ? { title: toolCall.title } : {}),
 		...(toolCall.kind ? { kind: toolCall.kind as ToolCallUpdate["kind"] } : {}),
 		...(toolCall.status ? { status: toolCall.status as ToolCallUpdate["status"] } : {}),
 		...(toolCall.rawInput !== undefined ? { rawInput: toolCall.rawInput } : {}),
@@ -143,43 +147,32 @@ async function requestPermission(
 	if (signal?.aborted) {
 		return { outcome: "cancelled" };
 	}
-	// A steer queued while the dialog is open supersedes it: cancel the pending
-	// wire request (`$/cancel_request`) so the client is not left with a live
-	// dialog for a tool call the loop has already reported as cancelled.
 	const { promise, cancel } = connection.requestPermissionWithCancel(request);
-	if (!steeringSignal) {
+	if (!signal) {
 		const response = await promise;
 		return permissionOutcomeFromResponse(response, options);
 	}
-	if (steeringSignal.aborted) {
+	const cancelled = Promise.withResolvers<void>();
+	const onCancel = () => {
 		cancel();
-		// `cancel()` rejects the wire promise (RequestError.requestCancelled)
-		// that nothing else will observe on this early-exit path; keep it
-		// handled so the rejection cannot take down the process.
-		void promise.catch(() => undefined);
-		return { outcome: "cancelled" };
-	}
-	const steered = Promise.withResolvers<void>();
-	const onSteer = () => {
-		cancel();
-		steered.resolve();
+		cancelled.resolve();
 	};
-	steeringSignal.addEventListener("abort", onSteer, { once: true });
+	signal.addEventListener("abort", onCancel, { once: true });
 	try {
 		const winner = await Promise.race([
 			promise.then(
 				response => ({ kind: "response" as const, response }),
 				error =>
 					// `cancel()` rejects the wire promise with
-					// request-cancelled; that rejection is the steer
-					// superseding the dialog, not a transport failure.
+					// request-cancelled; that rejection means the dialog was
+					// cancelled, not that the transport failed.
 					error instanceof RequestError && error.code === -32800
-						? { kind: "steered" as const }
+						? { kind: "cancelled" as const }
 						: { kind: "error" as const, error },
 			),
-			steered.promise.then(() => ({ kind: "steered" as const })),
+			cancelled.promise.then(() => ({ kind: "cancelled" as const })),
 		]);
-		if (winner.kind === "steered") {
+		if (winner.kind === "cancelled") {
 			return { outcome: "cancelled" };
 		}
 		if (winner.kind === "error") {
@@ -187,7 +180,7 @@ async function requestPermission(
 		}
 		return permissionOutcomeFromResponse(winner.response, options);
 	} finally {
-		steeringSignal.removeEventListener("abort", onSteer);
+		signal.removeEventListener("abort", onCancel);
 	}
 }
 

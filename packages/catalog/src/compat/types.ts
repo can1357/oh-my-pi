@@ -30,6 +30,8 @@ export interface CompiledFamily {
 export interface CompiledRevisionPrefix {
 	prefix: string;
 	anywhere?: boolean;
+	/** A bare two-digit revision is separator-collapsed: `45` reads as `4.5`. */
+	collapsed?: boolean;
 }
 
 interface CompiledIdentityOverrideFields {
@@ -357,8 +359,6 @@ export interface CompiledBehavior {
 	pricingPeers: CompiledPricingPeer[];
 	retryResetTimezones: CompiledRetryResetTimezone[];
 	retiredProviders: string[];
-	/** Hosts whose prefix caches benefit from a stable append-only conversation. */
-	appendOnlyContextProviders: string[];
 	referenceIsolatedProviders: string[];
 	/** Built-in model selector chains per agent role, keyed by role in declaration order. */
 	roleDefaults: Record<string, string[]>;

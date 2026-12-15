@@ -93,8 +93,11 @@ describe("debug viewers in a Tern terminal", () => {
 		await fixture.mode.showDebugSelector();
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: entry });
 	};
-	/** Whether the debug menu stands in the composer's place. */
-	const menuOpen = (ui: NativeDocument): boolean => has(ui, "list") && !has(ui, "editor");
+	/** Whether the debug menu stands over the composer (Tern's `omp.dock.dialog`). */
+	const menuOpen = (ui: NativeDocument): boolean => {
+		const dialog = find(surfaceOf(ui, "inline")?.dock ?? [], node => sig(node) === "col:omp.dock.dialog");
+		return dialog !== undefined && find([dialog], node => node.k === "list") !== undefined;
+	};
 	/** Run the click action `act` of the control that advertises it under `nodes`. */
 	const clickAction = (ui: NativeDocument, nodes: readonly TspNode[], act: string): void => {
 		const control = find(nodes, node => clickOf(node) === act);
