@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
@@ -15,6 +19,7 @@
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - A cell's `tool.<name>()` calls count toward `model.toolCallLoopGuard` across turns, including calls that fail to dispatch, so a loop of repeated cell calls gets the model redirected while the cell still runs to the end ([#18871](https://github.com/can1357/oh-my-pi/issues/18871), [#20415](https://github.com/can1357/oh-my-pi/pull/20415) by [@JamieJ5926](https://github.com/JamieJ5926))
+- `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
 
 ## [19.6.1] - 2026-12-14
 

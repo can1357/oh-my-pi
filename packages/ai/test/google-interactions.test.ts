@@ -229,6 +229,7 @@ describe("Gemini Interactions request", () => {
 			thinking_level: "xhigh",
 			thinking_summaries: "auto",
 			tool_choice: { allowed_tools: { mode: "any", tools: ["read_file"] } },
+			stream_function_call_arguments: true,
 		});
 		expect(body.tools).toEqual([
 			{
@@ -308,6 +309,7 @@ describe("Gemini Interactions request", () => {
 			thinking_level: "minimal",
 			thinking_summaries: "auto",
 			max_output_tokens: 4096,
+			stream_function_call_arguments: true,
 		});
 	});
 });
