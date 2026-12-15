@@ -849,14 +849,14 @@ describe("re-review", () => {
 		expect(tokens(driver)).toEqual({ marks: ["p1", "p2", "p3", "p4", "p5", "p6"], words: 42 });
 	});
 
-	// Before the shrink the viewport holds the image's draw row intact (its first row is still on
-	// screen), or already cut (that row scrolled off): either way the pushed rows are not written twice.
+	// Before the shrink the live image fits ("intact") or loses its first reserved row to clipping
+	// ("cut"). Neither case may duplicate the rows the terminal itself pushes into scrollback.
 	it.each([
 		{ live: "intact", rows: 8, shrunk: 5, tail: ["t0", "t1", "t2", "t3"] },
 		{ live: "cut", rows: 6, shrunk: 4, tail: ["t0", "t1", "t2"] },
 	])(
 		"preserve: skips an image draw row a height shrink pushed when the cut image retires ($live)",
-		async ({ rows, shrunk, tail }) => {
+		async ({ live, rows, shrunk, tail }) => {
 			defineRolePainter("rows", "test.resize-cut-image", node => ({
 				rows: (node.props() as { lines: readonly string[] }).lines,
 				stable: 3,
@@ -869,7 +869,7 @@ describe("re-review", () => {
 				{ dock },
 			);
 			const transcript = ["h0", "h1", "", "", "", ...tail, "dock"];
-			expect(driver.vt.transcript()).toEqual(transcript);
+			expect(driver.vt.transcript()).toEqual(live === "cut" ? transcript.toSpliced(2, 1) : transcript);
 			// The shrink pushes the live reserved row and draw row into native scrollback.
 			driver.resize(20, shrunk);
 			backend.renderNow();

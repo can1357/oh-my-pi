@@ -4,6 +4,7 @@ import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
 import { signal } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { settle } from "@oh-my-pi/pi-tui/surface";
 import { KittyTerminal } from "kitty-vt-wasm";
 import { memoryHost } from "../helpers/ttui1";
 
@@ -17,9 +18,17 @@ const blue = Array<number>(6).fill(2);
 const pixels = png(stripes([...Array<number>(6).fill(1), ...blue]));
 const shell = "old shell output\r\npartial> ";
 
-async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = true, placeholders = false) {
+async function session(
+	protocol: "kitty" | "sixel" | "iterm",
+	options: {
+		exitTranscript?: boolean;
+		placeholders?: boolean;
+		screen?: "inline" | "fullscreen";
+	} = {},
+) {
+	const { exitTranscript = true, placeholders = false, screen = "fullscreen" } = options;
 	const vt = KittyTerminal.createSync({ columns: 16, rows: 6, scrollback: 100 });
-	vt.write(shell);
+	if (screen === "fullscreen") vt.write(shell);
 	const tail = signal<readonly string[]>([]);
 	const sheet = signal(false);
 	const repeat = signal(false);
@@ -47,7 +56,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 				cursor: () => vt.cursor,
 			},
 			host: {
-				screen: () => "fullscreen",
+				screen: () => screen,
 				exitTranscript: () => exitTranscript,
 				separator: () => 0,
 				frameInterval: 0,
@@ -75,6 +84,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 	};
 	return {
 		host,
+		hostSurface: hosted.surface,
 		terminal,
 		vt,
 		next,
@@ -113,6 +123,30 @@ function expectUploadAfterSwitch(bytes: string, change: string): void {
 /** Rows of one-row placements `cols` cells wide. */
 const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row, cols, 1]);
 
+describe("inline history with images", () => {
+	it("retires a SIXEL image as a whole as live tool rows push it into history", async () => {
+		await using s = await session("sixel", { screen: "inline" });
+		s.host.driver.setResizeScrollback("rebuild");
+		await s.host.driver.images.whenEncoded();
+		await s.next(() => {
+			settle(s.hostSurface.main()[0]!);
+			s.tail.set(["first"]);
+		});
+		const history: string[] = [];
+		const stop = s.host.onFrame(frame => history.push(...frame.history));
+		try {
+			await s.next(() => s.tail.set(["first", "second"]));
+			const raster = history.join("").match(/\x1bP[\d;]*q[\s\S]*?\x1b\\/)?.[0];
+			expect(raster).toBeDefined();
+			expect(png(raster!)).toEqual(pixels);
+			expect(history).toHaveLength(4);
+			expect(s.vt.dump({ history: true })).toContain("first\nsecond");
+		} finally {
+			stop();
+		}
+	});
+});
+
 describe("fullscreen image frames on a real terminal grid", () => {
 	it("uploads Kitty images into the destination buffer and retires only hidden bands when scrolling, resizing or opening a sheet", async () => {
 		await using s = await session("kitty");
@@ -149,7 +183,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 	});
 
 	it("keeps Kitty placeholder image and placement IDs on either side of a sheet", async () => {
-		await using s = await session("kitty", true, true);
+		await using s = await session("kitty", { placeholders: true });
 		await s.next(() => s.resize(10, 6));
 		const right = s.vt.cell(7, 0);
 		const left = s.vt.cell(0, 0);
@@ -211,7 +245,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 
 describe("fullscreen handoff on a real terminal grid", () => {
 	it("suspends onto the original shell cursor, then reuploads in the fresh alternate buffer and can quit without dumping", async () => {
-		await using s = await session("kitty", false);
+		await using s = await session("kitty", { exitTranscript: false });
 		s.host.setMouse("drag");
 		const mark = s.terminal.output.length;
 		await s.host.suspend(async () => {
