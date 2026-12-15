@@ -2935,6 +2935,13 @@ export class SessionManager {
 		return true;
 	}
 
+	#continueAfterReplacement(): void {
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = true;
+		this.#unpublishedRefusedRewrite = true;
+		this.#rewriteSynchronously("replaced");
+	}
+
 	#reconcileReopenedJournal(pending: readonly SessionEntry[]): boolean {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.readTextSync) return false;
@@ -2977,6 +2984,7 @@ export class SessionManager {
 	#appendEntriesToWriter(entries: readonly SessionEntry[]): void {
 		let text = "";
 		for (const entry of entries) text += this.#lineFor(entry);
+		let unreconciled = false;
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				const writer = this.#appendWriter();
@@ -2986,12 +2994,12 @@ export class SessionManager {
 				}
 				const generation = writer.bindingGeneration?.();
 				if (generation !== undefined && this.#continueIfUnowned()) return;
-				if (attempt !== 0 && !this.#reconcileReopenedJournal(entries)) {
-					this.#fileIsCurrent = false;
-					this.#rewriteRequired = true;
-					this.#unpublishedRefusedRewrite = true;
-					this.#rewriteSynchronously("replaced");
-					return;
+				if (unreconciled) {
+					if (!this.#reconcileReopenedJournal(entries)) {
+						this.#continueAfterReplacement();
+						return;
+					}
+					unreconciled = false;
 				}
 				writer.appendSync(text);
 				if (generation !== undefined && writer.bindingGeneration?.() !== generation && this.#continueIfUnowned())
@@ -3007,8 +3015,14 @@ export class SessionManager {
 					this.#sessionFile &&
 					this.#storage.existsSync(this.#sessionFile)
 				) {
+					unreconciled = true;
 					this.#closeWriterEventually();
 					continue;
+				}
+				if (unreconciled || (attempt !== 0 && error instanceof SessionFileReplacedError)) {
+					logger.debug("Cannot reconcile replaced session journal", { error: toError(error).message });
+					this.#continueAfterReplacement();
+					return;
 				}
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
@@ -3143,6 +3157,10 @@ export class SessionManager {
 					if (loss) this.#moveOffSessionFile(loss);
 				} catch (error) {
 					if (this.#released) throw error;
+					if (this.#diskEpoch !== epoch) return;
+					if (error instanceof SessionFileReplacedError && !this.#sessionFileRelocating) {
+						this.#moveOffSessionFile("replaced");
+					}
 					logger.debug("Could not update the session title in place; rewriting the journal", {
 						sessionFile,
 						error: toError(error).message,

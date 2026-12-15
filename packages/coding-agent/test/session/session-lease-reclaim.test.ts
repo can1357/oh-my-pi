@@ -709,6 +709,40 @@ describe("session leases after a daemon restart", () => {
 		30_000,
 	);
 
+	it.each(["title change", "failed readback"])(
+		"preserves a same-size replacement across a %s",
+		async operation => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-replaced-fallback-");
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			try {
+				const { file, id, original } = await openJournal(manager);
+				const peer = await replaceOpenJournal(daemon, storage, file, original);
+				if (operation === "title change") {
+					await manager.setSessionName("Local rename", "user");
+				} else {
+					spyOn(storage, "readTextSync").mockImplementationOnce(() => {
+						throw new Error("Could not read replacement");
+					});
+					manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+				}
+				await manager.rewriteEntries();
+				await manager.flush();
+				expect(await Bun.file(file).text()).toBe(peer);
+				const sibling = manager.getSessionFile();
+				if (!sibling) throw new Error("Missing continuation");
+				const saved = await Bun.file(sibling).text();
+				expect(journal(saved).continuationOf).toBe(id);
+				if (operation === "title change") expect(parseSessionContent(saved).titleSlot?.title).toBe("Local rename");
+				else expect(journal(saved).turns).toEqual(["before", "after"]);
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it("continues separately when the replacement has a different history", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-diverged-history-");
