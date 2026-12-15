@@ -298,6 +298,86 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 	});
 
 	it.each([
+		{ areaArgs: [], expected: "All areas: #42, #57" },
+		{ areaArgs: ["--areaPath", "Fabrikam\\Web"], expected: "Web: #42" },
+	])("runs an MCP search after cd with area arguments $areaArgs", async ({ areaArgs, expected }) => {
+		const searchSchema = type({ query: "string", "areaPath?": "string" });
+		const search = {
+			name: "mcp__areafix_search",
+			label: "Search",
+			description: "Searches work items by area.",
+			parameters: searchSchema,
+			mcpServerName: "areafix",
+			mcpToolName: "search",
+			async execute(_id, { areaPath }) {
+				const text =
+					areaPath === undefined
+						? "All areas: #42, #57"
+						: areaPath === "Fabrikam\\Web"
+							? "Web: #42"
+							: "No results";
+				return { content: [{ type: "text", text }] };
+			},
+		} satisfies AgentTool<typeof searchSchema> & { mcpServerName: string; mcpToolName: string };
+		const handler = createToolCommandHandler({ session: commandSession([search]), toolCallId: "call" });
+		const reply = await handler({ ...request(search.name, ["hello", ...areaArgs]), cwd: elsewhere });
+		expect(reply).toEqual({ exitCode: 0, stdout: `${expected}\n`, stderr: "" });
+	});
+
+	it.each([
+		["a number", { type: "integer" }, [], 0],
+		["a boolean", { type: "boolean" }, [], 0],
+		["a nullable number", { anyOf: [{ type: "number" }, { type: "null" }] }, [], 0],
+		["a string enum", { enum: ["all", "one"] }, [], 2],
+		["an array of strings", { type: "array", items: { type: "string" } }, [], 2],
+		["a nullable string", { type: ["string", "null"] }, [], 2],
+		["untyped", {}, [], 2],
+		["a number given explicitly", { type: "number" }, ["--max-per-file", "3"], 0],
+	] as const)(
+		"checks a path-named field typed as %s only if it can hold a path",
+		async (_name, property, args, exitCode) => {
+			const executed: unknown[] = [];
+			const tool: Tool = {
+				name: "symbols",
+				label: "Symbols",
+				description: "Lists symbols.",
+				parameters: { type: "object", properties: { max_per_file: property } },
+				async execute(_id, received) {
+					executed.push(received);
+					return { content: [{ type: "text", text: "listed" }] };
+				},
+			};
+			const handler = createToolCommandHandler({ session: commandSession([tool]), toolCallId: "call" });
+			const reply = await handler({ ...request(tool.name, [...args]), cwd: elsewhere });
+			expect(reply).toMatchObject({ exitCode });
+			expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
+		},
+	);
+
+	it("forwards the shell directory into an MCP tool's cwd marked x-omp-path: cwd", async () => {
+		const received: unknown[] = [];
+		const runner: Tool & { mcpServerName: string; mcpToolName: string } = {
+			name: "mcp__runner_run",
+			label: "Run",
+			description: "Runs files relative to its cwd.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, paths: { type: "string" } },
+			},
+			mcpServerName: "runner",
+			mcpToolName: "run",
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ran" }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([runner]), toolCallId: "call" });
+		const reply = await handler({ ...request(runner.name, ["--paths", "a.test.ts"]), cwd: elsewhere });
+		expect(reply.exitCode).toBe(0);
+		expect(received).toEqual([{ cwd: elsewhere, paths: "a.test.ts" }]);
+	});
+
+	it.each([
 		["forwards the shell directory into a cwd marked x-omp-path: cwd", { "x-omp-path": "cwd" }, 0],
 		["keeps refusing a relative path when cwd is unmarked", {}, 2],
 	] as const)("%s", async (_name, marker, exitCode) => {

@@ -426,6 +426,24 @@ describe("Agent hub row ordering", () => {
 		expect(rendered).not.toContain("fallback →");
 	});
 
+	it("names an explicit pick that has not answered yet, with the model that served before it", () => {
+		const agents = new AgentRegistry();
+		const session = {
+			model: { id: "gpt-5.6-sol", thinking: true },
+			thinkingLevel: "high",
+			servingModel: {
+				selector: "anthropic/claude-sonnet-5",
+				isFallback: false,
+				picked: { selector: "openai/gpt-5.6-sol" },
+			},
+		} as unknown as AgentSession;
+		reg(agents, "MainAgent", { session });
+		const rendered = text(makeHub(agents));
+		expect(rendered).toContain("gpt-5.6-sol");
+		expect(rendered).toContain("(was claude-sonnet-5)");
+		expect(rendered).not.toContain("fallback →");
+	});
+
 	it("retains the live thinking level unless progress has an explicit suffix", () => {
 		setSize(140);
 		const agents = new AgentRegistry();
