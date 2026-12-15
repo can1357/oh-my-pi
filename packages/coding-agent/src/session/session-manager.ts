@@ -1729,6 +1729,7 @@ export class SessionManager {
 		const map = (value: string): string => remapMovePath(value, paths);
 		if (this.#sessionFile) {
 			this.#sessionFile = map(this.#sessionFile);
+			this.#recordJournalBaseline(this.#sessionFile);
 			this.#expectedDiskSize = this.#storage.existsSync(this.#sessionFile)
 				? this.#storage.statSync(this.#sessionFile).size
 				: null;
@@ -1890,11 +1891,19 @@ export class SessionManager {
 		const { entries, invalidHeader } = parseSessionContent(content);
 		const header = entries[0];
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
+		const current = this.#sessionFile && this.#journalIdentity(this.#sessionFile);
+		const replaced =
+			current &&
+			this.#publishedIdentity &&
+			(current.ino !== this.#publishedIdentity.ino || current.dev !== this.#publishedIdentity.dev);
 		const foreign: SessionEntry[] = [];
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as SessionEntry;
-			if (!this.#index.has(entry.id)) foreign.push(entry);
+			const existing = this.#index.get(entry.id);
+			if (!existing) foreign.push(entry);
+			else if (replaced && this.#lineFor(existing) !== this.#lineFor(entry)) return undefined;
 		}
+		if (replaced && !foreign.length) return undefined;
 		return foreign;
 	}
 
@@ -1915,6 +1924,7 @@ export class SessionManager {
 			adopted++;
 		}
 		this.#index.setLeaf(leaf);
+		if (this.#sessionFile) this.#recordJournalBaseline(this.#sessionFile);
 		this.#expectedDiskSize = diskSize;
 		if (adopted > 0)
 			logger.warn("Kept session entries another writer added", { sessionFile: this.#sessionFile, adopted });
@@ -2319,13 +2329,14 @@ export class SessionManager {
 	#rewriteContinuationReason(): SessionPersistenceNotice["reason"] | undefined {
 		const reason = this.#continuationReason();
 		if (reason || this.#released || this.#sessionFileRelocating || !this.#sessionFile) return reason;
-		if (this.#expectedDiskSize === null || !this.#claimRebound()) return;
+		if (this.#expectedDiskSize === null) return;
 		const current = this.#journalIdentity(this.#sessionFile);
 		if (!current) return;
 		if (
-			current.ino !== this.#publishedIdentity?.ino ||
-			current.dev !== this.#publishedIdentity.dev ||
-			current.size !== this.#expectedDiskSize
+			(this.#publishedIdentity &&
+				current.size === this.#expectedDiskSize &&
+				(current.ino !== this.#publishedIdentity.ino || current.dev !== this.#publishedIdentity.dev)) ||
+			(this.#claimRebound() && current.size !== this.#expectedDiskSize)
 		)
 			return "replaced";
 		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
@@ -3040,7 +3051,13 @@ export class SessionManager {
 				}
 				const generation = writer.bindingGeneration?.();
 				if (generation !== undefined && this.#continueIfUnowned()) return;
-				if (opening && this.#claimRebound()) unreconciled = true;
+				if (opening && this.#publishedIdentity && this.#sessionFile) {
+					const current = this.#journalIdentity(this.#sessionFile);
+					unreconciled ||=
+						this.#claimRebound() ||
+						current?.ino !== this.#publishedIdentity.ino ||
+						current.dev !== this.#publishedIdentity.dev;
+				}
 				if (unreconciled) {
 					if (!this.#reconcileReopenedJournal(entries)) {
 						this.#continueAfterReplacement();
@@ -3821,7 +3838,8 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
-		this.#recordJournalBaseline(resolvedSessionFile);
+		this.#publishedIdentity = loaded.sourceIdentity;
+		this.#journalGeneration = this.#storage.sessionGeneration?.(this.#sessionId);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -4263,6 +4281,7 @@ export class SessionManager {
 				// holds no bytes this manager wrote, so a recreate-from-memory must
 				// publish against an absent file rather than a stale size.
 				if (sessionPathChanged && !sessionMoved) this.#expectedDiskSize = null;
+				if (sessionMoved) this.#recordJournalBaseline(newSessionFile);
 				this.#artifactManager = null;
 				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.

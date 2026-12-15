@@ -467,6 +467,50 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	it("does not pair bytes from a pending load with a replacement identity", async () => {
+		using dir = TempDir.createSync("omp-loading-replacement-");
+		const { file } = await createSession(dir.path());
+		const storage = new FileSessionStorage();
+		const read = storage.readText.bind(storage);
+		const original = await read(file);
+		const peer = original.replace(before, "X".repeat(before.length));
+		vi.spyOn(storage, "readText").mockImplementationOnce(async target => {
+			const snapshot = await read(target);
+			await fs.writeFile(target + ".new", peer);
+			await fs.rename(target + ".new", target);
+			return snapshot;
+		});
+		const manager = await openFile(file, dir.path(), storage);
+		await manager.rewriteEntries();
+		await manager.close();
+		expect(await read(file)).toBe(peer);
+	});
+
+	it.each(["rewrite", "append", "rename"])(
+		"protects a replacement before the first local claim: %s",
+		async operation => {
+			using dir = TempDir.createSync("omp-unclaimed-replacement-");
+			const { file } = await createSession(dir.path());
+			const reader = await openFile(file, dir.path());
+			const original = await fs.readFile(file, "utf8");
+			const peer = original.replace(before, "X".repeat(before.length));
+			expect(peer).not.toBe(original);
+			await fs.writeFile(`${file}.new`, peer);
+			await fs.rename(`${file}.new`, file);
+			if (operation === "append") reader.appendMessage(userTurn("next turn"));
+			if (operation === "rename") await reader.setSessionName("new title", "user");
+			await reader.rewriteEntries();
+			await reader.close();
+			const saved = await fs.readFile(file, "utf8");
+			expect(userTurnsOf(parseSessionContent(saved).entries.slice(1) as SessionEntry[])[0]).toBe(
+				"X".repeat(before.length),
+			);
+			const local = await fs.readFile(fileOf(reader), "utf8");
+			if (operation === "append") expect(local).toContain("next turn");
+			if (operation === "rename") expect(parseSessionContent(local).titleSlot?.title).toBe("new title");
+		},
+	);
+
 	/** Runs `race` just before each atomic publish to `raced`. */
 	class RacedStorage extends FileSessionStorage {
 		race: (() => void) | undefined;

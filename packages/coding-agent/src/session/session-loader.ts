@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -142,6 +143,7 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	sourceIdentity?: { ino: bigint; dev: bigint };
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -522,8 +524,11 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		const statSize = storage.statSync(filePath).size;
-		return await loadWithKnownSize(filePath, storage, statSize, options);
+		const stat = storage instanceof FileSessionStorage ? statSync(filePath, { bigint: true }) : undefined;
+		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
+		const loaded = await loadWithKnownSize(filePath, storage, size, options);
+		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
 		// through a regular file; restore ENOTDIR so that path error is never
