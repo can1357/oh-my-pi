@@ -6893,7 +6893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #reselectMemoryBlockForBranch(): Promise<void> {
 		if (!branchRecordsMemorySnapshot(this.sessionManager)) return;
-		await this.#tools.refreshBaseSystemPrompt();
+		await this.#tools.proposeHeadRefresh();
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {

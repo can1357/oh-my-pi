@@ -169,7 +169,7 @@ describe("memory snapshot with a replaced system prompt", () => {
 			expect(snapshotCount(sessionManager)).toBe(0);
 
 			const host = {
-				agent: { state: { messages: [], tools: [] } },
+				agent: { state: { messages: [], tools: [] }, commitWireTools: () => undefined },
 				sessionManager,
 				settings,
 				evalPreludes: () => [],
@@ -179,6 +179,7 @@ describe("memory snapshot with a replaced system prompt", () => {
 				isStreaming: () => false,
 				isDisposed: () => false,
 				queuedMessageCount: () => 0,
+				forcedSeq: () => 0,
 				planModeEnabled: () => false,
 			} as unknown as SessionToolsHost;
 			const tools = new SessionTools(host, { baseSystemPrompt: [block] });
@@ -217,7 +218,7 @@ describe("memory snapshot with a replaced system prompt", () => {
 			if (!block) throw new Error("Expected a memory block");
 
 			const host = {
-				agent: { state: { messages: [], tools: [] }, setSystemPrompt: () => {} },
+				agent: { state: { messages: [], tools: [] }, setSystemPrompt: () => {}, commitWireTools: () => undefined },
 				sessionManager,
 				settings,
 				evalPreludes: () => [],
@@ -227,6 +228,7 @@ describe("memory snapshot with a replaced system prompt", () => {
 				isStreaming: () => false,
 				isDisposed: () => false,
 				queuedMessageCount: () => 0,
+				forcedSeq: () => 0,
 				planModeEnabled: () => false,
 				clearMemoryPromotionSnapshot: () => {},
 				clearInheritedProviderPromptCacheKey: () => {},
@@ -239,7 +241,7 @@ describe("memory snapshot with a replaced system prompt", () => {
 				}),
 			});
 
-			await tools.refreshBaseSystemPrompt();
+			await tools.proposeHeadRefresh();
 			expect(snapshotCount(sessionManager)).toBe(0);
 
 			// The next dispatch carries the rebuilt base and records it.

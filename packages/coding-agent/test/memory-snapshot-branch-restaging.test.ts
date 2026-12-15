@@ -343,7 +343,7 @@ describe("memory snapshot on the branch a session continues on", () => {
 			toolCallId: askCallId,
 			toolName: "ask",
 			content: [{ type: "text" as const, text: "User selected: staging" }],
-			details: { question: questions[0].question, options: ["staging"], multi: false, selectedOptions: ["staging"] },
+			details: { answers: [{ name: questions[0].id, question: questions[0].question, answer: "staging" }] },
 			isError: false,
 			timestamp: Date.now(),
 		});
@@ -354,10 +354,7 @@ describe("memory snapshot on the branch a session continues on", () => {
 		const newAnswer: AgentToolResult<AskToolDetails> = {
 			content: [{ type: "text", text: "User selected: production" }],
 			details: {
-				question: questions[0].question,
-				options: ["staging", "production"],
-				multi: false,
-				selectedOptions: ["production"],
+				answers: [{ name: questions[0].id, question: questions[0].question, answer: "production" }],
 			},
 		};
 
