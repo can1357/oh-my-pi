@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When a task effort cap would make `med` and `hi` select the same reasoning depth, `med` now selects the next lower depth if it still exceeds `lo` ([#23069](https://github.com/can1357/oh-my-pi/pull/23069) by [@farnoy](https://github.com/farnoy)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
