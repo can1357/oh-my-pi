@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import {
 	ConcatSink,
 	getBlobsDir,
+	isFsError,
 	isEisdir,
 	isEnoent,
 	isEnotdir,
@@ -552,6 +553,32 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 	}
 }
 
+async function wrappedReadIdentity(file: string, before: fs.BigIntStats, content: string) {
+	const original = { ino: before.ino, dev: before.dev };
+	try {
+		const after = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+		if (!after || !after.isFile() || (after.ino === before.ino && after.dev === before.dev)) return original;
+		const size = Buffer.byteLength(content);
+		if (after.size !== BigInt(size)) return original;
+		const handle = await fs.promises.open(file, "r");
+		try {
+			const current = await handle.stat({ bigint: true });
+			if (current.size !== after.size || !current.isFile()) return original;
+			let offset = 0;
+			for await (const chunk of handle.createReadStream({ encoding: "utf8", autoClose: false, end: size })) {
+				if (!content.startsWith(chunk, offset)) return original;
+				offset += chunk.length;
+			}
+			return offset === content.length ? { ino: current.ino, dev: current.dev } : original;
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		if (isFsError(error)) return original;
+		throw error;
+	}
+}
+
 /** Load and validate a session while retaining malformed-record diagnostics. */
 export async function loadSessionFile(
 	filePath: string,
@@ -572,8 +599,9 @@ export async function loadSessionFile(
 				: undefined;
 		const size = stat ? Number(stat.size) : storage.statSync(filePath).size;
 		if (shouldStreamEntries(storage, size)) return await loadFromOpenedFile(filePath);
-		const loaded = await parseStoredSession(await storage.readText(filePath));
-		if (stat) loaded.sourceIdentity = { ino: stat.ino, dev: stat.dev };
+		const content = await storage.readText(filePath);
+		const loaded = await parseStoredSession(content);
+		if (stat) loaded.sourceIdentity = await wrappedReadIdentity(filePath, stat, content);
 		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running

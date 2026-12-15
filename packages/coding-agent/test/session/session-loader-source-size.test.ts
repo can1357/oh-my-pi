@@ -49,6 +49,75 @@ it.each(["native", "wrapped read", "wrapped stat"])(
 	},
 );
 
+it.each(["before read", "after read"])("retains the matching identity for a wrapped small load: %s", async when => {
+	using dir = TempDir.createSync("omp-small-wrapped-");
+	const file = dir.join("session.jsonl");
+	const next = dir.join("next.jsonl");
+	const journal = (id: string) =>
+		JSON.stringify({ type: "session", id, version: 3, cwd: dir.path(), timestamp: "t" }) + "\n";
+	fs.writeFileSync(file, journal("first"));
+	fs.writeFileSync(next, journal("other"));
+	const expected = when === "before read" ? next : file;
+	const inode = fs.statSync(expected, { bigint: true }).ino;
+	const storage = new FileSessionStorage();
+	const read = storage.readText.bind(storage);
+	storage.readText = async path => {
+		if (when === "before read") fs.renameSync(next, file);
+		const content = await read(path);
+		if (when === "after read") fs.renameSync(next, file);
+		return content;
+	};
+	const result = await loadSessionFile(file, storage);
+	expect(result.entries[0]?.id).toBe(when === "before read" ? "other" : "first");
+	expect(result.sourceIdentity?.ino).toBe(inode);
+});
+
+it("binds a wrapped read to a replacement above the streaming threshold", async () => {
+	using dir = TempDir.createSync("omp-wrapped-large-");
+	const file = dir.join("session.jsonl");
+	const next = dir.join("next.jsonl");
+	fs.writeFileSync(file, "{}");
+	const header = JSON.stringify({ type: "session", id: "large", version: 3, cwd: dir.path(), timestamp: "t" });
+	fs.writeFileSync(next, header + "\n" + " ".repeat(8 * 1024 * 1024));
+	const storage = new FileSessionStorage();
+	const read = storage.readText.bind(storage);
+	storage.readText = async target => {
+		fs.renameSync(next, file);
+		return read(target);
+	};
+	const loaded = await loadSessionFile(file, storage);
+	expect(loaded.entries[0]?.id).toBe("large");
+	expect(loaded.sourceIdentity?.ino).toBe(fs.statSync(file, { bigint: true }).ino);
+});
+
+it.each(["directory", "denied"])("keeps a parsed snapshot if its wrapped path becomes unreadable: %s", async kind => {
+	using dir = TempDir.createSync("omp-wrapped-gone-");
+	const file = dir.join("session.jsonl");
+	fs.writeFileSync(
+		file,
+		JSON.stringify({ type: "session", id: "snapshot", version: 3, cwd: dir.path(), timestamp: "t" }) + "\n",
+	);
+	const original = fs.statSync(file, { bigint: true });
+	const storage = new FileSessionStorage();
+	const read = storage.readText.bind(storage);
+	const stat = spyOn(fs, "statSync");
+	storage.readText = async target => {
+		const content = await read(target);
+		if (kind === "denied")
+			stat.mockImplementationOnce(() => {
+				throw Object.assign(new Error("replacement unreadable"), { code: "EACCES" });
+			});
+		else {
+			fs.renameSync(file, file + ".old");
+			fs.mkdirSync(file);
+		}
+		return content;
+	};
+	const loaded = await loadSessionFile(file, storage).finally(() => stat.mockRestore());
+	expect(loaded.entries[0]?.id).toBe("snapshot");
+	expect(loaded.sourceIdentity?.ino).toBe(original.ino);
+});
+
 it("binds a small native load to the descriptor actually read when the journal is replaced at open", async () => {
 	using dir = TempDir.createSync("omp-small-inode-");
 	const file = dir.join("small.jsonl");
