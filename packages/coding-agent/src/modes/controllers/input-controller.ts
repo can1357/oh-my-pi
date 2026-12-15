@@ -2578,8 +2578,7 @@ export class InputController {
 		}
 		const live = this.ctx.viewSession.requests?.live;
 		if (!live) this.ctx.showStatus("No request in flight");
-		else if (live.restart()) this.ctx.showStatus("Aborting the request to retry it");
-		else this.ctx.showStatus("The request is already being aborted");
+		else if (!live.restart()) this.ctx.showStatus("The request is already being aborted");
 	}
 
 	/**
@@ -2733,15 +2732,15 @@ export class InputController {
 		}
 
 		this.ctx.updatePendingMessagesDisplay();
-		if (queuedCount === messages.length) {
+		// A message sent right away shows in the transcript; only the ones left waiting need a status.
+		const waiting = startImmediately ? queuedCount - 1 : queuedCount;
+		if (queuedCount === messages.length && waiting > 0) {
 			this.ctx.showStatus(
 				startImmediately
-					? queuedCount === 1
-						? "Sent queued message"
-						: `Sent first message; queued ${queuedCount - 1} for later yields`
-					: queuedCount === 1
+					? `Sent first message; queued ${waiting} for later yields`
+					: waiting === 1
 						? "Queued message for when the agent yields"
-						: `Queued ${queuedCount} messages for when the agent yields`,
+						: `Queued ${waiting} messages for when the agent yields`,
 				feedback.state,
 			);
 		}

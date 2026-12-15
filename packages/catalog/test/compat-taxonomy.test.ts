@@ -16,6 +16,12 @@ describe("classifyModel", () => {
 		// The class namespace does not compete with the product family.
 		["litellm", "mistral.mixtral-8x7b-instruct-v0:1", { class: "mistral", family: "mixtral" }],
 		["litellm", "mistral.mistral-large-2402-v1:0", { class: "mistral", family: "mistral" }],
+		// Hosts that drop the dot: two lone digits are major and minor.
+		["venice", "claude-opus-45", { class: "anthropic", family: "opus", revision: "4.5.0" }],
+		["venice", "openai-gpt-52-codex", { class: "openai", family: "codex", revision: "5.2.0" }],
+		["venice", "openai-gpt-62-astra", { class: "openai", revision: "6.2.0" }],
+		["azure", "gpt-35-turbo", { class: "openai", family: "gpt", revision: "3.5.0" }],
+		["openai", "gpt-5.5", { class: "openai", family: "gpt", revision: "5.5.0" }],
 		// Bare o-series names carry no revision.
 		["openai", "o3", { class: "openai", family: "o-series" }],
 		["openai", "o3-mini", { class: "openai", family: "o-series", revision: "3.0.0" }],

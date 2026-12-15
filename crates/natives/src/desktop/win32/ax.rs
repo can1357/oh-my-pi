@@ -1104,7 +1104,7 @@ fn pattern_error(name: &'static str) -> impl Fn(uiautomation::Error) -> DesktopE
 /// Handle for `element` carrying the `RuntimeId` that identifies it across
 /// reads, or none when the element reports none. Read as a property:
 /// `UIElement::get_runtime_id` leaks the array UI Automation returns.
-fn uia_handle(element: UIElement) -> AxHandle {
+pub(in super::super) fn uia_handle(element: UIElement) -> AxHandle {
 	let runtime_id = match element
 		.get_property_value(UIProperty::RuntimeId)
 		.and_then(|value| value.get_value())
@@ -1537,6 +1537,7 @@ impl AxBackend for Win32Ax {
 			title: optional(element.get_name()),
 			value: value(element),
 			description: optional(element.get_help_text()),
+			url: None,
 			enabled: element.is_enabled().unwrap_or(false),
 			focused: element.has_keyboard_focus().unwrap_or(false),
 			bounds,
@@ -1545,7 +1546,7 @@ impl AxBackend for Win32Ax {
 			identity: None,
 			partial: false,
 			label_complete: false,
-			selected: false,
+			selected: None,
 			role_name: None,
 			unread_children: 0,
 		})
@@ -2069,7 +2070,7 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		let off_side: HWND = handle(words[3]);
 		app.window = window;
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
@@ -2084,9 +2085,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxSetValue {
 				reference: nodes[0].ref_.clone(),
 				value:     value.to_string(),
@@ -2557,7 +2559,7 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		app.window = window;
 		app.until("other activated");
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
 		let token = CancellationSource::default().token();
 		let target = Target::Window(window.expose_provenance().to_string());
 		// SAFETY: GetForegroundWindow has no preconditions.
@@ -2566,9 +2568,10 @@ public static class Fixture {
 			let query = AxQuery { title: Some(name.to_string()), ..AxQuery::default() };
 			let request =
 				Request::AxQuery { target: target.clone(), query, reply: flume::unbounded().0 };
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxPerform {
 				reference: nodes[0].ref_.clone(),
 				action:    "press".to_string(),

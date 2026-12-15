@@ -98,6 +98,30 @@ test("the native composer cache fact describes the next message only when cache 
 	});
 });
 
+test("a goal's budget outlasts the branch as the native composer bar narrows", () => {
+	const env = corpusEnvironment("dark");
+	createRoot(dispose => {
+		try {
+			const facts = signal<StatusFacts>({
+				...corpusStatusFacts(),
+				git: { branch: "main", status: { staged: 1, unstaged: 2, untracked: 0 }, pr: null },
+				goal: { enabled: true, paused: false, status: "active", tokensUsed: 1200, tokenBudget: 5000, showBudget: true },
+			});
+			const { extras } = composerFacts({ settings: () => ({ preset: "default" }), facts });
+			if (!isUiNode(extras)) throw new Error("Expected the composer extras node");
+			const segs = (describeTree(extras, env) as NativeNode).c ?? [];
+			const priority = (key: string): number => {
+				const value = segs.find(seg => seg.key === key)?.p?.priority;
+				if (typeof value !== "number") throw new Error(`fact ${key} has no priority`);
+				return value;
+			};
+			expect(priority("mode")).toBeGreaterThan(priority("git"));
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("the composer model chip keeps the user's model display options", () => {
 	createRoot(dispose => {
 		try {

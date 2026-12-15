@@ -1888,7 +1888,12 @@ function foldUserMessagesIntoToolResults(messages: Message[]): Message[] {
 	const folded: Message[] = [];
 	for (const msg of messages) {
 		const previous = folded.at(-1);
-		if (previous?.role !== "toolResult" || (msg.role !== "user" && msg.role !== "developer") || msg.providerPayload) {
+		if (
+			previous?.role !== "toolResult" ||
+			(msg.role !== "user" && msg.role !== "developer") ||
+			msg.providerPayload ||
+			(msg.role === "developer" && msg.additionalTools)
+		) {
 			folded.push(msg);
 			continue;
 		}

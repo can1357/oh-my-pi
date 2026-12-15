@@ -2,12 +2,63 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
+- `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
+- `images.evictionStep` sets how much of the provider's image limit is dropped at once when a conversation goes over it (default 25%; `0` drops exactly the excess and breaks the cache on every new image)
+- Computer use shows its own animated cursor gliding to where it clicks, drags and scrolls, separate from your pointer and left out of screenshots (macOS, Windows, X11 with a compositor). Turn it off with `computer.agentCursor`.
+- Computer use can draw annotations on a window-sized canvas and show them over that window as a click-through layer, without reading the screen or asking for capture or control. While shown (60 s by default, across later calls), new strokes draw on, labels type in and marks fade or glide live. A window retitle, a failed canvas call or releasing control keeps the drawing.
+- Computer use can read one window's private pixels with `win.captureScoped()` or sample a short live frame feed with `win.frames()`, each after you confirm the exact window.
+- `win.axDelta()` reports what changed in a window's accessibility tree since the last read.
+- On macOS, accessibility trees show where links, web areas and file rows lead (`url="…"`), and `win.axDelta()` reports a page navigation as a changed web area.
+- With foreground control, computer use can run a scoped gesture (press, move, hold keys, scroll) on one window after you confirm its exact steps, and look at the window between steps of a hold.
+- `win.paste()` pastes plain text, rendered Markdown or HTML into one field after you confirm the exact content.
+- Computer use can read an already-connected remote viewer window (such as Screen Sharing) after you confirm it, without sending it input.
+- `computer.systemAudio.record()` records machine-wide audio output in real time (quiet stretches stay as silence) after you confirm each recording, and saves it only to a new `.wav` you named.
+- `computer.features()` reports which of these the current platform supports; `tools.approval` keys such as `computer.paste: deny` refuse an operation without asking.
+- `/btw` notes in Tern have Follow up and Steer with this, and right-click copies the whole conversation
+- Typing `@` completes file paths, with ghost text, in ask form answers, `n` notes and other dialog editors, as in the main composer
+- In kitty and Ghostty, inline images are sent as paths of their files in the blob store instead of their data once the terminal confirms it can read them, so resizes and redraws with images stay fast. Not used over SSH or inside tmux, screen or zellij; `PI_NO_KITTY_FILES=1` turns it off
+
 ### Changed
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
+- MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
+- Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
+- Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
+- Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
+- After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
+
+### Removed
+
+- The `provider.appendOnlyContext` setting: every session now keeps its system prompt and tool specs stable across turns, so provider prompt caches hit without opting in; an existing value in your config is dropped on load
+- The `system-prompt-digest` session entry; sessions now record the prompt and tool definitions they were sent with as `committed-head` entries
+- A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
+- In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
+- Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
 
 ### Fixed
 
+- The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
+- The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
+- Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
+- Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
+- The mention picker (`^`, `@`) spans the full width like slash completion, with its scrollbar on the right edge and facts such as context and price aligned against it
+- `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.
+- Computer-use drawings scale to thousands of marks: `{op:"addMany", marks}` adds a batch in one call, canvases hold 16,384 marks, `strokeWidth: 0` draws fill-only shapes, and canvas errors name the limit or the valid ops.
+- On macOS, computer-use element clicks no longer hit whatever covers a control's center, and accessibility reads cope better with busy apps, huge tables and freshly opened Chromium/Electron windows.
+- On macOS, a background `el.click()` on a control scrolled out of view scrolls it into view once (when it offers scroll-into-view), checks it again and clicks it instead of refusing; accessibility reads stop at the call's remaining time instead of overrunning it.
+- Computer-use reads right after input to a window wait briefly for its UI to settle instead of showing the UI from before the input.
+- A computer-use window handle whose window closed now says the window is no longer listed and how to pick it again, instead of "no window matches"; an app filter that finds no window says whether the app is running without a window or not running at all.
+- When computer-use input fails in the background and then in the takeover fallback, the error gives both causes and says whether the takeover sent nothing, part of the input, or possibly all of it.
+- Computer-use refusals because you were using the app (`UserIntervened`), and background refusals the tool cannot fall back from, say what to do next instead of only that nothing was sent.
+- A computer-use `wait(predicate)` that times out names its optional `label`, poll count and elapsed time, and says the condition stayed false rather than implying the input failed.
+- Code inside `computer.run` that uses `computer` instead of `desktop` works instead of failing with `computer is not defined`.
+- Browser popup notices no longer suggest `computer.window(id)` in sessions where the computer helpers are unavailable.
+- `win.presentCanvas()` returns `{canvas, presented, durationMs}` instead of nothing, in JavaScript and Python.
+- An empty computer-use `find()` from a search cut short by a huge window now says the search was partial instead of implying the element is absent.
+- Computer-use key chords accept named punctuation such as `cmd+minus`, `equal`, `comma`, `period`, `slash` and `bracketleft` (main keyboard, never the keypad), and an unknown key name suggests close matches.
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
@@ -19,6 +70,11 @@
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
+- An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
+- Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
+- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
+- Hovering a background job under the working row shows its whole command
+- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
 
 ## [19.6.1] - 2026-12-14
 

@@ -1815,10 +1815,7 @@ export class SelectorController {
 			if (result.reopenAsk) {
 				done();
 				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-				if (!reanswer) {
-					this.ctx.showStatus("Re-answer cancelled", feedback.state);
-					return;
-				}
+				if (!reanswer) return;
 				result = await this.ctx.session.navigateTree(entryId, {
 					summarize,
 					customInstructions,
@@ -1829,13 +1826,11 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				this.ctx.showStatus("Branch summarization cancelled", feedback.state);
 				reopen?.();
 				return;
 			}
 			if (result.cancelled) {
 				done();
-				this.ctx.showStatus("Rewind cancelled", feedback.state);
 				return;
 			}
 			const fastRewind =
@@ -1873,16 +1868,12 @@ export class SelectorController {
 			}
 			done();
 			if (result.askReanswerCommitted) {
-				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				// Unlike a live `ask`, a re-answer leaves the agent idle: resume it only now, after the
 				// rebuild, so the resumed turn never renders against the stale transcript (issue #6483).
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
-			if (turn === "retry") {
-				this.ctx.showStatus("Retrying the turn", feedback.state);
-				return;
-			}
+			if (turn === "retry") return;
 			const moved =
 				at < 0
 					? "Navigated to selected point"
@@ -2455,14 +2446,12 @@ export class SelectorController {
 		// Clear and re-render the chat
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
-		this.ctx.showStatus(
-			target.movedFrom
-				? `Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`
-				: movedProject
-					? `Resumed session in ${shortenPath(newCwd)}`
-					: "Resumed session",
-			target.movedFrom || movedProject ? feedback.hint : feedback.state,
-		);
+		if (target.movedFrom)
+			this.ctx.showStatus(
+				`Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`,
+				feedback.hint,
+			);
+		else if (movedProject) this.ctx.showStatus(`Resumed session in ${shortenPath(newCwd)}`, feedback.hint);
 		if (directoryUnavailable) {
 			this.ctx.showWarning(
 				`Session directory ${shortenPath(recordedCwd)} is missing or cannot be entered; continuing in ${shortenPath(newCwd)}`,
@@ -2524,10 +2513,7 @@ export class SelectorController {
 			"This will permanently delete the current session.\nYou will be returned to the session selector.",
 		);
 
-		if (!confirmed) {
-			this.ctx.showStatus("Delete cancelled", feedback.state);
-			return;
-		}
+		if (!confirmed) return;
 
 		if (!(await this.#detachActiveSessionBeforeDeletion(sessionFile))) {
 			this.ctx.showStatus("Delete cancelled", feedback.state);

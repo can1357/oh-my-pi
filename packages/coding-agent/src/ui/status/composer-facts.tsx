@@ -48,9 +48,13 @@ const HOMED: Partial<Record<StatusLineSegmentId, true>> = {
 	vim: true,
 };
 
-/** Facts that outlast every other as the native bar narrows. */
+/**
+ * Facts that outlast every other as the native bar narrows (a phone's): among them the mode the
+ * session runs in (plan, a goal and its budget, a loop and its limit), which the user set and must see.
+ */
 const PINNED: Partial<Record<StatusLineSegmentId, true>> = {
 	model: true,
+	mode: true,
 	context_pct: true,
 	context_total: true,
 	git: true,

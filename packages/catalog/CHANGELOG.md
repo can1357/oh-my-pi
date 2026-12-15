@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+
 ### Added
 
 - Added the `streamFunctionCallArguments` compat flag, on for Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API.
+- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI, ChatGPT sign-in (`openai-codex`) and OpenCode Go, the hosts verified to pass `additional_tools` input items through
 
 ## [19.6.1] - 2026-12-14
 

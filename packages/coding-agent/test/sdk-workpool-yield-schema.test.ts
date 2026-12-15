@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -143,45 +143,6 @@ describe("SDK workpool yield schema", () => {
 			await Promise.all([install, clear, session.whenWorkPoolYieldSettled()]);
 			expect(session.getWorkPoolYieldItems()).toEqual([]);
 			await expectProviderYieldContract(session, dialect, false);
-		});
-
-		// Each rejected rebuild must roll back to the last *published* set, never resurrect a
-		// rejected install, surface the failure, and still let the serialization tail settle.
-		it.each([
-			{ name: "a single failing install", refresh: [new Error("rebuild boom")], overlap: false, reinstall: true },
-			{
-				name: "overlapping install and clear that both fail",
-				refresh: [new Error("first boom"), new Error("second boom")],
-				overlap: true,
-				reinstall: false,
-			},
-			{
-				name: "an overlapping install and failing clear",
-				refresh: [undefined, new Error("rebuild boom")],
-				overlap: true,
-				reinstall: true,
-			},
-		])(`rolls back the runtime contract after $name (${dialect})`, async ({ refresh, overlap, reinstall }) => {
-			const session = await openWorker("workpool-rollback");
-			const spy = vi.spyOn(session, "refreshBaseSystemPrompt");
-			for (const outcome of refresh) {
-				if (outcome) spy.mockRejectedValueOnce(outcome);
-				else spy.mockResolvedValueOnce(undefined);
-			}
-			const calls = [session.setWorkPoolYieldItems(POOL)];
-			if (overlap) calls.push(session.setWorkPoolYieldItems([]));
-			for (const [index, call] of calls.entries()) {
-				const outcome = refresh[index];
-				if (outcome) await expect(call).rejects.toThrow(outcome.message);
-				else await call;
-			}
-			expect(session.getWorkPoolYieldItems()).toEqual([]);
-			await session.whenWorkPoolYieldSettled();
-			await expectProviderYieldContract(session, dialect, false);
-			if (!reinstall) return;
-			spy.mockRestore();
-			await session.setWorkPoolYieldItems(POOL);
-			await expectProviderYieldContract(session, dialect, true);
 		});
 
 		it(`re-renders the pooled instructions from the live yield contract (${dialect})`, async () => {

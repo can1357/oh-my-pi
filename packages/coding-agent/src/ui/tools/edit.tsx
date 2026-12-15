@@ -380,9 +380,9 @@ function editHead(facts: HeadFacts): ToolHead {
 	};
 }
 
-/** A file's diff: hunks for Tern, the compact text for the terminal. */
-function DiffNode(props: { readonly diff: string; readonly path: string }): JSXNode {
-	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} />;
+/** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
+function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
+	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
 }
 
 /** A file's section in a multi-file view: path and its `+a −r` head. */
@@ -568,7 +568,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 					) : preview.notice ? (
 						<NoteText message={preview.notice} />
 					) : (
-						<DiffNode diff={preview.diff ?? ""} path={preview.path} />
+						<DiffNode diff={preview.diff ?? ""} path={preview.path} stream={spinning} />
 					)}
 				</FileSection>,
 			);
@@ -583,7 +583,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		const text = diff ?? str(args.newText) ?? str(args.new_string) ?? str(args.patch);
 		if (previewDiff || (diff && args.op)) {
 			diffText = previewDiff ?? diff ?? "";
-			body.push(<DiffNode diff={diffText} path={facts.rawPath} />);
+			body.push(<DiffNode diff={diffText} path={facts.rawPath} stream={spinning} />);
 		} else if (text) {
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (context.editDiffPreview) {
@@ -593,7 +593,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			else if (preview.diff) {
 				diffText = preview.diff;
 				line = preview.firstChangedLine;
-				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} />);
+				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} stream={spinning} />);
 			}
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };

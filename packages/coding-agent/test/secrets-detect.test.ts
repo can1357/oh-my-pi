@@ -110,6 +110,7 @@ test.each([
 	"Screenshot_2026-12-03_11-49-51.png",
 	"report-Q4_FINAL_v3.docx",
 	"PrayStation_POEM_6_DOME_1080p.mp4",
+	"nvidia-580xx-dkms-580.196.07-2",
 	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",

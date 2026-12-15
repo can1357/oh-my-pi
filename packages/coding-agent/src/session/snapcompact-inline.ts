@@ -43,6 +43,7 @@ import systemFramesNote from "../prompts/system/snapcompact-system-frames-note.m
 import systemStub from "../prompts/system/snapcompact-system-stub.md" with { type: "text" };
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
+import { steppedExcess } from "./provider-image-budget";
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -51,6 +52,8 @@ export interface SnapcompactInlineOptions {
 	renderToolResults: boolean;
 	/** Frame variant override; `"auto"`/omitted picks the provider's eval winner. */
 	shape?: snapcompact.ShapeVariantName | "auto";
+	/** Percent of the image cap swaps are given back in when images push them over it (`images.evictionStep`). */
+	evictionStepPercent?: number;
 }
 
 /**
@@ -352,9 +355,14 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 	// Images that arrived after a swapped item (a pasted screenshot, an image
 	// tool result) can push the request over the cap. Give back the newest
 	// swaps first: reverting them to text keeps every real image, whereas the
-	// downstream clamp would drop the oldest ones.
+	// downstream clamp would drop the oldest ones. Frames are given back in
+	// quarter-cap steps (`steppedExcess`), so the next few images fit without
+	// retracting, and rewriting, another sent item each time.
 	const retracted: InlineSwapPlan["retracted"] = { toolResults: [], systemPrompt: undefined };
-	while (input.existingImages + frames > imageLimit) {
+	const over = input.existingImages + frames - imageLimit;
+	const step = input.options.evictionStepPercent;
+	const target = over > 0 ? imageLimit - (steppedExcess(over, imageLimit, step) - over) : imageLimit;
+	while (input.existingImages + frames > target) {
 		const swap = toolResults.pop();
 		if (!swap) break;
 		retracted.toolResults.push({ id: swap.id, frames: swap.frames });
@@ -388,7 +396,14 @@ function stampCapRetractions(
 		plan,
 		scan,
 		imageLimit,
-	}: { original: readonly Message[]; plan: InlineSwapPlan; scan: InlineContextScan; imageLimit: number },
+		evictionStepPercent,
+	}: {
+		original: readonly Message[];
+		plan: InlineSwapPlan;
+		scan: InlineContextScan;
+		imageLimit: number;
+		evictionStepPercent: number | undefined;
+	},
 ): boolean {
 	if (plan.retracted.toolResults.length === 0 && !plan.retracted.systemPrompt) return false;
 	const toolResultIndex = new Map(scan.toolResults.map(built => [built.candidate.id, built.index]));
@@ -416,8 +431,11 @@ function stampCapRetractions(
 		images += messageImageCount(original[end]);
 		if (prompt && end === promptIndex) images += prompt.frames;
 		while (next < swaps.length && swaps[next].index === end) images += swaps[next++].frames;
+		// Mirrors `planInlineSwaps`: tool results give back a stepped excess, the prompt only the real one.
 		let excess = images - imageLimit;
-		for (let swap = next - 1; swap >= 0 && excess > 0; swap--) {
+		let toFree = excess > 0 ? steppedExcess(excess, imageLimit, evictionStepPercent) : excess;
+		for (let swap = next - 1; swap >= 0 && toFree > 0; swap--) {
+			toFree -= swaps[swap].frames;
 			excess -= swaps[swap].frames;
 			if (swaps[swap].retracted && !retractedBy.has(swaps[swap].index)) retractedBy.set(swaps[swap].index, end);
 		}
@@ -759,6 +777,7 @@ export class SnapcompactInlineTransformer {
 			renderSystemPrompt: this.options.renderSystemPrompt,
 			renderToolResults: this.options.renderToolResults,
 			shape: this.options.shape,
+			evictionStepPercent: this.options.evictionStepPercent,
 		};
 		if (!options.renderToolResults) this.#toolCache.clear();
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
@@ -874,7 +893,17 @@ export class SnapcompactInlineTransformer {
 			}
 		}
 
-		if (stampCapRetractions(messages, { original: context.messages, plan, scan, imageLimit })) changed = true;
+		if (
+			stampCapRetractions(messages, {
+				original: context.messages,
+				plan,
+				scan,
+				imageLimit,
+				evictionStepPercent: options.evictionStepPercent,
+			})
+		) {
+			changed = true;
+		}
 
 		if (!changed) return context;
 		return { ...context, systemPrompt, messages };
