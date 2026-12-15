@@ -17,6 +17,7 @@ import {
 	OpenAIAttr,
 	OmpGenAIAttr,
 	recordHandoff,
+	recordJudgmentTelemetry,
 	recordManualChatTelemetry,
 	resolveTelemetry,
 	type TelemetryHookContext,
@@ -200,6 +201,31 @@ describe("agent-loop OTEL instrumentation", () => {
 		exporter.reset();
 		const off = await run([{ content: ["hello"], usage }]);
 		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
+	});
+
+	it("adds Judgment cost attributes to judgment and manually recorded chat spans", async () => {
+		const telemetry = resolveTelemetry({ judgmentAttributes: true }, undefined);
+		const usage = fullUsage({ input: 10, output: 5, cacheRead: 2, cacheWrite: 3, totalTokens: 20 });
+		const judgmentCost = {
+			[JudgmentAttr.LlmProvider]: "mock-provider",
+			[JudgmentAttr.UsageNonCachedInputTokens]: 10,
+			[JudgmentAttr.UsageCacheReadInputTokens]: 2,
+			[JudgmentAttr.UsageCacheCreationInputTokens]: 3,
+		};
+
+		await recordJudgmentTelemetry(telemetry, {
+			provider: "mock-provider",
+			model: "judge-model",
+			purpose: "test",
+			usage,
+			stopReason: "stop",
+			startTime: Date.now(),
+		});
+		expect(findSpan("judgment judge-model")?.attributes).toMatchObject(judgmentCost);
+
+		const model = createMockModel({ id: "mock-model", provider: "mock-provider" });
+		await recordManualChatTelemetry(telemetry, { model, usage, finishReason: "stop", stepNumber: 0 });
+		expect(findSpan("chat mock-model")?.attributes).toMatchObject(judgmentCost);
 	});
 
 	it("stamps the configured user on every span, as a Judgment end user only with judgmentAttributes", async () => {
