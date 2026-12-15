@@ -109,9 +109,27 @@ curl -fsSL https://omp.sh/install | sh -s -- --uninstall
 & ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
 ```
 
-The uninstaller removes what the install scripts installed: the standalone binary (`~/.local/bin/omp`, or `$PI_INSTALL_DIR/omp`; on Windows `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added) or the bun global package. It also removes an npm global install of `@oh-my-pi/pi-coding-agent`. For a Homebrew install it prints `brew uninstall omp` for you to run.
+The uninstaller removes only what the install scripts installed:
 
-omp keeps its state in `~/.omp` (`$HOME/$PI_CONFIG_DIR` when that is set, plus `$XDG_*_HOME/omp` if you ran `omp config init-xdg`): sessions, settings, credentials, caches, and the git worktrees omp created. The uninstaller keeps that state unless you confirm its prompt, which only interactive runs show (PowerShell, or `sh install.sh --uninstall`); `curl … | sh` runs never prompt, so they never delete it on their own. Pass `--purge` (PowerShell: `-Purge`) to uninstall and delete the state without a prompt. Shell completion files and `PATH` lines you added yourself stay in place.
+- **Standalone binary**: `~/.local/bin/omp` (`$PI_INSTALL_DIR/omp` when `$PI_INSTALL_DIR` is set)
+- **Windows**: `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added
+- **bun global package**; an npm global install of `@oh-my-pi/pi-coding-agent` is removed too
+- **Homebrew**: not uninstalled automatically; it prints `brew uninstall omp` for you to run
+
+omp's state — sessions, settings, credentials, caches, and the git worktrees omp created — lives in:
+
+- `~/.omp`, or `$HOME/$PI_CONFIG_DIR` when `$PI_CONFIG_DIR` is set
+- `$XDG_*_HOME/omp` as well, if you ran `omp config init-xdg`
+
+Whether the uninstaller deletes that state depends on how you run it:
+
+| How you run it                                           | State                                 |
+| -------------------------------------------------------- | ------------------------------------- |
+| Interactive (PowerShell, or `sh install.sh --uninstall`) | Prompts; deleted only if you confirm  |
+| `curl … \| sh`                                           | Never prompts; always kept            |
+| With `--purge` (PowerShell: `-Purge`)                    | No prompt; deleted                    |
+
+Shell completion files and `PATH` lines you added yourself always stay in place.
 
 ### Shell completions
 

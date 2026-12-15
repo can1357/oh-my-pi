@@ -106,9 +106,27 @@ curl -fsSL https://omp.sh/install | sh -s -- --uninstall
 & ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
 ```
 
-安装脚本当初装了什么，卸载程序就清什么：独立二进制（`~/.local/bin/omp`，或 `$PI_INSTALL_DIR/omp`；Windows 上是 `%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目），或者 bun 全局包。npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除。Homebrew 安装的，卸载程序会打印 `brew uninstall omp`，由你自己执行。
+卸载程序只移除安装脚本装过的内容：
 
-omp 的状态都放在 `~/.omp`（如果设置了 `$HOME/$PI_CONFIG_DIR`，就是那个目录；如果运行过 `omp config init-xdg`，还会用到 `$XDG_*_HOME/omp`）：会话、设置、凭据、缓存，还有 omp 创建的 git worktree。这些状态默认保留，只有你在提示里确认，才会删除；提示只在交互式运行时出现（PowerShell，或 `sh install.sh --uninstall`）。`curl … | sh` 这类运行从不弹提示，因此不会自行删掉状态。想卸载时把状态一并删掉、又不想被问，就加上 `--purge`（PowerShell：`-Purge`）。你自己添加的 shell 补全文件和 `PATH` 条目会原样保留。
+- **独立二进制**：`~/.local/bin/omp`（设置了 `$PI_INSTALL_DIR` 时为 `$PI_INSTALL_DIR/omp`）
+- **Windows**：`%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目
+- **bun 全局包**；npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除
+- **Homebrew**：不会自动卸载，只打印 `brew uninstall omp`，由你自己执行
+
+omp 的状态包括会话、设置、凭据、缓存，以及 omp 创建的 git worktree，存放在：
+
+- `~/.omp`；设置了 `$PI_CONFIG_DIR` 时为 `$HOME/$PI_CONFIG_DIR`
+- 运行过 `omp config init-xdg` 的，还包括 `$XDG_*_HOME/omp`
+
+卸载时这些状态是否删除，取决于运行方式：
+
+| 运行方式 | 状态 |
+| --- | --- |
+| 交互式运行（PowerShell，或 `sh install.sh --uninstall`） | 弹出提示，确认后才删除 |
+| `curl … \| sh` | 不弹提示，始终保留 |
+| 加上 `--purge`（PowerShell：`-Purge`） | 不弹提示，直接删除 |
+
+你自己添加的 shell 补全文件和 `PATH` 条目一律保留。
 
 ### Shell 补全
 
@@ -334,7 +352,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 以下独立的小写单词可以让某一轮启用特定的智能体行为：
 
 - `ultrathink` — 要求进行仔细的多步推理，并使用支持的最高自动思考强度。
-- `chillax` — 要求简短推理；在支持逐消息思考强度的模型上，将思考强度降到最低，回合进行中也会生效。
+- `chillax` — 要求简短推理；在支持逐消息思考强度的模型上，将思考强度降到最低，一轮进行中也会生效。
 - `orchestrate` — 通过并行子智能体完成大量相互独立的工作，并逐阶段验证。
 - `workflowz` — 使用当前的 `task` 工具构建确定性的多子智能体工作流。
 
@@ -345,7 +363,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 斜杠命令会改变整个会话的运行方式：
 
 - `/vibe` — 进入 [Vibe 模式](docs/vibe-mode.md)：以导演身份驱动持久化的 `fast`/`good` worker 会话，自身仅使用 `read` 工具集。
-- `/fresh` — 重置提供商的流状态（过期的提示缓存、卡住的流），不改变本地对话记录。参见 [Session operations](docs/session-operations-export-share-fork-resume.md#fresh)。
+- `/fresh` — 重置提供商的流状态（过期的提示词缓存、卡住的流），不改变本地对话记录。参见 [Session operations](docs/session-operations-export-share-fork-resume.md#fresh)。
 
 ## 六十多个提供商、上千个模型，_只需一次 /model_。
 
@@ -496,7 +514,7 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 | keys          | Kitty 键盘协议，带 xterm 回退 · PHF 完美哈希查找                      | phf                                       |   1,740 |
 | ast           | ast-grep 模式匹配与结构化重写                                         | ast-grep-core                             |   1,510 |
 | diff          | 为工具和预览提供结构化文件 diff                                       | 自研                                      |   1,030 |
-| pty           | 为 sudo · ssh 交互式提示分配原生 PTY                                  | in-tree                                   |     630 |
+| pty           | 为 sudo · ssh 交互式提示分配原生 PTY                                  | 自研                                      |     630 |
 | crash_handler | 原生崩溃捕获与上报                                                    | 自研                                      |     610 |
 | highlight     | 语法高亮 · 11 种语义类别 · 30+ 个别名                                 | syntect                                   |     550 |
 | appearance    | Mode 2031 + 通过 CoreFoundation FFI 实现 macOS 原生深色/浅色检测      | core-foundation                           |     450 |
@@ -515,11 +533,11 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 
 ## 四种入口：_交互式_、_单次执行_、RPC 和 ACP。
 
-同一个引擎，四种封装。`omp` 运行 TUI。`omp -p` 回答单个提示后退出。Node SDK 把会话嵌入你的进程。`omp --mode rpc` 和 `omp acp` 通过 stdio 把控制权交给另一个程序。
+同一个引擎，四种封装。`omp` 运行 TUI。`omp -p` 回答单个提示词后退出。Node SDK 把会话嵌入你的进程。`omp --mode rpc` 和 `omp acp` 通过 stdio 把控制权交给另一个程序。
 
 ### 交互式——拿不准时，智能体会问你
 
-TUI 是默认界面。工具调用渲染为卡片，编辑在写入磁盘前可预览，遇到歧义时则通过 `ask` 工具处理——这是智能体可以在回合中途弹出的表单，并预先选中它推荐的选项。其余操作都可以用键盘完成。
+TUI 是默认界面。工具调用渲染为卡片，编辑在写入磁盘前可预览，遇到歧义时则通过 `ask` 工具处理——这是智能体可以在一轮进行中弹出的表单，并预先选中它推荐的选项。其余操作都可以用键盘完成。
 
 同样的表单也会以 elicitation 的形式通过 ACP 呈现，编辑器无需自己编写对话框。
 
@@ -550,7 +568,7 @@ await session.prompt("list .ts files");
 
 `omp --mode rpc`
 
-适用于非 Node 的嵌入方，或需要进程隔离的场景。输入 NDJSON 命令，输出响应帧和事件帧；每个提示以各自的 `prompt_result` 结束。`--mode rpc-ui` 会额外以 `extension_ui_request` 帧的形式发送工具卡片、选择器和对话框，宿主必须应答；`--no-ui` 则连扩展对话框也不会发送，适用于没有 UI 的宿主。
+适用于非 Node 的嵌入方，或需要进程隔离的场景。输入 NDJSON 命令，输出响应帧和事件帧；每个提示词以各自的 `prompt_result` 结束。`--mode rpc-ui` 会额外以 `extension_ui_request` 帧的形式发送工具卡片、选择器和对话框，宿主必须应答；`--no-ui` 则连扩展对话框也不会发送，适用于没有 UI 的宿主。
 
 ```
 $ omp --mode rpc --no-session
@@ -565,7 +583,7 @@ $ omp --mode rpc --no-session
 `omp acp`
 
 基于 JSON-RPC 的 [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol)。当编辑器声明了相应能力时，工具 I/O 会经由编辑器路由，写入操作需通过 `session/request_permission` 授权。
-收到 SIGTERM 或 SIGHUP 时，`omp acp` 会把正在进行的回合标记为已中断；之后可用 `omp --restore` 恢复。
+收到 SIGTERM 或 SIGHUP 时，`omp acp` 会把正在进行的这一轮标记为已中断；之后可用 `omp --restore` 恢复。
 
 | omp 工具     | ACP 路由                            |
 | ------------ | ----------------------------------- |
