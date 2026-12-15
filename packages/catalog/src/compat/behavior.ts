@@ -85,6 +85,8 @@ export function retryResetTimezoneOffsetFor(provider: string, baseUrl?: string):
 export interface ApiRouteMatch {
 	/** Transport API the id rides. */
 	api: string;
+	/** Provider endpoint when several routes share a transport API. */
+	endpoint?: string;
 	/** Wire id after prefix stripping, when the route declares `strip-prefix`. */
 	requestModelId?: string;
 	/** True when no explicit `route` matched and the table's `default` API was returned. */
@@ -103,6 +105,7 @@ export function apiRouteFor(provider: string, model: string): ApiRouteMatch | un
 	for (const route of table.routes) {
 		if (!matchesList(route.match, model, lower)) continue;
 		const out: ApiRouteMatch = { api: route.api };
+		if (route.endpoint !== undefined) out.endpoint = route.endpoint;
 		if (route.stripPrefix) {
 			const prefix = route.match.prefix?.find(candidate => model.startsWith(candidate));
 			if (prefix) out.requestModelId = model.slice(prefix.length);

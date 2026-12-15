@@ -209,9 +209,12 @@ function parseApiRoutes(node: KdlNodeView): CompiledApiRoutes {
 		if (child.children) malformed(child);
 		const values = positionalStrings(child);
 		if (values.length !== 1 || !values[0]) malformed(child);
-		const match = matchListFromProps(child, ["strip-prefix"]);
+		const match = matchListFromProps(child, ["strip-prefix", "endpoint"]);
 		if (!hasMatchers(match)) malformed(child);
 		const route: CompiledApiRoutes["routes"][number] = { api: values[0], match };
+		const endpoint = propString(child, "endpoint");
+		if (endpoint === "") malformed(child);
+		if (endpoint !== undefined) route.endpoint = endpoint;
 		const strip = propBool(child, "strip-prefix");
 		if (strip !== undefined) route.stripPrefix = strip;
 		routes.routes.push(route);

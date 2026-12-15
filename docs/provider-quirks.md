@@ -892,7 +892,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/cere
 
 ## Cloudflare AI Gateway (`cloudflare-ai-gateway`)
 
-Cloudflare AI Gateway routes `anthropic/` and `openai/` models to their native endpoints without the provider prefix. Google Gemini and Workers AI use `/compat/chat/completions` with the full model ID, such as `google/gemini-4-neon`.
+Cloudflare AI Gateway routes `anthropic/` and `openai/` models to their native endpoints without the provider prefix. Workers AI uses `/compat/chat/completions`. Google Gemini uses the [account REST API](https://developers.cloudflare.com/ai-gateway/usage/rest-api/) at `/ai/v1/chat/completions` with the full model ID, such as `google/gemini-4-neon`.
 
 ### Special casings
 
@@ -904,15 +904,15 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/clou
 - For models workers-ai/@cf/nvidia/nemotron-3-120b-a12b: `thinking.efforts=["minimal","low","medium","high","xhigh"]`.
 - For models xai/grok-4.20-0309-reasoning: `thinking.requiresEffort=true`.
 
-- **Custom Authorization Header**: Uses `cf-aig-authorization: Bearer <key>` instead of standard `x-api-key` or `Authorization` headers (`packages/ai/src/providers/anthropic-headers.ts:buildAnthropicHeaders`).
+- **Authorization**: Requests to `gateway.ai.cloudflare.com` use `cf-aig-authorization`. The account REST API uses `Authorization: Bearer <key>` and requires Workers AI Read permission.
 - **Suppressed Client Credentials**: `apiKey` and `authToken` are set to `null` on the Anthropic client options object so credentials travel exclusively via pre-built default headers (`packages/ai/src/providers/anthropic.ts`).
 - **OAuth Session Protection**: Excluded from receiving Claude OAuth `account_uuid` headers to prevent identity leakage to third-party proxies (`packages/coding-agent/src/session/session-metadata.ts`).
 
 ### Auth & usage
 
-- **Authentication Prompt**: Declared in `packages/catalog/src/compat/rules/auth/cloudflare-ai-gateway.kdl` (`login "custom" hook="cloudflare-ai-gateway"`), implemented in `packages/ai/src/registry/oauth/cloudflare-ai-gateway.ts` (with transport in `packages/ai/src/registry/cloudflare-ai-gateway.ts`), prompting for a Cloudflare AI Gateway token/API key (`cf-aig-...`) and directing users to Cloudflare's authentication documentation.
+- **Authentication Prompt**: `/login cloudflare-ai-gateway` collects a Cloudflare API token, account ID, and gateway ID. Use AI Gateway Run for gateway routes and Workers AI Read for Gemini.
 - **Environment Variable**: Reads API key credentials from `CLOUDFLARE_AI_GATEWAY_API_KEY` (`packages/catalog/src/compat/rules/providers/cloudflare-ai-gateway.kdl`).
-- **Account & Gateway Resolution**: OMP fills in the account ID and gateway slug in `https://gateway.ai.cloudflare.com/v1/<account>/<gateway>` from the stored login or environment variables.
+- **Account & Gateway Resolution**: OMP fills in the account ID and gateway slug from the stored login or environment variables. The account REST API takes the gateway slug in `cf-aig-gateway-id` rather than the URL.
 
 ### Catalog model handling
 

@@ -6,6 +6,7 @@ import {
 	CLOUDFLARE_AI_GATEWAY_BASE_URL,
 	CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
 	CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL,
+	CLOUDFLARE_AI_GATEWAY_REST_BASE_URL,
 } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
 import { $env } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
@@ -55,12 +56,20 @@ export const cloudflareAiGatewayTransport: ProviderTransport = {
 			};
 		}
 		if (route.api === "openai-completions") {
-			const isOpenAIRoute = route.requestModelId !== undefined;
-			const baseUrl = hasGatewayPlaceholders
-				? isOpenAIRoute
-					? CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL
-					: CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL
-				: model.baseUrl;
+			let baseUrl = model.baseUrl;
+			if (hasGatewayPlaceholders) {
+				switch (route.endpoint) {
+					case "rest":
+						baseUrl = CLOUDFLARE_AI_GATEWAY_REST_BASE_URL;
+						break;
+					case "openai":
+						baseUrl = CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL;
+						break;
+					case "compat":
+						baseUrl = CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL;
+						break;
+				}
+			}
 			if (
 				model.api === "openai-completions" &&
 				model.baseUrl === baseUrl &&
@@ -88,25 +97,36 @@ export const cloudflareAiGatewayTransport: ProviderTransport = {
 		const accountId = credential.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID;
 		const gatewayId = credential.gatewayId ?? $env.CLOUDFLARE_GATEWAY_ID;
 		let baseUrl = model.baseUrl;
-		if (baseUrl.startsWith(CLOUDFLARE_AI_GATEWAY_BASE_URL)) {
+		const isRest = baseUrl === CLOUDFLARE_AI_GATEWAY_REST_BASE_URL;
+		if (isRest || baseUrl.startsWith(CLOUDFLARE_AI_GATEWAY_BASE_URL)) {
 			if (!accountId) throw new AIError.ConfigurationError("Cloudflare account ID is required");
 			if (!gatewayId) throw new AIError.ConfigurationError("Cloudflare AI Gateway ID is required");
 			baseUrl = baseUrl.replace("<account>", accountId).replace("<gateway>", gatewayId);
 		}
 
-		const isAnthropic = model.api === "anthropic-messages";
 		let headers = model.headers;
-		if (!isAnthropic) {
+		let apiKey = credential.token;
+		if (model.api !== "anthropic-messages") {
 			headers = { ...headers };
 			for (const name in headers) {
-				const normalized = name.toLowerCase();
-				if (normalized === "authorization" || normalized === "x-api-key") delete headers[name];
+				const key = name.toLowerCase();
+				if (
+					key === "authorization" ||
+					key === "x-api-key" ||
+					key === "cf-aig-authorization" ||
+					(isRest && key === "cf-aig-gateway-id")
+				) {
+					delete headers[name];
+				}
 			}
-			headers["cf-aig-authorization"] = `Bearer ${credential.token}`;
+			if (isRest) {
+				// The account API takes a standard bearer; gateway routes must not forward it upstream.
+				headers["cf-aig-gateway-id"] = gatewayId!;
+			} else {
+				headers["cf-aig-authorization"] = `Bearer ${credential.token}`;
+				apiKey = NO_AUTH_SENTINEL;
+			}
 		}
-		return {
-			model: { ...model, baseUrl, headers },
-			options: { ...options, apiKey: isAnthropic ? credential.token : NO_AUTH_SENTINEL },
-		};
+		return { model: { ...model, baseUrl, headers }, options: { ...options, apiKey } };
 	},
 };

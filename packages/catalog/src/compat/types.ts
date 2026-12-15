@@ -292,6 +292,7 @@ export interface CompiledHostedDefault {
 export interface CompiledApiRoute {
 	api: string;
 	match: CompiledMatchList;
+	endpoint?: string;
 	stripPrefix?: boolean;
 }
 
