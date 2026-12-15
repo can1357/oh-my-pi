@@ -825,14 +825,23 @@ describe("session leases after a daemon restart", () => {
 		const storage = new ReboundAppendStorage();
 		const manager = SessionManager.create(dir.path(), dir.path(), storage);
 		try {
-			const { file } = await openJournal(manager);
+			const { file, original } = await openJournal(manager);
 			storage.armed = true;
 
 			manager.appendMessage({ role: "user", content: "during peer claim", timestamp: 2 });
-			expect(manager.getSessionFile()).not.toBe(file);
-			const files = storage.listFilesSync(dir.path(), "*.jsonl");
-			const texts = await Promise.all(files.map(f => Bun.file(f).text()));
-			expect(texts.some(t => t.includes("during peer claim"))).toBe(true);
+			const continuation = manager.getSessionFile()!;
+			expect(continuation).not.toBe(file);
+			const saved = parseSessionContent(await Bun.file(continuation).text());
+			expect(
+				saved.entries.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						"content" in entry.message &&
+						entry.message.content === "during peer claim",
+				),
+			).toBe(true);
+			expect((await Bun.file(file).text()).startsWith(original)).toBe(true);
 		} finally {
 			await manager.close().catch(() => undefined);
 		}
