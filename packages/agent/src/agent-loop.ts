@@ -84,7 +84,6 @@ import {
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
 } from "./telemetry";
-import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
 	createAdditionalContextMessage,
@@ -1206,8 +1205,6 @@ export interface NormalizeToolsOptions {
 	intentDescription?: string;
 	/** Strip descriptions from the wire specs when the catalog rides in the system prompt. */
 	pruneDescriptions?: boolean;
-	/** A fork's owner-worded descriptions; see {@link InheritedToolDescriptions}. */
-	inheritedDescriptions?: InheritedToolDescriptions;
 	/** Keep provider-native `video_read` tools only when the active model supports them. */
 	supportsVideoRead?: boolean;
 }
@@ -1242,11 +1239,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const description = t.description ?? "";
 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return toolSpec(
-			t,
-			parameters,
-			options.inheritedDescriptions?.resolve(t.name, finalDescription) ?? finalDescription,
-		);
+		return toolSpec(t, parameters, finalDescription);
 	});
 }
 
@@ -2311,39 +2304,30 @@ async function prepareProviderCall(
 	const llmMessages = await config.convertToLlm(messages, model);
 	laps?.lap("convertToLlmMs");
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
-	const ownedDialect: Dialect | undefined =
-		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
+	// The committed tool head, when the host pinned one for this model: live getters cannot move the prefix.
+	const wire = config.getWireTools?.(model);
+	const ownedDialect: Dialect | undefined = wire
+		? wire.dialect
+		: ((config.getDialect ? config.getDialect(model) : config.dialect) ??
+			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT));
 	const supportsVideoRead =
 		model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
 		pruneDescriptions: pruneToolDescriptions && !ownedDialect,
-		inheritedDescriptions: config.inheritedToolDescriptions,
 		supportsVideoRead,
 	};
-	let llmContext: Context;
-	if (config.appendOnlyContext) {
-		config.appendOnlyContext.syncMessages(normalizedMessages);
-		llmContext = config.appendOnlyContext.build(context, {
-			intentTracing: toolOptions.injectIntent,
-			intentDescription: toolOptions.intentDescription,
-			pruneToolDescriptions: toolOptions.pruneDescriptions,
-			inheritedToolDescriptions: toolOptions.inheritedDescriptions,
-			supportsVideoRead: toolOptions.supportsVideoRead,
-		});
-	} else {
-		llmContext = {
-			systemPrompt: context.systemPrompt,
-			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, toolOptions),
-		};
-	}
+	let llmContext: Context = {
+		systemPrompt: context.systemPrompt,
+		messages: normalizedMessages,
+		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
+	};
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
 	if (config.sentToolDefinitions) {
-		const standbyTools = normalizeTools(context.standbyTools, toolOptions);
+		const standbyTools = wire ? [...wire.standby] : normalizeTools(context.standbyTools, toolOptions);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
 	}
 	laps?.lap("buildContextMs");
@@ -2549,6 +2533,7 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			config.onModelCallDispatch?.();
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,

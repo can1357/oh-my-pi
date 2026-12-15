@@ -644,6 +644,13 @@ export interface OpenAICompat {
 	 * next request boundary.
 	 */
 	supportsSteering?: boolean;
+	/**
+	 * Whether system prompts go out as leading `developer` input items instead of
+	 * the top-level `instructions` field, which GPT-6.2 and later never
+	 * prompt-cache. Default: rule-detected (`true` for GPT-6.2+ on any host).
+	 * Set `false` for proxies that reject `developer` items.
+	 */
+	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
 	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
@@ -1232,6 +1239,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
+			| "uncachedInstructions"
 			| "stripImageInput"
 			| "whenThinking"
 		>
@@ -1282,10 +1290,18 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsSteering: boolean;
 	/**
 	 * Whether the model never prompt-caches the top-level `instructions` field,
-	 * so system prompts must ride as leading `developer` input items on every
-	 * host. Rule-owned: GPT-6.2 (openai/codex#62312).
+	 * so system prompts ride as leading `developer` input items on every host.
+	 * Rule-owned: GPT-6.2 and later (openai/codex#62312); a host that rejects
+	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
+	/**
+	 * Whether the model accepts developer-role `additional_tools` input items, which make tools
+	 * callable from their position in the conversation. Lets a request add tools mid-conversation
+	 * while top-level `tools` stays byte-stable. Rule-owned: GPT-5.4 and later; used on official
+	 * endpoints only.
+	 */
+	supportsAdditionalTools: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1481,6 +1497,13 @@ export interface GoogleCompat {
 	base64SkipThoughtSignature?: boolean;
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
+	/**
+	 * Accepts `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
+	 * Gemini 3+), so a call's arguments can stream as `partialArgs` instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
 	/** Stream-watchdog first-event timeout in ms; 0 disables it. */
 	streamFirstEventTimeoutMs?: number;
 	/** Stream-watchdog idle-timeout floor in ms. */
@@ -1514,6 +1537,7 @@ export type ResolvedGoogleCompat = Required<
 		| "supportsSamplingParams"
 		| "samplingParameters"
 		| "base64SkipThoughtSignature"
+		| "streamFunctionCallArguments"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
 	>
@@ -1523,6 +1547,7 @@ export type ResolvedGoogleCompat = Required<
 	supportsSamplingParams?: boolean;
 	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
+	streamFunctionCallArguments?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
 };
@@ -1537,6 +1562,19 @@ export interface OllamaCompat {
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
 	Pick<OllamaCompat, "supportsSamplingParams">;
+
+/** Gemini Interactions API compatibility resolved by the catalog. */
+export interface GoogleInteractionsCompat {
+	/**
+	 * Accepts `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
+	 * so a call's arguments can stream as `arguments_delta` chunks instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
+}
+
+export type ResolvedGoogleInteractionsCompat = Required<GoogleInteractionsCompat>;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
@@ -1555,9 +1593,11 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 				? DevinCompat
 				: TApi extends "google-generative-ai" | "google-vertex"
 					? GoogleCompat
-					: TApi extends "ollama-chat"
-						? OllamaCompat
-						: undefined;
+					: TApi extends "google-interactions"
+						? GoogleInteractionsCompat
+						: TApi extends "ollama-chat"
+							? OllamaCompat
+							: undefined;
 
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
@@ -1577,9 +1617,11 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 							? ResolvedDevinCompat
 							: TApi extends "google-generative-ai" | "google-vertex"
 								? ResolvedGoogleCompat
-								: TApi extends "ollama-chat"
-									? ResolvedOllamaCompat
-									: undefined;
+								: TApi extends "google-interactions"
+									? ResolvedGoogleInteractionsCompat
+									: TApi extends "ollama-chat"
+										? ResolvedOllamaCompat
+										: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name

@@ -22,7 +22,7 @@ export type SttState = "idle" | "recording" | "transcribing";
 export interface SttCallbacks {
 	showWarning(msg: string): void;
 	showStatus(msg: string): void;
-	/** Withdraw the progress status this capture showed ("Transcribing..."): its text landed. */
+	/** Withdraw a stale dictation status (e.g. "No speech detected."): this capture's text landed. */
 	clearStatus(): void;
 	onStateChange(state: SttState): void;
 	/** The microphone's loudness (RMS, 0–1) for each captured chunk while recording. */
@@ -349,7 +349,6 @@ export class STTController {
 		}
 
 		this.#setState("transcribing", options);
-		options.showStatus("Transcribing...");
 		try {
 			recorder?.stop();
 		} catch (err) {

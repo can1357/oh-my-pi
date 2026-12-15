@@ -37,13 +37,12 @@ import type { KeyEvent, UiEvent } from "../events";
 import type { UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
-import { stringifyTspJson } from "./apc";
 import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
 import type { NativeClock, TspConnection } from "./connection";
-import { Reconciler } from "./reconcile";
+import { Reconciler, stringifyTspOp } from "./reconcile";
 
 /** How long the oldest unacknowledged frame may wait before the credits reset. */
 export const STALLED_ACK_MS = 5000;
@@ -431,7 +430,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspOp(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.
@@ -591,7 +590,10 @@ export class NativeBackend {
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;
-		const resolved = this.#reconciler!.resolve(event);
+		const reconciler = this.#reconciler!;
+		// An outside action can rebuild a keyed row before its click arrives in the same read.
+		if (reconciler.awaitsRebind(event.id)) this.flush();
+		const resolved = reconciler.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });
 			return;
@@ -613,7 +615,6 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const reconciler = this.#reconciler!;
 		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on

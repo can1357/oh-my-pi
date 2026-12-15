@@ -47,7 +47,7 @@ use x11rb::{
 };
 
 use super::{
-	input::button_detail,
+	input::{button_detail, scroll_notches},
 	keymap::{self, KeyStep, Keymap},
 	text_mapping::TextMapping,
 	uinput::{UInputDevice, X_KEYCODE_OFFSET},
@@ -420,7 +420,8 @@ impl Mpx {
 		})
 	}
 
-	/// Wheel detents over `(x, y)`; `dy > 0` scrolls down and `dx > 0` right,
+	/// Wheel detents over `(x, y)` for a scroll by `(dx, dy)` pixels
+	/// ([`scroll_notches`]); `dy > 0` scrolls down and `dx > 0` right,
 	/// matching X buttons 5 and 7. libinput turns the detents into the XI2
 	/// smooth-scroll events GTK reads.
 	pub(super) fn scroll(
@@ -430,7 +431,7 @@ impl Mpx {
 		dx: f64,
 		dy: f64,
 	) -> CoreResult<()> {
-		let detents = wheel_detents(dx, dy);
+		let detents = wheel_detents(dx, dy)?;
 		self.gesture(target, Modifiers::default(), &[], None, true, |this| {
 			this.warp(x, y)?;
 			let Some((&(horizontal, value), earlier)) = detents.split_last() else {
@@ -1189,15 +1190,17 @@ fn relative_steps(path: &[(i16, i16)]) -> Vec<(i32, i32)> {
 	steps
 }
 
-/// One `(horizontal, evdev value)` per wheel detent. evdev `REL_WHEEL` is
-/// positive up and `REL_HWHEEL` positive right.
-fn wheel_detents(dx: f64, dy: f64) -> Vec<(bool, i32)> {
-	let vertical = dy.abs().round() as usize;
-	let horizontal = dx.abs().round() as usize;
-	let mut detents = Vec::with_capacity(vertical + horizontal);
-	detents.extend(std::iter::repeat_n((false, if dy > 0.0 { -1 } else { 1 }), vertical));
-	detents.extend(std::iter::repeat_n((true, if dx > 0.0 { 1 } else { -1 }), horizontal));
+/// One `(horizontal, evdev value)` per wheel detent of a scroll by `(dx, dy)`
+/// pixels. evdev `REL_WHEEL` is positive up and `REL_HWHEEL` positive right.
+fn wheel_detents(dx: f64, dy: f64) -> CoreResult<Vec<(bool, i32)>> {
+	let (horizontal, vertical) = scroll_notches(dx, dy)?;
+	let mut detents =
+		Vec::with_capacity((vertical.unsigned_abs() + horizontal.unsigned_abs()) as usize);
 	detents
+		.extend(std::iter::repeat_n((false, -vertical.signum()), vertical.unsigned_abs() as usize));
+	detents
+		.extend(std::iter::repeat_n((true, horizontal.signum()), horizontal.unsigned_abs() as usize));
+	Ok(detents)
 }
 
 fn hierarchy_len(payload_bytes: usize) -> u16 {
@@ -2643,13 +2646,20 @@ mod tests {
 	}
 
 	#[test]
-	fn wheel_detents_follow_x_button_directions() {
+	fn wheel_detents_follow_x_button_directions_in_pixels() {
 		// X: dy > 0 is button 5 (down) = REL_WHEEL -1; dx > 0 is button 7
-		// (right) = REL_HWHEEL +1.
-		assert_eq!(wheel_detents(0.0, 2.0), vec![(false, -1), (false, -1)]);
-		assert_eq!(wheel_detents(0.0, -1.0), vec![(false, 1)]);
-		assert_eq!(wheel_detents(1.0, 0.0), vec![(true, 1)]);
-		assert_eq!(wheel_detents(-1.0, 0.0), vec![(true, -1)]);
-		assert!(wheel_detents(0.2, -0.4).is_empty());
+		// (right) = REL_HWHEEL +1. One detent per 100 px, at least one.
+		assert_eq!(wheel_detents(0.0, 200.0).unwrap(), vec![(false, -1), (false, -1)]);
+		assert_eq!(wheel_detents(0.0, -100.0).unwrap(), vec![(false, 1)]);
+		assert_eq!(wheel_detents(1.0, 0.0).unwrap(), vec![(true, 1)]);
+		assert_eq!(wheel_detents(-149.0, 0.0).unwrap(), vec![(true, -1)]);
+		assert!(wheel_detents(0.0, 0.0).unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_oversized_scroll_is_refused_before_any_detent() {
+		assert_eq!(wheel_detents(0.0, 27_300.0).unwrap().len(), 273);
+		assert!(wheel_detents(0.0, 27_400.0).is_err());
+		assert!(wheel_detents(f64::INFINITY, 0.0).is_err());
 	}
 }

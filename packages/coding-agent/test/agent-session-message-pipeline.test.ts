@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTool,
-	AppendOnlyContextManager,
 	type StreamFn,
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -1449,11 +1448,10 @@ describe("AgentSession message pipeline", () => {
 		const agent = new Agent({
 			initialState: { model: localModel(api), systemPrompt: systemPrompt(), messages: [], tools: [] },
 		});
-		agent.setAppendOnlyContext(new AppendOnlyContextManager());
 		const session = makeSession({
 			agent,
 			sessionManager,
-			settings: isolated({ "memory.backend": "mnemopi", "provider.appendOnlyContext": "on" }),
+			settings: isolated({ "memory.backend": "mnemopi" }),
 			rebuildSystemPrompt: async () => ({ systemPrompt: systemPrompt() }),
 		});
 		setMnemopiSessionState(session, {
@@ -1553,44 +1551,6 @@ describe("AgentSession message pipeline", () => {
 			.getEntries()
 			.filter(entry => entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE);
 		expect(notes).toMatchObject([{ content: notice.content, details: notice.details, display: false }]);
-	});
-
-	it("preserves append-only prefixes in subagent sessions when context handlers rewrite prior turns", async () => {
-		const { api, contexts } = scriptedApi(call => `ok-${call}`);
-		const rewritePriorAssistant: ExtensionFactory = pi => {
-			pi.on("context", async event => {
-				const hasSecondTurn = event.messages.some(
-					message => message.role === "user" && JSON.stringify(message.content).includes("second"),
-				);
-				if (!hasSecondTurn) return undefined;
-				return {
-					messages: event.messages.map(message =>
-						message.role === "assistant"
-							? { ...message, content: [{ type: "text" as const, text: "rewritten assistant" }] }
-							: message,
-					),
-				};
-			});
-		};
-		const { session } = await sdkSession(
-			localModel(api, { provider: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1" }),
-			{
-				settings: isolated({ "provider.appendOnlyContext": "auto" }),
-				extensions: [rewritePriorAssistant],
-				taskDepth: 1,
-				agentId: "SubAgent",
-			},
-		);
-		expect(session.agent.appendOnlyContext).toBeDefined();
-
-		await session.sendUserMessage("first");
-		await session.sendUserMessage("second");
-
-		expect(contexts).toHaveLength(2);
-		expect(contexts[0]!.messages).toHaveLength(1);
-		expect(contexts[1]!.messages).toHaveLength(3);
-		expect(contexts[1]!.messages[0]).toBe(contexts[0]!.messages[0]);
-		expect(contexts[1]!.messages[1]!.content).toEqual([{ type: "text", text: "rewritten assistant" }]);
 	});
 
 	/** The final assistant content as held in agent history and as persisted to the session. */

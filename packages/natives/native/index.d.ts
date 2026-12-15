@@ -38,8 +38,108 @@ export declare class ConsoleInputReader {
   stop(): void
 }
 
+export declare class DesktopFrameFeed {
+  next(): Promise<DesktopRawFrame>
+  close(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
+  /**
+   * Without a baseline, return the initial observed rows as inserts. Pass
+   * that reply's generation to continue on this same window and projection.
+   */
+  axSnapshotDelta(target: string, baseline?: string | undefined | null, opts?: AxSnapshotOptions | undefined | null): Promise<AxDelta>
+  /**
+   * Bind private annotations to the reviewed window's logical size, without
+   * acquiring pixels.
+   */
+  canvasBasis(target: string, expected: DesktopObservationOwner): Promise<DesktopCanvasBasis>
+  /**
+   * Apply a tagged scene command in a current observation or canvas basis.
+   * JSON is bounded before decoding arrays of coordinates or mark IDs. Render
+   * produces a transparent derivative; it does not display or capture it.
+   *
+   * `{"op":"create"}` returns a new canvas ID; `list` enumerates only
+   * this coordinate space. Every remaining op takes `canvas` (that ID).
+   * `add` retains `mark`; `addMany` appends `marks` atomically in order.
+   * `preview` replaces the uncommitted mark;
+   * `commit` promotes it to a stable ID and `cancel` rolls it back.
+   * `clear` resets one canvas; `drop` disposes it.
+   *
+   * Edits to the canvas a live `presentCanvas` shows appear there at once
+   * and animate: new marks draw on, labels type in, fills fade in, erased
+   * marks fade out, moves glide and a growing preview continues its stroke.
+   * Dropping that canvas ends the presentation.
+   *
+   * Marks have a `kind`. `rect`/`box`/`fill` take x,y,width,height;
+   * `line`/`polyline`/`angle`/`freehand`/`marker` take `[x,y]` points
+   * (the middle of an angle's three points is its vertex). `circle`/`arc`
+   * take center and radius, plus clockwise start/sweep degrees for `arc`.
+   * `text`/`label`/`platter` take `at`, `text`, and optional size, padding,
+   * background, bold and italic. Colors are `[red,green,blue,alpha]` bytes.
+   * Vector style uses `color`, `strokeWidth` in pixels and optional
+   * `fillColor` on closed shapes; `strokeWidth: 0` leaves a filled
+   * `rect`/`box`/`circle` without an outline.
+   *
+   * A canvas holds at most 16,384 committed marks and 262,144 path points,
+   * label glyph outlines included; a path takes at most 2,048 points and a
+   * command at most 8 MiB of JSON.
+   *
+   * `select` and `erase` take mark `ids`; `pick` and `eraseAt` take an
+   * `at` point and operate on the frontmost inked pixel. `move` translates
+   * selected marks by `dx,dy`. `copy`/`cut` retain a private canvas-local
+   * clipboard; `paste` duplicates it with new IDs at the given `dx,dy`.
+   * `render` takes `format` (`png` by default, or `rgba`) and `preview`
+   * (false by default).
+   */
+  canvasScene(target: string, observationId: string, commandJson: string): Promise<DesktopCanvasResult>
+  /**
+   * Discover native feature availability without opening an input, media or
+   * presentation session.
+   */
+  featureCapabilities(): Promise<DesktopFeatureCapabilities>
+  /**
+   * Capture an isolated, explicitly identified window or named display. Never
+   * widens to a monitor crop.
+   */
+  captureScoped(target: string, caps?: CaptureCaps | undefined | null, expected?: DesktopObservationOwner | undefined | null): Promise<DesktopCapture>
+  /**
+   * Present one annotation scene over its approved native target, without
+   * activating it or intercepting input. Resolves once the overlay is
+   * placed; it stays for `durationMs` (1–600000, default 60000) unless
+   * `dismissCanvas`, a new presentation, drift or revocation of its target,
+   * or a session cancel (an interrupt, revocation, close) ends it first.
+   * The run that showed it may end meanwhile. Edits to that canvas appear
+   * live and animated.
+   */
+  presentCanvas(target: string, observationId: string, canvas: number, preview?: boolean | undefined | null, durationMs?: number | undefined | null): Promise<undefined>
+  /**
+   * Dismiss this session's annotation surface even after its target or
+   * authority expired.
+   */
+  dismissCanvas(): Promise<undefined>
+  openFrameFeed(target: string, observationId: string, options?: DesktopFeedOptions | undefined | null): Promise<DesktopFrameFeed>
+  gesture(target: string, observation: string, step: DesktopGestureStep): Promise<DesktopGestureReceipt>
+  paste(target: string, observation: string, reference: string, format: string, content: string): Promise<DesktopPasteResult>
+  /**
+   * Conditional backend description; does not open a device or ask for OS
+   * grants.
+   */
+  systemAudioBackend(): string
+  /**
+   * Record the system render mix in memory. The buffer is a complete stereo
+   * PCM16 WAV at 48 kHz, capped by both duration and total container size.
+   */
+  systemAudioRecord(scope: string, durationMs: number, maxBytes: number, interactiveApproval: boolean): Promise<Buffer>
+  /**
+   * Stop early and return the PCM already captured through the pending
+   * recording promise. Session cancellation/closure discards it instead.
+   */
+  systemAudioStop(): boolean
+  bindViewer(target: string, observationId: string, expectedPid: number, expectedTitle: string): Promise<DesktopViewerBinding>
+  captureViewer(bindingId: string, target: string, observationId: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
+  revokeViewer(bindingId: string): Promise<undefined>
   constructor(options?: DesktopSessionOptions | undefined | null)
   /**
    * Asks the worker when it is idle, so permissions are read live. While
@@ -122,7 +222,11 @@ export declare class DesktopSession {
   keyChord(target: string, keys: Array<string>, opts?: PointerOptions | undefined | null): Promise<DesktopFocusReturn | undefined | null>
   raiseWindow(windowId: string): Promise<undefined>
   axSnapshot(target: string, opts?: AxSnapshotOptions | undefined | null): Promise<AxSnapshot>
-  axQuery(target: string, query: AxQuery): Promise<Array<AxNode>>
+  /**
+   * Elements of `target` matching `query`, with whether the search read the
+   * whole window (an empty result is proof of absence only when complete).
+   */
+  axFind(target: string, query: AxQuery): Promise<AxFindResult>
   /**
    * Accessibility hit-test at global logical desktop coordinates; needs no
    * prior capture.
@@ -1716,6 +1820,91 @@ export interface AstReplaceResult {
   missingGrammars?: Array<string>
 }
 
+export interface AxDelta {
+  windowId: string
+  baseline?: string
+  generation: string
+  /**
+   * False if the traversal hit a limit, failed to read a child, or the
+   * provider reported a partial read. Missing rows and old positions are
+   * retained until a complete observation can establish removals and moves.
+   */
+  complete: boolean
+  inserted: Array<AxDeltaNode>
+  removed: Array<string>
+  changed: Array<AxDeltaNode>
+  moved: Array<AxDeltaMove>
+}
+
+export interface AxDeltaMove {
+  ref: string
+  oldParentRef?: string
+  oldIndex: number
+  parentRef?: string
+  index: number
+}
+
+/**
+ * A node in the requested tree projection. `ref` is the ordinary session
+ * element ref; `index` counts siblings in this projection, starting at zero.
+ */
+export interface AxDeltaNode {
+  ref: string
+  parentRef?: string
+  index: number
+  role: string
+  nativeRole: string
+  title?: string
+  description?: string
+  /** The provider's value (AT-SPI text may already be clipped by the backend). */
+  value?: string
+  /**
+   * Where the element leads (Quartz `AXURL`): a link's destination or a web
+   * area's page, so a navigation shows as a change of the web area.
+   */
+  url?: string
+  /**
+   * Item selection, not a text range. Omitted when the provider has no
+   * readable selection state: Quartz's `AXSelected` on supported roles,
+   * AT-SPI's selectable/selected states, or UIA's `SelectionItem`.
+   */
+  selected?: boolean
+  enabled: boolean
+  focused: boolean
+  actions: Array<string>
+  /** Native direct children, before filtering or traversal limits. */
+  childCount: number
+}
+
+/**
+ * What `axFind` matched, and how much of the window the search read: an
+ * empty or short `nodes` proves absence only when `complete`.
+ */
+export interface AxFindResult {
+  /** Matching elements in tree order, at most the query's `limit`. */
+  nodes: Array<AxNode>
+  /**
+   * Every element under the window was read with every property: no
+   * budget stopped the walk, no element kept children unread and none
+   * failed to read. Elements the app destroyed mid-walk are absent, not
+   * unread. Stopping at `limit` matches does not clear it.
+   */
+  complete: boolean
+  /** Elements read. */
+  visited: number
+  /**
+   * The node or depth budget stopped the walk, or an element had more
+   * children than were read.
+   */
+  truncated: boolean
+  /**
+   * Elements known to be unread: children left under oversized elements
+   * plus elements that failed to read. A budget stop leaves an uncounted
+   * remainder besides.
+   */
+  unread: number
+}
+
 export interface AxNode {
   ref: string
   role: string
@@ -1968,6 +2157,51 @@ export declare function decodeSixelToPng(bytes: Uint8Array): Uint8Array
  */
 export declare function decodeSixelToPngAsync(bytes: Uint8Array): Promise<Uint8Array>
 
+/** A window-local logical coordinate space, not a screenshot or an input grant. */
+export interface DesktopCanvasBasis {
+  basisId: string
+  width: number
+  height: number
+}
+
+/**
+ * Committed mark IDs are listed back-to-front. Selection and the transient
+ * preview belong to this canvas; neither is an OS clipboard or OS selection.
+ */
+export interface DesktopCanvasInfo {
+  id: number
+  target: string
+  /**
+   * The supplied coordinate-space ID (either an observation ID or a canvas
+   * basis ID).
+   */
+  observationId: string
+  width: number
+  height: number
+  markIds: Array<number>
+  selectedIds: Array<number>
+  hasPreview: boolean
+  /**
+   * Shown in the live annotation presentation: edits appear and animate
+   * there as they are made.
+   */
+  presented: boolean
+}
+
+/**
+ * The outcome of one scene command.
+ *
+ * `ids` identifies newly created, selected, copied or erased objects. A list
+ * returns every canvas in this coordinate space; edits return just the edited
+ * one. Render returns transparent PNG or tightly packed straight-alpha RGBA8.
+ */
+export interface DesktopCanvasResult {
+  canvases: Array<DesktopCanvasInfo>
+  ids: Array<number>
+  pixels?: Uint8Array
+  format?: string
+}
+
 export interface DesktopCapabilities {
   backend: string
   displayServer?: string
@@ -2021,6 +2255,31 @@ export interface DesktopCapabilities {
 }
 
 export interface DesktopCapture {
+  /**
+   * Opaque session-local ID of a usable, target-bound full observation. Zooms
+   * inherit the full frame's ID.
+   */
+  observationId?: string
+  /**
+   * Process-relative monotonic milliseconds at native acquisition, not
+   * encoding or delivery.
+   */
+  acquiredMs: number
+  /**
+   * `buffer` for a native sample timestamp; `read` for completion of a
+   * synchronous acquisition.
+   */
+  timestampKind: string
+  /**
+   * Verified post-acquisition window descriptor; never copied from a
+   * caller-supplied identity.
+   */
+  observationOwner?: DesktopObservationOwner
+  /**
+   * Whether a window capture isolated its source rather than cropping a
+   * shared display.
+   */
+  windowIsolated?: boolean
   data: Uint8Array
   width: number
   height: number
@@ -2109,11 +2368,40 @@ export interface DesktopDragResult {
 export declare function desktopEscapeStops(key: string): number
 
 /**
+ * Routes available in the live desktop backend. An individual target or format
+ * can still refuse.
+ */
+export interface DesktopFeatureCapabilities {
+  canvas: boolean
+  overlay: boolean
+  rawWindowFeed: boolean
+  rawDisplayFeed: boolean
+  gestures: boolean
+  axDelta: boolean
+  richPaste: boolean
+  pasteFormats: Array<string>
+  viewer: boolean
+  systemAudio: boolean
+  /**
+   * The animated agent cursor shows where this session's pointer input
+   * lands: enabled for the session, supported here and not failed.
+   */
+  agentCursor: boolean
+}
+
+export interface DesktopFeedOptions {
+  maxWidth?: number
+  maxHeight?: number
+  fps?: number
+}
+
+/**
  * Where focus ended after a takeover input call.
  *
- * Input calls resolve to it on macOS and Windows when they took over, as
- * the window server reports it; other backends and background delivery
- * resolve to `null`.
+ * Input calls resolve to it on macOS, Windows and X11 when they took over, as
+ * the window server (on X11, the window manager's active window) reports it;
+ * an X11 window manager that names no active window, other backends and
+ * background delivery resolve to `null`.
  */
 export interface DesktopFocusReturn {
   /** Whether the takeover handed the front back to the app front before it. */
@@ -2127,6 +2415,23 @@ export interface DesktopFocusReturn {
    * when it did not reach the hand-back.
    */
   keyboard?: DesktopKeyboardReturn
+}
+
+export interface DesktopGestureReceipt {
+  handle: string
+  /** ready, submitted (not confirmation of effect), or finished. */
+  status: string
+}
+
+export interface DesktopGestureStep {
+  op: string
+  handle?: string
+  x?: number
+  y?: number
+  key?: string
+  button?: string
+  reference?: string
+  pages?: number
 }
 
 /**
@@ -2174,9 +2479,38 @@ export interface DesktopObservation {
   accessibility: AxSnapshot
 }
 
+/** Window identity reviewed for a canvas basis or scoped observation. */
+export interface DesktopObservationOwner {
+  windowId: string
+  pid: number
+  app: string
+  title: string
+}
+
+export interface DesktopPasteResult {
+  /** `accepted`: the element's edit API answered; not proof of its effect. */
+  delivery: string
+  /** `untouched`: no system clipboard data was read, cleared or replaced. */
+  clipboard: string
+}
+
 export interface DesktopPoint {
   x: number
   y: number
+}
+
+export interface DesktopRawFrame {
+  data: Uint8Array
+  width: number
+  height: number
+  stride: number
+  pixelFormat: string
+  target: string
+  observationId: string
+  acquiredMs: number
+  timestampKind: string
+  sequence: number
+  dropped: number
 }
 
 /**
@@ -2235,6 +2569,11 @@ export interface DesktopSessionOptions {
    * sessions that wait for its input/focus control.
    */
   agentId?: string
+  /**
+   * Show the animated agent cursor where this session's pointer input
+   * lands (default true; `false` turns it off).
+   */
+  agentCursor?: boolean
 }
 
 /** What a typing call did. */
@@ -2250,6 +2589,14 @@ export interface DesktopTypeResult {
    * [`DesktopFocusReturn`].
    */
   focusReturn?: DesktopFocusReturn
+}
+
+export interface DesktopViewerBinding {
+  bindingId: string
+  target: string
+  ownerPid: number
+  viewer: string
+  title: string
 }
 
 /** One capturable top-level window in global logical desktop coordinates. */
@@ -2511,6 +2858,8 @@ export interface EditFileOutcome {
   text: string
   /** The file parsed before the edit and no longer does. */
   parseRegressed: boolean
+  /** Operations rejected while the payload's others applied. */
+  rejection?: string
 }
 
 /** One file's streamed diff preview. */
@@ -2921,6 +3270,13 @@ export interface GlobOptions {
    * mention them.
    */
   includeNodeModules?: boolean
+  /**
+   * Glob patterns of files and directories to leave out, relative to `path`:
+   * one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
+   * `/` anchors it to `path` (`/vendor`); a matched directory is not
+   * entered.
+   */
+  exclude?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -5064,8 +5420,8 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
-   * Filesystem for this run only, replacing the session's; the session's
-   * filesystem applies again to later runs.
+   * Filesystem for this run and the background jobs it leaves, replacing
+   * the session's; later runs see the session's filesystem again.
    */
   filesystem?: ShellFilesystem
   /**
@@ -5074,9 +5430,10 @@ export interface ShellRunOptions {
    */
   speech?: ShellSpeech
   /**
-   * Host-provided commands installed for this run only, resolved after
-   * the shell's builtins, pi's shell tools and in-process utilities, and
-   * before shell functions, aliases and `PATH`.
+   * Host-provided commands installed for this run and the background jobs
+   * it leaves (until the last of them ends), resolved after the shell's
+   * builtins, pi's shell tools and in-process utilities, and before shell
+   * functions, aliases and `PATH`.
    */
   commands?: ShellCommands
   /** Receives a copy of every byte crossing the run's pipeline pipes. */
@@ -5284,20 +5641,26 @@ export interface SnapcompactRenderOptions {
 }
 
 /**
- * Start a detached Windows process outside this process's job objects.
+ * Start a detached process that does not belong to this process's tree.
  *
- * Like Bun's `detached` spawn, the child gets no console (`DETACHED_PROCESS`),
- * its own process group, and null stdio. Unlike it, the child also leaves
- * every job this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a
- * terminal host that terminates its job on close does not take the child
- * down. A job that forbids breakaway makes `CreateProcessW` fail with
- * `ERROR_ACCESS_DENIED`; the child is then started inside the job.
+ * Like Bun's `detached` spawn, the child gets its own session or process
+ * group and null stdio. Unlike it, the child also leaves this process's
+ * tree, so a host that tears down everything it spawned does not take the
+ * child down with this process:
+ * - Unix: a double fork. The intermediate child `setsid()`s, forks the real
+ *   child and exits, so the child is reparented to init (or the nearest
+ *   subreaper) instead of keeping this process as its PPID, which PPID-walking
+ *   tree killers follow regardless of sessions.
+ * - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
+ *   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
+ *   that terminates its job on close does not take it down. A job that forbids
+ *   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
+ *   child is then started inside the job.
  *
  * Returns the child's pid.
  *
  * # Errors
- * The spawn error, as a JS error whose `code` is errno-style; `ENOSYS` off
- * Windows.
+ * The spawn error, as a JS error whose `code` is errno-style.
  */
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
