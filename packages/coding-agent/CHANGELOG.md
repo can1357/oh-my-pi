@@ -23,6 +23,7 @@
 - In kitty and Ghostty, inline images are sent as paths of their files in the blob store instead of their data once the terminal confirms it can read them, so resizes and redraws with images stay fast. Not used over SSH or inside tmux, screen or zellij; `PI_NO_KITTY_FILES=1` turns it off
 - In Tern, the interactive Console can be minimized while its program runs; a bar above the composer shows it again or force-kills it
 - `composer.bar` (Settings › Appearance › Composer › Composer Bar) chooses and orders what Tern's composer bar shows
+- `glob` accepts `!glob` exclusion entries (`src/**/*.ts;!**/*.test.ts`) like `grep`; excluded folders are not walked
 
 ### Changed
 
@@ -34,6 +35,17 @@
 - Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
 - Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
 - After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
+- `edit` fuzzy matching forgives only whitespace and punctuation, never different words, numbers or letter case, and says when it matched approximately
+- `edit` picks the match covering whole lines at the find's indentation instead of reporting it ambiguous, and says when a replacement changed only part of a line
+- A partly applied `edit` is reported as an error that still shows the applied diff, so rejected hunks don't go unnoticed
+- `edit` rejects unknown `@@:` header rows (`@@:mv`, a bare `@@:`) instead of writing them into the file; prefix `\` to keep one as text
+- `lsp` on a file in a linked worktree or ovnfs checkout of the session's repository runs against a language server rooted at that checkout instead of warning that only the session checkout is indexed
+- When the judge answers no filename batch in time, `find` skips passage scoring and gives verification the remaining time; concurrent `find` calls in a session share one limit of 16 judge requests
+- The system prompt lists MCP tool commands by their runnable `mcp__…` name, so agents stop running the MCP tool's own name in bash
+- Bash refuses `o2ctl` and tool commands in `name` services and `pty` commands with a clear error instead of "command not found"
+- `history://` and `session://` `?detail=` accept a global level combined with per-kind overrides (`brief,user:full`)
+- URL reads don't follow a delayed meta refresh to another host, say when a refresh was followed or a linked document stood in for an empty page, and take an `llms.txt` index only from the page's own directory
+- When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
 - Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
 
 ### Removed
@@ -86,6 +98,25 @@
 - `/add-dir` takes paths copied from Finder or a shell, such as iCloud Drive's escaped `Mobile\ Documents` paths
 - Expanding a Learn call shows the lesson it stored, and long notes on a question's answer wrap inside their box
 - A retry after a usage limit counts its resets-in time down live
+- `todo` `append` with an empty `phase` targets the active phase, as an omitted one does, instead of failing with "Missing phase name"
+- `wait` shows the deadline of a bash command backgrounded with a positive `timeout` instead of "no deadline"
+- `write` through an ACP client reports the size of the file as the client saved it, after format-on-save
+- Glob patterns with an empty brace alternative (`dir/{,sub/}file`) match the empty branch too, in `glob` and in `grep` path filters
+- `lsp` finds project manifests created after the session started or located above a subdirectory cwd, and `lsp reload *` finds language servers installed on PATH after startup
+- `read` on a URL with a line range or `:raw` no longer fetches the selector as part of the URL (404s, wrong pages); failed or empty responses show the HTTP status instead of empty output
+- PDF and Office documents served from URLs without a file extension, or with encoded download filenames, are converted to text instead of shown as binary
+- GitHub pull request `.diff`/`.patch` URLs return the diff or patch instead of the open pull request list
+- `history://` and `session://` transcripts include turns from before a compaction, so `?turns=` no longer reports zero turns on active or compacted sessions
+- Progress shown for another omp instance's agents no longer links to a `history://` URI that cannot resolve
+- eval's `sh()` runs `o2ctl` like the bash tool
+- Background jobs started with `&` keep the launching call's tool commands (`lsp`, MCP commands, `generate_image`, `o2ctl`) and internal-URL paths (`local://`…) after the call returns; a tool command that would need approval from such a job fails with a clear message instead of opening a prompt
+- Output of a background job you `wait` for appears before what the command prints after the `wait`
+- `find` reports a slow judge as timed out instead of "all judge requests failed"
+- A judge route that answers 400 because it doesn't serve the requested model is skipped for 5 minutes, like a 404, instead of failing every call
+- `edit` fuzzy matches no longer join a replacement onto the previous line
+- `edit` hunks written with diff-style `-`/`+` row prefixes apply as intended instead of writing the prefixes into the file
+- A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
+- `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
 
 ## [19.6.1] - 2026-12-14
 
