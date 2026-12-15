@@ -13,6 +13,7 @@
 ### Fixed
 
 - Streamed custom tool input no longer shows the trailing `*** End Patch` row in live previews; it is dropped as the final input is
+- An OpenAI Codex tool call whose input keeps repeating the same few lines is cut off after about a thousand lines and retried, instead of streaming until the model's output budget runs out
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
 - Gemini no longer sees its own broken tool calls replayed as real calls on later turns; a call whose arguments never parsed is left out of history together with its "not executed" result.

@@ -2533,7 +2533,7 @@ describe("openai-codex streaming", () => {
 			using options = wsSession(`ws-whitespace-${itemId}`);
 			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
-			// One initial attempt + CODEX_WHITESPACE_LOOP_RETRY_LIMIT (2) bounded retries.
+			// One initial attempt + CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT (2) bounded retries.
 			expect(ws.requests).toHaveLength(3);
 			expect(ws.sockets.some(socket => socket.readyState === MockWebSocket.CLOSED)).toBe(true);
 			expect(result.stopReason).toBe("error");
@@ -2541,6 +2541,35 @@ describe("openai-codex streaming", () => {
 			expect(result.errorMessage).toContain(itemId);
 		},
 	);
+
+	it("aborts, retries, then surfaces an error, when a custom tool input cycles through the same rows", async () => {
+		// The observed grammar trap: an edit call stuck in a find body, token by token.
+		const cycle = ["***", " End", " Patch", "\n", "@@", ":", "end", " \n", " .\n"];
+		const ws = installScriptedWebSocket(socket => {
+			socket.sendJson(
+				itemAdded({ type: "custom_tool_call", id: "ctc_rows", call_id: "call_ctc_rows", name: "edit", input: "" }),
+			);
+			let sequence = 0;
+			const send = (delta: string) =>
+				socket.sendJson({
+					type: "response.custom_tool_call_input.delta",
+					delta,
+					item_id: "ctc_rows",
+					output_index: 0,
+					sequence_number: (sequence += 1),
+				});
+			send("@@:open a.rs\n@@:find\nfn main() {\n");
+			for (let round = 0; round < 400; round += 1) for (const delta of cycle) send(delta);
+		});
+		using options = wsSession("ws-row-loop");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.requests).toHaveLength(3);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("repeated a 3-line block");
+		expect(result.errorMessage).toContain("ctc_rows");
+		expect(result.content.some(block => block.type === "toolCall")).toBe(false);
+	});
 
 	it("drops the degenerate tool call and recovers when a retried websocket stream completes", async () => {
 		const args = '{"ops":[{"op":"start","task":"x"}]}';
