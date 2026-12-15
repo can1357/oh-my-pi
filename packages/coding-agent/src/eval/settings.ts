@@ -108,6 +108,19 @@ export const cfgPythonKernelMode = register({
 	},
 });
 
+export const cfgPythonKernelIdleTtlMs = register({
+	id: "python.kernelIdleTtlMs",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "shell",
+		group: "Eval & Runtimes",
+		label: "Python Kernel Idle TTL",
+		description:
+			"Milliseconds a retained Python kernel may sit idle before it is shut down. Its state is erased and the loss is reported on the next call. 0 disables expiry and keeps kernels until the session ends.",
+	},
+});
+
 export const cfgPythonInterpreter = register({
 	id: "python.interpreter",
 	type: "string",
