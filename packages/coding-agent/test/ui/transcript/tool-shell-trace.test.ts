@@ -2,11 +2,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { createRoot, effect, isSettled } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isSettled, jsx } from "@oh-my-pi/pi-tui";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
+import { Shell } from "../../../src/ui/shell/shell";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
 import { nativeShell } from "../../helpers/native-shell";
@@ -118,6 +121,53 @@ describe("a bash call's shell presentation", () => {
 		if (!isShellTrace(trace)) throw new Error("Expected a persisted trace");
 		return { command, trace };
 	}
+
+	it("waits for the archived shell frame before retiring a folded card on fallback to rows", async () => {
+		const { command, trace } = await archivedRun();
+		const shell = new Shell();
+		const term = memoryTerminal({ columns: 100, rows: 8, env: { TERM_PROGRAM: "tern" } });
+		// Hold the startup probes until the optimistic host has drawn the folded card.
+		let probes = "";
+		const sink = term.options.sink!;
+		const driver = {
+			...term.options,
+			sink: {
+				write(data: string) {
+					probes += data;
+				},
+				flush: () => Promise.resolve(),
+			},
+		};
+		await shell.start({ theme: currentTheme, driver });
+		try {
+			expect(shell.native()).toBe(true);
+			const call = new ToolCall({ id: "fallback", name: "bash", args: { command }, native: shell.native });
+			call.setArgsComplete();
+			call.updateResult({ content: [{ type: "text", text: "first\nsecond\n" }], details: { trace } }, false);
+			const block = shell.transcript.append(() => ToolBlock({ call }));
+			shell.transcript.settle(block);
+			for (let i = 0; i < 10; i++) {
+				shell.transcript.settle(shell.transcript.append(() => jsx("text", { spans: [{ t: `line ${i}` }] })));
+			}
+			const host = shell.host!;
+			host.presentNow();
+			driver.sink.write = data => sink.write(data);
+			sink.write(probes);
+			await Promise.resolve();
+			expect(shell.native()).toBe(false);
+			host.presentNow();
+			expect(call.facts.shellPending?.()).toBe(true);
+			expect(isSettled(block.node)).toBe(false);
+			expect(host.contentInHistory(block.node)).toBe(false);
+
+			const frame = await nextPresentation(call, current => current.timeline.length > 0);
+			expect(frame.rows.some(row => row.state === "ok")).toBe(true);
+			host.presentNow();
+			expect(host.contentInHistory(block.node)).toBe(true);
+		} finally {
+			await shell.stop();
+		}
+	});
 
 	it("settles a folded native run with its plain preview and opens the latest trace without a stale frame", async () => {
 		const { command, trace } = await archivedRun();
