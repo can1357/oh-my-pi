@@ -73,16 +73,25 @@ it("restores the EPERM backup when the ownership guard throws after move-aside",
 	const storage = new EpermStorage();
 	storage.writeTextSync(file, "original\n");
 	storage.armed = true;
+	const moves: string[] = [];
+	const renameSync = storage.renameSync.bind(storage);
+	storage.renameSync = (from: string, to: string) => {
+		moves.push(`${from}->${to}`);
+		renameSync(from, to);
+	};
 	let calls = 0;
 	await expect(
 		storage.writeTextAtomic(file, "replacement\n", {
 			commitGuard: () => {
 				calls++;
-				if (calls === 3) throw new Error("enrollment refused");
+				// Calls: pre-staging, post-staging, in-lock, then the EPERM
+				// fallback guard after the journal moved aside.
+				if (calls === 4) throw new Error("enrollment refused");
 				return true;
 			},
 		}),
 	).rejects.toThrow("enrollment refused");
+	expect(moves.some(move => move.endsWith(".bak"))).toBe(true);
 	expect(fs.readFileSync(file, "utf8")).toBe("original\n");
 	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
 }, 15_000);
