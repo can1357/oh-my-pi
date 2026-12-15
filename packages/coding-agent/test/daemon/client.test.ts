@@ -486,6 +486,44 @@ describe("daemon client", () => {
 		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
 	});
 
+	it("completes a probe whose dial answers after 250 ms", async () => {
+		const old = await scriptedDaemon([]);
+		const realDial = IpcConnection.connect.bind(IpcConnection);
+		let budgetMs: number | undefined;
+		const dialStarted = Promise.withResolvers<void>();
+		const dial = vi.spyOn(IpcConnection, "connect").mockImplementation(async (endpoint, options) => {
+			budgetMs = options.timeoutMs;
+			dialStarted.resolve();
+			// The starved host's dial answers only once the former 250 ms budget is spent.
+			const delay = Promise.withResolvers<void>();
+			setTimeout(delay.resolve, 300);
+			await delay.promise;
+			return realDial(endpoint, options);
+		});
+		// A probe never spawns a daemon. It dials only once a token exists.
+		await fs.writeFile(daemonTokenPath(), "stand-in-token", { mode: 0o600 });
+		vi.useFakeTimers();
+		try {
+			const probing = probeDaemon();
+			// The probe reached its dial. Await its signal.
+			await dialStarted.promise;
+			expect(budgetMs).toBeGreaterThanOrEqual(2_000);
+			// The dial answers past the former 250 ms budget, in fake time.
+			vi.advanceTimersByTime(300);
+			const client = await probing;
+			if (!client) throw new Error("The slow dial made the probe report no daemon");
+			try {
+				expect((await client.request({ op: "ping" })).pid).toBe(process.pid);
+			} finally {
+				client.close();
+			}
+		} finally {
+			vi.useRealTimers();
+			dial.mockRestore();
+			await old.close();
+		}
+	});
+
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {
 		expect(await probeDaemon()).toBeUndefined();
 		// No token is created for a daemon that may not exist.
