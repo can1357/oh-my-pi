@@ -68,7 +68,11 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
-import { exceedsReplayTextLimit, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	exceedsReplayTextLimit,
+	ReplayTextLimitError,
+	transcriptDigest,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -618,6 +622,8 @@ export interface SessionMaintenanceHost {
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
 	evalStateContextMessage(): CustomMessage | undefined;
+	/** Apply the live session's transforms and wire conversion before sizing a replay. */
+	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal, model: Model): Promise<Message[]>;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
@@ -4152,7 +4158,7 @@ export class SessionMaintenance {
 		// An explicit media limit still rules out frames even with a proven token overflow.
 		const excludeMediaForPayloadRejection =
 			payloadRejection &&
-			(explicitMediaRejection || (!usageBackedOverflow && assistantMessage.api !== "antigravity-acp"));
+			(explicitMediaRejection || (!usageBackedOverflow && !ReplayTextLimitError.isRejection(assistantMessage)));
 		// Whether a compaction method actually exists to attempt shrinking the
 		// history. Computed up front so the unknown-context-window branch below
 		// can fall through to a real attempt instead of always assuming defeat.
@@ -5768,11 +5774,12 @@ export class SessionMaintenance {
 		return this.#model ? this.contextFitsModel(this.#model) : true;
 	}
 
-	#replayStillTooLarge(): boolean {
+	async #replayStillTooLarge(signal: AbortSignal): Promise<boolean> {
 		const model = this.#model;
 		if (model?.api !== "antigravity-acp") return false;
-		const messages = this.#messagesAsRead(this.#host.messages(), this.#host.sessionManager.getBranchView(), model);
-		return exceedsReplayTextLimit(convertToLlm(messages, model));
+		const messages = await this.#host.convertMessagesToLlm(this.#host.messages(), signal, model);
+		signal.throwIfAborted();
+		return exceedsReplayTextLimit(messages);
 	}
 
 	/**
@@ -6695,7 +6702,7 @@ export class SessionMaintenance {
 			 * request (#11482).
 			 */
 			excludeMediaMethods?: boolean;
-			retryAfterPayloadRejection?: boolean;
+			checkReplay?: boolean;
 			/**
 			 * A bridge result the caller already claimed: commit it under its own method whatever the
 			 * configured order, with no fallback to another method if the commit fails.
@@ -6830,7 +6837,7 @@ export class SessionMaintenance {
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
-		const checkReplay = options.retryAfterPayloadRejection === true && !options.excludeMediaMethods;
+		const checkReplay = options.checkReplay === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		const tryNextMethod = () =>
 			this.runAutoCompaction(reason, willRetry, {
@@ -7948,7 +7955,7 @@ export class SessionMaintenance {
 				});
 			}
 			// Dropping archive frames cannot shrink agy's text. Check the kept tail after token rescue.
-			replayTooLarge = retryFits && args.checkReplay && this.#replayStillTooLarge();
+			replayTooLarge = retryFits && args.checkReplay && (await this.#replayStillTooLarge(autoCompactionSignal));
 			if (replayTooLarge) retryFits = false;
 			if (!retryFits) noProgressDeadEnd = true;
 		} else if (reason !== "idle") {
@@ -8303,7 +8310,9 @@ export class SessionMaintenance {
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
-			const replayTooLarge = !shouldFallBack && checkReplay && this.#replayStillTooLarge();
+			// A shake can restore the failed assistant. Size the same history the retry will send.
+			if (!shouldFallBack && willRetry) this.#dropUnactionableTrailingTurn(reason);
+			const replayTooLarge = !shouldFallBack && checkReplay && (await this.#replayStillTooLarge(signal));
 			if (shouldFallBack || replayTooLarge) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
@@ -8345,10 +8354,6 @@ export class SessionMaintenance {
 
 			let continuationScheduled = false;
 			if (willRetry) {
-				// The shake rebuild replays every entry, so a trailing error/length
-				// assistant from the failed turn re-enters agent state — drop it before
-				// retrying, same as the context-full tail.
-				this.#dropUnactionableTrailingTurn(reason);
 				this.#host.scheduleAgentContinue({
 					source: "shake-retry",
 					delayMs: 100,

@@ -6,6 +6,7 @@ import * as AIError from "../../error/flags";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -25,6 +26,26 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
+
+/** A local refusal, before ACP receives a prompt. Only older history can be compacted. */
+export class ReplayTextLimitError extends Error {
+	static readonly classification = "Antigravity CLI conversation replay";
+
+	constructor(bytes: number) {
+		super(
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
+	}
+
+	static isRejection(message: AssistantMessage): boolean {
+		return (
+			message.api === "antigravity-acp" &&
+			message.errorStatus === undefined &&
+			message.errorClassificationMessage === ReplayTextLimitError.classification &&
+			AIError.isPayloadRejection(message)
+		);
+	}
+}
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -159,9 +180,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	const { bytes, inputBytes } = measureReplay(replay, blocks);
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		const error = new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
+		const error = new ReplayTextLimitError(bytes);
 		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
 		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
 		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));

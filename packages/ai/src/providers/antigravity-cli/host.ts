@@ -49,6 +49,7 @@ import {
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
+	ReplayTextLimitError,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
@@ -298,6 +299,19 @@ export class AgyHost implements ProviderSessionState {
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
+			// Validate before abandoning a parked turn or replacing its live conversation.
+			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			let loadId: string | undefined;
+			if (plan.kind === "restore") {
+				try {
+					loadId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					this.#ownedConversations.add(loadId);
+				} catch {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay);
+				}
+			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -308,22 +322,10 @@ export class AgyHost implements ProviderSessionState {
 				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
-			let loadId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
-				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
@@ -332,11 +334,12 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
+					this.#ledger = undefined;
+					plan = { kind: "fresh", replay: context.messages };
+					replay = replayPrompt(plan.replay);
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -396,7 +399,11 @@ export class AgyHost implements ProviderSessionState {
 			}
 			await step.done.promise;
 		} catch (error) {
-			this.#fail(error);
+			if (error instanceof ReplayTextLimitError) {
+				writer.output.errorClassificationMessage = ReplayTextLimitError.classification;
+			} else {
+				this.#fail(error);
+			}
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);

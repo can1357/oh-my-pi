@@ -9,6 +9,7 @@ import {
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
@@ -187,6 +188,40 @@ it.each([
 	},
 );
 
+it.each(["fresh", "missing checkpoint"])("keeps the live conversation after a local replay refusal: %s", async kind => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		const request = user("first");
+		const first = await harness.step([request], host);
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const oversized = [user("é".repeat(75_000)), answer];
+		if (kind === "missing checkpoint") {
+			answer.providerPayload = {
+				type: "antigravityCli",
+				conversationId: crypto.randomUUID(),
+				digest: transcriptDigest(oversized),
+				checkpoint: { steps: 1, generations: 1, executions: 1 },
+			};
+		}
+		oversized.push(user("different branch"));
+		await expect(harness.step(oversized, host)).rejects.toThrow(/conversation replay.*byte limit/);
+		expect(harness.transports[0].closed).toBe(false);
+		expect(host.hasPendingTurn).toBe(false);
+		const next = await harness.step([request, first.output, user("continue")], host);
+		expect(next.output.stopReason).toBe("stop");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.loadSessions).toEqual([]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
 it("prices a turn's reported usage at the model's list rates", () => {
 	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {
 		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
@@ -256,8 +291,8 @@ describe("AgyHost idle stop", () => {
 							sessionId: params.sessionId,
 							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
 						});
-						// Park the host at the unresolved tool call; the result never arrives.
 						await options.onCall("read", { path: "foo" }, params.sessionId);
+						harness.emitText(options, params.sessionId, "finished");
 						return { stopReason: "end_turn" };
 					},
 					cancel: async () => ({}),
@@ -267,10 +302,20 @@ describe("AgyHost idle stop", () => {
 				return Promise.resolve(transport);
 			},
 		});
-		await harness.step([user("read the file")], host, [READ_TOOL]);
-
-		expect(harness.transports[0].closed).toBe(false);
-		expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+		try {
+			const request = user("read the file");
+			const parked = await harness.step([request], host, [READ_TOOL]);
+			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+			await expect(harness.step([user("é".repeat(75_000))], host)).rejects.toThrow(/conversation replay/);
+			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+			expect(harness.transports[0].closed).toBe(false);
+			const next = await harness.step([request, parked.output, readResult(parked, "done")], host, [READ_TOOL]);
+			expect(next.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
 	});
 });
 

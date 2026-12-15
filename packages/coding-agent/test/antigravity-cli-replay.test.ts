@@ -1,14 +1,16 @@
 import { expect, it, vi } from "bun:test";
 import type { Message } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import * as store from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { DEFAULT_COMPACTION_METHOD_ORDER } from "../src/session/compaction";
-import { convertToLlm } from "../src/session/messages";
+import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
 import { emitTurnEnd, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { assistantMessage } from "./helpers/agent-session-9";
 
@@ -18,7 +20,7 @@ const bundled = getBundledModel("antigravity-cli", "gemini-4-neon");
 if (!bundled) throw new Error("Missing bundled Antigravity CLI model");
 const model = bundled;
 
-function createReplaySession(messages: Message[], settings: Record<string, unknown>) {
+function createReplaySession(messages: Message[], settings: Record<string, unknown>, promptError?: Error) {
 	harness.authStorage.keys.setRuntime(model.provider, "test-key");
 	const prompts: ContentBlock[][] = [];
 	const host = new AgyHost(harness.cwd, {
@@ -37,6 +39,7 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 					cancel: async () => {},
 					prompt: async ({ sessionId, prompt }) => {
 						prompts.push(prompt);
+						if (promptError) throw promptError;
 						options.onUpdate({
 							sessionId,
 							update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } },
@@ -52,8 +55,9 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 		model,
 		messages,
 		settings: { "compaction.enabled": true, ...settings },
-		config: { sideStreamFn: summary.stream },
+		config: { sideStreamFn: summary.stream, transformContext: wrapSteeringForModel },
 		agent: {
+			transformContext: async messages => wrapSteeringForModel(messages),
 			convertToLlm: messages => convertToLlm(messages, model),
 			streamFn: (model, context) => {
 				const stream = new AssistantMessageEventStream();
@@ -79,69 +83,117 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 	return { host, session, prompts, compactions, warnings, summary };
 }
 
-it.each(["tool result", "follow-up", "oversized tool result", "oversized request and result", "compaction disabled"])(
-	"respects the Antigravity CLI replay budget: %s",
-	async tail => {
-		const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
-		const messages: Message[] = [userMessage(request)];
-		for (const id of ["old", "recent"]) {
-			messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
-				role: "toolResult",
-				toolCallId: id,
-				toolName: "read",
-				content: [
-					{
-						type: "text",
-						text: `${id} log\n`.repeat(id === "recent" && tail === "oversized tool result" ? 15_000 : 9_000),
-					},
-				],
-				isError: false,
-				timestamp: Date.now(),
-			});
-		}
-		if (tail === "follow-up") messages.push(assistantMessage(model, [{ type: "text", text: "Logs inspected" }]));
-		const { host, session, prompts, compactions, warnings } = createReplaySession(messages, {
-			"compaction.enabled": tail !== "compaction disabled",
-			"compaction.methodOrder": ["shake"],
-		});
-		try {
-			if (tail === "follow-up") await session.prompt("Report the findings");
-			else await session.agent.continue();
-			await session.waitForIdle();
-			if (tail !== "tool result" && tail !== "follow-up") {
-				const failure = session.getLastAssistantMessage();
-				expect(failure?.errorMessage).toContain("conversation replay");
-				expect(prompts).toHaveLength(0);
-				expect(compactions).toEqual([]);
-				expect(failure && AIError.isPayloadRejection(failure)).toBe(tail === "compaction disabled");
-				if (tail === "compaction disabled") {
-					expect(failure?.errorStatus).toBeUndefined();
-					expect(warnings).toHaveLength(1);
-					expect(warnings[0]).toContain("history");
-					expect(warnings[0]).not.toMatch(/proxy|body limit/i);
-				}
-				const old = session.agent.state.messages.find(
-					message => message.role === "toolResult" && message.toolCallId === "old",
-				);
-				expect(old?.role === "toolResult" && old.content[0]).toMatchObject({
+it.each([
+	"tool result",
+	"follow-up",
+	"wrapped steering checkpoint",
+	"oversized tool result",
+	"oversized request and result",
+	"compaction disabled",
+])("respects the Antigravity CLI replay budget: %s", async tail => {
+	const messages: Message[] = [];
+	const fork = tail === "wrapped steering checkpoint" ? crypto.randomUUID() : undefined;
+	if (fork) {
+		const answer = assistantMessage(model, [{ type: "text", text: "Ready" }]);
+		messages.push({ ...userMessage("prior context ".repeat(5_000)), steering: true }, answer);
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: crypto.randomUUID(),
+			digest: transcriptDigest(convertToLlm(wrapSteeringForModel(messages), model)),
+			checkpoint: { steps: 1, generations: 1, executions: 1 },
+		};
+		vi.spyOn(store, "forkConversation").mockReturnValue(fork);
+	}
+	const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
+	messages.push(userMessage(request));
+	for (const id of ["old", "recent"]) {
+		messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [
+				{
 					type: "text",
-					text: expect.stringContaining("old log\n"),
-				});
-				return;
+					text: `${id} log\n`.repeat(id === "recent" && tail === "oversized tool result" ? 15_000 : 9_000),
+				},
+			],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	}
+	if (tail === "follow-up") messages.push(assistantMessage(model, [{ type: "text", text: "Logs inspected" }]));
+	const { host, session, prompts, compactions, warnings } = createReplaySession(messages, {
+		"compaction.enabled": tail !== "compaction disabled",
+		"compaction.methodOrder": ["shake"],
+	});
+	try {
+		if (tail === "follow-up") await session.prompt("Report the findings");
+		else await session.agent.continue();
+		await session.waitForIdle();
+		if (tail !== "tool result" && tail !== "follow-up" && !fork) {
+			const failure = session.getLastAssistantMessage();
+			expect(failure?.errorMessage).toContain("conversation replay");
+			expect(prompts).toHaveLength(0);
+			expect(compactions).toEqual([]);
+			expect(failure && AIError.isPayloadRejection(failure)).toBe(tail === "compaction disabled");
+			if (tail === "compaction disabled") {
+				expect(failure?.errorStatus).toBeUndefined();
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toContain("history");
+				expect(warnings[0]).not.toMatch(/proxy|body limit/i);
 			}
-			expect(compactions).toEqual(["shake"]);
-			expect(prompts).toHaveLength(1);
-			const text = prompts[0]!.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-			expect(text).toContain("Inspect both logs");
-			expect(text).not.toContain("old log\n");
-			expect(text).toContain("recent log\n");
-			if (tail === "follow-up") expect(text).toContain("Report the findings");
-			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-		} finally {
-			host.close();
+			const old = session.agent.state.messages.find(
+				message => message.role === "toolResult" && message.toolCallId === "old",
+			);
+			expect(old?.role === "toolResult" && old.content[0]).toMatchObject({
+				type: "text",
+				text: expect.stringContaining("old log\n"),
+			});
+			return;
 		}
-	},
-);
+		expect(compactions).toEqual(["shake"]);
+		expect(prompts).toHaveLength(1);
+		const text = prompts[0]!.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("Inspect both logs");
+		expect(text).not.toContain("old log\n");
+		expect(text).toContain("recent log\n");
+		if (tail === "follow-up") expect(text).toContain("Report the findings");
+		if (fork) {
+			expect(host.conversationId).toBe(fork);
+			expect(text).not.toContain("prior context");
+		}
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	} finally {
+		host.close();
+	}
+});
+
+it.each([
+	{ kind: "ACP body limit", error: new Error("request_too_large: request body exceeds limit") },
+	{ kind: "HTTP 413", error: Object.assign(new Error("413 status code (no body)"), { status: 413 }) },
+])("does not add frames after an upstream Antigravity $kind with token headroom", async ({ error }) => {
+	const messages = [
+		userMessage("Review the logs"),
+		assistantMessage(model, [{ type: "text", text: "Report: ".repeat(10_000) }]),
+		userMessage("What changed?"),
+		assistantMessage(model, [{ type: "text", text: "Nothing changed." }]),
+	];
+	const { host, session, prompts, compactions, warnings } = createReplaySession(
+		messages,
+		{ "compaction.methodOrder": ["snapcompact"], "compaction.keepRecentTokens": 1_000 },
+		error,
+	);
+	try {
+		await session.prompt("Compare the logs");
+		await session.waitForIdle();
+		expect(compactions).toEqual([]);
+		expect(prompts).toHaveLength(1);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("413");
+	} finally {
+		host.close();
+	}
+});
 
 function largeHistory(): Message[] {
 	const messages: Message[] = [];
