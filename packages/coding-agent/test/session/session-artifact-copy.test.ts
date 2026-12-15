@@ -302,6 +302,42 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
+	it("a clone waits for the outgoing artifact copy before allocating", async () => {
+		using dir = TempDir.createSync("omp-clone-copy-");
+		await Bun.write(dir.join("source", "local", "0.log"), "previous zero");
+		await withBlockedContinuation(dir, async (manager, root, release) => {
+			const clone = manager.cloneCurrentSession();
+			try {
+				const saved = clone.saveArtifact("clone output");
+				await expectPending(saved);
+				release();
+				const id = await saved;
+				expect(id).not.toBe("0");
+				expect(id).not.toBe("1");
+				expect(await Bun.file(path.join(root, "local", "0.log")).text()).toBe("previous zero");
+				expect(await Bun.file(path.join(root, spill)).text()).toBe("original output");
+				expect(await Bun.file(path.join(root, "local", id + ".log")).text()).toBe("clone output");
+			} finally {
+				release();
+				await clone.close();
+			}
+		});
+	});
+
+	it("notifies location subscribers of the live continuation", async () => {
+		using dir = TempDir.createSync("omp-new-location-");
+		const { manager, id } = await openContested(dir);
+		const locations: (string | undefined)[] = [];
+		manager.onLocationChanged(() => locations.push(manager.getSessionFile()));
+		try {
+			manager.appendMessage({ role: "user", content: "new location", timestamp: 1 });
+			await manager.flush();
+			expect(locations).toEqual([continuationRoot(manager, id) + ".jsonl"]);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("orders child change records after inherited history during a continuation copy", async () => {
 		using dir = TempDir.createSync("omp-change-copy-");
 		const file = dir.join("work.ts");

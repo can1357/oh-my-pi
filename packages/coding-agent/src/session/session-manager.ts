@@ -1660,6 +1660,7 @@ export class SessionManager {
 				sessionFile: string;
 				done: Promise<void>;
 				hops: Map<string, ArtifactCopyHop>;
+				inherited?: boolean;
 		  }
 		| undefined;
 
@@ -2057,7 +2058,7 @@ export class SessionManager {
 
 	#drainArtifactCopiesSync(): void {
 		const queue = this.#pendingArtifactCopy;
-		if (!queue) return;
+		if (!queue || queue.inherited) return;
 		// Removing a published hop cancels its async publisher. A pending hop keeps its successors ordered.
 		for (const [to, entry] of queue.hops) {
 			if (entry.waitingForChanges) return;
@@ -2125,6 +2126,7 @@ export class SessionManager {
 		}
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
+		this.#notifyLocationListeners();
 		this.#notifyPersistenceNotice({ reason, from, to });
 		return to;
 	}
@@ -3600,6 +3602,16 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
+		if (persist && this.#pendingArtifactCopy && this.#pendingArtifactCopy.sessionFile === this.#sessionFile) {
+			const { sessionFile, done } = this.#pendingArtifactCopy;
+			const inherited = { sessionFile, done, hops: new Map<string, ArtifactCopyHop>(), inherited: true };
+			clone.#pendingArtifactCopy = inherited;
+			void done.then(() => {
+				inherited.inherited = false;
+				if (clone.#pendingArtifactCopy === inherited && !inherited.hops.size)
+					clone.#pendingArtifactCopy = undefined;
+			});
+		}
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
