@@ -54,9 +54,8 @@ export interface SessionStorageBackend {
 interface IndexEntry {
 	size: number;
 	mtimeMs: number;
-	title?: string;
-	titleSource?: SessionTitleUpdate["source"];
-	titleUpdatedAt?: string;
+	/** Appends share the body's slot. Only a confirmed title update changes its value. */
+	slot: { value: SessionTitleUpdate | undefined };
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * deleted part of the path (Redis deletes the file key before the
@@ -112,11 +111,6 @@ function uniquePaths(paths: readonly string[]): string[] {
 	}
 	return out;
 }
-function titleUpdateForIndex(entry: IndexEntry): SessionTitleUpdate | undefined {
-	if (!entry.titleUpdatedAt) return undefined;
-	return { title: entry.title, source: entry.titleSource, updatedAt: entry.titleUpdatedAt };
-}
-
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -234,36 +228,20 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<void> {
 		await this.#awaitPath(path);
 		const commitGuard = options?.commitGuard;
-		const previous = this.#index.get(path);
-		if (!previous) throw enoent(path);
 		if (commitGuard && !commitGuard()) return;
 		const mtimeMs = this.#allocMtimeMs();
-		const next = {
-			...previous,
-			title: title.title,
-			titleSource: title.source,
-			titleUpdatedAt: title.updatedAt,
-			mtimeMs,
-		};
-		this.#index.set(path, next);
-		this.#pushFrame(path, { mtimeMs, previous });
-		const pending = this.#enqueuePath(
+		const update = { ...title };
+		await this.#enqueuePath(
 			path,
 			async () => {
-				if (commitGuard && !commitGuard()) {
-					this.#discardUnpublishedFrame(path, mtimeMs);
-					return;
-				}
-				await this.#backend.updateSessionTitle(path, title, mtimeMs);
+				if (commitGuard && !commitGuard()) return;
+				const entry = this.#durableEntry(path);
+				await this.#backend.updateSessionTitle(path, update, mtimeMs);
+				entry.slot.value = update;
+				entry.mtimeMs = mtimeMs;
 			},
 			{ trackDrain: false },
 		);
-		this.#trackFrame(path, mtimeMs, pending);
-		try {
-			await pending;
-		} catch (err) {
-			throw toError(err);
-		}
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -291,15 +269,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	async #settledTitle(path: string): Promise<SessionTitleUpdate | undefined> {
-		let pending = this.#pathPending.get(path);
-		while (pending) {
-			await pending;
-			pending = this.#pathPending.get(path);
-		}
-		const entry = this.#index.get(path);
+	#durableEntry(path: string): IndexEntry {
+		const first = this.#pendingFrames.get(path)?.[0];
+		const entry = first ? first.previous : this.#index.get(path);
 		if (!entry) throw enoent(path);
-		return titleUpdateForIndex(entry);
+		return entry;
+	}
+
+	async #settledTitle(path: string): Promise<SessionTitleUpdate | undefined> {
+		await this.#awaitPath(path);
+		return this.#durableEntry(path).slot.value;
 	}
 
 	async readText(path: string): Promise<string> {
@@ -560,9 +539,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#index.set(path, {
 			size,
 			mtimeMs,
-			title: title === undefined ? current?.title : (title?.title ?? undefined),
-			titleSource: title === undefined ? current?.titleSource : (title?.source ?? undefined),
-			titleUpdatedAt: title === undefined ? current?.titleUpdatedAt : (title?.updatedAt ?? undefined),
+			slot: current?.slot ?? { value: title ?? undefined },
 			// An append extends the current content, so it does not restore what a failed removal deleted.
 			...(current?.unconfirmed ? { unconfirmed: true } : {}),
 		});
@@ -584,16 +561,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the entry it
 	 * replaced, the mtime and the title slot update the backend publish carries.
 	 */
-	#indexWrite(
-		path: string,
-		content: string,
-	): { previous: IndexEntry | undefined; mtimeMs: number; title: SessionTitleUpdate | undefined } {
+	#indexWrite(path: string, content: string): { mtimeMs: number; title: SessionTitleUpdate | undefined } {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
 		this.#pushFrame(path, { mtimeMs, previous });
-		return { previous, mtimeMs, title };
+		return { mtimeMs, title };
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {

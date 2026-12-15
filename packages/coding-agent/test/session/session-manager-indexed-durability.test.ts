@@ -355,6 +355,84 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	it.each(["allow", "revoke"])("appends inherit only a confirmed indexed title: %s", async outcome => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		await storage.drain();
+		const file = manager.getSessionFile()!;
+		await storage.updateSessionTitle(file, { title: "Before", source: "user", updatedAt: "t1" });
+		let allowed = true;
+		const pending = storage.updateSessionTitle(
+			file,
+			{ title: "Next", source: "user", updatedAt: "t2" },
+			{ commitGuard: () => allowed },
+		);
+		await Promise.resolve();
+		manager.appendMessage({ role: "user", content: "during rename", timestamp: 3 });
+		manager.appendMessage({ role: "user", content: "later turn", timestamp: 4 });
+		allowed = outcome === "allow";
+		await pending;
+		await manager.flush();
+		const content = await storage.readText(file);
+		const expected = allowed ? "Next" : "Before";
+		expect(parseSessionContent(backend.files.get(file)!).titleSlot?.title).toBe(expected);
+		expect(parseSessionContent(content).titleSlot?.title).toBe(expected);
+		expect(parseSessionContent((await storage.readTextSlices(file, 512, 0))[0]).titleSlot?.title).toBe(expected);
+		expect(content).toContain("during rename");
+		expect(content).toContain("later turn");
+		await manager.close();
+	});
+
+	it("an indexed read does not wait for a later blocked publish", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const file = "/sessions/proj/ordered.jsonl";
+		storage.writeTextSync(file, "before");
+		await storage.drain();
+		const writer = storage.openWriter(file);
+		writer.appendSync!(" admitted");
+		const reading = storage.readText(file);
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		storage.writeTextSync(file, "later");
+		await backend.writeHeld.promise;
+		try {
+			expect(await Promise.race([reading, new Promise<void>(resolve => setImmediate(resolve))])).toBe(
+				"before admitted",
+			);
+		} finally {
+			hold.resolve();
+			await storage.drain();
+			await writer.close();
+		}
+	});
+
+	it("keeps the confirmed title when an intervening full write rolls back", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		await storage.drain();
+		const file = manager.getSessionFile()!;
+		const original = backend.files.get(file)!;
+		backend.failWrites = 1;
+		const pending = storage.updateSessionTitle(file, { title: "Confirmed", source: "user", updatedAt: "t1" });
+		storage.writeTextSync(
+			file,
+			overlayTitleSlotContent(original, { title: "Failed", source: "user", updatedAt: "t2" }),
+		);
+		await pending;
+		await expect(storage.drain()).rejects.toThrow("transient backend write failure");
+		expect(parseSessionContent(backend.files.get(file)!).titleSlot?.title).toBe("Confirmed");
+		expect(parseSessionContent(await storage.readText(file)).titleSlot?.title).toBe("Confirmed");
+		await manager.close();
+	});
+
 	it.each(["before admission", "during publication"])(
 		"does not expose a revoked optimistic title through indexed reads: %s",
 		async timing => {
