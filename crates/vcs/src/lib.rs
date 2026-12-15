@@ -290,11 +290,32 @@ const fn require_jj_diff_options(options: &DiffOptions) -> Result<()> {
 /// automation is safe there. Returns `Ok(None)` for directories backed by
 /// neither tool.
 pub fn detect(dir: &Path) -> Result<Option<Repo>> {
+	detect_with(dir, git::GitRepo::discover)
+}
+
+/// Like [`detect`], but stops at a git directory the walk reaches.
+///
+/// A bare repository, or a checkout's `.git` directory, is the repository
+/// itself, as [`git::GitRepo::discover_with_git_dirs`] finds it, rather than a
+/// step toward an enclosing checkout. The result is the nearest repository of
+/// either kind around `dir`: a jj workspace kept inside a bare repository's
+/// directory is nearer than the bare repository, and a bare repository kept
+/// inside a jj workspace is nearer than the workspace. A [`Repo::Git`] found at
+/// a git directory has no work tree ([`git::GitRepo::has_worktree`]).
+pub fn detect_with_git_dirs(dir: &Path) -> Result<Option<Repo>> {
+	detect_with(dir, git::GitRepo::discover_with_git_dirs)
+}
+
+/// [`detect`] over a choice of git discovery.
+fn detect_with(
+	dir: &Path,
+	discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
+) -> Result<Option<Repo>> {
 	let jj = jj::JjWorkspace::discover(dir)?;
 	let Some(jj) = jj else {
-		return Ok(git::GitRepo::discover(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
+		return Ok(discover_git(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
 	};
-	match git::GitRepo::discover(dir)? {
+	match discover_git(dir)? {
 		Some(repo) if !is_strict_descendant(jj.root(), repo.root()) => {
 			Ok(Some(Repo::Git(Arc::new(repo))))
 		},
@@ -484,6 +505,77 @@ mod tests {
 		fs::create_dir_all(jj_inner.join(".jj/repo")).unwrap();
 		assert!(matches!(detect(&jj_inner).unwrap(), Some(Repo::Jj(_))));
 		assert!(matches!(detect_for_display(&jj_inner).unwrap(), Some(Repo::Jj(_))));
+	}
+
+	#[test]
+	fn git_dir_detection_stops_at_a_bare_repository_kept_in_a_checkout() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		init_git(&root);
+		run_git(&root, &["init", "-q", "--bare", "bare.git"]);
+		let bare = root.join("bare.git");
+		fs::create_dir_all(root.join("plain/sub")).unwrap();
+
+		// Plain detection climbs past a git directory to the checkout around it;
+		// the git-directory-aware one stops there, also for a path below it that
+		// does not exist.
+		for dir in [bare.clone(), bare.join("refs"), bare.join("no/such/folder")] {
+			assert_eq!(detect(&dir).unwrap().unwrap().root(), root);
+			let owner = detect_with_git_dirs(&dir).unwrap().unwrap();
+			assert!(matches!(&owner, Repo::Git(repo) if !repo.has_worktree()));
+			assert_eq!(owner.root(), bare);
+		}
+		// A folder of the checkout, existing or not, is the checkout's in both.
+		for dir in [root.join("plain/sub"), root.join("no/such/folder")] {
+			assert_eq!(detect(&dir).unwrap().unwrap().root(), root);
+			assert_eq!(detect_with_git_dirs(&dir).unwrap().unwrap().root(), root);
+		}
+		// Outside any repository neither finds one.
+		let outside = tempfile::tempdir().unwrap();
+		assert!(detect(outside.path()).unwrap().is_none());
+		assert!(detect_with_git_dirs(outside.path()).unwrap().is_none());
+	}
+
+	#[test]
+	fn git_dir_detection_keeps_the_nearest_of_git_and_jj() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+
+		// A bare repository kept inside a jj workspace is nearer than the
+		// workspace, which plain detection prefers because it cannot see the
+		// bare repository.
+		let workspace = root.join("workspace");
+		fs::create_dir_all(workspace.join(".jj/repo")).unwrap();
+		run_git(&workspace, &["init", "-q", "--bare", "bare.git"]);
+		let bare = workspace.join("bare.git");
+		assert!(matches!(detect(&bare).unwrap(), Some(Repo::Jj(_))));
+		let owner = detect_with_git_dirs(&bare).unwrap().unwrap();
+		assert!(matches!(owner, Repo::Git(_)));
+		assert_eq!(owner.root(), bare);
+
+		// A jj workspace kept inside a bare repository's directory is nearer than
+		// the bare repository, in a checkout that keeps one too.
+		let checkout = root.join("checkout");
+		fs::create_dir_all(&checkout).unwrap();
+		init_git(&checkout);
+		run_git(&checkout, &["init", "-q", "--bare", "bare.git"]);
+		let kept = checkout.join("bare.git/jj");
+		fs::create_dir_all(kept.join(".jj/repo")).unwrap();
+		fs::create_dir_all(kept.join("sub")).unwrap();
+		for dir in [kept.clone(), kept.join("sub")] {
+			assert!(matches!(detect(&dir).unwrap(), Some(Repo::Jj(_))));
+			let owner = detect_with_git_dirs(&dir).unwrap().unwrap();
+			assert!(matches!(owner, Repo::Jj(_)));
+			assert_eq!(owner.root(), kept);
+		}
+
+		// A jj workspace kept inside a checkout, and a colocated one, as with
+		// `detect`: the strictly deeper root wins, and equal roots are git's.
+		let nested = checkout.join("nested");
+		fs::create_dir_all(nested.join(".jj/repo")).unwrap();
+		assert!(matches!(detect_with_git_dirs(&nested).unwrap(), Some(Repo::Jj(_))));
+		fs::create_dir_all(checkout.join(".jj/repo")).unwrap();
+		assert!(matches!(detect_with_git_dirs(&checkout).unwrap(), Some(Repo::Git(_))));
 	}
 
 	#[test]

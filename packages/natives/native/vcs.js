@@ -38,9 +38,13 @@ export function isEmptyCherryPick(error) {
 export function git(dir, options) {
 	return api().vcsGitDiscover(dir, options);
 }
-/** Discover the repository owning `dir`; `null` outside any repository. */
-export function repo(dir) {
-	return api().vcsDiscover(dir);
+/**
+ * Discover the repository owning `dir`; `null` outside any repository. With `gitDirs`, a git directory the walk
+ * reaches (a bare repository) is the repository itself rather than a step toward an enclosing checkout, as with
+ * {@link git}; a Jujutsu workspace nearer than it still wins.
+ */
+export function repo(dir, options) {
+	return api().vcsDiscover(dir, options);
 }
 
 /** Like {@link repo}, but equal-root jj+git ties prefer Jujutsu for display. Git-safe automation must keep using {@link repo}. */

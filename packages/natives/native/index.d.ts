@@ -6517,8 +6517,14 @@ export interface VcsDiffOptions {
   skipLargeFiles?: boolean
 }
 
-/** Discover the repository owning a directory. */
-export declare function vcsDiscover(dir: string): VcsRepo | null
+/**
+ * Discover the repository owning a directory.
+ *
+ * With `gitDirs`, a git directory the walk reaches (a bare repository) is the
+ * repository itself rather than a step toward an enclosing checkout, as with
+ * [`vcs_git_discover`]; a Jujutsu workspace nearer than it still wins.
+ */
+export declare function vcsDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsRepo | null
 
 /**
  * Discover the repository presenting a directory: equal-root jj+git ties
@@ -6532,7 +6538,7 @@ export declare function vcsGitClone(url: string, target: string, options: VcsClo
 /** Discover the Git checkout containing a directory. */
 export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
 
-/** Git discovery options. */
+/** Discovery options, for [`vcs_git_discover`] and [`vcs_discover`]. */
 export interface VcsGitDiscoverOptions {
   /**
    * Stop at a git directory (a bare repository, or a `.git` directory) the

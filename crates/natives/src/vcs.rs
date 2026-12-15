@@ -685,9 +685,23 @@ pub struct VcsRepo {
 }
 
 /// Discover the repository owning a directory.
+///
+/// With `gitDirs`, a git directory the walk reaches (a bare repository) is the
+/// repository itself rather than a step toward an enclosing checkout, as with
+/// [`vcs_git_discover`]; a Jujutsu workspace nearer than it still wins.
 #[napi]
-pub fn vcs_discover(env: Env, dir: String) -> Result<Option<VcsRepo>> {
-	omp_vcs::detect(Path::new(&dir))
+pub fn vcs_discover(
+	env: Env,
+	dir: String,
+	options: Option<VcsGitDiscoverOptions>,
+) -> Result<Option<VcsRepo>> {
+	let dir = Path::new(&dir);
+	let detected = if options.and_then(|options| options.git_dirs) == Some(true) {
+		omp_vcs::detect_with_git_dirs(dir)
+	} else {
+		omp_vcs::detect(dir)
+	};
+	detected
 		.map(|repo| repo.map(|inner| VcsRepo { inner }))
 		.map_err(|err| rich_error(env, err))
 }
@@ -895,7 +909,7 @@ pub struct VcsGitRepo {
 	inner: Arc<omp_vcs::git::GitRepo>,
 }
 
-/// Git discovery options.
+/// Discovery options, for [`vcs_git_discover`] and [`vcs_discover`].
 #[napi(object)]
 pub struct VcsGitDiscoverOptions {
 	/// Stop at a git directory (a bare repository, or a `.git` directory) the
