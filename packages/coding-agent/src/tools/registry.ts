@@ -34,7 +34,7 @@ import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { ArtifactManagerApi } from "../session/artifacts";
+import type { ArtifactManagerApi, SpillAllocation } from "../session/artifacts";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
 import type { ClientBridge } from "../session/client-bridge";
@@ -422,7 +422,7 @@ export interface ToolSession {
 	/** Get the ArtifactManager backing this session (shared across parent + subagents). */
 	getArtifactManager?: () => ArtifactManagerApi | null;
 	/** Claim a spill id and file (`local://<id>.log`) for session-scoped truncated output. */
-	allocateOutputArtifact?: () => Promise<{ id?: string; path?: string }>;
+	allocateOutputArtifact?: () => Promise<Partial<SpillAllocation>>;
 	/** Get session spawns */
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */

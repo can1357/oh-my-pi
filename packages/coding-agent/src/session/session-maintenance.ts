@@ -37,6 +37,7 @@ import {
 	NativeCompactionError,
 	planProgressiveShake,
 	prepareCompaction,
+	type ProgressiveShakePlan,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
@@ -45,6 +46,7 @@ import {
 	resolveThresholdTokens,
 	type ShakeConfig,
 	type ShakeRegion,
+	shakeRegionKey,
 	type SummaryOptions,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -83,7 +85,7 @@ import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
-import { writeArtifact } from "./artifacts";
+import { type SpillAllocation, writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
@@ -1383,13 +1385,12 @@ export class SessionMaintenance {
 			}
 		}
 
-		let reservedArtifact: { id?: string; path?: string } = {};
+		let reservedArtifact: Partial<SpillAllocation> = {};
 		try {
-			reservedArtifact = await this.#host.sessionManager.allocateArtifactPath();
+			reservedArtifact = await manager.allocateArtifactPath();
 		} catch {
 			if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
 		}
-		let artifactId = reservedArtifact.id;
 		const buildPlan = (id: string | undefined) =>
 			planProgressiveShake(branchEntries, this.#tokenizer, config, {
 				scores: ranking?.scores,
@@ -1397,37 +1398,18 @@ export class SessionMaintenance {
 				toolResultsOnly: opts.toolResultsOnly,
 			});
 
-		let plan = buildPlan(artifactId);
-		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
-		let reservationFilled = false;
+		let plan: ProgressiveShakePlan;
+		let artifactId: string | undefined;
 		try {
 			assertCurrent();
+			plan = buildPlan(reservedArtifact.id);
 			if (plan.items.length === 0) {
 				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 			}
-			if (reservedArtifact.path && reservedArtifact.id) {
-				try {
-					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(plan.artifactRegions));
-					reservationFilled = true;
-				} catch {
-					if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
-					artifactId = undefined;
-					plan = buildPlan(artifactId);
-				}
-			} else {
-				artifactId = await this.#saveShakeArtifact(plan.artifactRegions);
-				assertCurrent();
-				if (opts.requireArtifact && !artifactId) {
-					throw new Error("shake could not save a recovery artifact");
-				}
-				plan = buildPlan(artifactId);
-				if (plan.items.length === 0) {
-					return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
-				}
-			}
+			artifactId = await this.#saveShakeArtifact(plan.artifactRegions, reservedArtifact);
 		} finally {
 			const reservedPath = reservedArtifact.path;
-			if (!reservationFilled && reservedPath) {
+			if (reservedPath && (!reservedArtifact.id || !artifactId)) {
 				await fs.rm(reservedPath, { force: true }).catch((error: unknown) => {
 					logger.warn("Failed to remove unused shake artifact reservation", {
 						path: reservedPath,
@@ -1437,7 +1419,30 @@ export class SessionMaintenance {
 			}
 		}
 
-		assertCurrent();
+		let plannedId = reservedArtifact.id;
+		for (let replans = 0; ; replans++) {
+			assertCurrent();
+			if (opts.requireArtifact && !artifactId) throw new Error("shake could not save a recovery artifact");
+			if (artifactId === plannedId) break;
+
+			// A continuation can change the link's token count and thus which regions fit the budget.
+			const saved = plan.artifactRegions;
+			plan = buildPlan(artifactId);
+			if (plan.items.length === 0) {
+				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+			}
+			if (!artifactId) break;
+			const selected = plan.artifactRegions;
+			if (
+				saved.length === selected.length &&
+				saved.every((region, i) => shakeRegionKey(region) === shakeRegionKey(selected[i]))
+			) {
+				break;
+			}
+			if (replans >= 2) throw new Error("Shake could not stabilize the recovery artifact link");
+			plannedId = artifactId;
+			artifactId = await this.#saveShakeArtifact(selected);
+		}
 		for (const { region, replacementTokens } of plan.items) {
 			savings.push([region.entryIndex, Math.max(0, region.tokens - replacementTokens)]);
 		}
@@ -1603,10 +1608,13 @@ export class SessionMaintenance {
 		return parts.join("\n");
 	}
 
-	/** Persist the shake artifact, using the session manager's in-memory fallback when needed. */
-	async #saveShakeArtifact(regions: ShakeRegion[]): Promise<string | undefined> {
+	/** Publish the reserved spill, or use the session manager's fallback without a reservation. */
+	async #saveShakeArtifact(regions: ShakeRegion[], reserved?: Partial<SpillAllocation>): Promise<string | undefined> {
 		try {
-			return await this.#host.sessionManager.saveArtifact(this.#shakeArtifactText(regions));
+			const text = this.#shakeArtifactText(regions);
+			if (!reserved?.path || !reserved.id) return await this.#host.sessionManager.saveArtifact(text);
+			await writeArtifact(reserved.path, text);
+			return reserved.finishSpill ? await reserved.finishSpill() : reserved.id;
 		} catch {
 			return undefined;
 		}

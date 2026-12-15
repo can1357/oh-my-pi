@@ -22,7 +22,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
-import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
+import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes, writeOutputArtifact } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
@@ -485,16 +485,6 @@ export interface ReadUrlEntry {
 	content: string;
 }
 
-async function persistReadUrlArtifact(
-	session: ToolSession,
-	output: string,
-): Promise<{ id?: string; path?: string } | undefined> {
-	const artifact = await session.allocateOutputArtifact?.();
-	if (!artifact?.path) return undefined;
-	await Bun.write(artifact.path, output);
-	return artifact;
-}
-
 /** Fetch and render a URL for a read or search operation. */
 export async function fetchReadUrl(
 	session: ToolSession,
@@ -518,7 +508,7 @@ export async function fetchReadUrl(
 	const output = raw
 		? result.content
 		: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
-	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
+	const artifact = options?.ensureArtifact ? await writeOutputArtifact(session, output) : undefined;
 
 	return {
 		artifactId: artifact?.id,
@@ -660,7 +650,7 @@ export async function executeReadUrl(
 		};
 	}
 	const needsArtifact = truncation.truncated;
-	const artifactId = needsArtifact ? (await persistReadUrlArtifact(session, entry.output))?.id : undefined;
+	const artifactId = needsArtifact ? (await writeOutputArtifact(session, entry.output))?.id : undefined;
 	const details: ReadUrlToolDetails = {
 		...entry.details,
 		truncated: Boolean(entry.details.truncated || needsArtifact),

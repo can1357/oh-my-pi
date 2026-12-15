@@ -4918,11 +4918,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return `${headTail}\nFull output: ${spillUrl(rawArtifactId)}`;
 		}
 		try {
-			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath();
-			if (artifactPath && artifactId) {
-				await writeArtifact(artifactPath, result);
-				return `${preview}\nFull output: ${spillUrl(artifactId)}`;
-			}
+			const artifactId = await this.sessionManager.saveArtifact(result);
+			if (artifactId) return `${preview}\nFull output: ${spillUrl(artifactId)}`;
 		} catch (error) {
 			logger.warn("Failed to persist async follow-up artifact", {
 				error: error instanceof Error ? error.message : String(error),

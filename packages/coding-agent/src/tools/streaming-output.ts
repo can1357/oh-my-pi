@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
+import { type SpillAllocation, writeArtifact } from "../session/artifacts";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
 import type { ToolSession } from "./registry";
@@ -81,11 +82,7 @@ export interface OutputSummary {
 	artifactError?: OutputArtifactError;
 }
 
-interface OutputAllocation {
-	id?: string;
-	path?: string;
-	finishSpill?(): Promise<string>;
-}
+type OutputAllocation = Partial<SpillAllocation>;
 
 /**
  * Claims a spill file (`local://<id>.log`). An empty result means no spill can
@@ -768,13 +765,20 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 	return composed;
 }
 
+export async function writeOutputArtifact(session: ToolSession, text: string) {
+	const allocation = await session.allocateOutputArtifact?.();
+	if (!allocation?.path) return undefined;
+	await writeArtifact(allocation.path, text);
+	const id = allocation.finishSpill ? await allocation.finishSpill() : allocation.id;
+	if (!id || id === allocation.id) return { id, path: allocation.path };
+	const path = await session.getArtifactManager?.()?.getPath(id);
+	return { id, path: path ?? undefined };
+}
+
 /** Write `text` to a new session output artifact and return its id; undefined when none can be allocated or written. */
 export async function saveOutputArtifact(session: ToolSession, text: string): Promise<string | undefined> {
 	try {
-		const alloc = await session.allocateOutputArtifact?.();
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, text);
-		return alloc.id;
+		return (await writeOutputArtifact(session, text))?.id;
 	} catch {
 		return undefined;
 	}

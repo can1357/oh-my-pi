@@ -40,7 +40,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
-import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import { ArtifactManager, type ArtifactManagerApi, type SpillAllocation } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -5051,7 +5051,7 @@ export class SessionManager {
 	}
 
 	/** Claim a spill id and file (`local://<id>.log`) without writing it. */
-	async allocateArtifactPath(): Promise<{ id?: string; path?: string }> {
+	async allocateArtifactPath(): Promise<Partial<SpillAllocation>> {
 		using _writer = this.#moveWriter.enter();
 		if (this.#released) return {};
 		return await this.#artifactManagerForSession().allocatePath();

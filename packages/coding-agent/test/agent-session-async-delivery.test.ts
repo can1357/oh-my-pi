@@ -435,7 +435,7 @@ describe("AgentSession owner-routed async delivery", () => {
 
 	it("does not spill an incomplete background capture as full output during follow-up delivery", async () => {
 		const sessionManager = SessionManager.inMemory();
-		const allocate = vi.spyOn(sessionManager, "allocateArtifactPath");
+		const save = vi.spyOn(sessionManager, "saveArtifact");
 		const { mock, manager } = await startSession({ agentId: "CaptureOwner", sessionManager });
 		manager.register(
 			"bash",
@@ -454,11 +454,41 @@ describe("AgentSession owner-routed async delivery", () => {
 			.find(text => text.includes("preview-only"));
 		expect(delivered?.match(/not saved completely/g)).toHaveLength(1);
 		expect(delivered).not.toContain("Full output: local://");
-		expect(allocate).not.toHaveBeenCalled();
+		expect(save).not.toHaveBeenCalled();
 		const [custom] = asyncResultMessages();
 		if (!custom) throw new Error("Expected async delivery message");
 		for (const message of [custom, JSON.parse(JSON.stringify(custom)) as CustomMessage]) {
 			expect(asyncResultText(message, 100)).toContain("not saved completely");
+		}
+	});
+
+	it("keeps the follow-up recovery link readable after a spill root change", async () => {
+		await using temp = await TempDir.create("capture-followup-continuation-");
+		const store = artifactStore(temp);
+		const artifacts = store.getArtifactManager();
+		if (!(artifacts instanceof ArtifactManager)) throw new Error("Expected a local artifact manager");
+		const { manager } = await startSession({ agentId: "CaptureOwner", sessionManager: store });
+		const allocate = artifacts.allocatePath.bind(artifacts);
+		const reservation = vi.spyOn(artifacts, "allocatePath").mockImplementationOnce(async () => {
+			const claim = await allocate();
+			const next = path.join(temp.path(), "continued");
+			artifacts.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			return claim;
+		});
+		try {
+			const output = "follow-up output\n".repeat(1_000);
+			manager.register("bash", "complete capture", async () => output, { id: "capture", ownerId: "CaptureOwner" });
+			await settleOwnedJobs(manager);
+
+			const [message] = asyncResultMessages();
+			const id = message && textOf(message.content).match(/local:\/\/(\d+)\.log/)?.[1];
+			const linked = id && (await store.getArtifactPath(id));
+			if (!linked) throw new Error("Follow-up did not link a spill in the continued session");
+			expect(await Bun.file(linked).text()).toBe(output);
+		} finally {
+			reservation.mockRestore();
+			await session.dispose();
+			await store.close();
 		}
 	});
 

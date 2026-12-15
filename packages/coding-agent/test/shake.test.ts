@@ -22,6 +22,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompactionDropUseless,
@@ -41,6 +42,7 @@ import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta"
 import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+import { shakePlaceholder } from "@oh-my-pi/pi-utils/shake-text";
 
 const usage: Usage = {
 	input: 16,
@@ -299,6 +301,70 @@ describe("AgentSession shake", () => {
 			expect(
 				sessionManager.getEntries().some(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE),
 			).toBe(false);
+		});
+
+		it("keeps every selected region recoverable after a spill root change", async () => {
+			const first = "X".repeat(4_000);
+			const second = "Y".repeat(4_000);
+			seedToolResult(first);
+			seedToolResult(second);
+			const artifacts = new ArtifactManager(path.join(tempDir.path(), "original"), null);
+			sessionManager.adoptArtifactManager(artifacts);
+			const reserved = await artifacts.allocatePath();
+			const next = path.join(tempDir.path(), "continued");
+			await Bun.write(path.join(next, "123456789.log"), "inherited");
+			artifacts.adoptContinuation(next, null, Promise.resolve());
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValueOnce(reserved);
+
+			// Dropping just the first result exactly meets the budget with the short, pre-continuation id.
+			const tokenizer = session.agent.tokenizer;
+			const before = sessionManager
+				.getModelBranch()
+				.reduce((sum, entry) => sum + compactionModule.estimateShakeEntryTokens(entry, tokenizer), 0);
+			const tokens = tokenizer.countTokens(first);
+			const targetTokens = before - tokens + tokenizer.countTokens(shakePlaceholder(tokens, 1, reserved.id));
+			const result = await session.shake("elide", {
+				requireArtifact: true,
+				toolResultsOnly: true,
+				config: {
+					...compactionModule.AGGRESSIVE_SHAKE_CONFIG,
+					protectTokens: 0,
+					compactStage: false,
+					targetTokens,
+				},
+			});
+
+			expect(result.toolResultsDropped).toBe(2);
+			const linked = result.artifactId && (await sessionManager.getArtifactPath(result.artifactId));
+			if (!linked) throw new Error("Shake did not link a spill in the continued session");
+			const recovered = await Bun.file(linked).text();
+			expect(recovered).toContain(first);
+			expect(recovered).toContain(second);
+			for (const resultMessage of branchToolResults()) {
+				expect(resultMessage.content).toEqual([
+					{ type: "text", text: expect.stringContaining(`local://${result.artifactId}.log`) },
+				]);
+			}
+		});
+
+		it("keeps the original result and releases the reservation when required shake spill finalization fails", async () => {
+			const output = "X".repeat(4_000);
+			seedToolResult(output);
+			appendRecentProtectedTail();
+			const reserved = await sessionManager.allocateArtifactPath();
+			if (!reserved.path) throw new Error("Expected a shake reservation");
+			const allocation = {
+				...reserved,
+				finishSpill: async () => {
+					throw new Error("continuation unavailable");
+				},
+			};
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValueOnce(allocation);
+
+			await expect(session.shake("elide", { requireArtifact: true })).rejects.toThrow("recovery artifact");
+
+			expect(branchToolResults()[0]?.content).toEqual([{ type: "text", text: output }]);
+			expect(await Bun.file(reserved.path).exists()).toBe(false);
 		});
 
 		it("continues artifact-less when ordinary shake cannot allocate an artifact", async () => {

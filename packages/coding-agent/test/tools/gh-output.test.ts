@@ -5,6 +5,9 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { saveOutputArtifact } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { saveArtifactText } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import type { ForgeCliResult } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { type BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
@@ -54,6 +57,29 @@ async function createSession(): Promise<ToolSession> {
 		allocateOutputArtifact: async () => ({ id: "captured", path: path.join(cwd, "captured.github.log") }),
 	};
 }
+
+it.each(["tool", "github"])("finishes whole-file %s output in the continuation", async kind => {
+	const session = await createSession();
+	const source = path.join(session.cwd, "source");
+	const next = path.join(session.cwd, "next");
+	const artifacts = new ArtifactManager(path.join(source, "local"), source);
+	const redirected = {
+		...session,
+		getArtifactManager: () => artifacts,
+		allocateOutputArtifact: async () => {
+			const allocation = await artifacts.allocatePath();
+			await fs.cp(source, next, { recursive: true });
+			artifacts.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			return allocation;
+		},
+	};
+	const save = kind === "tool" ? saveOutputArtifact : saveArtifactText;
+	const id = await save(redirected, "completed output");
+	if (!id) throw new Error("Missing spill ID");
+	const file = await artifacts.getPath(id);
+	if (!file) throw new Error("Missing continuation spill");
+	expect(await Bun.file(file).text()).toBe("completed output");
+});
 
 const capturedLog: ForgeCliResult = { exitCode: 0, stdout: "first log line\nCAPTURED_LOG", stderr: "" };
 const escapedLog: ForgeCliResult = {
