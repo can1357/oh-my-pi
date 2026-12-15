@@ -326,11 +326,13 @@ export class FrameWriter {
 	#anchoring = false;
 	/** The running anchor recovery, if any. */
 	#recovery: Promise<void> = Promise.resolve();
+	/** A resize superseded this probe. The input shares an outstanding CPR until it completes. */
+	#retiredProbe: Promise<void> | undefined;
 	#resize: Transaction | undefined;
 	/** The last settled resize (a Warp echo re-runs its anchor recovery). */
 	#lastResize: Transaction | undefined;
 	#expectEcho = false;
-	/** Bumped by stop/start: async anchor probes from an older epoch are ignored. */
+	/** Bumped by stop/start and a resize during recovery: ignore probes from an older epoch. */
 	#epoch = 0;
 	/** The last history id written: a batch offered again is acknowledged, not rewritten. */
 	#written = 0;
@@ -418,6 +420,7 @@ export class FrameWriter {
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#stale = false;
 		this.#anchoring = false;
+		this.#retiredProbe = undefined;
 		this.#pendingClear = false;
 		this.#inlineWritten = false;
 		this.#replayAppends = false;
@@ -528,14 +531,19 @@ export class FrameWriter {
 		this.#rows = rows;
 		if (!this.#started) return;
 		if (this.#alt) this.#altShown = null;
+		const interrupted = this.#anchoring;
+		if (interrupted) {
+			// Reflow may already have moved the cursor past the position the old request captured.
+			this.#epoch++;
+			this.#retiredProbe = this.#recovery;
+			this.#anchoring = false;
+		}
 		if (this.#expectEcho && !this.#resize && columns === before.columns && Math.abs(rows - before.rows) === 1) {
 			// Warp's echo of our own alternate-screen toggle: nothing reflowed.
 			this.#expectEcho = false;
-			if (this.#anchoring && !this.#alt) {
-				// The terminal adopted the echoed size, so a cursor report already in flight may
-				// predate it: retire that probe and ask again at the new size (no toggle: terminates).
-				this.#epoch++;
-				this.#recovery = this.#recover(this.#lastResize, true);
+			if (interrupted && !this.#alt) {
+				// Probe at the echoed size without toggling again.
+				this.#recovery = this.#recover(this.#lastResize);
 				return;
 			}
 			this.#options.onInvalidate?.("repaint");
@@ -1448,10 +1456,10 @@ export class FrameWriter {
 
 	/**
 	 * Find the viewport top again after the normal screen reflowed (CPR), then
-	 * ask for a frame. `fresh`: a report already in flight predates the
-	 * geometry, so it is awaited and discarded before asking again.
+	 * ask for a frame. Wait out a superseded report before querying again,
+	 * or the input would return the same promise for the new geometry.
 	 */
-	async #recover(tx?: Transaction, fresh = false): Promise<void> {
+	async #recover(tx?: Transaction): Promise<void> {
 		const epoch = this.#epoch;
 		this.#anchoring = true;
 		const query = async (): Promise<{ readonly row: number; readonly col: number } | null> => {
@@ -1463,8 +1471,9 @@ export class FrameWriter {
 				return null;
 			}
 		};
-		if (fresh) await query();
+		if (this.#retiredProbe) await this.#retiredProbe;
 		if (epoch !== this.#epoch || !this.#started) return;
+		this.#retiredProbe = undefined;
 		let reply = await query();
 		// A multiplexer under load, or a terminal still growing, may miss the window once.
 		if (!reply && this.#options.queryCursor && (this.#options.multiplexer() || tx?.grew)) {
