@@ -1971,6 +1971,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				foreground: true,
 				origin: "command",
+				// The run's own deadline, so job listings (wait, proc://) show when the command is killed.
+				deadlineAt: options.timeoutMs ? Date.now() + options.timeoutMs : undefined,
 				outputs: runJobOutputs(journal, streams, sanitizeOutput),
 				process: {
 					command: observableCommand,
