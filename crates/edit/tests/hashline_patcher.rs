@@ -1077,3 +1077,66 @@ async fn refuses_a_repair_whose_kept_row_hides_a_restated_copy() {
 	assert!(error.contains("`PUT 2.=4:` rejected"), "{error}");
 	assert_eq!(workspace.read("Stat.tsx").as_deref(), Some(GRID));
 }
+
+/// Regression: a multi-section patch whose second section is a byte-identical
+/// no-op was rejected with the bare no-change diagnostic and no trailer, so a
+/// valid first section could look applied. The rejection must name every
+/// section in input order and say none applied, and write nothing.
+#[tokio::test]
+async fn multi_section_noop_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	workspace.write("b.txt", "b\n");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let b_tag = workspace.snapshot("b.txt", "b\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#{b_tag}]\nPUT 1.=1:\n+b\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the no-op section must reject the whole patch")
+		.to_string();
+	assert!(error.contains("produced no change"), "{error}");
+	assert!(
+		error.contains(
+			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
+		),
+		"{error}"
+	);
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(workspace.read("b.txt").as_deref(), Some("b\n"));
+}
+
+/// Regression: a multi-section patch targeting a non-UTF8 file was rejected
+/// with the bare invalid-UTF8 error and no trailer, so a valid first section
+/// could look applied. The rejection must name every section in input order
+/// and say none applied, and write nothing.
+#[tokio::test]
+async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_applied() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "a\n");
+	let invalid: &[u8] = b"name=caf\xe9\n";
+	std::fs::write(workspace.cwd().join("b.txt"), invalid).expect("write invalid fixture file");
+	let a_tag = workspace.snapshot("a.txt", "a\n", None);
+	let writer = common::DiskWriter::default();
+	let input = format!("[a.txt#{a_tag}]\nPUT 1.=1:\n+A\n[b.txt#0000]\nPUT 1.=1:\n+B\n");
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &writer)
+		.await
+		.expect_err("the non-UTF8 section must reject the whole patch")
+		.to_string();
+	assert!(error.contains("is not valid UTF-8"), "{error}");
+	assert!(
+		error.contains(
+			"No file was modified. Sections not applied: a.txt, b.txt. Resend all of them."
+		),
+		"{error}"
+	);
+	assert!(writer.requests.lock().is_empty(), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("a\n"));
+	assert_eq!(
+		std::fs::read(workspace.cwd().join("b.txt")).expect("b.txt still on disk"),
+		invalid
+	);
+}

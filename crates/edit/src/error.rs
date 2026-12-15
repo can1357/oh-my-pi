@@ -19,9 +19,11 @@ pub enum EditError {
 	Apply(String),
 	/// The target is not valid UTF-8 and the operation needs its text.
 	/// Existence-only operations (delete, create-existence checks) bypass
-	/// decoding and never produce this.
-	#[error("{display} is not valid UTF-8 at byte {valid_up_to}; refusing to edit")]
-	InvalidUtf8 { display: String, valid_up_to: usize },
+	/// decoding and never produce this. `trailer` is appended to the message
+	/// (empty unless a caller adds one, e.g. a multi-section atomicity note)
+	/// so the variant — and its `invalid_utf8` kind — never has to change.
+	#[error("{display} is not valid UTF-8 at byte {valid_up_to}; refusing to edit{trailer}")]
+	InvalidUtf8 { display: String, valid_up_to: usize, trailer: String },
 	/// A search anchor could not be located in the target text.
 	#[error("{0}")]
 	Match(String),
@@ -211,7 +213,7 @@ mod tests {
 		let mut errors = vec![
 			EditError::parse("x"),
 			EditError::apply("x"),
-			EditError::InvalidUtf8 { display: "a".into(), valid_up_to: 0 },
+			EditError::InvalidUtf8 { display: "a".into(), valid_up_to: 0, trailer: String::new() },
 			EditError::matched("x"),
 			EditError::Plan("x".into()),
 			EditError::UnresolvedUrl("x".into()),
