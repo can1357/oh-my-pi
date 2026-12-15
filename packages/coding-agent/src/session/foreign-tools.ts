@@ -627,15 +627,48 @@ function codexPatchFile(file: string, raw: unknown): EditToolPerFileResult | und
 	return undefined;
 }
 
-/** The files a Codex patch changed, from its `patch_apply_end` changes. */
-function codexPatchFiles(changes: unknown): EditToolPerFileResult[] {
-	if (!isRecord(changes)) return [];
+/**
+ * The details of a Codex patch, from its `patch_apply_end` changes, bounded as the shared file-change
+ * budget (`file-change-limits`) bounds a loaded result: files are built one at a time and stop being
+ * built at {@link MAX_CHANGE_CARDS} cards or when cumulative diff UTF-8 bytes (plus the newline joining
+ * non-empty diffs in {@link editDetails}) would pass {@link MAX_CHANGE_TEXT_BYTES}; the rest are counted
+ * with {@link codexPatchOmitted} without building them. `EditToolDetails` has no omitted-count field, so
+ * truncation is marked with its existing `diffOmitted` boolean.
+ */
+function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
+	if (!isRecord(changes)) return undefined;
 	const files: EditToolPerFileResult[] = [];
+	let bytes = 0;
+	let omitted = 0;
+	let budgetFull = false;
+	let hasDiff = false;
+	let oversizedFirst: EditToolPerFileResult | undefined;
 	for (const file in changes) {
-		const entry = codexPatchFile(file, changes[file]);
-		if (entry) files.push(entry);
+		const raw = changes[file];
+		if (budgetFull) {
+			omitted += codexPatchOmitted(raw);
+			continue;
+		}
+		const entry = codexPatchFile(file, raw);
+		if (!entry) continue;
+		const separator = entry.diff && hasDiff ? 1 : 0;
+		// Skip encoding work if even the UTF-16 length exceeds the remaining UTF-8 budget.
+		const diffBytes =
+			entry.diff.length <= MAX_CHANGE_TEXT_BYTES - bytes - separator ? Buffer.byteLength(entry.diff) : -1;
+		if (files.length >= MAX_CHANGE_CARDS || diffBytes < 0 || bytes + separator + diffBytes > MAX_CHANGE_TEXT_BYTES) {
+			budgetFull = true;
+			omitted += entry.move ? 2 : 1;
+			oversizedFirst ??= entry;
+			continue;
+		}
+		if (entry.diff) hasDiff = true;
+		bytes += separator + diffBytes;
+		files.push(entry);
 	}
-	return files;
+	const details = editDetails(files);
+	if (omitted === 0) return details;
+	if (details) return { ...details, diffOmitted: true };
+	return oversizedFirst ? { ...oversizedFirst, diff: "", diffOmitted: true } : undefined;
 }
 
 /**
@@ -657,7 +690,7 @@ function codexPatchCall(input: string | undefined): NativeCall | undefined {
 		result: result => {
 			const ended = codexShellOutcome(result);
 			const failed = ended?.exitCode !== undefined && ended.exitCode !== 0;
-			const details = failed || result.isError ? undefined : editDetails(codexPatchFiles(result.extra));
+			const details = failed || result.isError ? undefined : codexPatchDetails(result.extra);
 			if (!ended && !details) return undefined;
 			return {
 				...(ended ? { content: [{ type: "text", text: ended.output }], isError: result.isError || failed } : {}),
@@ -727,9 +760,11 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
  * patched unbounded files costs bounded preview work; `omittedChanges` keeps the count {@link boundLoadedFileChanges}
  * would have derived from the full list (a move counts as two files).
  */
-function codexScriptActivity(
-	items: unknown,
-): { events: EvalStatusEvent[]; changes: ToolCommandRenderDispatch[]; omittedChanges: number } {
+function codexScriptActivity(items: unknown): {
+	events: EvalStatusEvent[];
+	changes: ToolCommandRenderDispatch[];
+	omittedChanges: number;
+} {
 	const events: EvalStatusEvent[] = [];
 	const changes: ToolCommandRenderDispatch[] = [];
 	let omittedChanges = 0;
@@ -796,7 +831,11 @@ function codexScriptActivity(
 					// byte cap, the preview stops here.
 					const diffBytes =
 						file.diff.length <= MAX_CHANGE_TEXT_BYTES - changeBytes ? Buffer.byteLength(file.diff) : -1;
-					if (changes.length >= MAX_CHANGE_CARDS || diffBytes < 0 || changeBytes + diffBytes > MAX_CHANGE_TEXT_BYTES) {
+					if (
+						changes.length >= MAX_CHANGE_CARDS ||
+						diffBytes < 0 ||
+						changeBytes + diffBytes > MAX_CHANGE_TEXT_BYTES
+					) {
 						budgetFull = true;
 						omittedChanges += file.move ? 2 : 1;
 						continue;
