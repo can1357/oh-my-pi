@@ -241,6 +241,96 @@ describe("live compaction history window", () => {
 		expect(run(entries, limited(1))).toEqual(["user:fresh", "compactionSummary", "toolResult"]);
 	});
 
+	it.each([17, 100])("bounds a single autonomous turn across %i compactions without losing its request", count => {
+		const entries = chain(
+			user("request"),
+			steer("clarify"),
+			...Array.from({ length: count }, (_, i) => [
+				assistant("toolUse", [toolCall("t" + i)]),
+				compact("e0"),
+				syntheticResult("t" + i),
+			]).flat(),
+			done(),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, limited(3));
+		expect(messages.filter(m => m.role === "compactionSummary")).toHaveLength(3);
+		expect(shape(messages).slice(0, 2)).toEqual(["user:request", "user:clarify"]);
+		const ids = [count - 3, count - 2, count - 1].map(n => "t" + n);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual(ids);
+		expect(
+			messages.flatMap(m =>
+				m.role === "assistant" ? m.content.flatMap(b => (b.type === "toolCall" ? [b.id] : [])) : [],
+			),
+		).toEqual(ids);
+		expect(shape(messages).at(-1)).toBe("assistant:stop");
+		expect(run(entries, transcript).filter(role => role === "compactionSummary")).toHaveLength(count);
+	});
+
+	it("does not restore the whole branch when no initiating request exists", () => {
+		const entries = chain(done(), compact("e0"), done(), compact("e2"), done(), compact("e4"), done());
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "assistant:stop"]);
+	});
+
+	it("pins the last exchange without earlier dividers at a terminal cut and releases it on the next turn", () => {
+		const entries = chain(
+			user("question"),
+			compact("e0"),
+			assistant("toolUse", [toolCall("hidden")]),
+			syntheticResult("hidden"),
+			steer("clarify"),
+			done(),
+			compact("e5"),
+			user("next"),
+		);
+		expect(run(entries.slice(0, -1), limited(1))).toEqual([
+			"user:question",
+			"user:clarify",
+			"assistant:stop",
+			"compactionSummary",
+		]);
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "user:next"]);
+	});
+
+	it("pins late and live calls without revealing intervening tool output across compactions", () => {
+		const entries = chain(
+			user("original"),
+			assistant("toolUse", [toolCall("late"), toolCall("live")]),
+			compact("e0"),
+			assistant("toolUse", [toolCall("other")]),
+			syntheticResult("other"),
+			compact("e3"),
+			user("next"),
+			syntheticResult("late"),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, {
+			...limited(1),
+			inFlightToolCallIds: new Set(["live"]),
+		});
+		expect(shape(messages)).toEqual([
+			"user:original",
+			"assistant:toolUse",
+			"compactionSummary",
+			"user:next",
+			"toolResult",
+		]);
+		expect(messages[1]).toMatchObject({ content: [{ id: "late" }, { id: "live" }] });
+	});
+
+	it("pins only the required call from a mixed assistant row without changing the saved row", () => {
+		const entries = chain(
+			user("request"),
+			assistant("toolUse", [{ type: "text", text: "old work" }, toolCall("hidden"), toolCall("keep")]),
+			syntheticResult("hidden"),
+			compact("e0"),
+			syntheticResult("keep"),
+			done(),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, limited(1));
+		expect(messages[1]).toMatchObject({ role: "assistant", content: [{ type: "toolCall", id: "keep" }] });
+		const original = buildSessionContext(entries, undefined, undefined, transcript);
+		expect(original.messages[1]).toMatchObject({ content: [{ text: "old work" }, { id: "hidden" }, { id: "keep" }] });
+	});
+
 	it("uses the selected path without counting a compaction on a sibling branch", () => {
 		const entries = chain(user("root"), compact("e0"), user("one"), compact("e2"), user("other"));
 		entries[4].parentId = "e1";

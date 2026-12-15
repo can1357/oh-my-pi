@@ -1091,6 +1091,9 @@ export class UiHelpers {
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		if (!this.#editableInPlace()) return false;
+		// A rewind can expose earlier pinned rows. Truncating the old blocks cannot restore them.
+		if (!cfgDisplayCollapseCompacted.get(settings) && cfgDisplayCompactionHistoryLimit.get(settings) > 0)
+			return false;
 		const context = this.#transcriptContext();
 		// The cut message still present means the session was not actually rewound past it.
 		if (context.messages.includes(message)) return false;

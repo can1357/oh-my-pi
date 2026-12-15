@@ -133,6 +133,34 @@ async function rendered(messages: AgentMessage[], options?: RenderOptions) {
 }
 
 describe("UiHelpers.renderInitialMessages", () => {
+	it("restores the previous exchange on a rewind to a terminal compaction instead of leaving just a divider", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			inMemory: true,
+			overrides: { "display.collapseCompacted": false, "display.compactionHistoryLimit": 1 },
+		});
+		const manager = SessionManager.inMemory();
+		const first = manager.appendMessage({ role: "user", content: "First request", timestamp: 1 });
+		manager.appendMessage(assistant([{ type: "text", text: "First answer" }]));
+		const marker = manager.appendCompaction("summary", undefined, first, 9000);
+		manager.appendMessage({ role: "user", content: "Second request", timestamp: 2 });
+		manager.appendMessage(assistant([{ type: "text", text: "Second answer" }]));
+		const h = makeRenderCtx(transcriptWith());
+		h.transcriptSpy.mockImplementation(options => manager.buildSessionContext({ transcript: true, ...options }));
+		await h.helpers.renderInitialMessages();
+		expect(h.text()).toContain("Second request");
+		expect(h.text()).not.toContain("First request");
+		const second = h.helpers.transcriptMessages().find(m => m.role === "user");
+		if (!second) throw new Error("Missing rewind target");
+		manager.branch(marker);
+		if (!h.helpers.truncateTranscriptFromMessage(second))
+			await h.helpers.renderInitialMessages({ clearTerminalHistory: true });
+		const text = h.text();
+		expect(text).toContain("First request");
+		expect(text).toContain("First answer");
+		expect(text).not.toContain("Second request");
+	});
+
 	it("renders the collapsed live display transcript, never the LLM context, without clearing scrollback", async () => {
 		const transcript = transcriptWith();
 		const harness = makeRenderCtx(transcript);

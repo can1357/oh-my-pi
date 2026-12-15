@@ -1141,8 +1141,7 @@ export const cfgDisplayCollapseCompacted = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Collapse Compacted History",
-		description:
-			"Collapse earlier history behind the summary divider. Turn off to show inline history up to the Compaction History Limit.",
+		description: "Collapse earlier history behind the summary divider. Turn off to show previous messages inline.",
 	},
 });
 
@@ -1161,7 +1160,15 @@ export const cfgDisplayCompactionHistoryLimit = register({
 		group: "Display",
 		label: "Compaction History Limit",
 		description:
-			"When Collapse Compacted History is off, show the live transcript from the last N compactions. 0 shows all. Model context and exports are unchanged.",
+			"When Collapse Compacted History is off, show up to N recent compactions. Any positive limit stops at the last /clear, even with fewer compactions. 0 shows all history.",
+		options: [
+			{ value: "0", label: "No limit", description: "Show full inline history, including messages before /clear." },
+			{ value: "1", label: "1 compaction" },
+			{ value: "2", label: "2 compactions" },
+			{ value: "3", label: "3 compactions" },
+			{ value: "5", label: "5 compactions" },
+			{ value: "10", label: "10 compactions" },
+		],
 	},
 });
 

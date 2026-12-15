@@ -627,11 +627,12 @@ The underlying model is append-only tree + mutable leaf pointer:
 For a shorter live transcript, set `display.collapseCompacted` to `false` and
 `display.compactionHistoryLimit` to a positive integer. With a limit of 3,
 the view starts at the third most recent compaction on the selected branch.
-The window extends back to the original request when a turn spans the cut.
-Follow-up steering messages stay with that request. A pending call or a late
-tool result can also bring its call and request into view. If the history ends
-at a compaction, the last exchange remains visible until a new turn starts.
-A limited view never crosses the last `/clear` boundary.
+When a turn spans the cut, its request and steering messages appear above
+the divider. Pending calls and calls matching visible results are kept there
+too. Earlier compactions and intermediate work stay hidden, even in a single
+long turn. If the history ends at a compaction, the last request and final
+answer remain visible until a new turn starts. Any positive limit stops at
+the last `/clear`, even when fewer than N compactions have occurred since.
 A replacement of a snapcompact marker counts once.
 
 The default limit of 0 keeps full inline history. With `display.collapseCompacted`

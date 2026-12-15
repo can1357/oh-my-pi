@@ -69,6 +69,16 @@ describe("settings layout", () => {
 		for (const def of defs) expect(def.condition?.()).toBe(true);
 	});
 
+	it("lets a user select a numeric history limit in the settings window", () => {
+		const term = mountSettingsWindow();
+		term.type("compaction history limit");
+		term.press("enter");
+		expect(settingsScreen(term)).toContain("3 compactions");
+		term.press("down");
+		term.press("enter");
+		expect(createSettingsHost().get("display.compactionHistoryLimit")).toBe(1);
+	});
+
 	it("offers every composer shape in the composer.shape menu", () => {
 		const term = mountSettingsWindow();
 		term.type("composer shape");

@@ -445,60 +445,74 @@ function replacedSnapcompact(entry: CompactionEntry, next: SessionEntry | undefi
 	);
 }
 
-/** Find a safe start on the selected branch without building cards for the hidden prefix. */
-function transcriptWindowStart(
+/** Only the live view is bounded. An interrupted turn may span many compactions:
+ * carry individual requests and calls across the cut, never the entire intervening span. */
+function transcriptWindow(
 	path: readonly SessionEntry[],
-	limit: number,
+	options: BuildSessionContextOptions,
 	reset: number,
-	inFlight?: ReadonlySet<string>,
-): number {
-	if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+): { start: number; pinned: Map<number, SessionEntry> } {
+	let remaining = options.compactionHistoryLimit ?? 0;
+	const pinned = new Map<number, SessionEntry>();
+	if (!Number.isSafeInteger(remaining) || remaining <= 0) return { start: 0, pinned };
 	const floor = reset + 1;
-	// Scanning backwards, a result (or a live call) can require a call before the nominal cut.
-	// Keep its position so unmatched results outside the visible window cannot pull in older turns.
-	const results = new Map<string, number>();
-	for (const id of inFlight ?? []) results.set(id, path.length);
-	let start = -1;
-	let nextIsRequest = false;
-	let needRequest = false;
+	let start = floor;
 	for (let i = path.length - 1; i >= floor; i--) {
 		const entry = path[i];
-		const request = isRolloverRequestEntry(entry);
-		const initiates = request && !isRolloverInterjection(entry);
-		if (entry.type === "message") {
-			const message = entry.message;
-			if (message.role === "toolResult") results.set(message.toolCallId, i);
-			if (message.role === "assistant") {
-				for (const block of message.content) {
-					if (block.type !== "toolCall") continue;
-					const result = results.get(block.id);
-					results.delete(block.id);
-					if (start >= 0 && result !== undefined && result >= start) {
-						start = i;
-						needRequest = true;
-					}
-				}
-			}
-		}
-
-		if (start < 0) {
-			if (
-				request ||
-				(entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult"))
-			) {
-				nextIsRequest = initiates;
-			}
-			if (entry.type !== "compaction" || replacedSnapcompact(entry, path[i + 1]) || --limit > 0) continue;
+		if (entry.type !== "compaction" || replacedSnapcompact(entry, path[i + 1])) continue;
+		if (--remaining === 0) {
 			start = i;
-			// A steer continues the previous turn. At the end of the journal keep the last exchange too.
-			needRequest = !nextIsRequest;
-		} else if (needRequest && initiates) {
-			start = i;
-			needRequest = false;
+			break;
 		}
-		if (!needRequest && results.size === 0) return start;
 	}
-	return start < 0 || needRequest ? floor : start;
+	if (start === floor) return { start, pinned };
+
+	// Only results in the visible suffix and calls still in flight can pull in an older call.
+	const needed = new Set(options.inFlightToolCallIds);
+	let first: "request" | "continuation" | undefined;
+	for (let i = path.length - 1; i >= start; i--) {
+		const entry = path[i];
+		if (isRolloverRequestEntry(entry)) {
+			first = isRolloverInterjection(entry) ? "continuation" : "request";
+		} else if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "toolResult") {
+				first = "continuation";
+				needed.add(message.toolCallId);
+			} else if (message.role === "assistant") {
+				first = "continuation";
+				for (const block of message.content) if (block.type === "toolCall") needed.delete(block.id);
+			}
+		}
+	}
+
+	let needRequest = first !== "request";
+	let keepLastAnswer = first === undefined;
+	for (let i = start - 1; i >= floor && (needRequest || needed.size); i--) {
+		const entry = path[i];
+		if (isRolloverRequestEntry(entry)) {
+			if (needRequest) {
+				pinned.set(i, entry);
+				needRequest = isRolloverInterjection(entry);
+			}
+			keepLastAnswer = false;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			const message = entry.message;
+			if (keepLastAnswer && message.stopReason === "stop") pinned.set(i, entry);
+			keepLastAnswer = false;
+			if (!needed.size) continue;
+			const calls = message.content.filter(block => block.type === "toolCall" && needed.delete(block.id));
+			if (!calls.length) continue;
+			// A single assistant row can contain unrelated calls and long prose. Project only
+			// the required blocks, leaving the underlying session entry intact.
+			pinned.set(
+				i,
+				calls.length === message.content.length ? entry : { ...entry, message: { ...message, content: calls } },
+			);
+			needRequest = true;
+		}
+	}
+	return { start, pinned };
 }
 
 export function buildSessionContext(
@@ -767,20 +781,17 @@ export function buildBranchContext(
 	};
 
 	if (options?.transcript && !options.collapseCompactedHistory) {
-		// Display transcript: every entry in chronological order. Compactions do
-		// not erase prior history here — each renders inline (as a divider in the
-		// TUI) at the point it fired, with any snapcompact frames re-attached so
-		// the component can report them. An immediate frame-rescue replacement is
-		// the same compaction point and supersedes its source entry below.
-		const start = transcriptWindowStart(
-			path,
-			options.compactionHistoryLimit ?? 0,
-			resetBoundaryIdx,
-			options.inFlightToolCallIds,
-		);
+		// Emit pinned rows and then the visible suffix in journal order. Full exports
+		// omit the live limit and retain all history, including entries before /clear.
+		const { start, pinned } = transcriptWindow(path, options, resetBoundaryIdx);
 		// Hidden entries still determine whether the next assistant row reports a cache reset.
 		for (let i = 0; i < start; i++) {
 			const entry = path[i];
+			const pin = pinned.get(i);
+			if (pin) {
+				appendMessage(pin);
+				continue;
+			}
 			handleEntryResetTracking(entry);
 			if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
