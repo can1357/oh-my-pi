@@ -59,7 +59,10 @@ export { canonicalProjectDir };
 
 /**
  * Per-attempt dial timeout. A local dial completes at once or fails at once (ENOENT,
- * ECONNREFUSED); only a starved host makes it wait, and `probe` mode and `attach` dial once.
+ * ECONNREFUSED). Only a starved host makes it wait. This budget covers every dial
+ * the client makes on its own behalf, from a `probe`-mode connect and an `attach`
+ * tunnel to the startup spawn loop and a handoff to a re-exec'ing successor.
+ * Immediate connection errors are unaffected.
  */
 const DIAL_TIMEOUT_MS = 2_000;
 /** How long a freshly spawned (or re-exec'ing, or exiting) daemon gets to start answering. */
