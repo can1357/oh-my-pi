@@ -24,7 +24,6 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
-import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -57,7 +56,7 @@ import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
-import type { AsyncJobSnapshotItem } from "../../session/agent-session";
+import type { AgentSession, AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import {
@@ -89,7 +88,7 @@ import {
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { formatProviderName } from "../view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
@@ -127,7 +126,6 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
-import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
@@ -450,7 +448,7 @@ export class CommandController {
 		}
 	}
 	async handleTraceCommand(): Promise<void> {
-		const sessionFile = this.ctx.session.sessionFile;
+		const sessionFile = this.ctx.viewSession.sessionFile;
 		if (!sessionFile) {
 			this.ctx.showWarning("No session file yet — send a message first.");
 			return;
@@ -469,8 +467,10 @@ export class CommandController {
 	}
 
 	async handleDumpCommand(): Promise<void> {
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		try {
-			const formatted = this.ctx.session.formatSessionAsText();
+			const formatted = session.formatSessionAsText();
 			if (!formatted) {
 				this.ctx.showError("No messages to dump yet.");
 				return;
@@ -480,7 +480,7 @@ export class CommandController {
 			let sidecarPath: string | undefined;
 			let sidecarError: string | undefined;
 			try {
-				sidecarPath = await this.ctx.session.dumpLlmRequestToTmpDir();
+				sidecarPath = await session.dumpLlmRequestToTmpDir();
 			} catch (error: unknown) {
 				sidecarError = error instanceof Error ? error.message : "Unknown error";
 			}
@@ -498,16 +498,18 @@ export class CommandController {
 	}
 
 	handleDumpAllCommand(): Promise<void> {
-		return this.#writeDumpArchive(() => this.ctx.session.dumpSessionArchiveToTmpDir());
+		return this.#writeDumpArchive(session => session.dumpSessionArchiveToTmpDir());
 	}
 
 	handleDumpAnonCommand(): Promise<void> {
-		return this.#writeDumpArchive(() => this.ctx.session.dumpAnonymizedArchiveToTmpDir());
+		return this.#writeDumpArchive(session => session.dumpAnonymizedArchiveToTmpDir());
 	}
 
-	async #writeDumpArchive(write: () => Promise<SessionDumpArchive | undefined>): Promise<void> {
+	async #writeDumpArchive(write: (session: AgentSession) => Promise<SessionDumpArchive | undefined>): Promise<void> {
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		try {
-			const archive = await write();
+			const archive = await write(session);
 			if (!archive) {
 				this.ctx.showError("No messages to dump yet.");
 				return;
@@ -522,8 +524,10 @@ export class CommandController {
 	}
 
 	async handleAdvisorDumpCommand(isRaw = false): Promise<void> {
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		try {
-			const advisorHistory = this.ctx.session.formatAdvisorHistoryAsText({
+			const advisorHistory = session.formatAdvisorHistoryAsText({
 				compact: !isRaw,
 			});
 			if (advisorHistory === null) {
@@ -570,6 +574,8 @@ export class CommandController {
 	}
 
 	async handleShareCommand(): Promise<void> {
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		let customShare: LoadedCustomShare | null;
 		try {
 			customShare = await loadCustomShare();
@@ -583,7 +589,6 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -593,7 +598,7 @@ export class CommandController {
 		if (customShare) {
 			const tmpFile = path.join(os.tmpdir(), `${Snowflake.next()}.html`);
 			try {
-				await this.ctx.session.exportToHtml(tmpFile);
+				await session.exportToHtml(tmpFile);
 				const result = await customShare.fn(tmpFile);
 				if (loader.signal.aborted) return;
 				restoreEditor();
@@ -624,11 +629,11 @@ export class CommandController {
 		// Default: encrypted snapshot to a secret gist (preferred) or the share
 		// server; the key rides in the link fragment and never leaves the client.
 		try {
-			const result = await shareSession(this.ctx.session.sessionManager, {
-				serverUrl: cfgShareServerUrl.get(this.ctx.settings),
-				store: cfgShareStore.get(this.ctx.settings),
-				state: this.ctx.session.state,
-				obfuscator: cfgShareRedactSecrets.get(this.ctx.settings) ? this.ctx.session.obfuscator : undefined,
+			const result = await shareSession(session.sessionManager, {
+				serverUrl: cfgShareServerUrl.get(session.settings),
+				store: cfgShareStore.get(session.settings),
+				state: session.state,
+				obfuscator: cfgShareRedactSecrets.get(session.settings) ? session.obfuscator : undefined,
 			});
 			if (loader.signal.aborted) return;
 			restoreEditor();
@@ -647,18 +652,20 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
-		const stats = this.ctx.session.getSessionStats();
+		const session = this.ctx.commandSession();
+		if (!session) return;
+		const stats = session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
 				? stats.premiumRequests
-				: this.ctx.session.sessionManager.getUsageStatistics().premiumRequests;
+				: session.sessionManager.getUsageStatistics().premiumRequests;
 		const normalizedPremiumRequests = Math.round((premiumRequests + Number.EPSILON) * 100) / 100;
 
 		let info = "";
 		info += `${currentTheme().fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
 		info += `${currentTheme().fg("dim", "ID:")} ${stats.sessionId}\n`;
-		info += `${currentTheme().fg("dim", "Local:")} ${this.ctx.session.localRoot}\n`;
-		const builds = runtimeIdentityHistory(this.ctx.session.sessionManager.getEntries());
+		info += `${currentTheme().fg("dim", "Local:")} ${session.localRoot}\n`;
+		const builds = runtimeIdentityHistory(session.sessionManager.getEntries());
 		const running = currentRuntimeIdentity();
 		// A source checkout's diff hash changes with each edit, so a long-lived session can collect
 		// many builds: keep the first and the latest few. Every row is keyed so the overlay never
@@ -676,26 +683,23 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
 		}
 		info += `\n${bold("Modes")}\n`;
-		for (const [label, value] of sessionModeRows(this.ctx.session)) {
+		for (const [label, value] of sessionModeRows(session)) {
 			info += `${currentTheme().fg("dim", `${label}:`)} ${replaceTabs(sanitizeText(value))}\n`;
 		}
 		info += `\n${bold("Provider")}\n`;
-		const model = this.ctx.session.model;
+		const model = session.model;
 		if (!model) {
 			info += `${currentTheme().fg("dim", "No model selected")}\n`;
 		} else {
-			const authMode = resolveProviderAuthMode(this.ctx.session.modelRegistry.authStorage, model.provider);
-			const credentialSource = this.ctx.session.modelRegistry.authStorage.keys.describe(
-				model.provider,
-				stats.sessionId,
-			);
+			const authMode = resolveProviderAuthMode(session.modelRegistry.authStorage, model.provider);
+			const credentialSource = session.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: stats.sessionId,
 				authMode,
 				credentialSource,
-				preferWebsockets: this.ctx.session.preferWebsockets,
-				providerSessionState: this.ctx.session.providerSessionState,
+				preferWebsockets: session.preferWebsockets,
+				providerSessionState: session.providerSessionState,
 			});
 			info += renderProviderSection(providerDetails, currentTheme());
 			if (stats.routedModels !== undefined) {
@@ -725,15 +729,6 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Edit Rejections:")} ${total} ${currentTheme().fg("dim", `(${breakdown})`)}\n`;
 		}
 		info += `${currentTheme().fg("dim", "Total:")} ${stats.totalMessages}\n\n`;
-		// Append-only context
-		{
-			const setting = cfgProviderAppendOnlyContext.get(this.ctx.settings);
-			const model = this.ctx.session.model;
-			const mode = shouldEnableAppendOnlyContext(setting, model);
-			const activeLabel = mode ? currentTheme().fg("success", "active") : currentTheme().fg("dim", "inactive");
-			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
-			info += `${currentTheme().fg("dim", "Append-Only:")} ${activeLabel} (setting: ${settingLabel})\n`;
-		}
 		info += `${bold("Tokens")}\n`;
 		info += `${currentTheme().fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
 		info += `${currentTheme().fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
@@ -748,7 +743,7 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Calls without token counts:")} ${stats.tokensMissingCalls.toLocaleString()}\n`;
 		}
 
-		const cacheStatus = this.ctx.session.getPromptCacheStatus();
+		const cacheStatus = session.getPromptCacheStatus();
 		if (cacheStatus) {
 			info += `\n${bold("Prompt Cache")}\n`;
 			for (const row of promptCacheDetails(cacheStatus, Date.now())) {
@@ -809,7 +804,7 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showSessionInfo(info, this.ctx.session.getContextUsage());
+		this.ctx.showSessionInfo(info, session.getContextUsage());
 	}
 
 	static readonly #advisorStatusGlyph: Record<string, string> = {
@@ -829,7 +824,9 @@ export class CommandController {
 	};
 
 	async handleAdvisorStatusCommand(): Promise<void> {
-		const stats = this.ctx.session.getAdvisorStats();
+		const session = this.ctx.commandSession();
+		if (!session) return;
+		const stats = session.getAdvisorStats();
 		if (!stats.configured) {
 			this.showCommandReport({
 				title: "Advisor Status",
@@ -839,7 +836,7 @@ export class CommandController {
 		}
 		// Render cached quota data without waiting for the network. Quota lines
 		// are optional, and the refresh below serves the next invocation.
-		const usageProvider = this.ctx.session as {
+		const usageProvider = session as {
 			cachedUsageReports?: UsageReport[];
 			fetchUsageReports?: () => Promise<UsageReport[] | null>;
 		};
@@ -850,7 +847,7 @@ export class CommandController {
 		// Resolve the active OAuth identity for each advisor's provider so quota
 		// filtering matches the credential actually in use (not sibling accounts).
 		const resolveActiveAdvisorAccount = (provider: string, sessionId?: string): OAuthAccountIdentity | undefined =>
-			this.ctx.session.modelRegistry.authStorage.oauth.identity(provider, sessionId ?? this.ctx.session.sessionId);
+			session.modelRegistry.authStorage.oauth.identity(provider, sessionId ?? session.sessionId);
 		const nowMs = Date.now();
 		// Roster view: show every configured advisor with its status, even when
 		// none are live (all paused/no-model). The old code returned a generic
@@ -1106,15 +1103,18 @@ export class CommandController {
 	}
 
 	handleToolsCommand(): void {
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		const tools = buildToolsMarkdown({
-			tools: this.ctx.session.agent.state.tools,
-			mountedCommands: this.ctx.session.getToolCommandEntries(),
+			tools: session.agent.state.tools,
+			mountedCommands: session.getToolCommandEntries(),
 		});
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
 	async handleContextCommand(): Promise<void> {
-		const session = this.ctx.session;
+		const session = this.ctx.commandSession();
+		if (!session) return;
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
@@ -1123,7 +1123,7 @@ export class CommandController {
 		// meanwhile wins; turns landing meanwhile only age the savings lines.
 		const epoch = this.#reportEpoch;
 		const snapcompact = await estimateSessionSnapcompactSavings(session);
-		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		if (epoch !== this.#reportEpoch || session !== this.ctx.viewSession) return;
 		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
@@ -1158,16 +1158,15 @@ export class CommandController {
 	async handleMemoryCommand(text: string): Promise<void> {
 		const argumentText = text.slice(7).trim();
 		const action = argumentText.split(/\s+/, 1)[0]?.toLowerCase() || "view";
-		const agentDir = this.ctx.settings.getAgentDir();
-		const backend = await resolveMemoryBackend(this.ctx.settings);
+		const session = this.ctx.commandSession();
+		if (!session) return;
+		const { settings } = session;
+		const cwd = session.sessionManager.getCwd();
+		const agentDir = settings.getAgentDir();
+		const backend = await resolveMemoryBackend(settings);
 
 		if (action === "view") {
-			const payload = await backend.buildDeveloperInstructions(
-				agentDir,
-				this.ctx.sessionManager.getCwd(),
-				this.ctx.settings,
-				this.ctx.session,
-			);
+			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
 			if (!payload) {
 				this.ctx.showWarning("Memory payload is empty (memory backend off, disabled, or no memory available).");
 				return;
@@ -1178,8 +1177,9 @@ export class CommandController {
 
 		if (action === "reset" || action === "clear") {
 			try {
-				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				await this.ctx.session.refreshBaseSystemPrompt();
+				await backend.clear(agentDir, cwd, session);
+				// Cleared memory must leave the prompt now, even while the cache is warm.
+				await session.forceHeadFold();
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1189,7 +1189,7 @@ export class CommandController {
 
 		if (action === "enqueue" || action === "rebuild") {
 			try {
-				await backend.enqueue(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
+				await backend.enqueue(agentDir, cwd, session);
 				this.ctx.showStatus("Memory consolidation enqueued.");
 			} catch (error) {
 				this.ctx.showError(`Memory enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1198,11 +1198,7 @@ export class CommandController {
 		}
 		if (action === "queue") {
 			try {
-				const payload = await backend.queuePreview?.({
-					agentDir,
-					cwd: this.ctx.sessionManager.getCwd(),
-					session: this.ctx.session,
-				});
+				const payload = await backend.queuePreview?.({ agentDir, cwd, session });
 				if (!payload) {
 					this.ctx.showWarning(`Memory queue is not available for the ${backend.id} backend.`);
 					return;
@@ -1216,7 +1212,7 @@ export class CommandController {
 
 		if (action === "sync") {
 			try {
-				await backend.enqueue(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
+				await backend.enqueue(agentDir, cwd, session);
 				this.ctx.showStatus("Memory consolidation ran.", feedback.receipt);
 			} catch (error) {
 				this.ctx.showError(`Memory sync failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1227,7 +1223,7 @@ export class CommandController {
 		if (action === "stats" || action === "diagnose") {
 			const hook = action === "stats" ? backend.stats : backend.diagnose;
 			try {
-				const payload = await hook?.(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
+				const payload = await hook?.(agentDir, cwd, session);
 				if (!payload) {
 					this.ctx.showWarning(memoryStatsUnavailableMessage(backend.id, action));
 					return;
@@ -1497,7 +1493,7 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(options?: NewSessionOptions, label?: string): Promise<void> {
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1517,7 +1513,7 @@ export class CommandController {
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
-		this.ctx.present(() => successLineView(label));
+		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
 		// The old session's rows leave terminal scrollback too.
 		this.ctx.shell.host?.replayHistory();
@@ -1635,6 +1631,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) return;
 		}
@@ -1657,6 +1655,8 @@ export class CommandController {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Confirm destination shell compatibility",
 				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				undefined,
+				{ kind: "user" },
 			);
 			if (!confirmed) {
 				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
@@ -1878,6 +1878,8 @@ export class CommandController {
 				const confirmed = await this.ctx.showHookConfirm(
 					"Create directory?",
 					`"${path.basename(resolvedPath)}" does not exist. Create it?`,
+					undefined,
+					{ kind: "user" },
 				);
 				if (!confirmed) return false;
 				try {
@@ -2049,14 +2051,14 @@ export class CommandController {
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
-		const session = this.ctx.session;
-		const sessionManager = this.ctx.sessionManager;
+		const session = this.ctx.commandSession();
+		if (!session) return;
+		const { sessionManager } = session;
 		const sessionId = sessionManager.getSessionId();
 		const signal = session.titleGenerationSignal;
 		let titleRevision = sessionManager.titleRevision;
 		const isCurrent = () =>
-			this.ctx.session === session &&
-			this.ctx.sessionManager === sessionManager &&
+			this.ctx.viewSession === session &&
 			!signal.aborted &&
 			sessionManager.getSessionId() === sessionId &&
 			sessionManager.titleRevision === titleRevision;
@@ -2382,7 +2384,8 @@ export class CommandController {
 		}
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
-		this.ctx.showStatus(formatShakeSummary(result, label));
+		// The shake's token divider confirms it; the counts are text-terminal detail.
+		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
 	}
 
 	async executeCompaction(
@@ -2460,17 +2463,15 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				const hasDivider = method !== "shake" && method !== "spotlight";
-				if (hasDivider) {
+				// Shakes edit only the model context and append their own divider; the transcript stays.
+				if (method !== "shake" && method !== "spotlight") {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(
-					compactionLabel(method, "done", currentTheme().symbols),
-					hasDivider ? feedback.state : undefined,
-				);
+				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {
@@ -2858,7 +2859,7 @@ export function renderUsageReports(
 
 	for (const { provider, providerReports } of providerEntries) {
 		lines.push("");
-		const providerName = formatProviderName(provider);
+		const providerName = providerDisplayName(provider);
 		const activeAccount = resolveActiveAccount?.(provider);
 
 		const limitGroups = new Map<

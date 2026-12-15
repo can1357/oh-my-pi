@@ -34,6 +34,8 @@ export function textCaption(content: string): string {
 
 /** A click on an annotatable image opens Tern's annotator. */
 const ANNOTATE_ACTIONS = { click: "annotate" } as const;
+/** A click on an editable paste chip opens it in Tern's editor. */
+const EDIT_PASTE_ACTIONS = { click: "edit" } as const;
 
 /** What an image or video chip's card does with its attachment. */
 interface CardAttachment {
@@ -62,10 +64,15 @@ function preview(spans: readonly TspSpan[]): TspSpan[] {
 	return out;
 }
 
-function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode {
+function card(
+	atom: PositionedAttachment,
+	attachment?: CardAttachment,
+	paste?: { readonly editable?: () => boolean; readonly replace: (content: string) => void },
+): JSXNode {
 	const { data } = atom;
 	const link = attachment?.link;
 	const annotate = attachment?.annotate;
+	const editable = paste?.editable;
 	const term: ChipCardTerm = { color: chipColor(data.type, data.n), kind: data.type };
 	const spans = data.type === "paste" ? richTextToSpans(data.content) : [];
 	const size = data.type === "image" || data.type === "video" ? data.dims : undefined;
@@ -98,6 +105,13 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 			role="omp.composer.chip"
 			tone="accent"
 			kind={data.type}
+			actions={editable && (() => (editable() ? EDIT_PASTE_ACTIONS : undefined))}
+			onChange={
+				paste &&
+				(event => {
+					if (typeof event.value === "string") paste.replace(event.value);
+				})
+			}
 			head={() => {
 				// An image's title links to its file (the terminal draws it as an OSC 8 link).
 				const href = link?.();
@@ -151,14 +165,21 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
  * The band of `composer`'s chips. `annotate` (reactive) says whether the terminal annotates
  * images (Tern's `annotate` feature): image chips' pictures then open in its annotator on click.
  */
-export function ComposerChips(props: { composer: Composer; annotate?: () => boolean }): JSXNode {
+export function ComposerChips(props: {
+	composer: Composer;
+	annotate?: () => boolean;
+	editPaste?: () => boolean;
+}): JSXNode {
 	const chips = () => props.composer.chips();
 	return (
 		<row role="omp.composer.chips" gap="sm" wrap={true} hidden={() => chips().length === 0}>
 			<For each={chips}>
 				{atom =>
 					atom.data.type === "paste"
-						? card(atom)
+						? card(atom, undefined, {
+								editable: props.editPaste,
+								replace: content => props.composer.replacePaste(atom, content),
+							})
 						: atom.data.type === "audio"
 							? card(atom, {
 									link: () => props.composer.audioLink(atom),

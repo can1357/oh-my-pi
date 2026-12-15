@@ -90,7 +90,7 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 		},
 		emitNotice: (_level: string, message: string) => notices.push(message),
 		subscribe: (_listener: AgentSessionEventListener) => () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 	};
 	const config = loadHindsightConfig(settings);
 	const state = new HindsightSessionState({

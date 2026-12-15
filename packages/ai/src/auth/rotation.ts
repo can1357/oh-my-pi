@@ -359,22 +359,22 @@ export class RateLimits implements LimitsApi {
 		const reports = await raceSignal(
 			Promise.all(
 				siblings
-					.filter(sibling => sibling.credential.type === "oauth")
-					.map(sibling =>
-						this.#deps.usage.probeBlocked(
-							provider,
-							routing.providerKey,
-							sibling.index,
-							sibling.credential,
-							routing.siblingBlockScopes,
-							probe,
-						),
-					),
+					.filter(
+						sibling =>
+							sibling.credential.type === "oauth" &&
+							this.#deps.blocks.canHeal(
+								provider,
+								routing.providerKey,
+								sibling.index,
+								routing.siblingBlockScopes,
+							),
+					)
+					.map(sibling => this.#deps.usage.known(provider, sibling.credential, probe)),
 			),
 			probe.signal,
 			"usage fetch aborted",
 		);
-		return reports.some(report => report !== undefined);
+		return reports.length > 0;
 	}
 
 	/**
@@ -423,7 +423,7 @@ export class RateLimits implements LimitsApi {
 		// measure the whole account, which this refusal says still has quota.
 		if (target && routing.strategy && modelLimitScope === undefined) {
 			const report = await raceSignal(
-				this.#deps.usage.report(provider, target.credential, options),
+				this.#deps.usage.known(provider, target.credential, options),
 				options?.signal,
 				"usage fetch aborted",
 			);

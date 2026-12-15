@@ -60,6 +60,8 @@ pub(crate) fn still_active_refusal(idle: Duration) -> DesktopError {
 #[derive(Default)]
 struct CancellationState {
 	generation:   AtomicU64,
+	/// Counts [`CancellationSource::cancel`]s only, for [`PresentationLease`].
+	cancels:      AtomicU64,
 	state:        Mutex<Option<Arc<ControlLease>>>,
 	wake:         Condvar,
 	/// Takeover input stopped by the user's physical Escape. Host cancels,
@@ -79,6 +81,25 @@ struct CancellationState {
 
 #[derive(Clone, Default)]
 pub(crate) struct CancellationSource(Arc<CancellationState>);
+
+/// What a visible annotation presentation answers to: the session's
+/// [`CancellationSource::cancel`]s (an interrupt, revocation or close). A run's
+/// retirement, a control release (also how a failing run ends) and the run
+/// deadline leave it up, so a direct `presentCanvas` call outlives its own run;
+/// the presentation's duration bounds it instead.
+pub(crate) struct PresentationLease {
+	source:  CancellationSource,
+	cancels: u64,
+}
+
+impl PresentationLease {
+	/// # Errors
+	/// `Cancelled` once the session was cancelled after the lease was taken.
+	pub(crate) fn check(&self) -> CoreResult<()> {
+		(self.source.0.cancels.load(Ordering::Acquire) == self.cancels)
+			.ok_or_else(|| DesktopError::cancelled("annotation presentation cancelled"))
+	}
+}
 
 impl CancellationSource {
 	/// A source acting for `agent`, whose physical-Escape stops count into
@@ -104,23 +125,27 @@ impl CancellationSource {
 	/// lease.
 	pub(crate) fn retire(&self) {
 		let _state = self.0.state.lock();
+		self.next_generation();
+	}
+
+	/// Aborts current/queued work, revokes any explicit task ownership and
+	/// ends a visible annotation presentation.
+	pub(crate) fn cancel(&self) {
+		let lease = {
+			let mut state = self.0.state.lock();
+			self.0.cancels.fetch_add(1, Ordering::AcqRel);
+			self.next_generation();
+			state.take()
+		};
+		drop(lease);
+	}
+
+	/// Starts a new operation generation; the caller holds the state lock.
+	fn next_generation(&self) {
 		self.0.generation.fetch_add(1, Ordering::AcqRel);
 		self.0.wake.notify_all();
 		#[cfg(target_os = "linux")]
 		self.0.async_wake.notify_waiters();
-	}
-
-	/// Aborts current/queued work and revokes any explicit task ownership.
-	pub(crate) fn cancel(&self) {
-		let lease = {
-			let mut state = self.0.state.lock();
-			self.0.generation.fetch_add(1, Ordering::AcqRel);
-			self.0.wake.notify_all();
-			#[cfg(target_os = "linux")]
-			self.0.async_wake.notify_waiters();
-			state.take()
-		};
-		drop(lease);
 	}
 
 	pub(crate) fn acquire_control(&self, token: &OperationToken) -> CoreResult<()> {
@@ -137,8 +162,15 @@ impl CancellationSource {
 
 	pub(crate) fn release_control(&self) {
 		// A release is also a generation boundary: queued work authorized by the
-		// relinquished grant must never execute under a later acquisition.
-		self.cancel();
+		// relinquished grant must never execute under a later acquisition. It
+		// surrenders input authority only, so a presentation, which needs none,
+		// stays up.
+		let lease = {
+			let mut state = self.0.state.lock();
+			self.next_generation();
+			state.take()
+		};
+		drop(lease);
 	}
 
 	pub(crate) fn control_active(&self) -> bool {
@@ -215,6 +247,44 @@ pub(crate) struct OperationToken {
 }
 
 impl OperationToken {
+	pub(crate) fn task_granted(&self) -> bool {
+		self.source.control_active() && self.check().is_ok()
+	}
+
+	/// Pin the same granted lease through cleanup and detect revocation or
+	/// replacement.
+	pub(crate) fn retain_task_control(
+		&self,
+	) -> CoreResult<impl Fn() -> bool + Send + 'static + use<>> {
+		let state = self.source.0.state.lock();
+		self.check()?;
+		let lease = state.clone().ok_or_else(|| {
+			DesktopError::permission_denied("window gesture requires host-approved task control")
+		})?;
+		let source = self.source.clone();
+		Ok(move || {
+			source
+				.0
+				.state
+				.lock()
+				.as_ref()
+				.is_some_and(|active| Arc::ptr_eq(active, &lease))
+		})
+	}
+
+	/// The lease a presentation shown by this still-current operation keeps.
+	///
+	/// # Errors
+	/// `Cancelled` when this operation's generation already ended.
+	pub(crate) fn for_presentation(&self) -> CoreResult<PresentationLease> {
+		let _state = self.source.0.state.lock();
+		self.check()?;
+		Ok(PresentationLease {
+			source:  self.source.clone(),
+			cancels: self.source.0.cancels.load(Ordering::Acquire),
+		})
+	}
+
 	/// When this operation must have answered: the run's end or the caller's
 	/// reply timeout, whichever comes first.
 	pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -399,7 +469,6 @@ pub(crate) fn check() -> CoreResult<()> {
 }
 
 /// Crosses the boundary after which reply expiry cannot suppress a mutation.
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn dispatching() -> CoreResult<()> {
 	CURRENT.with_borrow(|token| {
 		let Some(dispatch) = token.as_ref().and_then(|token| token.dispatch.as_ref()) else {
@@ -419,7 +488,7 @@ pub(crate) fn dispatching() -> CoreResult<()> {
 
 /// Time the current operation has left before it must answer, less
 /// [`DEADLINE_MARGIN`] for the reply; `None` when it has no deadline.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn time_left() -> Option<Duration> {
 	CURRENT
 		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))

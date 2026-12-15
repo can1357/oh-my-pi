@@ -5251,6 +5251,16 @@ export class SessionManager {
 		await this.#rewriteAtomically();
 	}
 
+	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+	async dropProviderPromptCacheKey(key: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.#header.providerPromptCacheKey !== key) return;
+		this.#header.providerPromptCacheKey = undefined;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
 	/**
 	 * Stash the parent-derived sibling family candidate without touching the
 	 * header. Unlike {@link setTaskPromptCacheKey} this is neither persisted nor

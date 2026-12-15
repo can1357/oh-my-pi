@@ -220,6 +220,11 @@ export function statusLine(theme: Theme, line: StatusLine): string {
 	return out;
 }
 
+/** The glyph of theme icon `name` (e.g. from `opIcon`), the extension tool icon when the preset has none. */
+export function toolIcon(theme: Theme, name: string): string {
+	return theme.symbols.icon(name) || theme.symbols.icon("icon.extensionTool");
+}
+
 /** A status glyph by name, styled as tool headers draw it (`running` is the spinner). */
 export function statusIcon(
 	cx: PaintContext,

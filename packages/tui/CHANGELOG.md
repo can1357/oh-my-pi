@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- `nativeTspConnection()` now lets native hosts advertise custom features during the handshake, access the terminal’s `audio-endpoints`, and receive other replies through `onReply`.
+- A `change` `UiEvent` can now carry a string `value` containing the text returned by Tern’s editor after a pasted-text chip is edited.
+- Commit hashes in Markdown code spans now appear as chips with the `icon.commit` glyph and a link-colored hash.
+- Set `SurfaceTemplate.holdDock` to `false` to let the inline dock follow shrinking content instead of staying at the bottom of the screen below blank rows.
+- Kitty-compatible terminals that support file transfers can now load inline images from file paths instead of receiving base64 data. Enable this with `BlobFiles` and `setBlobFiles` from `@oh-my-pi/pi-tui/native/blobs`; set `PI_NO_KITTY_FILES=1` to disable it.
+
+### Changed
+
+- The ASCII symbol set now displays the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+
+### Fixed
+
+- Markdown file references now show language icons for recognized file types and retain the generic file icon for unknown types.
+- Resizing now avoids stalls from off-screen Kitty images and flashing in long transcripts. The visible screen redraws immediately, and scrollback rebuilds in the background without blocking subsequent resizes.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Use `EditorTerm.caretFocus` to specify which other node can keep the editor’s caret visible while focused ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Added
