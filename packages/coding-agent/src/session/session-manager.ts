@@ -270,22 +270,23 @@ function publishStagedArtifactsSync(
 	}
 }
 
-function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionFile: string): void {
+function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionFile: string): boolean {
 	let realSource = sourceSessionFile;
 	try {
 		realSource = fs.realpathSync(sourceSessionFile);
 	} catch {}
 	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
 	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
-	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
+	if (!sourceArtifactsDir || !destinationArtifactsDir) return true;
+	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return true;
 	let stagingDir: string | undefined;
 	try {
-		if (!fs.statSync(sourceArtifactsDir, { throwIfNoEntry: false })?.isDirectory()) return;
+		if (!fs.statSync(sourceArtifactsDir, { throwIfNoEntry: false })?.isDirectory()) return false;
 		fs.mkdirSync(destinationArtifactsDir, { recursive: true });
 		stagingDir = `${destinationArtifactsDir}.copy-${crypto.randomUUID()}`;
 		fs.cpSync(sourceArtifactsDir, stagingDir, { recursive: true, force: false, errorOnExist: false });
 		publishStagedArtifactsSync(stagingDir, destinationArtifactsDir);
+		return true;
 	} catch (error) {
 		if (!isEnoent(error)) {
 			logger.warn("Failed to copy session artifacts", {
@@ -294,6 +295,7 @@ function copySessionArtifactsSync(sourceSessionFile: string, destinationSessionF
 				error: toError(error).message,
 			});
 		}
+		return false;
 	} finally {
 		if (stagingDir) {
 			try {
@@ -356,10 +358,24 @@ async function publishStagedArtifacts(
 	}
 }
 
+interface ArtifactCopyHop {
+	from: string;
+	staged?: { directory: string; destination: string } | "copying";
+}
+
 export async function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	shouldPublish?: () => boolean,
+): Promise<void> {
+	return stageSessionArtifacts(sourceSessionFile, destinationSessionFile, shouldPublish);
+}
+
+async function stageSessionArtifacts(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	shouldPublish?: () => boolean,
+	hop?: ArtifactCopyHop,
 ): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -380,11 +396,13 @@ export async function copySessionArtifacts(
 			// the destination, and a file the moved session already wrote wins.
 			fs.mkdirSync(destinationArtifactsDir, { recursive: true });
 			stagingDir = `${destinationArtifactsDir}.copy-${crypto.randomUUID()}`;
+			if (hop) hop.staged = "copying";
 			await fs.promises.cp(sourceArtifactsDir, stagingDir, {
 				recursive: true,
 				force: false,
 				errorOnExist: false,
 			});
+			if (hop) hop.staged = { directory: stagingDir, destination: destinationArtifactsDir };
 			await publishStagedArtifacts(stagingDir, destinationArtifactsDir, shouldPublish);
 		}
 	} catch (error) {
@@ -396,6 +414,7 @@ export async function copySessionArtifacts(
 			});
 		}
 	} finally {
+		if (hop) hop.staged = undefined;
 		if (stagingDir) {
 			try {
 				await fs.promises.rm(stagingDir, { recursive: true, force: true });
@@ -1628,7 +1647,7 @@ export class SessionManager {
 		| {
 				sessionFile: string;
 				done: Promise<void>;
-				hops: Map<string, { from: string; superseded: boolean }>;
+				hops: Map<string, ArtifactCopyHop>;
 		  }
 		| undefined;
 
@@ -1965,16 +1984,16 @@ export class SessionManager {
 		this.#pendingArtifactCopy ??= {
 			sessionFile: to,
 			done: Promise.resolve(),
-			hops: new Map<string, { from: string; superseded: boolean }>(),
+			hops: new Map<string, ArtifactCopyHop>(),
 		};
 		const queue = this.#pendingArtifactCopy;
 		queue.sessionFile = to;
-		const entry = { from, superseded: false };
+		const entry: ArtifactCopyHop = { from };
 		queue.hops.set(to, entry);
 		queue.done = queue.done.then(async () => {
 			if (queue.hops.get(to) !== entry) return;
 			try {
-				await copySessionArtifacts(from, to, () => !entry.superseded);
+				await stageSessionArtifacts(from, to, () => queue.hops.get(to) === entry, entry);
 			} finally {
 				if (queue.hops.get(to) === entry) queue.hops.delete(to);
 				if (queue.hops.size === 0 && this.#pendingArtifactCopy === queue) this.#pendingArtifactCopy = undefined;
@@ -1989,11 +2008,15 @@ export class SessionManager {
 	#drainArtifactCopiesSync(): void {
 		const queue = this.#pendingArtifactCopy;
 		if (!queue) return;
-		// The synchronous replay supersedes any in-flight async publisher: its
-		// shouldPublish guard stops it from writing into destinations again.
-		for (const entry of queue.hops.values()) entry.superseded = true;
-		for (const [to, entry] of queue.hops) copySessionArtifactsSync(entry.from, to);
-		queue.hops.clear();
+		// Removing a published hop cancels its async publisher. A pending hop keeps its successors ordered.
+		for (const [to, entry] of queue.hops) {
+			if (entry.staged && entry.staged !== "copying") {
+				publishStagedArtifactsSync(entry.staged.directory, entry.staged.destination);
+			} else if (!copySessionArtifactsSync(entry.from, to) && entry.staged === "copying") {
+				return;
+			}
+			queue.hops.delete(to);
+		}
 		this.#pendingArtifactCopy = undefined;
 	}
 

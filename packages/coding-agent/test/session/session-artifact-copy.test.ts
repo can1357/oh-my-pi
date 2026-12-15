@@ -263,6 +263,71 @@ describe("continuation artifacts", () => {
 		expect(await Bun.file(dir.join("dest", "new.log")).text()).toBe("fresh");
 	}, 30_000);
 
+	it("keeps a pending copy when the source disappears before staging acknowledges", async () => {
+		using dir = TempDir.createSync("omp-artifacts-ack-");
+		const { manager, id } = await openContested(dir);
+		const copied = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const cp = fs.promises.cp.bind(fs.promises);
+		const source = await fs.promises.realpath(dir.join("source"));
+		const copy = spyOn(fs.promises, "cp").mockImplementation(async (from, to, options) => {
+			await cp(from, to, options);
+			if (from === source) {
+				copied.resolve();
+				await resume.promise;
+			}
+		});
+		try {
+			await manager.rewriteEntries();
+			const root = continuationRoot(manager, id);
+			await copied.promise;
+			await fs.promises.rename(source, dir.join("moved"));
+			manager.flushSync();
+			const closing = manager.close();
+			await expectPending(closing);
+			resume.resolve();
+			await closing;
+			expect(await Bun.file(path.join(root, spill)).text()).toBe("original output");
+		} finally {
+			resume.resolve();
+			copy.mockRestore();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("publishes the staged spill at flushSync after its source moves", async () => {
+		using dir = TempDir.createSync("omp-artifacts-staged-");
+		const { manager, id } = await openContested(dir);
+		await Bun.write(dir.join("source", "plan.md"), "old plan");
+		const staged = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const readdir = fs.promises.readdir.bind(fs.promises);
+		const listing = spyOn(fs.promises, "readdir").mockImplementation(async (target, options) => {
+			if (typeof target === "string" && target.includes(".copy-") && path.dirname(target) === dir.path()) {
+				staged.resolve();
+				await resume.promise;
+			}
+			return Reflect.apply(readdir, fs.promises, [target, options]);
+		});
+		try {
+			await manager.rewriteEntries();
+			const root = continuationRoot(manager, id);
+			await staged.promise;
+			await fs.promises.rename(dir.join("source"), dir.join("moved"));
+			await Bun.write(path.join(root, "plan.md"), "local plan");
+			manager.flushSync();
+			expect(fs.readFileSync(path.join(root, spill), "utf8")).toBe("original output");
+			resume.resolve();
+			await manager.close();
+			expect(await Bun.file(path.join(root, spill)).text()).toBe("original output");
+			expect(await Bun.file(path.join(root, "plan.md")).text()).toBe("local plan");
+		} finally {
+			resume.resolve();
+			listing.mockRestore();
+			await manager.close();
+		}
+	}, 30_000);
+
 	it("does not let a superseded async copy recreate a draft consumed after flushSync", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-artifacts-supersede-");
