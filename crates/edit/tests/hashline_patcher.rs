@@ -783,8 +783,11 @@ async fn multi_section_rejection_names_every_section_and_says_none_applied() {
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the primary diagnostic already
+	// names the rejected section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
 	assert!(
-		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
 	assert!(error.contains("carry forward"), "{error}");
@@ -1075,8 +1078,11 @@ async fn multi_section_noop_rejection_names_every_section_and_says_none_applied(
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the no-change diagnostic already
+	// names the no-op section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
 	assert!(
-		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
 	assert!(error.contains("carry forward"), "{error}");
@@ -1108,8 +1114,11 @@ async fn multi_section_invalid_utf8_rejection_names_every_section_and_says_none_
 	assert!(error.contains("No file was modified"), "{error}");
 	assert!(error.contains("Sections not applied:"), "{error}");
 	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
+	// Order is judged inside the trailer: the UTF-8 diagnostic already
+	// names the undecodable section (b.txt) before the trailer lists both.
+	let trailer = error.split("Sections not applied:").nth(1).expect("trailer");
 	assert!(
-		error.find("a.txt").expect("a.txt named") < error.find("b.txt").expect("b.txt named"),
+		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
 		"{error}"
 	);
 	assert!(error.contains("carry forward"), "{error}");
