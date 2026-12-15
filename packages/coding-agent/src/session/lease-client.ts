@@ -252,7 +252,12 @@ function enrollOffline(client: LeaseBridge): void {
 			// A lost connection refused nothing, and the daemon dropped any claim it made. The
 			// retry timer enrolls the lease through a new connection.
 			if (client.lost) {
-				if (++lostEnrollments >= MAX_LOST_ENROLLMENTS) {
+				lostEnrollments++;
+				logger.warn(
+					`Lost the daemon connection while enrolling an offline session lease (attempt ${lostEnrollments} of ${MAX_LOST_ENROLLMENTS}); retrying`,
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+				if (lostEnrollments >= MAX_LOST_ENROLLMENTS) {
 					logger.error(
 						`Session lease enrollment lost its daemon connection ${lostEnrollments} times; fencing ${lease.profile}`,
 					);

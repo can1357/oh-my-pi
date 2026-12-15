@@ -196,22 +196,37 @@ describe("session lease bridge", () => {
 		const release = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
 		expect(release).not.toBeNull();
 		const socket = daemonEndpoint();
-		let attempts = 0;
-		const barrier = Bun.listen({
-			unix: socket,
-			socket: {
-				open(connection) {
-					attempts++;
-					connection.end();
-				},
-				data() {},
-			},
-		});
+		const notice = `${socket}.attempts`;
+		// The barrier runs out of process so it can drop the handshake immediately:
+		// the main thread is inside Atomics.wait while the worker connects.
+		const barrier = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`
+import * as fs from "node:fs";
+let attempts = 0;
+Bun.listen({
+	unix: ${JSON.stringify(socket)},
+	socket: {
+		open(connection) {
+			attempts++;
+			fs.writeFileSync(${JSON.stringify(notice)}, String(attempts));
+			connection.end();
+		},
+		data() {},
+	},
+});`,
+			],
+			{ env: process.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+		);
 		let second: (() => void) | null = null;
 		try {
-			await waitFor(() => attempts >= 1, "dropped daemon connection");
-			barrier.stop(true);
+			await waitFor(() => fs.existsSync(notice), "dropped daemon connection", 15_000);
+			barrier.kill("SIGKILL");
+			await barrier.exited;
 			fs.rmSync(socket, { force: true });
+			fs.rmSync(notice, { force: true });
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			const params = { profile: getSessionsDir(), ids: [id] };
@@ -225,7 +240,10 @@ describe("session lease bridge", () => {
 		} finally {
 			second?.();
 			release!();
-			barrier.stop(true);
+			barrier.kill("SIGKILL");
+			await barrier.exited;
+			fs.rmSync(socket, { force: true });
+			fs.rmSync(notice, { force: true });
 		}
 	}, 30_000);
 
