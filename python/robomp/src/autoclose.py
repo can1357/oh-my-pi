@@ -127,7 +127,7 @@ class AutocloseScheduler:
         Returns a counter dict (`closed`, `cancelled`, `retried`) summarizing
         what happened on this tick.
         """
-        rows = self._db.claim_due_closures(now=_utcnow_iso())
+        rows = await asyncio.to_thread(self._db.claim_due_closures, now=_utcnow_iso())
         counts = {"closed": 0, "cancelled": 0, "retried": 0}
         for row in rows:
             outcome = await self._process_row(row)
@@ -153,13 +153,15 @@ class AutocloseScheduler:
                 "autoclose: list_comment_reactions failed; will retry",
                 extra={"issue_key": row.issue_key, "status": exc.status, "gh_message": exc.message},
             )
-            self._db.requeue_claimed_closure(row.issue_key)
+            await asyncio.to_thread(self._db.requeue_claimed_closure, row.issue_key)
             return "retried"
 
         author = row.issue_author.lower()
         author_downvoted = any(r.content == "-1" and r.user_login.lower() == author for r in reactions)
         if author_downvoted:
-            self._db.finalize_closure(row.issue_key, state="cancelled", reason="author_downvoted")
+            await asyncio.to_thread(
+                self._db.finalize_closure, row.issue_key, state="cancelled", reason="author_downvoted"
+            )
             log.info(
                 "autoclose cancelled by author 👎",
                 extra={"issue_key": row.issue_key, "comment_id": row.comment_id},
@@ -170,7 +172,9 @@ class AutocloseScheduler:
             await self._github.close_issue(row.repo, row.number, reason="completed")
         except GitHubError as exc:
             if exc.status == 404:
-                self._db.finalize_closure(row.issue_key, state="cancelled", reason="already_closed")
+                await asyncio.to_thread(
+                    self._db.finalize_closure, row.issue_key, state="cancelled", reason="already_closed"
+                )
                 log.info(
                     "autoclose: issue already gone",
                     extra={"issue_key": row.issue_key},
@@ -180,10 +184,10 @@ class AutocloseScheduler:
                 "autoclose: close_issue failed; will retry",
                 extra={"issue_key": row.issue_key, "status": exc.status, "gh_message": exc.message},
             )
-            self._db.requeue_claimed_closure(row.issue_key)
+            await asyncio.to_thread(self._db.requeue_claimed_closure, row.issue_key)
             return "retried"
 
-        self._db.finalize_closure(row.issue_key, state="closed", reason=None)
+        await asyncio.to_thread(self._db.finalize_closure, row.issue_key, state="closed", reason=None)
         log.info(
             "autoclose closed issue",
             extra={"issue_key": row.issue_key, "number": row.number},

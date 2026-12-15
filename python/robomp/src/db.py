@@ -332,7 +332,7 @@ def issue_key(repo: str, number: int) -> str:
 
 
 class Database:
-    """Thread-safe sqlite wrapper. One connection per thread via locks."""
+    """Thread-safe SQLite wrapper around one shared connection."""
 
     def __init__(self, path: Path) -> None:
         self.path = path

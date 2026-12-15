@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Thread
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -925,6 +929,110 @@ def _signed_headers(secret: str, body: bytes, *, event: str, delivery: str) -> d
         "X-Hub-Signature-256": f"sha256={sig}",
         "Content-Type": "application/json",
     }
+
+
+@pytest.mark.parametrize("operation", ["issue-index sync", "webhook"])
+async def test_dashboard_stays_responsive_during_sqlite_contention(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    app = _create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            db = get_database(settings.sqlite_path)
+            method = "issue_index_watermark" if operation == "issue-index sync" else "record_event"
+            original = getattr(db, method)
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+            acquired = Event()
+            release = Event()
+            expired = Event()
+
+            def signal_db_call(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                return original(*args, **kwargs)
+
+            def hold_database() -> None:
+                # Bound the lock wait even if a regression blocks the event loop.
+                with db._lock:
+                    acquired.set()
+                    if not release.wait(2):
+                        expired.set()
+
+            monkeypatch.setattr(db, method, signal_db_call)
+            if operation == "issue-index sync":
+                monkeypatch.setattr(app.state.bag["github"], "list_issue_index_entries", AsyncMock(return_value=[]))
+                work = app.state.bag["issue_index_sync"].sync_repo("octo/widget")
+            else:
+                body = b"{}"
+                work = client.post(
+                    "/webhook/github",
+                    content=body,
+                    headers=_signed_headers("test-webhook-secret", body, event="ping", delivery="lock-test"),
+                )
+
+            holder = Thread(target=hold_database)
+            holder.start()
+            assert await asyncio.to_thread(acquired.wait, 2)
+            poll = asyncio.create_task(client.get("/api/status"))
+            pending = asyncio.create_task(work)
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                assert (await client.get("/healthz")).status_code == 200
+                assert (await client.get("/api/logs")).status_code == 200
+                assert not expired.is_set(), f"{operation} blocked the event loop until SQLite released its lock"
+            finally:
+                release.set()
+                holder.join()
+                result, response = await asyncio.gather(pending, poll)
+
+            assert response.status_code == 200
+            if operation == "issue-index sync":
+                assert db.issue_index_watermark("octo/widget") is not None
+            else:
+                assert result.status_code == 202
+                assert db.get_event("lock-test") is not None
+
+
+async def test_overlapping_dashboard_polls_leave_a_worker_free_for_webhooks(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _create_app(settings)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            db = get_database(settings.sqlite_path)
+            list_issues = db.list_issues
+            entered = asyncio.Event()
+            release = Event()
+
+            def pause_status(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(3)
+                return list_issues(*args, **kwargs)
+
+            monkeypatch.setattr(db, "list_issues", pause_status)
+            first = asyncio.create_task(client.get("/api/status"))
+            second = asyncio.create_task(client.get("/api/status"))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                body = b"{}"
+                webhook = await asyncio.wait_for(
+                    client.post(
+                        "/webhook/github",
+                        content=body,
+                        headers=_signed_headers("test-webhook-secret", body, event="ping", delivery="while-polling"),
+                    ),
+                    timeout=2,
+                )
+                assert webhook.status_code == 202
+            finally:
+                release.set()
+                responses = await asyncio.gather(first, second)
+
+            for response in responses:
+                assert response.status_code == 200
+                assert any(event["delivery_id"] == "while-polling" for event in response.json()["recent_events"])
 
 
 def _post_issue_opened(

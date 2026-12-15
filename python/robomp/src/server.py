@@ -401,7 +401,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             repo_full = str((payload.get("repository") or {}).get("full_name") or "")
             if repo_full and repo_full in cfg.repo_allowlist:
                 try:
-                    issue_index.ingest_webhook_payload(db, repo_full, x_github_event, payload)
+                    await asyncio.to_thread(issue_index.ingest_webhook_payload, db, repo_full, x_github_event, payload)
                 except Exception:
                     log.exception("issue index webhook ingest failed", extra={"repo": repo_full})
 
@@ -409,7 +409,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             row = db.find_issue_by_pr(repo_full, pr_number)
             return row.key if row else None
 
-        decision = github_events.route(
+        decision = await asyncio.to_thread(
+            github_events.route,
             x_github_event,
             payload,
             allowlist=cfg.repo_allowlist,
@@ -439,7 +440,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             elif x_github_event == "issues" and str(payload.get("action") or "") == "closed":
                 cancel_reason = "externally_closed"
             if cancel_reason is not None:
-                cancelled = db.cancel_pending_closure(decision.issue_key, reason=cancel_reason)
+                cancelled = await asyncio.to_thread(db.cancel_pending_closure, decision.issue_key, reason=cancel_reason)
                 if cancelled:
                     log.info(
                         "autoclose cancelled",
@@ -463,7 +464,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
 
         if not decision.should_queue:
             log.info("skip", extra={"event": x_github_event, "reason": decision.reason})
-            db.record_event(
+            await asyncio.to_thread(
+                db.record_event,
                 delivery_id=x_github_delivery,
                 event_type=x_github_event,
                 repo=decision.repo,
@@ -487,7 +489,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 contributor=cfg.rate_limit_contributor,
             )
             since = iso_seconds_ago(cfg.rate_limit_window_seconds)
-            admission = db.admit_submission(
+            admission = await asyncio.to_thread(
+                db.admit_submission,
                 delivery_id=x_github_delivery,
                 login=submitter,
                 repo=decision.repo,
@@ -508,7 +511,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                         "cap": cap,
                     },
                 )
-                db.record_event(
+                await asyncio.to_thread(
+                    db.record_event,
                     delivery_id=x_github_delivery,
                     event_type=x_github_event,
                     repo=decision.repo,
@@ -522,7 +526,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                     status_code=202,
                 )
 
-        inserted = db.record_event(
+        inserted = await asyncio.to_thread(
+            db.record_event,
             delivery_id=x_github_delivery,
             event_type=x_github_event,
             repo=decision.repo,
@@ -553,10 +558,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         if x_robomp_token != cfg.replay_token.get_secret_value():
             raise HTTPException(401, "invalid replay token")
         db: Database = bag["db"]
-        row = db.get_event(delivery_id)
+        row = await asyncio.to_thread(db.get_event, delivery_id)
         if row is None:
             raise HTTPException(404, "unknown delivery")
-        if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
+        if not await asyncio.to_thread(db.requeue_event, delivery_id, from_states=INACTIVE_EVENT_STATES):
             raise HTTPException(409, f"delivery {delivery_id} is {row.state}; only inactive events can be replayed")
         bag["pool"].wake()
         return JSONResponse({"delivery": delivery_id, "state": "queued"})
@@ -623,8 +628,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         # `processed` is not cached: a freshly-triaged issue must immediately
         # disappear from the "fresh issues" filter on the next dashboard refresh.
         db: Database = bag["db"]
-        processed = frozenset(db.processed_issue_keys(make_issue_key(s.repo, s.number) for s in entry.issues))
-        return _issue_browse_payload(entry=entry, cache_hit=cache_hit, processed_keys=processed)
+        processed = await asyncio.to_thread(
+            db.processed_issue_keys, (make_issue_key(s.repo, s.number) for s in entry.issues)
+        )
+        return _issue_browse_payload(entry=entry, cache_hit=cache_hit, processed_keys=frozenset(processed))
 
     @app.post("/api/trigger")
     async def api_trigger(
@@ -691,17 +698,17 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 raise HTTPException(400, str(exc)) from exc
             if not cfg.allows(repo_full):
                 raise HTTPException(403, f"{repo_full} not in ROBOMP_REPO_ALLOWLIST")
-            row = db.latest_event_for_issue(make_issue_key(repo_full, number))
+            row = await asyncio.to_thread(db.latest_event_for_issue, make_issue_key(repo_full, number))
             if row is None:
                 raise HTTPException(404, f"no retryable stored event for {repo_full}#{number}")
             target = row.delivery_id
         else:
             raise HTTPException(400, "retry requires 'delivery_id' or 'issue'")
 
-        event = db.get_event(target)
+        event = await asyncio.to_thread(db.get_event, target)
         if event is None:
             raise HTTPException(404, f"unknown delivery {target}")
-        if not db.requeue_event(target, from_states=INACTIVE_EVENT_STATES):
+        if not await asyncio.to_thread(db.requeue_event, target, from_states=INACTIVE_EVENT_STATES):
             raise HTTPException(409, f"delivery {target} is {event.state}; only inactive events can be retried")
         pool.wake()
         log.info("manual retry", extra={"delivery": target})
@@ -728,7 +735,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             raise HTTPException(400, "cancel requires 'delivery_id'")
 
         db: Database = bag["db"]
-        event = db.get_event(delivery_id)
+        event = await asyncio.to_thread(db.get_event, delivery_id)
         if event is None:
             raise HTTPException(404, f"unknown delivery {delivery_id}")
         if event.state != "running":
@@ -748,7 +755,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         )
 
     @app.get("/events")
-    async def events(request: Request, limit: int = 50) -> dict[str, Any]:
+    def events(request: Request, limit: int = 50) -> dict[str, Any]:
         rows = request.app.state.bag["db"].list_events(limit=limit)
         return {
             "events": [
@@ -767,7 +774,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         }
 
     @app.get("/issues")
-    async def issues(request: Request, limit: int = 100) -> dict[str, Any]:
+    def issues(request: Request, limit: int = 100) -> dict[str, Any]:
         rows = request.app.state.bag["db"].list_issues(limit=limit)
         return {
             "issues": [
@@ -786,7 +793,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         }
 
     @app.get("/releases")
-    async def releases(request: Request, limit: int = 50) -> dict[str, Any]:
+    def releases(request: Request, limit: int = 50) -> dict[str, Any]:
         capped = max(1, min(int(limit), 500))
         rows = request.app.state.bag["db"].list_releases(limit=capped)
         return {"releases": [_release_payload(row) for row in rows]}
@@ -806,11 +813,6 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         started = float(bag.get("started_at") or time.time())
 
         def _collect() -> dict[str, Any]:
-            # All SQLite reads run off the event loop. The dashboard polls this
-            # every 3s, and the queries (200 issues + per-issue latest events +
-            # state counts) can take seconds under load; doing them inline
-            # would block the loop and stall every other endpoint — including
-            # /healthz — which is how the dashboard ends up "never loading".
             issues_rows = db.list_issues(limit=200)
             release_rows = db.list_releases(limit=50)
             latest_events = db.latest_events_for_issues(r.key for r in issues_rows)
@@ -881,7 +883,21 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 ],
             }
 
-        collected = await asyncio.to_thread(_collect)
+        # Overlapping polls share one DB read instead of filling the executor
+        # with threads waiting for the same SQLite connection.
+        collect: asyncio.Task[dict[str, Any]] | None = bag.get("status_collect")
+        if collect is None:
+            collect = asyncio.create_task(asyncio.to_thread(_collect))
+            bag["status_collect"] = collect
+
+            def _forget_collect(task: asyncio.Task[dict[str, Any]]) -> None:
+                del bag["status_collect"]
+                if not task.cancelled():
+                    # The error still propagates to any waiting requests.
+                    task.exception()
+
+            collect.add_done_callback(_forget_collect)
+        collected = await asyncio.shield(collect)
         inflight = await pool.inflight_snapshot()
         return {
             "runtime": {
@@ -897,7 +913,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         }
 
     @app.get("/api/logs")
-    async def api_logs(request: Request, limit: int = 400) -> dict[str, Any]:
+    def api_logs(request: Request, limit: int = 400) -> dict[str, Any]:
         cfg: Settings = request.app.state.bag["settings"]
         capped = max(1, min(int(limit), 2000))
         entries = tail_jsonl(cfg.log_dir / "robomp.log.jsonl", limit=capped)

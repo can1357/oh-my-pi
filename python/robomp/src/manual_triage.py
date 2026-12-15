@@ -95,12 +95,13 @@ async def enqueue_manual_triage(*, db: Database, github: GitHubBackend, repo_ful
     counter) wins. Active rows are left intact.
     """
     delivery = manual_delivery_id(repo_full, number)
-    existing = db.get_event(delivery)
+    existing = await asyncio.to_thread(db.get_event, delivery)
     if existing is not None and existing.state in ("queued", "running"):
         raise ManualTriageConflict(delivery, existing.state)
 
     payload = await build_issues_opened_payload(github, repo_full, number)
-    replaced = db.replace_event_if_state_in(
+    replaced = await asyncio.to_thread(
+        db.replace_event_if_state_in,
         delivery_id=delivery,
         event_type="issues",
         repo=repo_full,
@@ -110,7 +111,7 @@ async def enqueue_manual_triage(*, db: Database, github: GitHubBackend, repo_ful
         allowed_existing_states=INACTIVE_EVENT_STATES,
     )
     if not replaced:
-        current = db.get_event(delivery)
+        current = await asyncio.to_thread(db.get_event, delivery)
         state = current.state if current is not None else "active"
         raise ManualTriageConflict(delivery, state)
     return delivery
