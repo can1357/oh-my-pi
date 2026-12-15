@@ -6,6 +6,10 @@
 
 - `stt.inputDevice` chooses which microphone dictation records from; the settings panel lists this machine's microphones, and empty keeps the system default.
 
+### Fixed
+
+- The terminal settings panel shows microphone and speaker names instead of raw device ids, and "System default" when none is chosen.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
