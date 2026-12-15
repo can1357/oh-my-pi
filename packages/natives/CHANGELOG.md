@@ -17,6 +17,10 @@
 - Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
 - System-output recordings on macOS and Windows keep real time: stretches where nothing played are recorded as silence, and a recording with no sound returns a silent WAV.
 
+### Changed
+
+- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - A window's title is no longer part of its identity: a retitled window (a terminal spinner, an unsaved mark) keeps its canvas basis, scoped observations and owner checks, and repeating `canvasBasis` keeps its canvases.
