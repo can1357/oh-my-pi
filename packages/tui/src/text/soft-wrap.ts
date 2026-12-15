@@ -38,10 +38,12 @@ export function wrapSoft(text: string, width: number): string[] {
 		const rowPlain = stripEscapes(rows[i]!);
 		if (i > 0) {
 			let next = at;
-			while (plain.charCodeAt(next) === 0x20) next++;
+			// Spaces and tabs are what a wrap drops or leaves at a break.
+			while (plain[next] === " " || plain[next] === "\t") next++;
 			if (plain.charCodeAt(next) === 0x0a) at = next + 1;
 			else {
-				const mark = next > at || plain.charCodeAt(at - 1) === 0x20 ? SOFT_WRAP_SPACE : SOFT_WRAP_JOIN;
+				const before = plain[at - 1];
+				const mark = next > at || before === " " || before === "\t" ? SOFT_WRAP_SPACE : SOFT_WRAP_JOIN;
 				out[i - 1] += mark;
 				out[i] = SOFT_WRAP_START + out[i];
 				at = next;

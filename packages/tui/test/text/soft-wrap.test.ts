@@ -28,6 +28,11 @@ describe("wrapSoft", () => {
 		expect(rows.map(stripSoftWrapMarks).join("")).toContain("foo");
 	});
 
+	it("treats a tab at the break as whitespace, not a cut word", () => {
+		const rows = wrapSoft("a\tb cc dd ee", 4);
+		expect(rows[0]!.endsWith(SOFT_WRAP_SPACE)).toBe(true);
+	});
+
 	it("leaves hard breaks unmarked", () => {
 		expect(wrapSoft("a\n\nb", 10)).toEqual(["a", "", "b"]);
 		expect(wrapSoft("one two three\nfour", 7).filter(row => row.includes("four"))).toEqual(["four"]);
