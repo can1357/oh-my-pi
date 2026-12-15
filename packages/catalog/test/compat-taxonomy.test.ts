@@ -29,7 +29,7 @@ describe("classifyModel", () => {
 		[
 			"deepseek",
 			"deepseek-flash",
-			{ class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1017" },
+			{ class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1214" },
 		],
 		["opencode-go", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
 		["custom", "deepseek-flash", { class: "deepseek", family: "flash" }],

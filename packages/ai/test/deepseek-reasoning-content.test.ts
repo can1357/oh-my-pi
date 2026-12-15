@@ -7,6 +7,7 @@ import { removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { capturePayload as captureReplay, deltaChunk, runStream, toolResult } from "./helpers/tai8";
 
 function deepseekModel(overrides: Partial<ModelSpec<"openai-completions">>): Model<"openai-completions"> {
 	const base = getBundledModel("openai", "gpt-4o-mini");
@@ -240,6 +241,46 @@ describe("DeepSeek V4 keeps reasoning with tools", () => {
 			tools,
 		};
 	}
+
+	it.each([
+		["deepseek", "deepseek-flash"],
+		["opencode-go", "deepseek-v4.1-flash"],
+	])("keeps parallel Flash 1214 calls and their reasoning together on %s/%s", async (provider, id) => {
+		const model = getBundledModel<"openai-completions">(provider, id);
+		const context = contextWithTools();
+		const options = { reasoning: Effort.High };
+		const frames = [
+			deltaChunk({ reasoning_content: "Echo both." }),
+			deltaChunk({
+				tool_calls: [
+					{ index: 0, id: "call_a", type: "function", function: { name: "echo", arguments: '{"text":"' } },
+					{ index: 1, id: "call_b", type: "function", function: { name: "echo", arguments: '{"text":"' } },
+				],
+			}),
+			deltaChunk({ tool_calls: [{ index: 1, function: { arguments: 'B"}' } }] }),
+			deltaChunk({ tool_calls: [{ index: 0, function: { arguments: 'A"}' } }] }),
+			deltaChunk({}, "tool_calls"),
+		];
+		const { result, fetch } = await runStream(model, context, [frames], options);
+		expect(fetch.bodies[0]?.model).toBe(id);
+		expect(fetch.bodies[0]?.parallel_tool_calls).not.toBe(false);
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content.filter(block => block.type === "toolCall")).toMatchObject([
+			{ id: "call_a", arguments: { text: "A" } },
+			{ id: "call_b", arguments: { text: "B" } },
+		]);
+		context.messages.push(
+			result,
+			toolResult("call_a", "A", { toolName: "echo" }),
+			toolResult("call_b", "B", { toolName: "echo" }),
+		);
+		const replay = await captureReplay(model, context, options);
+		expect(replay.messages.slice(1)).toMatchObject([
+			{ role: "assistant", reasoning_content: "Echo both.", tool_calls: [{ id: "call_a" }, { id: "call_b" }] },
+			{ role: "tool", tool_call_id: "call_a", content: "A" },
+			{ role: "tool", tool_call_id: "call_b", content: "B" },
+		]);
+	});
 
 	interface CaptureOptions {
 		tools?: Tool[];
