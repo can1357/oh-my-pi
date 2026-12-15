@@ -29,7 +29,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
 import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
-import { queueEncodingTo } from "./helpers/queued-messages";
+import { CUT_MARKER, listsWereCut, queueEncodingTo } from "./helpers/queued-messages";
 
 /** Tighter than Bun's 16 MB default, like real proxies, so oversized frames hit the relay's close path. */
 const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
@@ -359,10 +359,6 @@ describe("copyForReplication JSON contract (PR #11999 review)", () => {
 });
 
 describe("boundQueuedMessages", () => {
-	type Queue = { steering: string[]; followUp: string[]; liveSteered: number };
-	const CUT_MARKER = /^…\[\d+ items elided for collab session\]$/;
-	const encoded = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
-	const cutLists = (bounded: Queue) => [...bounded.steering, ...bounded.followUp].some(text => CUT_MARKER.test(text));
 	const MAX = MAX_QUEUED_MESSAGES_BYTES;
 
 	it.each([
@@ -377,7 +373,7 @@ describe("boundQueuedMessages", () => {
 		const many = Array.from({ length: 50_000 }, () => text);
 		const bounded = boundQueuedMessages({ steering: many, followUp: many, liveSteered: 30_000 });
 
-		expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+		expect(replicationByteLength(bounded)).toBeLessThanOrEqual(MAX);
 		expect(bounded.steering.at(-1)).toMatch(CUT_MARKER);
 		expect(bounded.followUp.at(-1)).toMatch(CUT_MARKER);
 		// Of the steering entries the agent took, only those still listed count.
@@ -388,13 +384,13 @@ describe("boundQueuedMessages", () => {
 		for (const padded of ["steering", "followUp"] as const) {
 			for (let bytes = MAX - 3; bytes <= MAX + 3; bytes++) {
 				const queue = queueEncodingTo(bytes, { padded });
-				expect(encoded(queue)).toBe(bytes);
+				expect(replicationByteLength(queue)).toBe(bytes);
 				const bounded = boundQueuedMessages(queue);
 				if (bytes <= MAX) {
 					expect(bounded).toEqual(queue);
 				} else {
-					expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
-					expect(cutLists(bounded)).toBe(true);
+					expect(replicationByteLength(bounded)).toBeLessThanOrEqual(MAX);
+					expect(listsWereCut(bounded)).toBe(true);
 				}
 			}
 		}
@@ -406,7 +402,7 @@ describe("boundQueuedMessages", () => {
 		for (let bytes = MAX - 150; bytes <= MAX + 3; bytes++) {
 			const queue = queueEncodingTo(bytes, { padded: "steering", followUp });
 			const bounded = boundQueuedMessages(queue);
-			expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+			expect(replicationByteLength(bounded)).toBeLessThanOrEqual(MAX);
 			if (bytes <= MAX) expect(bounded).toEqual(queue);
 			else expect(bounded.followUp.length).toBeGreaterThan(0);
 		}
@@ -425,6 +421,6 @@ describe("boundQueuedMessages", () => {
 
 		expect(bounded.steering).toHaveLength(1);
 		expect(bounded.steering[0]).not.toMatch(CUT_MARKER);
-		expect(encoded(bounded)).toBeLessThanOrEqual(MAX);
+		expect(replicationByteLength(bounded)).toBeLessThanOrEqual(MAX);
 	});
 });

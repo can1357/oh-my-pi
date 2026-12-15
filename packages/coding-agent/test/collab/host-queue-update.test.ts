@@ -11,22 +11,16 @@ import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import {
 	MAX_QUEUED_MESSAGES_BYTES,
 	MAX_REPLICATED_PAYLOAD_BYTES,
+	replicationByteLength,
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
 import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
-import { queueEncodingTo } from "./helpers/queued-messages";
+import { CUT_MARKER, listsWereCut, type QueuedMessageLists, queueEncodingTo } from "./helpers/queued-messages";
 import { waitFor } from "./helpers/throttled-host";
 
-type Queue = { steering: string[]; followUp: string[]; liveSteered: number };
-
-const EMPTY: Queue = { steering: [], followUp: [], liveSteered: 0 };
-
-/** What a list ends with when it was cut for size. */
-const CUT_MARKER = /^…\[\d+ items elided for collab session\]$/;
-
-const encoded = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+const EMPTY: QueuedMessageLists = { steering: [], followUp: [], liveSteered: 0 };
 
 beforeEach(() => {
 	installInMemoryRelay();
@@ -49,7 +43,7 @@ const queues = (frames: CollabFrame[]) =>
  * A started host whose session holds the queue set by `setQueue` and forwards the events `emit` sends it. `reads`
  * counts the host's reads of the session's queue, `builds` the states it built.
  */
-async function startQueueHost(initial: Queue) {
+async function startQueueHost(initial: QueuedMessageLists) {
 	let queue = initial;
 	let listener: ((event: AgentSessionEvent) => void) | undefined;
 	let reads = 0;
@@ -82,7 +76,7 @@ async function startQueueHost(initial: Queue) {
 		reads: () => reads,
 		builds: () => builds,
 		emit: (event: AgentSessionEvent) => listener?.(event),
-		setQueue: (next: Queue) => {
+		setQueue: (next: QueuedMessageLists) => {
 			queue = next;
 			listener?.({ type: "queue_update", ...next });
 		},
@@ -170,8 +164,8 @@ it("cuts a queue too large for one frame, ending each cut list with how many ent
 	const { host } = await startQueueHost({ steering: pastes, followUp: [...pastes], liveSteered: 250 });
 	const { welcome, queue } = await welcomedWith(host.link, "reader");
 
-	expect(Buffer.byteLength(JSON.stringify(welcome))).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
-	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect(replicationByteLength(welcome)).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
+	expect(replicationByteLength(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
 	expect(queue.steering.at(-1)).toMatch(CUT_MARKER);
 	// Steering is served first and leaves no room for a follow-up text, only for the marker.
 	expect(queue.followUp).toEqual([expect.stringMatching(CUT_MARKER)]);
@@ -184,8 +178,8 @@ it("cuts a queue of empty chips, which attachment-only prompts leave, instead of
 	const { host } = await startQueueHost({ steering: empties, followUp: [...empties], liveSteered: 0 });
 	const { welcome, queue } = await welcomedWith(host.link, "reader");
 
-	expect(Buffer.byteLength(JSON.stringify(welcome))).toBeLessThan(64 * 1024);
-	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect(replicationByteLength(welcome)).toBeLessThan(64 * 1024);
+	expect(replicationByteLength(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
 	expect(queue.steering.slice(0, -1).every(text => text === "")).toBe(true);
 	expect(queue.steering.at(-1)).toMatch(CUT_MARKER);
 	expect(queue.followUp).toEqual([expect.stringMatching(CUT_MARKER)]);
@@ -234,7 +228,10 @@ it("drops the last message of a queue the session was handed with its agent from
 it("sends a queue that encodes to exactly the limit as it is, and cuts one a byte over", async () => {
 	const exact = queueEncodingTo(MAX_QUEUED_MESSAGES_BYTES);
 	const over = queueEncodingTo(MAX_QUEUED_MESSAGES_BYTES + 1);
-	expect([encoded(exact), encoded(over)]).toEqual([MAX_QUEUED_MESSAGES_BYTES, MAX_QUEUED_MESSAGES_BYTES + 1]);
+	expect([replicationByteLength(exact), replicationByteLength(over)]).toEqual([
+		MAX_QUEUED_MESSAGES_BYTES,
+		MAX_QUEUED_MESSAGES_BYTES + 1,
+	]);
 	const { host, setQueue } = await startQueueHost(exact);
 
 	expect((await welcomedWith(host.link, "at the limit")).queue).toEqual(exact);
@@ -242,6 +239,6 @@ it("sends a queue that encodes to exactly the limit as it is, and cuts one a byt
 	setQueue(over);
 	const { queue } = await welcomedWith(host.viewLink, "over the limit");
 	expect(queue).not.toEqual(over);
-	expect(encoded(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
-	expect([...queue.steering, ...queue.followUp].some(text => CUT_MARKER.test(text))).toBe(true);
+	expect(replicationByteLength(queue)).toBeLessThanOrEqual(MAX_QUEUED_MESSAGES_BYTES);
+	expect(listsWereCut(queue)).toBe(true);
 });
