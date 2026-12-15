@@ -42,7 +42,7 @@ async function expectProviderYieldContract(
 	expect(yieldEnd).toBeGreaterThan(yieldStart);
 	const yieldDeclaration = providerPrompt.slice(yieldStart, yieldEnd);
 	expect(yieldDeclaration).toContain(pooled ? "key: number," : "type?:");
-	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key:");
+	expect(yieldDeclaration).not.toContain(pooled ? "type?:" : "key");
 }
 
 describe("SDK workpool yield schema", () => {
@@ -91,27 +91,43 @@ describe("SDK workpool yield schema", () => {
 				agentName: "scout",
 				agentDisplayName: "scout",
 				taskDepth: 1,
+				workPoolWorker: true,
 				...extra,
 			});
 			sessions.push(session);
 			return session;
 		}
 
-		it(`keeps the provider yield contract synchronized through a pooled turn (${dialect})`, async () => {
+		it(`keeps a worker's yield bytes identical across pooled, idle and pooled turns (${dialect})`, async () => {
 			const session = await openWorker("workpool-worker");
 			const tool = session.getToolByName("yield")!;
-			expectSchemaShape(tool.parameters, false);
-			await expectProviderYieldContract(session, dialect, false);
+			const worker = JSON.stringify(tool.parameters);
+			expectSchemaShape(tool.parameters, true);
+			await expectProviderYieldContract(session, dialect, true);
 
 			await session.setWorkPoolYieldItems(POOL);
-			expectSchemaShape(tool.parameters, true);
-			expectSchemaShape(session.agent.state.tools.find(candidate => candidate.name === "yield")?.parameters, true);
-			await expectProviderYieldContract(session, dialect, true);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
 			const result = await tool.execute("yield-pool-1", { key: 1, data: { answer: 42 } });
 			expect(result.details).toMatchObject({ type: ["pool#1"], complete: true });
 
 			await session.setWorkPoolYieldItems([]);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
+			await session.setWorkPoolYieldItems([{ id: "pool#2", index: 1 }]);
+			expect(JSON.stringify(tool.parameters)).toBe(worker);
+			await expectProviderYieldContract(session, dialect, true);
+		});
+
+		it(`refuses a worker's yield outside a batch (${dialect})`, async () => {
+			const session = await openWorker("workpool-idle");
+			const tool = session.getToolByName("yield")!;
+			await expect(tool.execute("yield-idle", { key: 1, data: "x" })).rejects.toThrow("No workpool batch is active");
+		});
+
+		it(`declares no workpool key for an ordinary subagent (${dialect})`, async () => {
+			const session = await openWorker("ordinary", { workPoolWorker: false });
+			const tool = session.getToolByName("yield")!;
 			expectSchemaShape(tool.parameters, false);
+			expect(tool.description).not.toContain("workpool");
 			await expectProviderYieldContract(session, dialect, false);
 		});
 
@@ -142,7 +158,7 @@ describe("SDK workpool yield schema", () => {
 			const clear = session.setWorkPoolYieldItems([]);
 			await Promise.all([install, clear, session.whenWorkPoolYieldSettled()]);
 			expect(session.getWorkPoolYieldItems()).toEqual([]);
-			await expectProviderYieldContract(session, dialect, false);
+			await expectProviderYieldContract(session, dialect, true);
 		});
 
 		it(`re-renders the pooled instructions from the live yield contract (${dialect})`, async () => {

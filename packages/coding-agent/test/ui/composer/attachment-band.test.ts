@@ -122,19 +122,24 @@ describe("attachment band", () => {
 			const images = new TerminalImages({ capabilities: caps, placeholders });
 			const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
 			const glyph = currentTheme().symbols.symbol("chip.image");
-			/** The four rows between the card's top and bottom borders. */
-			const interior = (): string[] => paintNode(env, band, 40).rows.slice(1, 5);
+			/** The four rows between the card's top and bottom borders (under the band's blank row). */
+			const interior = (): string[] => paintNode(env, band, 40).rows.slice(2, 6);
+			/** What a write drawing the band sends. */
+			const sent = (): string => {
+				const { uploads, commands } = images.takeSequences("main", paintNode(env, band, 40).rows);
+				return uploads + commands;
+			};
 
 			// Placements address the screen and cannot sit between borders: the glyph, and nothing is sent.
 			expect(interior().join("\n")).toContain(glyph);
 			expect(interior().join("\n")).not.toContain(KITTY_PLACEHOLDER);
-			expect(images.takeSequences()).toBe("");
+			expect(sent()).toBe("");
 
 			// 640×480 px on 10×20 cells fits the 12×4 interior as 10×4 cells: every row is the picture's.
 			placeholders.set(true);
 			expect(interior().map(row => row.split(KITTY_PLACEHOLDER).length - 1)).toEqual([10, 10, 10, 10]);
 			expect(interior().join("\n")).not.toContain(glyph);
-			expect(images.takeSequences()).toContain("a=t");
+			expect(sent()).toContain("a=t");
 			dispose();
 		}));
 
@@ -149,6 +154,34 @@ describe("attachment band", () => {
 			expect(card?.p?.kind).toBe("paste");
 			expect(card?.c?.[0]?.p?.spans).toEqual([{ s: "muted", t: "one\ntwo\nthree\nfour" }]);
 			expect(submitted(composer)?.text).toBe(`${pasted} `);
+			dispose();
+		}));
+
+	test("editing a paste chip via change updates its content and clearing removes it, undoably", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const pasted = "one\ntwo\nthree\nfour\nfive";
+			composer.insertTextAttachment(pasted);
+			const band = ComposerChips({ composer, editPaste: () => true });
+			if (!isUiNode(band)) throw new Error("the band is one node");
+			const env = staticEnvironment(currentTheme());
+			const cardNode = () => band.children()[0];
+			const cardTree = () => (describeTree(band, env) as NativeNode).c?.[0];
+
+			expect(cardTree()?.p?.actions).toEqual({ click: "edit" });
+			cardNode()?.handlers.onChange?.({ type: "change", key: "", value: "edited one\nedited two" });
+			expect(cardTree()?.c?.[0]?.p?.spans).toEqual([{ s: "muted", t: "edited one\nedited two" }]);
+			expect(cardTree()?.c?.[1]?.p?.spans).toEqual([{ s: "dim", t: "+2 lines" }]);
+			expect(composer.expandedText()).toBe("edited one\nedited two ");
+
+			// Undo restores the previous paste content.
+			composer.undo();
+			expect(composer.expandedText()).toBe(`${pasted} `);
+
+			// Emptying the paste removes the chip cleanly.
+			cardNode()?.handlers.onChange?.({ type: "change", key: "", value: "" });
+			expect(composer.chips()).toEqual([]);
+			expect(composer.text()).toBe("");
 			dispose();
 		}));
 });

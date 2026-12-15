@@ -25,6 +25,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
+import { isLiveTranscriptMessage } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -44,12 +45,14 @@ import {
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
+	spokenAssistantMessage,
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
+import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { SharedContextBlock } from "../../ui/transcript/messages/summaries";
@@ -219,6 +222,13 @@ export async function materializeImageChipLinks(
 	);
 }
 
+const kActiveModelNotice = Symbol("omp.activeModelNotice");
+
+/** Focus preserves each session's last announcement; /new can reuse the handle with a different id. */
+interface NoticeSession extends AgentViewSession {
+	[kActiveModelNotice]?: { sessionId: string; provider: string; id: string };
+}
+
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
 interface ViewKey {
 	readonly sessionId: string;
@@ -359,8 +369,6 @@ export class UiHelpers {
 	#lastStatus: TranscriptBlock | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
-	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
-	#activeModelNoticeKey: string | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -729,6 +737,17 @@ export class UiHelpers {
 			// is reached no matter how the prior message exited.
 			if (i > from) yield;
 			const message = messages[i]!;
+			if (isLiveTranscriptMessage(message)) {
+				// Voice rows are interleaved display only: neither role starts or ends
+				// a coding turn, closes a tool group, or participates in usage.
+				const block =
+					message.details === "user"
+						? ctx.present(() => SpokenTurnBlock({ text: message.content }))
+						: ctx.presentAssistant(spokenAssistantMessage(message.content, message.timestamp), { spoken: true })
+								.block;
+				ctx.transcriptBlocks.set(message, block);
+				continue;
+			}
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
@@ -1140,6 +1159,7 @@ export class UiHelpers {
 	#transcriptContext(): SessionContext {
 		return this.ctx.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			includeLiveTranscript: true,
 		});
 	}
 
@@ -1187,6 +1207,7 @@ export class UiHelpers {
 			prefix: new TranscriptReplayPrefix(
 				session.buildTranscriptSessionContext({
 					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+					includeLiveTranscript: true,
 					keepInFlightToolCalls: session.isStreaming,
 				}),
 			),
@@ -1354,6 +1375,7 @@ export class UiHelpers {
 		const buildContext = (): SessionContext =>
 			ctx.viewSession.buildTranscriptSessionContext({
 				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+				includeLiveTranscript: true,
 				keepInFlightToolCalls: ctx.viewSession.isStreaming,
 			});
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
@@ -1517,14 +1539,19 @@ export class UiHelpers {
 	 * plan · Acme 2", once per model the viewed session switches to or first runs.
 	 */
 	showActiveModelNotice(): void {
-		const session = this.ctx.viewSession;
+		const session: NoticeSession = this.ctx.viewSession;
+		// Focus replays an open run's agent_start while the outgoing transcript is still on screen.
+		if (session !== (this.#shown ?? this.ctx.session)) return;
+		const last = session[kActiveModelNotice];
 		const model = session.model;
-		const notice = model ? providerActiveNotice(model.provider) : undefined;
-		const key =
-			model && notice ? `${session.sessionManager.getSessionId()}\n${model.provider}/${model.id}` : undefined;
-		if (key === this.#activeModelNoticeKey) return;
-		this.#activeModelNoticeKey = key;
-		if (!model || !notice) return;
+		const notice = model && providerActiveNotice(model.provider);
+		if (!model || !notice) {
+			if (last) session[kActiveModelNotice] = undefined;
+			return;
+		}
+		const sessionId = session.sessionManager.getSessionId();
+		if (last?.sessionId === sessionId && last.provider === model.provider && last.id === model.id) return;
+		session[kActiveModelNotice] = { sessionId, provider: model.provider, id: model.id };
 		const text = `${notice} · ${model.name}`;
 		this.#presentNotice(() =>
 			jsx(StatusBlock, {

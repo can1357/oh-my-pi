@@ -1681,6 +1681,22 @@ describe("ExtensionRunner", () => {
 			expect(formatApprovalDetails).not.toHaveBeenCalled();
 		});
 
+		it("refuses instead of prompting where no prompt may open, yet honors a session grant", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+			selectWith(runner, select);
+			const run = (id: string, approvalUnavailable?: string) =>
+				wrap(approvalTool, runner).execute(id, {}, undefined, undefined, { ...toolContext(), approvalUnavailable });
+			const noPrompt = "a background job cannot ask";
+			await expect(run("call-job", noPrompt)).rejects.toThrow(
+				'Tool "dangerous_tool" requires approval, but a background job cannot ask.',
+			);
+			expect(select).not.toHaveBeenCalled();
+			await run("call-grant");
+			await run("call-job-granted", noPrompt);
+			expect(select).toHaveBeenCalledTimes(1);
+		});
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);

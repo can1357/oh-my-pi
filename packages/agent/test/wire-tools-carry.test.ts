@@ -44,6 +44,24 @@ describe("Agent.carryWireTools", () => {
 		expect(agent.carryWireTools()?.tools.map(spec => spec.description)).toEqual(["read v1", "bash v1"]);
 	});
 
+	it("normalizes a carried new tool with the pinned head's intent mode and description pruning", () => {
+		const read = tool("read", () => "read v1");
+		const find = tool("find", () => "find v1");
+		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [read], messages: [] } });
+		agent.commitWireTools();
+		const pinnedFind = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [find], messages: [] },
+		}).commitWireTools()?.tools[0];
+
+		// Held live switches: the pinned head declares neither an intent field nor pruned descriptions.
+		agent.intentTracing = true;
+		agent.pruneToolDescriptions = true;
+		agent.setTools([read, find]);
+		const carried = agent.carryWireTools();
+
+		expect(carried?.tools.find(spec => spec.name === "find")).toEqual(pinnedFind!);
+	});
+
 	it("keeps definitions an earlier carry withdrew until a full commit", () => {
 		const read = tool("read", () => "read v1");
 		const bash = tool("bash", () => "bash v1");
