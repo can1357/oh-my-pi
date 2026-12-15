@@ -39,7 +39,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
-import { $otelEnv } from "@oh-my-pi/pi-utils";
+import { $flag, $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
 	Attributes,
@@ -181,6 +181,20 @@ export const enum OmpGenAIAttr {
 	JudgmentQuestions = "omp.gen_ai.judgment.questions",
 	/** Questions answered from the local judgment cache instead of the provider. */
 	JudgmentCachedQuestions = "omp.gen_ai.judgment.cached_questions",
+}
+
+/**
+ * Judgment Labs ingest keys (`judgment.*`), emitted only when
+ * {@link AgentTelemetryConfig.judgmentAttributes} is on. Judgment's built-in
+ * GenAI mappers read `gen_ai.usage.input_tokens` as the non-cached count and do
+ * not read `gen_ai.provider.name` or the dotted cache keys, so these carry the
+ * values its cost calculation needs.
+ */
+export const enum JudgmentAttr {
+	LlmProvider = "judgment.llm.provider",
+	UsageNonCachedInputTokens = "judgment.usage.non_cached_input_tokens",
+	UsageCacheReadInputTokens = "judgment.usage.cache_read_input_tokens",
+	UsageCacheCreationInputTokens = "judgment.usage.cache_creation_input_tokens",
 }
 
 /** GenAI operation names — values for {@link GenAIAttr.OperationName}. */
@@ -368,6 +382,12 @@ export interface AgentTelemetryConfig {
 	 * env var (`true`/`1`/`yes` => `"full"`, `"summary"` => `"summary"`).
 	 */
 	readonly captureMessageContent?: TelemetryContentCapture;
+	/**
+	 * Also emit Judgment Labs `judgment.*` provider and token attributes on
+	 * model-call spans, so Judgment prices cached input correctly. Defaults to
+	 * the `OMP_OTEL_JUDGMENT_ATTRIBUTES` env flag.
+	 */
+	readonly judgmentAttributes?: boolean;
 	/** Extra attributes merged onto every emitted span. */
 	readonly attributes?: Attributes;
 	/**
@@ -440,6 +460,7 @@ export interface AgentTelemetry {
 	readonly tracer: Tracer;
 	readonly captureMessageContent: boolean;
 	readonly contentCapture: ResolvedTelemetryContentCapture;
+	readonly judgmentAttributes: boolean;
 	readonly conversationId: string | undefined;
 	readonly agent: AgentIdentity | undefined;
 	/** Per-invocation event collector. See {@link AgentRunCollector}. */
@@ -459,6 +480,7 @@ export function resolveTelemetry(
 		tracer,
 		captureMessageContent: contentCapture === "full",
 		contentCapture,
+		judgmentAttributes: config.judgmentAttributes ?? $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES"),
 		conversationId: config.conversationId ?? sessionId,
 		agent: config.agent,
 		collector: new AgentRunCollector(),
@@ -557,6 +579,11 @@ function startSpan(
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
 	if (options.attributes) Object.assign(attrs, options.attributes);
+	// Model-call spans only: a provider on the invoke_agent rollup would read as billable.
+	if (telemetry.judgmentAttributes && (kind === "chat" || kind === "judgment")) {
+		const provider = attrs[GenAIAttr.ProviderName];
+		if (provider !== undefined) attrs[JudgmentAttr.LlmProvider] = provider;
+	}
 
 	const ctx = resolveParentContext(options.parent);
 	const span = telemetry.tracer.startSpan(
@@ -1172,7 +1199,7 @@ export async function finishChatSpan(
 ): Promise<void> {
 	if (!span) return;
 	applyChatResponseAttributes(span, message, options.modelId);
-	applyUsageAttributes(span, message.usage);
+	applyUsageAttributes(span, message.usage, telemetry?.judgmentAttributes);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
 	const cost = applyCostEstimate(telemetry, span, message, options.serviceTier, options.stepNumber, options.modelId);
 	if (telemetry) {
@@ -1256,7 +1283,7 @@ function applyChatResponseAttributes(span: Span, message: AssistantMessage, requ
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
 }
 
-function applyUsageAttributes(span: Span, usage: Usage | undefined): void {
+function applyUsageAttributes(span: Span, usage: Usage | undefined, judgmentAttributes = false): void {
 	if (!usage) return;
 	const cacheReadTokens = usage.cacheRead ?? 0;
 	const cacheCreationTokens = usage.cacheWrite ?? 0;
@@ -1268,6 +1295,11 @@ function applyUsageAttributes(span: Span, usage: Usage | undefined): void {
 	span.setAttribute(OmpGenAIAttr.UsageTotalTokens, total);
 	if (usage.cacheRead != null) span.setAttribute(GenAIAttr.UsageCacheReadInputTokens, usage.cacheRead);
 	if (usage.cacheWrite != null) span.setAttribute(GenAIAttr.UsageCacheCreationInputTokens, usage.cacheWrite);
+	if (judgmentAttributes) {
+		span.setAttribute(JudgmentAttr.UsageNonCachedInputTokens, usage.input ?? 0);
+		span.setAttribute(JudgmentAttr.UsageCacheReadInputTokens, cacheReadTokens);
+		span.setAttribute(JudgmentAttr.UsageCacheCreationInputTokens, cacheCreationTokens);
+	}
 	if (usage.reasoningTokens != null) {
 		span.setAttribute(GenAIAttr.UsageReasoningOutputTokens, usage.reasoningTokens);
 	}
@@ -1651,7 +1683,7 @@ export async function recordManualChatTelemetry(
 	if (options.responseId) span.setAttribute(GenAIAttr.ResponseId, options.responseId);
 	const finishReason = mapStopReason(options.finishReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(span, options.usage);
+	applyUsageAttributes(span, options.usage, telemetry?.judgmentAttributes);
 	applyGatewayAttributes(span, options.responseHeaders, options.model.baseUrl);
 	if (telemetry) {
 		const applied = applyCostEstimateForUsage(telemetry, span, {
@@ -1755,7 +1787,7 @@ export async function recordJudgmentTelemetry(
 	span.setAttribute(GenAIAttr.ResponseModel, model);
 	const finishReason = mapStopReason(options.stopReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(span, options.usage);
+	applyUsageAttributes(span, options.usage, telemetry.judgmentAttributes);
 	const { cost } = options.usage;
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);

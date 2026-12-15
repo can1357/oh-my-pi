@@ -13,6 +13,7 @@ import {
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
+	JudgmentAttr,
 	OpenAIAttr,
 	OmpGenAIAttr,
 	recordHandoff,
@@ -179,6 +180,26 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.UsageReasoningOutputTokens]: 11,
 		});
 		expect(chat?.attributes[GenAIAttr.RequestChoiceCount]).toBeUndefined();
+	});
+
+	it("adds Judgment cost attributes to model-call spans only when judgmentAttributes is on", async () => {
+		const usage = { input: 12, output: 34, cacheRead: 5, cacheWrite: 7, totalTokens: 58 };
+		const { chat } = await run([{ content: ["hello"], usage }], { telemetry: { judgmentAttributes: true } });
+		expect(chat?.attributes).toMatchObject({
+			[JudgmentAttr.LlmProvider]: "mock-provider",
+			[JudgmentAttr.UsageNonCachedInputTokens]: 12,
+			[JudgmentAttr.UsageCacheReadInputTokens]: 5,
+			[JudgmentAttr.UsageCacheCreationInputTokens]: 7,
+			// The semconv total stays cache-inclusive for other backends.
+			[GenAIAttr.UsageInputTokens]: 24,
+		});
+		// The invoke_agent rollup must not look like a billable model call.
+		const invoke = spansByName("invoke_agent")[0]!;
+		expect(Object.keys(invoke.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
+
+		exporter.reset();
+		const off = await run([{ content: ["hello"], usage }]);
+		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment."))).toEqual([]);
 	});
 
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {
