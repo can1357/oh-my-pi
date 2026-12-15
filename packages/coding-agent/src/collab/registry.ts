@@ -95,6 +95,13 @@ export interface CollabHostSnapshot {
 	 * that stopped.
 	 */
 	busy: boolean | null;
+	/**
+	 * How many background jobs the session waits on, the count behind the TUI's
+	 * "Waiting for N background jobs" line. `busy` reads false once the turn
+	 * ends even though a job's result will resume the session. `0` when it waits
+	 * on none, absent if unknown (an omp older than this field).
+	 */
+	backgroundJobs?: number;
 	/** Highest access the registry will hand out for this host. */
 	access: CollabAccess;
 }
@@ -228,6 +235,7 @@ const SnapshotShape = type({
 	// snapshot simply omits the field, and a missing one reads as unknown
 	// (`null`) rather than rejecting an otherwise healthy host.
 	"busy?": "boolean | null",
+	"backgroundJobs?": "number.integer >= 0",
 	access: Access,
 });
 

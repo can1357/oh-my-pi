@@ -846,6 +846,11 @@ export class CollabHost {
 			// the agent ends — so a poller sees the session stop while the room
 			// is still published.
 			busy: this.#ctx.session.isStreaming,
+			// Same source as the TUI's "Waiting for N background jobs" line, read at
+			// query time: the jobs whose results resume the session after its turn
+			// ended, which `busy` does not cover. A background subagent runs as such
+			// a job, so `agents` is not added on top.
+			backgroundJobs: this.#ctx.session.wakeSources?.jobs.length ?? 0,
 			access: this.#access,
 		};
 	}

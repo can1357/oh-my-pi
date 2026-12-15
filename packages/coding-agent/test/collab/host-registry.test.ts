@@ -26,6 +26,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { WakeSources } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -47,6 +48,8 @@ type SessionListener = (event: { type: string; [k: string]: unknown }) => void;
 interface HostState {
 	sessionId: string;
 	isStreaming: boolean;
+	/** What the session reports it still waits on; `undefined` when nothing can resume it. */
+	wakeSources: WakeSources | undefined;
 	transition?: Promise<void>;
 	showStatus: string[];
 	prompts: string[];
@@ -61,6 +64,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 	const state: HostState = {
 		sessionId: `sess-${crypto.randomUUID()}`,
 		isStreaming: false,
+		wakeSources: undefined,
 		showStatus: [],
 		prompts: [],
 		subscribed: null,
@@ -84,6 +88,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			},
 			get isStreaming() {
 				return state.isStreaming;
+			},
+			get wakeSources() {
+				return state.wakeSources;
 			},
 			subscribe: (listener: SessionListener) => {
 				state.subscribed = listener;
@@ -569,6 +576,17 @@ describe("collab host registry lifecycle (#6099)", () => {
 		// The turn ends while the room stays published: only `busy` reports it stopped working.
 		state.isStreaming = false;
 		expect((await listed())[0]!.busy).toBe(false);
+	});
+
+	it("lists the background jobs a session waits on after its turn ended, counting a background subagent once", async () => {
+		const { ctx, state } = makeHostContext();
+		await start(ctx);
+		expect((await listed())[0]!.backgroundJobs).toBe(0);
+		// The turn is over: a shell job and a background subagent, which runs as a job and is also listed as an agent.
+		state.wakeSources = { jobs: ["sleep-2", "Scout"], agents: ["Scout"], queued: false };
+		expect((await listed())[0]).toMatchObject({ busy: false, backgroundJobs: 2 });
+		state.wakeSources = undefined;
+		expect((await listed())[0]!.backgroundJobs).toBe(0);
 	});
 
 	it("lists the most urgent mirrored input, falling back as each request closes", async () => {

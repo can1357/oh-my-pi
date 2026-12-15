@@ -10,6 +10,10 @@
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 
+### Added
+
+- `omp collab list` and `/collab list` show how many background jobs a host session still waits on (`backgroundJobs` in `--json`) ([#22956](https://github.com/can1357/oh-my-pi/pull/22956) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
