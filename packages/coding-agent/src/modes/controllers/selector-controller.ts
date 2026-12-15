@@ -1,10 +1,10 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
@@ -1684,9 +1684,9 @@ export class SelectorController {
 	 * leaves (`summarize` pre-answers yes, as Shift+Enter in `/tree`); Escape there, or aborting the
 	 * summary, shows the picker again through `reopen`. `done` closes the picker once the transcript is
 	 * rebuilt (so a fullscreen picker never flashes a stale transcript), or before a prompt or summary
-	 * run needs the screen. Retry submits the prompt; otherwise the status toast offers Undo
-	 * ({@link #undoRewind}). `part`: an assistant message target is kept only up to and including that
-	 * content part, on a new branch holding the cut copy and the results of the calls it keeps.
+	 * run needs the screen. Retry submits the prompt. `part`: an assistant message target is kept only
+	 * up to and including that content part, on a new branch holding the cut copy and the results of the
+	 * calls it keeps.
 	 */
 	async #rewindTo(
 		target: string | SubmittedUserInput,
@@ -1696,7 +1696,7 @@ export class SelectorController {
 			summarize?: boolean;
 			turn?: "edit" | "retry";
 			part?: number;
-			/** No status toast: the move is the feedback (an Esc restore). */
+			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
 			silent?: boolean;
 			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
 			mergeDraft?: boolean;
@@ -1756,7 +1756,6 @@ export class SelectorController {
 			const isUserTarget = isTranscriptEntry(entry) && isUserRequestEntry(entry);
 			const isAskResult =
 				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
-			// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
 			const realLeafId = this.ctx.sessionManager.getLeafId();
 			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
 				done();
@@ -1795,10 +1794,6 @@ export class SelectorController {
 			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
 			const treeRewind =
 				turn || options.part !== undefined ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
-			const branch = this.ctx.sessionManager.getBranch();
-			const at = branch.findIndex(e => e.id === entryId);
-			const dropped =
-				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
 			if (summarize) {
 				// The summary runs under the composer, where the interrupt key aborts it.
 				done();
@@ -1884,28 +1879,7 @@ export class SelectorController {
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
-			if (turn === "retry") return;
-			const moved =
-				at < 0
-					? "Navigated to selected point"
-					: dropped > 0
-						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
-						: "Rewound to selected point";
-			if (!options.silent) {
-				this.ctx.showStatus(
-					moved,
-					realLeafId
-						? {
-								action: {
-									act: "undo",
-									label: "Undo",
-									run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
-								},
-							}
-						: undefined,
-				);
-				this.#warnUnsavedModelPreset();
-			}
+			if (turn !== "retry" && !options.silent) this.#warnUnsavedModelPreset();
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1920,30 +1894,6 @@ export class SelectorController {
 		this.ctx.clearTransientSessionUi();
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
-	}
-
-	/**
-	 * Undo of a rewind: the leaf goes back to `leafId`, where it was (the rewind kept that path as a branch),
-	 * and `draft`, what the editor held before the rewind put a prompt there, comes back.
-	 */
-	async #undoRewind(
-		leafId: string,
-		draft: { richText: readonly RichTextPart[]; images: ImageContent[]; links: (string | undefined)[] } | undefined,
-	): Promise<void> {
-		try {
-			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true });
-			if (result.cancelled) {
-				this.ctx.showStatus("Undo cancelled", feedback.state);
-				return;
-			}
-			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-			await this.ctx.reloadTodos();
-			this.ctx.statusLine.refresh();
-			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
-			this.ctx.showStatus("Rewind undone");
-		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		}
 	}
 
 	/**
