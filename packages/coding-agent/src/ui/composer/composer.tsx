@@ -56,7 +56,6 @@ import {
 	wordEndAfter,
 	wordStartBefore,
 } from "@oh-my-pi/pi-tui/term/widgets/editor";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
@@ -105,7 +104,8 @@ import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser"
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
-import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
+import type { MentionPopupTerm, PopupTerm } from "../styles/composer/popup";
+import { CompletionPopup, plainLine } from "./completion-popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
 	type AttachmentLoad,
@@ -419,11 +419,6 @@ const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
 	python: "python",
 	btw: "question",
 };
-
-/** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
-function plainLine(text: string): string {
-	return flattenLine(stripControl(text));
-}
 
 /** A draft's structure and the image slots it refers to. */
 interface DraftState {
@@ -1349,6 +1344,11 @@ export class Composer {
 	 */
 	#hiddenSigil(): number {
 		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
+	}
+
+	/** The completion source dialog fields share for their `@` paths. */
+	autocomplete(): AutocompleteProvider | undefined {
+		return this.#autocomplete;
 	}
 
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
@@ -3351,56 +3351,19 @@ export class Composer {
 				open.items[0]?.inlineAction?.accept === "pick"
 					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
 					: this.#completionMark(open.prefix);
-			const pick = (value: string) => {
-				const index = open.items.findIndex(item => item.value === value);
-				if (index !== -1) this.#accept(open, "complete", index);
-			};
 			const popupTerm: PopupTerm = open.prefix.startsWith("/")
 				? { columns: [12, 32], descriptionRows: 2 }
 				: { columns: [32, 32] };
 			return (
-				<overlay key="complete" role="omp.autocomplete" anchor={{ caret: "line/input" }} term={popupTerm}>
-					<col role="omp.select">
-						<list
-							key="list"
-							empty="No items"
-							max={{ lines: this.#autocompleteMaxVisible() }}
-							selected={open.items[open.selected]?.value}
-							onSelect={pick}
-							onActivate={pick}
-						>
-							{open.items.map(item => {
-								const rowLabel = item.label ?? item.value;
-								const label = plainLine(rowLabel);
-								const glyph = item.icon && plainLine(item.icon);
-								// The terminal look keeps the row as listed; Tern gets a live `Label: state`
-								// description split into the static detail and the state as the item's value.
-								const term: PopupItemTerm = {
-									...(glyph ? { glyph } : {}),
-									label: rowLabel,
-									detail: item.description ?? "",
-								};
-								const marked = mark !== "" && label.toLowerCase().startsWith(mark) ? mark.length : 0;
-								const spans: TspSpan[] =
-									marked === 0 ? [{ t: label }] : [{ s: "mark", t: label.slice(0, marked) }];
-								if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
-								if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
-								const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-								const state = item.state ? plainLine(item.state) : "";
-								return (
-									<item
-										key={item.value}
-										icon={item.iconName || undefined}
-										label={spans}
-										term={term}
-										detail={detail ? [{ s: "muted", t: detail }] : undefined}
-										value={state ? [{ s: "muted", t: state }] : undefined}
-									/>
-								);
-							})}
-						</list>
-					</col>
-				</overlay>
+				<CompletionPopup
+					items={open.items}
+					selected={open.selected}
+					mark={mark}
+					caret="line/input"
+					maxLines={this.#autocompleteMaxVisible()}
+					term={popupTerm}
+					onPick={index => this.#accept(open, "complete", index)}
+				/>
 			);
 		};
 

@@ -18,6 +18,7 @@
 - `computer.systemAudio.record()` records machine-wide audio output in real time (quiet stretches stay as silence) after you confirm each recording, and saves it only to a new `.wav` you named.
 - `computer.features()` reports which of these the current platform supports; `tools.approval` keys such as `computer.paste: deny` refuse an operation without asking.
 - `/btw` notes in Tern have Follow up and Steer with this, and right-click copies the whole conversation
+- Typing `@` completes file paths, with ghost text, in ask form answers, `n` notes and other dialog editors, as in the main composer
 
 ### Changed
 
