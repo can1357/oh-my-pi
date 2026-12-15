@@ -143,7 +143,7 @@ export class MnemopiEmbedClient {
 		batchSize: number | undefined,
 		// Past the daemon's own embed bound a wedged daemon (issue #12276) would
 		// leave this awaiting forever; bound the wait here too so turn recall and
-		// shutdown settle instead. Mirrors `load()`'s bound and tunnel drop.
+		// shutdown settle instead. Unlike `load()`, expiry is per-request (below).
 		timeoutMs: number = INFER_EMBED_TIMEOUT_MS,
 	): Promise<number[][]> {
 		const { key, connection } = this.#ensureConnection(model, cacheDir);
@@ -166,11 +166,16 @@ export class MnemopiEmbedClient {
 				);
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
-				// The tunnel is wedged: stop waiting on it and drop it, exactly like
-				// `load()` expiry, so pending callers unblock with a catchable Error
-				// and the next call re-opens instead of queueing behind the wedge.
+				// Expire only this request: `abandon` settles its id in the connection
+				// and the `finally` drops its pending entry, so a sibling on the same
+				// tunnel keeps its own deadline. Dropping the tunnel here would fail
+				// newer requests that would have returned in time: this timer starts
+				// at send(), before the daemon forwards the request, so local expiry
+				// (e.g. after a slow open queued it) does not mean the worker wedged.
+				// A wedged worker is reaped by the daemon's per-request reaper; the
+				// tunnel stays for siblings. Tunnel-wide failure stays with `load()`
+				// expiry (a wedged init blocks all) and actual connection loss.
 				connection.abandon(id);
-				this.#dropConnection(key, connection, reason);
 				throw error instanceof Error ? error : new Error(reason);
 			}
 			if (result instanceof Error) throw result;
