@@ -1467,6 +1467,7 @@ class Database:
         repo: str,
         *,
         keywords: Iterable[str] = (),
+        match_all: bool = False,
         is_pr: bool | None = None,
         state: str | None = None,
         merged: bool | None = None,
@@ -1477,7 +1478,8 @@ class Database:
         """Query the local index. Keywords go through FTS5 with OR semantics,
         bm25-ranked with title hits weighted 3x, so rows matching more and
         rarer terms come first and one absent synonym never empties the
-        result; the remaining filters are exact. With no keywords, results
+        result; set `match_all` to require every keyword instead (Forgejo's
+        contract). The remaining filters are exact. With no keywords, results
         order by `updated_at` descending.
         """
         conds = ["i.repo = ?"]
@@ -1501,7 +1503,8 @@ class Database:
         with self._lock:
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                operator = " AND " if match_all else " OR "
+                match = operator.join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {' AND '.join(conds)} "

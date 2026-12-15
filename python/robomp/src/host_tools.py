@@ -1706,6 +1706,7 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
             entries = bindings.db.search_issue_index(
                 repo,
                 keywords=parsed.keywords,
+                match_all=bindings.github.platform == "forgejo",
                 is_pr=parsed.is_pr,
                 state=parsed.state,
                 merged=parsed.merged,

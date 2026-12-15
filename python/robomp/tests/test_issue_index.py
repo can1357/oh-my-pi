@@ -249,8 +249,8 @@ async def test_sync_forgejo_resumes_created_order_across_capped_ticks(
     expected_since = "2025-11-30T23:58:00Z" if watermark else None
     assert all(call.get("since") == expected_since for call in calls)
     for number in range(1, 206):
-        found = db.search_issue_index("octo/widget", keywords=("issue", str(number)))
-        assert any(entry.number == number for entry in found)
+        found = db.search_issue_index("octo/widget", keywords=("issue", str(number)), match_all=True)
+        assert [entry.number for entry in found] == [number]
     assert db.issue_index_watermark("octo/widget") == "2026-07-01T00:00:00Z"
 
     # Updates during the sweep must remain in the following incremental window.
