@@ -797,17 +797,24 @@ export class FileSessionStorage implements SessionStorage {
 	/** Maintenance of an explicit --agent-dir must use that profile's broker namespace. */
 	constructor(readonly profile?: string) {}
 
-	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
-		if (expectedSize === undefined) return;
-		let actualSize: number | null;
-		try {
-			actualSize = fs.statSync(fpath).size;
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-			actualSize = null;
+	#assertExpectedFile(
+		fpath: string,
+		expectedSize: number | null | undefined,
+		expectedIdentity?: SessionStorageWriteOptions["expectedIdentity"],
+	): void {
+		if (expectedSize === undefined && expectedIdentity === undefined) return;
+		const current = fs.statSync(fpath, { bigint: expectedIdentity !== undefined, throwIfNoEntry: false });
+		if (expectedSize !== undefined) {
+			const actualSize = current ? Number(current.size) : null;
+			if (actualSize !== expectedSize) throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
 		}
-		if (actualSize !== expectedSize) {
-			throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
+		if (expectedIdentity === undefined) return;
+		if (
+			expectedIdentity === null
+				? current !== undefined
+				: current?.ino !== expectedIdentity.ino || current.dev !== expectedIdentity.dev
+		) {
+			throw new SessionFileReplacedError(fpath);
 		}
 	}
 
@@ -867,7 +874,7 @@ export class FileSessionStorage implements SessionStorage {
 		// locked re-check below can only fail, so a staged temp would be written
 		// only to be discarded. Session sizes reach hundreds of MB, so a
 		// contested publish must not pay a full-body write on every attempt.
-		this.#assertExpectedSize(target, options?.expectedSize);
+		this.#assertExpectedFile(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
@@ -880,25 +887,7 @@ export class FileSessionStorage implements SessionStorage {
 		// append between the size check and the rename.
 		try {
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				if (options?.expectedIdentity !== undefined) {
-					let current: { ino: bigint; dev: bigint } | undefined;
-					try {
-						const stat = fs.statSync(target, { bigint: true });
-						current = { ino: stat.ino, dev: stat.dev };
-					} catch {
-						current = undefined;
-					}
-					const mismatch =
-						options.expectedIdentity === null
-							? current !== undefined
-							: current === undefined ||
-								current.ino !== options.expectedIdentity.ino ||
-								current.dev !== options.expectedIdentity.dev;
-					if (mismatch) {
-						throw new SessionFileReplacedError(target);
-					}
-				}
+				this.#assertExpectedFile(target, options?.expectedSize, options?.expectedIdentity);
 				if (options?.commitGuard && !options.commitGuard()) {
 					throw new SessionFileReplacedError(target);
 				}
@@ -1036,7 +1025,7 @@ export class FileSessionStorage implements SessionStorage {
 		// deleted directory deleted instead of recreating it empty.
 		if (options?.commitGuard && !options.commitGuard()) return;
 		if (!options?.requireDirectory) await fs.promises.mkdir(dir, { recursive: true });
-		this.#assertExpectedSize(target, options?.expectedSize);
+		this.#assertExpectedFile(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
@@ -1064,7 +1053,7 @@ export class FileSessionStorage implements SessionStorage {
 			// The guard rechecks inside the lock so a lease rebind during lock
 			// acquisition cannot publish under a peer's session ownership.
 			const published = this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+				this.#assertExpectedFile(target, options?.expectedSize, options?.expectedIdentity);
 				if (options?.commitGuard && !options.commitGuard()) return false;
 				try {
 					this.renameSync(tempPath, target);

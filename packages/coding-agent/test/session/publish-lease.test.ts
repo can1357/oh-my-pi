@@ -42,6 +42,30 @@ it("excludes rewrites and raw appends while a different daemon connection owns t
 	expect(fs.readdirSync(dir.path())).toEqual(["session.jsonl"]);
 }, 15_000);
 
+it.each(["existing", "missing"])(
+	"rejects an async publish when a peer replaces the %s journal during staging",
+	async journal => {
+		using dir = TempDir.createSync("omp-async-identity-");
+		const storage = new FileSessionStorage();
+		const file = dir.join("session.jsonl");
+		const other = dir.join("peer.jsonl");
+		if (journal === "existing") await Bun.write(file, "ours\n");
+		await Bun.write(other, "peer\n");
+		const expectedIdentity = fs.statSync(file, { bigint: true, throwIfNoEntry: false }) ?? null;
+		const pending = storage.writeTextAtomic(file, "replacement\n", {
+			requireDirectory: true,
+			expectedIdentity,
+			expectedSize: expectedIdentity ? 5 : undefined,
+		});
+		// The stage has yielded, but the locked checks and rename cannot have run yet.
+		fs.renameSync(other, file);
+		await expect(pending).rejects.toBeInstanceOf(SessionFileReplacedError);
+		expect(await Bun.file(file).text()).toBe("peer\n");
+		expect(await fs.promises.readdir(dir.path())).toEqual(["session.jsonl"]);
+	},
+	15_000,
+);
+
 it("discards the staged file when the post-staging commit guard throws", async () => {
 	using dir = TempDir.createSync("omp-guard-throw-");
 	const storage = new FileSessionStorage();
