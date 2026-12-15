@@ -4,7 +4,7 @@
 
 ### Added
 
-- The status line `usage` segment shows the capped Extra Usage spend of Claude accounts that have no usage windows, such as usage-billed Enterprise seats (`Enterprise · $347/$400`)
+- The status line `usage` segment shows the capped Extra Usage spend of Claude accounts that have no usage windows, such as usage-billed Enterprise seats (`Enterprise · $347/$400`) ([#22938](https://github.com/can1357/oh-my-pi/pull/22938) by [@stofancy](https://github.com/stofancy))
 
 ### Changed
 
