@@ -95,11 +95,12 @@ describe("tool catalog after a mid-session settings change", () => {
 	])("keeps the prompt for %s", async (_label, model, options, change) => {
 		const settings = Settings.isolated({ inlineToolDescriptors: "auto" });
 		const session = await start(settings, { model, ...options });
-		const prompt = session.systemPrompt;
+		const prompt = [...session.systemPrompt];
 
 		change(settings);
 		await settle(session);
 
-		expect(session.systemPrompt).toBe(prompt);
+		// Every effective change proposes a re-render; what matters is that the bytes do not move.
+		expect(session.systemPrompt).toEqual(prompt);
 	});
 });

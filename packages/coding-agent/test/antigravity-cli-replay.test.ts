@@ -1,9 +1,9 @@
 import { expect, it, vi } from "bun:test";
-import * as ai from "@oh-my-pi/pi-ai";
 import type { Message } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
@@ -47,10 +47,12 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 			};
 		},
 	});
+	const summary = createMockModel({ handler: { content: ["Log summary"] } });
 	const { session, sessionManager } = harness.create({
 		model,
 		messages,
 		settings: { "compaction.enabled": true, ...settings },
+		config: { sideStreamFn: summary.stream },
 		agent: {
 			convertToLlm: messages => convertToLlm(messages, model),
 			streamFn: (model, context) => {
@@ -74,7 +76,7 @@ function createReplaySession(messages: Message[], settings: Record<string, unkno
 			warnings.push(event.message);
 		}
 	});
-	return { host, session, prompts, compactions, warnings };
+	return { host, session, prompts, compactions, warnings, summary };
 }
 
 it.each(["tool result", "follow-up", "oversized tool result", "oversized request and result", "compaction disabled"])(
@@ -176,10 +178,7 @@ it.each<{ order: string[]; actions: string[] }>([
 	{ order: ["snapcompact"], actions: ["snapcompact"] },
 	{ order: ["shake", "soft"], actions: ["shake", "context-full"] },
 ])("recovers large tool calls in one replay retry with $order", async ({ order, actions }) => {
-	const summary = vi
-		.spyOn(ai, "completeSimple")
-		.mockResolvedValue(assistantMessage(model, [{ type: "text", text: "Log summary" }]));
-	const { host, session, prompts, compactions } = createReplaySession(largeHistory(), {
+	const { host, session, prompts, compactions, summary } = createReplaySession(largeHistory(), {
 		"compaction.methodOrder": order,
 	});
 	const steps = vi.spyOn(host, "step");
@@ -198,7 +197,7 @@ it.each<{ order: string[]; actions: string[] }>([
 		expect(prompts[0]).toContainEqual({ type: "text", text: "Compare the logs" });
 		if (actions[0] === "snapcompact") {
 			expect(prompts[0]!.some(block => block.type === "image")).toBe(true);
-			expect(summary).not.toHaveBeenCalled();
+			expect(summary.calls).toHaveLength(0);
 		} else {
 			expect(shakeRetries).toEqual([false]);
 			expect(prompts[0]!.some(block => block.type === "text" && block.text.includes("Log summary"))).toBe(true);
@@ -230,7 +229,6 @@ it("does not add frames when Antigravity reports too many images alongside a tok
 });
 
 it.each(["soft", "snapcompact"])("pauses when %s keeps a turn larger than the replay budget", async method => {
-	vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage(model, [{ type: "text", text: "Log summary" }]));
 	const { host, session, prompts, warnings, compactions } = createReplaySession(largeHistory(), {
 		"compaction.methodOrder": [method],
 		"compaction.keepRecentTokens": 65_000,

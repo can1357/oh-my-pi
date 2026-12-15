@@ -22,7 +22,10 @@ use super::{
 	xkb::{KeyStroke, KeyboardLayout},
 };
 use crate::desktop::{
-	backend::{Modifiers, MouseButton, PointerEvent},
+	backend::{
+		MAX_WHEEL_NOTCHES, Modifiers, MouseButton, PIXELS_PER_WHEEL_NOTCH, PointerEvent,
+		wheel_notches,
+	},
 	control::{self, cancellable},
 	error::{CoreResult, DesktopError},
 	keys::KeyName,
@@ -941,13 +944,19 @@ fn device_contains(device: &Device, x: f64, y: f64) -> bool {
 	})
 }
 
-/// Wheel detents → libei discrete scroll units (120 per detent).
-fn discrete_detents(value: f64) -> CoreResult<i32> {
-	let units = (value * 120.0).round();
-	if !units.is_finite() || units < f64::from(i32::MIN) || units > f64::from(i32::MAX) {
-		return Err(DesktopError::input_failed(format!("scroll delta {value} is out of range")));
+/// A scroll of `pixels` → libei discrete scroll units (120 per wheel notch,
+/// [`wheel_notches`]); refuses more than [`MAX_WHEEL_NOTCHES`] notches before
+/// anything is sent.
+fn discrete_detents(pixels: f64) -> CoreResult<i32> {
+	let notches = wheel_notches(pixels);
+	if notches.unsigned_abs() > MAX_WHEEL_NOTCHES {
+		return Err(DesktopError::input_failed(format!(
+			"scroll of {pixels} px exceeds {MAX_WHEEL_NOTCHES} wheel notches ({} px) per axis; \
+			 scroll in smaller steps",
+			f64::from(MAX_WHEEL_NOTCHES) * PIXELS_PER_WHEEL_NOTCH,
+		)));
 	}
-	Ok(units as i32)
+	Ok(notches * 120)
 }
 
 fn read_keymap(keymap: &Keymap) -> Option<KeyboardLayout> {
@@ -1228,11 +1237,14 @@ mod tests {
 	}
 
 	#[test]
-	fn scroll_detents_preserve_direction_and_reject_overflow() {
-		assert_eq!(discrete_detents(2.0).unwrap(), 240);
-		assert_eq!(discrete_detents(-0.5).unwrap(), -60);
+	fn scroll_pixels_become_whole_notches_and_oversized_ones_are_refused() {
+		// One 120-unit notch per 100 px, rounded, at least one, sign kept.
+		assert_eq!(discrete_detents(250.0).unwrap(), 360);
+		assert_eq!(discrete_detents(-30.0).unwrap(), -120);
+		assert_eq!(discrete_detents(0.0).unwrap(), 0);
+		assert_eq!(discrete_detents(27_300.0).unwrap(), 273 * 120);
+		assert!(discrete_detents(27_400.0).is_err());
 		assert!(discrete_detents(f64::INFINITY).is_err());
-		assert!(discrete_detents(f64::from(i32::MAX)).is_err());
 	}
 
 	#[test]
