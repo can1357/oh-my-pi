@@ -7,7 +7,7 @@ import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 interface QueueSnapshot {
 	steering: readonly string[];
@@ -19,14 +19,19 @@ const EMPTY: QueueSnapshot = { steering: [], followUp: [], liveSteered: 0 };
 
 afterEach(disposeTestSessions);
 
-function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
-	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+/** Every `queue_update` snapshot `session` emits from now on. */
+function recordUpdates(session: AgentSession): QueueSnapshot[] {
 	const updates: QueueSnapshot[] = [];
 	session.subscribe(event => {
 		if (event.type !== "queue_update") return;
 		updates.push({ steering: [...event.steering], followUp: [...event.followUp], liveSteered: event.liveSteered });
 	});
-	return { target: session, updates };
+	return updates;
+}
+
+function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
+	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+	return { target: session, updates: recordUpdates(session) };
 }
 
 /** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
@@ -235,5 +240,40 @@ describe("AgentSession queue_update events", () => {
 		await running;
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(recordedWhenUnlisted).toEqual([true]);
+	});
+
+	it("announces a queue change made while a foreground compaction had the session detached from its agent", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		session.agent.followUp({ role: "user", content: "take me back", timestamp: Date.now() });
+		expect(updates).toEqual([{ steering: [], followUp: ["take me back"], liveSteered: 0 }]);
+
+		const compacting = session.compact();
+		await parked;
+		// Taken back the way the dequeue key does it, while the compaction has the session's queue listener off.
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "take me back", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([{ steering: [], followUp: ["take me back"], liveSteered: 0 }, EMPTY]);
+	});
+
+	it("announces the queue a new session dropped", async () => {
+		const { target, updates } = create([]);
+		target.agent.followUp({ role: "user", content: "left behind", timestamp: Date.now() });
+		await target.newSession();
+
+		expect(updates).toEqual([{ steering: [], followUp: ["left behind"], liveSteered: 0 }, EMPTY]);
+	});
+
+	it("announces nothing when a foreground compaction leaves the queue as it was", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		const compacting = session.compact();
+		await parked;
+		release();
+		await compacting;
+
+		expect(updates).toEqual([]);
 	});
 });
