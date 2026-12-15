@@ -19,7 +19,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
-- `before_agent_start` events carry `origin: "direct" | "queued"`, so extensions can tell a prompt submitted while idle from a steering or follow-up batch dequeued mid-run ([#23056](https://github.com/can1357/oh-my-pi/pull/23056) by [@freeformz](https://github.com/freeformz)).
+- `before_agent_start` events with `reason: "prompt"` carry `origin: "direct" | "queued"`, so extensions can tell an explicit prompt or user-authored wake from a steering or follow-up batch ([#23056](https://github.com/can1357/oh-my-pi/pull/23056) by [@freeformz](https://github.com/freeformz)).
 
 ### Changed
 
