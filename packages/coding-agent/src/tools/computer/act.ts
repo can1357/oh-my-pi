@@ -123,8 +123,8 @@ export function axCandidates(tree: string): ActCandidate[] {
 	return actCandidates(nestIndentedLines(tree, parseAxLine), WINDOW_ROLES);
 }
 
-/** Runs one direct computer call (a window or element handle hop at most) and returns its value. */
-export type ComputerCaller = (chain: ComputerCallStep[]) => Promise<unknown>;
+/** Runs a direct computer call, or reads an act target's AX tree and metadata together. */
+export type ComputerCaller = (request: ComputerCallStep[] | { readActTarget: string | number }) => Promise<unknown>;
 
 /** What `win.act` does with the element it picks. */
 export interface WindowActOptions {
@@ -161,12 +161,8 @@ function desktopRect(value: unknown): DesktopRect | undefined {
 	return width > 0 && height > 0 ? { x, y, width, height } : undefined;
 }
 
-/** Window `id` as the judge reads it (`{app, title}`), and where it is on the desktop. */
-async function windowInfo(
-	call: ComputerCaller,
-	id: string | number,
-): Promise<{ page: Record<string, string>; bounds?: DesktopRect }> {
-	const snapshot = await call([{ method: "window", args: [id] }]);
+/** A window as the judge reads it (`{app, title}`), and where it is on the desktop. */
+function windowInfo(snapshot: unknown): { page: Record<string, string>; bounds?: DesktopRect } {
 	if (!snapshot || typeof snapshot !== "object") return { page: { app: "", title: "" } };
 	const app = "app" in snapshot ? String(snapshot.app ?? "") : "";
 	const title = "title" in snapshot ? String(snapshot.title ?? "") : "";
@@ -224,12 +220,10 @@ export async function actInWindow(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	for (let attempt = 0; ; attempt++) {
-		const tree = await call([
-			{ method: "window", args: [id] },
-			{ method: "ax", args: [] },
-		]);
-		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
-		const { page, bounds } = await windowInfo(call, id);
+		const snapshot = await call({ readActTarget: id });
+		if (!snapshot || typeof snapshot !== "object" || !("tree" in snapshot) || typeof snapshot.tree !== "string")
+			throw new ToolError("win.act() needs the window's AX tree");
+		const { page, bounds } = windowInfo(snapshot);
 		const screen = bounds && seesScreens(session) ? () => windowScreen(session, call, id, bounds) : undefined;
 		try {
 			const decision = await pickTarget(
@@ -237,7 +231,7 @@ export async function actInWindow(
 				{
 					intent,
 					page,
-					candidates: axCandidates(tree),
+					candidates: axCandidates(snapshot.tree),
 					handle: "win",
 					verb: "press",
 					...(options.threshold === undefined ? {} : { threshold: options.threshold }),
@@ -291,7 +285,7 @@ export async function expectInWindow(
 		session,
 		{
 			condition,
-			page: (await windowInfo(call, id)).page,
+			page: windowInfo(await call([{ method: "window", args: [id] }])).page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},

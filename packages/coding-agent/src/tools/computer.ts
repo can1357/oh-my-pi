@@ -349,11 +349,23 @@ function computerCaller(
 ): ComputerCaller {
 	const budgetMs = clampTimeout("computer", timeout, cfgToolsMaxTimeout.get(session.settings)) * 1000;
 	const deadline = Date.now() + budgetMs;
-	return async chain => {
+	return async request => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Computer act helper timed out after ${budgetMs}ms`);
-		const snapshot = buildComputerSnapshot(session, isReadOnlyComputerCall(chain));
-		const run = await controller.run(renderComputerCall(chain), remaining, snapshot, context.signal, context.context);
+		const direct = Array.isArray(request);
+		const snapshot = buildComputerSnapshot(session, !direct || isReadOnlyComputerCall(request));
+		const code = direct
+			? renderComputerCall(request)
+			: renderFunctionRun(
+					`async ({ desktop }, id) => {
+						const tree = await desktop.windowAccess(String(id)).ax();
+						const { app, title, bounds } = await desktop.window(id);
+						return { tree, app, title, bounds };
+					}`,
+					["desktop"],
+					[request.readActTarget],
+				);
+		const run = await controller.run(code, remaining, snapshot, context.signal, context.context);
 		throwIfAborted(context.signal);
 		if (run.error) throw new ToolError(`${run.error.name}: ${run.error.message}`);
 		return run.returnValue;

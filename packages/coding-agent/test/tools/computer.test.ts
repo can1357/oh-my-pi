@@ -10,6 +10,7 @@ import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as actJudge from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
 import {
@@ -1257,17 +1258,11 @@ describe("computer prelude", () => {
 			return el.role;
 		})()`);
 		expect(role).toBe("button");
-		expect(native.axCalls).toEqual([
-			["axNode", "e1"],
+		expect(native.axCalls.filter(entry => entry[0] !== "axNode")).toEqual([
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-			["axNode", "e1"],
 			["axClick", "e1", { button: "right", count: 2 }],
-			["axNode", "e1"],
 			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
 			["axPerform", "e1", "press"],
 		]);
 
@@ -1289,6 +1284,65 @@ describe("computer prelude", () => {
 			["axKeyChord", "e1", ["shift", "tab"], {}],
 			["axPerform", "e1", "press"],
 		]);
+	});
+
+	it("uses the chosen window's metadata and AX tree to act on a control", async () => {
+		const native = new FakeNativeSession();
+		native.axSnapshot = async () => ({ text: '- button "Continue" [ref=e1]' });
+		let pressed = false;
+		native.axPerform = async (ref, action) => {
+			pressed = ref === "e1" && action === "press";
+		};
+		vi.spyOn(actJudge, "pickTarget").mockImplementation(async (_session, { page, candidates }) => {
+			const button = candidates.find(({ label }) => label === "Continue");
+			if (!button || page.app !== windowFixture.app || page.title !== windowFixture.title)
+				throw new Error("Cannot pick without the intended window and its button");
+			return {
+				...button,
+				probability: 1,
+				margin: 1,
+				acted: null,
+				alternatives: [],
+				candidates: candidates.length,
+			};
+		});
+		const session = toolSession({ "act.enabled": "on" });
+		const prelude = workerPrelude(session, native);
+		const result = await prelude.invoke(
+			{ action: "act", window: windowFixture.id, intent: "Continue" },
+			{ session, toolCallId: "computer-act" },
+		);
+		expect(result.details).toMatchObject({ value: { ref: "e1", acted: "press" } });
+		expect(pressed).toBe(true);
+	});
+
+	it("lets a chain use a live ref for input without waiting for a separate properties read", async () => {
+		const native = new FakeNativeSession();
+		let text = "";
+		native.axSelectText = async (_ref, selected) => ({
+			start: 5,
+			length: selected.length,
+			text: selected,
+			focused: true,
+		});
+		native.axType = async (_ref, typed) => {
+			text = typed;
+		};
+		native.axPerform = async () => {
+			text += "!";
+		};
+		native.axNode = async () => {
+			if (!text.endsWith("!")) throw new Error("element properties are still updating");
+			return { ...axNode, value: text };
+		};
+		const result = await worker(native).value(`
+			const el = desktop.ref("e1");
+			const selected = await el.selectText("before");
+			await el.type("after");
+			await el.press();
+			return { selected: selected.text, value: await el.value() };
+		`);
+		expect(result).toEqual({ selected: "before", value: "after!" });
 	});
 
 	it("double-clicks JavaScript elements and names the element call made on find()'s array", async () => {
@@ -1363,13 +1417,7 @@ describe("computer prelude", () => {
 		expect(lines[2]).toBe("False False");
 		expect(lines[3]).toStartWith("['e1'] [<");
 		expect(lines[4]).toBe("list list");
-		expect(native.axCalls.slice(0, 5)).toEqual([
-			["axNode", "e1"],
-			["axClick", "e1", { count: 2 }],
-			["axNode", "e1"],
-			["axPerform", "e1", "press"],
-			["axNode", "e1"],
-		]);
+		expect(native.of("axPerform")).toEqual([["axPerform", "e1", "press"]]);
 		expect(native.of("axClick")).toEqual([
 			["axClick", "e1", { count: 2 }],
 			["axClick", "e1", { button: "right", count: 2 }],

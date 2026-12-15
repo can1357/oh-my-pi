@@ -22,8 +22,8 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - A handle stays bound to its window id. When that window closes its calls throw `window N is not listed`:
     pick the intended window again with `computer.windows({app})`, never a lookalike by title.
 {% if act %}
-- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree in a few hundred milliseconds, then presses it, or types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
-  - Use it for tedious navigation through several known steps: settings panes, sidebars, menus, chains of links or buttons. Loop over the steps in one call instead of an `ax()` read and a turn per step:
+- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree, then presses it, types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
+  - Use it for navigation through known steps: settings panes, sidebars, menus, links or buttons. Loop over the steps in one cell instead of spending a model turn per step:
     `for (const step of ["Network", "Wi-Fi", "Details…"]) await win.act(step);`.
   - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
   - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. An unsure pick gets a second look with a screenshot of the window: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
@@ -287,6 +287,7 @@ await win.click(120, 48, button="right")
   - The user's edits stand: NEVER undo or retype over them.
   - Wait for the user to pause, read that window again (`win.ax()`, `win.observe()` or `win.screenshot()`) once,
     and reconsider the next step from what it shows. NEVER loop the refused call.
+- On macOS, input to a background app typically takes at least half a second to protect the user's focus. Batch known steps in one `computer.run` or cell, and send a string with one `type(text)` instead of separate key calls.
 - After changing the UI, verify the expected state with fresh AX evidence or a screenshot.
   The first read of a window after input to it waits briefly for its UI to settle; a slower change still needs `wait`.
   In a run, use `wait(predicate, {timeout, interval, label})` for a specific state rather than assuming a fixed sleep means success.
