@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Zellij's tab indicator stays working through pane redraws until the turn ends ([#22924](https://github.com/can1357/oh-my-pi/issues/22924)).
 
 ## [19.8.10] - 2026-12-22
 
