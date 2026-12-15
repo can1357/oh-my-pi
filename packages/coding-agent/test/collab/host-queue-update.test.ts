@@ -16,6 +16,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
 import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { queueEncodingTo } from "./helpers/queued-messages";
 import { waitFor } from "./helpers/throttled-host";
 
 type Queue = { steering: string[]; followUp: string[]; liveSteered: number };
@@ -100,18 +101,6 @@ async function welcomedWith(link: string, name: string) {
 	const frames = await join(link, name);
 	await waitFor(() => queues(frames).length > 0, "the guest got no welcome");
 	return { welcome: frames.find(frame => frame.t === "welcome"), queue: queues(frames)[0]! };
-}
-
-/** Texts of 2000 characters over both lists, the last one padded, that encode to exactly `bytes` (a text is clipped at 4096). */
-function queueEncodingTo(bytes: number): Queue {
-	const queue: Queue = { steering: [], followUp: [], liveSteered: 0 };
-	let last = queue.steering;
-	for (let i = 0; encoded(queue) + 2003 <= bytes; i++) {
-		last = i % 2 === 0 ? queue.steering : queue.followUp;
-		last.push("x".repeat(2000));
-	}
-	last[last.length - 1] += "x".repeat(bytes - encoded(queue));
-	return queue;
 }
 
 it("sends a changed queue to read-only and writer guests alike", async () => {
