@@ -313,7 +313,11 @@ export class CollabHost {
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
-	/** The bounded queue the next `state` carries; read from the session again only after a `queue_update`, not on every poll. */
+	/**
+	 * The bounded queue the next `state` carries; read from the session again only after a `queue_update`, not on
+	 * every poll. The session announces every change to its displayable queue, one made while it was detached from
+	 * its agent (during a foreground compaction, say) included, once it reconnects.
+	 */
 	#queuedMessages: CollabSessionState["queuedMessages"];
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */

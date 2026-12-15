@@ -8517,7 +8517,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
-		this.#wakeQueueDrainWaiters();
+		// The queue can change while the listener is off (a queued prompt taken back during a foreground
+		// compaction): announce what it missed, as if it had just changed.
+		this.#handleAgentQueueChange();
 		this.#scheduleRunCheck();
 	}
 
@@ -14250,12 +14252,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { steering: steering.map(queueChipText), followUp: followUp.map(queueChipText), liveSteered };
 	}
 
-	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event.
+	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event; empty until one is.
 	 *  Coalesces the agent's internal `onQueueChange` notification down to the
 	 *  externally observable transitions RPC/ACP/TUI subscribers actually care
 	 *  about, so a mutation that leaves the displayable queue unchanged (e.g. an
 	 *  agent-authored aside, or a claim/restore round-trip) never re-emits. */
-	#lastEmittedQueueSnapshot: QueueSnapshot | undefined;
+	#lastEmittedQueueSnapshot: QueueSnapshot = {
+		steering: [],
+		followUp: [],
+		liveSteered: 0,
+		richText: { steering: [], followUp: [] },
+	};
 
 	#handleAgentQueueChange(): void {
 		this.#wakeQueueDrainWaiters();
@@ -14267,7 +14274,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
-			last !== undefined &&
 			last.steering.length === snapshot.steering.length &&
 			last.followUp.length === snapshot.followUp.length &&
 			last.liveSteered === snapshot.liveSteered &&
