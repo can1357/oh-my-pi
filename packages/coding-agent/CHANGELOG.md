@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI ([#23061](https://github.com/can1357/oh-my-pi/issues/23061)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
