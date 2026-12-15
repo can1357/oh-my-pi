@@ -441,7 +441,11 @@ export function createTerminalDriver(
 								const nativeClose = pendingNativeClose;
 								const outcome = stream?.syncWrites ? stream.syncWrites("drop") : stream?.dropQueued?.();
 								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight", nativeClose);
+									try {
+										reemitPostStopRestore(outcome === "in-flight", nativeClose);
+									} catch {
+										// Synchronous teardown writes after syncWrites("drop") may fail with EAGAIN/EPIPE/EIO; never reject stop().
+									}
 								}
 								// A kept tail still drains asynchronously on streams without syncWrites; give it a bounded wait.
 								if (outcome !== undefined && !stream?.syncWrites && stream?.dropQueued) {

@@ -341,8 +341,9 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				if (gen !== queueGen) {
 					if (err && writeError === undefined) {
 						const code = (err as NodeJS.ErrnoException).code;
-						if (code !== "EAGAIN" && code !== "EINTR") {
-							writeError = err;
+						if (code !== "EAGAIN" && code !== "EWOULDBLOCK" && code !== "EINTR") {
+							failAsync(err);
+							return;
 						}
 					}
 					if (syncMode && syncReplayTail !== "" && writeError === undefined) {

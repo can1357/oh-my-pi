@@ -260,4 +260,69 @@ describe("streamSink", () => {
 		expect(term.line(3).trimEnd()).toBe("     X");
 		expect(term.cell(5, 3)?.hyperlinkId).toBe(0);
 	});
+
+	it("fails async state and notifies onError on stale-generation fatal fs.write error", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-stale-fatal-"));
+		let pendingCb: ((err: NodeJS.ErrnoException | null, written: number) => void) | undefined;
+		const write = spyOn(fs, "write").mockImplementation(((...args: unknown[]) => {
+			pendingCb = args.at(-1) as typeof pendingCb;
+		}) as typeof fs.write);
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const errors: unknown[] = [];
+				const sink = streamSink(
+					{ write: () => true, once: () => {}, isTTY: true, fd },
+					{ conpty: () => false, onError: err => errors.push(err) },
+				);
+				sink.write("first");
+				const flushed = sink.flush();
+				sink.syncWrites?.("drop");
+				expect(pendingCb).toBeDefined();
+				pendingCb!(Object.assign(new Error("EPIPE"), { code: "EPIPE" }), 0);
+				await flushed;
+				expect(errors).toHaveLength(1);
+				expect((errors[0] as NodeJS.ErrnoException).code).toBe("EPIPE");
+				expect(() => sink.write("after")).toThrow();
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores transient EWOULDBLOCK on stale-generation fs.write without poisoning writeError", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-stale-eagain-"));
+		let pendingCb: ((err: NodeJS.ErrnoException | null, written: number) => void) | undefined;
+		const write = spyOn(fs, "write").mockImplementation(((...args: unknown[]) => {
+			pendingCb = args.at(-1) as typeof pendingCb;
+		}) as typeof fs.write);
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const errors: unknown[] = [];
+				const sink = streamSink(
+					{ write: () => true, once: () => {}, isTTY: true, fd },
+					{ conpty: () => false, onError: err => errors.push(err) },
+				);
+				sink.write("first");
+				const flushed = sink.flush();
+				sink.syncWrites?.("drop");
+				expect(pendingCb).toBeDefined();
+				pendingCb!(Object.assign(new Error("EWOULDBLOCK"), { code: "EWOULDBLOCK" }), 0);
+				await flushed;
+				expect(errors).toEqual([]);
+				expect(() => sink.write("after")).not.toThrow();
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

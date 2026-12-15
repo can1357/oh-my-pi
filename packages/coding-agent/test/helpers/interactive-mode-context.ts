@@ -467,6 +467,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		addMessageToChat: vi.fn(() => []),
 		showCommandReport: vi.fn(),
 		requestShutdown: vi.fn(),
+		releaseTerminalChrome: vi.fn(),
 		restoreCompactionQueueToEditor: vi.fn(),
 		runYieldCompaction: vi.fn(),
 		handlePlanApproval: vi.fn(async () => {}),

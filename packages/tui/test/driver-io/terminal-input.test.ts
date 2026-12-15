@@ -143,7 +143,9 @@ describe("ProcessTerminalInput lifecycle", () => {
 		const h = await started();
 		h.writes.length = 0;
 		await h.input.stop();
-		expect(h.out()).toContain("\x1b[?2004l\x1b[?5522l\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1l\x1b>");
+		expect(h.out()).toContain(
+			"\x1b[?2004l\x1b[?5522l\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1l\x1b>",
+		);
 		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([false, true]);
 		expect(h.stdin.listenerCount("data")).toBe(0);
 		expect(h.stdout.listenerCount("resize")).toBe(0);
@@ -561,8 +563,10 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 		h.input.setMouse("any");
 		h.input.setMouse("any");
 		expect(h.writes).toEqual(["\x1b[?1000h\x1b[?1006h", "\x1b[?1000l\x1b[?1003h\x1b[?1006h"]);
+		h.writes.length = 0;
 		await h.input.stop();
-		expect(h.out()).toContain("\x1b[?1003l\x1b[?1006l");
+		expect(h.out()).toContain("\x1b[?1003l");
+		expect(h.out()).toContain("\x1b[?1006l");
 	});
 
 	it("wraps passthrough for the multiplexer it runs in", () => {

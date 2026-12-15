@@ -55,7 +55,7 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
-import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { emergencyTerminalRestore, notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -2586,7 +2586,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		pushTerminalTitle();
 		this.#ownsTerminalChrome = true;
 		this.#chromeCleanupUnsubscribe?.();
-		this.#chromeCleanupUnsubscribe = postmortem.register("terminal-chrome", () => {
+		this.#chromeCleanupUnsubscribe = postmortem.register("terminal-chrome", reason => {
+			if (reason === postmortem.Reason.EXIT) emergencyTerminalRestore();
 			this.#releaseTerminalChrome();
 		});
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
@@ -6690,6 +6691,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return "deny";
 	}
 
+	releaseTerminalChrome(): void {
+		this.#releaseTerminalChrome();
+	}
+
 	#releaseTerminalChrome(): void {
 		if (!this.#ownsTerminalChrome) return;
 		this.#ownsTerminalChrome = false;
@@ -7156,9 +7161,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				return await run();
 			});
 		} finally {
+			setTerminalTitleHandoff(false);
 			// The handoff left enhanced paste off with the other input modes.
 			if (this.#ownsTerminalChrome) {
-				setTerminalTitleHandoff(false);
 				this.#inputController.enableEnhancedPaste();
 			}
 		}

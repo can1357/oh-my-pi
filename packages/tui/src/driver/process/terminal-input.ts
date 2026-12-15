@@ -749,9 +749,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#alternate = alternate;
 		const scroll = this.#alternateScroll ? (alternate ? ALTERNATE_SCROLL_ON : ALTERNATE_SCROLL_OFF) : "";
 		if (this.#kittyFlags !== null) {
+			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
+			// screen's flags after (some Windows Terminal builds drop them on `?1049l`);
+			// #kittyPendingMainPush pushes instead of setting after an emergency restore cleared the main frame.
 			if (alternate) {
-				// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
-				// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
 				return { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` };
 			}
 			const after = this.#kittyPendingMainPush ? `\x1b[>${this.#kittyFlags}u` : `\x1b[=${this.#kittyFlags};1u`;
@@ -789,7 +790,6 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#idempotentRestoreSequence(): string {
 		let out = this.#progress ? PROGRESS_CLEAR : "";
-		if (this.#mouse !== "off") out += `\x1b[?${MOUSE_MODES[this.#mouse]}l\x1b[?1006l`;
 		if (this.#modifyOtherKeys) out += "\x1b[>4;0m";
 		if (this.#win32Input) out += "\x1b[?9001l";
 		if (this.#inBandResize) out += "\x1b[?2048l";

@@ -556,35 +556,45 @@ describe("createTerminalDriver terminal quirks", () => {
 	});
 
 	it("uses syncWrites('drop') instead of dropQueued() when handBack() times out on a stalled stream", async () => {
-		let delivered = "";
-		let syncDropCalls = 0;
-		let dropQueuedCalls = 0;
-		const sink: StreamSink = {
-			write: data => {
-				delivered += data;
-			},
-			flush: () => new Promise(() => {}),
-			pending: () => 4096,
-			onDrain: () => {},
-			syncWrites: mode => {
-				if (mode === "drop") syncDropCalls++;
-				return "dropped";
-			},
-			dropQueued: () => {
-				dropQueuedCalls++;
-				return "dropped";
-			},
-			asyncWrites: () => {},
-		};
+		vi.useFakeTimers();
+		try {
+			let delivered = "";
+			let syncDropCalls = 0;
+			let dropQueuedCalls = 0;
+			const sink: StreamSink = {
+				write: data => {
+					delivered += data;
+				},
+				flush: () => new Promise(() => {}),
+				pending: () => 4096,
+				onDrain: () => {},
+				syncWrites: mode => {
+					if (mode === "drop") syncDropCalls++;
+					return "dropped";
+				},
+				dropQueued: () => {
+					dropQueuedCalls++;
+					return "dropped";
+				},
+				asyncWrites: () => {},
+			};
 
-		const { driver } = await setup({}, sink, {}, (_driver, fakeInput) => {
-			fakeInput.drainInput = async () => {};
-		});
-		driver.present({ viewport: ["inline"], cursor: null });
-		await driver.stop();
+			const { driver } = await setup({}, sink, {}, (_driver, fakeInput) => {
+				fakeInput.drainInput = async () => {};
+			});
+			driver.present({ viewport: ["inline"], cursor: null });
+			const stopping = driver.stop();
+			for (let i = 0; i < 18; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			await stopping;
 
-		expect(syncDropCalls).toBe(1);
-		expect(dropQueuedCalls).toBe(0);
-		expect(delivered).toContain("<restore>");
-	}, 10000);
+			expect(syncDropCalls).toBe(1);
+			expect(dropQueuedCalls).toBe(0);
+			expect(delivered).toContain("<restore>");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
