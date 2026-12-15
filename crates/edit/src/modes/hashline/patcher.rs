@@ -1036,7 +1036,7 @@ fn append_rejection_trailer(err: EditError, patch: &Patch) -> EditError {
 			EditError::rejected(reason, append_multi_section_trailer(message, patch))
 		},
 		err => err,
-	},
+	}
 }
 
 /// Stage one section of [`stage_patch`].
