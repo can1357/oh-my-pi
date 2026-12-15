@@ -106,16 +106,39 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 		return session;
 	};
 
-	it("keeps unnamed extension and SDK custom tools out of an explicit tools list", async () => {
+	it("keeps unnamed extension tools out of an explicit subagent tools list, host tools stay", async () => {
 		const session = await open({
 			toolNames: ["read"],
 			customTools: [sdkCustomTool("demo_sdk")],
 			preloadedPreparedExtensions: prepared(toolsExtension),
 		});
 		expect(effectiveNames(session)).not.toContain("demo_x");
-		expect(effectiveNames(session)).not.toContain("demo_sdk");
 		expect(effectiveNames(session)).not.toContain("late_x");
+		// Host-supplied custom tools were deliberately handed to this spawn; they stay.
+		expect(effectiveNames(session)).toContain("demo_sdk");
 		expect(session.getActiveToolNames()).toContain("read");
+	});
+
+	it("keeps unnamed settings-gated tools out of an explicit subagent tools list", async () => {
+		const tempDir = path.join(os.tmpdir(), `pi-tools-list-ext-tts-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+		tempDirs.push(tempDir);
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(tempDir),
+			settings: Settings.isolated({ "speechgen.enabled": true }),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			taskDepth: 1,
+			toolNames: ["read"],
+			rules: [],
+		});
+		sessions.push(session);
+		// A settings reconcile must not re-activate the unnamed gated tool.
+		await session.reconcileBuiltinTools();
+		expect(session.getActiveToolNames()).not.toContain("tts");
 	});
 
 	it("keeps an explicitly named extension tool reachable", async () => {
@@ -138,6 +161,30 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 		expect(effectiveNames(session)).toContain("late_x");
 	});
 
+	it("does not limit a revived subagent that never had an explicit tools list", async () => {
+		const session = await open({
+			// Revive shape: `toolNames` replays the persisted enabled set, which carries no spawn-time explicitness.
+			toolNames: ["read"],
+			limitExtensionToolsToNamed: false,
+			customTools: [sdkCustomTool("demo_sdk")],
+			preloadedPreparedExtensions: prepared(toolsExtension),
+		});
+		expect(effectiveNames(session)).toContain("demo_x");
+		expect(effectiveNames(session)).toContain("late_x");
+	});
+
+	it("limits a revived subagent whose spawn had an explicit tools list", async () => {
+		const session = await open({
+			toolNames: ["read"],
+			limitExtensionToolsToNamed: true,
+			customTools: [sdkCustomTool("demo_sdk")],
+			preloadedPreparedExtensions: prepared(toolsExtension),
+		});
+		expect(effectiveNames(session)).not.toContain("demo_x");
+		expect(effectiveNames(session)).not.toContain("late_x");
+		expect(effectiveNames(session)).toContain("demo_sdk");
+	});
+
 	it("treats an empty tools list as no tools", async () => {
 		const session = await open({
 			toolNames: [],
@@ -145,7 +192,8 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 			preloadedPreparedExtensions: prepared(toolsExtension),
 		});
 		expect(effectiveNames(session)).not.toContain("demo_x");
-		expect(effectiveNames(session)).not.toContain("demo_sdk");
+		// Host-supplied custom tools stay even under an empty explicit list.
+		expect(effectiveNames(session)).toContain("demo_sdk");
 		expect(effectiveNames(session)).not.toContain("late_x");
 		expect(session.getActiveToolNames()).not.toContain("read");
 	});
