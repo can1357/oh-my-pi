@@ -50,6 +50,12 @@ export async function writeArtifact(path: string, content: string): Promise<numb
 	return expectedBytes;
 }
 
+export interface SpillAllocation {
+	id: string;
+	path: string;
+	finishSpill: () => Promise<string>;
+}
+
 /**
  * Spill surface shared by a session and the subagents that adopt its manager.
  * {@link ArtifactManager} implements it on the owning thread; a subagent worker
@@ -152,7 +158,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 	}
 
-	async allocatePath(): Promise<{ id: string; path: string; finishSpill: () => Promise<string> }> {
+	async allocatePath(): Promise<SpillAllocation> {
 		using _writer = this.projectMoveWriter.enter();
 		for (;;) {
 			const dir = this.#dir;

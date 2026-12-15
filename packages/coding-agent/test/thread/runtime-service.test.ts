@@ -324,6 +324,32 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(await probe("events")).toEqual([7]);
 	});
 
+	it.each(["roots", "payload"])("follows a continuation during worker save: %s", async check => {
+		const original = path.join(tmp, "original");
+		const next = path.join(tmp, "next");
+		const artifacts = new ArtifactManager(path.join(original, "local"), original);
+		const probe = await startWorker();
+		expect(await probe("save", artifacts, "initial")).toMatchObject({ dir: artifacts.dir, sessionDir: original });
+		const allocate = artifacts.allocatePath.bind(artifacts);
+		artifacts.allocatePath = async () => {
+			const allocation = await allocate();
+			artifacts.allocatePath = allocate;
+			fs.cpSync(original, next, { recursive: true });
+			artifacts.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			return allocation;
+		};
+		const saved = await probe("save", artifacts, "worker after transition");
+		if (check === "roots") {
+			expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir: next });
+		} else {
+			const id = typeof saved === "object" && saved !== null ? Reflect.get(saved, "id") : undefined;
+			if (typeof id !== "string") throw new Error("Missing worker spill ID");
+			const file = await artifacts.getPath(id);
+			if (!file) throw new Error("Missing worker spill");
+			expect(fs.readFileSync(file, "utf8")).toBe("worker after transition");
+		}
+	});
+
 	it("allocates artifact ids on main so two workers never collide", async () => {
 		const sessionDir = path.join(tmp, "session");
 		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);

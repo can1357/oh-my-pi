@@ -6,7 +6,7 @@
  */
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
+import { type ArtifactManagerApi, type SpillAllocation, writeArtifact } from "../../session/artifacts";
 import { type ProjectPathMove, remapMovePath } from "../../session/move-control";
 import { ProjectMoveWriter } from "../../session/project-move-writer";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
@@ -49,7 +49,7 @@ export type EventBusProtocol = {
 export type ArtifactManagerProtocol = {
 	dir: RpcMethod<[], string>;
 	sessionDir: RpcMethod<[], string | null>;
-	allocatePath: RpcMethod<[], { id: string; path: string }>;
+	allocatePath: RpcMethod<[], SpillAllocation>;
 	exists: RpcMethod<[id: string], boolean>;
 	getPath: RpcMethod<[id: string], string | null>;
 };
@@ -233,8 +233,7 @@ export class RemoteArtifactManager
 {
 	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
 	readonly projectMoveWriter = new ProjectMoveWriter();
-	#dir: string | undefined;
-	#sessionDir: string | null | undefined;
+	#projectPaths: readonly ProjectPathMove[] = [];
 
 	constructor(remote: RemoteObject<ArtifactManagerProtocol>) {
 		super(remote);
@@ -242,30 +241,28 @@ export class RemoteArtifactManager
 	}
 
 	get dir(): string {
-		this.#dir ??= this.#remote.callSync("dir");
-		return this.#dir;
+		return remapMovePath(this.#remote.callSync("dir"), this.#projectPaths);
 	}
 
 	get sessionDir(): string | null {
-		if (this.#sessionDir === undefined) this.#sessionDir = this.#remote.callSync("sessionDir");
-		return this.#sessionDir;
+		const dir = this.#remote.callSync("sessionDir");
+		return dir === null ? null : remapMovePath(dir, this.#projectPaths);
 	}
 
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
-		if (this.#dir) this.#dir = remapMovePath(this.#dir, paths);
-		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
+		this.#projectPaths = paths;
 	}
 
-	async allocatePath(): Promise<{ id: string; path: string }> {
+	async allocatePath(): Promise<SpillAllocation> {
 		using _writer = this.projectMoveWriter.enter();
 		return await this.#remote.call("allocatePath");
 	}
 
 	async save(content: string): Promise<string> {
 		using _writer = this.projectMoveWriter.enter();
-		const { id, path } = await this.allocatePath();
-		await writeArtifact(path, content);
-		return id;
+		const allocation = await this.allocatePath();
+		await writeArtifact(allocation.path, content);
+		return await allocation.finishSpill();
 	}
 }
 
