@@ -2116,8 +2116,29 @@ export class CommandController {
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
+		// The native onStdin callback fires only once the PTY spawns, after async
+		// extension-hook/preflight awaits, so register the interceptor up front and
+		// buffer keys typed in that window until the writer arrives (#21727).
+		let ptyWriter: ((data: string) => void) | null = null;
+		const bufferedPtyInput: string[] = [];
+		let bufferedPtyBytes = 0;
+		const maxBufferedPtyBytes = 64 * 1024;
+		const writeToPty = (data: string): void => {
+			if (ptyWriter) {
+				ptyWriter(data);
+				return;
+			}
+			if (bufferedPtyBytes + data.length > maxBufferedPtyBytes) return;
+			bufferedPtyBytes += data.length;
+			bufferedPtyInput.push(data);
+		};
 
 		try {
+			detachInput = this.#forwardKeysToPty(run, writeToPty, () => finished);
+			// A TSP field without a mode handles printable keys itself and sends
+			// `edit` packets instead of raw input. Mark it while the PTY owns
+			// the keyboard so Tern delivers those keys to the interceptor.
+			this.ctx.composer.setKeyPassthrough(true);
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
@@ -2129,11 +2150,10 @@ export class CommandController {
 					onChunk: chunk => void run.appendPtyChunk(chunk),
 					onStdin: write => {
 						if (finished) return;
-						// A TSP field without a mode handles printable keys itself and sends
-						// `edit` packets instead of raw input. Mark it while the PTY owns
-						// the keyboard so Tern delivers those keys to the interceptor.
-						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
+						ptyWriter = write;
+						for (const chunk of bufferedPtyInput) write(chunk);
+						bufferedPtyInput.length = 0;
+						bufferedPtyBytes = 0;
 					},
 				},
 			});
@@ -2181,8 +2201,9 @@ export class CommandController {
 	 * The interrupt key still cancels; focused dialogs and mouse reports keep
 	 * their input. Returns the detach function.
 	 */
-	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
+	#forwardKeysToPty(run: ExecRun, write: (data: string) => void, isFinished: () => boolean): () => void {
 		return this.ctx.interceptInput(event => {
+			if (isFinished()) return false;
 			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
 			if (event.type === "paste") {
 				write(`\x1b[200~${event.paste.text}\x1b[201~`);

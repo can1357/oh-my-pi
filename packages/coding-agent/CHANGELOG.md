@@ -17,6 +17,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Keys typed during a `!` command's startup now reach the command's PTY instead of editing the draft, buffered until the PTY is ready ([#21727](https://github.com/can1357/oh-my-pi/issues/21727)).
 
 ## [19.8.10] - 2026-12-22
 
