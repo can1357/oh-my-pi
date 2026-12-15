@@ -397,6 +397,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["ascii", "google"],
 	},
 	"tool-call-name-max-length": { key: "toolCallNameMaxLength", set: "catalog", shape: "scalar" },
+	/** Replay drops tool calls whose arguments never parsed (`__parseError`), together with their results. */
+	"drop-unparsed-tool-calls": {
+		key: "dropUnparsedToolCalls",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"preserves-max-output-tokens": {
 		key: "preservesMaxOutputTokens",
 		set: "catalog",

@@ -67,6 +67,7 @@ import {
 	type RichTextPart,
 	type TspEditorDecoration,
 	type TspEffect,
+	type TspHostChip,
 	type TspPickerLevel,
 	type TspSpan,
 	type TspText,
@@ -234,6 +235,8 @@ export interface ComposerSlots {
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
 	readonly dictation?: JSXNode;
+	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
+	readonly hostChips?: () => readonly TspHostChip[];
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -352,6 +355,8 @@ export interface ComposerOptions {
 	readonly disableSubmit?: boolean;
 	/** Recording or transcription still owns the draft. Its own submit trigger may send; the user may not. */
 	readonly dictating?: Accessor<boolean>;
+	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
+	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -3363,6 +3368,14 @@ export class Composer {
 					maxLines={this.#autocompleteMaxVisible()}
 					term={popupTerm}
 					onPick={index => this.#accept(open, "complete", index)}
+					onRun={index => {
+						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
+						// before an edit run nothing (Enter would send the draft as typed).
+						if (open.revision !== this.#revision) return;
+						const chosen: Completion = { ...open, selected: index, chosen: true };
+						this.#completion.set(chosen);
+						this.#accept(chosen, "enter", index);
+					}}
 				/>
 			);
 		};
@@ -3424,14 +3437,16 @@ export class Composer {
 		);
 
 		const view = (
+			// Keyed: a dialog or an approval drawn before it in the dock leaves its wire id (Tern's element) as it is.
 			<col
+				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
 					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
-				folded={() => (this.#faint() ? true : undefined)}
+				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
 					if (act === "submit") {
@@ -3451,7 +3466,13 @@ export class Composer {
 					{modeChip}
 					{field}
 				</row>
-				<row key="bar" role="omp.composer.bar" align="center" gap="sm">
+				<row
+					key="bar"
+					role="omp.composer.bar"
+					align="center"
+					gap="sm"
+					hostChips={() => this.#slots().hostChips?.()}
+				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}

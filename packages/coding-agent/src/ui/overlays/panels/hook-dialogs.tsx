@@ -376,7 +376,12 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 			const selected = untrack(completion)?.selected ?? 0;
 			completion.set(
 				result?.items.length
-					? { items: result.items, prefix: result.prefix, selected: Math.min(selected, result.items.length - 1), at }
+					? {
+							items: result.items,
+							prefix: result.prefix,
+							selected: Math.min(selected, result.items.length - 1),
+							at,
+						}
 					: null,
 			);
 		};
@@ -404,7 +409,8 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		if (bindings.matches(key, "tui.select.cancel")) closeCompletion();
 		else if (bindings.matches(key, "tui.select.up"))
 			completion.set({ ...open, selected: (open.selected + count - 1) % count });
-		else if (bindings.matches(key, "tui.select.down")) completion.set({ ...open, selected: (open.selected + 1) % count });
+		else if (bindings.matches(key, "tui.select.down"))
+			completion.set({ ...open, selected: (open.selected + 1) % count });
 		else if (bindings.matches(key, "tui.input.tab") || bindings.matches(key, "tui.input.submit"))
 			acceptCompletion(open.selected);
 		else return false;
@@ -414,7 +420,8 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		const open = completion();
 		const item = open?.items[open.selected];
 		const { text, cursor } = line();
-		if (!item || (cursor < text.length && text[cursor] !== "\n") || !item.value.startsWith(open.prefix)) return undefined;
+		if (!item || (cursor < text.length && text[cursor] !== "\n") || !item.value.startsWith(open.prefix))
+			return undefined;
 		return item.value.slice(open.prefix.length) || undefined;
 	};
 	const external = async () => {

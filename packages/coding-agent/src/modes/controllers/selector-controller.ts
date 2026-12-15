@@ -2511,6 +2511,8 @@ export class SelectorController {
 		const confirmed = await this.ctx.showHookConfirm(
 			"Delete Session",
 			"This will permanently delete the current session.\nYou will be returned to the session selector.",
+			undefined,
+			{ kind: "user" },
 		);
 
 		if (!confirmed) return;

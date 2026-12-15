@@ -371,6 +371,8 @@ export interface TspFleetTarget {
  * started nothing else since; `working` otherwise.
  */
 export type TspTrayMain = "idle" | "working" | "waiting";
+/** One of the terminal's own composer-bar chips: the working directory, the checkout, its pull request. */
+export type TspHostChip = "place" | "git" | "pull";
 export interface TspRowProps {
 	gap?: TspSpace;
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
@@ -403,6 +405,8 @@ export interface TspRowProps {
 	target?: TspFleetTarget;
 	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
 	tool?: string;
+	/** On a composer's bar (`omp.composer.bar`): which of the terminal's own chips it shows; absent: all of them. */
+	hostChips?: readonly TspHostChip[];
 }
 export interface TspCardProps {
 	/** Header content, inline. */

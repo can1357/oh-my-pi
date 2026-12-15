@@ -2858,6 +2858,8 @@ export interface EditFileOutcome {
   text: string
   /** The file parsed before the edit and no longer does. */
   parseRegressed: boolean
+  /** Operations rejected while the payload's others applied. */
+  rejection?: string
 }
 
 /** One file's streamed diff preview. */
@@ -3268,6 +3270,13 @@ export interface GlobOptions {
    * mention them.
    */
   includeNodeModules?: boolean
+  /**
+   * Glob patterns of files and directories to leave out, relative to `path`:
+   * one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
+   * `/` anchors it to `path` (`/vendor`); a matched directory is not
+   * entered.
+   */
+  exclude?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -5411,8 +5420,8 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
-   * Filesystem for this run only, replacing the session's; the session's
-   * filesystem applies again to later runs.
+   * Filesystem for this run and the background jobs it leaves, replacing
+   * the session's; later runs see the session's filesystem again.
    */
   filesystem?: ShellFilesystem
   /**
@@ -5421,9 +5430,10 @@ export interface ShellRunOptions {
    */
   speech?: ShellSpeech
   /**
-   * Host-provided commands installed for this run only, resolved after
-   * the shell's builtins, pi's shell tools and in-process utilities, and
-   * before shell functions, aliases and `PATH`.
+   * Host-provided commands installed for this run and the background jobs
+   * it leaves (until the last of them ends), resolved after the shell's
+   * builtins, pi's shell tools and in-process utilities, and before shell
+   * functions, aliases and `PATH`.
    */
   commands?: ShellCommands
   /** Receives a copy of every byte crossing the run's pipeline pipes. */

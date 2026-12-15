@@ -443,9 +443,12 @@ export class InputController {
 			if (event.type === "agent_end") turnEnded.abort();
 		});
 		this.ctx
-			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
-				signal: turnEnded.signal,
-			})
+			.showHookConfirm(
+				"Stop current turn?",
+				"This interrupts the agent's running turn.",
+				{ signal: turnEnded.signal },
+				{ kind: "user" },
+			)
 			.then(
 				yes => {
 					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
@@ -578,6 +581,8 @@ export class InputController {
 						const overwrite = await this.ctx.showHookConfirm(
 							"Overwrite secret?",
 							`Secret "@s:${id}" already exists. Replace its stored value?`,
+							undefined,
+							{ kind: "user" },
 						);
 						if (session.sessionId !== sessionId) return [];
 						if (!overwrite) id = undefined;
@@ -2305,12 +2310,14 @@ export class InputController {
 			}
 			return true;
 		}
-		this.ctx.showHookConfirm("Clear the prompt?", "This discards the current draft.").then(
-			yes => {
-				if (yes) this.ctx.clearEditor();
-			},
-			error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
-		);
+		this.ctx
+			.showHookConfirm("Clear the prompt?", "This discards the current draft.", undefined, { kind: "user" })
+			.then(
+				yes => {
+					if (yes) this.ctx.clearEditor();
+				},
+				error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
+			);
 		return true;
 	}
 
@@ -2344,12 +2351,14 @@ export class InputController {
 			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`, feedback.hint);
 			return true;
 		}
-		this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(
-			confirmed => {
-				if (confirmed) void this.ctx.shutdown();
-			},
-			error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
-		);
+		this.ctx
+			.showHookConfirm("Exit omp?", "This ends the session and its running work.", undefined, { kind: "user" })
+			.then(
+				confirmed => {
+					if (confirmed) void this.ctx.shutdown();
+				},
+				error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
+			);
 		return true;
 	}
 

@@ -1625,6 +1625,9 @@ export class SessionTools {
 					if (persisted === "allow_always") {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
+					if (ctx?.approvalUnavailable) {
+						throw new ToolError(`Tool "${target.name}" requires approval, but ${ctx.approvalUnavailable}.`);
+					}
 					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
 					try {
 						const outcome = await requestPermissionWithSteering(

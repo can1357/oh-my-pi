@@ -24,7 +24,13 @@ export interface CompletionPopupProps {
 	readonly caret: string;
 	readonly maxLines: number;
 	readonly term: PopupTerm;
+	/** A click on a row: complete it, as Tab does. */
 	onPick(index: number): void;
+	/**
+	 * A row activated (a double click; Tern's phone strip sends it for a tap): Enter on that row,
+	 * which runs a command. Without it activating picks.
+	 */
+	onRun?(index: number): void;
 }
 
 export function CompletionPopup(props: CompletionPopupProps): JSXNode {
@@ -32,6 +38,10 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 	const pick = (value: string) => {
 		const index = items.findIndex(item => item.value === value);
 		if (index !== -1) props.onPick(index);
+	};
+	const run = (value: string) => {
+		const index = items.findIndex(item => item.value === value);
+		if (index !== -1) (props.onRun ?? props.onPick)(index);
 	};
 	return (
 		<overlay key="complete" role="omp.autocomplete" anchor={{ caret: props.caret }} term={props.term}>
@@ -42,7 +52,7 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 					max={{ lines: props.maxLines }}
 					selected={items[props.selected]?.value}
 					onSelect={pick}
-					onActivate={pick}
+					onActivate={run}
 				>
 					{items.map(item => {
 						const rowLabel = item.label ?? item.value;

@@ -11,6 +11,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { DownloadActivity } from "../../../src/downloads/activity";
 import type { ObservableSession } from "../../../src/task/session-observer-registry";
 import type { JobWidgetView } from "../../../src/tools/details/job-widget";
@@ -39,6 +40,7 @@ import {
 	subagentEntries,
 	TodoHudModel,
 	WorkingRow,
+	workingLabel,
 	workingMessage,
 } from "../../../src/ui/dock";
 
@@ -451,6 +453,18 @@ describe("status row", () => {
 		expect(workingMessage(spec, NOW + 2000, key => (key === "escape" ? "⎋" : key))).toBe(
 			"Retrying (1/3) in 2.0s · 529 Overloaded (⎋ to cancel)",
 		);
+	});
+
+	test("a usage limit's reset counts down with the retry", () => {
+		const spec = {
+			label: "",
+			startedAt: NOW,
+			variant: { kind: "retry", attempt: 1, max: 3, delayMs: 4000, reason: "Account usage limit reached", resetAt: NOW + 60_000 },
+		} as const;
+		const at = (ms: number) => `Retrying · attempt 1 of 3 · Account usage limit reached; resets in ${formatDuration(ms)}`;
+		expect(workingLabel(spec, NOW)).toBe(at(60_000));
+		expect(workingLabel(spec, NOW + 30_000)).toBe(at(30_000));
+		expect(workingLabel(spec, NOW + 90_000)).toBe(at(0));
 	});
 
 	test("a trailer docks right; a live label is re-read", () => {

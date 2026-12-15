@@ -733,6 +733,14 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Gemini: stream function-call arguments as they are generated, on models whose
+	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
+	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
+	 * calls with long arguments as `malformed_tool_call` far more often. Ignored
+	 * elsewhere.
+	 */
+	streamFunctionCallArguments?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's
