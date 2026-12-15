@@ -532,6 +532,7 @@
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
 - Cancelling a composer prediction no longer risks an unhandled `AbortError` killing the session: routine prediction cancel and timeout reasons are now marked as expected cleanup ([#22541](https://github.com/can1357/oh-my-pi/issues/22541)).
+- Cancelling a composer prediction no longer risks an unhandled `AbortError` killing the session: routine prediction cancel and timeout reasons are now marked as expected cleanup ([#22541](https://github.com/can1357/oh-my-pi/issues/22541), [#22935](https://github.com/can1357/oh-my-pi/pull/22935) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.6.1] - 2026-12-14
 
