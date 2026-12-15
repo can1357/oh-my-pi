@@ -43,7 +43,7 @@ describe("native step groups", () => {
 		transcript.groupSteps.set(true);
 		transcript.append(() => (
 			<col role="omp.assistant">
-				<section role="omp.thinking" collapsible collapsed />
+				<section role="omp.thinking" collapsible collapsed took={1500} />
 			</col>
 		));
 		for (const [id, applied] of [
@@ -88,6 +88,26 @@ describe("native step groups", () => {
 		const head = JSON.stringify(ui.tree(root().id)).replaceAll("\u00a0", " ");
 		for (const text of ["Updated retries; tests failed", "exit 1", "Edit ×2", "1 thought", "+3", "−2", "2.5s"])
 			expect(head).toContain(text);
+	});
+
+	it("retains thinking time in the folded heading without a request usage row", async () => {
+		await using ui = await nativeShell();
+		const { transcript } = ui.shell;
+		transcript.groupSteps.set(true);
+		transcript.append(() => (
+			<col role="omp.assistant">
+				<section role="omp.thinking" collapsible collapsed took={40000} />
+				<section role="omp.thinking" collapsible collapsed took={20000} />
+			</col>
+		));
+		tool(transcript);
+		answer(transcript);
+		const step = ui.surface().main[0]!;
+		expect(step.p.collapsed).toBe(true);
+		const meta = ui.children(ui.children(step)[0]!).find(node => node.p.role === "omp.step.meta")!;
+		expect(ui.children(meta).find(node => node.p.role === "omp.step.duration")?.p).toMatchObject({
+			spans: [{ t: "1m" }],
+		});
 	});
 
 	it("times overlapping calls by their span and calls without timestamps by their longest duration", async () => {

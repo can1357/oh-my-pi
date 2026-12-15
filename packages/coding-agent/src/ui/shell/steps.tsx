@@ -55,6 +55,7 @@ export function stepKind(block: TranscriptBlock): StepKind {
 function heading(step: Step) {
 	const counts = new Map<string, number>();
 	let thoughts = 0;
+	let thinkingMs = 0;
 	let failed = 0;
 	let exit: number | undefined;
 	let live = false;
@@ -68,7 +69,12 @@ function heading(step: Step) {
 	for (const block of step.blocks) {
 		const root = block.native()[0]!;
 		if (root.props().role === "omp.assistant") {
-			for (const child of root.children()) if (!child.props().hidden) thoughts++;
+			for (const child of root.children()) {
+				const props = child.props();
+				if (props.hidden) continue;
+				thoughts++;
+				if ("took" in props && typeof props.took === "number") thinkingMs += props.took;
+			}
 			continue;
 		}
 		for (const node of root.kind === "tool" ? block.native() : root.children()) {
@@ -111,7 +117,8 @@ function heading(step: Step) {
 	if (added) diff.push({ s: "ins", t: `+${added}` });
 	if (removed) diff.push({ s: "del", t: `${added ? "\u00a0" : ""}−${removed}` });
 	const caption = step.usage?.caption();
-	const elapsed = (step.usage?.request.durationMs ?? 0) + Math.max(longest, latest - earliest);
+	// The request already includes thinking. Without a request row, keep the time we know.
+	const elapsed = (step.usage?.request.durationMs ?? thinkingMs) + Math.max(longest, latest - earliest);
 	return { summary: caption || intent || fallback, caption, activity, diff, elapsed, live, failed };
 }
 
