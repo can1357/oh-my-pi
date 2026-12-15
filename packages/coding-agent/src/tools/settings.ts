@@ -1062,6 +1062,19 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
+export const cfgComputerAgentCursor = register({
+	id: "computer.agentCursor",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Computer Agent Cursor",
+		description:
+			"Show a separate animated cursor where the agent points, clicks and drags (never moves your pointer; hidden from screenshots). Applies to the next desktop session",
+	},
+});
+
 export const cfgComputerTakeover = register({
 	id: "computer.takeover",
 	type: "enum",

@@ -914,15 +914,12 @@ async function runInteractiveMode(
 	if (startupRestore) {
 		await reportErrors(async () => {
 			const { turn, subagents } = await startupRestore();
+			if (subagents.length === 0) return;
 			const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
 			mode.showStatus(
-				turn && subagents.length > 0
+				turn
 					? `Restored: going on with the interrupted turn and ${agents}.`
-					: turn
-						? "Restored: going on with the interrupted turn."
-						: subagents.length > 0
-							? `Restored: ${agents} going on with their interrupted turns.`
-							: "Restored: nothing was left unfinished.",
+					: `Restored: ${agents} going on with their interrupted turns.`,
 			);
 		});
 	}

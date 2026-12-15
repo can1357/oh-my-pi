@@ -1,9 +1,9 @@
 /**
  * The attachment band in the terminal (`row` role `omp.composer.chips` of
- * `card`s with role `omp.composer.chip`): cards of 12×4 cells inside a
- * rounded border in the chip's color, two cells apart, as many as fit. The
- * top border carries the chip's token, the bottom one its caption, both
- * bold and centred. A text chip shows its first lines muted; an image or
+ * `card`s with role `omp.composer.chip`): a blank row, then cards of 12×4
+ * cells inside a rounded border in the chip's color, two cells apart, as
+ * many as fit. The top border carries the chip's token, the bottom one its
+ * caption, both bold and centred. A text chip shows its first lines muted; an image or
  * video chip its picture centred, where the terminal draws images as cells
  * of text (kitty Unicode placeholders, the only form that fits between the
  * card's borders), else its glyph. While its image still loads (a `progress`
@@ -27,8 +27,8 @@ export type ChipCardTerm = {
 
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
-/** Rows a chip card band paints: the 12×4 card interior plus its top and bottom borders. */
-export const CHIP_BAND_ROWS = INNER_ROWS + 2;
+/** Rows a chip card band paints: the blank row above it, then the 12×4 card interior and its top and bottom borders. */
+export const CHIP_BAND_ROWS = INNER_ROWS + 3;
 const CARD_GAP = 2;
 /** Cells of a loading chip's progress bar. */
 const BAR_COLS = 10;
@@ -138,7 +138,7 @@ function paintChips(node: UiNode, cx: PaintContext): Block {
 		for (let r = 0; r < rows.length; r++) rows[r] += (x > 0 ? " ".repeat(CARD_GAP) : "") + drawn[r];
 		x += (x > 0 ? CARD_GAP : 0) + INNER_COLS + 2;
 	}
-	return x === 0 ? EMPTY_BLOCK : { rows };
+	return x === 0 ? EMPTY_BLOCK : { rows: ["", ...rows] };
 }
 
 defineRolePainter("row", "omp.composer.chips", paintChips);

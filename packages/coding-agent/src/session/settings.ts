@@ -1336,6 +1336,19 @@ export const cfgProvidersOpenaiLiveSteering = register({
 	},
 });
 
+export const cfgProvidersGeminiStreamToolArguments = register({
+	id: "providers.geminiStreamToolArguments",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Gemini Streamed Tool Arguments",
+		description:
+			"Stream Gemini 3+ tool-call arguments as they are generated (Vertex AI, Google AI Ultra). Long calls show progress instead of a silent stream, but fail as malformed far more often",
+	},
+});
+
 export const cfgProvidersMuseCodeStoreResponses = register({
 	id: "providers.muse-code.storeResponses",
 	type: "boolean",
@@ -1817,25 +1830,6 @@ export function resetWindowModes(provider: "openai-codex" | "anthropic", scope: 
 	}
 	return modes;
 }
-
-export const cfgProviderAppendOnlyContext = register({
-	id: "provider.appendOnlyContext",
-	type: "enum",
-	values: ["auto", "on", "off"] as const,
-	default: "auto",
-	ui: {
-		tab: "providers",
-		group: "Protocol",
-		label: "Append-Only Context",
-		description:
-			"Cache system prompt + tool specs and keep an append-only message log so provider prefix caches (DeepSeek, Xiaomi/SGLang, Anthropic) hit at maximum rate. Auto enables for known prefix-cache providers.",
-		options: [
-			{ value: "auto", label: "Auto", description: "Enable for known prefix-cache providers (recommended)" },
-			{ value: "on", label: "On", description: "Always enable append-only context" },
-			{ value: "off", label: "Off", description: "Disable append-only context" },
-		],
-	},
-});
 
 export const cfgThinkingBudgetsMinimal = register({ id: "thinkingBudgets.minimal", type: "number", default: 1024 });
 
