@@ -66,13 +66,14 @@ static const CGFloat RippleRadius = 15, RippleFrom = 0.45, RippleWidth = 1.7, Ri
 	path.lineWidth = 2.6;
 	CGContextSetRGBStrokeColor(context, 0x11 / 255.0, 0x13 / 255.0, 0x1b / 255.0, 1);
 	[path stroke];
+	// Recolor the fill without applying the arrow's edge coverage a second time.
+	CGContextBeginTransparencyLayer(context, NULL);
 	CGContextSetRGBFillColor(context, 0xfc / 255.0, 0xfc / 255.0, 1, 1);
 	[path fill];
-	// Fill the same outline from the flat heel up, without moving the tip.
-	CGFloat heel = 3 + 3 * self.press;
-	NSRectClip(NSMakeRect(6, 22 - heel, 9, heel));
+	CGContextSetBlendMode(context, kCGBlendModeSourceAtop);
 	[accent setFill];
-	[path fill];
+	CGContextFillRect(context, CGRectMake(6, 19 - 3 * self.press, Side, Side));
+	CGContextEndTransparencyLayer(context);
 	CGContextRestoreGState(context);
 }
 @end

@@ -46,6 +46,10 @@ fn arrow_distance(point: (f64, f64), shrink: f64) -> f64 {
 	if inside { -distance } else { distance }
 }
 
+fn mix(base: [f32; 3], accent: [f32; 3], amount: f32) -> [f32; 3] {
+	std::array::from_fn(|i| (accent[i] - base[i]).mul_add(amount, base[i]))
+}
+
 /// Premultiplied source-over of a straight color with coverage `alpha`.
 fn over(dst: &mut [f32; 4], rgb: [f32; 3], alpha: f32) {
 	if alpha <= 0.0 {
@@ -92,21 +96,19 @@ pub(super) fn render(frame: &Frame, scale: f64, out: &mut Vec<u8>) {
 					}
 					let cyan = coverage((RIPPLE_WIDTH / 2.0).mul_add(-size, distance));
 					// Fade both strokes as one layer.
-					let rgb = std::array::from_fn(|i| {
-						(ACCENT[i] - RIPPLE_EDGE[i]).mul_add(cyan, RIPPLE_EDGE[i])
-					});
-					over(&mut color, rgb, edge * fade);
+					over(&mut color, mix(RIPPLE_EDGE, ACCENT, cyan), edge * fade);
 				}
 			}
 			if arrow_x.contains(&point.0) && arrow_y.contains(&point.1) {
 				let outside = arrow_distance(point, shrink);
 				over(&mut color, KEYLINE, coverage(RIM.mul_add(-shrink, outside)));
-				let fill = coverage(outside);
-				over(&mut color, BODY, fill);
-				// Only the heel intersects the outline below this cut.
-				if point.0 >= 6.0 * shrink {
-					over(&mut color, ACCENT, fill * coverage(heel_top - point.1));
-				}
+				// Apply coverage once to avoid a white fringe on the heel.
+				let fill = if point.0 >= 6.0 * shrink {
+					mix(BODY, ACCENT, coverage(heel_top - point.1))
+				} else {
+					BODY
+				};
+				over(&mut color, fill, coverage(outside));
 			}
 			let [red, green, blue, alpha] =
 				color.map(|channel| (channel * opacity).mul_add(255.0, 0.5) as u8);
@@ -153,7 +155,7 @@ mod tests {
 		let mut rest = Vec::new();
 		let mut pressed = Vec::new();
 		render(&frame(0.0, [None; 3]), 1.0, &mut rest);
-		render(&frame(1.0, [Some(0.0), None, None]), 1.0, &mut pressed);
+		render(&frame(1.0, [Some(0.5), None, None]), 1.0, &mut pressed);
 		let tail = (10.5, 21.5);
 		assert_eq!(pixel(&rest, 1.0, tail)[3], 255);
 		assert_eq!(pixel(&pressed, 1.0, tail)[3], 0, "tail pulled in while pressed");
@@ -161,9 +163,14 @@ mod tests {
 		assert!(pixel(&rest, 1.0, shaft)[2] > 240);
 		assert!(pixel(&pressed, 1.0, shaft)[2] < 130, "cyan rises up the shaft");
 		assert_eq!(pixel(&rest, 1.0, (0.0, 0.0)), pixel(&pressed, 1.0, (0.0, 0.0)));
-		let ring = (-RIPPLE_RADIUS * RIPPLE_FROM, 0.0);
-		assert!(pixel(&pressed, 1.0, ring)[3] > 100);
-		assert_eq!(pixel(&rest, 1.0, ring)[3], 0);
+		// The pressed heel covers only 14% of this row at 1×.
+		let [b, g, r, a] = pixel(&pressed, 1.0, (10.5, 19.5));
+		assert!(r < 35 && g > 40 && b > 45 && a == 255, "cyan over the keyline, no white fringe");
+		let [b, g, r, a] = pixel(&pressed, 1.0, (-10.5, 2.5));
+		assert!(b > 100 && g > 100 && r < 65 && a == 128, "half-faded cyan core");
+		let [b, g, r, a] = pixel(&pressed, 1.0, (-11.5, 3.5));
+		assert!(b < 15 && g < 15 && r < 15 && a > 60, "dark ripple outline");
+		assert_eq!(pixel(&rest, 1.0, (-10.5, 2.5))[3], 0);
 	}
 
 	#[test]
