@@ -14,7 +14,7 @@
 
 ### Changed
 
-- Sped up catalog lookups for proxy model IDs that match entries or their aliases ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism))
+- Sped up catalog lookups for proxy model IDs that match entries or their aliases ([#23038](https://github.com/can1357/oh-my-pi/pull/23038) by [@itskaism](https://github.com/itskaism))
 
 ## [19.6.1] - 2026-12-14
 
