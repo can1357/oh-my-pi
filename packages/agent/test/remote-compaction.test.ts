@@ -1113,6 +1113,49 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
+	test.each(["o200k", "cl100k", "qwen3"] as const)(
+		"budgets retained Chinese text with the replay model's %s tokenizer",
+		async tokenizer => {
+			const model = v2Model({ tokenizer });
+			const counter = new Tokenizer(model);
+			const earlier = "开始" + "今天群里讨论了上下文压缩的问题。".repeat(20) + "结束";
+			const recent = "请保留最新的问题。";
+			const input = [userInput(earlier), userInput(recent)];
+			const retainedMessageBudget = 100;
+			const request = buildCompactionV2Request(model, turnBody(model, input, "instructions"), {
+				retainedMessageBudget,
+			});
+			const { fetch } = recordFetch();
+			const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, { fetch });
+			const retained = textsOf(result.replacementHistory);
+			expect(retained).toEqual([expect.stringMatching(/^开始.*tokens truncated….*结束$/), recent]);
+			expect(counter.countTokens(retained, "strict")).toBeLessThanOrEqual(retainedMessageBudget);
+		},
+	);
+
+	test("keeps the entire latest user turn at its exact token budget", async () => {
+		const model = v2Model({ tokenizer: "o200k" });
+		const recent = "今年的计划是什么？";
+		const input = [userInput("old"), userInput(recent)];
+		const request = buildCompactionV2Request(model, turnBody(model, input, "instructions"), {
+			retainedMessageBudget: new Tokenizer(model).countTokens(recent, "strict"),
+		});
+		const { fetch } = recordFetch();
+		const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, { fetch });
+		expect(textsOf(result.replacementHistory)).toEqual([recent]);
+	});
+
+	test("keeps a valid prefix when the budget cannot fit a truncation marker", async () => {
+		const model = v2Model({ tokenizer: "o200k" });
+		const input = [userInput("abc𠮷𠮷𠮷")];
+		const request = buildCompactionV2Request(model, turnBody(model, input, "instructions"), {
+			retainedMessageBudget: 1,
+		});
+		const { fetch } = recordFetch();
+		const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, { fetch });
+		expect(textsOf(result.replacementHistory)).toEqual(["abc"]);
+	});
+
 	test.each([
 		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
 		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },

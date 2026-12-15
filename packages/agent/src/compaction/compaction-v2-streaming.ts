@@ -39,6 +39,7 @@ import {
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -401,7 +402,7 @@ async function attemptCompactionV2Streaming(
 				implementation: "responses_compaction_v2",
 			}),
 		});
-		return collectCompactionV2Events(eventStream, request);
+		return collectCompactionV2Events(eventStream, request, model);
 	}
 
 	const response = await fetchImpl(endpoint, {
@@ -429,7 +430,7 @@ async function attemptCompactionV2Streaming(
 		);
 	}
 
-	return collectCompactionV2Output(response, request);
+	return collectCompactionV2Output(response, request, model);
 }
 
 function buildCompactionV2Headers(
@@ -516,17 +517,19 @@ function createCompactionV2CollectionState(): CompactionV2CollectionState {
 async function collectCompactionV2Events(
 	events: AsyncIterable<Record<string, unknown>>,
 	request: CompactionV2Request,
+	model: Model,
 ): Promise<CompactionV2Response> {
 	const state = createCompactionV2CollectionState();
 	for await (const event of events) {
 		handleCompactionV2Event(event, undefined, state);
 	}
-	return finishCompactionV2Collection(state, request);
+	return finishCompactionV2Collection(state, request, model);
 }
 
 async function collectCompactionV2Output(
 	response: Response,
 	request: CompactionV2Request,
+	model: Model,
 ): Promise<CompactionV2Response> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -580,12 +583,13 @@ async function collectCompactionV2Output(
 		reader.releaseLock();
 	}
 
-	return finishCompactionV2Collection(state, request);
+	return finishCompactionV2Collection(state, request, model);
 }
 
 function finishCompactionV2Collection(
 	state: CompactionV2CollectionState,
 	request: CompactionV2Request,
+	model: Model,
 ): CompactionV2Response {
 	if (!state.sawCompleted) {
 		throw new Error("V2 compaction stream closed before response.completed");
@@ -601,6 +605,7 @@ function finishCompactionV2Collection(
 		request.retainedUserItems,
 		compactionItem,
 		request.retainedMessageBudget,
+		new Tokenizer(model),
 	);
 	return {
 		compactionItem,
@@ -733,6 +738,7 @@ export function buildCompactionV2ReplacementHistory(
 	input: unknown[],
 	compactionItem: Record<string, unknown>,
 	retainedMessageBudget = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+	tokenizer = new Tokenizer(),
 ): { replacementHistory: Array<Record<string, unknown>>; retainedImageCount: number } {
 	const retained = input.filter(
 		(item): item is Record<string, unknown> => isRecord(item) && isRetainedUserMessageForCompactionV2(item),
@@ -740,6 +746,7 @@ export function buildCompactionV2ReplacementHistory(
 	const replacementHistory = truncateRetainedMessagesForCompactionV2(
 		retained,
 		resolveCompactionV2RetainedMessageBudget(retainedMessageBudget),
+		tokenizer,
 	);
 	const retainedImageCount = replacementHistory.reduce((count, item) => count + retainedInputImageCount(item), 0);
 	replacementHistory.push(compactionItem);
@@ -774,20 +781,20 @@ function retainedInputImageCount(item: Record<string, unknown>): number {
 function truncateRetainedMessagesForCompactionV2(
 	items: Array<Record<string, unknown>>,
 	maxTokens: number,
+	tokenizer: Tokenizer,
 ): Array<Record<string, unknown>> {
 	let remaining = maxTokens;
 	const truncatedReversed: Array<Record<string, unknown>> = [];
-	for (let i = items.length - 1; i >= 0; i--) {
-		if (remaining === 0) continue;
+	for (let i = items.length - 1; i >= 0 && remaining > 0; i--) {
 		const item = items[i];
-		const tokenCount = Math.max(messageContentTokenCount(item), 1);
+		const tokenCount = Math.max(messageContentTokenCount(item, tokenizer), 1);
 		if (tokenCount <= remaining) {
 			truncatedReversed.push(item);
 			remaining = Math.max(0, remaining - tokenCount);
 			continue;
 		}
 
-		const truncatedItem = truncateMessageTextToTokenBudget(item, remaining);
+		const truncatedItem = truncateMessageTextToTokenBudget(item, remaining, tokenizer);
 		if (truncatedItem) {
 			truncatedReversed.push(truncatedItem);
 			remaining = 0;
@@ -797,7 +804,7 @@ function truncateRetainedMessagesForCompactionV2(
 	return truncatedReversed;
 }
 
-function messageContentTokenCount(item: Record<string, unknown>): number {
+function messageContentTokenCount(item: Record<string, unknown>, tokenizer: Tokenizer): number {
 	const content = Array.isArray(item.content) ? item.content : [];
 	let tokens = 0;
 	for (const part of content) {
@@ -807,7 +814,7 @@ function messageContentTokenCount(item: Record<string, unknown>): number {
 			continue;
 		}
 		if (part.type === "input_text" || part.type === "output_text") {
-			tokens += approxTokenCount(stringField(part, "text") ?? "");
+			tokens += tokenizer.countTokens(stringField(part, "text") ?? "", "strict");
 		}
 	}
 	return tokens;
@@ -816,6 +823,7 @@ function messageContentTokenCount(item: Record<string, unknown>): number {
 function truncateMessageTextToTokenBudget(
 	item: Record<string, unknown>,
 	maxTokens: number,
+	tokenizer: Tokenizer,
 ): Record<string, unknown> | undefined {
 	const content = Array.isArray(item.content) ? item.content : [];
 	let remaining = maxTokens;
@@ -832,14 +840,14 @@ function truncateMessageTextToTokenBudget(
 		if (remaining === 0) continue;
 
 		const text = stringField(part, "text") ?? "";
-		const tokenCount = approxTokenCount(text);
+		const tokenCount = tokenizer.countTokens(text, "strict");
 		if (tokenCount <= remaining) {
 			truncatedContent.push(part);
 			remaining = Math.max(0, remaining - tokenCount);
 			continue;
 		}
 
-		const truncatedText = truncateTextToTokenBudget(text, remaining);
+		const truncatedText = truncateTextToTokenBudget(text, tokenCount, remaining, tokenizer);
 		remaining = 0;
 		if (truncatedText.length > 0) {
 			truncatedContent.push({ ...part, text: truncatedText });
@@ -850,19 +858,29 @@ function truncateMessageTextToTokenBudget(
 	return { ...item, content: truncatedContent };
 }
 
-function truncateTextToTokenBudget(text: string, maxTokens: number): string {
-	if (maxTokens <= 0) return "";
-	const maxChars = maxTokens * 4;
-	if (text.length <= maxChars) return text;
-	const omittedTokens = Math.max(1, approxTokenCount(text) - maxTokens);
-	const marker = `…${omittedTokens} tokens truncated…`;
-	if (maxChars <= marker.length + 2) return text.slice(0, maxChars);
-	const sideChars = Math.max(1, Math.floor((maxChars - marker.length) / 2));
-	return `${text.slice(0, sideChars)}${marker}${text.slice(-sideChars)}`;
-}
-
-function approxTokenCount(text: string): number {
-	return Math.ceil(text.length / 4);
+function truncateTextToTokenBudget(text: string, tokens: number, budget: number, tokenizer: Tokenizer): string {
+	const marker = `…${tokens - budget} tokens truncated…`;
+	const keepBothEnds = tokenizer.countTokens(marker, "strict") + 2 <= budget;
+	// Only the boundary part needs a search. Count the assembled text: joining
+	// the marker and the slices can change token boundaries on either side.
+	let best = "";
+	let low = 1;
+	let high = text.length - 1;
+	while (low <= high) {
+		const length = Math.floor((low + high) / 2);
+		let end = keepBothEnds ? Math.ceil(length / 2) : length;
+		let start = text.length - (length - end);
+		if (text.codePointAt(end - 1)! > 0xffff) end--;
+		if (text.codePointAt(start - 1)! > 0xffff) start++;
+		const candidate = keepBothEnds ? text.slice(0, end) + marker + text.slice(start) : text.slice(0, end);
+		if (tokenizer.countTokens(candidate, "strict") <= budget) {
+			best = candidate;
+			low = length + 1;
+		} else {
+			high = length - 1;
+		}
+	}
+	return best;
 }
 
 // ============================================================================
