@@ -48,6 +48,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionStorage } from "../session/session-storage";
+import { sessionResultDirectories } from "./context";
 import {
 	artifactsDirsFromRegistry,
 	callerTranscriptStorage,
@@ -754,7 +755,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Artifact dirs to scan for the caller's outputs, in priority order.
 	 *
 	 * The caller root's canonical artifact directory (its session file minus
-	 * the `.jsonl` suffix) is scanned FIRST, ahead of every process-global
+	 * the `.jsonl` suffix) takes priority over every process-global
 	 * registry dir. The roster ref the refresh installs for the caller's
 	 * parked id contributes only its nested child dir, not the root dir that
 	 * actually holds `<id>.md` — and with two coexisting roots the global
@@ -769,7 +770,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
+		if (!storage) {
+			const dirs = artifactsDirsFromRegistry({ preferredDir });
+			// A live child's transcript stays in the old tree. Only its own shared
+			// launch root can move ahead of that tree, never a pinned local:// root.
+			const caller = context?.session?.getAgentSession?.();
+			const binding = caller && sessionResultDirectories.get(caller);
+			const active = binding && binding.dir === preferredDir ? binding.parent?.sessionDir : undefined;
+			if (active && active !== preferredDir) {
+				const index = dirs.indexOf(active);
+				if (index >= 0) dirs.splice(index, 1);
+				dirs.unshift(active);
+			}
+			return { dirs, root };
+		}
 		const dirs = new Set<string>();
 		if (preferredDir) dirs.add(preferredDir);
 		for (const ref of registry.list()) {

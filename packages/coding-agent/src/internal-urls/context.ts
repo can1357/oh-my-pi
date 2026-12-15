@@ -7,10 +7,21 @@ import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
 import type { MCPElicitHandler } from "../mcp/types";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { ArtifactManagerApi } from "../session/artifacts";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+
+/** Only a result directory shared at launch follows its parent across continuations. */
+export interface AgentResultDirectory {
+	readonly dir: string;
+	readonly parent?: ArtifactManagerApi;
+}
+
+/** Live reads and later turns use the same binding; a reused agent id must not inherit it. */
+export const sessionResultDirectories = new WeakMap<AgentSessionHandle, AgentResultDirectory>();
 
 /**
  * The session's `local://` mapping: its pinned {@link LocalProtocolOptions}

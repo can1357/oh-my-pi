@@ -301,6 +301,33 @@ describe("runSubprocess result acceptance", () => {
 		expect(await Bun.file(path.join(next, `${AGENT_ID}.json`)).json()).toEqual(data);
 	});
 
+	it("finishes the old result pair when a parent continuation starts during the markdown write", async () => {
+		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
+		const next = path.join(artifactsDir, "next");
+		const harness = createHarness();
+		harness.session.sessionManager.getArtifactManager = () => parent;
+		const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA });
+		await writeAccepted(artifactsDir);
+		const persist = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await persist(file, content);
+			if (file === path.join(artifactsDir, `${AGENT_ID}.md`)) {
+				parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+			}
+			return bytes;
+		});
+
+		const finish = observer([ircRecord("Parent", "review again")]);
+		const data = { report: "revised verdict" };
+		harness.emitTerminalYield(data);
+		await finish?.();
+
+		for (const dir of [artifactsDir, next]) {
+			expect(await Bun.file(path.join(dir, `${AGENT_ID}.md`)).json()).toEqual(data);
+			expect(await Bun.file(path.join(dir, `${AGENT_ID}.json`)).json()).toEqual(data);
+		}
+	});
+
 	it("replaces a kept-alive child's markdown and sidecar on a wake after a parent continuation", async () => {
 		const parent = new artifacts.ArtifactManager(path.join(artifactsDir, "local"), artifactsDir);
 		const next = path.join(artifactsDir, "next");

@@ -68,6 +68,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
+import { type AgentResultDirectory as ResultDirectory, sessionResultDirectories } from "../internal-urls/context";
 import { IrcBus } from "../irc/bus";
 import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
@@ -3519,15 +3520,6 @@ async function driveSessionToResult(
 	};
 }
 
-interface ResultDirectory {
-	readonly dir: string;
-	readonly parent?: ArtifactManagerApi;
-}
-
-// A later turn can still name the original directory after the parent has moved.
-// Only a directory shared at launch follows the parent; nested and custom outputs stay put.
-const sessionResultDirectories = new WeakMap<AgentSession, ResultDirectory>();
-
 function bindResultDirectory(
 	dir: string | undefined,
 	parent: ArtifactManagerApi | undefined,
@@ -3733,7 +3725,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 				});
 				break;
 			}
-			if (parent && dir !== parent.sessionDir) continue;
+			// Finish the pair wherever the markdown landed, even if we must republish it in a new root.
 			await updateResultSidecar(id, path.join(dir, `${id}.json`), finalized.structuredOutput);
 			if (parent && dir !== parent.sessionDir) continue;
 			outputPath = candidatePath;
@@ -6212,6 +6204,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				if (resultDirectory) sessionResultDirectories.set(session, resultDirectory);
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per

@@ -4,11 +4,14 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
+import { sessionResolveContext } from "../../src/internal-urls/context";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
+import { attachIrcWakeTurnMonitor } from "../../src/task/executor";
+import { fakeSession, taskAgent } from "../helpers/ucodingagen9";
 
 afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
@@ -90,6 +93,56 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 	const slash = await handler.resolve(new URL("agent://Parent/Child") as never);
 	expect(slash.content).toBe("parent json field");
 });
+
+it.each([true, false])(
+	"agent:// follows a live sibling's parent continuation only for a shared launch root (shared: %s)",
+	async shared => {
+		await using dir = TempDir.createSync("omp-agent-continuation-");
+		const { rootArtifactsDir, registry } = registerRoot(dir);
+		const transcript = path.join(rootArtifactsDir, "Reader.jsonl");
+		await Bun.write(`${rootArtifactsDir}.jsonl`, "");
+		const initial = shared ? rootArtifactsDir : dir.join("custom");
+		const parent = new ArtifactManager(path.join(initial, "local"), initial);
+		const reader = fakeSession({ extra: { setIrcWakeTurnObserver: () => {} } }).session;
+		reader.sessionManager.getArtifactManager = () => parent;
+		reader.sessionManager.getArtifactsDir = () => parent.sessionDir;
+		registry.register({
+			id: "Reader",
+			displayName: "reader",
+			kind: "sub",
+			parentId: "Main",
+			session: reader,
+			sessionFile: transcript,
+		});
+		attachIrcWakeTurnMonitor(reader, { id: "Reader", agent: taskAgent, artifactsDir: rootArtifactsDir });
+		const context = sessionResolveContext({
+			cwd: dir.path(),
+			hasUI: false,
+			settings: Settings.isolated(),
+			taskDepth: 1,
+			getSessionFile: () => transcript,
+			getAgentSession: () => reader,
+			getArtifactsDir: () => parent.sessionDir,
+			getArtifactManager: () => parent,
+			getSessionSpawns: () => "*",
+		});
+
+		const next = dir.join("next");
+		await Bun.write(path.join(rootArtifactsDir, "Worker.md"), "original report");
+		await Bun.write(path.join(rootArtifactsDir, "Worker.json"), '{"answer":"original"}');
+		parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+		await Bun.write(path.join(next, "Worker.md"), "revised report");
+		await Bun.write(path.join(next, "Worker.json"), '{"answer":"revised"}');
+
+		const handler = new AgentProtocolHandler();
+		const url = new URL("agent://Worker") as never;
+		const field = new URL("agent://Worker/answer") as never;
+		expect(await handler.locate(url, context)).toBe(path.join(shared ? next : rootArtifactsDir, "Worker.md"));
+		expect((await handler.resolve(url, context)).content).toBe(shared ? "revised report" : "original report");
+		expect((await handler.resolve(field, context)).content).toBe(shared ? "revised" : "original");
+		expect((await handler.resolve(field, { sessionFile: transcript })).content).toBe("original");
+	},
+);
 
 it("agent:// path form extracts JSON by key and array index", async () => {
 	await using dir = TempDir.createSync("omp-nested-agent-repro-");
