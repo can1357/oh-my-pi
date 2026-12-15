@@ -581,7 +581,6 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();

@@ -31,6 +31,7 @@
 - The `system-prompt-digest` session entry; sessions now record the prompt and tool definitions they were sent with as `committed-head` entries
 - A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
 - In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
+- Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
 
 ### Fixed
 
