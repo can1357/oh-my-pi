@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initializeSqliteSchema, logger } from "@oh-my-pi/pi-utils";
+import { initializeSqliteSchema, logger, standardizeProjectPath } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -56,6 +56,12 @@ const DEFAULT_RETRY_REMAINING = 3;
  * existed already carries the primary path, and {@link upsertThreads} keeps it
  * there once the worktree is gone).
  *
+ * The re-rooted path is spelled the way a session in the primary checkout spells its cwd ({@link standardizeProjectPath}:
+ * on macOS `/tmp/app` for `/private/tmp/app`, on Windows long names for 8.3 aliases), because a repository records the
+ * resolved path of its primary checkout, while the process directory of a session there is standardized. Nothing else is
+ * rewritten: a cwd keeps the spelling it was given, so the memory of a project reached through a symlink stays where it is,
+ * and its worktrees, which map onto the resolved path the repository recorded, do not share it.
+ *
  * On win32 the key is also folded: separators to `\` and case to lower.
  *
  * Windows reports the same directory with drifting casing across launches
@@ -78,7 +84,7 @@ const DEFAULT_RETRY_REMAINING = 3;
  * separator `path.resolve` gives.
  */
 export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = process.platform): string {
-	const scope = primaryCheckoutPath(cwd) ?? cwd;
+	const scope = primaryCheckoutPath(cwd, platform) ?? cwd;
 	return platform === "win32" ? scope.replaceAll("/", "\\").toLowerCase() : scope;
 }
 
@@ -89,23 +95,24 @@ export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = proce
  * repository kept inside another repository's linked worktree, and to a worktree folder where the primary checkout
  * holds a worktree of its own.
  */
-function primaryCheckoutPath(cwd: string): string | undefined {
+function primaryCheckoutPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	// Only an absolute path that exists is re-rooted. Discovery reads a relative path against the process cwd, and walks up
 	// from a directory that is gone to whatever encloses its path, which can be another repository's worktree: such a cwd
 	// keeps itself, an empty one too (a session file without a header cwd). Only the cwd has to exist: the check below asks
 	// what the re-rooted path would do if it were read back, whether or not the primary checkout has that folder.
 	if (!path.isAbsolute(cwd) || !fs.existsSync(cwd)) return undefined;
-	const scope = rerootedPath(cwd);
-	return scope !== undefined && rerootedPath(scope) === undefined ? scope : undefined;
+	const scope = rerootedPath(cwd, platform);
+	return scope !== undefined && rerootedPath(scope, platform) === undefined ? scope : undefined;
 }
 
 /**
  * One re-rooting step. Discovery accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms
  * it: it lists the worktree (`registered`), and the same folder of the primary checkout is not another repository's (a
  * submodule checked out there). jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace
- * belongs to its repository.
+ * belongs to its repository. The result is spelled like the cwd of a session in the primary checkout (see
+ * {@link normalizeScopeCwd}).
  */
-function rerootedPath(cwd: string): string | undefined {
+function rerootedPath(cwd: string, platform: NodeJS.Platform): string | undefined {
 	try {
 		const git = vcs.repo(cwd)?.asGit();
 		const linked = git?.linkedWorktree();
@@ -113,8 +120,11 @@ function rerootedPath(cwd: string): string | undefined {
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
 		const prefix = git.prefixOf(cwd);
 		if (prefix === null) return undefined;
-		const scope = path.resolve(linked.primaryRoot, prefix);
-		return ownsFolder(git, linked.primaryRoot, scope) ? scope : undefined;
+		const folder = path.resolve(linked.primaryRoot, prefix);
+		if (!ownsFolder(git, linked.primaryRoot, folder)) return undefined;
+		// The root is standardized, not the folder: a folder only the worktree has cannot be resolved, and has to be spelled
+		// the way it will be once the primary checkout has it.
+		return path.resolve(standardizeProjectPath(linked.primaryRoot, platform), prefix);
 	} catch (error) {
 		// A `.git` pointer that cannot be read (or is not UTF-8) makes discovery throw: the cwd keeps its own scope.
 		logger.debug("Memory scope kept the cwd: its repository could not be confirmed", { cwd, error: String(error) });

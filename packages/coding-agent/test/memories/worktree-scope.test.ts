@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -22,6 +22,7 @@ import {
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
+import * as nativePath from "@oh-my-pi/pi-natives/path";
 import { isSqliteBusyError, TempDir } from "@oh-my-pi/pi-utils";
 import { initRepository, linkWorktree } from "../helpers/worktree-layout";
 
@@ -190,6 +191,32 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		// session was created with forward slashes.
 		const rerooted = path.win32.resolve("C:/repos/app", web);
 		expect(normalizeScopeCwd("C:/repos/app/packages/web", "win32")).toBe(normalizeScopeCwd(rerooted, "win32"));
+	});
+
+	it("spells the scope the way a session in the primary checkout spells its directory", () => {
+		// A repository records its checkout by the 8.3 alias (`APPLIC~1`), a session in it is in `application`. The alias is a
+		// link here and GetLongPathNameW is stood in for: like the real call, it keeps the spelling of a path that is not there.
+		const primary = path.join(root, "projects", "application");
+		const alias = path.join(root, "projects", "APPLIC~1");
+		const checkout = path.join(root, "worktrees", "feature-y");
+		initRepository(path.join(primary, ".git"));
+		fs.symlinkSync(primary, alias, "junction");
+		linkWorktree(path.join(alias, ".git"), checkout);
+		// The primary checkout has no `tools/only-here` yet: it cannot be resolved there, so it has to be spelled the way it will be.
+		const folders = ["", web, path.join("tools", "only-here")];
+		for (const folder of folders) fs.mkdirSync(path.join(checkout, folder), { recursive: true });
+		const expand = spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+			fs.existsSync(input) ? input.replaceAll("APPLIC~1", "application") : input,
+		);
+		try {
+			for (const folder of folders) {
+				expect(normalizeScopeCwd(path.join(checkout, folder), "win32")).toBe(
+					normalizeScopeCwd(path.join(primary, folder), "win32"),
+				);
+			}
+		} finally {
+			expand.mockRestore();
+		}
 	});
 
 	it("keeps the cwd of a worktree folder reached through a link", () => {
