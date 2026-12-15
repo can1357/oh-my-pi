@@ -1022,7 +1022,7 @@ export interface CreateAgentSessionOptions {
 	enableIrc?: boolean;
 	/** Skip subprocess-kernel availability checks and prelude warmup */
 	skipPythonPreflight?: boolean;
-	/** Tool names explicitly requested (enables disabled-by-default tools) */
+	/** Tool names explicitly requested (enables disabled-by-default tools). For subagent sessions, when set (even empty), always-included custom/extension tools also start active only when named here (#22394). Ignored for restricted sessions, which own their list. */
 	toolNames?: string[];
 	/** Names from `toolNames` that a fork inherits as tool commands rather than explicit top-level tools. */
 	mountedToolNames?: string[];
@@ -2808,6 +2808,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
+	// A subagent's explicit tools list (`toolNames` set, even empty) limits which
+	// always-included custom/extension tools start active (#22394): an agent
+	// definition's `tools:` list must bound extension tools too, not only
+	// built-ins. Top-level sessions keep today's always-include behavior, and
+	// absent `toolNames` means every admitted tool starts active. Restricted
+	// sessions already own their list through `restrictToolNames`.
+	const hasExplicitToolNames = options.toolNames !== undefined;
+	const explicitToolNameSet = hasExplicitToolNames ? new Set(normalizeToolNames(options.toolNames ?? [])) : undefined;
+	const limitsAlwaysIncludedTools =
+		!restrictToolNames && hasExplicitToolNames && ((options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix));
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -5156,13 +5166,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Custom tools and extension-registered tools are always included
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
+		// With an explicit tools list, only named tools are included (#22394).
 		const alwaysInclude: string[] = restrictToolNames
 			? []
 			: [
 					...sdkCustomTools.map(t => t.name),
 					...registeredTools.map(t => t.definition.name),
 					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+				].filter(
+					name =>
+						!defaultInactiveToolNames.has(name) &&
+						(!limitsAlwaysIncludedTools || explicitlyRequestedToolNameSet?.has(name) === true),
+				);
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -6318,8 +6333,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
 				// Restricted callers own the active list: an admitted late tool joins the
-				// registry but activates only when named or already enabled.
-				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;
+				// registry but activates only when named or already enabled. An explicit
+				// tools list limits late registrations the same way (#22394); an extension
+				// may still enable a named tool through `pi.setActiveTools`.
+				const activates =
+					(!restrictToolNames && !limitsAlwaysIncludedTools) || explicitlyRequested || alreadyEnabled;
 				toolRegistry.set(name, liveTool);
 				builtInRegistryToolNames.delete(name);
 				session.setToolBuiltIn(name, false);
