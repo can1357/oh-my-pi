@@ -30,6 +30,7 @@
 ### Changed
 
 - `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
+- Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism))
 - Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
 - Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff

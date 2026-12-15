@@ -14,6 +14,7 @@ import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
 import {
@@ -579,6 +580,50 @@ describe("async speculative compaction", () => {
 			stopReason: "toolUse",
 		});
 	}
+
+	const kept = () => maintenance.bridgeCompactionEstimate(80_000)?.keptTokens;
+
+	it("prices the newest compaction on the selected branch as it grows and forks", () => {
+		maintenance = createMaintenance({ methodOrder: ["handoff"] });
+		const root = sessionManager.appendMessage(userMessage("retained"));
+		const uncompressed = kept();
+		const first = sessionManager.appendCompaction("first", undefined, root, THRESHOLD, { tokensAfter: 2_000 });
+		expect(kept()).toBe(2_000);
+		const next = sessionManager.appendMessage(userMessage("next"));
+		expect(kept()).toBe(2_000);
+		sessionManager.appendCompaction("second", undefined, next, THRESHOLD, { tokensAfter: 3_000 });
+		expect(kept()).toBe(3_000);
+
+		sessionManager.branch(root);
+		expect(kept()).toBe(uncompressed);
+		sessionManager.appendCompaction("sibling", undefined, root, THRESHOLD, { tokensAfter: 4_000 });
+		expect(kept()).toBe(4_000);
+		sessionManager.branch(first);
+		expect(kept()).toBe(2_000);
+	});
+
+	it("uses the live post-rescue token count and the persisted count after a reload", async () => {
+		using dir = TempDir.createSync("bridge-estimate-");
+		sessionManager = SessionManager.create(dir.path(), dir.path());
+		try {
+			maintenance = createMaintenance({ methodOrder: ["handoff"] });
+			const root = sessionManager.appendMessage(userMessage("retained"));
+			sessionManager.appendCompaction("summary", undefined, root, THRESHOLD, { tokensAfter: 4_000 });
+			await sessionManager.ensureOnDisk();
+			expect(kept()).toBe(4_000);
+			const entry = sessionManager.getLeafEntry();
+			if (entry?.type !== "compaction") throw new Error("Expected a compaction");
+			entry.tokensAfter = 2_000;
+			await sessionManager.rewriteEntries();
+			expect(kept()).toBe(2_000);
+			entry.tokensAfter = 1_000;
+			expect(kept()).toBe(1_000);
+			await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
+			expect(kept()).toBe(2_000);
+		} finally {
+			await sessionManager.close();
+		}
+	});
 
 	it("bridges a pending tool call from what preceded it and commits at the tool's turn end below the threshold", async () => {
 		const pending = appendPendingToolCall();
