@@ -3238,9 +3238,13 @@ export class SessionManager {
 			!this.#storage.existsSync(this.#sessionFile)
 		) {
 			await this.#rewriteAtomically();
-			return;
+		} else if (await this.#updateTitleSlot(entry, update)) return;
+		if (this.#released && this.#sessionFile && !this.#landedRewriteHolds(this.#sessionFile, entry)) {
+			this.#noteDiskFailure(new Error("Session title changes were not saved before the journal was sealed."));
 		}
+	}
 
+	async #updateTitleSlot(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<boolean> {
 		const epoch = this.#diskEpoch;
 		const line = this.#lineFor(entry);
 		let published = false;
@@ -3311,9 +3315,7 @@ export class SessionManager {
 			},
 			{ epoch },
 		);
-		if (this.#released && !published && this.#sessionFile && !this.#landedRewriteHolds(this.#sessionFile, entry)) {
-			this.#noteDiskFailure(new Error("Session title changes were not saved before the journal was sealed."));
-		}
+		return published;
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {

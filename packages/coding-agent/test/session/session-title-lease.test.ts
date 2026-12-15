@@ -109,9 +109,15 @@ describe("queued session titles across lease loss", () => {
 		30_000,
 	);
 
-	it("does not acknowledge a title still queued at seal", async () => {
+	it.each(["in-place", "full rewrite"])("does not acknowledge a title still queued at seal: %s", async mode => {
 		const manager = SessionManager.create(dirs.cwd);
 		await manager.ensureOnDisk();
+		if (mode === "full rewrite") {
+			const file = manager.getSessionFile()!;
+			const header = manager.getHeader();
+			await fs.writeFile(file, JSON.stringify(header) + "\n");
+			await manager.setSessionFile(file);
+		}
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("Missing session file");
 		const original = await Bun.file(file).text();
