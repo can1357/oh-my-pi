@@ -76,13 +76,6 @@
 ### Fixed
 
 - Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
-- `/clear` now isolates exit recovery, manual retry, and checkpoint rehydration on resume from pre-clear history ([#22812](https://github.com/can1357/oh-my-pi/pull/22812) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Fixed Tern slowing down as a session grows: a tool call streaming after a finished run of compact tool rows no longer resends the whole run on every update, and an update or a new block no longer goes over the whole transcript.
-- Forking or navigating into a tool-call batch now follows the active branch's recorded results without crossing context boundaries or picking later sibling answers (off the active branch it follows the newest answer) ([#22813](https://github.com/can1357/oh-my-pi/pull/22813) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Rewinding or branching a user prompt now drops its hidden prelude notices (attachment source paths, magic keywords, eager task reminders), restores original attachment source metadata on the draft, and includes the rewound prompt in a `/tree` branch summary (root rewinds included); `history://` turn cutoffs also keep attachment notices with the prompt that supplied them ([#22814](https://github.com/can1357/oh-my-pi/pull/22814) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- A message sent while the agent is running after a model switch now gets the compaction the composer shows (e.g. shake) before it goes out, instead of reaching the new model over its context window and falling back to other compaction methods
-- Automatic compaction no longer tries the provider's server-side compaction when the history is already larger than the model's context window, which always failed with "prompt is too long"
-- A request with images that is over the model's context window is no longer sent a second time with the images inlined before compaction can recover
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
