@@ -2032,6 +2032,9 @@ export class SessionManager {
 	 */
 	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
 		const from = this.#sessionFile as string;
+		if (this.#storage.hasDirectorySync?.(path.dirname(from)) === false) {
+			throw new SessionFileMissingError(from);
+		}
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
 		const id = mintSessionId();
@@ -2259,7 +2262,11 @@ export class SessionManager {
 			}
 			return true;
 		};
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard: guardedCommit };
+		const options = {
+			expectedSize: this.#expectedDiskSize,
+			requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
+			commitGuard: guardedCommit,
+		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -2710,11 +2717,11 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
+				if (this.#diskEpoch !== epoch) return false;
 				const reason = this.#continuationReason();
 				if (reason) this.#moveOffSessionFile(reason);
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
-				if (this.#diskEpoch !== epoch) return false;
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
@@ -2722,6 +2729,7 @@ export class SessionManager {
 				let ownershipRefused = false;
 				const options = {
 					expectedSize: this.#expectedDiskSize,
+					requireDirectory: this.#expectedDiskSize !== null || !!this.#header.continuationOf,
 					commitGuard: () => {
 						if (this.#released || this.#diskEpoch !== epoch) return false;
 						if (this.#continuationReason() || this.#relocationOwnershipLost()) {
@@ -4580,7 +4588,13 @@ export class SessionManager {
 					{ ignorePriorError: true },
 				).catch(() => undefined);
 			}
-			await this.#drainArtifactCopies();
+			let tail: Promise<void>;
+			do {
+				tail = this.#diskTail;
+				await tail;
+				this.#persistUnpublishedRefusedRewrite();
+				await this.#drainArtifactCopies();
+			} while (tail !== this.#diskTail || this.#unpublishedRefusedRewrite || this.#pendingArtifactCopy);
 			if (this.#diskFailure) throw this.#diskFailure;
 		} finally {
 			// Ownership is released only after queued work has drained: releasing

@@ -207,7 +207,7 @@ export class SessionLockError extends Error {
  * the checks and publishing the write.
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
-	commitGuard?: () => boolean;
+	requireDirectory?: boolean;
 }
 
 export interface SessionStorage {
@@ -1033,7 +1033,7 @@ export class FileSessionStorage implements SessionStorage {
 		// The guard runs before the mkdir so a refused publish leaves a
 		// deleted directory deleted instead of recreating it empty.
 		if (options?.commitGuard && !options.commitGuard()) return;
-		await fs.promises.mkdir(dir, { recursive: true });
+		if (!options?.requireDirectory) await fs.promises.mkdir(dir, { recursive: true });
 		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {

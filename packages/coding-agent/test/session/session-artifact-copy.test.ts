@@ -175,6 +175,51 @@ describe("continuation artifacts", () => {
 		30_000,
 	);
 
+	it("saves a rewrite refused behind the initial close task together with its spill", async () => {
+		using dir = TempDir.createSync("omp-close-late-refusal-");
+		const storage = new ContendedStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const { file, id, entryId, original } = await openJournal(manager);
+		const root = manager.getArtifactsDir();
+		if (!root) throw new Error("Missing source artifacts");
+		await Bun.write(path.join(root, spill), "late spill");
+		const entry = manager.getEntry(entryId);
+		if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing turn");
+		const gate = Promise.withResolvers<void>();
+		storage.gate = gate.promise;
+		storage.entered = Promise.withResolvers<void>();
+		const closing = manager.close();
+		entry.message.content = "edited during close";
+		const rewriting = manager.rewriteEntries();
+		await storage.entered.promise;
+		storage.contested = id;
+		gate.resolve();
+		await Promise.all([closing, rewriting]);
+		expect(await Bun.file(file).text()).toBe(original);
+		const sibling = manager.getSessionFile();
+		if (!sibling) throw new Error("Missing continuation");
+		expect(await Bun.file(sibling).text()).toContain("edited during close");
+		expect(await Bun.file(path.join(continuationRoot(manager, id), spill)).text()).toBe("late spill");
+	});
+
+	it.each(["title", "entries"] as const)("keeps a deleted directory absent during async %s recovery", async kind => {
+		using dir = TempDir.createSync("omp-deleted-async-");
+		const storage = new ContendedStorage();
+		const location = dir.join("sessions");
+		const manager = SessionManager.create(dir.path(), location, storage);
+		try {
+			const { id } = await openJournal(manager);
+			await fs.promises.rm(location, { recursive: true });
+			storage.contested = id;
+			const writing = kind === "title" ? manager.setSessionName("New title", "user") : manager.rewriteEntries();
+			await expect(writing).rejects.toThrow();
+			expect(manager.getSessionId()).toBe(id);
+			expect(fs.existsSync(location)).toBe(false);
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	});
+
 	it("drains spills at flushSync even when the exit append already published the continuation", async () => {
 		using dir = TempDir.createSync("omp-artifacts-exit-");
 		const { manager, id } = await openContested(dir);
