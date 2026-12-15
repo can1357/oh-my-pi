@@ -770,21 +770,23 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const preferredDir = root?.slice(0, -6);
+		// A live child's transcript stays in the old tree. Only its own shared
+		// launch root can move ahead of that tree, never a pinned local:// root.
+		const caller = context?.session?.getAgentSession?.();
+		const binding = caller && sessionResultDirectories.get(caller);
+		const active = binding && binding.dir === preferredDir ? binding.parent?.sessionDir : undefined;
+		const activeDir = active && active !== preferredDir ? active : undefined;
 		if (!storage) {
 			const dirs = artifactsDirsFromRegistry({ preferredDir });
-			// A live child's transcript stays in the old tree. Only its own shared
-			// launch root can move ahead of that tree, never a pinned local:// root.
-			const caller = context?.session?.getAgentSession?.();
-			const binding = caller && sessionResultDirectories.get(caller);
-			const active = binding && binding.dir === preferredDir ? binding.parent?.sessionDir : undefined;
-			if (active && active !== preferredDir) {
-				const index = dirs.indexOf(active);
+			if (activeDir) {
+				const index = dirs.indexOf(activeDir);
 				if (index >= 0) dirs.splice(index, 1);
-				dirs.unshift(active);
+				dirs.unshift(activeDir);
 			}
 			return { dirs, root };
 		}
 		const dirs = new Set<string>();
+		if (activeDir) dirs.add(activeDir);
 		if (preferredDir) dirs.add(preferredDir);
 		for (const ref of registry.list()) {
 			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {

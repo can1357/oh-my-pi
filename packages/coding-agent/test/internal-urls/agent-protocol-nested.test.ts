@@ -10,6 +10,7 @@ import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/reg
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import { attachIrcWakeTurnMonitor } from "../../src/task/executor";
 import { fakeSession, taskAgent } from "../helpers/ucodingagen9";
 
@@ -17,6 +18,8 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	resetRegisteredArtifactDirsForTests();
 });
+
+class SubclassedFileStorage extends FileSessionStorage {}
 
 function registerRoot(dir: TempDir) {
 	const sessionFile = dir.join("session.jsonl");
@@ -141,6 +144,92 @@ it.each([true, false])(
 		expect((await handler.resolve(url, context)).content).toBe(shared ? "revised report" : "original report");
 		expect((await handler.resolve(field, context)).content).toBe(shared ? "revised" : "original");
 		expect((await handler.resolve(field, { sessionFile: transcript })).content).toBe("original");
+	},
+);
+
+it.each([true, false])(
+	"agent:// follows a live sibling's parent continuation for a custom-storage caller only for a shared launch root (shared: %s)",
+	async shared => {
+		await using dir = TempDir.createSync("omp-agent-continuation-");
+		const { rootArtifactsDir, registry } = registerRoot(dir);
+		const transcript = path.join(rootArtifactsDir, "Reader.jsonl");
+		await Bun.write(`${rootArtifactsDir}.jsonl`, "");
+		const storage = new SubclassedFileStorage();
+		const foreignStorage = new SubclassedFileStorage();
+		const initial = shared ? rootArtifactsDir : dir.join("custom");
+		const parent = new ArtifactManager(path.join(initial, "local"), initial);
+		const reader = fakeSession({ extra: { setIrcWakeTurnObserver: () => {} } }).session;
+		reader.sessionManager.getArtifactManager = () => parent;
+		reader.sessionManager.getArtifactsDir = () => parent.sessionDir;
+		reader.sessionManager.getStorage = () => storage;
+		registry.register({
+			id: "Reader",
+			displayName: "reader",
+			kind: "sub",
+			parentId: "Main",
+			session: reader,
+			sessionFile: transcript,
+			sessionStorage: storage,
+		});
+		attachIrcWakeTurnMonitor(reader, { id: "Reader", agent: taskAgent, artifactsDir: rootArtifactsDir });
+		await fs.mkdir(path.join(rootArtifactsDir, "Reader"), { recursive: true });
+		await Bun.write(path.join(rootArtifactsDir, "Reader", "Reader.Nested.md"), "nested report");
+		registry.register({
+			id: "Reader.Nested",
+			displayName: "nested",
+			kind: "sub",
+			parentId: "Reader",
+			session: reader,
+			sessionFile: path.join(rootArtifactsDir, "Reader", "Reader.Nested.jsonl"),
+			sessionStorage: storage,
+		});
+		const foreignDir = dir.join("foreign");
+		await fs.mkdir(foreignDir, { recursive: true });
+		await Bun.write(path.join(foreignDir, "Foreign.md"), "foreign report");
+		registry.register({
+			id: "Foreign",
+			displayName: "foreign",
+			kind: "sub",
+			parentId: "Main",
+			session: reader,
+			sessionFile: path.join(foreignDir, "Foreign.jsonl"),
+			sessionStorage: foreignStorage,
+		});
+		const context = {
+			...sessionResolveContext({
+				cwd: dir.path(),
+				hasUI: false,
+				settings: Settings.isolated(),
+				taskDepth: 1,
+				getSessionFile: () => transcript,
+				getAgentSession: () => reader,
+				getArtifactsDir: () => parent.sessionDir,
+				getArtifactManager: () => parent,
+				getSessionSpawns: () => "*",
+			}),
+			sessionStorage: storage,
+			agentRegistry: registry,
+		};
+
+		const next = dir.join("next");
+		await Bun.write(path.join(rootArtifactsDir, "Worker.md"), "original report");
+		await Bun.write(path.join(rootArtifactsDir, "Worker.json"), '{"answer":"original"}');
+		parent.adoptContinuation(path.join(next, "local"), next, Promise.resolve());
+		await Bun.write(path.join(next, "Worker.md"), "revised report");
+		await Bun.write(path.join(next, "Worker.json"), '{"answer":"revised"}');
+
+		const handler = new AgentProtocolHandler();
+		const url = new URL("agent://Worker") as never;
+		const field = new URL("agent://Worker/answer") as never;
+		expect(await handler.locate(url, context)).toBe(path.join(shared ? next : rootArtifactsDir, "Worker.md"));
+		expect((await handler.resolve(url, context)).content).toBe(shared ? "revised report" : "original report");
+		expect((await handler.resolve(field, context)).content).toBe(shared ? "revised" : "original");
+		expect(
+			(await handler.resolve(field, { sessionFile: transcript, sessionStorage: storage, agentRegistry: registry }))
+				.content,
+		).toBe("original");
+		expect((await handler.resolve(new URL("agent://Reader.Nested") as never, context)).content).toBe("nested report");
+		await expect(handler.resolve(new URL("agent://Foreign") as never, context)).rejects.toThrow("Not found: Foreign");
 	},
 );
 
