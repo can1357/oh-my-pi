@@ -8,6 +8,7 @@
 ### Added
 
 - Added a `openai-chat-audio` speech transport that reads synthesized audio from Chat Completions responses (first provider: Xiaomi MiMo TTS) ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
 
 ### Fixed
 
