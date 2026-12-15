@@ -162,8 +162,6 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Reference Verification Output (`19.5.1` + `bun-v1.4.5`)
 
-From the verified build on Android 12 (Termux):
-
 - **`pi_natives.android-arm64.node`**
   - Raw size: `136,900,480` B (`130.56 MiB`); `.xz` size: `47,887,056` B (`45.67 MiB`, `35.0%`)
   - `file`: `ELF 64-bit LSB shared object, ARM aarch64, version 1 (SYSV), dynamically linked, stripped`
