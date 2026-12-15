@@ -1898,7 +1898,15 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			return;
 		}
 
-		if (filteredReports.length === 0 && accounts.length === 0 && orgPolicyRejectedAccounts.length === 0) {
+		// A pool where every login is parked with `omp auth disable` still has
+		// rows to show: each one carries its `omp auth enable` hint.
+		const hasManualDisables = disabled.some(summary => summary.cause === MANUAL_DISABLED_CAUSE);
+		if (
+			filteredReports.length === 0 &&
+			accounts.length === 0 &&
+			orgPolicyRejectedAccounts.length === 0 &&
+			!hasManualDisables
+		) {
 			// An explicit --provider keeps every stored account of that provider, so
 			// reaching here with one means none is stored for it. Without one,
 			// credentials may exist only for providers without a usage endpoint.

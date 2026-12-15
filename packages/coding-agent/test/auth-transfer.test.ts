@@ -1,5 +1,11 @@
 import { expect, it } from "bun:test";
-import { type AuthCredential, AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import {
+	type AuthCredential,
+	AuthStorage,
+	MANUAL_DISABLED_CAUSE,
+	type OAuthCredential,
+	SqliteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai";
 import {
 	AuthTransferError,
 	exportAuthCredentials,
@@ -151,4 +157,33 @@ it("logs out a manually disabled account with its provider, so enable cannot res
 	} finally {
 		store.close();
 	}
+});
+
+it("matches a #<row id> selector exactly, so #1 never enables row #10", async () => {
+	const enabled: number[] = [];
+	const store = {
+		listAuthCredentials: () => [],
+		listDisabledCredentials: async () => [
+			{
+				id: 10,
+				provider: "anthropic",
+				type: "oauth" as const,
+				cause: MANUAL_DISABLED_CAUSE,
+				email: "ten@example.com",
+			},
+		],
+		disableAuthCredentialManually: () => "missing" as const,
+		enableAuthCredential: (id: number) => {
+			enabled.push(id);
+			return true;
+		},
+	} as unknown as Parameters<typeof toggleAuthAccount>[0];
+
+	const retried = await toggleAuthAccount(store, "enable", "anthropic", "#1");
+	expect(retried.changed).toBe(false);
+	expect(retried.message).toContain('No anthropic account to enable matches "#1"');
+	expect(enabled).toEqual([]);
+
+	expect((await toggleAuthAccount(store, "enable", "anthropic", "#10")).changed).toBe(true);
+	expect(enabled).toEqual([10]);
 });

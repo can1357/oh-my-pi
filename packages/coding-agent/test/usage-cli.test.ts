@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
 	AuthStorage,
 	type DisabledCredentialSummary,
+	SqliteAuthCredentialStore,
 	type UsageLimit,
 	type UsageReport,
 	type UsageResetCredit,
@@ -1775,5 +1777,32 @@ describe("omp usage saved-reset expiry banner", () => {
 		const text = lines.join("\n");
 		expect(text).toContain("▲ 2 saved resets expire within 24h");
 		expect(text).not.toMatch(/dev@example\.com|ws-pro|ws-team/);
+	});
+});
+
+describe("omp usage with only manually disabled accounts", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		process.exitCode = 0;
+	});
+
+	it("shows the parked login and its enable hint instead of 'No credentials found'", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const authStorage = new AuthStorage(store);
+		const [row] = await store.upsertAuthCredential(
+			"anthropic",
+			oauth("access-parked", { email: "parked@example.test" }),
+		);
+		expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+
+		await runUsageCommand({ noExtensions: true });
+
+		const text = stripVTControlCharacters(out.stdout);
+		expect(text).toContain("parked@example.test — disabled (manual)");
+		expect(text).toContain("omp auth enable anthropic to restore");
+		expect(out.stderr).not.toContain("No credentials found");
+		expect(process.exitCode).not.toBe(1);
 	});
 });

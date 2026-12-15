@@ -17,7 +17,7 @@ describe("listManualUsageDisables", () => {
 	it("gives up on a credential store that does not answer", async () => {
 		vi.useFakeTimers();
 		let settled = false;
-		const pending = listManualUsageDisables(storage(() => new Promise(() => {}))).finally(() => {
+		const pending = listManualUsageDisables(storage(() => Promise.withResolvers<unknown[]>().promise)).finally(() => {
 			settled = true;
 		});
 		vi.advanceTimersByTime(MANUAL_USAGE_DISABLES_TIMEOUT_MS - 1);

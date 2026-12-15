@@ -48,6 +48,7 @@ function accountChoice(
 /**
  * Accounts that `selector` names: a 1-based position in `choices`, an exact
  * email, account id, org or `#<row id>` (case ignored), or else a prefix of one.
+ * A `#<row id>` selector matches exactly or not at all.
  */
 function matchAuthAccounts(choices: readonly AuthAccountChoice[], selector: string): AuthAccountChoice[] {
 	const wanted = selector.trim().toLowerCase();
@@ -58,6 +59,8 @@ function matchAuthAccounts(choices: readonly AuthAccountChoice[], selector: stri
 	}
 	const exact = choices.filter(choice => choice.identities.some(value => value.trim().toLowerCase() === wanted));
 	if (exact.length > 0) return exact;
+	// `#<row id>` names one row only: `#1` must not fall through to `#10`.
+	if (/^#\d+$/.test(wanted)) return [];
 	return choices.filter(choice => choice.identities.some(value => value.trim().toLowerCase().startsWith(wanted)));
 }
 
