@@ -1622,8 +1622,6 @@ export class AcpAgent implements Agent {
 				}
 				return;
 			}
-			await this.#waitForPromptEventHandlers(promptTurn);
-			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
