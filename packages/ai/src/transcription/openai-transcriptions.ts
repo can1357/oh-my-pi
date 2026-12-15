@@ -98,7 +98,12 @@ export async function transcribeOpenAI(
 		async key => {
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				headers: {
+					...model.headers,
+					...(await model.resolveHeaders?.(options.signal)),
+					Authorization: `Bearer ${key}`,
+					Accept: "application/json",
+				},
 				body: form,
 				signal: options.signal,
 			});
