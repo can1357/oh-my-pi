@@ -107,6 +107,7 @@ export interface BlockOptions {
 
 /** What the transcript needs from the running host. */
 export interface TranscriptHost {
+	/** True while an optimistic native start awaits confirmation or fallback to terminal rows. */
 	readonly nativePending?: Accessor<boolean>;
 	/** Whether `node` has rows in terminal scrollback. */
 	retired(node: UiNode): boolean;
@@ -448,7 +449,7 @@ export class Transcript {
 		runWithOwner(holds.owner, () =>
 			effect(() => {
 				const pending = holds.pending();
-				// A folded native card may need its full frame if the terminal falls back to rows.
+				// Wait for native confirmation or fallback to rows before settling any block with a hold.
 				if (pending.length && this.#host?.nativePending?.()) return;
 				if (!pending.some(hold => hold())) untrack(() => settleBlock(block));
 			}),

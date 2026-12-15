@@ -123,6 +123,7 @@ export interface AgentTranscriptViewerDeps {
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 	/** The terminal's clock (`hour12`) prompt times follow; the locale default when undefined. */
 	readonly hour12?: Accessor<boolean | undefined>;
+	/** Whether the viewer renders tool cards natively. */
 	readonly native?: Accessor<boolean>;
 	/** Opens the inspector of a bash card's command. */
 	readonly inspectShell?: ToolCallOptions["inspectShell"];
