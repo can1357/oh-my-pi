@@ -58,9 +58,9 @@ describe.skipIf(process.platform === "win32")("native shell children on session 
 	);
 });
 
-// Extensions read a running subagent's completion self-estimate off the snapshot; a collided job id
-// (`Beta-2`) must read its own agent's record, and a settled job carries none.
-it("snapshots a running task's completionPercent from its own agent's progress record", async () => {
+// Extensions read a running subagent's completion self-estimate and stage off the snapshot; a collided job id
+// (`Beta-2`) must read its own agent's record, and a settled job carries neither.
+it("snapshots a running task's completionPercent and stage from its own agent's progress record", async () => {
 	const manager = new AsyncJobManager({ onJobComplete: () => {} });
 	const done = Promise.withResolvers<string>();
 	const reported = Promise.withResolvers<void>();
@@ -70,8 +70,8 @@ it("snapshots a running task's completionPercent from its own agent's progress r
 		async ({ reportProgress }) => {
 			await reportProgress("running", {
 				progress: [
-					{ id: "Alpha", completionPercent: 10 },
-					{ id: "Beta", completionPercent: 60 },
+					{ id: "Alpha", completionPercent: 10, stage: "reading the spec" },
+					{ id: "Beta", completionPercent: 60, stage: "writing the report" },
 				],
 			});
 			reported.resolve();
@@ -81,9 +81,13 @@ it("snapshots a running task's completionPercent from its own agent's progress r
 	);
 	await reported.promise;
 
-	expect(asyncJobSnapshot(manager, "main").running.find(job => job.id === jobId)?.completionPercent).toBe(60);
+	const running = asyncJobSnapshot(manager, "main").running.find(job => job.id === jobId);
+	expect(running?.completionPercent).toBe(60);
+	expect(running?.stage).toBe("writing the report");
 
 	done.resolve("ok");
 	await manager.waitForAll();
-	expect(asyncJobSnapshot(manager, "main").recent.find(job => job.id === jobId)?.completionPercent).toBeUndefined();
+	const settled = asyncJobSnapshot(manager, "main").recent.find(job => job.id === jobId);
+	expect(settled?.completionPercent).toBeUndefined();
+	expect(settled?.stage).toBeUndefined();
 });

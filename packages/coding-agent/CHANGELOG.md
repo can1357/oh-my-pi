@@ -14,6 +14,10 @@
 - Agent Hub’s `/` filter now searches agent task summaries ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` now exposes advisor settings and status (`advisorEnabled`, `advisors`), dictation availability (`dictationAvailable`), extended context (`extendedContextEnabled`), and whether computer use is loaded (`computerActive`). Advisor entries include a model when the advisor has an active runtime ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95), [#23372](https://github.com/can1357/oh-my-pi/pull/23372) by [@pasquale95](https://github.com/pasquale95), [#22892](https://github.com/can1357/oh-my-pi/pull/22892) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can control plan mode with `/plan on`, `/plan off`, or `/plan <task>`, read `planModeEnabled` from `get_state`, and approve plans through a prompt that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95)).
+- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
+- The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- RPC `get_jobs` lists the background jobs `/jobs` reads, subagents' included, with each one's owner, intent, stage, completion estimate, elapsed time and caption, and `get_state` reports how many are running (`asyncJobCount`)
+- `ctx.getAsyncJobSnapshot()` rows carry a running task's `stage`, the subagent's current step, next to its `completionPercent`
 
 ### Changed
 

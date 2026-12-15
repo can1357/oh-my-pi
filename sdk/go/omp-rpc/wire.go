@@ -2225,6 +2225,28 @@ func (v *SubagentStatus) UnmarshalJSON(data []byte) error {
 	return unknownValue("SubagentStatus", s)
 }
 
+type AsyncJobStatus string
+
+const (
+	AsyncJobStatusRunning   AsyncJobStatus = "running"
+	AsyncJobStatusCompleted AsyncJobStatus = "completed"
+	AsyncJobStatusFailed    AsyncJobStatus = "failed"
+	AsyncJobStatusCancelled AsyncJobStatus = "cancelled"
+)
+
+func (v *AsyncJobStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AsyncJobStatus")
+	if err != nil {
+		return err
+	}
+	switch value := AsyncJobStatus(s); value {
+	case AsyncJobStatusRunning, AsyncJobStatusCompleted, AsyncJobStatusFailed, AsyncJobStatusCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("AsyncJobStatus", s)
+}
+
 type TodoItem struct {
 	Content string     `json:"content"`
 	Status  TodoStatus `json:"status"`
@@ -2707,6 +2729,8 @@ type SessionState struct {
 	QueuedMessageCount int64         `json:"queuedMessageCount"`
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
+	// Running background jobs: the `running` rows of `get_jobs`.
+	AsyncJobCount int64 `json:"asyncJobCount"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
 	IsSettled      bool                `json:"isSettled"`
 	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
@@ -2757,6 +2781,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("messageCount", &out.MessageCount, `0`)
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
+	d.defaulted("asyncJobCount", &out.AsyncJobCount, `0`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
 	d.defaulted("todoPhases", &out.TodoPhases, `[]`)
@@ -3663,6 +3688,63 @@ func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("reset", &out.Reset)
 	d.required("entries", &out.Entries)
 	d.required("messages", &out.Messages)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A background job as `/jobs` lists it.
+type AsyncJob struct {
+	ID string `json:"id"`
+	// Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job.
+	Type   string         `json:"type"`
+	Status AsyncJobStatus `json:"status"`
+	Label  string         `json:"label"`
+	// Epoch ms the job started.
+	StartTime float64 `json:"startTime"`
+	// How long the job has run: until `endTime` once settled, else until this snapshot.
+	ElapsedMs float64 `json:"elapsedMs"`
+	// What the model said the call is for; `/jobs` leads its rows with it.
+	Intent *string `json:"intent,omitempty"`
+	// Full command line of a job that runs a process; `label` is cut to 120 characters.
+	Command *string `json:"command,omitempty"`
+	// One line on what a long command does and when it ends, while job widgets are on.
+	Caption *string `json:"caption,omitempty"`
+	// Registry id of the agent that owns the job; a subagent's jobs name the subagent.
+	OwnerID *string `json:"ownerId,omitempty"`
+	// Subagent a task job runs.
+	AgentID *string `json:"agentId,omitempty"`
+	// A running task's current step in its own words, one line.
+	Stage *string `json:"stage,omitempty"`
+	// A running task's latest completion self-estimate, 0-100.
+	CompletionPercent *float64 `json:"completionPercent,omitempty"`
+	// Epoch ms the job settled; absent while it runs.
+	EndTime *float64 `json:"endTime,omitempty"`
+}
+
+func (v *AsyncJob) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJob", v.decodeFrom)
+}
+
+func (v *AsyncJob) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJob
+	d := fieldDecoder{raw: raw, owner: "AsyncJob"}
+	d.required("id", &out.ID)
+	d.required("type", &out.Type)
+	d.required("status", &out.Status)
+	d.required("label", &out.Label)
+	d.required("startTime", &out.StartTime)
+	d.required("elapsedMs", &out.ElapsedMs)
+	d.optional("intent", &out.Intent)
+	d.optional("command", &out.Command)
+	d.optional("caption", &out.Caption)
+	d.optional("ownerId", &out.OwnerID)
+	d.optional("agentId", &out.AgentID)
+	d.optional("stage", &out.Stage)
+	d.optional("completionPercent", &out.CompletionPercent)
+	d.optional("endTime", &out.EndTime)
 	if d.err != nil {
 		return d.err
 	}
@@ -8016,6 +8098,25 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
+type GetJobsResult struct {
+	Jobs []AsyncJob `json:"jobs"`
+}
+
+func (v *GetJobsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetJobsResult", v.decodeFrom)
+}
+
+func (v *GetJobsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetJobsResult
+	d := fieldDecoder{raw: raw, owner: "GetJobsResult"}
+	d.required("jobs", &out.Jobs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type LiveStartResult struct {
 	Voice *string `json:"voice,omitempty"`
 }
@@ -8736,6 +8837,13 @@ type SteerSubagentCommand struct {
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.
 func (c Commands) SteerSubagent(ctx context.Context, p SteerSubagentCommand) error {
 	return c.call(ctx, "steer_subagent", p, 0, nil)
+}
+
+// GetJobs sends "get_jobs": List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.
+func (c Commands) GetJobs(ctx context.Context) ([]AsyncJob, error) {
+	var out GetJobsResult
+	err := c.call(ctx, "get_jobs", nil, 0, &out)
+	return out.Jobs, err
 }
 
 // LiveStartCommand holds the parameters of "live_start".

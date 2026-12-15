@@ -168,6 +168,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_subagent_messages", subagentId?: string, sessionFile?: string, fromByte?: number }`
 - `{ id?, type: "cancel_subagent", subagentId: string }`
 - `{ id?, type: "steer_subagent", subagentId: string, message: string }`
+- `{ id?, type: "get_jobs" }`
 
 ### Model
 
@@ -577,6 +578,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"messageCount": 0,
 	"queuedMessageCount": 0,
 	"hasPendingAsyncWork": false,
+	"asyncJobCount": 0,
 	"isSettled": true,
 	"queuedMessages": { "steering": [], "followUp": [] },
 	"todoPhases": [
@@ -1221,6 +1223,56 @@ Failure responses:
 - the subagent drops or rejects the message before accepting it (for example
   an abort or a usage-limit preflight denial lands first) →
   `error: "Subagent refused the message: <reason>"`
+
+### Background jobs
+
+`get_jobs` returns `{ jobs }`: the rows the TUI's `/jobs` reads, as one flat
+list. It holds the session's own jobs and its subagents', the running ones
+first, then the 10 newest settled ones, which stay listed for a short while
+after they end. `/jobs` draws these rows as a tree; a host rebuilds it from
+`ownerId` and `agentId` (below). A session without a job registry lists none.
+
+```json
+{ "id": "req_1", "type": "get_jobs" }
+{ "id": "req_1", "type": "response", "command": "get_jobs", "success": true, "data": { "jobs": [
+	{ "id": "build", "type": "bash", "status": "running", "label": "bun run build", "command": "bun run build", "intent": "Build the package", "ownerId": "Main", "startTime": 1797328490243, "elapsedMs": 41200 },
+	{ "id": "Parser", "type": "task", "status": "running", "label": "Parser", "ownerId": "Main", "agentId": "Parser", "stage": "writing the parser", "completionPercent": 42, "startTime": 1797328440100, "elapsedMs": 91343 }
+] } }
+```
+
+Each job has:
+
+- `id`, `type`, `status` (`running`, `completed`, `failed` or `cancelled`) and
+  `label`. `type` is a string: `bash`, `task`, `eval` or `extension` today.
+  Kinds keep being added, so map one you do not know to a generic job.
+- `intent` (what the model said the call is for), `command` (the whole command
+  line of a job that runs a process; `label` is cut to 120 characters) and
+  `caption` (one line on what a long command does and when it ends), when there
+  are any. A caption is written only while job widgets are authored: under
+  `--mode rpc-ui`, or under `--mode rpc` when `async.widgets` is set explicitly.
+- `ownerId`, the agent that owns the job (a subagent's jobs name the subagent),
+  and `agentId`, the subagent a `task` job runs
+- `stage` and `completionPercent` of a running `task` job: the subagent's
+  current step in its own words and its latest completion self-estimate
+  (0–100), once it has made one
+- `startTime`, `endTime` (once settled) and `elapsedMs`, how long the job has
+  run: up to `endTime` once it settled, otherwise up to the moment of the answer
+
+A subagent's jobs nest under the `task` job whose `agentId` is their `ownerId`.
+Two cases do not follow that rule, and the list carries no agent lineage to
+rebuild them from. An agent declared `blocking: true` runs inline and registers
+no `task` job, so its jobs have an `ownerId` that no row names. An agent an
+extension runs elsewhere (`ctx.startAgent`, see
+[extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent))
+registers one `task` job per turn, all with the same `agentId`; `/jobs` nests
+its jobs under the running one, else the newest.
+
+`get_state` carries `asyncJobCount`, the number of running jobs in that list,
+so a host that attaches late can show how much runs in the background without
+listing it. The list is a snapshot: no frame announces a change to it, so read
+it again when the background work may have moved (after `agent_end`, on a
+`subagent_lifecycle` frame, which is off until `set_subagent_subscription`
+selects `progress` or `events`, or on a timer).
 
 ### Side questions (`/btw`)
 

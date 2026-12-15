@@ -199,6 +199,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { subagentId: "string", message: "string" },
 	},
 	{
+		name: "get_jobs",
+		doc: "List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.",
+		result: { jobs: "AsyncJob[]" },
+		unwrap: "jobs",
+	},
+	{
 		name: "live_start",
 		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 		params: { "voice?": "string", "instructions?": "string" },

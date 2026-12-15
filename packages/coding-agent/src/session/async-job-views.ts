@@ -13,10 +13,12 @@ import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJ
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
-	const completionPercent =
+	const progress =
 		job.type === "task" && job.status === "running"
-			? agentProgress(job.latestDetails, job.agentId ?? job.id)?.completionPercent
+			? agentProgress(job.latestDetails, job.agentId ?? job.id)
 			: undefined;
+	const completionPercent = progress?.completionPercent;
+	const stage = typeof progress?.stage === "string" ? progress.stage.trim() : "";
 	return {
 		id: job.id,
 		type: job.type,
@@ -30,6 +32,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		agentId: job.agentId,
 		ownerId: job.ownerId,
 		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),
+		...(stage ? { stage } : {}),
 	};
 }
 

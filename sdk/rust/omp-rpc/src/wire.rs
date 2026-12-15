@@ -3049,6 +3049,30 @@ impl SubagentStatus {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsyncJobStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "failed")]
+	Failed,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+}
+
+impl AsyncJobStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoItem {
 	pub content: String,
@@ -3334,6 +3358,9 @@ pub struct SessionState {
 	/// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	#[serde(rename = "hasPendingAsyncWork", default = "default_session_state_has_pending_async_work")]
 	pub has_pending_async_work: bool,
+	/// Running background jobs: the `running` rows of `get_jobs`.
+	#[serde(rename = "asyncJobCount", default = "default_session_state_async_job_count")]
+	pub async_job_count: i64,
 	/// Idle with nothing queued or pending; same predicate as `session_settled`.
 	#[serde(rename = "isSettled", default = "default_session_state_is_settled")]
 	pub is_settled: bool,
@@ -3778,6 +3805,46 @@ pub struct SubagentMessages {
 	pub reset: bool,
 	pub entries: Vec<Map<String, Value>>,
 	pub messages: Vec<AgentMessage>,
+}
+
+/// A background job as `/jobs` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJob {
+	pub id: String,
+	/// Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job.
+	pub r#type: String,
+	pub status: AsyncJobStatus,
+	pub label: String,
+	/// Epoch ms the job started.
+	#[serde(rename = "startTime")]
+	pub start_time: f64,
+	/// How long the job has run: until `endTime` once settled, else until this snapshot.
+	#[serde(rename = "elapsedMs")]
+	pub elapsed_ms: f64,
+	/// What the model said the call is for; `/jobs` leads its rows with it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intent: Option<String>,
+	/// Full command line of a job that runs a process; `label` is cut to 120 characters.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub command: Option<String>,
+	/// One line on what a long command does and when it ends, while job widgets are on.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub caption: Option<String>,
+	/// Registry id of the agent that owns the job; a subagent's jobs name the subagent.
+	#[serde(rename = "ownerId", default, skip_serializing_if = "Option::is_none")]
+	pub owner_id: Option<String>,
+	/// Subagent a task job runs.
+	#[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
+	pub agent_id: Option<String>,
+	/// A running task's current step in its own words, one line.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stage: Option<String>,
+	/// A running task's latest completion self-estimate, 0-100.
+	#[serde(rename = "completionPercent", default, skip_serializing_if = "Option::is_none")]
+	pub completion_percent: Option<f64>,
+	/// Epoch ms the job settled; absent while it runs.
+	#[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
+	pub end_time: Option<f64>,
 }
 
 /// Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.
@@ -5853,6 +5920,11 @@ pub struct SteerSubagentParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetJobsResult {
+	pub jobs: Vec<AsyncJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStartParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
@@ -6642,6 +6714,10 @@ fn default_session_state_has_pending_async_work() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
+fn default_session_state_async_job_count() -> i64 {
+	serde_json::from_str("0").expect("valid wire default")
+}
+
 fn default_session_state_is_settled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
@@ -7209,6 +7285,20 @@ impl Command for SteerSubagentCommand {
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let _ = data;
 		Ok(())
+	}
+}
+
+/// List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetJobsCommand {}
+
+impl Command for GetJobsCommand {
+	const NAME: &'static str = "get_jobs";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<AsyncJob>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetJobsResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.jobs)
 	}
 }
 

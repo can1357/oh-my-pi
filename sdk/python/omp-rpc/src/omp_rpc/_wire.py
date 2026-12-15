@@ -129,6 +129,11 @@ _SUBAGENT_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "running"
 _decode_subagent_status = cast("Decoder[SubagentStatus]", literal(_SUBAGENT_STATUS_VALUES))
 
 
+AsyncJobStatus: TypeAlias = Literal["running", "completed", "failed", "cancelled"]
+_ASYNC_JOB_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "completed", "failed", "cancelled"})
+_decode_async_job_status = cast("Decoder[AsyncJobStatus]", literal(_ASYNC_JOB_STATUS_VALUES))
+
+
 SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
@@ -734,6 +739,8 @@ class SessionState:
     queued_message_count: int = 0
     has_pending_async_work: bool = False
     """Background jobs, their deliveries, child agents or queued peer messages can still wake the session."""
+    async_job_count: int = 0
+    """Running background jobs: the `running` rows of `get_jobs`."""
     is_settled: bool = False
     """Idle with nothing queued or pending; same predicate as `session_settled`."""
     queued_messages: QueuedMessagesState = field(default_factory=lambda: parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, "queuedMessages"))
@@ -1073,6 +1080,36 @@ class SubagentMessages:
     """`fromByte` exceeded the file size and reading restarted at zero."""
     entries: tuple[JsonObject, ...]
     messages: tuple[AgentMessage, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AsyncJob:
+    """A background job as `/jobs` lists it."""
+    id: str
+    type: str
+    """Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job."""
+    status: AsyncJobStatus
+    label: str
+    start_time: float
+    """Epoch ms the job started."""
+    elapsed_ms: float
+    """How long the job has run: until `endTime` once settled, else until this snapshot."""
+    intent: str | None = None
+    """What the model said the call is for; `/jobs` leads its rows with it."""
+    command: str | None = None
+    """Full command line of a job that runs a process; `label` is cut to 120 characters."""
+    caption: str | None = None
+    """One line on what a long command does and when it ends, while job widgets are on."""
+    owner_id: str | None = None
+    """Registry id of the agent that owns the job; a subagent's jobs name the subagent."""
+    agent_id: str | None = None
+    """Subagent a task job runs."""
+    stage: str | None = None
+    """A running task's current step in its own words, one line."""
+    completion_percent: float | None = None
+    """A running task's latest completion self-estimate, 0-100."""
+    end_time: float | None = None
+    """Epoch ms the job settled; absent while it runs."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2319,6 +2356,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
         has_pending_async_work=defaulted(payload, "hasPendingAsyncWork", decode_bool, path, False),
+        async_job_count=defaulted(payload, "asyncJobCount", decode_int, path, 0),
         is_settled=defaulted(payload, "isSettled", decode_bool, path, False),
         queued_messages=defaulted(payload, "queuedMessages", parse_queued_messages_state, path, parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, path)),
         todo_phases=defaulted(payload, "todoPhases", array(parse_todo_phase), path, ()),
@@ -2671,6 +2709,26 @@ def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> Su
         reset=required(payload, "reset", decode_bool, path),
         entries=required(payload, "entries", array(decode_json_object), path),
         messages=required(payload, "messages", array(parse_agent_message), path),
+    )
+
+
+def parse_async_job(value: object, path: str = "AsyncJob") -> AsyncJob:
+    payload = expect_object(value, path)
+    return AsyncJob(
+        id=required(payload, "id", decode_str, path),
+        type=required(payload, "type", decode_str, path),
+        status=required(payload, "status", _decode_async_job_status, path),
+        label=required(payload, "label", decode_str, path),
+        start_time=required(payload, "startTime", decode_float, path),
+        elapsed_ms=required(payload, "elapsedMs", decode_float, path),
+        intent=optional(payload, "intent", decode_str, path),
+        command=optional(payload, "command", decode_str, path),
+        caption=optional(payload, "caption", decode_str, path),
+        owner_id=optional(payload, "ownerId", decode_str, path),
+        agent_id=optional(payload, "agentId", decode_str, path),
+        stage=optional(payload, "stage", decode_str, path),
+        completion_percent=optional(payload, "completionPercent", decode_float, path),
+        end_time=optional(payload, "endTime", decode_float, path),
     )
 
 
@@ -3923,6 +3981,11 @@ class WireClient:
         params["message"] = message
         self._command("steer_subagent", params)
 
+    def get_jobs(self) -> tuple[AsyncJob, ...]:
+        """List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("get_jobs", params), "get_jobs"), "jobs", array(parse_async_job), "get_jobs")
+
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
         """Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used."""
         params: dict[str, object] = {}
@@ -4502,6 +4565,8 @@ __all__ = [
     "AssistantToolCallDeltaEvent",
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
+    "AsyncJob",
+    "AsyncJobStatus",
     "Attribution",
     "AudioContent",
     "AutoCompactionAction",
@@ -4720,6 +4785,7 @@ __all__ = [
     "parse_assistant_tool_call_delta_event",
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
+    "parse_async_job",
     "parse_audio_content",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
