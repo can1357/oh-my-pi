@@ -97,6 +97,7 @@ const OPTION_TIERS = {
 	waitForTerminalDrain: "server",
 	onPayload: "server",
 	onResponse: "server",
+	onRateLimitRetrySkipped: "server",
 	onSseEvent: "server",
 	onProviderRetry: "server",
 	stallSignal: "server",

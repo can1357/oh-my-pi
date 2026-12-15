@@ -19510,8 +19510,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.omitsDemotedReasoning(model);
 	}
 
-	/** Whether a rate limit on `model` has another route now (see {@link TurnRecovery.hasRateLimitFallback}). */
-	hasRateLimitFallback(model: Model): boolean {
-		return this.#recovery.hasRateLimitFallback(model);
+	/** Whether the next request on `model` takes a rate limit after one request (see {@link TurnRecovery.takeRateLimitAfterOneRequest}). */
+	takeRateLimitAfterOneRequest(model: Model): boolean {
+		return this.#recovery.takeRateLimitAfterOneRequest(model);
+	}
+
+	/** The provider skipped a 429 resend of a request on `model` (see {@link TurnRecovery.noteRateLimitRetrySkipped}). */
+	noteRateLimitRetrySkipped(model: Model, delayMs: number): void {
+		this.#recovery.noteRateLimitRetrySkipped(model, delayMs);
 	}
 }

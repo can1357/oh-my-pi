@@ -11,7 +11,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, StreamOptions } from "@oh-my-pi/pi-ai";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { invalidateCommandConfig } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -46,6 +48,12 @@ const RATE_LIMIT_BODY = JSON.stringify({
 	},
 });
 
+/** A usage limit: a quota that resets later, not a per-minute cap. */
+const USAGE_LIMIT_BODY = JSON.stringify({
+	type: "error",
+	error: { type: "rate_limit_error", message: "You have reached your usage limit." },
+});
+
 function servedReply(model: string): Response {
 	const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 	const events = [
@@ -62,6 +70,37 @@ function servedReply(model: string): Response {
 	});
 }
 
+/** A served reply whose first block is thinking that `model` signed. */
+function servedSignedThinkingReply(model: string): Response {
+	const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+	const events = [
+		{ type: "message_start", message: { id: `msg_${model}_thinking`, usage: { ...usage, output_tokens: 0 } } },
+		{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Plan the answer." } },
+		{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: `sig-${model}` } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `served by ${model}` } },
+		{ type: "content_block_stop", index: 1 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", "request-id": `req_${model}_thinking` },
+	});
+}
+
+/** Gemini Interactions answers a rate limit inside its 200 stream, after the interaction starts. */
+function geminiInStreamRateLimit(model: string): Response {
+	const frame = (type: string, data: Record<string, unknown>) =>
+		`event: ${type}\ndata: ${JSON.stringify({ ...data, event_type: type })}\n\n`;
+	const body =
+		frame("interaction.created", { interaction: { id: "", status: "in_progress", object: "interaction", model } }) +
+		frame("error", { error: { code: 429, message: "Too many requests, please slow down." } });
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
 /**
  * The fallbacks B and C: `usable` serve; `small-window` cannot hold the
  * conversation; `keyless` resolve no key (their provider's key command fails).
@@ -74,17 +113,23 @@ interface FixtureOptions {
 	/** A refuses for this long after its first request, then serves; unset: A refuses until told. */
 	refuseAForMs?: number;
 	/** The API of the fixture's own provider (A, and B and C unless keyless). */
-	primaryApi?: "anthropic-messages" | "openai-responses";
+	primaryApi?: "anthropic-messages" | "openai-responses" | "google-interactions";
 	/** Answers A's `n`th request instead of the refusal, when it returns a response. */
 	replyToA?: (request: number) => Response | undefined;
 	/** The `!command` key of {@link KEY_COMMAND_PROVIDER}; unset: that provider is not registered. */
 	keyCommand?: string;
+	/** Refuse with a usage limit and no retry hint instead of the per-minute rate limit. */
+	usageLimit?: boolean;
+	/** Leave out the rate limit's `retry-after: 2`. */
+	noRetryHint?: boolean;
 }
 
 interface Fixture {
 	session: AgentSession;
 	/** HTTP requests the server received, per model id. */
 	requests: Record<string, number>;
+	/** Clock time (`Date.now()`, fake-clock waits included) of each HTTP request, per model id. */
+	sentAt: Record<string, number[]>;
 	/** Model ids the server answers with a 429; the others serve. */
 	refusing: Set<string>;
 	/** Requests the session started, per model id (each one a choice of that model). */
@@ -112,8 +157,11 @@ async function createFixture({
 	primaryApi = "anthropic-messages",
 	replyToA,
 	keyCommand,
+	usageLimit = false,
+	noRetryHint = false,
 }: FixtureOptions): Promise<Fixture> {
 	const requests: Record<string, number> = {};
+	const sentAt: Record<string, number[]> = {};
 	const refusing = new Set([A, B]);
 	let refuseAUntil: number | undefined;
 	const server = Bun.serve({
@@ -122,6 +170,7 @@ async function createFixture({
 		async fetch(request) {
 			const body = (await request.json()) as { model: string };
 			requests[body.model] = (requests[body.model] ?? 0) + 1;
+			(sentAt[body.model] ??= []).push(Date.now());
 			if (body.model === A) {
 				const reply = replyToA?.(requests[A]);
 				if (reply) return reply;
@@ -131,9 +180,15 @@ async function createFixture({
 				if (Date.now() >= refuseAUntil) refusing.delete(A);
 			}
 			if (!refusing.has(body.model)) return servedReply(body.model);
+			if (primaryApi === "google-interactions" && new URL(request.url).pathname.includes("/interactions")) {
+				return geminiInStreamRateLimit(body.model);
+			}
+			if (usageLimit) {
+				return new Response(USAGE_LIMIT_BODY, { status: 429, headers: { "content-type": "application/json" } });
+			}
 			return new Response(RATE_LIMIT_BODY, {
 				status: 429,
-				headers: { "content-type": "application/json", "retry-after": "2" },
+				headers: { "content-type": "application/json", ...(noRetryHint ? {} : { "retry-after": "2" }) },
 			});
 		},
 	});
@@ -220,7 +275,7 @@ async function createFixture({
 			);
 		return stream;
 	};
-	return { session, requests, refusing, chosen, spentMs, served };
+	return { session, requests, sentAt, refusing, chosen, spentMs, served };
 }
 
 /** One prompt, then 3 s of fake time: longer than the 2 s cooldown that a refusal sets. */
@@ -334,12 +389,105 @@ describe("a rate limit in a session that holds a fallback", () => {
 			expect(fixture.served[C]).toBe(1);
 		},
 	);
+
+	// Gemini Interactions honors `retryRateLimits` only for a 429 inside its 200
+	// stream, and reports the resend it skips there, so the session still asks:
+	// A's in-stream 429 costs one request and C serves.
+	it("costs one request for a Gemini Interactions 429 inside the stream", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({
+			primaryApi: "google-interactions",
+			settings: { "retry.fallbackChains": { [`${PROVIDER}/${A}`]: [`${ANTHROPIC_PROVIDER}/${C}`] } },
+		});
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(fixture.requests[A]).toBe(1);
+		expect(fixture.served[C]).toBe(1);
+	});
+
+	// A provider whose requests go through a stream hook (an extension's own
+	// client) may not honor `retryRateLimits`, and could not report a skipped
+	// resend, so the session does not ask it to drop its resends: the walk still
+	// reaches C once A's provider retries are spent.
+	it("keeps the provider's retries on a provider whose stream hook may not honor them", async () => {
+		mockSchedulerWaitWithClock();
+		const asked: Array<StreamOptions["retryRateLimits"]> = [];
+		setProviderHooks(PROVIDER, {
+			stream: (model, context, options) => {
+				asked.push(options.retryRateLimits);
+				return streamAnthropic(model as Model<"anthropic-messages">, context, options);
+			},
+		});
+		cleanups.push(() => setProviderHooks(PROVIDER, undefined));
+		const fixture = await createFixture({
+			settings: { "retry.fallbackChains": { [`${PROVIDER}/${A}`]: [`${ANTHROPIC_PROVIDER}/${C}`] } },
+		});
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(asked[0]).toBeUndefined();
+		expect(fixture.requests[A]).toBeGreaterThan(1);
+		expect(fixture.served[C]).toBe(1);
+	});
+
+	// A signed the thinking of the last reply, and C is a sibling Anthropic model:
+	// the walk defers C while turn recovery still retries A. Each of those retries
+	// is one request; once `retry.maxRetries` is spent, C serves the turn.
+	it("costs one request per retry of a model whose signed thinking defers the chain", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({
+			settings: { "retry.fallbackChains": { [`${PROVIDER}/${A}`]: [`${PROVIDER}/${C}`] } },
+			replyToA: request => (request === 1 ? servedSignedThinkingReply(A) : undefined),
+		});
+
+		await promptThenIdle(fixture.session, "first task");
+		expect(fixture.served[A]).toBe(1);
+		await promptThenIdle(fixture.session, "second task");
+
+		expect(fixture.served[C]).toBe(1);
+		// The first reply, then one request per attempt: the first and three retries.
+		expect(fixture.requests[A]).toBe(5);
+	});
+
+	// The first saga sends A's 429 once more with the provider's retries, because
+	// C has no key yet. Those retries end with that saga: once C has a key, the
+	// next saga's refusal on A costs one request again.
+	it("takes a rate limit after one request again in a later saga", async () => {
+		mockSchedulerWaitWithClock();
+		const keyDir = TempDir.createSync("@pi-rate-limit-key-");
+		cleanups.push(() => keyDir.removeSync());
+		const keyFile = keyDir.join("key");
+		const keyCommand = `!cat ${keyFile}`;
+		let firstSaga = true;
+		const fixture = await createFixture({
+			settings: {
+				"retry.maxRetries": 0,
+				"retry.fallbackChains": { [`${PROVIDER}/${A}`]: [`${KEY_COMMAND_PROVIDER}/${C}`] },
+			},
+			fallbacks: "keyless",
+			keyCommand,
+			replyToA: request => (firstSaga && request === 3 ? servedReply(A) : undefined),
+		});
+
+		await promptThenIdle(fixture.session, "first saga, C has no key");
+		expect(fixture.served[A]).toBe(1);
+
+		await Bun.write(keyFile, "fixture-key");
+		invalidateCommandConfig(keyCommand);
+		firstSaga = false;
+		const before = fixture.requests[A] ?? 0;
+		await promptThenIdle(fixture.session, "later saga");
+
+		expect((fixture.requests[A] ?? 0) - before).toBe(1);
+		expect(fixture.served[C]).toBe(1);
+	});
 });
 
 describe("a rate limit in a session that cannot go elsewhere", () => {
 	// A refuses for 20 s of fake time, a per-minute cap that clears: the provider's
 	// retries outlast it, and three single-request retries of turn recovery would not.
-	it.each<{ name: string; settings: Record<string, unknown>; fallbacks?: Fallbacks }>([
+	it.each<{ name: string; settings: Record<string, unknown>; fallbacks?: Fallbacks; noRetryHint?: boolean }>([
 		{ name: "no fallback chain", settings: {} },
 		{
 			name: "a chain whose models cannot hold the conversation",
@@ -356,9 +504,23 @@ describe("a rate limit in a session that cannot go elsewhere", () => {
 			settings: { "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
 			fallbacks: "keyless",
 		},
-	])("keeps the provider's retries with $name", async ({ settings, fallbacks }) => {
+		// The first request learns that the chain's key resolves to nothing, and
+		// the turn has no retry of its own to go back to: the 429 is sent once more
+		// with the provider's retries.
+		{
+			name: "a chain whose models resolve no key, and no session retries",
+			settings: { "retry.maxRetries": 0, "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
+			fallbacks: "keyless",
+		},
+		{
+			name: "a chain whose models resolve no key, and a session backoff past retry.maxDelayMs",
+			settings: { "retry.maxDelayMs": 100, "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
+			fallbacks: "keyless",
+			noRetryHint: true,
+		},
+	])("keeps the provider's retries with $name", async ({ settings, fallbacks, noRetryHint }) => {
 		mockSchedulerWaitWithClock();
-		const fixture = await createFixture({ settings, fallbacks, refuseAForMs: 20_000 });
+		const fixture = await createFixture({ settings, fallbacks, refuseAForMs: 20_000, noRetryHint });
 
 		await promptThenIdle(fixture.session, "only task");
 
@@ -368,6 +530,69 @@ describe("a rate limit in a session that cannot go elsewhere", () => {
 		expect(last?.stopReason).toBe("stop");
 		expect(last?.model).toBe(A);
 		expect(fixture.served[A]).toBe(1);
+		expect(fixture.requests[B] ?? 0).toBe(0);
+		expect(fixture.requests[C] ?? 0).toBe(0);
+	});
+
+	// The provider would have waited out the 429's 2 s hint before its resend,
+	// so the session's own resend of it waits that long too.
+	it("waits out a 429's retry hint before sending it again", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({
+			settings: { "retry.maxRetries": 0, "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
+			fallbacks: "keyless",
+			refuseAForMs: 20_000,
+		});
+
+		await promptThenIdle(fixture.session, "only task");
+
+		const [first, second] = fixture.sentAt[A] ?? [];
+		expect(second).toBeDefined();
+		expect((second ?? 0) - (first ?? 0)).toBeGreaterThanOrEqual(2_000);
+		expect(fixture.served[A]).toBe(1);
+	});
+
+	// The provider would not resend these either, so the session sends each once,
+	// as on `main`, even though the walk cannot take it and no session retry
+	// follows.
+	it.each<{ name: string; settings: Record<string, unknown>; usageLimit?: boolean }>([
+		{
+			name: "a 429 whose retry hint is past retry.maxDelayMs",
+			settings: { "retry.maxDelayMs": 1_000, "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
+		},
+		{
+			name: "a usage-limit 429, which Anthropic Messages does not resend",
+			settings: { "retry.maxRetries": 0, "retry.fallbackChains": chainTo(KEYLESS_PROVIDER) },
+			usageLimit: true,
+		},
+	])("sends $name once", async ({ settings, usageLimit }) => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({ settings, fallbacks: "keyless", usageLimit });
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(fixture.requests[A]).toBe(1);
+		expect(fixture.requests[B] ?? 0).toBe(0);
+	});
+
+	// Only the response tells a usage limit from another rate limit, and
+	// `except-usage-limit` keeps a usage limit off the chain. OpenAI Responses
+	// sends a usage-limit 429 six times (Anthropic Messages sends it once), and
+	// the session must not take those resends away for a chain it will not walk.
+	it.each<{ name: string; settings: Record<string, unknown> }>([
+		{ name: "no fallback chain", settings: {} },
+		{
+			name: "a chain that retry.fallbackOn keeps from usage limits",
+			settings: { "retry.fallbackOn": "except-usage-limit", "retry.fallbackChains": chainTo(PROVIDER) },
+		},
+	])("keeps the provider's retries of a usage limit with $name", async ({ settings }) => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({ settings, usageLimit: true, primaryApi: "openai-responses" });
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(fixture.chosen[A]).toBe(1);
+		expect(fixture.requests[A]).toBe(6);
 		expect(fixture.requests[B] ?? 0).toBe(0);
 		expect(fixture.requests[C] ?? 0).toBe(0);
 	});

@@ -59,6 +59,7 @@ it.each([
 		{ shouldRetryResponse: (_response: Response, body: string) => !body.includes("deterministic") },
 	],
 	["retry cap", 429, { "Retry-After": "3600" }, { maxDelayMs: 10 }],
+	["last-gate veto", 429, {}, { beforeRetry: () => false }],
 ] as const)("returns the original response without a retry after %s", async (_label, status, headers, options) => {
 	let attempts = 0;
 	const response = await runFetch(async () => {
@@ -69,6 +70,30 @@ it.each([
 	expect(await response.text()).toBe("deterministic failure");
 	expect(attempts).toBe(1);
 });
+
+// `beforeRetry` sees only a response every other check would retry.
+it.each([
+	["a retry hint past the cap", 429, { "Retry-After": "3600" }, { maxDelayMs: 10 }, 0],
+	["a vetoed status", 500, {}, { shouldRetryResponse: () => false }, 0],
+	["the last attempt", 429, {}, { maxAttempts: 1 }, 0],
+	["a retryable response", 429, {}, {}, 1],
+] as const)(
+	"asks beforeRetry only about a response it would retry: %s",
+	async (_label, status, headers, options, asked) => {
+		let calls = 0;
+		await runFetch(
+			async () => new Response("refused", { status, headers: new Headers(headers as Record<string, string>) }),
+			{
+				...options,
+				beforeRetry: () => {
+					calls++;
+					return false;
+				},
+			},
+		);
+		expect(calls).toBe(asked);
+	},
+);
 
 it.each([
 	["response", async () => new Response("retry", { status: 503 })],

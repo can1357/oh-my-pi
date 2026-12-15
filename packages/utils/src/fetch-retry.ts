@@ -389,6 +389,13 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 */
 	shouldRetryResponse?: (response: Response, bodyText: string, attempt: number) => boolean | Promise<boolean>;
 	/**
+	 * Last gate for a response every other check would retry (status, attempt
+	 * budget, `shouldRetryResponse`, a retry hint within `maxDelayMs`, a live
+	 * signal), with the delay the retry would wait. Returning `false` returns
+	 * the response to the caller instead of retrying it.
+	 */
+	beforeRetry?: (response: Response, delayMs: number) => boolean;
+	/**
 	 * Bun extension forwarded verbatim to the underlying `fetch` call. `false`
 	 * disables Bun's native ~300s pre-response timeout (callers that own a
 	 * configurable first-event/idle watchdog or an external `AbortSignal`
@@ -425,6 +432,7 @@ export async function fetchWithRetry(
 		defaultDelayMs,
 		prepareInit,
 		shouldRetryResponse,
+		beforeRetry,
 		fetch: fetchImpl = fetch,
 		timeout = false,
 		onRetry,
@@ -469,8 +477,8 @@ export async function fetchWithRetry(
 
 		const hint = extractRetryHint(response, retryBody);
 		if (hint !== undefined && hint > maxDelayMs) return response;
-
 		const delayMs = Math.min(hint ?? resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), maxDelayMs);
+		if (beforeRetry && !signal?.aborted && !beforeRetry(response, delayMs)) return response;
 		// The retried response is discarded; release its unread tee branch.
 		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
 		onRetry?.({

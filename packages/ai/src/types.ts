@@ -655,13 +655,23 @@ export interface StreamOptions {
 	 * call after one request, with its retry hint kept in the error message.
 	 *
 	 * Honored by: `anthropic-messages`, `openai-completions` (Kimi Code and
-	 * Synthetic included), `openai-responses`, `azure-openai-responses`, and
-	 * GitLab Duo's routes to them. Anthropic Messages still sends a request
+	 * Synthetic included), `openai-responses`, `azure-openai-responses`,
+	 * OpenRouter and GitLab Duo's routes to them, and `google-interactions` for
+	 * a 429 inside its stream. Anthropic Messages still sends a request
 	 * again after a 429 that fast mode or the subscription's opt-in slow lane
 	 * answers: without fast mode, on the slow lane, or after a slow-lane
 	 * capacity wait.
 	 */
 	retryRateLimits?: boolean;
+	/**
+	 * Called when `retryRateLimits: false` ends the call at a 429 that the
+	 * provider would otherwise have sent again: its other retry checks (budget,
+	 * error class, a retry hint within its cap, a live signal) all passed.
+	 * `delayMs` is how long the provider would have waited before that resend.
+	 * A caller that then cannot send the request elsewhere knows the provider's
+	 * retries were lost, and how long to wait before sending it again itself.
+	 */
+	onRateLimitRetrySkipped?: (delayMs: number) => void;
 	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.

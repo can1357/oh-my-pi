@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `fetchWithRetry` takes `beforeRetry`, a last gate that sees only a response every other check would retry ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - `patchInputPaths` now reads apply_patch payloads wrapped in `<<EOF` … `EOF` or with an indented first file header, and skips header-shaped context lines inside an update ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
