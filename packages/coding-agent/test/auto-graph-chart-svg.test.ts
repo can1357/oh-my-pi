@@ -863,4 +863,63 @@ describe("chart label column", () => {
 		expect(end(head!.x, head!.content)).toBeLessThan(name!.x);
 		expect(end(name!.x, name!.content)).toBeLessThan(Number(bars[0]![1]));
 	});
+
+	// Issue #22976: letters past ASCII were all estimated at 0.7em, too wide for lowercase Cyrillic and
+	// too narrow for capitals like `Ж`, `Щ`.
+	it("keeps a Cyrillic name DejaVu Sans sets within one line on one line", () => {
+		const name = "очередь отложенных задач записи";
+		const table = analyzeTable(
+			["Очередь", "Задач"],
+			[
+				[name, "87"],
+				["кэш", "42"],
+				["журнал", "12"],
+				["сессии", "3"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		expect(labels(svg).map(label => label.content)).toContain(name);
+		// DejaVu Sans sets the name in 242.3 at 13px.
+		expectClear(svg, label => (label.content === name ? 242.3 : 0));
+	});
+
+	it("holds Cyrillic capitals set in DejaVu Sans clear of the bars", () => {
+		const width: Record<string, number> = {
+			"ЖИЛИЩНО-КОММУНАЛЬНАЯ СФЕРА": 246.4,
+			"ЖИВОТНОВОДЧЕСКИЕ ХОЗЯЙСТВА": 238.7,
+			ТРАНСПОРТ: 79.3,
+			СВЯЗЬ: 44.3,
+		};
+		const table = analyzeTable(
+			["Отрасль", "Заявок"],
+			Object.keys(width).map((name, at) => [name, String([87, 64, 12, 3][at])]),
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		expect(labels(svg).map(label => label.content)).toEqual(Object.keys(width));
+		expectClear(svg, label => width[label.content]!);
+	});
+
+	it("holds a bold Cyrillic group name set in DejaVu Sans Bold clear of its members", () => {
+		const group = "Щ".repeat(20);
+		const table = analyzeTable(
+			["Категория", "Процесс", "Память"],
+			[
+				[group, "Chrome Helper (Renderer)", "812"],
+				[group, "Slack Helper (GPU process)", "410"],
+				[group, "Telegram Desktop updater", "250"],
+				["other", "Chrome Helper (Renderer)", "200"],
+				["other", "Slack Helper (GPU process)", "120"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const head = labels(svg).find(label => label.bold && label.content.startsWith("Щ"))!;
+		const member = Math.min(
+			...labels(svg)
+				.filter(label => !label.bold)
+				.map(label => label.x),
+		);
+		// DejaVu Sans Bold: Щ advances 1.326em and the ellipsis 1em.
+		const chars = head.content.length - (head.content.endsWith("…") ? 1 : 0);
+		expect(head.x + (chars * 1.326 + head.content.length - chars) * 13).toBeLessThan(member);
+	});
 });
