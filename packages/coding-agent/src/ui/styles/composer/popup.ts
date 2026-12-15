@@ -306,7 +306,12 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 
 	const colGap = 2;
 	const colIds = (props.columns ?? []).map(col => col.id);
-	const contentWidth = Math.max(16, Math.min(cx.width - 1, 108));
+	// One row per category head and per item still listed.
+	let total = 0;
+	for (const entry of order) if (isPickerGroup(entry) || byId.has(entry)) total++;
+	const needsBar = total > listBudget;
+	// The full width, as the slash popup takes; an overflowing list keeps the last column for its scrollbar.
+	const contentWidth = Math.max(16, cx.width - (needsBar ? 1 : 0));
 
 	// Measure aligned column widths across all visible items so every column lines up vertically.
 	let widestGlyph = 1;
@@ -336,10 +341,13 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	const tagsCol = widestTags > 0 ? Math.min(18, widestTags) : 0;
 	const tagsTotal = tagsCol > 0 ? colGap + tagsCol : 0;
 
-	const availForMain = Math.max(10, contentWidth - prefixWidth - factsTotal - tagsTotal);
+	// One cell of end margin, as the slash popup keeps.
+	const availForMain = Math.max(10, contentWidth - 1 - prefixWidth - factsTotal - tagsTotal);
 	const labelCol = Math.min(30, Math.max(10, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
 	const remainingForDetail = availForMain - labelCol - colGap;
-	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? Math.min(48, widestDetail, remainingForDetail) : 0;
+	// The detail column (else the label cell) takes the slack, so tags and facts end at the right edge.
+	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? remainingForDetail : 0;
+	const labelSpan = detailCol > 0 ? labelCol : availForMain;
 
 	type PaintedEntry = { readonly line: string; readonly isSelected: boolean; readonly isHeader: boolean };
 	const painted: PaintedEntry[] = [];
@@ -369,7 +377,7 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 		const labelStr = truncate(label, labelCol, "…");
 		const hasRightCols = detailCol > 0 || tagsCol > 0 || activeFacts.length > 0;
 		const labelCell = hasRightCols
-			? `${labelStr}${" ".repeat(Math.max(0, labelCol - visibleWidth(labelStr)))}`
+			? `${labelStr}${" ".repeat(Math.max(0, labelSpan - visibleWidth(labelStr)))}`
 			: labelStr;
 
 		const trailingCols: string[] = [];
@@ -397,14 +405,12 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	// Window around the selected row, keeping its group header visible when right above it.
 	let selectedIdx = painted.findIndex(entry => entry.isSelected);
 	if (selectedIdx < 0) selectedIdx = 0;
-	const total = painted.length;
 	let start = 0;
 	if (total > listBudget) {
 		start = Math.max(0, Math.min(selectedIdx - Math.floor(listBudget / 2), total - listBudget));
 		if (start > 0 && painted[start - 1]?.isHeader && selectedIdx === start) start--;
 	}
 	const slice = painted.slice(start, start + listBudget);
-	const needsBar = total > listBudget;
 	const thumb = needsBar ? Math.max(1, Math.floor((listBudget * listBudget) / total)) : 0;
 	const at = needsBar ? Math.round((start / Math.max(1, total - listBudget)) * (slice.length - thumb)) : 0;
 
