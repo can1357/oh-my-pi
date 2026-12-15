@@ -1250,6 +1250,7 @@ interface SessionManagerStateSnapshot {
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
+	forceFileCreation: boolean;
 	needsRewrite: boolean;
 	unpublishedRefusedRewrite: boolean;
 	draftOnlySessionCleanupArmed: boolean;
@@ -3521,6 +3522,7 @@ export class SessionManager {
 			journalGeneration: this.#journalGeneration,
 			publishedIdentity: this.#publishedIdentity,
 			onDisk: this.#fileIsCurrent,
+			forceFileCreation: this.#forceFileCreation,
 			needsRewrite: this.#rewriteRequired,
 			unpublishedRefusedRewrite: this.#unpublishedRefusedRewrite,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
@@ -3573,7 +3575,7 @@ export class SessionManager {
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#unpublishedRefusedRewrite = snapshot.unpublishedRefusedRewrite;
-		this.#forceFileCreation = snapshot.onDisk;
+		this.#forceFileCreation = snapshot.forceFileCreation;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
@@ -3895,6 +3897,7 @@ export class SessionManager {
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
+		if (sessionPath === this.#sessionFile) this.#unpublishedRefusedRewrite = false;
 	}
 
 	/**

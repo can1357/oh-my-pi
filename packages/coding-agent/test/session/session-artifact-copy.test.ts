@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
@@ -80,6 +81,28 @@ async function withBlockedContinuation(
 		release.resolve();
 		copy.mockRestore();
 		await Promise.all([firstCopy, manager.close()]);
+	}
+}
+
+async function refuseEdit(
+	{ manager, storage, entryId }: { manager: SessionManager; storage: ContendedStorage; entryId: string },
+	content: string,
+	onStaged?: () => void,
+) {
+	const entry = manager.getEntry(entryId);
+	if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
+	entry.message.content = content;
+	const gate = Promise.withResolvers<void>();
+	storage.gate = gate.promise;
+	storage.entered = Promise.withResolvers<void>();
+	const rewriting = manager.rewriteEntries();
+	try {
+		await withTimeout(storage.entered.promise, 2_000, new Error("Timed out staging user edit"));
+		storage.contested = manager.getSessionId();
+		onStaged?.();
+	} finally {
+		gate.resolve();
+		await rewriting;
 	}
 }
 
@@ -306,26 +329,10 @@ describe("continuation artifacts", () => {
 				}
 				return cp(from, to, options);
 			});
-			async function refuseEdit(content: string, onStaged?: () => void) {
-				const entry = manager.getEntry(entryId);
-				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Missing user turn");
-				entry.message.content = content;
-				const gate = Promise.withResolvers<void>();
-				storage.gate = gate.promise;
-				storage.entered = Promise.withResolvers<void>();
-				const rewriting = manager.rewriteEntries();
-				try {
-					await storage.entered.promise;
-					storage.contested = manager.getSessionId();
-					onStaged?.();
-				} finally {
-					gate.resolve();
-					await rewriting;
-				}
-			}
+			const journal = { manager, storage, entryId };
 			let flushing: Promise<void> | undefined;
 			try {
-				await refuseEdit("revised at flush", () => {
+				await refuseEdit(journal, "revised at flush", () => {
 					flushing = manager.flush();
 				});
 				if (!flushing) throw new Error("Flush did not start");
@@ -337,7 +344,7 @@ describe("continuation artifacts", () => {
 				expect(first).not.toBe(file);
 				expect(await Bun.file(first).text()).toContain("revised at flush");
 				const firstId = manager.getSessionId();
-				if (hops === 2) await refuseEdit("revised during copy");
+				if (hops === 2) await refuseEdit(journal, "revised during copy");
 				release.resolve();
 				await flushing;
 				expect(await Bun.file(path.join(firstRoot, spill)).text()).toBe("original output");
@@ -356,6 +363,54 @@ describe("continuation artifacts", () => {
 		},
 		30_000,
 	);
+
+	it("does not resurrect a dropped session after a late rewrite refusal", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-drop-refused-");
+		const storage = new ContendedStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const { file, id, entryId } = await openJournal(manager);
+			let dropping: Promise<void> | undefined;
+			await refuseEdit({ manager, storage, entryId }, "discard this edit", () => {
+				dropping = manager.dropSession(file);
+			});
+			if (!dropping) throw new Error("Drop did not start");
+			await dropping;
+			expect(fs.existsSync(file)).toBe(false);
+			await manager.newSession({ drop: true });
+			expect(manager.getSessionId()).not.toBe(id);
+		} finally {
+			await manager.close();
+		}
+		expect(fs.readdirSync(dir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([]);
+	}, 30_000);
+
+	it.each(["clone", "restore"])("flushSync preserves a refused user-only edit after %s", async kind => {
+		using dir = TempDir.createSync("omp-user-only-refused-");
+		const storage = new ContendedStorage();
+		const owner = SessionManager.create(dir.path(), dir.path(), storage);
+		let manager = owner;
+		try {
+			const { file, id, entryId, original } = await openJournal(owner);
+			await refuseEdit({ manager: owner, storage, entryId }, "revised user turn");
+			expect(await Bun.file(file).text()).toBe(original);
+			if (kind === "clone") manager = owner.cloneCurrentSession();
+			else manager.restoreState(owner.captureState());
+
+			manager.flushSync();
+			const saved = manager.getSessionFile();
+			if (!saved) throw new Error("Missing continuation journal");
+			expect(saved).not.toBe(file);
+			expect(fs.readFileSync(file, "utf8")).toBe(original);
+			expect(parseSessionContent(fs.readFileSync(saved, "utf8")).entries).toMatchObject([
+				{ type: "session", continuationOf: id },
+				{ type: "message", id: entryId, message: { role: "user", content: "revised user turn" } },
+			]);
+		} finally {
+			await Promise.allSettled([owner.close(), manager === owner ? undefined : manager.close()]);
+		}
+	});
 
 	it("saves a rewrite refused behind the initial close task together with its spill", async () => {
 		using dir = TempDir.createSync("omp-close-late-refusal-");
