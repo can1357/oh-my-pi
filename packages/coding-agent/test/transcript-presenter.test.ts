@@ -29,6 +29,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import type { Rule } from "../src/capability/rule";
+import { presentUsageRow } from "../src/modes/controllers/event-blocks";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
@@ -233,6 +234,55 @@ describe("extension transcript presenters", () => {
 		});
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
+
+	it("keeps a different job's late file card outside the current request", async () => {
+		mode.shell.transcript.groupSteps.set(true);
+		const card = mode.presentToolCall({ name: "bash", id: "current", args: {}, tool: undefined, cwd: "/tmp" });
+		card.updateResult({ content: [] }, false, "current");
+		card.seal();
+		presentUsageRow(mode, { usage: { ...USAGE, input: 10 }, items: new Set(["request.input"]), durationMs: 500 });
+		mode.presentFileChanges("older", "eval", {
+			changes: [{ tool: "write", args: { path: "late.ts", content: "new\n" } }],
+		});
+		await using ui = await nativeShell(mode.shell);
+		const steps = ui.surface().main.filter(node => node.p.role === "omp.step");
+		expect(steps).toHaveLength(2);
+		expect(JSON.stringify(ui.tree(steps[1]!.id))).toContain("late.ts");
+	});
+
+	it.each(["bash", "eval"])("keeps %s file changes and their totals with the request across usage", async name => {
+		const { transcript } = mode.shell;
+		transcript.groupSteps.set(true);
+		const card = mode.presentToolCall({ name, id: "run", args: {}, tool: undefined, cwd: "/tmp" });
+		presentUsageRow(mode, {
+			usage: { ...USAGE, input: 100 },
+			items: new Set(["request.input"]),
+			durationMs: 1200,
+			summary: "Updated two files",
+		});
+		await using ui = await nativeShell(mode.shell);
+		const steps = () => ui.surface().main.filter(node => node.p.role === "omp.step");
+		expect(steps()).toHaveLength(1);
+		const details = {
+			changes: [
+				{ tool: "write", args: { path: "a.ts", content: "a\nb\n" } },
+				{ tool: "edit", args: { path: "b.ts" }, inner: { diff: "-1|old\n+1|new" } },
+			],
+		};
+		mode.presentFileChanges("run", name, details);
+		card.updateResult({ content: [], details }, false, "run");
+		card.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		expect(steps()).toHaveLength(1);
+		const step = steps()[0]!;
+		expect(step.p.collapsed).toBe(true);
+		const header = JSON.stringify(ui.tree(step.id));
+		for (const text of ["Updated two files", "+3", "−1"]) expect(header).toContain(text);
+		ui.send({ ev: "toggle", sf: ui.sf, id: step.id, collapsed: false });
+		const body = ui.children(ui.get(step.id));
+		expect(body.filter(node => node.k === "tool").map(node => node.p.name)).toEqual([name, "changes"]);
+		expect(body.at(-1)?.p.role).toBe("omp.usage.turn");
+	});
 
 	it("reveals a folded native step when a fleet thread opens its card again", async () => {
 		mode.shell.transcript.groupSteps.set(true);

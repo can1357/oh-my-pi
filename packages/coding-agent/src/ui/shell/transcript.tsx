@@ -57,7 +57,10 @@ interface BlockRepair {
 
 /** A block in the transcript. */
 export interface TranscriptBlock extends ViewEntry {
-	/** A standalone request row, also the end of a native tool step. */
+	/** Match a result-derived file card to the call that produced it, independent of display order. */
+	stepCallId?: string;
+	stepChangeFor?: string;
+	/** A standalone request row, also the caption and metrics of a native tool step. */
 	readonly usage?: StepUsage;
 	/** Request time in ms for usage attached to the block itself. */
 	readonly requestDuration?: Accessor<number | undefined>;

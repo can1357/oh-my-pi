@@ -754,6 +754,7 @@ export class TranscriptPresenter {
 
 		const mounted = this.#presentCard(spec, builtIn, before);
 		const call = mounted.call;
+		if (kind === "tool") mounted.block.stepCallId = call.id;
 		const label = spec.tool?.label;
 		const hooks = spec.tool as Partial<LegacyToolRenderer> | undefined;
 		const renderCall = hooks?.renderCall;
@@ -955,6 +956,7 @@ export class TranscriptPresenter {
 			const previous = drawn.get(change.id);
 			if (previous?.[kToolMatch]?.matches(spec, true)) continue;
 			const pending = this.#presentTool(spec, true, "file-change", previous);
+			pending.block.stepChangeFor = toolCallId;
 			if (previous) shell.transcript.remove(previous);
 			pending.setExecutionStarted(change.id, at);
 			pending.updateResult(change.result, false, change.id, at);

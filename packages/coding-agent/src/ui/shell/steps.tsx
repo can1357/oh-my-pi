@@ -86,6 +86,7 @@ function heading(step: Step) {
 	let intent = "";
 	let fallback = "";
 	for (const block of step.blocks) {
+		if (block.usage) continue;
 		const duration = block.requestDuration?.();
 		if (duration !== undefined) attachedMs = (attachedMs ?? 0) + duration;
 		const root = block.native()[0]!;
@@ -145,6 +146,7 @@ function heading(step: Step) {
 
 function members(step: Step): JSXNode {
 	return step.blocks.map(block => {
+		if (block.usage) return null;
 		const nodes = block.native();
 		if (block !== step.reveal) return nodes;
 		// A newly mounted card needs a plain reveal. A numbered request only scrolls on change.
@@ -293,7 +295,7 @@ export class NativeSteps {
 		const flush = (end: number, usage?: StepUsage): void => {
 			if (tools) {
 				const lead = blocks[start]!;
-				const tail = end + (usage ? 1 : 0) === blocks.length;
+				const tail = end === blocks.length;
 				let run = this.#shown.get(lead);
 				const old = run?.step.peek();
 				if (
@@ -316,12 +318,7 @@ export class NativeSteps {
 						run = section(state, fold);
 					}
 				}
-				if (
-					!tail &&
-					!run!.settled &&
-					run!.step.peek().blocks.every(block => isSettled(block.node)) &&
-					(!usage || isSettled(blocks[end]!.node))
-				) {
+				if (!tail && !run!.settled && run!.step.peek().blocks.every(block => isSettled(block.node))) {
 					run!.settled = true;
 					settle(run!.node);
 				}
@@ -329,7 +326,6 @@ export class NativeSteps {
 				out.push(run!);
 			} else {
 				for (let i = start; i < end; i++) out.push(blocks[i]!);
-				if (usage) out.push(blocks[end]!);
 			}
 			tools = false;
 		};
@@ -343,8 +339,22 @@ export class NativeSteps {
 					start = i;
 				}
 			} else {
-				flush(i, block.usage);
-				if (!block.usage) out.push(block);
+				if (block.usage) {
+					// Live execution can append file cards after usage; replay puts them before it.
+					// Only cross the boundary for results of calls in this same step.
+					const boundary = i;
+					while (tools && blocks[i + 1]?.stepChangeFor !== undefined) {
+						const change = blocks[i + 1]!;
+						let origin = boundary - 1;
+						while (origin >= start && blocks[origin]!.stepCallId !== change.stepChangeFor) origin--;
+						if (origin < start || this.#kind(change) !== "tool") break;
+						i++;
+					}
+					flush(i + 1, block.usage);
+				} else {
+					flush(i);
+					out.push(block);
+				}
 				start = i + 1;
 			}
 		}
