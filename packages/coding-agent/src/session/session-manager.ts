@@ -4488,10 +4488,6 @@ export class SessionManager {
 		return this.#sessionName;
 	}
 
-	get titleUpdatedAt(): string {
-		return this.#titleUpdatedAt || this.#header.timestamp;
-	}
-
 	onSessionNameChanged(cb: (update: SessionTitleUpdate) => void): () => void {
 		this.#sessionNameChangedCallbacks.add(cb);
 		return () => {

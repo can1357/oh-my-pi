@@ -694,7 +694,14 @@ describe("ACP session titles", () => {
 	afterEach(disposeTestSessions);
 
 	it("renames an unloaded session without starting it and reports the stored title in session/list", async () => {
-		const harness = await createHarness();
+		const bootstrapTitle = Promise.withResolvers<UpdateOf<"session_info_update">>();
+		const harness = await createHarness({
+			sessionUpdateHook: ({ update }) => {
+				if (update.sessionUpdate === "session_info_update" && update.title === "Check the parser") {
+					bootstrapTitle.resolve(update);
+				}
+			},
+		});
 		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
 		await stored.dispose();
 		const before = harness.sessionFactoryOptions.length;
@@ -709,9 +716,108 @@ describe("ACP session titles", () => {
 		);
 		expect(listed?.title).toBe("Check the parser");
 		await loadSession(harness, stored.sessionId);
+		expect(await bootstrapTitle.promise).toEqual({ sessionUpdate: "session_info_update", title: "Check the parser" });
 		const manager = harness.sessions.at(-1)!.sessionManager;
 		expect(manager.getSessionName()).toBe("Check the parser");
 		expect(await manager.setSessionName("New generated title", "auto")).toBe(false);
+	});
+
+	it("follows a live handle for rename when its original journal is absent", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const original = session.sessionManager.getSessionFile()!;
+		await session.newSession();
+		await fs.promises.rm(original, { force: true });
+		expect(await harness.agent.setSessionTitle({ sessionId, title: "Continued journal" })).toEqual({
+			title: "Continued journal",
+		});
+		const { sessions } = await harness.agent.listSessions({});
+		expect(sessions.map(({ sessionId, title }) => ({ sessionId, title }))).toEqual([
+			{ sessionId: session.sessionId, title: "Continued journal" },
+		]);
+	});
+
+	it("renames through the live writer if session/load has read the journal", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		const other = await storeSession(harness, []);
+		const file = stored.sessionManager.getSessionFile();
+		await stored.dispose();
+		await other.dispose();
+		const read = Promise.withResolvers<void>();
+		const register = Promise.withResolvers<void>();
+		const switchSession = FakeAgentSession.prototype.switchSession;
+		const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+			this: FakeAgentSession,
+			sessionPath,
+		) {
+			const switched = await switchSession.call(this, sessionPath);
+			if (sessionPath === file) {
+				read.resolve();
+				await register.promise;
+			}
+			return switched;
+		});
+		const load = loadSession(harness, stored.sessionId);
+		const tasks: Promise<unknown>[] = [load];
+		try {
+			await Promise.race([read.promise, load]);
+			const rename = harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "Loaded parser session" });
+			tasks.push(rename);
+			// An unrelated journal can advance while this rename waits for registration.
+			await harness.agent.setSessionTitle({ sessionId: other.sessionId, title: "Other session" });
+			expect(await settlesThisTick(rename)).toBe(false);
+			register.resolve();
+			await load;
+			expect(await rename).toEqual({ title: "Loaded parser session" });
+			const live = harness.sessions.at(-1)!;
+			expect(live.sessionManager.getSessionName()).toBe("Loaded parser session");
+			expect(await live.sessionManager.setSessionName("Late generated title", "auto")).toBe(false);
+		} finally {
+			register.resolve();
+			await Promise.allSettled(tasks);
+			spy.mockRestore();
+		}
+	});
+
+	it("session/resume reads the new title when the offline rename starts first", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		const other = await storeSession(harness, []);
+		const file = stored.sessionManager.getSessionFile();
+		await stored.dispose();
+		await other.dispose();
+		const entered = Promise.withResolvers<void>();
+		const write = Promise.withResolvers<void>();
+		const renameSessionTitle = SessionManager.renameSessionTitle;
+		const spy = spyOn(SessionManager, "renameSessionTitle").mockImplementation(
+			async (sessionPath, title, options) => {
+				if (sessionPath === file) {
+					entered.resolve();
+					await write.promise;
+				}
+				return renameSessionTitle(sessionPath, title, options);
+			},
+		);
+		const rename = harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "Saved parser session" });
+		const tasks: Promise<unknown>[] = [rename];
+		try {
+			await Promise.race([entered.promise, rename]);
+			const resume = harness.agent.resumeSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+			tasks.push(resume);
+			await loadSession(harness, other.sessionId);
+			expect(await settlesThisTick(resume)).toBe(false);
+			write.resolve();
+			await Promise.all([rename, resume]);
+			expect(
+				harness.sessions
+					.findLast(session => session.sessionId === stored.sessionId)
+					?.sessionManager.getSessionName(),
+			).toBe("Saved parser session");
+		} finally {
+			write.resolve();
+			await Promise.allSettled(tasks);
+			spy.mockRestore();
+		}
 	});
 
 	it.each([
@@ -784,9 +890,7 @@ describe("ACP session titles", () => {
 			await titleUpdate.promise;
 			// Let the bootstrap snapshot and any deferred title delivery finish before looking for duplicates.
 			await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS);
-			expect(titles).toEqual([
-				{ sessionUpdate: "session_info_update", title: expected, updatedAt: expect.any(String) },
-			]);
+			expect(titles).toEqual([{ sessionUpdate: "session_info_update", title: expected }]);
 			expect((await client.listSessions({})).sessions).toContainEqual(
 				expect.objectContaining({ sessionId, title: expected }),
 			);
@@ -975,6 +1079,7 @@ describe("ACP agent", () => {
 			},
 			permissionHandler: request => permissions.push(request),
 		});
+		await session.sessionManager.setSessionName("Original journal", "user");
 		// Delegates to the real SessionManager, as extension ctx.newSession does, rolling the durable id in place.
 		await session.newSession();
 		expect(session.sessionId).not.toBe(sessionId);
@@ -988,10 +1093,25 @@ describe("ACP agent", () => {
 		expect(elicitations.map(request => request.sessionId)).toEqual([sessionId]);
 		await session.clientBridge?.requestPermission?.({ toolCallId: "call", toolName: "test", title: "Run tool" }, []);
 		expect(permissions.map(request => request.sessionId)).toEqual([sessionId]);
+		const continued = session.sessionId;
+		await harness.agent.setSessionTitle({ sessionId: continued, title: "Continued journal" });
+		await harness.agent.setSessionTitle({ sessionId, title: "Rename original while handle is live" });
+		expect((await harness.agent.listSessions({})).sessions).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ sessionId, title: "Rename original while handle is live" }),
+				expect.objectContaining({ sessionId: continued, title: "Continued journal" }),
+			]),
+		);
 
 		// After the handle closes (as across an agent restart), loading it reopens the conversation that continued under it.
-		const continued = session.sessionId;
 		await harness.agent.closeSession({ sessionId });
+		await harness.agent.setSessionTitle({ sessionId, title: "Rename original after handle closes" });
+		expect((await harness.agent.listSessions({})).sessions).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ sessionId, title: "Rename original after handle closes" }),
+				expect.objectContaining({ sessionId: continued, title: "Continued journal" }),
+			]),
+		);
 		await loadSession(harness, sessionId);
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
 	});
@@ -2574,7 +2694,6 @@ describe("ACP agent", () => {
 				{
 					sessionUpdate: "session_info_update",
 					title: "Rename cancellation isolation",
-					updatedAt: expect.any(String),
 				},
 			]);
 		} finally {
