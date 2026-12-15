@@ -1073,6 +1073,18 @@ describe("remote compaction input forwarding", () => {
 		expect(input).toEqual(original);
 	});
 
+	test("does not trim an earlier tool result across a user message and a tool update", () => {
+		const input = [
+			output("call_1", "large tool output".repeat(1_000)),
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+			{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+		];
+		const result = trim(input, 1_000);
+		expect(result.fits).toBe(false);
+		expect(result.rewrittenOutputs).toBe(0);
+		expect(result.input).toEqual(input);
+	});
+
 	test("keeps the original input when trailing rewrites cannot make the request fit", () => {
 		const input = [
 			{ type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
