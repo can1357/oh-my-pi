@@ -3,7 +3,13 @@ import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { DaemonRejectedError, DaemonTimeoutError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
-import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
+import {
+	type LeaseReply,
+	LEASE_INDETERMINATE,
+	type LeaseRequest,
+	type LeaseWorkerEvent,
+	type LeaseWorkerInput,
+} from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
@@ -30,41 +36,66 @@ function disconnect(error: unknown): void {
 }
 
 const cancelled = new Set<number>();
-let ensuring: Promise<DaemonClient | undefined> | undefined;
+// Monotonic progress heartbeat: values >= 5_000_000 are a sequence the client
+// treats as fresh for 5s after it was last seen changing; smaller values are
+// the legacy onHandoff wait-ms window stored directly below.
+let progressSeq = 5_000_000;
+function stampProgress(): void {
+	Atomics.store(state, 2, ++progressSeq);
+}
+let ensuringClient: Promise<DaemonClient | undefined> | undefined;
+let ensuringListener: Promise<DaemonClient | undefined> | undefined;
 
-/** Connect to the daemon and attach the control listener once; shared by prewarm and the first claim. */
-async function ensureDaemon(): Promise<DaemonClient | undefined> {
-	if (daemon && listener) return daemon;
-	if (ensuring) return ensuring;
-	ensuring = (async () => {
-		if (!daemon) {
-			if (performance.now() < nextProbeAt) return undefined;
-			let client: DaemonClient | undefined;
-			try {
-				client = await probeDaemon({
-					strict: true,
-					capability: SESSION_LEASES_CAPABILITY,
-					onHandoff: waitMs => Atomics.store(state, 2, waitMs),
-				});
-			} catch (error) {
-				// No connection or claim exists yet (the probe closes its own
-				// client), so a silent endpoint is no-daemon, not a lost connection:
-				// back off like the graceful path instead of tearing the bridge down.
-				if (!(error instanceof DaemonTimeoutError) || daemon) throw error;
-				nextProbeAt = performance.now() + 1_000;
-				return undefined;
-			}
-			if (!client) {
-				// A legacy daemon can stay up for hours; don't handshake on every append.
-				nextProbeAt = performance.now() + 1_000;
-				return undefined;
-			}
-			daemon = client;
+/** Probe and cache the daemon client once; shared by every request kind. */
+function ensureClient(): Promise<DaemonClient | undefined> {
+	if (daemon) return Promise.resolve(daemon);
+	if (ensuringClient) return ensuringClient;
+	ensuringClient = (async () => {
+		if (performance.now() < nextProbeAt) return undefined;
+		let client: DaemonClient | undefined;
+		try {
+			client = await probeDaemon({
+				strict: true,
+				capability: SESSION_LEASES_CAPABILITY,
+				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			});
+		} catch (error) {
+			// No connection or claim exists yet (the probe closes its own
+			// client), so a silent endpoint is no-daemon, not a lost connection:
+			// back off like the graceful path instead of tearing the bridge down.
+			// An established-connection request timeout still disconnects by
+			// design (unknown grant state); pre-connection silence does not
+			// tear down (see request()'s error handling).
+			if (!(error instanceof DaemonTimeoutError) || daemon) throw error;
+			nextProbeAt = performance.now() + 1_000;
+			return undefined;
 		}
-		if (listener) return daemon;
-		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
-		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
-		listener = await daemon.attach(unit.id, channel);
+		if (!client) {
+			// A legacy daemon can stay up for hours; don't handshake on every append.
+			nextProbeAt = performance.now() + 1_000;
+			return undefined;
+		}
+		daemon = client;
+		return daemon;
+	})();
+	return ensuringClient.finally(() => {
+		ensuringClient = undefined;
+	});
+}
+
+/** Ensure the client, then attach the control listener once; only claims need it. */
+function ensureListener(): Promise<DaemonClient | undefined> {
+	if (listener) return Promise.resolve(daemon);
+	if (ensuringListener) return ensuringListener;
+	ensuringListener = (async () => {
+		const client = await ensureClient();
+		if (!client) return undefined;
+		if (listener) return client;
+		const channel = await client.call<string>(SESSION_LEASES_KIND, "listen", {});
+		stampProgress();
+		const { unit } = await client.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
+		stampProgress();
+		listener = await client.attach(unit.id, channel);
 		const decoder = new JsonLineDecoder();
 		listener.start(chunk => {
 			try {
@@ -76,46 +107,47 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
 				disconnect(error);
 			}
 		}, disconnect);
-		return daemon;
+		return client;
 	})();
-	try {
-		return await ensuring;
-	} finally {
-		ensuring = undefined;
-	}
+	return ensuringListener.finally(() => {
+		ensuringListener = undefined;
+	});
 }
 
 async function call(
 	request: LeaseRequest,
 	id?: number,
-): Promise<boolean | boolean[] | null | undefined> {
+): Promise<boolean | boolean[] | null | undefined | typeof LEASE_INDETERMINATE> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	// Stamp a live-preamble heartbeat so a claim can outlive its soft budget;
 	// the main side only extends while this window is still fresh.
-	Atomics.store(state, 2, 5_000);
-	const client = await ensureDaemon();
+	stampProgress();
+	const client = request.method === "claim" ? await ensureListener() : await ensureClient();
+	stampProgress();
 	if (!client) return null;
 	if (id !== undefined && cancelled.has(id)) {
 		cancelled.delete(id);
 		if (request.method === "claim") return null;
 	}
-	daemon = client;
-	if (request.method === "claim" && !listener) {
-		throw new Error("Session lease daemon listener was not established");
-	}
-	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	const result = await client.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	stampProgress();
 	if (id !== undefined && cancelled.has(id)) {
 		cancelled.delete(id);
 		if (request.method === "claim" && result === true) {
 			// Granted after main gave up: reclaim it here instead of leaking it
-			// on the live connection, and report the offline null result.
+			// on the live connection. Report LEASE_INDETERMINATE, not the offline
+			// null: the daemon may have held this grant between the call and the
+			// compensating release, so GC must fail closed rather than proceed.
 			try {
-				await daemon.call(SESSION_LEASES_KIND, "release", request.params);
+				await client.call(SESSION_LEASES_KIND, "release", request.params);
 			} catch {
 				// Best effort; a failed release surfaces on the next reply path.
 			}
-			return null;
+			return LEASE_INDETERMINATE;
 		}
+		// A cancelled claim the daemon answered false was determinately refused;
+		// keep the refusal instead of converting it to the offline null.
+		if (request.method === "claim" && result === false) return false;
 		if (request.method === "claim") return null;
 	}
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
@@ -133,7 +165,21 @@ async function call(
 async function request(message: { id: number } & LeaseRequest): Promise<void> {
 	let reply: LeaseReply;
 	try {
-		reply = { id: message.id, result: await call(message, message.id) };
+		let result = await call(message, message.id);
+		// Final cancel check: a cancel landing after call()'s own checks but
+		// before the reply is posted still drops a late grant. As in call(), a
+		// grant held between the call and the compensating release is
+		// indeterminate (LEASE_INDETERMINATE), so GC fails closed.
+		if (message.method === "claim" && result === true && cancelled.has(message.id)) {
+			cancelled.delete(message.id);
+			try {
+				await daemon!.call(SESSION_LEASES_KIND, "release", message.params);
+			} catch {
+				// Best effort; main also releases discarded grants it sees.
+			}
+			result = LEASE_INDETERMINATE;
+		}
+		reply = { id: message.id, result };
 	} catch (error) {
 		reply = { id: message.id, error: error instanceof Error ? error.message : String(error) };
 		// A refused claim/probe grants nothing; a transport failure can leave
@@ -160,10 +206,12 @@ function receive(data: unknown): void {
 			// Warm the connection/listener now so the first synchronous claim does
 			// not pay the whole preamble inside a storage write. An absent or
 			// refused daemon is not a loss: the claim path re-probes as before.
-			Atomics.store(state, 2, 5_000);
-			void ensureDaemon().catch(error => {
-				if (!(error instanceof DaemonRejectedError)) disconnect(error);
-			});
+			stampProgress();
+			void ensureListener()
+				.then(() => stampProgress())
+				.catch(error => {
+					if (!(error instanceof DaemonRejectedError)) disconnect(error);
+				});
 			return;
 		case "cancel":
 			cancelled.add(message.id);
