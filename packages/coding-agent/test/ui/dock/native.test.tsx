@@ -466,6 +466,7 @@ describe("job lines", () => {
 	const line = (id: string, extra: Partial<JobLine> = {}): JobLine => ({
 		id,
 		name: `${id} name`,
+		label: `${id} label`,
 		tail: `${id} tail`,
 		start: NOW - 47_300,
 		queued: false,
@@ -496,7 +497,14 @@ describe("job lines", () => {
 			{
 				k: "text",
 				key: "name",
-				p: { role: "omp.hud.job.name", shrink: 1, text: `${id} name`, truncate: "end", wrap: "none" },
+				p: {
+					role: "omp.hud.job.name",
+					shrink: 1,
+					text: `${id} name`,
+					title: `${id} label`,
+					truncate: "end",
+					wrap: "none",
+				},
 			},
 			{
 				k: "text",

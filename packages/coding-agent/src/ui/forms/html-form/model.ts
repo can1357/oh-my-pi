@@ -455,7 +455,7 @@ export class HtmlFormModel {
 
 	/**
 	 * What choice field `index` shows folded: its options as pills (a disabled one only while it is
-	 * checked), its chosen Other answer, and the note on its answer (the first checked option's).
+	 * checked), its chosen Other answer, and one note: the first checked option's, else the first one written.
 	 */
 	foldChoice(index: number): { pills: AskPill[]; note: string | undefined; noteDocument?: AtomDocument } {
 		const field = this.field(index);
@@ -475,7 +475,7 @@ export class HtmlFormModel {
 		const typed = flattenLine(answer.other.text);
 		if (field.other && answer.otherChosen && typed !== "")
 			pills.push({ label: `Other: ${typed}`, chosen: true, act: `open:${index}` });
-		for (const option of answer.checked) {
+		for (const option of [...answer.checked, ...answer.notes.keys()]) {
 			const note = answer.notes.get(option)?.trim();
 			if (note) return { pills, note: flattenLine(note), noteDocument: answer.noteDocuments.get(option) };
 		}
@@ -717,20 +717,21 @@ export class HtmlFormModel {
 		return data;
 	}
 
-	/** Notes on checked options. */
+	/** Notes on options, checked or not, in option order. */
 	notes(): OptionNote[] {
 		const out: OptionNote[] = [];
 		this.fields.forEach((field, index) => {
 			if (field.kind !== "choice") return;
 			const answer = untrack(() => this.answer(index));
-			for (const [option, text] of answer.notes) {
-				if (!answer.checked.has(option)) continue;
+			for (const option of [...answer.notes.keys()].sort((a, b) => a - b)) {
+				const text = answer.notes.get(option)!;
+				const chosen = answer.checked.has(option);
 				const document = answer.noteDocuments.get(option);
 				out.push({
 					name: field.name,
 					question: untrack(() => this.question(index)),
 					option: spansText(field.options[option]!.label),
-					value: field.options[option]!.value,
+					...(chosen ? { value: field.options[option]!.value } : { unchosen: true }),
 					text: submissionText(text, document),
 					...(document?.atoms.length ? { images: document.atoms.map(atom => atom.image!) } : {}),
 				});
@@ -1186,7 +1187,29 @@ export class HtmlFormModel {
 	}
 
 	#noteKey(key: KeyEvent): boolean {
-		if (getKeybindings().matches(key, "tui.input.submit")) {
+		const box: TextBox = { kind: "note" };
+		const id = listKeyId(key);
+		if (id === "up" || id === "down") {
+			// The caret moves between the note's lines; past its first or last it stays.
+			const { text, cursor } = this.#line(box);
+			const rows = layoutText(text, Number.MAX_SAFE_INTEGER);
+			const row = rowOf(rows, cursor);
+			const target = row + (id === "up" ? -1 : 1);
+			if (target >= 0 && target < rows.length) {
+				const at = offsetAt(text, rows, target, columnOf(text, rows[row]!, cursor));
+				const document = this.#document(box);
+				this.#editBox(box, document ? { document, cursor: at } : { text, cursor: at });
+			}
+			return true;
+		}
+		const keybindings = getKeybindings();
+		// A note takes line breaks, as a textarea does.
+		if (keybindings.matches(key, "tui.input.newLine")) {
+			const { cursor } = this.#line(box);
+			if (!this.vim(box)?.handle(key)) this.#splice(box, cursor, cursor, "\n", cursor + 1);
+			return true;
+		}
+		if (keybindings.matches(key, "tui.input.submit")) {
 			this.saveNote();
 			return true;
 		}
@@ -1194,7 +1217,7 @@ export class HtmlFormModel {
 			this.keepNote();
 			return true;
 		}
-		return this.#typeKey({ kind: "note" }, key);
+		return this.#typeKey(box, key);
 	}
 
 	/** A paste into the focused editor (text field, Other answer, note). */
@@ -1258,9 +1281,13 @@ export class HtmlFormModel {
 	#pasteInto(target: TextBox, text: string): void {
 		if (target.kind === "note" && !untrack(this.note)) return;
 		const field = target.kind === "note" ? undefined : this.field(target.field);
-		// Only a textarea keeps line breaks.
+		// Only a textarea and a note keep line breaks; a note keeps a lone carriage return as pasted.
 		const flat =
-			field?.kind === "text" && field.multiline ? text.replace(/\r\n?/g, "\n") : text.replace(/\r?\n/g, " ");
+			target.kind === "note"
+				? text.replace(/\r\n/g, "\n")
+				: field?.kind === "text" && field.multiline
+					? text.replace(/\r\n?/g, "\n")
+					: text.replace(/\r?\n/g, " ");
 		const { cursor } = this.#line(target);
 		this.#splice(target, cursor, cursor, flat, cursor + flat.length);
 		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.

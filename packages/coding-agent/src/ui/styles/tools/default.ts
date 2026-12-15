@@ -65,7 +65,12 @@ export interface DefaultCard {
 	readonly body: readonly UiNode[];
 }
 
-/** Body rows of the card at the content width. */
+/** Wrapped title rows of the card at the content width. */
+function titleRows(card: DefaultCard, theme: Theme, content: number): string[] {
+	return wrap(`${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`, content);
+}
+
+/** Wrapped body rows of the card at the content width. */
 function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 	const rows: string[] = [];
 	const args = argsRecord(card.args);
@@ -122,7 +127,7 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 		}
 	}
 	flush();
-	return rows;
+	return rows.flatMap(line => (line === "" ? [""] : wrap(line, content)));
 }
 
 /** A generic card at `width`: padded by one cell and one row, tinted; its heading is the pad and the (wrapped) title. */
@@ -130,13 +135,17 @@ export function defaultCard(theme: Theme, card: DefaultCard, width: number): Blo
 	const content = Math.max(1, width - 2);
 	const row = (text: string): string => tintRow(theme, card.tint, ` ${text}`, width);
 	const pad = tintRow(theme, card.tint, "", width);
-	const title = wrap(`${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`, content).map(row);
-	const rows = [pad, ...title];
-	for (const line of bodyRows(card, theme, content)) {
-		for (const part of line === "" ? [""] : wrap(line, content)) rows.push(row(part));
-	}
+	const title = titleRows(card, theme, content);
+	const rows = [pad];
+	for (const line of title) rows.push(row(line));
+	for (const line of bodyRows(card, theme, content)) rows.push(row(line));
 	rows.push(pad);
 	return { rows, heading: 1 + title.length };
+}
+
+/** A generic card's rows at `width`, unpadded and untinted (`tint` unread): a card nested in another tool's frame. */
+export function defaultCardRows(theme: Theme, card: DefaultCard, width: number): string[] {
+	return [...titleRows(card, theme, width), ...bodyRows(card, theme, width)];
 }
 
 function paintDefault(node: UiNode, cx: PaintContext): Block {
