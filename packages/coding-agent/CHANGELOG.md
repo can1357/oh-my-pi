@@ -35,7 +35,7 @@
 
 ### Changed
 
-- In `/live`, requests handed to the agent read "delegated to agent", the voice's replies are labeled, and your finished spoken turns appear in the transcript
+- In `/live`, your spoken turns appear in right-aligned italic bubbles, the voice's replies align left, and delegated requests appear as muted lines
 - The `/live` voice speaks in a warmer, more natural style and asks the agent's questions one at a time
 - In Tern, `/live` has icon-only buttons for the microphone and speaker pickers; hover to see the current device and keyboard shortcut
 - `/live` uses the voice selected in your ChatGPT account unless `live.voice` names one; `live.voice` takes a voice's name or id (`sol` and `glimmer` are the same voice), and the RPC `live_start`/`live_connect` results carry `voice` only when one was chosen
@@ -93,6 +93,7 @@
 ### Fixed
 
 - `/live` no longer marks the window ready or sends a completion notification after every delegated turn
+- Reopening a session shows the saved `/live` conversation alongside the delegations and typed replies
 - In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
 - In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
 - `/live` no longer plays 120 ms of synthesized noise when the server sends an empty audio packet

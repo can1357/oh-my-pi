@@ -1,8 +1,7 @@
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { batch } from "@oh-my-pi/pi-tui";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions, type LiveTranscript } from "../../live/controller";
-import { LIVE_MODEL } from "../../live/protocol";
+import { spokenAssistantMessage } from "../../session/transcript/transcript-render-helpers";
 import { vocalizer } from "../../tts/vocalizer";
 import type { AssistantView, InteractiveModeContext } from "../types";
 import type { OverlayHandle } from "../../ui/shell";
@@ -32,20 +31,9 @@ import { bottomSheetView, firstOfKind } from "./selector-views";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
-/** Badge heading GPT-Live's spoken replies, apart from the agent's typed answers. */
-const SPOKEN_REPLY_LABEL = "gpt-live · voice";
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
 /** A started session, or the connect failure `#finish` has already shown and cleaned up. */
 type LiveStartOutcome = { session: LiveSessionController } | { error: Error };
-
-const LIVE_MESSAGE_USAGE: AssistantMessage["usage"] = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 
 /** How the live bar names the microphone and speaker of `route`. */
 function routeDevices(route: LiveRoute, host: HostAudioDevices): LiveCallDevices {
@@ -261,20 +249,8 @@ export class LiveCommandController {
 		}
 
 		if (!this.#assistantTranscript) this.#assistantTranscriptStartedAt = Date.now();
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: transcript.text }],
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: LIVE_MODEL,
-			usage: { ...LIVE_MESSAGE_USAGE },
-			stopReason: "stop",
-			timestamp: this.#assistantTranscriptStartedAt,
-		};
-		// The spoken reply reads in the accent under its badge, apart from typed turns.
-		const view =
-			this.#assistantTranscript ??
-			this.#ctx.presentAssistant(message, { tone: "accent", label: SPOKEN_REPLY_LABEL });
+		const message = spokenAssistantMessage(transcript.text, this.#assistantTranscriptStartedAt);
+		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { spoken: true });
 		this.#assistantTranscript = view;
 		batch(() => {
 			view.message.set(message);
