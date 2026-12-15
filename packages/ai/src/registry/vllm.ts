@@ -29,6 +29,8 @@ export const vllmTransport: ProviderTransport = {
 	isKeylessApiKey: apiKey => (parseVllmCredential(apiKey)?.token ?? apiKey) === DEFAULT_API_KEY,
 	prepareRequest: (model, options) => {
 		if (!options.apiKey) return { model, options };
+		// Bare legacy marker: no-auth, never a bearer even if isKeyless handling was bypassed.
+		if (options.apiKey === DEFAULT_API_KEY) return { model, options: { ...options, apiKey: NO_AUTH_SENTINEL } };
 		const credential = parseVllmCredential(options.apiKey);
 		if (!credential) return { model, options };
 		return {

@@ -1,6 +1,5 @@
 import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
-import { seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -4026,10 +4025,25 @@ export class ModelRegistry {
 		// the cascade resolver would hand the raw envelope back, so seed it
 		// with the decoded bearer (undefined stays bearerless, never the raw
 		// envelope and never `vllm-local` as a Bearer).
+		// Every resolution (including auth-retry re-resolutions after a 401) must
+		// decode through the preparer: delegating to the cascade resolver would
+		// hand the raw envelope back as the bearer on retry.
+		const decode = async (raw: string | undefined) => {
+			if (!isDiscoveryBearerApiKey(raw)) return undefined;
+			const decoded = prepare({ apiKey: raw, baseUrl });
+			return decoded.apiKey === undefined ? undefined : { apiKey: decoded.apiKey };
+		};
+		// No-auth marker decoded away: no resolver at all (bearerless), exactly
+		// as before; a resolver returning undefined is treated as auth failure.
 		const seeded =
 			prepared.apiKey === undefined
 				? undefined
-				: seedApiKeyResolver({ apiKey: prepared.apiKey }, this.resolver(providerId));
+				: async (ctx: Parameters<ApiKeyResolver>[0]) => {
+						const first = await decode(apiKey);
+						if (first) return first;
+						const next = await this.resolver(providerId)(ctx);
+						return decode(typeof next === "string" ? next : next?.apiKey);
+					};
 		return {
 			...providerConfig,
 			baseUrl,
