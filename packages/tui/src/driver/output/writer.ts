@@ -493,6 +493,11 @@ export class FrameWriter {
 		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
 	}
 
+	/** Immediately after presenting a frame: whether the inline viewport was accepted for output. */
+	inlineFrameAccepted(): boolean {
+		return this.#started && !this.#alt && !this.#anchoring && !this.#deferred;
+	}
+
 	/** Write bytes that bypass frame diffing (protocol messages). */
 	writeRaw(data: string): void {
 		if (data) this.#send(data);
