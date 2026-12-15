@@ -4103,6 +4103,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#evalToolSession?.timedPromotion !== false;
 	}
 
+	/** Whether this session's host opted in (`--wait-async`) to holding the run for finite shell jobs. */
+	get waitShellJobs(): boolean {
+		return this.#evalToolSession?.waitShellJobs === true;
+	}
+
 	/** Only a committed change of session identity retires its leftovers; scan while its shells still hold them. */
 	async #finishBashTransition(transition: BashSessionTransition, committed: boolean): Promise<void> {
 		if (committed && transition.oldSessionId !== this.sessionManager.getSessionId()) {

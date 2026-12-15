@@ -102,6 +102,7 @@ export interface PersistedReviveSpec {
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
+	readonly waitShellJobs?: boolean;
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
@@ -230,6 +231,7 @@ export function createPersistedSubagentReviverFactory(
 				taskDepth,
 				root,
 				backgroundLifecycle: root.backgroundLifecycle,
+				waitShellJobs: root.waitShellJobs,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
@@ -498,6 +500,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentTaskPrefix: ref.id,
 			asyncJobManager: spec.asyncJobManager,
 			backgroundLifecycle: spec.backgroundLifecycle,
+			waitShellJobs: spec.waitShellJobs,
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,

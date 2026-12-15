@@ -100,7 +100,7 @@ const BOOLEAN_FIELDS = {
 	"--offline": "offline",
 	"--hide-thinking": "hideThinking",
 	"--advisor": "advisor",
-	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
+	/** Print and protocol (RPC/ACP) modes: wake the session with background-job results before exiting, even when `async.printWake` is off. */
 	"--wait-async": "waitAsync",
 	"--external-thinking": "externalThinking",
 	"--prewalk": "prewalk",

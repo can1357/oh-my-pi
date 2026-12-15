@@ -1186,7 +1186,7 @@ export interface CreateAgentSessionOptions {
 	tuiTranscript?: boolean;
 	/** Host policy for observing and cleaning up background processes. Defaults to externalHost. */
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
-	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
+	/** External host that opted in (`--wait-async`, print and protocol modes): finite/strict shell jobs hold the run and wake it with their result. Default: false. */
 	waitShellJobs?: boolean;
 	strictJobScope?: boolean;
 	/**

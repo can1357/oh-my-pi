@@ -256,7 +256,7 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
+		// Only an interactive host, or an external one that asked to wait (`--wait-async`, print or protocol mode, #22422/#22872),
 		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
 		const holdsRun =
 			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&

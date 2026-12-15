@@ -494,6 +494,7 @@ export function collectIrcPeerRoster(
 /** Options for subagent execution */
 export interface ExecutorOptions {
 	backgroundLifecycle?: CreateAgentSessionOptions["backgroundLifecycle"];
+	waitShellJobs?: boolean;
 	timedPromotion?: boolean;
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
@@ -6033,6 +6034,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
 					backgroundLifecycle: options.backgroundLifecycle,
+					waitShellJobs: options.waitShellJobs,
 					strictJobScope: pendingJobs?.mode !== "handoff",
 					timedPromotion: options.timedPromotion,
 					inheritedSessionAgents: options.inheritedSessionAgents,
