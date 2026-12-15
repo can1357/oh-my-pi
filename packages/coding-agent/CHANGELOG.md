@@ -59,6 +59,7 @@
 - URL reads don't follow a delayed meta refresh to another host, say when a refresh was followed or a linked document stood in for an empty page, and take an `llms.txt` index only from the page's own directory
 - When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
 - Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
+- `/debug` rows lead with an icon per tool, in the terminal and in Tern, where the menu opens as the same card over the composer as other menus
 
 ### Removed
 
@@ -66,6 +67,7 @@
 - The `system-prompt-digest` session entry; sessions now record the prompt and tool definitions they were sent with as `committed-head` entries
 - A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
 - In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
+- The Cancel and Select buttons under menus over Tern's composer; Enter picks and Esc cancels
 - Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
 
 ### Fixed
