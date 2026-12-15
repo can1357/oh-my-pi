@@ -5,6 +5,7 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
@@ -120,6 +121,25 @@ class DaemonConnection implements UnitConnection {
 	send(event: DaemonEvent): void {
 		if (this.tunnel || this.connection.closed) return;
 		this.connection.send(JSON.stringify(event));
+	}
+}
+
+/**
+ * Whether a macOS broker's login session has ended: after GUI logout the daemon outlives its audit
+ * session and `os.userInfo()` fails (`No user exists for uid 501`), so jobs it spawns run in a dead
+ * session. Only darwin, and only a throwing lookup, counts; every other platform and a live session
+ * keep serving. The lookup is a parameter so the failing case is provable without a real logout.
+ */
+export function macLoginSessionStale(
+	platform: string = process.platform,
+	userInfo: () => unknown = os.userInfo,
+): boolean {
+	if (platform !== "darwin") return false;
+	try {
+		userInfo();
+		return false;
+	} catch {
+		return true;
 	}
 }
 
@@ -256,7 +276,24 @@ class Daemon {
 		this.#connections.clear();
 	}
 
+	/**
+	 * Exit instead of serving when the macOS login session ended (#19668). `shutdown()` is memoized
+	 * (`#shutdown ??=`), so firing from both `#accept` and `#onLine` still shuts down once. Returns
+	 * whether the broker is stale. Deliberately not tied to spawner/parent death: surviving spawner
+	 * teardown is an invariant (see client.ts breakaway spawn), only a dead login session ends it.
+	 */
+	#exitIfSessionStale(): boolean {
+		if (!macLoginSessionStale()) return false;
+		logger.warn("Daemon exiting: macOS login session has ended", { pid: process.pid });
+		void this.shutdown();
+		return true;
+	}
+
 	#accept(connection: IpcConnection): void {
+		if (this.#exitIfSessionStale()) {
+			connection.destroy();
+			return;
+		}
 		const state = new DaemonConnection(connection);
 		this.#connections.add(state);
 		clearTimeout(this.#idleTimer);
@@ -278,6 +315,7 @@ class Daemon {
 
 	async #onLine(state: DaemonConnection, line: string): Promise<void> {
 		if (state.tunnel) return;
+		if (this.#exitIfSessionStale()) return;
 		if (!state.hello) {
 			try {
 				const hello = parseHello(line);
