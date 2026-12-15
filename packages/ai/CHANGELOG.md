@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Antigravity CLI checks saved checkpoints faster after edits to long conversations ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Antigravity CLI checks saved checkpoints faster after edits to long conversations ([#23008](https://github.com/can1357/oh-my-pi/pull/23008) by [@itskaism](https://github.com/itskaism)).
 - Gemini 3+ on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated (the `streamFunctionCallArguments` stream option, off by default), so large tool calls show progress instead of going silent until the whole call is written. It stays off unless asked for because Gemini fails long streamed calls as malformed far more often.
 ### Added
 
