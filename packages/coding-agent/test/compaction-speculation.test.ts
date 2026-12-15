@@ -452,6 +452,38 @@ describe("async speculative compaction", () => {
 		expect(converted?.[0]).toMatchObject({ role: "user", content: "MARKED:probe" });
 	});
 
+	it("does not keep paying for V2 history above the recovery band before the threshold", async () => {
+		useModel("openai", "gpt-5");
+		const retained = { role: "user", content: [{ type: "input_text", text: "token 1 ".repeat(20_500) }] };
+		let belowThreshold = true;
+		const compactSpy = stubCompact(() =>
+			belowThreshold
+				? {
+						preserveData: {
+							openaiRemoteCompaction: {
+								version: "v2",
+								provider: model.provider,
+								usedTokens: SPECULATION_BAND_START,
+								replacementHistory: [retained, { type: "compaction", encrypted_content: "opaque-state" }],
+							},
+						},
+					}
+				: {},
+		);
+		await arm();
+		for (let i = 1; i <= 3; i++) {
+			sessionManager.appendMessage(userMessage(`follow-up ${i}`));
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START + i * 100, CONTEXT_WINDOW);
+			await waitForState("armed");
+		}
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		belowThreshold = false;
+		expect(defer(THRESHOLD + 1)).toBe(false);
+		await runThreshold(THRESHOLD + 1);
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(lastCompaction()?.summary).toBe("summary 2");
+	});
+
 	it("discards stale remote speculation when visible native replacement history exceeds recovery headroom", async () => {
 		useModel("openai", "gpt-5");
 		const nativeCompactionItem = { type: "compaction", encrypted_content: "opaque-state" };

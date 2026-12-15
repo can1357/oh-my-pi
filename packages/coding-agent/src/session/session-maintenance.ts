@@ -2927,13 +2927,13 @@ export class SessionMaintenance {
 		if (current) {
 			// One run at a time; a bridge result waits for the boundary that commits it.
 			if (!current.armed || current.bridge) return;
-			// Ordinary growth across the lead band shouldn't pay for a second
-			// summary. Branch and headroom checks can still invalidate the cut.
+			// Validate the snapshot here; the threshold pass checks whether a
+			// retained V2 history still leaves enough room to actually apply it.
 			const growth = contextTokens - current.armed.contextTokensAtStart;
 			const refreshBudget = Math.max(settings.keepRecentTokens, lead);
 			if (
 				(growth <= refreshBudget || isRecord(current.armed.result.preserveData?.anthropicCompaction)) &&
-				this.#armedSpeculationValid(current.armed, contextTokens)
+				this.#armedSpeculationValid(current.armed, "refresh", contextTokens)
 			)
 				return;
 			this.cancelSpeculation();
@@ -3110,7 +3110,7 @@ export class SessionMaintenance {
 		const run = this.#speculation;
 		if (run) {
 			if (run.armed) {
-				if (!this.#armedSpeculationValid(run.armed, contextTokens)) {
+				if (!this.#armedSpeculationValid(run.armed, "apply", contextTokens)) {
 					this.cancelSpeculation();
 					return false;
 				}
@@ -3245,6 +3245,7 @@ export class SessionMaintenance {
 	 */
 	#armedSpeculationValid(
 		armed: ArmedSpeculation,
+		purpose: "refresh" | "apply",
 		triggerContextTokens?: number,
 		pendingContextTokens?: number,
 	): boolean {
@@ -3265,6 +3266,11 @@ export class SessionMaintenance {
 			const keptIdx = branch.findIndex(entry => entry.id === armed.result.firstKeptEntryId);
 			if (keptIdx < 0 && !(nativeAnthropic && armed.result.firstKeptEntryId === "")) return false;
 		}
+		// V2 retains user text alongside the summary. Repeating the request
+		// after each small append pays to retain the same text again. Keep the
+		// snapshot until the real pass, which still runs all headroom checks.
+		const remote = armed.result.preserveData?.openaiRemoteCompaction;
+		if (purpose === "refresh" && isRecord(remote) && remote.version === "v2") return true;
 		const projected = this.#projectCompactedContextTokens({
 			...armed.result,
 			method: armed.method,
@@ -3343,7 +3349,7 @@ export class SessionMaintenance {
 		const settings = this.#compactionSettings;
 		if (settings.asyncEnabled === false) return undefined;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
-		if (!this.#armedSpeculationValid(run.armed, triggerContextTokens, pendingContextTokens)) {
+		if (!this.#armedSpeculationValid(run.armed, "apply", triggerContextTokens, pendingContextTokens)) {
 			logger.debug("Armed speculative compaction invalidated by branch growth or headroom check", {
 				method: run.armed.method,
 				snapshotLeafId: run.armed.snapshotLeafId,
