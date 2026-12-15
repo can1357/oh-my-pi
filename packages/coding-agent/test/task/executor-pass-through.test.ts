@@ -21,6 +21,7 @@ import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { scopeMCPManager } from "@oh-my-pi/pi-coding-agent/mcp/server-scope";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -595,6 +596,100 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		expect(forwarded?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
+});
+
+describe("runSubprocess scopes skills by `task.agentSkills`", () => {
+	const skill = (name: string, provider: string, level: "user" | "project"): Skill => {
+		const filePath = `/skills/${name}/SKILL.md`;
+		return {
+			name,
+			description: `${name}-description`,
+			filePath,
+			baseDir: `/skills/${name}`,
+			source: `${provider}:${level}`,
+			_source: { provider, providerName: "Test", path: filePath, level },
+		};
+	};
+	const parentSkills = [
+		skill("alpha", "native", "project"),
+		skill("beta", "agents", "user"),
+		skill("review-code", "plugin", "project"),
+		skill("review-docs", "plugin", "user"),
+	];
+	const parentNames = parentSkills.map(entry => entry.name);
+	const skillNames = (skills: readonly Skill[] | undefined) => skills?.map(entry => entry.name);
+
+	it("resolves keywords, booleans, project scope, and glob lists only for the exact agent key", async () => {
+		const cases: Array<{
+			label: string;
+			overrides: Record<string, string | boolean | string[]>;
+			expected: string[];
+		}> = [
+			{ label: "empty map keeps the parent list", overrides: {}, expected: parentNames },
+			{ label: "another agent's entry does not apply", overrides: { other: "none" }, expected: parentNames },
+			{ label: "none clears the list", overrides: { task: "none" }, expected: [] },
+			{ label: "false clears the list", overrides: { task: false }, expected: [] },
+			{ label: "an empty array clears the list", overrides: { task: [] }, expected: [] },
+			{
+				label: "CSV names and globs",
+				overrides: { task: "alpha,review-*" },
+				expected: ["alpha", "review-code", "review-docs"],
+			},
+			{
+				label: "array names and globs",
+				overrides: { task: ["alpha", "review-*"] },
+				expected: ["alpha", "review-code", "review-docs"],
+			},
+			{
+				label: "project scope keeps only project skills",
+				overrides: { task: "project" },
+				expected: ["alpha", "review-code"],
+			},
+			{
+				label: "project combines with CSV name patterns as a union",
+				overrides: { task: "project,review-docs" },
+				expected: ["alpha", "review-code", "review-docs"],
+			},
+			{
+				label: "project combines with array name patterns as a union",
+				overrides: { task: ["project", "review-docs"] },
+				expected: ["alpha", "review-code", "review-docs"],
+			},
+		];
+
+		for (const { label, overrides, expected } of cases) {
+			const settings = Settings.isolated({ "task.agentSkills": overrides });
+			const { result, forwarded } = await spawnWith({ settings, skills: parentSkills });
+			expect(result.exitCode).toBe(0);
+			expect(skillNames(forwarded?.skills), label).toEqual(expected);
+		}
+	}, 20_000);
+
+	it("keeps `project` an ordinary name glob in frontmatter `skills:`", async () => {
+		const literalProject = skill("project", "agents", "user");
+		const { result, forwarded } = await spawnWith({
+			skills: [literalProject],
+			agent: { ...taskAgent, skills: ["project"] },
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(skillNames(forwarded?.skills)).toEqual(["project"]);
+	});
+
+	it("un-narrows frontmatter with `*` or true only within the direct parent's list", async () => {
+		for (const value of ["*", true] as const) {
+			const narrowedParent = [parentSkills[0]!];
+			const settings = Settings.isolated({ "task.agentSkills": { task: value } });
+			const { result, forwarded } = await spawnWith({
+				settings,
+				skills: narrowedParent,
+				agent: { ...taskAgent, skills: ["beta"] },
+			});
+
+			expect(result.exitCode).toBe(0);
+			expect(skillNames(forwarded?.skills), String(value)).toEqual(["alpha"]);
+		}
+	});
 });
 
 describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {

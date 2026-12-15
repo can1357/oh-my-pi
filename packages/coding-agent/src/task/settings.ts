@@ -833,6 +833,29 @@ export const cfgTaskAgentMcp = register({
 	},
 });
 
+/** Per-agent skill visibility (agent name → `"*"`, `"none"`, `"project"`, or skill names/globs), replacing frontmatter `skills:`. */
+export const cfgTaskAgentSkills = register({
+	id: "task.agentSkills",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string | boolean | string[]>,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (!isRecord(raw)) throw new Error("Invalid task.agentSkills: expected a map of agent name to skills.");
+		for (const [agentName, value] of Object.entries(raw)) {
+			const valid =
+				typeof value === "string" ||
+				typeof value === "boolean" ||
+				(Array.isArray(value) && value.every(item => typeof item === "string"));
+			if (!valid) {
+				throw new Error(
+					`Invalid task.agentSkills.${agentName}: expected "*", "none", "project", or a list of skill names.`,
+				);
+			}
+		}
+	},
+});
+
 export const cfgTaskAgentPrewalkAuto = register({
 	id: "task.agentPrewalkAuto",
 	protocolDefault: ["rpc", "acp"],

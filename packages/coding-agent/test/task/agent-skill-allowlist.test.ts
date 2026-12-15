@@ -22,6 +22,28 @@ const workspace = useMockWorkspace("omp-agent-skill-allowlist-", "test/agent-ski
 
 /** The parent session's skills, in its listing order. */
 const SKILL_NAMES = ["alpha", "beta", "review-code", "review-docs"];
+/** The fixture skills project-scope filtering keeps, in listing order. */
+const PROJECT_SKILL_NAMES = ["alpha", "review-code"];
+
+function skillProvenance(name: string, filePath: string): Pick<Skill, "source" | "_source"> {
+	if (name === "alpha") {
+		return {
+			source: "native:project",
+			_source: { provider: "native", providerName: "OMP", path: filePath, level: "project" },
+		};
+	}
+	if (name === "beta") return { source: "project" };
+	if (name === "review-code") {
+		return {
+			source: "plugin:project",
+			_source: { provider: "plugin", providerName: "Plugin", path: filePath, level: "project" },
+		};
+	}
+	return {
+		source: "agents:user",
+		_source: { provider: "agents", providerName: "Agents", path: filePath, level: "user" },
+	};
+}
 
 function agent(name: string, fields: Partial<AgentDefinition> = {}): AgentDefinition {
 	return {
@@ -39,6 +61,7 @@ const AGENTS = [
 	agent("no-skills", { skills: [] }),
 	agent("some-skills", { skills: ["alpha", "review-*"] }),
 	agent("autoloads", { skills: [], autoloadSkills: ["beta"] }),
+	agent("autoloads-inherits", { autoloadSkills: ["beta"] }),
 ];
 
 /** A child's first main-loop request: the skills its system prompt lists and the skills whose bodies it carries. */
@@ -56,13 +79,13 @@ interface SkillParent {
 	close(): Promise<void>;
 }
 
-async function skillParent(): Promise<SkillParent> {
+async function skillParent(settingsOverrides: Record<string, unknown> = {}): Promise<SkillParent> {
 	const skills: Skill[] = [];
 	for (const name of SKILL_NAMES) {
 		const baseDir = workspace.join("skills", name);
 		const filePath = path.join(baseDir, "SKILL.md");
 		await Bun.write(filePath, `---\nname: ${name}\ndescription: ${name}-description\n---\n${name}-body\n`);
-		skills.push({ name, description: `${name}-description`, filePath, baseDir, source: "user" });
+		skills.push({ name, description: `${name}-description`, filePath, baseDir, ...skillProvenance(name, filePath) });
 	}
 	let requests: ChildRequest[] = [];
 	// Answers `done`, through `yield` when the run offers it. Only a child's main loop offers `read`.
@@ -101,6 +124,7 @@ async function skillParent(): Promise<SkillParent> {
 			"task.isolation.enabled": false,
 			"todo.enabled": false,
 			modelRoles: { default: selector, task: selector },
+			...settingsOverrides,
 		}),
 		authStorage,
 		modelRegistry,
@@ -181,6 +205,37 @@ it.each([
 	60_000,
 );
 
+// If this regresses, `task.agentSkills` either cannot narrow an agent without frontmatter skills, cannot replace a
+// frontmatter allowlist, or its project scope leaks user/plugin skills into the child through one of the spawn paths.
+it.each([
+	["task", (parent: SkillParent, agentName: string) => spawnTask(parent, agentName, `Configured-${agentName}`)],
+	["eval agent()", spawnEval],
+])(
+	"applies `task.agentSkills` exact-name entries through %s",
+	async (_path, spawn) => {
+		const parent = await skillParent({
+			"task.agentSkills": {
+				inherits: "project",
+				"no-skills": ["alpha", "review-*"],
+				"some-skills": "*",
+			},
+		});
+		try {
+			const inherits = await spawn(parent, "inherits");
+			const none = await spawn(parent, "no-skills");
+			const some = await spawn(parent, "some-skills");
+			expect({ inherits: inherits?.listed, none: none?.listed, some: some?.listed }).toEqual({
+				inherits: PROJECT_SKILL_NAMES,
+				none: ["alpha", "review-code", "review-docs"],
+				some: SKILL_NAMES,
+			});
+		} finally {
+			await parent.close();
+		}
+	},
+	60_000,
+);
+
 // If this regresses, an agent that autoloads a skill its allowlist leaves out loses that skill's body, lists the skill
 // in its prompt anyway, or cannot resolve the skill's own `skill://` resources.
 it("loads an autoloaded skill the allowlist leaves out, unlisted but still resolvable", async () => {
@@ -188,6 +243,26 @@ it("loads an autoloaded skill the allowlist leaves out, unlisted but still resol
 	try {
 		const request = await spawnTask(parent, "autoloads", "Autoloads");
 		const registry = localSession(AgentRegistry.global().get("Autoloads")?.session).skills.map(skill => ({
+			name: skill.name,
+			hidden: skill.hide === true,
+		}));
+		expect({ listed: request?.listed, loaded: request?.loaded, registry }).toEqual({
+			listed: [],
+			loaded: ["beta"],
+			registry: [{ name: "beta", hidden: true }],
+		});
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
+// If this regresses, a `task.agentSkills` narrowing drops the body of an autoloaded skill or makes it visible even
+// though the agent's own frontmatter declares no skill restriction.
+it("loads an autoloaded skill `task.agentSkills` leaves out, unlisted but still resolvable", async () => {
+	const parent = await skillParent({ "task.agentSkills": { "autoloads-inherits": "none" } });
+	try {
+		const request = await spawnTask(parent, "autoloads-inherits", "AutoloadsInherits");
+		const registry = localSession(AgentRegistry.global().get("AutoloadsInherits")?.session).skills.map(skill => ({
 			name: skill.name,
 			hidden: skill.hide === true,
 		}));
@@ -222,6 +297,41 @@ it("records a narrowed skill list in the child's session_init for cold revival",
 			inherits: { skills: undefined, hiddenSkills: undefined },
 			none: { skills: [], hiddenSkills: undefined },
 			some: { skills: ["alpha", "review-code", "review-docs"], hiddenSkills: undefined },
+			autoloads: { skills: ["beta"], hiddenSkills: ["beta"] },
+		});
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
+// If this regresses, cold revival either loses a narrowing applied only through `task.agentSkills` or keeps the old
+// frontmatter allowlist pinned after that setting explicitly widens the agent with `"*"`.
+it('records `task.agentSkills` narrowing in session_init, and no pin after a `"*"` override', async () => {
+	const parent = await skillParent({
+		"task.agentSkills": {
+			inherits: "project",
+			"no-skills": "none",
+			"some-skills": "*",
+			"autoloads-inherits": "none",
+		},
+	});
+	try {
+		const recorded = async (agentName: string) => {
+			const id = `ConfiguredRecording-${agentName}`;
+			await spawnTask(parent, agentName, id);
+			const entries = localSession(AgentRegistry.global().get(id)?.session).sessionManager.getEntries();
+			const init = extractSessionInit(entries);
+			return { skills: init?.skills, hiddenSkills: init?.hiddenSkills };
+		};
+		expect({
+			inherits: await recorded("inherits"),
+			none: await recorded("no-skills"),
+			some: await recorded("some-skills"),
+			autoloads: await recorded("autoloads-inherits"),
+		}).toEqual({
+			inherits: { skills: PROJECT_SKILL_NAMES, hiddenSkills: undefined },
+			none: { skills: [], hiddenSkills: undefined },
+			some: { skills: undefined, hiddenSkills: undefined },
 			autoloads: { skills: ["beta"], hiddenSkills: ["beta"] },
 		});
 	} finally {

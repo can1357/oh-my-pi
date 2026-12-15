@@ -92,6 +92,11 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
 }
 
+/** Whether `skill` is project-scoped by its discovery metadata. */
+export function isProjectSkill(skill: Skill): boolean {
+	return skill._source?.level === "project";
+}
+
 /**
  * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
  * but never edit the records `skill://` and the provenance checks resolve.

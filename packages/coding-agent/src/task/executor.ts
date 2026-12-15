@@ -65,11 +65,11 @@ import { type OverlayLayers, Settings } from "../config/settings";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
-import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
+import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
-import { parseAgentMcp } from "../discovery/helpers";
+import { parseAgentAllowlist } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
@@ -143,6 +143,7 @@ import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import type { WorkspaceTree } from "../workspace-tree";
+import { narrowedSubagentSkillsInit, resolveSubagentSkills } from "./agent-skills";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
@@ -5421,35 +5422,6 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 }
 
 /**
- * The parent skills the child session gets. Without an agent `skills` allowlist, `options.skills` unchanged; with
- * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
- * `skill://` references still resolve.
- */
-function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
-	const { skills, agent, autoloadSkills } = options;
-	if (skills === undefined || agent.skills === undefined) return skills;
-	const allowed = filterSkillsByAllowlist(skills, agent.skills);
-	const unlisted = (autoloadSkills ?? [])
-		.filter(skill => !allowed.some(kept => kept.name === skill.name))
-		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
-	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
-}
-
-/**
- * The `session_init` fields for an agent that declares a `skills` allowlist: the names of the skills the child got,
- * and which of them stay unlisted, so cold revival restores the same list. Empty when the agent declares none; a
- * revived child then rediscovers its skills.
- */
-function narrowedSkillsInit(
-	agent: AgentDefinition,
-	skills: readonly Skill[] | undefined,
-): { skills?: string[]; hiddenSkills?: string[] } {
-	if (agent.skills === undefined || skills === undefined) return {};
-	const hiddenSkills = skills.filter(skill => skill.hide === true).map(skill => skill.name);
-	return { skills: skills.map(skill => skill.name), ...(hiddenSkills.length > 0 ? { hiddenSkills } : {}) };
-}
-
-/**
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
@@ -5510,6 +5482,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 
 	const settings = options.settings ?? Settings.isolated();
+	const skillsResolution = resolveSubagentSkills({
+		settings,
+		agent,
+		skills: options.skills,
+		autoloadSkills: options.autoloadSkills,
+	});
 	// Per-agent advisor: the agent definition's `advisor` frontmatter or the
 	// `task.agentAdvisor` settings override (agent name → "on"/"off"/model
 	// pattern) pairs the spawned session with an advisor. Subagents default to
@@ -5993,7 +5971,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
 			const mcpOverrides = cfgTaskAgentMcp.get(settings);
 			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
-				? parseAgentMcp(mcpOverrides[agent.name])
+				? parseAgentAllowlist(mcpOverrides[agent.name])
 				: agent.mcp;
 			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
 			const parentMcp = options.mcpManager;
@@ -6073,7 +6051,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					noContextFiles: options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
-					skills: subagentSkills(options),
+					skills: skillsResolution.skills,
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
@@ -6325,7 +6303,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				memory: agent.memory,
-				...narrowedSkillsInit(agent, sessionSpec.options.skills),
+				...narrowedSubagentSkillsInit(skillsResolution),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				cacheRetention: options.cacheRetentionOverride,

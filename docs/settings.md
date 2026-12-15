@@ -941,6 +941,7 @@ memory:
 | `compaction.modelThresholds`             | record  | `{}`                                        | Per-model compaction limit keyed by `provider/model-id` or a `*`-terminated prefix (`deepseek/*`): a token base the compaction policy scales (`90000`), a fixed token trigger (`"f90000"`), or a percentage of the window (`"80%"`). See below. |
 | `compaction.modelThresholdsEnabled`      | boolean | `true`                                      | Whether `compaction.modelThresholds` applies. Subagents with a `task.agentCompactionThresholdOverrides` entry run with it off.                                                                                                                  |
 | `task.agentCompactionThresholdOverrides` | record  | `{}`                                        | Exact-name task/eval agent → compaction trigger: a positive token count (`90000`) or a percentage string (`"80%"`). See below.                                                                                                                  |
+| `task.agentSkills`                       | record  | `{}`                                        | Exact-name task/eval agent → skill visibility override: `"*"`/`true`, `"none"`/`false`/`[]`, `"project"`, or skill names/globs. Replaces frontmatter `skills:`; see below.                                                                    |
 | `compaction.reserveTokens`               | number  | _(unset)_                                   | Absolute reserve floor. When unset, the effective reserve is the larger of `16384` and 15% of the context window; if that default would leave no practical small-window budget, it falls back to the 15% reserve.                               |
 | `compaction.summaryMaxTokens`            | number  | _(unset)_                                   | Output budget for regular compaction summaries, replacing `min(0.8 × reserve, 16384)` and clamped to the model's output limit. Unset keeps the default; turn-prefix and remote summaries are unaffected.                                        |
 | `compaction.keepRecentTokens`            | number  | `20000`                                     | Recent-history token budget for summary compaction.                                                                                                                                                                                             |
@@ -993,6 +994,22 @@ task:
 - `null` clears an entry set by a lower-priority settings layer. Any other value fails settings load.
 - Agents without an entry — including agents spawned by an overridden agent — use the main session's `compaction.*` thresholds. The main session and Vibe workers are unaffected.
 - The resolved trigger is stored with the subagent session and reused when it is revived.
+
+Per-agent skill visibility for task/eval subagents:
+
+```yaml
+task:
+   agentSkills:
+      reviewer: project
+      scout: none
+      security-reviewer: [project, "review-*"]
+```
+
+- Keys are exact, case-sensitive agent names; there is no `"*"` default key. Agents without an entry keep their frontmatter `skills:` or unrestricted inheritance.
+- An entry replaces that agent's frontmatter `skills:`. `"*"` or `true` passes every skill the direct parent session has; `"none"`, `false`, or `[]` passes none.
+- `"project"` keeps only project-scope skills. It is a reserved dynamic group in this setting and may be combined with exact names or `Bun.Glob` patterns in a CSV string or array; the result is their union, so `[project, "review-*"]` keeps every project skill plus matching skills from any scope.
+- `"*"` and `"none"` are keywords only as the whole value; inside a list they are ordinary glob text. Any other string or string array filters by exact skill name or glob, like frontmatter `skills:`. The filter can only narrow the direct parent's already resolved skills, never recover skills an ancestor excluded.
+- Narrowed lists, including hidden `autoloadSkills`, are stored with the subagent session and reused when it is revived. See [Task agent discovery](./task-agent-discovery.md#agent-definition-shape).
 
 ### Appearance and terminal
 
