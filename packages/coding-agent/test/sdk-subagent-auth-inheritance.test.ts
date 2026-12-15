@@ -18,7 +18,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const PARENT = "parent-provider-session";
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
 
 function oauthCredential(suffix: string, orgId?: string): OAuthCredential {
 	return {

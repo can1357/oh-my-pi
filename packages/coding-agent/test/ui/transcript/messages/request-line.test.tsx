@@ -14,7 +14,7 @@ import {
 import { single } from "./harness";
 
 const T = 1_800_000_000_000;
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const traces: RequestTrace[] = [];
 
 afterEach(() => {

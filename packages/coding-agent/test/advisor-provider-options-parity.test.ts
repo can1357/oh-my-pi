@@ -55,7 +55,7 @@ describe("AgentSession advisor provider-options parity", () => {
 		modelRegistry = new ModelRegistry(authStorage, cacheDir.join("models.yml"), {
 			cacheDbPath: cacheDir.join("models.db"),
 		});
-		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 	});
 
 	afterAll(() => {
@@ -103,7 +103,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorStreamFn: capture,
 			...options.config,
 		});
-		session.settings.setModelRole("advisor", options.role ?? "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("advisor", options.role ?? "anthropic/claude-haiku-4-5");
 		options.beforeEnable?.(session);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();

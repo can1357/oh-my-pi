@@ -3,7 +3,7 @@ import { compact, generateHandoff } from "@oh-my-pi/pi-agent-core/compaction";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply, userMessage } from "./helpers/tagent2";
+import { makePreparation, SPLIT_TURN, haiku, spyComplete, textReply, userMessage } from "./helpers/tagent2";
 
 // Regression: compaction summarizers hardcoded `reasoning: Effort.High`, ignoring the user's
 // thinking selection (and failing on models without effort support, e.g. xai-oauth/grok-build).
@@ -16,10 +16,10 @@ afterEach(() => {
 });
 
 const cases: [string, () => Model, ThinkingLevel | undefined, Effort | undefined][] = [
-	["default on Anthropic", sonnet, undefined, Effort.High],
-	["Off on Anthropic", sonnet, ThinkingLevel.Off, undefined],
-	["Low on Anthropic", sonnet, ThinkingLevel.Low, Effort.Low],
-	["Inherit on Anthropic", sonnet, ThinkingLevel.Inherit, Effort.High],
+	["default on Anthropic", haiku, undefined, Effort.High],
+	["Off on Anthropic", haiku, ThinkingLevel.Off, undefined],
+	["Low on Anthropic", haiku, ThinkingLevel.Low, Effort.Low],
+	["Inherit on Anthropic", haiku, ThinkingLevel.Inherit, Effort.High],
 	// grok-build has no supported efforts, so the clamp drops reasoning.
 	["High on grok-build", grokBuild, ThinkingLevel.High, undefined],
 ];

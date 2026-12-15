@@ -16,7 +16,7 @@ const image: ImageContent = { type: "image", data: PNG_B64, mimeType: "image/png
 const decorated = { ...image, url: BLOB_URL };
 const text = { type: "text", text: "what is in these?" } as const;
 const images = [text, decorated, image];
-const anthropic = getBundledModel("anthropic", "claude-sonnet-4-5") as Model<"anthropic-messages">;
+const anthropic = getBundledModel("anthropic", "claude-haiku-4-5") as Model<"anthropic-messages">;
 const google = getBundledModel("google", "gemini-2.5-flash") as Model<"google-generative-ai">;
 const providerImage = (providerFile: ProviderFileReference) => ({ ...decorated, providerFile });
 

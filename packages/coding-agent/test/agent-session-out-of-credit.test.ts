@@ -19,7 +19,7 @@ beforeEach(() => vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined))
 afterEach(() => vi.restoreAllMocks());
 
 /** First request fails with `failure`, later ones answer; `retry.maxDelayMs` sits at the ceiling a user raises for long quota windows. */
-function setup(failure: string, provider = "anthropic", modelId = "claude-sonnet-4-5") {
+function setup(failure: string, provider = "anthropic", modelId = "claude-haiku-4-5") {
 	h.auth.keys.setRuntime(provider, `${provider}-test-key`);
 	const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
 	const { session, mock } = h.create({

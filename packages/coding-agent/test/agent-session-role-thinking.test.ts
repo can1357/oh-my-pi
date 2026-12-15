@@ -51,7 +51,7 @@ describe("AgentSession role model thinking behavior", () => {
 		fixtureDir.removeSync();
 	});
 
-	const sonnet45 = () => anthropic("claude-sonnet-4-5");
+	const haiku45 = () => anthropic("claude-haiku-4-5");
 	const sonnet46 = () => anthropic("claude-sonnet-4-6");
 	const selector = (model: Model) => `${model.provider}/${model.id}`;
 	const classifier = () => vi.spyOn(autoThinkingClassifier, "classifyDifficulty");
@@ -78,7 +78,7 @@ describe("AgentSession role model thinking behavior", () => {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model: options.model ?? sonnet45(),
+				model: options.model ?? haiku45(),
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
@@ -103,7 +103,7 @@ describe("AgentSession role model thinking behavior", () => {
 	}
 
 	/** Session on `model` with a stubbed agent loop, switched to auto thinking. */
-	function autoSession(model = sonnet45()) {
+	function autoSession(model = haiku45()) {
 		createSession({ model, thinking: Effort.High, roles: { default: selector(model) } });
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		session.setThinkingLevel(AUTO_THINKING);
@@ -112,7 +112,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 	/** Persistent auto-by-default session with a stubbed agent loop. */
 	function persistentAutoSession() {
-		const model = sonnet45();
+		const model = haiku45();
 		createSession({ model, thinking: resolveProvisionalAutoLevel(model), auto: true, persistent: true });
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 	}
@@ -158,14 +158,14 @@ describe("AgentSession role model thinking behavior", () => {
 	it("re-applies explicit role thinking each time that role is selected", async () => {
 		createSession({
 			thinking: Effort.High,
-			roles: { default: selector(sonnet45()), slow: `${selector(sonnet46())}:off` },
+			roles: { default: selector(haiku45()), slow: `${selector(sonnet46())}:off` },
 		});
 		const cycle = () => session.cycleRoleModels(["default", "slow"]);
 
 		expect(await cycle()).toMatchObject({ role: "slow", model: { id: "claude-sonnet-4-6" }, thinkingLevel: "off" });
 		expect(session.thinkingLevel).toBe("off");
 		session.setThinkingLevel(Effort.High);
-		expect(await cycle()).toMatchObject({ role: "default", model: { id: "claude-sonnet-4-5" } });
+		expect(await cycle()).toMatchObject({ role: "default", model: { id: "claude-haiku-4-5" } });
 		expect(session.thinkingLevel).toBe(Effort.High);
 		expect(await cycle()).toMatchObject({ role: "slow", thinkingLevel: "off" });
 		expect(session.thinkingLevel).toBe("off");
@@ -174,7 +174,7 @@ describe("AgentSession role model thinking behavior", () => {
 	it("activates auto thinking when cycling into a role whose value carries an explicit :auto suffix", async () => {
 		createSession({
 			thinking: Effort.High,
-			roles: { default: selector(sonnet45()), smol: `${selector(sonnet46())}:auto` },
+			roles: { default: selector(haiku45()), smol: `${selector(sonnet46())}:auto` },
 		});
 
 		expect(await session.cycleRoleModels(["default", "smol"])).toMatchObject({
@@ -189,7 +189,7 @@ describe("AgentSession role model thinking behavior", () => {
 		createSession({
 			thinking: Effort.Medium,
 			roles: {
-				default: selector(sonnet45()),
+				default: selector(haiku45()),
 				smol: `${selector(sonnet46())}:low`,
 				slow: `${opus}:high`,
 				plan: `${opus}:off`,
@@ -218,7 +218,7 @@ describe("AgentSession role model thinking behavior", () => {
 	])("persists the default role from $role (available=$available)", async ({ role, id, available, suffix }) => {
 		createSession({ thinking: Effort.High, roles: { default: role } });
 		if (id) {
-			const literalModel = { ...sonnet45(), id };
+			const literalModel = { ...haiku45(), id };
 			vi.spyOn(modelRegistry, "getAll").mockReturnValue([...modelRegistry.getAll("all"), literalModel]);
 			if (available) {
 				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([...modelRegistry.getAvailable(), literalModel]);
@@ -231,9 +231,9 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it.each([
-		// sonnet-4-6 has no xhigh; budget-mode sonnet-4-5 tops out at xhigh.
+		// sonnet-4-6 has no xhigh; budget-mode haiku-4-5 tops out at xhigh.
 		["claude-sonnet-4-6", Effort.XHigh, Effort.High],
-		["claude-sonnet-4-5", Effort.Max, Effort.XHigh],
+		["claude-haiku-4-5", Effort.Max, Effort.XHigh],
 	])("clamps unsupported selections on %s (%s → %s)", (modelId, requested, expected) => {
 		createSession({ model: anthropic(modelId) });
 		session.setThinkingLevel(requested);
@@ -275,7 +275,7 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it("cycles through off and auto before returning to effort levels", () => {
-		const model = sonnet45();
+		const model = haiku45();
 		const { agent } = createSession({ model, thinking: Effort.High });
 		const provisional = resolveProvisionalAutoLevel(model);
 
@@ -367,7 +367,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 	it("drops a classification that finishes after another model is selected", async () => {
 		autoSession(anthropic("claude-opus-4-7"));
-		const picked = sonnet45();
+		const picked = haiku45();
 		await promptWhileClassifying("Plan the storage migration", Effort.Max, () => session.setModel(picked));
 
 		// The picked model keeps the level auto starts it on, as when classification fails.
@@ -396,7 +396,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 		expect(classifierSpy).toHaveBeenCalledTimes(resolved ? 1 : 0);
 		if (resolved) expect(classifierSpy.mock.calls[0]?.[0]?.request).toContain("implement the focused parser fix");
-		expectAuto(resolved ?? resolveProvisionalAutoLevel(sonnet45()), resolved);
+		expectAuto(resolved ?? resolveProvisionalAutoLevel(haiku45()), resolved);
 	});
 
 	it("keeps auto active on resume (pending until the next turn reclassifies)", async () => {
@@ -467,7 +467,7 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it("settles auto on the running level when a run starts without a user turn", async () => {
-		const model = sonnet45();
+		const model = haiku45();
 		const mock = createMockModel({ provider: "anthropic", handler: async () => ({ content: ["ack"] }) });
 		createSession({ model, auto: true, streamFn: mock.stream });
 		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
@@ -486,8 +486,8 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it.each([
-		// sonnet-4-5 has no max tier, so the ultrathink jump clamps to xhigh.
-		["anthropic", "claude-sonnet-4-5", Effort.XHigh],
+		// haiku-4-5 has no max tier, so the ultrathink jump clamps to xhigh.
+		["anthropic", "claude-haiku-4-5", Effort.XHigh],
 		["anthropic", "claude-opus-4-7", Effort.Max],
 		["openai-codex", "gpt-6.3-astra", Effort.Max],
 	] as const)("maps ultrathink prompts on %s/%s to %s", async (provider, modelId, expected) => {
@@ -515,7 +515,7 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it("ignores a stale recorded role and cycles from the active model", async () => {
-		createSession({ thinking: Effort.High, roles: { default: selector(sonnet45()), slow: selector(sonnet46()) } });
+		createSession({ thinking: Effort.High, roles: { default: selector(haiku45()), slow: selector(sonnet46()) } });
 		// A model_change for "slow" without switching models: the state another surface (/model) leaves behind.
 		session.sessionManager.appendModelChange(selector(sonnet46()), "slow");
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("slow");

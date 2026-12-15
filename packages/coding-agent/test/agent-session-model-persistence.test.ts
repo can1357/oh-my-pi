@@ -31,11 +31,11 @@ function anthropic(id: string): Model<Api> {
 }
 
 const glm = getBundledModel("openrouter", "z-ai/glm-4.7")!;
-const sonnet45 = anthropic("claude-sonnet-4-5");
+const haiku45 = anthropic("claude-haiku-4-5");
 const sonnet46 = anthropic("claude-sonnet-4-6");
 const modelValue = (model: Model<Api>) => `${model.provider}/${model.id}`;
 const routing = formatModelStringWithRouting;
-const S45 = modelValue(sonnet45);
+const H45 = modelValue(haiku45);
 const S46 = modelValue(sonnet46);
 const GLM = "openrouter/z-ai/glm-4.7";
 
@@ -123,7 +123,7 @@ describe("AgentSession model persistence", () => {
 		const created = new AgentSession({
 			agent: new Agent({
 				initialState: {
-					model: options.initialModel ?? sonnet45,
+					model: options.initialModel ?? haiku45,
 					systemPrompt: ["Test"],
 					tools: [],
 					messages: [],
@@ -165,14 +165,14 @@ describe("AgentSession model persistence", () => {
 		sdkSession(await SessionManager.open(file, path.join(tempDir.path(), "startup")), settings);
 
 	it("switches the active model without persisting unless requested, announcing only real changes", async () => {
-		const created = createSession({ modelRoles: { default: S45 } });
+		const created = createSession({ modelRoles: { default: H45 } });
 		const changed = countModelChanged(created.session);
 
 		await created.session.setModel(sonnet46);
 		await created.session.setModel(sonnet46);
 
 		expect(created.session.model?.id).toBe(sonnet46.id);
-		expect(created.settings.getModelRole("default")).toBe(S45);
+		expect(created.settings.getModelRole("default")).toBe(H45);
 		expect(changed.count).toBe(1);
 		expect(await created.session.setModel(sonnet46, "default", { persist: true })).toEqual({ switched: true });
 		expect(created.settings.getModelRole("default")).toBe(S46);
@@ -267,7 +267,7 @@ describe("AgentSession model persistence", () => {
 	});
 
 	it.each([
-		["models", { default: S45, smol: `${S46}:high` }, sonnet45, [S46, S45]],
+		["models", { default: H45, smol: `${S46}:high` }, haiku45, [S46, H45]],
 		["routes of the same model", { default: `${GLM}@cerebras`, smol: `${GLM}@sambanova` }, undefined, undefined],
 	] as const)(
 		"cycles role %s both ways without rewriting the configured roles",
@@ -367,9 +367,9 @@ describe("AgentSession model persistence", () => {
 			// An ephemeral (fallback) model is never restored; the session's default is.
 			[EPHEMERAL_MODEL_CHANGE_ROLE, cerebras, sambanova, cerebras],
 			[TEMPORARY_MODEL_CHANGE_ROLE, GLM, GLM, GLM],
-			["smol", S45, S46, S46],
+			["smol", H45, S46, S46],
 			// The last role's model is gone: the session's default wins over the configured default.
-			["smol", S45, "anthropic/not-loaded-anymore", S45],
+			["smol", H45, "anthropic/not-loaded-anymore", H45],
 		] as const)("restores %s from %s then %s as %s", async (role, defaultSelector, lastSelector, expected) => {
 			const targetSessionFile = await writeRoleModelSession(defaultSelector, lastSelector, role);
 			if (restorePath === "startup resume") {
@@ -420,11 +420,11 @@ describe("AgentSession model persistence", () => {
 
 	it("activates auto thinking on startup resume when modelRoles.default carries an explicit :auto suffix", async () => {
 		const resumed = await resumeFile(
-			await writeRoleModelSession(S45, S45, "default"),
-			settingsWith({ default: `${S45}:auto` }),
+			await writeRoleModelSession(H45, H45, "default"),
+			settingsWith({ default: `${H45}:auto` }),
 		);
 
-		expect(resumed.model?.id).toBe(sonnet45.id);
+		expect(resumed.model?.id).toBe(haiku45.id);
 		expect(resumed.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
@@ -450,7 +450,7 @@ describe("AgentSession model persistence", () => {
 			type: "message",
 			message: {
 				...createAssistantMessage(""),
-				model: sonnet45.id,
+				model: haiku45.id,
 				content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "state.txt" } }],
 				stopReason: "toolUse",
 			},
@@ -472,24 +472,24 @@ describe("AgentSession model persistence", () => {
 			["a first user message", userTail],
 			["a tool result", toolResultTail],
 		])("marks the turn ending in %s aborted with the selected model, keeping history", async (_tail, tail) => {
-			const file = await writeSessionFile({ type: "model_change", model: S45 }, ...tail, {
+			const file = await writeSessionFile({ type: "model_change", model: H45 }, ...tail, {
 				type: "custom",
 				customType: "session_exit",
 				data: { reason: "exit", kind: "process_exit", recordedAt: "2026-07-11T02:20:08.800Z" },
 			});
 			if (restorePath === "startup resume") {
-				await resumeFile(file, settingsWith({ default: S45 }));
+				await resumeFile(file, settingsWith({ default: H45 }));
 			} else {
 				await expect(createSession({ persist: true }).session.switchSession(file)).resolves.toBe(true);
 			}
 
-			expect(session!.model?.id).toBe(sonnet45.id);
+			expect(session!.model?.id).toBe(haiku45.id);
 			const messages = session!.sessionManager.buildSessionContext({ transcript: true }).messages;
 			expect(messages.at(-1)).toMatchObject({
 				role: "assistant",
-				api: sonnet45.api,
-				provider: sonnet45.provider,
-				model: sonnet45.id,
+				api: haiku45.api,
+				provider: haiku45.provider,
+				model: haiku45.id,
 				content: [],
 				stopReason: "aborted",
 				errorMessage: "Previous OMP process exited before completing the turn.",
@@ -538,12 +538,12 @@ describe("AgentSession model persistence", () => {
 	/** Resumes a session whose archive was compacted on the official Anthropic API. */
 	function resumeArchivedSession() {
 		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "archived"));
-		sessionManager.appendModelChange(S45);
+		sessionManager.appendModelChange(H45);
 		appendFrameArchive(
 			sessionManager,
 			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() }),
 		);
-		return sdkSession(sessionManager, settingsWith({ default: S45 }));
+		return sdkSession(sessionManager, settingsWith({ default: H45 }));
 	}
 
 	it("restores a snapcompact archive at the resumed model's frame payload budget", async () => {
@@ -585,7 +585,7 @@ describe("AgentSession model persistence", () => {
 		["setModel", 1, getBundledModel("openrouter", "anthropic/claude-sonnet-4.5")],
 		["setModelTemporary", 1, getBundledModel("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")],
 		// Between official Anthropic models the byte budget stays, so every frame is kept.
-		["setModel", 3, anthropic("claude-sonnet-4-5-20250929")],
+		["setModel", 3, anthropic("claude-haiku-4-5-20251001")],
 	] as const)(
 		"after %s from the official Anthropic API the next request carries %d archive frame(s)",
 		async (switchPath, count, target) => {
@@ -617,14 +617,14 @@ describe("AgentSession model persistence", () => {
     baseUrl: https://anthropic-proxy.example.com
     apiKey: test-key
     models:
-      - id: claude-sonnet-4-5
+      - id: claude-haiku-4-5
         input: [text, image]
         contextWindow: 200000
         maxTokens: 64000
 `,
 			);
 			const modelRegistry = new ModelRegistry(sharedAuthStorage, modelsPath);
-			const targetModel = modelRegistry.find(toProvider, "claude-sonnet-4-5")!;
+			const targetModel = modelRegistry.find(toProvider, "claude-haiku-4-5")!;
 			const target = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "target"));
 			target.appendModelChange(modelValue(targetModel));
 			const firstKeptEntryId = target.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
@@ -637,7 +637,7 @@ describe("AgentSession model persistence", () => {
 			appendFrameArchive(target, firstKeptEntryId);
 			await target.flush();
 			const created = createSession({
-				initialModel: modelRegistry.find(fromProvider, "claude-sonnet-4-5")!,
+				initialModel: modelRegistry.find(fromProvider, "claude-haiku-4-5")!,
 				persist: true,
 				modelRegistry,
 			}).session;
@@ -650,10 +650,10 @@ describe("AgentSession model persistence", () => {
 	);
 
 	it.each([
-		[TEMPORARY_MODEL_CHANGE_ROLE, [S46, S45]],
+		[TEMPORARY_MODEL_CHANGE_ROLE, [S46, H45]],
 		// Ephemeral fallback restores list only the default model.
-		[EPHEMERAL_MODEL_CHANGE_ROLE, [S45]],
+		[EPHEMERAL_MODEL_CHANGE_ROLE, [H45]],
 	] as const)("lists restorable models for a %s last role", (role, expected) => {
-		expect(getRestorableSessionModels({ default: S45, [role]: S46 }, role)).toEqual([...expected]);
+		expect(getRestorableSessionModels({ default: H45, [role]: S46 }, role)).toEqual([...expected]);
 	});
 });

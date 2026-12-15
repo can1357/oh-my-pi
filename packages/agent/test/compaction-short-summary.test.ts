@@ -4,7 +4,7 @@ import { type CompactionSettings, compact, type SummaryOptions } from "@oh-my-pi
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
-import { makePreparation, sonnet, textReply } from "./helpers/tagent2";
+import { makePreparation, haiku, textReply } from "./helpers/tagent2";
 
 // The short summary is a display-only field: its failure modes must not discard a
 // completed full summary, while cancellation still cancels the whole compaction.
@@ -20,7 +20,7 @@ function completeWith(shortReply: () => AssistantMessage): SummaryOptions["compl
 
 const run = (
 	options: SummaryOptions,
-	model: Model = sonnet(),
+	model: Model = haiku(),
 	signal?: AbortSignal,
 	remote: Partial<CompactionSettings> = {},
 ) => compact(makePreparation({}, remote), model, "key", undefined, signal, { oneshotRetry: false, ...options });

@@ -56,7 +56,7 @@ const extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(),
 const mock = createMockModel({ handler: { content: ["ok"] } });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
 const session = new AgentSession({

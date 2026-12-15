@@ -100,9 +100,9 @@ describe("createAgentSession job widgets", () => {
 			cwd: tempDir,
 			agentDir: path.join(tempDir, "agent"),
 			modelRegistry,
-			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			model: getBundledModel("anthropic", "claude-haiku-4-5"),
 			sessionManager: SessionManager.inMemory(tempDir),
-			settings: Settings.isolated({ modelRoles: { widget: "anthropic/claude-sonnet-4-5" }, ...overrides }),
+			settings: Settings.isolated({ modelRoles: { widget: "anthropic/claude-haiku-4-5" }, ...overrides }),
 			hasUI,
 		}));
 		const manager = session.asyncJobManager!;

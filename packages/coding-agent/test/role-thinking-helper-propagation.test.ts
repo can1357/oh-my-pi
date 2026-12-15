@@ -9,7 +9,7 @@ import { getTestModel } from "./helpers/model-fixtures";
 afterEach(() => vi.restoreAllMocks());
 
 function setup(reply: string, { reasoning = true, smol = "@default:minimal" } = {}) {
-	const bundled = getTestModel("anthropic", test => test.id === "claude-sonnet-4-5");
+	const bundled = getTestModel("anthropic", test => test.id === "claude-haiku-4-5");
 	const model = { ...bundled, reasoning };
 	const settings = Settings.isolated({ modelRoles: { default: `${model.provider}/${model.id}:high`, smol } });
 	const registry = {

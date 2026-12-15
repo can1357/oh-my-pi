@@ -325,7 +325,7 @@ describe("RpcInputDispatcher", () => {
 	test("a prompt blocked on admission does not hold up abort (RPC queue must keep flowing during vision preprocessing)", async () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		const mock = createMockModel({ responses: [{ content: ["should not run before release"] }] });
 		const session = new AgentSession({
 			agent: new Agent({

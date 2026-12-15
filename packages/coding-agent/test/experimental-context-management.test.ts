@@ -49,7 +49,7 @@ function assistant(text: string): AssistantMessage {
 		content: [{ type: "text", text }],
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "stop",
 		usage: {
 			input: 100,
@@ -105,7 +105,7 @@ describe("experimental context management", () => {
 	});
 
 	function bundledModel(): Model {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		return model;
 	}

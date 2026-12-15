@@ -8,7 +8,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgPrewalkEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
+import { haiku, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 const isCustom = (customType: string) => (message: AgentMessage) =>
 	message.role === "custom" && message.customType === customType;
@@ -19,7 +19,7 @@ const todoWriteDone: MockResponse[] = [toolCallResponse("todo"), toolCallRespons
 
 describe("AgentSession /prewalk off", () => {
 	const harness = useSessionHarness();
-	const primary = sonnet();
+	const primary = haiku();
 	const target = getBundledModel("anthropic", "claude-sonnet-4-6")!;
 	const primaryId = `${primary.provider}/${primary.id}`;
 	const targetId = `${target.provider}/${target.id}`;

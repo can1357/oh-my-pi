@@ -41,7 +41,7 @@ import {
 	type RetryFallbackHarness,
 	retriesExhaustedErrorStream,
 	retrySettings,
-	SONNET,
+	SONNET46,
 	sel,
 	textStream,
 	turn,
@@ -129,7 +129,7 @@ async function promptRenderingFallback(
 	const stats = { rebuilds: 0 };
 	const run: FallbackRun = h.fallback({
 		chains: [MINI],
-		respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		respond: { [HAIKU]: { throw: OVERLOADED_503 } },
 		...setup,
 		session: {
 			toolRegistry: new Map(),
@@ -146,7 +146,7 @@ async function promptRenderingFallback(
 
 const modelPrompt = (run: FallbackRun): string => `model:${sel(run.session.model!)}`;
 
-const ADVISOR_HIGH = `${SONNET}:high`;
+const ADVISOR_HIGH = `${HAIKU}:high`;
 const FAIL_CLOSED = { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "fail-closed" };
 
 function usageHealthReport(reserve: boolean): ModelUsageHealth {
@@ -221,7 +221,7 @@ function readLoopAdvisorRun(h: RetryFallbackHarness, flash: Reply[]) {
 	const run = advisorRun(h, {
 		chains: { advisor: [FLASH] },
 		roles: { advisor: ADVISOR_HIGH },
-		respond: { [SONNET]: [{ throw: ADVISOR_QUOTA_1S }], [FLASH]: flash },
+		respond: { [HAIKU]: [{ throw: ADVISOR_QUOTA_1S }], [FLASH]: flash },
 		session: { advisorTools: fixedAdvisorTools(tool) },
 	});
 	return { ...run, moves };
@@ -280,7 +280,7 @@ async function turnAfterSignedSeed({ session, agent }: FallbackRun): Promise<voi
 	await turn(session, "Seed signed thinking");
 	const seeded = agent.state.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 	if (!seeded) throw new Error("Expected seeded assistant message");
-	const signer = bundled(SONNET);
+	const signer = bundled(HAIKU);
 	seeded.api = signer.api;
 	seeded.provider = signer.provider;
 	seeded.model = signer.id;
@@ -293,7 +293,7 @@ function finalizeAnthropic429(message: string): () => Promise<AIError.FinalizeRe
 		AIError.finalize(Object.assign(new Error(message), { status: 429 }), {
 			api: "anthropic-messages",
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 		});
 }
 
@@ -306,7 +306,7 @@ function finalizeVetoed503(message: string): () => Promise<AIError.FinalizeResul
 				`503 {"type":"error","error":{"type":"api_error","message":"${message}"}}`,
 				new Headers({ "x-should-retry": "false" }),
 			),
-			{ api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
+			{ api: "anthropic-messages", provider: "anthropic", model: "claude-haiku-4-5" },
 		);
 }
 
@@ -414,19 +414,19 @@ async function primedFallback(
 	setup: { fallback?: string; settings?: Readonly<Record<string, unknown>>; tools?: AgentTool[] } = {},
 ): Promise<FallbackRun> {
 	const advance = frozenClock();
-	const fallback = setup.fallback ?? HAIKU;
+	const fallback = setup.fallback ?? SONNET46;
 	const run: FallbackRun = h.fallback({
 		chains: [fallback],
 		settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1, ...setup.settings },
 		agent: { state: { tools: setup.tools ?? [] } },
 		session: { toolRegistry: registryOf(setup.tools ?? []) },
 		respond: (model, { attempt }) => {
-			if (sel(model) === SONNET) return attempt === 0 ? RATE_LIMITED : { content: ["answer"] };
+			if (sel(model) === HAIKU) return attempt === 0 ? RATE_LIMITED : { content: ["answer"] };
 			return attempt === 1 ? reply(run, model, advance) : { content: ["answer"] };
 		},
 	});
 	await turn(run.session, "Fall back inside the primary's cooldown");
-	expect(run.requested).toEqual([SONNET, fallback]);
+	expect(run.requested).toEqual([HAIKU, fallback]);
 	expect(sel(run.session.model!)).toBe(fallback);
 	return run;
 }
@@ -440,7 +440,7 @@ async function useWindowedRegistry(h: RetryFallbackHarness): Promise<(selector: 
 	if (!windowedRegistry) {
 		const configPath = path.join(h.tempDir.path(), "windowed-models.json");
 		const providers = {
-			anthropic: { modelOverrides: { "claude-sonnet-4-5": { contextWindow: 1_000_000 } } },
+			anthropic: { modelOverrides: { "claude-haiku-4-5": { contextWindow: 1_000_000 } } },
 			openai: {
 				modelOverrides: {
 					"gpt-4o-mini": { contextWindow: 4000, contextPromotionTarget: GPT4O },
@@ -704,19 +704,19 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested, contexts, events } = h.fallback({
 			chains: [MINI, GPT4O],
 			respond: {
-				[SONNET]: { throw: "overloaded_error: provider returned error 503" },
+				[HAIKU]: { throw: "overloaded_error: provider returned error 503" },
 				[MINI]: { throw: "service unavailable: 503 overloaded" },
 			},
 		});
 
 		await turn(session, "Recover from rate limits");
 
-		expect(requested).toEqual([SONNET, MINI, GPT4O]);
+		expect(requested).toEqual([HAIKU, MINI, GPT4O]);
 		expect(new Set(contexts.map(context => JSON.stringify(context))).size).toBe(1);
 		expect(sel(session.model!)).toBe(GPT4O);
 		expect(events("auto_retry_start").map(event => event.delayMs)).toEqual([0, 0]);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "default", "overloaded_error: provider returned error 503"),
+			applied(HAIKU, MINI, "default", "overloaded_error: provider returned error 503"),
 			applied(MINI, GPT4O, "default", "service unavailable: 503 overloaded"),
 		]);
 		expect(events("auto_retry_end")).toMatchObject([{ success: true, attempt: 2 }]);
@@ -778,7 +778,7 @@ describe("AgentSession retry fallback", () => {
 	it.each([
 		{
 			cause: "a failed request",
-			model: SONNET,
+			model: HAIKU,
 			to: MINI,
 			failure: { errorMessage: "overloaded_error: provider returned error 503" },
 			trigger: "request-error",
@@ -786,7 +786,7 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			cause: "a turn the agent loop stopped",
-			model: SONNET,
+			model: HAIKU,
 			to: MINI,
 			failure: { errorMessage: SOFT_TOOL_ABORT, errorFromAgentLoop: true },
 			trigger: "agent-loop",
@@ -813,7 +813,7 @@ describe("AgentSession retry fallback", () => {
 		async ({ model, to, failure, trigger, notice }) => {
 			const { session, sessionManager, events } = h.fallback({
 				model,
-				chains: model === SONNET ? [MINI] : undefined,
+				chains: model === HAIKU ? [MINI] : undefined,
 				respond: { [model]: errorStream(bundled(model), failure) },
 			});
 
@@ -842,12 +842,12 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Work while the primary is logged out");
 		expect(requested).toEqual([GPT4O]);
 		expect(events("retry_fallback_applied")).toEqual([
-			{ ...applied(SONNET, GPT4O, "anthropic/*", ""), reason: "no credential for anthropic" },
+			{ ...applied(HAIKU, GPT4O, "anthropic/*", ""), reason: "no credential for anthropic" },
 		]);
 
 		primaryCredential = true;
 		await turn(session, "Work after the primary logs back in");
-		expect(requested).toEqual([GPT4O, SONNET]);
+		expect(requested).toEqual([GPT4O, HAIKU]);
 		expect(session.model?.provider).toBe("anthropic");
 	});
 
@@ -874,7 +874,7 @@ describe("AgentSession retry fallback", () => {
 
 		expect(sel(session.model!)).toBe(MINI);
 		expect(stats.rebuilds).toBe(1);
-		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${MINI}`]]);
+		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${HAIKU}`], [`model:${MINI}`]]);
 		// A deliberate switch onto the model the head was already folded for keeps that head.
 		await session.setModel(bundled(MINI));
 		expect(stats.rebuilds).toBe(1);
@@ -888,7 +888,7 @@ describe("AgentSession retry fallback", () => {
 		const { session } = await promptRenderingFallback(h, modelPrompt, {
 			settings: { "retry.fallbackRevertPolicy": "cooldown-expiry" },
 			respond: model =>
-				sel(model) === SONNET && primaryDown
+				sel(model) === HAIKU && primaryDown
 					? { throw: "rate limit exceeded retry-after-ms=200" }
 					: { content: [`served by ${model.id}`] },
 		});
@@ -904,8 +904,8 @@ describe("AgentSession retry fallback", () => {
 		now += 240;
 		await turn(session, "Cooldown expired: revert to the primary");
 
-		expect(sel(session.model!)).toBe(SONNET);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${SONNET}`]);
+		expect(sel(session.model!)).toBe(HAIKU);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${HAIKU}`]);
 	});
 
 	it("hops to the chain owned by a fallback that is the last entry of the chain it came from", async () => {
@@ -913,17 +913,17 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested, events } = h.fallback({
 			chains: { default: [MINI], [MINI]: [GPT4O] },
 			respond: {
-				[SONNET]: { throw: OVERLOADED_503 },
+				[HAIKU]: { throw: OVERLOADED_503 },
 				[MINI]: { throw: "503 Hosted inference is temporarily unavailable" },
 			},
 		});
 
 		await turn(session, "Recover across two chains");
 
-		expect(requested).toEqual([SONNET, MINI, GPT4O]);
+		expect(requested).toEqual([HAIKU, MINI, GPT4O]);
 		expect(sel(session.model!)).toBe(GPT4O);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "default", OVERLOADED_503),
+			applied(HAIKU, MINI, "default", OVERLOADED_503),
 			applied(MINI, GPT4O, MINI, "503 Hosted inference is temporarily unavailable"),
 		]);
 	});
@@ -935,13 +935,13 @@ describe("AgentSession retry fallback", () => {
 			chains: [MINI],
 			roles: { default: GPT4O },
 			settings: { "retry.maxDelayMs": 100 },
-			respond: { [SONNET]: [{ throw: RETRY_AFTER_3H }] },
+			respond: { [HAIKU]: [{ throw: RETRY_AFTER_3H }] },
 		});
 
 		await turn(session, "Recover from a long provider wait on an off-role model");
 
-		expect(events("retry_fallback_applied")).toEqual([applied(SONNET, GPT4O, "default", RETRY_AFTER_3H)]);
-		expect(requested).toEqual([SONNET, GPT4O]);
+		expect(events("retry_fallback_applied")).toEqual([applied(HAIKU, GPT4O, "default", RETRY_AFTER_3H)]);
+		expect(requested).toEqual([HAIKU, GPT4O]);
 		expect(sel(session.model!)).toBe(GPT4O);
 		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
 	});
@@ -952,19 +952,19 @@ describe("AgentSession retry fallback", () => {
 		{
 			title: "keeps non-Gemini empty-body errors on the model-fallback path",
 			disabledProviders: [],
-			expected: [SONNET, MINI],
+			expected: [HAIKU, MINI],
 			stopReason: "stop",
 		},
 		{
 			title: "never falls back to a model of a provider that settings disable",
 			disabledProviders: ["openai"],
-			expected: [SONNET],
+			expected: [HAIKU],
 			stopReason: "error",
 		},
 	])("$title", async ({ disabledProviders, expected, stopReason }) => {
 		const settings = retrySettings(
 			{ disabledProviders, "retry.fallbackChains": { default: [MINI] } },
-			{ default: SONNET },
+			{ default: HAIKU },
 		);
 		const modelRegistry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-disabled.yml"), {
 			settings,
@@ -974,7 +974,7 @@ describe("AgentSession retry fallback", () => {
 			kind: "empty-body",
 		});
 		const { session, requested } = h.fallback({
-			respond: { [SONNET]: [{ throw: emptyBody }] },
+			respond: { [HAIKU]: [{ throw: emptyBody }] },
 			session: { settings, modelRegistry },
 		});
 
@@ -987,14 +987,14 @@ describe("AgentSession retry fallback", () => {
 
 	describe("a 503 the transport already retried to its budget", () => {
 		const exhaustedPrimary: Responder = model =>
-			sel(model) === SONNET ? retriesExhaustedErrorStream(model) : { content: [`ok:${sel(model)}`] };
+			sel(model) === HAIKU ? retriesExhaustedErrorStream(model) : { content: [`ok:${sel(model)}`] };
 
 		it("walks the fallback chain at once, without another request to the primary", async () => {
 			const { session, requested } = h.fallback({ chains: [MINI], respond: exhaustedPrimary });
 
 			await turn(session, "Recover the overloaded provider");
 
-			expect(requested).toEqual([SONNET, MINI]);
+			expect(requested).toEqual([HAIKU, MINI]);
 			expect(sel(session.model!)).toBe(MINI);
 		});
 
@@ -1003,7 +1003,7 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(session, "Fail on the overloaded provider");
 
-			expect(requested).toEqual([SONNET]);
+			expect(requested).toEqual([HAIKU]);
 			expect(lastAssistant(session)).toMatchObject({
 				stopReason: "error",
 				errorMessage: "Gemini API error (503): The model is overloaded.",
@@ -1032,14 +1032,14 @@ describe("AgentSession retry fallback", () => {
 		const extensionRunner = new ExtensionRunner([extension], runtime, h.tempDir.path(), sessionManager, h.registry);
 		const { session, events } = h.fallback({
 			chains: [MINI],
-			respond: { [SONNET]: [{ throw: OVERLOADED_503 }] },
+			respond: { [HAIKU]: [{ throw: OVERLOADED_503 }] },
 			session: { sessionManager, extensionRunner },
 		});
 
 		await turn(session, "Recover onto the fallback model");
 
 		expect(seen).toEqual([
-			{ type: "retry_fallback_applied", from: SONNET, to: MINI, role: "default" },
+			{ type: "retry_fallback_applied", from: HAIKU, to: MINI, role: "default" },
 			{ type: "retry_fallback_succeeded", model: MINI, role: "default" },
 		]);
 		expect([...events("retry_fallback_applied"), ...events("retry_fallback_succeeded")]).toMatchObject(seen);
@@ -1085,7 +1085,7 @@ describe("AgentSession retry fallback", () => {
 		}
 
 		expect(confirmFallback).toHaveBeenCalledWith(
-			{ from: SONNET, to: MINI, remainingPercent: 2 },
+			{ from: HAIKU, to: MINI, remainingPercent: 2 },
 			expect.any(AbortSignal),
 		);
 		expect(requested).toEqual([MINI]);
@@ -1133,16 +1133,16 @@ describe("AgentSession retry fallback", () => {
 			await turn(session);
 			expect(confirmFallback).toHaveBeenCalledTimes(confirmations);
 		}
-		expect(sel(session.model!)).toBe(SONNET);
+		expect(sel(session.model!)).toBe(HAIKU);
 
 		session.freshSession();
 		await turn(session, "Keep the decision after resetting the provider connection");
 		expect(confirmFallback).toHaveBeenCalledTimes(2);
-		await session.setModel(bundled(HAIKU));
+		await session.setModel(bundled(SONNET46));
 		await turn(session, "Ask before spending another model's reserve");
 		expect(confirmFallback).toHaveBeenCalledTimes(3);
 		await session.newSession();
-		await session.setModel(bundled(HAIKU));
+		await session.setModel(bundled(SONNET46));
 		await turn(session, "Ask in a different transcript with the same provider session override");
 		expect(confirmFallback).toHaveBeenCalledTimes(4);
 	});
@@ -1172,22 +1172,22 @@ describe("AgentSession retry fallback", () => {
 
 		expect(release).toHaveBeenCalledWith("anthropic", session.sessionId);
 		expect(confirmFallback).not.toHaveBeenCalled();
-		expect(requested).toEqual([SONNET]);
+		expect(requested).toEqual([HAIKU]);
 	});
 
 	it("reselects a healthy sibling before applying a same-provider model fallback", async () => {
 		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
-			options.modelId === bundled(SONNET).id
+			options.modelId === bundled(HAIKU).id
 				? { state: "reserve", accounts: [RESERVED_SELECTED] }
 				: POOL_WITH_HEALTHY_SIBLING,
 		);
 		const release = vi.spyOn(h.registry.authStorage.sessions, "release").mockReturnValue(true);
-		const { session, requested } = h.fallback({ chains: [HAIKU], settings: RESERVE_AUTO });
+		const { session, requested } = h.fallback({ chains: [SONNET46], settings: RESERVE_AUTO });
 
 		await turn(session, "Use the healthy sibling for the fallback model");
 
 		expect(release).toHaveBeenCalledWith("anthropic", session.sessionId);
-		expect(requested).toEqual([HAIKU]);
+		expect(requested).toEqual([SONNET46]);
 	});
 
 	it("does not dispatch a prompt after its usage preflight is cancelled", async () => {
@@ -1258,13 +1258,13 @@ describe("AgentSession retry fallback", () => {
 		await session.sendUserMessage("Queue this steer", { deliverAs: "steer" });
 
 		expect(usageHealth).toHaveBeenCalledTimes(1);
-		expect(sel(session.model!)).toBe(SONNET);
+		expect(sel(session.model!)).toBe(HAIKU);
 
 		firstReply.resolve("primary stream completed");
 		await firstPrompt;
 		await session.waitForIdle();
 
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, MINI]);
 	});
 
 	it("answers queued steering after its usage preflight is interrupted", async () => {
@@ -1397,7 +1397,7 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Use the tool or retry the empty response");
 
 		expect(health).toHaveBeenCalledTimes(2);
-		expect(requested).toEqual([SONNET]);
+		expect(requested).toEqual([HAIKU]);
 	});
 
 	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
@@ -1419,7 +1419,7 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Change models during setup");
 
 		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", setupTarget.id]);
+		expect(checks).toEqual(["claude-haiku-4-5", setupTarget.id]);
 		expect(requested).toEqual([]);
 	});
 
@@ -1428,7 +1428,7 @@ describe("AgentSession retry fallback", () => {
 		const healthStarted = Promise.withResolvers<void>();
 		const releaseHealth = Promise.withResolvers<void>();
 		const { health, checks } = spyReserveForModel(h, selected.id, async modelId => {
-			if (modelId !== "claude-sonnet-4-5") return;
+			if (modelId !== "claude-haiku-4-5") return;
 			healthStarted.resolve();
 			await releaseHealth.promise;
 		});
@@ -1441,7 +1441,7 @@ describe("AgentSession retry fallback", () => {
 		await expect(prompting).rejects.toThrow(`reserve reached for ${sel(selected)}`);
 
 		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", selected.id]);
+		expect(checks).toEqual(["claude-haiku-4-5", selected.id]);
 		expect(session.model?.id).toBe(selected.id);
 		expect(requested).toEqual([]);
 	});
@@ -1493,8 +1493,8 @@ describe("AgentSession retry fallback", () => {
 			"Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 1s.";
 		const { session, advisor, events } = advisorRun(h, {
 			chains: { commit: [GPT4O], advisor: [FLASH] },
-			roles: { commit: `${SONNET}:medium`, advisor: ADVISOR_HIGH },
-			respond: { [SONNET]: [{ throw: quota }] },
+			roles: { commit: `${HAIKU}:medium`, advisor: ADVISOR_HIGH },
+			respond: { [HAIKU]: [{ throw: quota }] },
 		});
 		const recovered = untilEvent(session, isFallbackSucceeded);
 
@@ -1504,7 +1504,7 @@ describe("AgentSession retry fallback", () => {
 		// return before the fallback retry lands — await the success event.
 		await recovered;
 
-		expect(advisor.requested).toEqual([SONNET, FLASH]);
+		expect(advisor.requested).toEqual([HAIKU, FLASH]);
 		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(FLASH);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted"),
@@ -1519,12 +1519,12 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Complete another primary turn after the advisor cooldown");
 
 		expect(getApiKey).toHaveBeenCalledWith(
-			expect.objectContaining({ provider: "anthropic", id: "claude-sonnet-4-5" }),
+			expect.objectContaining({ provider: "anthropic", id: "claude-haiku-4-5" }),
 			expect.any(String),
 			{ signal: expect.any(AbortSignal) },
 		);
-		expect(advisor.requested).toEqual([SONNET, FLASH, SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(advisor.requested).toEqual([HAIKU, FLASH, HAIKU]);
+		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(HAIKU);
 	});
 
 	it("returns an advisor to its primary at the next turn of a review once the cooldown ends", async () => {
@@ -1542,7 +1542,7 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Complete another primary turn inside the advisor cooldown");
 		expect(await session.waitForAdvisorCatchup(5_000)).toBe(true);
 
-		expect(advisor.requested).toEqual([SONNET, FLASH, FLASH, FLASH, SONNET]);
+		expect(advisor.requested).toEqual([HAIKU, FLASH, FLASH, FLASH, HAIKU]);
 		expect(moves).toEqual([200, 1_800]);
 	});
 
@@ -1556,7 +1556,7 @@ describe("AgentSession retry fallback", () => {
 		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
 
 		// The recovering review stays on the fallback until it succeeds, so that success is reported.
-		expect(advisor.requested).toEqual([SONNET, FLASH, FLASH]);
+		expect(advisor.requested).toEqual([HAIKU, FLASH, FLASH]);
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "advisor" },
 		]);
@@ -1566,11 +1566,11 @@ describe("AgentSession retry fallback", () => {
 		const advance = frozenClock();
 		vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const { session, advisor, events } = advisorRun(h, {
-			chains: { advisor: [HAIKU] },
-			roles: { advisor: SONNET },
+			chains: { advisor: [SONNET46] },
+			roles: { advisor: HAIKU },
 			respond: (model, { attempt }) => {
-				if (sel(model) === SONNET && attempt === 0) return { throw: ADVISOR_QUOTA_1S };
-				if (sel(model) === HAIKU && attempt === 1) {
+				if (sel(model) === HAIKU && attempt === 0) return { throw: ADVISOR_QUOTA_1S };
+				if (sel(model) === SONNET46 && attempt === 1) {
 					advance(2_000);
 					return { content: ["Still reviewing"], stopDetails: { type: "pause_turn" } };
 				}
@@ -1580,12 +1580,12 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "First review recovers on the fallback");
 		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
-		expect(advisor.requested).toEqual([SONNET, HAIKU]);
+		expect(advisor.requested).toEqual([HAIKU, SONNET46]);
 		expect(events("retry_fallback_succeeded")).toHaveLength(1);
 		await turn(session, "Second review starts inside the cooldown and pauses past it");
 		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
 
-		expect(advisor.requested).toEqual([SONNET, HAIKU, HAIKU, HAIKU]);
+		expect(advisor.requested).toEqual([HAIKU, SONNET46, SONNET46, SONNET46]);
 	});
 
 	it.each(["enabled", "remote-disabled", "model-disabled"])(
@@ -1600,7 +1600,7 @@ describe("AgentSession retry fallback", () => {
 				api: "anthropic-messages",
 				remoteCompaction: { enabled: true, api: "openai-responses" },
 			};
-			const chain = [bundled(SONNET), wrongApi, wrongAnthropicApi, compatible];
+			const chain = [bundled(HAIKU), wrongApi, wrongAnthropicApi, compatible];
 			const { session, advisor } = nativeReplayAdvisorRun(h, policy, primary, chain, {
 				[sel(primary)]: { throw: "rate limit exceeded retry-after-ms=60000" },
 			});
@@ -1621,7 +1621,7 @@ describe("AgentSession retry fallback", () => {
 		"restores an advisor primary without losing native replay with %s compaction",
 		async policy => {
 			const compatible = policy !== "foreign";
-			const primaryBase = bundled(compatible ? "openai/gpt-5-mini" : SONNET);
+			const primaryBase = bundled(compatible ? "openai/gpt-5-mini" : HAIKU);
 			const primary = policy === "model-disabled" ? remoteCompactionDisabled(primaryBase) : primaryBase;
 			const fallback = bundled("openai/gpt-5");
 			const { session, advisor } = nativeReplayAdvisorRun(h, policy, primary, [fallback], {
@@ -1648,7 +1648,7 @@ describe("AgentSession retry fallback", () => {
 		{ outcome: "switches an advisor off a dual-classified media-budget 413 with no token excess", input: 5_000 },
 		{
 			outcome: "keeps a usage-backed media-budget overflow from switching the advisor",
-			input: (bundled(SONNET).contextWindow ?? 200_000) + 100_000,
+			input: (bundled(HAIKU).contextWindow ?? 200_000) + 100_000,
 		},
 	])("$outcome", async ({ input }) => {
 		const switches = input === 5_000;
@@ -1656,7 +1656,7 @@ describe("AgentSession retry fallback", () => {
 			chains: { advisor: [FLASH] },
 			roles: { commit: MINI, advisor: ADVISOR_HIGH },
 			respond: {
-				[SONNET]: {
+				[HAIKU]: {
 					stopReason: "error",
 					errorMessage: "request_too_large: image count exceeds the limit of 20",
 					usage: { input },
@@ -1668,8 +1668,8 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Complete one primary turn");
 		await settled;
 
-		expect(advisor.requested).toEqual(switches ? [SONNET, FLASH] : [SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(switches ? FLASH : SONNET);
+		expect(advisor.requested).toEqual(switches ? [HAIKU, FLASH] : [HAIKU]);
+		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(switches ? FLASH : HAIKU);
 		if (switches) expect(events("notice").filter(isAdvisorUnavailable)).toEqual([]);
 	});
 
@@ -1690,8 +1690,8 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Complete one primary turn");
 		await secondRequest.promise;
 
-		expect(advisor.requested).toEqual([SONNET, SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(advisor.requested).toEqual([HAIKU, HAIKU]);
+		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(HAIKU);
 	});
 
 	it("pauses an advisor on a usage limit instead of switching under retry.fallbackOn except-usage-limit", async () => {
@@ -1700,7 +1700,7 @@ describe("AgentSession retry fallback", () => {
 			chains: { advisor: [FLASH] },
 			settings: { "retry.fallbackOn": "except-usage-limit" },
 			roles: { commit: MINI, advisor: ADVISOR_HIGH },
-			respond: { [SONNET]: { stopReason: "error", errorMessage: "429 usage_limit_reached" } },
+			respond: { [HAIKU]: { stopReason: "error", errorMessage: "429 usage_limit_reached" } },
 		});
 		const yielded = untilEvent(session, event => event.type === "advisor_yielded");
 
@@ -1708,8 +1708,8 @@ describe("AgentSession retry fallback", () => {
 		await yielded;
 
 		expect(advisor.requested).not.toContain(FLASH);
-		expect(advisor.requested[0]).toBe(SONNET);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(advisor.requested[0]).toBe(HAIKU);
+		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(HAIKU);
 		expect(session.getAdvisorStatusOverview().advisors[0]).toMatchObject({
 			status: "quota_exhausted",
 			yielded: true,
@@ -1734,7 +1734,7 @@ describe("AgentSession retry fallback", () => {
 		let requests = 0;
 		const { session } = advisorRun(h, {
 			settings: { "retry.baseDelayMs": 0, "retry.modelFallback": false },
-			roles: { advisor: SONNET },
+			roles: { advisor: HAIKU },
 			respond: () => {
 				// Runaway cap so a regression fails on the count instead of hanging.
 				if (++requests >= 50) settled.resolve();
@@ -1814,14 +1814,14 @@ describe("AgentSession retry fallback", () => {
 		const { session, advisor, events } = advisorRun(h, {
 			chains: { advisor: [FLASH], [FLASH]: [GPT4O] },
 			roles: { advisor: ADVISOR_HIGH },
-			respond: { [SONNET]: { throw: OVERLOADED_503 }, [FLASH]: { throw: OVERLOADED_503 } },
+			respond: { [HAIKU]: { throw: OVERLOADED_503 }, [FLASH]: { throw: OVERLOADED_503 } },
 		});
 		const recovered = untilEvent(session, isFallbackSucceeded);
 
 		await turn(session, "Complete one primary turn");
 		await recovered;
 
-		expect(advisor.requested).toEqual([SONNET, FLASH, GPT4O]);
+		expect(advisor.requested).toEqual([HAIKU, FLASH, GPT4O]);
 		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(GPT4O);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503),
@@ -1831,9 +1831,9 @@ describe("AgentSession retry fallback", () => {
 
 	it("ignores late advisor fallback credentials after a session transition", async () => {
 		const { session } = advisorRun(h, {
-			chains: { [SONNET]: [GPT4O] },
-			roles: { advisor: SONNET },
-			respond: { [SONNET]: [{ throw: "service unavailable: 503 overloaded" }] },
+			chains: { [HAIKU]: [GPT4O] },
+			roles: { advisor: HAIKU },
+			respond: { [HAIKU]: [{ throw: "service unavailable: 503 overloaded" }] },
 		});
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
@@ -1857,7 +1857,7 @@ describe("AgentSession retry fallback", () => {
 		await Bun.sleep(0);
 
 		expect(credentialSignal?.aborted).toBe(true);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(HAIKU);
 	});
 
 	it.each<{
@@ -1870,18 +1870,18 @@ describe("AgentSession retry fallback", () => {
 	}>([
 		{
 			name: "a model-keyed chain without any role",
-			model: SONNET,
-			chains: { [SONNET]: [MINI] },
+			model: HAIKU,
+			chains: { [HAIKU]: [MINI] },
 			to: MINI,
-			role: SONNET,
+			role: HAIKU,
 		},
 		{
 			name: "a model-keyed chain over the matching role chain",
-			model: SONNET,
-			chains: { default: [GPT4O], [SONNET]: [MINI] },
-			roles: { default: SONNET },
+			model: HAIKU,
+			chains: { default: [GPT4O], [HAIKU]: [MINI] },
+			roles: { default: HAIKU },
 			to: MINI,
-			role: SONNET,
+			role: HAIKU,
 		},
 		{
 			name: "a provider wildcard",
@@ -1913,7 +1913,7 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "the default chain for the active initial model when other role chains exist",
-			model: SONNET,
+			model: HAIKU,
 			chains: { default: [MINI], smol: [GPT4O] },
 			to: MINI,
 			role: "default",
@@ -1938,15 +1938,15 @@ describe("AgentSession retry fallback", () => {
 		// Rotation always claims a sibling is available while every request keeps failing.
 		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 		const { session, requested, events } = h.fallback({
-			chains: { [SONNET]: [MINI] },
+			chains: { [HAIKU]: [MINI] },
 			roles: {},
 			settings: { "retry.maxRetries": 2 },
-			respond: { [SONNET]: { throw: USAGE_LIMIT } },
+			respond: { [HAIKU]: { throw: USAGE_LIMIT } },
 		});
 
 		await turn(session);
 
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, HAIKU, HAIKU, MINI]);
 		expect(sel(session.model!)).toBe(MINI);
 		// The fallback model gets a fresh retry budget.
 		expect(events("auto_retry_start").map(event => event.attempt)).toEqual([1, 2, 1]);
@@ -2032,15 +2032,15 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested, events } = h.fallback({
 			chains: { "anthropic/*": [MINI] },
 			roles: {},
-			respond: { [SONNET]: HARD_ERROR },
+			respond: { [HAIKU]: HARD_ERROR },
 		});
 
 		await turn(session);
 
 		// A hard error switches models at once; it never backoff-retries the same model.
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, MINI]);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "anthropic/*", "unrecoverable model quirk"),
+			applied(HAIKU, MINI, "anthropic/*", "unrecoverable model quirk"),
 		]);
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
@@ -2053,34 +2053,34 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested, events } = h.fallback({
 			chains: { "anthropic/*": [MINI] },
 			roles: {},
-			respond: { [SONNET]: HARD_ERROR },
+			respond: { [HAIKU]: HARD_ERROR },
 		});
 
 		await turn(session);
 
-		expect(requested).toEqual([SONNET]);
+		expect(requested).toEqual([HAIKU]);
 		expect(events("retry_fallback_applied")).toEqual([]);
 		expect(lastAssistant(session).stopReason).toBe("error");
 	});
 
 	it.each([
-		{ fallbackOn: "usage-limit", error: UNAVAILABLE, failures: 1, requests: [SONNET, SONNET], stop: "stop" },
-		{ fallbackOn: "usage-limit", error: UNAVAILABLE, failures: 9, requests: [SONNET, SONNET, SONNET], stop: "error" },
-		{ fallbackOn: "usage-limit", error: HARD_ERROR.throw, failures: 9, requests: [SONNET], stop: "error" },
-		{ fallbackOn: "usage-limit", error: USAGE_LIMIT, failures: 9, requests: [SONNET, MINI], stop: "stop" },
-		{ fallbackOn: "except-usage-limit", error: USAGE_LIMIT, failures: 9, requests: [SONNET], stop: "error" },
-		{ fallbackOn: "except-usage-limit", error: UNAVAILABLE, failures: 9, requests: [SONNET, MINI], stop: "stop" },
+		{ fallbackOn: "usage-limit", error: UNAVAILABLE, failures: 1, requests: [HAIKU, HAIKU], stop: "stop" },
+		{ fallbackOn: "usage-limit", error: UNAVAILABLE, failures: 9, requests: [HAIKU, HAIKU, HAIKU], stop: "error" },
+		{ fallbackOn: "usage-limit", error: HARD_ERROR.throw, failures: 9, requests: [HAIKU], stop: "error" },
+		{ fallbackOn: "usage-limit", error: USAGE_LIMIT, failures: 9, requests: [HAIKU, MINI], stop: "stop" },
+		{ fallbackOn: "except-usage-limit", error: USAGE_LIMIT, failures: 9, requests: [HAIKU], stop: "error" },
+		{ fallbackOn: "except-usage-limit", error: UNAVAILABLE, failures: 9, requests: [HAIKU, MINI], stop: "stop" },
 	])(
 		"retry.fallbackOn $fallbackOn: $error failing $failures time(s) requests $requests",
 		async ({ fallbackOn, error, failures, requests, stop }) => {
 			mockSchedulerWaitWithClock();
 			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 			const { session, requested } = h.fallback({
-				chains: { [SONNET]: [MINI] },
+				chains: { [HAIKU]: [MINI] },
 				roles: {},
 				settings: { "retry.maxRetries": 2, "retry.fallbackOn": fallbackOn },
 				respond: (model, { attempt }) =>
-					sel(model) === SONNET && attempt < failures ? { throw: error } : { content: ["ok"] },
+					sel(model) === HAIKU && attempt < failures ? { throw: error } : { content: ["ok"] },
 			});
 
 			await turn(session);
@@ -2107,10 +2107,10 @@ describe("AgentSession retry fallback", () => {
 
 		await turnAfterSignedSeed(run);
 
-		expect(run.requested).toEqual([SONNET, SONNET]);
+		expect(run.requested).toEqual([HAIKU, HAIKU]);
 		expect(run.events("retry_fallback_applied")).toEqual([]);
 		expect(run.events("auto_retry_start")).toEqual([]);
-		expect(sel(run.session.model!)).toBe(SONNET);
+		expect(sel(run.session.model!)).toBe(HAIKU);
 		expect(lastAssistant(run.session)).toMatchObject({ stopReason: "error", errorMessage: immutableThinkingError });
 	});
 
@@ -2119,16 +2119,16 @@ describe("AgentSession retry fallback", () => {
 			chains: { "anthropic/*": [OPUS] },
 			roles: {},
 			settings: { "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
-			respond: { [SONNET]: [SIGNED_SEED, OVERLOADED_THROW] },
+			respond: { [HAIKU]: [SIGNED_SEED, OVERLOADED_THROW] },
 		});
 
 		await turnAfterSignedSeed(run);
 
-		expect(run.requested).toEqual([SONNET, SONNET, SONNET]);
+		expect(run.requested).toEqual([HAIKU, HAIKU, HAIKU]);
 		expect(run.events("retry_fallback_applied")).toEqual([]);
 		expect(run.events("auto_retry_start")).toHaveLength(1);
 		expect(run.events("auto_retry_end")).toMatchObject([{ success: true }]);
-		expect(sel(run.session.model!)).toBe(SONNET);
+		expect(sel(run.session.model!)).toBe(HAIKU);
 		expect(lastAssistant(run.session).stopReason).toBe("stop");
 	});
 
@@ -2211,7 +2211,7 @@ describe("AgentSession retry fallback", () => {
 		{ name: "a non-retryable error", failure: HARD_ERROR, attempts: 1 },
 	])(
 		"reaches the Anthropic fallback after $attempts attempt(s) when the model replaying signed thinking fails with $name",
-		async ({ model = SONNET, failure, settings, attempts }) => {
+		async ({ model = HAIKU, failure, settings, attempts }) => {
 			const finalized = typeof failure === "function" ? await failure() : undefined;
 			const run = h.fallback({
 				model,
@@ -2253,9 +2253,9 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Run a signed tool turn");
 
-		expect(requested).toEqual([SONNET, SONNET]);
+		expect(requested).toEqual([HAIKU, HAIKU]);
 		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(sel(session.model!)).toBe(SONNET);
+		expect(sel(session.model!)).toBe(HAIKU);
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 
@@ -2275,7 +2275,7 @@ describe("AgentSession retry fallback", () => {
 						)
 					: getApiKey(model, sessionId, options),
 			);
-			return h.fallback({ chains: chain, settings, respond: { [SONNET]: OVERLOADED_THROW } });
+			return h.fallback({ chains: chain, settings, respond: { [HAIKU]: OVERLOADED_THROW } });
 		}
 
 		it("skips the blocked candidate and switches to the next one in the chain", async () => {
@@ -2283,7 +2283,7 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(session);
 
-			expect(requested).toEqual([SONNET, MINI]);
+			expect(requested).toEqual([HAIKU, MINI]);
 			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
 			expect(lastAssistant(session).stopReason).toBe("stop");
 		});
@@ -2293,7 +2293,7 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(session);
 
-			expect(requested).toEqual([SONNET, SONNET]);
+			expect(requested).toEqual([HAIKU, HAIKU]);
 			expect(events("auto_retry_end")).toMatchObject([{ success: false, attempt: 1 }]);
 			const last = lastAssistant(session);
 			expect(last.stopReason).toBe("error");
@@ -2306,7 +2306,7 @@ describe("AgentSession retry fallback", () => {
 			chains: [MINI],
 			settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
 			respond: {
-				[SONNET]: cyberRefusal("Classifier declined this turn.", {
+				[HAIKU]: cyberRefusal("Classifier declined this turn.", {
 					content: [{ type: "thinking", thinking: "Classifier evaluation before refusal." }],
 				}),
 			},
@@ -2316,9 +2316,9 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Recover from classifier refusal");
 
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, MINI]);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "default", "Classifier declined this turn."),
+			applied(HAIKU, MINI, "default", "Classifier declined this turn."),
 		]);
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: MINI, role: "default" },
@@ -2327,7 +2327,7 @@ describe("AgentSession retry fallback", () => {
 
 		now += 10 * 60 * 1000;
 		await turn(session, "Next turn stays pinned on fallback");
-		expect(requested).toEqual([SONNET, MINI, MINI]);
+		expect(requested).toEqual([HAIKU, MINI, MINI]);
 	});
 
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
@@ -2413,21 +2413,21 @@ describe("AgentSession retry fallback", () => {
 				name: "retries once on the same model without the reasoning, before the fallback chain, and keeps it out",
 				refusals: [2],
 				prompts: 2,
-				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`],
+				requests: [`${HAIKU} omit=false`, `${HAIKU} omit=true`, `${HAIKU} omit=true`],
 				answer: "Claude answer",
 			},
 			{
 				name: "resamples a mid-stream refusal that carried no reasoning once, then walks the fallback chain",
 				refusals: [undefined, undefined],
 				prompts: 1,
-				requests: [`${SONNET} omit=false`, `${SONNET} omit=false`, `${MINI} omit=false`],
+				requests: [`${HAIKU} omit=false`, `${HAIKU} omit=false`, `${MINI} omit=false`],
 				answer: "GPT answer",
 			},
 			{
 				name: "walks the fallback chain when the refusal outlives the strip",
 				refusals: [2, 2],
 				prompts: 1,
-				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
+				requests: [`${HAIKU} omit=false`, `${HAIKU} omit=true`, `${MINI} omit=false`],
 				answer: "GPT answer",
 			},
 		])("$name", async ({ refusals, prompts, requests, answer }) => {
@@ -2509,7 +2509,7 @@ describe("AgentSession retry fallback", () => {
 			});
 			await turn(second.session, "Prompt after restart");
 
-			expect(omits).toEqual([`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`]);
+			expect(omits).toEqual([`${HAIKU} omit=false`, `${HAIKU} omit=true`, `${HAIKU} omit=true`]);
 		});
 	});
 
@@ -2519,7 +2519,7 @@ describe("AgentSession retry fallback", () => {
 		const CODEX_PRIMARY = "openai-codex/gpt-6-astra";
 		const fallbackRun = (primary: string, settings: Record<string, unknown>) => {
 			vi.spyOn(h.registry, "getAvailable").mockReturnValue([
-				bundled(SONNET),
+				bundled(HAIKU),
 				bundled(CODEX_PRIMARY),
 				bundled(CODEX_SOL),
 			]);
@@ -2542,7 +2542,7 @@ describe("AgentSession retry fallback", () => {
 		it.each([
 			{
 				name: "skips OpenAI remote compaction for a Claude primary",
-				primary: SONNET,
+				primary: HAIKU,
 				mode: undefined,
 				method: "soft",
 			},
@@ -2552,7 +2552,7 @@ describe("AgentSession retry fallback", () => {
 				mode: undefined,
 				method: "remote",
 			},
-			{ name: "keeps an explicit /compact remote", primary: SONNET, mode: "remote" as const, method: "remote" },
+			{ name: "keeps an explicit /compact remote", primary: HAIKU, mode: "remote" as const, method: "remote" },
 		])("$name", async ({ primary, mode, method }) => {
 			const run = fallbackRun(primary, { "compaction.methodOrder": ["remote", "soft"] });
 			await turn(run.session, "First prompt");
@@ -2569,7 +2569,7 @@ describe("AgentSession retry fallback", () => {
 			{ name: "summarizes in place when remote is the only method", order: ["remote"], methods: ["soft"] },
 			{ name: "keeps automatic compaction off when no method is configured", order: [], methods: [] },
 		])("at the threshold, $name", async ({ order, methods }) => {
-			const run = fallbackRun(SONNET, {
+			const run = fallbackRun(HAIKU, {
 				"compaction.enabled": true,
 				"compaction.methodOrder": order,
 				"compaction.thresholdPercent": -1,
@@ -2684,7 +2684,7 @@ describe("AgentSession retry fallback", () => {
 		} as unknown as ExtensionRunner;
 		const run: FallbackRun = h.fallback({
 			settings: { "retry.maxRetries": 1, "retry.modelFallback": false },
-			respond: { [SONNET]: [cyberRefusal(declined, { content: [declined] })] },
+			respond: { [HAIKU]: [cyberRefusal(declined, { content: [declined] })] },
 			session: { extensionRunner },
 		});
 		const refusalDetails = { type: "refusal", category: "cyber", explanation: declined };
@@ -2702,11 +2702,11 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(run.session, "Next prompt should not replay the refusal");
 
-		expect(run.requested).toEqual([SONNET, SONNET]);
+		expect(run.requested).toEqual([HAIKU, HAIKU]);
 		expect(JSON.stringify(run.contexts[1].messages)).not.toContain(declined);
 		expect(run.session.getLastAssistantMessage()).toMatchObject({
 			stopReason: "stop",
-			content: [{ type: "text", text: `ok:${SONNET}` }],
+			content: [{ type: "text", text: `ok:${HAIKU}` }],
 		});
 		// session_stop fires after each settled turn, including the refusal turn (regression: before
 		// PR #3594's review fix the refusal branch short-circuited before `#emitSessionStopEvent`).
@@ -2722,7 +2722,7 @@ describe("AgentSession retry fallback", () => {
 			chains: [MINI, GPT4O],
 			settings: { "retry.maxRetries": 1 },
 			respond: {
-				[SONNET]: { throw: "overloaded_error: provider returned error 503" },
+				[HAIKU]: { throw: "overloaded_error: provider returned error 503" },
 				[MINI]: cyberRefusal(declined),
 				[GPT4O]: cyberRefusal(declined),
 			},
@@ -2732,9 +2732,9 @@ describe("AgentSession retry fallback", () => {
 
 		// The budget bounds same-model retries against a failing provider; it does not stop a
 		// refusal from reaching the rest of the chain. The walk is bounded by the chain instead.
-		expect(requested).toEqual([SONNET, MINI, GPT4O]);
+		expect(requested).toEqual([HAIKU, MINI, GPT4O]);
 		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
-			`${SONNET} -> ${MINI}`,
+			`${HAIKU} -> ${MINI}`,
 			`${MINI} -> ${GPT4O}`,
 		]);
 		const ends = events("auto_retry_end");
@@ -2752,22 +2752,22 @@ describe("AgentSession retry fallback", () => {
 			// (`…:high`) and the bare chain entries must reduce to the same model. Every model declines
 			// the first prompt; each later turn is declined once and then answered.
 			const { session, requested } = h.fallback({
-				chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
+				chains: { [HAIKU]: [MINI], [MINI]: [HAIKU] },
 				settings: { "retry.maxRetries": 0 },
 				session: { thinkingLevel },
 				respond: {
-					[SONNET]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
+					[HAIKU]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
 					[MINI]: [cyberRefusal(), cyberRefusal(), { content: ["answered request 6"] }],
 				},
 			});
 
 			await turn(session, "Both chains point at each other");
-			expect(requested).toEqual([SONNET, MINI]);
+			expect(requested).toEqual([HAIKU, MINI]);
 
 			// A turn that ended on the walk's last refusal must not carry its record into the next
 			// prompt: the other model, which would now answer, has to be asked rather than skipped.
 			await turn(session, "Ask again");
-			expect(requested.slice(2)).toEqual([MINI, SONNET]);
+			expect(requested.slice(2)).toEqual([MINI, HAIKU]);
 			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 4" }]);
 
 			// The same holds for an extension-started turn, which skips prompt()'s per-prompt reset.
@@ -2776,7 +2776,7 @@ describe("AgentSession retry fallback", () => {
 				{ triggerTurn: true },
 			);
 			await session.waitForIdle();
-			expect(requested.slice(4)).toEqual([SONNET, MINI]);
+			expect(requested.slice(4)).toEqual([HAIKU, MINI]);
 			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 6" }]);
 		},
 	);
@@ -2826,7 +2826,7 @@ describe("AgentSession retry fallback", () => {
 		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
-			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
+			chains: { [HAIKU]: [MINI], [MINI]: [HAIKU] },
 			settings: { "retry.maxRetries": 3 },
 			respond: () => {
 				const request = run.requested.length;
@@ -2842,7 +2842,7 @@ describe("AgentSession retry fallback", () => {
 		await fallbackRequestStarted.promise;
 		await run.session.abort();
 		await firstPrompt;
-		expect(run.requested).toEqual([SONNET, MINI]);
+		expect(run.requested).toEqual([HAIKU, MINI]);
 
 		await run.session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
@@ -2850,7 +2850,7 @@ describe("AgentSession retry fallback", () => {
 		);
 		await run.session.waitForIdle();
 
-		expect(run.requested.slice(2)).toEqual([MINI, SONNET]);
+		expect(run.requested.slice(2)).toEqual([MINI, HAIKU]);
 		expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "answered after the abort" }]);
 	});
 
@@ -2862,16 +2862,13 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested, events } = h.fallback({
 			settings: { "retry.maxRetries": 2 },
 			respond: {
-				[SONNET]: [
-					{ throw: "overloaded_error: provider returned error 503" },
-					cyberRefusal("Classifier declined."),
-				],
+				[HAIKU]: [{ throw: "overloaded_error: provider returned error 503" }, cyberRefusal("Classifier declined.")],
 			},
 		});
 
 		await turn(session, "Retry once, then hit a classifier refusal with no fallback");
 
-		expect(requested).toEqual([SONNET, SONNET]);
+		expect(requested).toEqual([HAIKU, HAIKU]);
 		expect(events("auto_retry_start")).toMatchObject([{ attempt: 1 }]);
 		expect(events("auto_retry_end")).toEqual([{ type: "auto_retry_end", success: false, attempt: 1, finalError }]);
 	});
@@ -2893,7 +2890,7 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "a rate limit on the primary model when retry model fallback is disabled",
-			model: SONNET,
+			model: HAIKU,
 			error: "rate limit exceeded retry-after-ms=200",
 			delayMs: 200,
 			chains: [MINI],
@@ -2912,7 +2909,7 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an Anthropic stream-envelope failure before message_stop",
-			model: SONNET,
+			model: HAIKU,
 			error: "Anthropic stream envelope error: stream ended before message_stop",
 		},
 	])("auto-retries $name on the same model", async ({ model, error, delayMs, chains, settings }) => {
@@ -2949,7 +2946,7 @@ describe("AgentSession retry fallback", () => {
 	])("restarts Responses provider state before retrying $name errors instead of falling back", async ({ error }) => {
 		const { session, requested, events } = h.fallback({
 			model: MINI,
-			chains: [SONNET],
+			chains: [HAIKU],
 			settings: { "retry.maxRetries": 1 },
 			respond: { [MINI]: [{ throw: error }] },
 		});
@@ -2979,9 +2976,9 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session);
 
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, MINI]);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "default", "content_block_delta before terminal stop signal"),
+			applied(HAIKU, MINI, "default", "content_block_delta before terminal stop signal"),
 		]);
 		expect(events("retry_fallback_succeeded")).toEqual([]);
 		expect(events("auto_retry_start")).toHaveLength(1);
@@ -3096,36 +3093,36 @@ describe("AgentSession retry fallback", () => {
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
-			roles: { default: `${SONNET}:high` },
+			roles: { default: `${HAIKU}:high` },
 			settings: COOLDOWN_REVERT,
 			session: { thinkingLevel: Effort.High },
-			respond: { [SONNET]: [RATE_LIMITED] },
+			respond: { [HAIKU]: [RATE_LIMITED] },
 		});
 		const advance = frozenClock();
 
 		await turn(session, "First prompt triggers bare-selector fallback");
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([HAIKU, MINI]);
 		expect(sel(session.model!)).toBe(MINI);
 		expect(session.thinkingLevel).toBeUndefined();
 
 		session.setThinkingLevel(Effort.Low);
 		await turn(session, "Immediate second prompt should stay on fallback");
-		expect(requested).toEqual([SONNET, MINI, MINI]);
+		expect(requested).toEqual([HAIKU, MINI, MINI]);
 
 		advance(240);
 		await turn(session, "Third prompt restores the model but keeps the user thinking change");
-		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
-		expect(sel(session.model!)).toBe(SONNET);
+		expect(requested).toEqual([HAIKU, MINI, MINI, HAIKU]);
+		expect(sel(session.model!)).toBe(HAIKU);
 		expect(session.thinkingLevel).toBeUndefined();
 		// The restored primary answered, so attribution moves back with it.
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual(servedBy(HAIKU, false));
 	});
 
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
 			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 2 },
-			respond: { [SONNET]: RATE_LIMITED },
+			respond: { [HAIKU]: RATE_LIMITED },
 		});
 		const advance = frozenClock();
 
@@ -3141,9 +3138,9 @@ describe("AgentSession retry fallback", () => {
 		advance(240);
 		await turn(session, "Cooldown expired: revert to the primary and fail there");
 
-		expect(requested).toContain(SONNET);
+		expect(requested).toContain(HAIKU);
 		expect(servingDuringSwaps.length).toBeGreaterThan(0);
-		for (const serving of servingDuringSwaps) expect(serving?.selector).not.toBe(SONNET);
+		for (const serving of servingDuringSwaps) expect(serving?.selector).not.toBe(HAIKU);
 	});
 
 	it("reports a Fireworks Fast degrade as fallback-routed even though it arms no chain", async () => {
@@ -3197,12 +3194,12 @@ describe("AgentSession retry fallback", () => {
 			agent: { state: { tools: [tool] } },
 			session: { toolRegistry: registryOf([tool]) },
 			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
-			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
+			respond: { [HAIKU]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
 		});
 
 		await turn(session, "Work through the tool loop");
 
-		expect(requested).toEqual([SONNET, MINI, MINI, back ? SONNET : MINI]);
+		expect(requested).toEqual([HAIKU, MINI, MINI, back ? HAIKU : MINI]);
 		expect(moves).toEqual([100, 140]);
 		// The returned request carries both of the fallback's tool results.
 		expect(contexts.at(-1)!.messages.filter(message => message.role === "toolResult")).toHaveLength(2);
@@ -3242,7 +3239,7 @@ describe("AgentSession retry fallback", () => {
 			await turn(run.session, "Continue the same provider turn across pause_turn");
 
 			if (steer) expect(JSON.stringify(run.contexts.at(-1)!.messages)).toContain("queued steer");
-			expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+			expect(run.requested.slice(2)).toEqual([SONNET46, SONNET46]);
 		},
 	);
 
@@ -3260,7 +3257,7 @@ describe("AgentSession retry fallback", () => {
 		await turn(run.session, "Continue the paused turn after its tool result");
 
 		expect(moves).toEqual([0]);
-		expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+		expect(run.requested.slice(2)).toEqual([SONNET46, SONNET46]);
 	});
 
 	it("keeps the continuation of a tool call cut at the output limit on its fallback", async () => {
@@ -3276,7 +3273,7 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(run.session, "Continue a truncated tool call");
 
-		expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+		expect(run.requested.slice(2)).toEqual([SONNET46, SONNET46]);
 	});
 
 	it("changes no model when a fallback's text reply stops at its output limit", async () => {
@@ -3292,7 +3289,7 @@ describe("AgentSession retry fallback", () => {
 		await turn(run.session, "Continue after a max-tokens stop");
 
 		expect(changes).toEqual([]);
-		expect(run.requested.slice(2)).toEqual([HAIKU]);
+		expect(run.requested.slice(2)).toEqual([SONNET46]);
 	});
 
 	it("still recovers a thinking-only fallback reply cut at the output limit after the cooldown ends", async () => {
@@ -3357,16 +3354,16 @@ describe("AgentSession retry fallback", () => {
 				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
 				session: { toolRegistry: registryOf([tool]) },
-				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
+				respond: { [HAIKU]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
 			});
 			await turn(run.session, "Fall back inside the primary's cooldown");
-			expect(run.requested).toEqual([SONNET, MINI]);
+			expect(run.requested).toEqual([HAIKU, MINI]);
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const getApiKey = h.registry.getApiKey.bind(h.registry);
 			let held = false;
 			vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
-				if (sel(model) === SONNET && !held) {
+				if (sel(model) === HAIKU && !held) {
 					held = true;
 					entered.resolve();
 					await release.promise;
@@ -3387,7 +3384,7 @@ describe("AgentSession retry fallback", () => {
 			await run.prompting;
 			await run.session.waitForIdle();
 
-			expect(run.requested).toEqual([SONNET, MINI, MINI, GPT4O]);
+			expect(run.requested).toEqual([HAIKU, MINI, MINI, GPT4O]);
 			expect(sel(run.session.model!)).toBe(GPT4O);
 		});
 
@@ -3399,7 +3396,7 @@ describe("AgentSession retry fallback", () => {
 			await run.prompting;
 			await run.session.waitForIdle();
 
-			expect(run.requested).toEqual([SONNET, MINI, MINI]);
+			expect(run.requested).toEqual([HAIKU, MINI, MINI]);
 			expect(sel(run.session.model!)).toBe(MINI);
 		});
 
@@ -3413,7 +3410,7 @@ describe("AgentSession retry fallback", () => {
 			const modelAtSwitch = sel(run.session.model!);
 			await run.prompting;
 
-			expect(modelAtSwitch).not.toBe(SONNET);
+			expect(modelAtSwitch).not.toBe(HAIKU);
 			expect(sel(run.session.model!)).toBe(modelAtSwitch);
 		});
 
@@ -3428,7 +3425,7 @@ describe("AgentSession retry fallback", () => {
 				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
 				session: { toolRegistry: registryOf([tool]) },
-				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
+				respond: { [HAIKU]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
 			});
 			await turn(run.session, "Fall back inside the primary's cooldown");
 			const entered = Promise.withResolvers<void>();
@@ -3437,7 +3434,7 @@ describe("AgentSession retry fallback", () => {
 			let lookupSignal: AbortSignal | undefined;
 			// The held lookup settles only on its own abort signal, or on the release in `finally`.
 			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, sessionId, options) => {
-				if (sel(model) !== SONNET) return getApiKey(model, sessionId, options);
+				if (sel(model) !== HAIKU) return getApiKey(model, sessionId, options);
 				lookupSignal = options?.signal;
 				options?.signal?.addEventListener(
 					"abort",
@@ -3484,20 +3481,20 @@ describe("AgentSession retry fallback", () => {
 			expect(promotion.requested).toContain(disableModelFallback ? MINI : GPT4O);
 			expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
 
-			depleteUsageOf(h, "claude-sonnet-4-5");
+			depleteUsageOf(h, "claude-haiku-4-5");
 			const usage = h.fallback({ chains: [MINI], settings: RESERVE_AUTO, session: { disableModelFallback } });
 			await turn(usage.session);
-			expect(usage.requested).toEqual([disableModelFallback ? SONNET : MINI]);
+			expect(usage.requested).toEqual([disableModelFallback ? HAIKU : MINI]);
 			vi.restoreAllMocks();
 
 			const retry = h.fallback({
 				chains: [MINI],
-				respond: { [SONNET]: [{ throw: "overloaded_error: provider returned error 503" }] },
+				respond: { [HAIKU]: [{ throw: "overloaded_error: provider returned error 503" }] },
 				session: { disableModelFallback },
 			});
 			await turn(retry.session);
-			expect(retry.requested).toEqual([SONNET, disableModelFallback ? SONNET : MINI]);
-			expect(sel(retry.session.model!)).toBe(disableModelFallback ? SONNET : MINI);
+			expect(retry.requested).toEqual([HAIKU, disableModelFallback ? HAIKU : MINI]);
+			expect(sel(retry.session.model!)).toBe(disableModelFallback ? HAIKU : MINI);
 		},
 	);
 
@@ -3515,22 +3512,22 @@ describe("AgentSession retry fallback", () => {
 				prompt: BIG_TEXT,
 				settings: COMPACTING,
 				respond: (model, { attempt }) =>
-					sel(model) === SONNET && attempt === 0 ? RATE_LIMITED : { content: ["ok"] },
-				expected: [SONNET, GPT4O],
+					sel(model) === HAIKU && attempt === 0 ? RATE_LIMITED : { content: ["ok"] },
+				expected: [HAIKU, GPT4O],
 			},
 			{
 				name: "excludes the failed thinking-only assistant turn, which is dropped before retry",
 				prompt: "small retry input",
 				settings: COMPACTING,
 				respond: model =>
-					sel(model) === SONNET
+					sel(model) === HAIKU
 						? {
 								content: [{ type: "thinking", thinking: BIG_TEXT }],
 								stopReason: "error",
 								errorMessage: RATE_LIMITED.throw,
 							}
 						: { content: ["ok"] },
-				expected: [SONNET, MINI],
+				expected: [HAIKU, MINI],
 			},
 			{
 				// The first mid-stream drop gets one same-model retry before fallback selection.
@@ -3538,15 +3535,15 @@ describe("AgentSession retry fallback", () => {
 				prompt: "Write a large report",
 				settings: { "retry.maxRetries": 1 },
 				respond: (model, { attempt }) =>
-					sel(model) === SONNET && attempt < 2
+					sel(model) === HAIKU && attempt < 2
 						? transportErrorAfterToolCallStream(model, bigToolCall)
 						: { content: ["Recovered on a fitting fallback"] },
-				expected: [SONNET, SONNET, GPT4O],
+				expected: [HAIKU, HAIKU, GPT4O],
 			},
 		],
 	)("fits retry fallback windows to the resent context: $name", async ({ prompt, settings, respond, expected }) => {
 		const windowed = await useWindowedRegistry(h);
-		const { session, requested } = h.fallback({ model: windowed(SONNET), chains: [MINI, GPT4O], settings, respond });
+		const { session, requested } = h.fallback({ model: windowed(HAIKU), chains: [MINI, GPT4O], settings, respond });
 
 		await turn(session, prompt);
 
@@ -3559,15 +3556,15 @@ describe("AgentSession retry fallback", () => {
 		// not only report the provider's wait.
 		const windowed = await useWindowedRegistry(h);
 		const { session, requested, events } = h.fallback({
-			model: windowed(SONNET),
+			model: windowed(HAIKU),
 			chains: [MINI],
 			settings: { ...COMPACTING, "retry.maxDelayMs": 100 },
-			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
+			respond: { [HAIKU]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
 		});
 
 		await turn(session, BIG_TEXT);
 
-		expect(requested).toEqual([SONNET]);
+		expect(requested).toEqual([HAIKU]);
 		expect(events("auto_retry_end")).toEqual([
 			expect.objectContaining({
 				success: false,
@@ -3581,11 +3578,11 @@ describe("AgentSession retry fallback", () => {
 	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
 		const windowed = await useWindowedRegistry(h);
 		const { session, requested, events } = h.fallback({
-			model: windowed(SONNET),
+			model: windowed(HAIKU),
 			chains: [MINI],
 			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
 			respond: model =>
-				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+				sel(model) === HAIKU ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
 		});
 
 		await turn(session, BIG_TEXT);
@@ -3629,14 +3626,14 @@ describe("AgentSession retry fallback", () => {
 	])("$name", async ({ primary, suffix, expected, ceiling }) => {
 		const { session, requested } = h.fallback({
 			chains: [`${CODEX}${suffix}`],
-			roles: { default: `${SONNET}:${primary}` },
+			roles: { default: `${HAIKU}:${primary}` },
 			session: { thinkingLevel: primary, thinkingLevelCeiling: ceiling },
-			respond: { [SONNET]: [RATE_LIMITED] },
+			respond: { [HAIKU]: [RATE_LIMITED] },
 		});
 
 		await turn(session, "Recover with the configured fallback thinking");
 
-		expect(requested).toEqual([SONNET, CODEX]);
+		expect(requested).toEqual([HAIKU, CODEX]);
 		expect(session.isAutoThinking).toBe(expected === "auto");
 		expect(session.configuredThinkingLevel()).toBe(expected);
 		if (ceiling) expect(session.thinkingLevel).toBe(ceiling);
@@ -3648,11 +3645,11 @@ describe("AgentSession retry fallback", () => {
 			settings: RESERVE_AUTO,
 			session: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
 		});
-		const checks = depleteUsageOf(h, "claude-sonnet-4-5");
+		const checks = depleteUsageOf(h, "claude-haiku-4-5");
 
 		await turn(session, "Use an effort-compatible fallback");
 
-		expect(checks).toEqual(["claude-sonnet-4-5", "gpt-4o-mini"]);
+		expect(checks).toEqual(["claude-haiku-4-5", "gpt-4o-mini"]);
 		expect(requested).toEqual([MINI]);
 	});
 
@@ -4063,7 +4060,7 @@ describe("AgentSession retry fallback", () => {
 				settings: scenario.settings,
 				// The coding-agent converter turns the extension message into model input.
 				agent: { convertToLlm },
-				respond: { [SONNET]: scenario.responses },
+				respond: { [HAIKU]: scenario.responses },
 			});
 
 			let failedWrites = 0;
@@ -4102,7 +4099,7 @@ describe("AgentSession retry fallback", () => {
 			await session.waitForIdle();
 			expect(requested).toHaveLength(callsBeforeDelivery + 1);
 			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain(delivery);
-			expect(lastAssistant(session).content).toEqual([{ type: "text", text: `ok:${SONNET}` }]);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: `ok:${HAIKU}` }]);
 		});
 	});
 
@@ -4113,17 +4110,17 @@ describe("AgentSession retry fallback", () => {
 			chains: [MINI],
 			settings: { "retry.maxRetries": 1 },
 			respond: (model, { attempt }) =>
-				sel(model) === SONNET && attempt === 0 ? { content: ["primary did the work"] } : { throw: OVERLOADED_503 },
+				sel(model) === HAIKU && attempt === 0 ? { content: ["primary did the work"] } : { throw: OVERLOADED_503 },
 		});
 
 		await turn(session, "Do the work on the primary");
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual(servedBy(HAIKU, false));
 
 		await turn(session, "Fail over and die on the fallback");
 		// Routing moved; attribution stayed with the model that produced the work.
 		expect(sel(session.model!)).toBe(MINI);
 		expect(requested).toContain(MINI);
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual(servedBy(HAIKU, false));
 		// Attribution and routing belong to the session they were earned in. Every real switch mints a
 		// new session id, so both drop, leaving only the model this session currently points at.
 		vi.spyOn(session.sessionManager, "getSessionId").mockReturnValue("some-other-session");
@@ -4134,12 +4131,12 @@ describe("AgentSession retry fallback", () => {
 		const { session } = h.fallback({ chains: [MINI] });
 
 		await turn(session, "Do the work on the primary");
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual(servedBy(HAIKU, false));
 
 		// The user picks another model: the hub names it at once, still crediting the primary's work.
 		await session.setModelTemporary(bundled(MINI));
 		expect(session.servingModel).toMatchObject({
-			selector: SONNET,
+			selector: HAIKU,
 			isFallback: false,
 			picked: { modelIdentity: MINI },
 		});
@@ -4154,7 +4151,7 @@ describe("AgentSession retry fallback", () => {
 		const dir = path.join(h.tempDir.path(), "fork");
 		const { session, sessionManager } = h.fallback({
 			chains: [MINI],
-			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },
+			respond: { [HAIKU]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },
 			session: { sessionManager: SessionManager.create(dir, dir) },
 		});
 		// Observers poll this per streaming event and render; before anything served it is computed,
@@ -4229,7 +4226,7 @@ describe("AgentSession retry fallback", () => {
 			.find(entry => entry.type === "model_change" && entry.resolvedModelIsFallback === true);
 		expect(fallbackChange).toMatchObject({
 			model: MINI,
-			fallback: { from: SONNET, trigger: "usage-preflight", reason: fallbacks[0].reason },
+			fallback: { from: HAIKU, trigger: "usage-preflight", reason: fallbacks[0].reason },
 		});
 	});
 
@@ -4251,13 +4248,13 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Plan the ticket, then act");
 
-		expect(requested).toEqual([SONNET, SONNET]);
-		expect(sel(session.model!)).toBe(SONNET);
+		expect(requested).toEqual([HAIKU, HAIKU]);
+		expect(sel(session.model!)).toBe(HAIKU);
 		expect(events("retry_fallback_applied")).toHaveLength(0);
 		const retries = events("auto_retry_start");
 		expect(retries).toHaveLength(1);
 		expect(AIError.is(retries[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(h.registry.isSelectorSuppressed(SONNET)).toBe(false);
+		expect(h.registry.isSelectorSuppressed(HAIKU)).toBe(false);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered on the same model." }]);
 	});
 

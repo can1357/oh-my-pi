@@ -324,7 +324,7 @@ describe("delta message updates over a real session run", () => {
 	])(
 		"every streamed message rebuilds from delta frames alone and matches the full-mode message (%s)",
 		async (_name, paced) => {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 			let turn = 0;
 			// Mutates one partial message in place and yields between events, like a provider reading a socket.
 			const streamFn = (streamModel: Model, _context: Context) => {

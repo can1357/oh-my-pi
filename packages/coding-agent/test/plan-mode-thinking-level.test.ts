@@ -20,11 +20,11 @@ describe("plan mode thinking level", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 		sessionSettings = Settings.isolated();
-		const sonnet = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!sonnet) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const haiku = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!haiku) throw new Error("Expected claude-haiku-4-5 to exist in registry");
 		session = new AgentSession({
 			agent: new Agent({
-				initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] },
+				initialState: { model: haiku, systemPrompt: ["Test"], tools: [], messages: [] },
 			}),
 			sessionManager: SessionManager.inMemory(),
 			settings: sessionSettings,
@@ -37,15 +37,15 @@ describe("plan mode thinking level", () => {
 		authStorage.close();
 	});
 
-	const sonnet = "anthropic/claude-sonnet-4-5";
+	const haiku = "anthropic/claude-haiku-4-5";
 	it.each([
-		["plan", `${sonnet}:xhigh`, ThinkingLevel.XHigh],
-		["plan", sonnet, undefined],
-		["default", `${sonnet}:medium`, ThinkingLevel.Medium],
+		["plan", `${haiku}:xhigh`, ThinkingLevel.XHigh],
+		["plan", haiku, undefined],
+		["default", `${haiku}:medium`, ThinkingLevel.Medium],
 	] as const)("resolves the %s role's model and explicit effort from %s", (role, selector, thinking) => {
 		cfgModelRoles.override(sessionSettings, { [role]: selector });
 		const result = session.resolveRoleModelWithThinking(role);
-		expect(result.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+		expect(result.model).toMatchObject({ provider: "anthropic", id: "claude-haiku-4-5" });
 		expect(result.explicitThinkingLevel).toBe(thinking !== undefined);
 		if (thinking !== undefined) expect(result.thinkingLevel).toBe(thinking);
 	});

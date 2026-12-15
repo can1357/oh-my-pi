@@ -10,7 +10,7 @@ import type { ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-8";
 import { createTestImageDescriptions } from "./helpers/image-description";
 
 const IMAGE: ImageContent = {
@@ -21,7 +21,7 @@ const IMAGE: ImageContent = {
 const QUESTION = "what is in this image?";
 const DESCRIPTION = "a single red pixel";
 
-const vision = sonnet();
+const vision = haiku();
 const textOnly: Model = { ...vision, id: "text-only-switch-test", input: ["text"] };
 
 function text(message: Message): string {

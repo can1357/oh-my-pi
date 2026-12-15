@@ -14,7 +14,7 @@ const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const agent = new Agent({
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: [], tools: [] },
+	initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: [], tools: [] },
 	convertToLlm,
 	streamFn: () => {
 		throw new Error("bash-rpc-agent must not call a model");

@@ -66,8 +66,8 @@ describe("extension transcript presenters", () => {
 		// Leaving a collab guest restores the local session's model, which needs auth for its provider.
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 to exist in registry");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -152,7 +152,7 @@ describe("extension transcript presenters", () => {
 			content,
 			api: "anthropic-messages",
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 			stopReason,
 			usage: USAGE,
 			timestamp,

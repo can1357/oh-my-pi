@@ -376,7 +376,7 @@ describe("history:// protocol", () => {
 		const sessionFile = dir.join("session.jsonl");
 		const tool = new ReadTool(
 			makeToolSession(dir.path(), sessionFile, {
-				getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+				getActiveModel: () => getBundledModel("anthropic", "claude-haiku-4-5"),
 			}),
 		);
 		const result = await tool.execute("sibling-thinking", { path: "history://Worker?detail=thinking:full" });
@@ -584,7 +584,7 @@ describe("history:// protocol", () => {
 				session: { getActiveModel: () => model } as unknown as ToolSession,
 			});
 
-		const claude = await read(getBundledModel("anthropic", "claude-sonnet-4-5"));
+		const claude = await read(getBundledModel("anthropic", "claude-haiku-4-5"));
 		expect(claude.content).toContain("answer text");
 		expect(claude.content).not.toContain("private chain of thought");
 		expect(claude.content).not.toContain("<thinking>");
@@ -664,7 +664,7 @@ describe("history:// protocol", () => {
 				experimentalContextManagement: true,
 				getSessionBranch: () => entries,
 				session: {
-					getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+					getActiveModel: () => getBundledModel("anthropic", "claude-haiku-4-5"),
 				} as unknown as ToolSession,
 			});
 

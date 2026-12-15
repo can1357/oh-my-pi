@@ -92,7 +92,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 		// A normal client registry applies the overrides and installs config API keys into AuthStorage.
 		const clientAuthStorage = await createAuthStorage();
 		const clientRegistry = new ModelRegistry(clientAuthStorage, modelsPath);
-		expect(clientRegistry.find("anthropic", "claude-sonnet-4-5")?.baseUrl).toBe("http://127.0.0.1:18899");
+		expect(clientRegistry.find("anthropic", "claude-haiku-4-5")?.baseUrl).toBe("http://127.0.0.1:18899");
 		expect(clientRegistry.getAll().find(model => model.provider === "openai")?.transport).toBe("pi-native");
 		expect(await clientAuthStorage.keys.get("anthropic")).toBe("gateway-token");
 
@@ -101,8 +101,8 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage, modelsPath, {
 			ignoreLocalModelConfig: true,
 		});
-		const gatewayModel = gatewayRegistry.find("anthropic", "claude-sonnet-4-5");
-		const bundledModel = getBundledModels("anthropic").find(model => model.id === "claude-sonnet-4-5");
+		const gatewayModel = gatewayRegistry.find("anthropic", "claude-haiku-4-5");
+		const bundledModel = getBundledModels("anthropic").find(model => model.id === "claude-haiku-4-5");
 		if (!gatewayModel || !bundledModel) throw new Error("expected bundled Anthropic model");
 
 		expect(gatewayModel.baseUrl).toBe(bundledModel.baseUrl);

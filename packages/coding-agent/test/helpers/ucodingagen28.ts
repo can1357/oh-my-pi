@@ -36,8 +36,8 @@ export function useModeHarness(prefix: string, rows: number, overrides: Record<s
 		});
 		const authStorage = createInMemoryAuthStorage();
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 to exist in registry");
 		harness.session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(harness.dir.path(), harness.dir.path()),

@@ -746,7 +746,7 @@ describe("AgentSession message pipeline", () => {
 		};
 		const session = makeSession({ transformContext: messages => [...messages, note], convertToLlm });
 		const history: AgentMessage[] = [{ role: "user", content: "continue", timestamp: 0 }];
-		const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const claude = getBundledModel("anthropic", "claude-haiku-4-5");
 		const restricted = await session.convertMessagesToLlm(history, undefined, claude);
 		expect(restricted.map(getConvertedUserText)).toEqual(["continue"]);
 		expect(await session.convertMessagesToLlm(history)).toContainEqual(
@@ -968,7 +968,7 @@ describe("AgentSession message pipeline", () => {
 		["describes the image for a text-only model", ["text"]],
 	] as const)("ephemeral prompt and history images: %s", async (_label, input) => {
 		const side = recorder(() => "Red", true);
-		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const vision = getBundledModel("anthropic", "claude-haiku-4-5");
 		const modelRegistry = {
 			...createModelRegistryStub(),
 			getAvailable: () => [vision],
@@ -1033,7 +1033,7 @@ describe("AgentSession message pipeline", () => {
 	);
 
 	function capturingAnthropicSideSession() {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		const { bodies, sideStreamFn } = capturingFetch();
 		const session = makeSession({
 			model,

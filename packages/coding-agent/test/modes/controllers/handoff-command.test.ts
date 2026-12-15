@@ -27,7 +27,7 @@ async function startHarness() {
 	await Settings.init({ inMemory: true, cwd: dir.path() });
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	const modelRegistry = new ModelRegistry(auth);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+	const model = modelRegistry.find("anthropic", "claude-haiku-4-5")!;
 	auth.keys.setRuntime(model.provider, "test-key");
 	const liveStarted = Promise.withResolvers<void>();
 	const liveResponse = Promise.withResolvers<MockResponse>();

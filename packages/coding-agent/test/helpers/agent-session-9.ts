@@ -33,10 +33,10 @@ export const ZERO_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 } satisfies AssistantMessage["usage"];
 
-/** The bundled Claude Sonnet 4.5 model most session tests run on. */
-export function sonnet(): Model {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled claude-sonnet-4-5");
+/** The bundled Claude Haiku 4.5 model most session tests run on. */
+export function haiku(): Model {
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected bundled claude-haiku-4-5");
 	return model;
 }
 
@@ -143,7 +143,7 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 		},
 		create(options: SessionOptions = {}): CreatedSession {
 			const {
-				model = sonnet(),
+				model = haiku(),
 				tools = [],
 				messages = [],
 				systemPrompt = ["Test"],

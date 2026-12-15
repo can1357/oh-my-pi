@@ -20,7 +20,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const converseModel = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
-const model = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), promptCache: { short: 11 } } as Model;
+const model = { ...getBundledModel("anthropic", "claude-haiku-4-5"), promptCache: { short: 11 } } as Model;
 
 async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 100; i++) await Promise.resolve();

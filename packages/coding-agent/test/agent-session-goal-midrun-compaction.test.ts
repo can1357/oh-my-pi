@@ -21,8 +21,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const SUMMARY = "MID-RUN-COMPACTED";
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
+if (!model) throw new Error("Expected claude-haiku-4-5 model to exist");
 
 type HookEvent = { type: string; message?: AgentMessage };
 
@@ -150,7 +150,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		const mock = createMockModel({
 			provider: "anthropic",
-			id: "claude-sonnet-4-5",
+			id: "claude-haiku-4-5",
 			handler: context => {
 				observedContexts.push(context.messages.map(message => JSON.stringify(message)));
 				if (observedContexts.length === 2) secondProviderCall.resolve();

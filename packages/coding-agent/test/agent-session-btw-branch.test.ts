@@ -17,7 +17,7 @@ import {
 	disposeTestSessions,
 	harnessDir,
 	onDispose,
-	sonnet,
+	haiku,
 	type TestSessionOptions,
 } from "./helpers/t-agent-session-7";
 
@@ -122,7 +122,7 @@ it.each([
 	["a vision model", ["text", "image"]],
 	["a text-only model, with a vision description", ["text"]],
 ] as const)("keeps the images of the /btw question in the branch for %s", async (_label, input) => {
-	const { session, mock, visionCalls } = await btwSession({ model: { ...sonnet(), input: [...input] } });
+	const { session, mock, visionCalls } = await btwSession({ model: { ...haiku(), input: [...input] } });
 	const screenshot: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
 	const asked = "what is wrong here? [Image #1]";
 
@@ -144,7 +144,7 @@ it.each([
 
 it("does not record a late advisor turn into a /btw branch", async () => {
 	const { session } = await btwSession();
-	session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	session.settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 	session.toggleAdvisorEnabled();
 	const createBranchedSession = session.sessionManager.createBranchedSession.bind(session.sessionManager);
 	vi.spyOn(session.sessionManager, "createBranchedSession").mockImplementation(parentId => {

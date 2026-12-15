@@ -65,7 +65,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		return session;
 	}
 
-	const claude = bundled("anthropic", "claude-sonnet-4-5");
+	const claude = bundled("anthropic", "claude-haiku-4-5");
 	const gpt = bundled("openai", "gpt-5.2");
 	const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	function tierModel(
@@ -267,7 +267,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		const session = createSession(claude);
 		const { result, outputs } = await runCommand(session, "/ultrafast");
 		expect(result).toMatchObject({ failed: true });
-		expect(outputs[0]).toContain("claude-sonnet-4-5");
+		expect(outputs[0]).toContain("claude-haiku-4-5");
 		expect(outputs[0]).toContain("/fast on");
 		expect(session.serviceTierByFamily).toEqual({});
 	});

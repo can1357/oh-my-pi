@@ -149,7 +149,7 @@ describe("path-pasted image source path (#12244)", () => {
 	}
 
 	function createSession(sessionManager: SessionManager): AgentSession {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("Expected test model and auth storage");
 		return new AgentSession({
 			agent: new Agent({

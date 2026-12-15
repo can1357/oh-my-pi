@@ -222,7 +222,7 @@ describe("async speculative compaction", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!bundled) throw new Error("Expected built-in model");
 		defaultModel = { ...bundled, contextWindow: CONTEXT_WINDOW };
 	});
@@ -953,7 +953,7 @@ describe("resolveSpeculationMethod", () => {
 	it("speculates past snapcompact when the model's wire strips image input", () => {
 		const settings = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }));
 		// Same declared input; only the second drops images on the wire.
-		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-5"), settings)).toBeUndefined();
+		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-haiku-4-5"), settings)).toBeUndefined();
 		expect(resolveSpeculationMethod(getBundledModel("fireworks", "deepseek-v4-flash"), settings)).toBe("soft");
 	});
 });

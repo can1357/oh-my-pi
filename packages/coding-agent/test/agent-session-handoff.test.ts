@@ -216,7 +216,7 @@ describe("AgentSession handoff", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 	});
 
 	afterAll(async () => {

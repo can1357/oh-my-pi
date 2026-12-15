@@ -1,6 +1,6 @@
 import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { haiku, useSessionHarness } from "./helpers/agent-session-9";
 
 // Switching the active model must be synchronous: it may only use the "is a credential
 // configured" pre-flight (`hasConfiguredAuth`), never the async key resolver, which can
@@ -27,7 +27,7 @@ it.each(["setModel", "setModelTemporary"] as const)(
 );
 
 it("cycles role models without invoking the resolver", async () => {
-	const { session, getApiKey } = setup({ default: "anthropic/claude-sonnet-4-5", slow: `anthropic/${to.id}` });
+	const { session, getApiKey } = setup({ default: "anthropic/claude-haiku-4-5", slow: `anthropic/${to.id}` });
 	const result = await session.cycleRoleModels(["default", "slow"]);
 	expect(result?.role).toBe("slow");
 	expect(result?.model.id).toBe(to.id);
@@ -39,6 +39,6 @@ it("rejects the switch synchronously when no credential is configured, without c
 	const { session, getApiKey, hasAuth } = setup();
 	hasAuth.mockReturnValue(false);
 	await expect(session.setModel(to)).rejects.toThrow(/No API key/);
-	expect(session.model?.id).toBe(sonnet().id);
+	expect(session.model?.id).toBe(haiku().id);
 	expect(getApiKey).not.toHaveBeenCalled();
 });

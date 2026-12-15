@@ -380,8 +380,8 @@ describe("ModelRegistry lazy bundled composition", () => {
 			}
 			return new ModelRegistry(authStorage, path.join(dir, "models.yml"));
 		};
-		const sonnet = (models: readonly Model<Api>[]) =>
-			models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
+		const haiku = (models: readonly Model<Api>[]) =>
+			models.find(model => model.provider === "anthropic" && model.id === "claude-haiku-4-5");
 		const expectSameObjects = (models: readonly Model<Api>[], all: readonly Model<Api>[]) => {
 			const allByKey = new Map(all.map(model => [key(model), model]));
 			for (const model of models) expect(allByKey.get(key(model))).toBe(model);
@@ -402,7 +402,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(scopedAllKinds.some(model => model.provider === "typesafe")).toBe(false);
 
 		const findFirst = await createRegistry("find-first");
-		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
+		const foundBeforeAll = findFirst.find("anthropic", "claude-haiku-4-5");
 		const availableBeforeAll = findFirst.getAvailable();
 		const availableAgain = findFirst.getAvailable();
 		expect(availableAgain).not.toBe(availableBeforeAll);
@@ -411,14 +411,14 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const allAfterSelective = findFirst.getAll();
 		expect(findFirst.getAll()).toBe(allAfterSelective);
 		expect(foundBeforeAll).toBeTruthy();
-		expect(foundBeforeAll).toBe(sonnet(allAfterSelective));
-		expect(foundBeforeAll).toBe(sonnet(availableBeforeAll));
+		expect(foundBeforeAll).toBe(haiku(allAfterSelective));
+		expect(foundBeforeAll).toBe(haiku(availableBeforeAll));
 		expectSameObjects(availableBeforeAll, allAfterSelective);
 
 		const allFirst = await createRegistry("all-first");
 		const allBeforeSelective = allFirst.getAll();
 		const availableAfterAll = allFirst.getAvailable();
-		expect(allFirst.find("anthropic", "claude-sonnet-4-5")).toBe(sonnet(allBeforeSelective));
+		expect(allFirst.find("anthropic", "claude-haiku-4-5")).toBe(haiku(allBeforeSelective));
 		expect(allFirst.getAll()).toBe(allBeforeSelective);
 		expectSameObjects(availableAfterAll, allBeforeSelective);
 		expect(allBeforeSelective.map(key)).toEqual(allAfterSelective.map(key));

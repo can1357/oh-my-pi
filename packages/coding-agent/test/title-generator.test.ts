@@ -31,7 +31,7 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 }
 
 const anthropic = (id: string) => bundled("anthropic", id);
-const sonnet = () => anthropic("claude-sonnet-4-5");
+const sonnet = () => anthropic("claude-sonnet-4-6");
 const ref = (model: Model<Api>) => `${model.provider}/${model.id}`;
 const tinySettings = (model: Model<Api>) => Settings.isolated({ modelRoles: { tiny: ref(model) } });
 

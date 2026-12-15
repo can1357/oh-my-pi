@@ -37,7 +37,7 @@ const tool: AgentTool<typeof schema> = {
 		return { content: [{ type: "text", text: "done" }], details: {} };
 	},
 };
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
 if (!model) throw new Error("Missing bundled test model");
 const mock = createMockModel({
 	responses: [

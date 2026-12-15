@@ -206,7 +206,7 @@ describe("print mode async-result wake with a real session", () => {
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: ["Test"], tools: [] },
 			convertToLlm,
 			streamFn: mock.stream,
 		});

@@ -11,7 +11,7 @@ it.each([[true], [false]])("enables the goal tool at startup or after launch (#9
 		await using kit = new LeanSessionKit("omp-goal-", { keys: ["anthropic"] });
 		const settings = await Settings.init({ inMemory: true, cwd: kit.dir.path() });
 		cfgGoalEnabled.set(settings, atStartup);
-		const session = await kit.start({ settings, model: getBundledModel("anthropic", "claude-sonnet-4-5") });
+		const session = await kit.start({ settings, model: getBundledModel("anthropic", "claude-haiku-4-5") });
 		if (!atStartup) cfgGoalEnabled.set(settings, true);
 
 		const tools = session.getEnabledToolNames().filter(name => name !== "goal");

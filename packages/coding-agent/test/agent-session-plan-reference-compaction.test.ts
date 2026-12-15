@@ -9,7 +9,7 @@ import {
 	assistantMessage,
 	emitTurnEnd,
 	messageTexts,
-	sonnet,
+	haiku,
 	useSessionHarness,
 	writeLocalUrl,
 } from "./helpers/agent-session-8";
@@ -23,7 +23,7 @@ describe("AgentSession approved-plan reference re-injection after compaction (is
 		const continuation = Promise.withResolvers<string[]>();
 		const { session, sessionManager, mock } = harness.create({
 			// Pinned window keeps the 191k turn above the compaction threshold across catalog updates.
-			model: { ...sonnet(), contextWindow: 200_000, maxTokens: 64_000 },
+			model: { ...haiku(), contextWindow: 200_000, maxTokens: 64_000 },
 			settings: {
 				"compaction.enabled": true,
 				"compaction.asyncEnabled": false,

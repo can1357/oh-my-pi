@@ -37,9 +37,9 @@ export async function disposeTestSessions(): Promise<void> {
 	temp = undefined;
 }
 
-/** Bundled Anthropic Sonnet 4.5, the default model for harness sessions. */
-export function sonnet(): Model {
-	return getBundledModel("anthropic", "claude-sonnet-4-5")!;
+/** Bundled Anthropic Haiku 4.5, the default model for harness sessions. */
+export function haiku(): Model {
+	return getBundledModel("anthropic", "claude-haiku-4-5")!;
 }
 
 /** In-memory auth with a runtime key for `provider`, plus a registry reading a temp `models.yml`. */
@@ -79,7 +79,7 @@ export interface TestSession {
 
 /** Build an AgentSession over a mock stream; it is disposed by {@link disposeTestSessions}. */
 export function createTestSession(options: TestSessionOptions = {}): TestSession {
-	const model = options.model ?? sonnet();
+	const model = options.model ?? haiku();
 	const mock = createMockModel({ responses: options.responses, ...options.mock });
 	const sessionManager = resolveSessionManager(options.sessionManager);
 	const messages = options.messages ?? sessionManager.buildSessionContext().messages;

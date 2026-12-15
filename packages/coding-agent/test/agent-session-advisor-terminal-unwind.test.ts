@@ -6,7 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestRegistry, disposeTestSessions, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import { createTestRegistry, disposeTestSessions, onDispose, haiku } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -43,7 +43,7 @@ function advisorSession(options: AdvisorSessionOptions) {
 	};
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model: sonnet(), systemPrompt: ["terminal unwind regression"], tools: [step] },
+		initialState: { model: haiku(), systemPrompt: ["terminal unwind regression"], tools: [step] },
 		convertToLlm,
 		streamFn: primaryMock.stream,
 	});
@@ -58,7 +58,7 @@ function advisorSession(options: AdvisorSessionOptions) {
 			await options.onTerminalTurnEnd();
 		});
 	const settings = Settings.isolated({ "advisor.syncBacklog": "off", ...options.settings });
-	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(),

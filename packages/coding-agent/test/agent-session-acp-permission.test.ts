@@ -278,8 +278,8 @@ interface SessionOptions {
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
 	const mock = options.responses && createMockModel({ responses: options.responses });
-	const model = mock?.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const model = mock?.model ?? getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected claude-haiku-4-5 model to exist");
 	const getApiKey = options.getApiKey ?? (() => "test-key");
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
@@ -407,7 +407,7 @@ async function advisorSession(
 		advisorGetToolContext: toolCall => testToolContext(env.settings, { toolCall }),
 	});
 	session.setClientBridge(bridge);
-	env.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	env.settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	const advisor = session.getAdvisorAgent();
 	if (!advisor) throw new Error("Missing advisor");

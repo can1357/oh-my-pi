@@ -117,7 +117,7 @@ afterEach(async () => {
  */
 describe("compaction prefers the current session model over modelRoles.default", () => {
 	it("uses the active Anthropic chat model and its prompt cache key when modelRoles.default is OpenAI", async () => {
-		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const current = bundled("anthropic", "claude-haiku-4-5");
 		const defaultRole = bundled("openai", "gpt-5");
 		// Both providers are authenticated, so order alone drives the choice.
 		await createSession(
@@ -136,7 +136,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 
 	it("falls back when the authenticated Bedrock candidate cannot resolve AWS credentials", async () => {
 		const current = bundled("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1");
-		const fallback = bundled("anthropic", "claude-sonnet-4-5");
+		const fallback = bundled("anthropic", "claude-haiku-4-5");
 		await createSession(current, makeSettings(SOFT, { smol: fallback }), {
 			[current.provider]: "bedrock-credentials",
 			anthropic: "anthropic-token",
@@ -155,7 +155,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 	it("keeps offline compaction fallbacks on the active provider", async () => {
 		const sameProvider = bundled("anthropic", "claude-opus-4-6");
 		const otherProvider = bundled("openai", "gpt-5");
-		const current = withCompactionModel(bundled("anthropic", "claude-sonnet-4-5"), otherProvider);
+		const current = withCompactionModel(bundled("anthropic", "claude-haiku-4-5"), otherProvider);
 		await createSession(
 			current,
 			makeSettings({ ...SOFT, "models.offline": true }, { smol: sameProvider, default: otherProvider }),
@@ -171,7 +171,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 
 	it("uses compactionModel only for the summary call and leaves the active model unchanged", async () => {
 		const compactionModel = bundled("openai", "gpt-5");
-		const current = withCompactionModel(bundled("anthropic", "claude-sonnet-4-5"), compactionModel);
+		const current = withCompactionModel(bundled("anthropic", "claude-haiku-4-5"), compactionModel);
 		await createSession(current, makeSettings(SOFT), { anthropic: "anthropic-token", openai: "openai-token" });
 		const { attempts } = stubCompact(() => "ok");
 
@@ -183,7 +183,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 
 	it("/compact remote skips a non-remote-capable compactionModel and uses the active remote-capable model", async () => {
 		// Without filtering, the Anthropic compactionModel would run a silent local summary.
-		const current = withCompactionModel(bundled("openai", "gpt-5"), bundled("anthropic", "claude-sonnet-4-5"));
+		const current = withCompactionModel(bundled("openai", "gpt-5"), bundled("anthropic", "claude-haiku-4-5"));
 		await createSession(current, makeSettings({}), { openai: "openai-token", anthropic: "anthropic-token" });
 		const { attempts } = stubCompact(() => "ok");
 

@@ -163,7 +163,7 @@ describe("SessionManager.moveTo", () => {
 		const id = journal.getSessionId();
 		const bucket = journal.getSessionDir();
 		const newBucket = path.join(testAgentDir, "parked-bucket");
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		const auth = await AuthStorage.create(":memory:");
 		auth.keys.setRuntime("anthropic", "test-key");
 		const agent = new Agent({

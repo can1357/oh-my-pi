@@ -65,7 +65,7 @@ describe("default web chain", () => {
 	});
 
 	const sessionModel = (host: string, id: string) => modelRegistry.find(host, id)!;
-	const sonnet = () => sessionModel("anthropic", "claude-sonnet-4-5");
+	const sonnet = () => sessionModel("anthropic", "claude-sonnet-4-6");
 
 	function run(query: { query: string; model?: string }, extra: RunSearchQueryOptions = {}) {
 		return runSearchQuery(query, { authStorage, modelRegistry, ...extra });
@@ -76,11 +76,11 @@ describe("default web chain", () => {
 			{ query: "anything" },
 			{ sessionModel: sonnet(), settings: Settings.isolated({ "models.offline": true }) },
 		);
-		expect(attempted).toEqual(["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]);
+		expect(attempted).toEqual(["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"]);
 	});
 
 	it.each([
-		["anthropic", "claude-sonnet-4-5", "claude-haiku-4-5"],
+		["anthropic", "claude-sonnet-4-6", "claude-haiku-4-5"],
 		["openai", "gpt-6.1-sol", "gpt-6-luna"],
 		["openai-codex", "gpt-6.1-sol", "gpt-6-luna"],
 	])("keeps hosted search and its fallback on the session's %s provider", async (host, sessionId, searchId) => {
@@ -111,7 +111,7 @@ describe("default web chain", () => {
 			{ query: "anything", model: "web/hosted" },
 			{ sessionModel: { ...sonnet(), webSearchModel: "not-exposed-here" } },
 		);
-		expect(attempted).toEqual(["anthropic/claude-sonnet-4-5"]);
+		expect(attempted).toEqual(["anthropic/claude-sonnet-4-6"]);
 	});
 
 	it("skips web/hosted when the session model has no search grounding", async () => {
@@ -200,7 +200,7 @@ describe("default web chain", () => {
 			authStorage.keys.setRuntime("parallel", "test-parallel-key");
 			await run({ query: "anything" }, { sessionModel: sonnet() });
 			// Keyless Exa, Firecrawl, and the scraped engines in the default chain never run.
-			expect(attempted).toEqual(["web/parallel", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]);
+			expect(attempted).toEqual(["web/parallel", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"]);
 		});
 
 		it("skips keyless engines the web role lists and says why nothing ran", async () => {

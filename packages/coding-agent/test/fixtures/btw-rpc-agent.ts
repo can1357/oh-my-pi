@@ -29,7 +29,7 @@ const { session } = await createAgentSession({
 	authStorage,
 	modelRegistry,
 	settings,
-	model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+	model: getBundledModel("anthropic", "claude-haiku-4-5"),
 	disableExtensionDiscovery: true,
 	skills: [],
 	contextFiles: [],
@@ -54,7 +54,7 @@ session.runEphemeralTurn = async args => {
 			content: [{ type: "text" as const, text }],
 			api: "anthropic-messages" as const,
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 			usage: {
 				input: 0,
 				output: 0,

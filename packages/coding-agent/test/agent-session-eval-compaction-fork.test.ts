@@ -7,7 +7,7 @@ import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/conte
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 import { assistant, compactions, endTurn, pinnedModel } from "./helpers/t-agent-session-6";
 
 const h = useSessionHarness();
@@ -33,7 +33,7 @@ function evalToolSessionFor(manager: SessionManager, settings: Settings): ToolSe
 function appendEvalTurn(manager: SessionManager): void {
 	manager.appendMessage({ role: "user", content: "first turn", timestamp: Date.now() });
 	manager.appendMessage(
-		assistantMessage(sonnet(), [{ type: "toolCall", id: "eval-1", name: "eval", arguments: { code: "1+1" } }]),
+		assistantMessage(haiku(), [{ type: "toolCall", id: "eval-1", name: "eval", arguments: { code: "1+1" } }]),
 	);
 	manager.appendMessage({
 		role: "toolResult",

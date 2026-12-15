@@ -24,12 +24,16 @@ test("drops retired Anthropic API snapshots but keeps active ones and other host
 		anthropicModel("claude-sonnet-4-0"),
 		anthropicModel("claude-opus-4-1-20250805"),
 		anthropicModel("claude-3-5-sonnet-20241022"),
+		anthropicModel("claude-sonnet-4-5"),
 		anthropicModel("claude-sonnet-4-5-20250929"),
+		anthropicModel("claude-sonnet-4-6"),
 		anthropicModel("claude-3-5-sonnet-20240620", "amazon-bedrock"),
+		anthropicModel("claude-sonnet-4-5-20250929", "amazon-bedrock"),
 	]);
 
 	expect(models.map(model => `${model.provider}/${model.id}`)).toEqual([
-		"anthropic/claude-sonnet-4-5-20250929",
+		"anthropic/claude-sonnet-4-6",
 		"amazon-bedrock/claude-3-5-sonnet-20240620",
+		"amazon-bedrock/claude-sonnet-4-5-20250929",
 	]);
 });

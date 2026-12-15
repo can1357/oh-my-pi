@@ -39,9 +39,9 @@ export async function inlineExtensionRunner(
 }
 
 /** The bundled model AgentSession tests run against. */
-export function sonnet(): Model {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+export function haiku(): Model {
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected bundled anthropic/claude-haiku-4-5");
 	return model;
 }
 
@@ -59,7 +59,7 @@ export function assistantMessage(
 		content: typeof content === "string" ? [{ type: "text", text: content }] : content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "stop",
 		usage: {
 			input: 100,
@@ -164,7 +164,7 @@ export class SessionHarness {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model: options.model ?? sonnet(),
+				model: options.model ?? haiku(),
 				systemPrompt: ["Test"],
 				tools,
 				messages: options.messages ?? [],

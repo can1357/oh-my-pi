@@ -59,7 +59,7 @@ describe("omp anonymize output", () => {
 			expect(collectPendingToolCalls(resumed.getBranch())).toContainEqual(
 				expect.objectContaining({ toolName: "edit", toolCallId: "toolu_02edit" }),
 			);
-			const model = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
+			const model = getBundledModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
 			if (!model) throw new Error("Expected bundled model");
 			const wire = convertAnthropicMessages(convertToLlm(resumed.buildSessionContext().messages), model, false);
 			const result = wire

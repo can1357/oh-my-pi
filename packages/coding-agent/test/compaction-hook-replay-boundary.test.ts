@@ -50,7 +50,7 @@ it("persists and returns the boundary a session_before_compact hook reports", as
 	const session = new AgentSession({
 		agent: new Agent({
 			initialState: {
-				model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+				model: getBundledModel("anthropic", "claude-haiku-4-5")!,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],

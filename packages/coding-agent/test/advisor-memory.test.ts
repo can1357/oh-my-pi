@@ -17,7 +17,7 @@ import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage);
-const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const model = getBundledModel("anthropic", "claude-haiku-4-5");
 let tempDir: TempDir;
 let session: AgentSession | undefined;
 

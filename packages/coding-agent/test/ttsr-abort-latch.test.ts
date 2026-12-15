@@ -22,7 +22,7 @@ import { convertToLlm, isSilentAbort } from "@oh-my-pi/pi-coding-agent/session/m
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const UNWRAP = "let val = result.unwrap(";
 const TTSR_RETRY_DELAY_MS = 50;
 const ZERO_USAGE = {

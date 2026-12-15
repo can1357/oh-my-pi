@@ -84,7 +84,7 @@ describe("provider hard-timeout wiring", () => {
 		const context = {
 			authStorage: storage,
 			modelRegistry,
-			model: modelRegistry.find("anthropic", "claude-sonnet-4-5")!,
+			model: modelRegistry.find("anthropic", "claude-haiku-4-5")!,
 		};
 		const body = { content: [{ type: "text", text: "ok" }], usage: {} };
 

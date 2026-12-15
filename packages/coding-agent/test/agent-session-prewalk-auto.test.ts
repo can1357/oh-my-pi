@@ -198,7 +198,7 @@ describe("AgentSession auto-prewalk", () => {
 	}
 
 	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
-		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
+		const primary = options.primary ?? modelOrThrow("claude-haiku-4-5");
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -848,7 +848,7 @@ describe("AgentSession auto-prewalk", () => {
 		});
 
 		it.each([
-			["is the active model", "anthropic/claude-sonnet-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],
+			["is the active model", "anthropic/claude-haiku-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],
 			["cannot be resolved", "anthropic/claude-missing-9", true, 1, AUTO_PREWALK_TIMEOUT_MS],
 			["has no credential", plannerSelector, false, 1, cfgPrewalkEscalateTimeoutMs.default],
 		] as const)(

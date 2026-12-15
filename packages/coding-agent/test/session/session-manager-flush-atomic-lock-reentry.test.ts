@@ -7,7 +7,7 @@
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { assistantMessage, sonnet } from "../helpers/agent-session-9";
+import { assistantMessage, haiku } from "../helpers/agent-session-9";
 
 class BackgroundFailureStorage extends MemorySessionStorage {
 	#onError: ((err: Error) => void) | undefined;
@@ -48,7 +48,7 @@ describe("SessionManager.flush() and the atomic persistence lock", () => {
 	it("does not deadlock a concurrent appendEntriesAtomically() when a disk failure lands mid-drain", async () => {
 		const storage = new BackgroundFailureStorage();
 		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		manager.appendMessage(assistantMessage(sonnet(), [{ type: "text", text: "first" }]));
+		manager.appendMessage(assistantMessage(haiku(), [{ type: "text", text: "first" }]));
 		expect(manager.captureState().onDisk).toBe(true);
 		// Hot-path append opens the writer, capturing its onError hook.
 		manager.appendCustomEntry("marker", {});

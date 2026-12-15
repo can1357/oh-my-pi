@@ -117,7 +117,7 @@ const mock = createMockModel({
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
 const jobs = Bun.env.SETTLE_HOLD_PAUSED_JOB === "1" ? new AsyncJobManager({}) : undefined;

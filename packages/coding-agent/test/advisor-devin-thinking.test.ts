@@ -19,8 +19,8 @@ describe("AgentSession advisor effort (#4579)", () => {
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		const anthropic = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!anthropic) throw new Error("Expected bundled anthropic/claude-sonnet-4-5 to exist");
+		const anthropic = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!anthropic) throw new Error("Expected bundled anthropic/claude-haiku-4-5 to exist");
 		anthropicModel = anthropic;
 
 		// A reasoning model without effort metadata, independent of catalog changes.

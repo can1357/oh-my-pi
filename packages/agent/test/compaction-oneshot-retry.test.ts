@@ -5,7 +5,7 @@ import {
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
-	sonnet,
+	haiku,
 	TURN_PREFIX_TEXT,
 	textReply,
 	userMessage,
@@ -26,7 +26,7 @@ async function summarizeAfterBlip(options: SummaryOptions) {
 	let calls = 0;
 	const attempt = generateSummary(
 		[userMessage("summarize this session", 0)],
-		sonnet(),
+		haiku(),
 		10_000,
 		"k",
 		undefined,
@@ -66,7 +66,7 @@ describe("SummaryOptions.oneshotRetry", () => {
 		vi.spyOn(Math, "random").mockReturnValue(0);
 		const startedAt = Date.now();
 		const started = { history: 0, prefix: 0, short: 0 };
-		const outcome = compact(makePreparation(SPLIT_TURN), sonnet(), "key", undefined, undefined, {
+		const outcome = compact(makePreparation(SPLIT_TURN), haiku(), "key", undefined, undefined, {
 			oneshotRetry: { maxAttempts: 4, baseDelayMs: 5_000, maxDelayMs: 30_000 },
 			completeImpl: async (_model, ctx) => {
 				const messages = JSON.stringify(ctx.messages);

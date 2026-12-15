@@ -20,7 +20,7 @@ export function assistant(
 		content: typeof content !== "string" ? content : content ? [{ type: "text", text: content }] : [],
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "stop",
 		usage: {
 			input: 0,

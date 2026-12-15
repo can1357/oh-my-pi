@@ -46,11 +46,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 import { useSettingsSandbox, writeYaml } from "./helpers/tcodingagen35-settings";
 
-const SONNET = "anthropic/claude-sonnet-4-5";
+const HAIKU = "anthropic/claude-haiku-4-5";
 const SONNET_46 = "anthropic/claude-sonnet-4-6";
 const OPUS = "anthropic/claude-opus-4-5";
 const GONE = "nosuch/gone-model";
@@ -101,7 +101,7 @@ describe("model presets", () => {
 
 	function createSession(
 		settings: Settings,
-		initialModel = SONNET,
+		initialModel = HAIKU,
 		thinkingLevel: Effort = Effort.High,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
 		sessionManager = SessionManager.inMemory(),
@@ -120,8 +120,8 @@ describe("model presets", () => {
 		return session;
 	}
 
-	/** Isolated settings with the given roles (the default role defaults to SONNET). */
-	function isolated(roles: Record<string, string> = { default: SONNET }, init?: Readonly<Record<string, unknown>>) {
+	/** Isolated settings with the given roles (the default role defaults to HAIKU). */
+	function isolated(roles: Record<string, string> = { default: HAIKU }, init?: Readonly<Record<string, unknown>>) {
 		const settings = Settings.isolated(init);
 		for (const role in roles) settings.setModelRole(role, roles[role]);
 		return settings;
@@ -160,7 +160,7 @@ describe("model presets", () => {
 		cfgDefaultThinkingLevel.set(settings, Effort.Low);
 		saveModelPreset(settings, "p");
 
-		settings.setModelRole("default", SONNET);
+		settings.setModelRole("default", HAIKU);
 		settings.setModelRole("plan", undefined);
 		settings.setModelRole("smol", SONNET_46);
 		cfgDefaultThinkingLevel.set(settings, Effort.High);
@@ -175,13 +175,13 @@ describe("model presets", () => {
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
 		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "p" });
 		expect(cfgModelPreset.get(settings)).toBe("p");
-		expect(settings.getGlobalModelRole("default")).toBe(SONNET);
+		expect(settings.getGlobalModelRole("default")).toBe(HAIKU);
 		expect(settings.getGlobalModelRole("smol")).toBe(SONNET_46);
 	});
 
 	it("a session follows edits to its preset under its own role edits; saving writes them back, a cleared role as null", async () => {
-		const settings = isolated({ default: SONNET, task: SONNET_46 });
-		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS, smol: SONNET } });
+		const settings = isolated({ default: HAIKU, task: SONNET_46 });
+		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS, smol: HAIKU } });
 		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS, smol: SONNET_46 } });
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET_46, task: SONNET_46 });
 		expect(findActiveModelPreset(settings)).toBe("p");
@@ -205,14 +205,14 @@ describe("model presets", () => {
 	it("a session preset sits over project and global config and under the --config overlay and launch flags", async () => {
 		const settings = await projectSettings({
 			project: `modelRoles:\n  slow: ${SONNET_46}\n  smol: ${SONNET_46}\ndefaultThinkingLevel: high\nmodelPresets:\n  team:\n    modelRoles:\n      default: ${OPUS}\n      smol: null\n      review: ${SONNET_46}\n    defaultThinkingLevel: med\n`,
-			overlay: `modelRoles:\n  default: ${SONNET}\n`,
+			overlay: `modelRoles:\n  default: ${HAIKU}\n`,
 		});
 		settings.setSessionModelPreset({ preset: "team" });
-		expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET, review: SONNET_46, slow: SONNET_46 });
+		expect({ ...settings.getModelRoles() }).toEqual({ default: HAIKU, review: SONNET_46, slow: SONNET_46 });
 		// The preset's `med` alias applies as the level it names.
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Medium);
-		settings.overrideModelRoles({ review: SONNET });
-		expect(settings.getModelRole("review")).toBe(SONNET);
+		settings.overrideModelRoles({ review: HAIKU });
+		expect(settings.getModelRole("review")).toBe(HAIKU);
 	});
 
 	it("roles of a project-defined preset route but never grant, even after a role edit on it; a global preset's grant", async () => {
@@ -230,10 +230,10 @@ describe("model presets", () => {
 		expect(overlay.getModelRole("review")).toBe(SONNET_46);
 		expect(overlay.grantAuthority().getModelRole("review")).toBeUndefined();
 
-		expect(editSessionModelRole(settings, session, "smol", SONNET)).toBe(true);
+		expect(editSessionModelRole(settings, session, "smol", HAIKU)).toBe(true);
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
 		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
-		expect(settings.grantAuthority().getModelRole("smol")).toBe(SONNET);
+		expect(settings.grantAuthority().getModelRole("smol")).toBe(HAIKU);
 
 		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: OPUS, review: SONNET_46 } });
 		settings.setSessionModelPreset({ preset: "deep" });
@@ -246,11 +246,11 @@ describe("model presets", () => {
 		});
 		settings.setSessionModelPreset({ preset: "team" });
 
-		await cfgWrite("cfg://modelRoles", `{"smol":"${SONNET}"}`, settings);
+		await cfgWrite("cfg://modelRoles", `{"smol":"${HAIKU}"}`, settings);
 
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
 		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
-		expect(settings.grantAuthority().getModelRole("smol")).toBe(SONNET);
+		expect(settings.grantAuthority().getModelRole("smol")).toBe(HAIKU);
 		// The patch pinned no preset role: switching presets still takes the new preset's default.
 		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: SONNET_46 } });
 		settings.setSessionModelPreset({ preset: "deep" });
@@ -277,7 +277,7 @@ describe("model presets", () => {
 		);
 		expect(textOf(roles)).toContain("Saved `modelRoles` entries");
 		expect(textOf(roles)).toContain("Except default:");
-		expect(settings.getGlobalSettings().modelRoles).toEqual({ default: SONNET, plan: SONNET_46 });
+		expect(settings.getGlobalSettings().modelRoles).toEqual({ default: HAIKU, plan: SONNET_46 });
 		expect(settings.getModelRole("default")).toBe(SONNET_46);
 	});
 
@@ -315,7 +315,7 @@ describe("model presets", () => {
 		await Promise.resolve();
 		expect(deleteModelPreset(settings, "p")).toBe("deleted");
 		await Promise.resolve();
-		expect(seen).toEqual([SONNET_46, SONNET]);
+		expect(seen).toEqual([SONNET_46, HAIKU]);
 	});
 
 	it("a role edit on a preset session replaces that role's launch-flag override and keeps the others", async () => {
@@ -325,11 +325,11 @@ describe("model presets", () => {
 		settings.setSessionModelPreset({ preset: "p" });
 		settings.overrideModelRoles({ smol: SONNET_46, slow: SONNET_46 });
 
-		expect(editSessionModelRole(settings, session, "smol", SONNET)).toBe(true);
+		expect(editSessionModelRole(settings, session, "smol", HAIKU)).toBe(true);
 		expect(editSessionModelRole(settings, session, "slow", undefined)).toBe(true);
 		settings.overrideModelRoles({ plan: SONNET_46 });
 
-		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET, plan: SONNET_46 });
+		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: HAIKU, plan: SONNET_46 });
 	});
 
 	it("a rewind keeps the live preset and records it where the branch continues", async () => {
@@ -352,7 +352,7 @@ describe("model presets", () => {
 		const harness = useSessionHarness();
 
 		it("records the live preset where the replayed branch continues", async () => {
-			const model = sonnet();
+			const model = haiku();
 			const settings = isolated();
 			cfgModelPresets.setEntry(settings, "a", { modelRoles: { default: OPUS } });
 			cfgModelPresets.setEntry(settings, "b", { modelRoles: { default: SONNET_46 } });
@@ -421,7 +421,7 @@ describe("model presets", () => {
 		cfgModelPresets.setEntry(settings, "other", { modelRoles: { default: SONNET_46 } });
 		const session = createSession(
 			settings,
-			SONNET,
+			HAIKU,
 			Effort.High,
 			undefined,
 			SessionManager.create(dir.path(), sessionDir),
@@ -447,8 +447,8 @@ describe("model presets", () => {
 		cfgModelPreset.set(settings, "other");
 		// The model's own default effort, which a fresh session's preset effort outranks.
 		const model: Model = {
-			...bundled(SONNET),
-			thinking: { ...bundled(SONNET).thinking!, defaultLevel: Effort.Medium },
+			...bundled(HAIKU),
+			thinking: { ...bundled(HAIKU).thinking!, defaultLevel: Effort.Medium },
 		};
 		const start = async (resumedPreset?: string, modelPreset?: string) => {
 			const sessionManager = SessionManager.inMemory(dir.path());
@@ -503,7 +503,7 @@ describe("model presets", () => {
 
 	it("replaces --model style runtime role overrides like a model hub edit", async () => {
 		const settings = Settings.isolated();
-		settings.overrideModelRoles({ default: SONNET, smol: SONNET_46 });
+		settings.overrideModelRoles({ default: HAIKU, smol: SONNET_46 });
 		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS } });
 
 		expect(result.kind).toBe("switched");
@@ -512,7 +512,7 @@ describe("model presets", () => {
 
 	it("rejects inherited keys, malformed and unavailable presets without touching roles or the live model", async () => {
 		const settings = await projectSettings({ overlay: `modelPresets:\n  broken:\n    modelRoles: ${OPUS}\n` });
-		settings.setModelRole("default", SONNET);
+		settings.setModelRole("default", HAIKU);
 		cfgModelPresets.setEntry(settings, "gone", { modelRoles: { default: GONE } });
 		const session = createSession(settings);
 
@@ -522,19 +522,19 @@ describe("model presets", () => {
 		}
 		expect((await applyModelPreset(settings, session, "broken")).kind).toBe("invalid");
 		expect((await applyModelPreset(settings, session, "gone")).kind).toBe("unavailable");
-		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(settings.getModelRole("default")).toBe(HAIKU);
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 	});
 
 	it.each([
 		{ fromSettings: true, kind: "switched", scoped: "claude-opus-4-5" },
-		{ fromSettings: false, kind: "unavailable", scoped: "claude-sonnet-4-5" },
+		{ fromSettings: false, kind: "unavailable", scoped: "claude-haiku-4-5" },
 	])(
 		"settings-derived scope ($fromSettings) refreshes after a preset reroutes its allowlist alias, an explicit one stays authoritative",
 		async ({ fromSettings, kind, scoped }) => {
-			const settings = isolated({ default: SONNET, slow: SONNET }, { enabledModels: ["@slow"] });
-			const session = createSession(settings, SONNET, Effort.High, {
-				scopedModels: [{ model: bundled(SONNET) }],
+			const settings = isolated({ default: HAIKU, slow: HAIKU }, { enabledModels: ["@slow"] });
+			const session = createSession(settings, HAIKU, Effort.High, {
+				scopedModels: [{ model: bundled(HAIKU) }],
 				scopedModelsFromSettings: fromSettings,
 			});
 			session.setScopedModelsRefresher(async () => {
@@ -546,12 +546,12 @@ describe("model presets", () => {
 			expect(result.kind).toBe(kind);
 			expect(session.scopedModels.map(entry => entry.model.id)).toEqual([scoped]);
 			expect(session.model?.id).toBe(scoped);
-			if (!fromSettings) expect(settings.getModelRoles()).toEqual({ default: SONNET, slow: SONNET });
+			if (!fromSettings) expect(settings.getModelRoles()).toEqual({ default: HAIKU, slow: HAIKU });
 		},
 	);
 
 	it("resolves allowlist aliases through the preset's roles, not the layers it overrides", async () => {
-		const settings = await projectSettings({ project: `enabledModels: ['@slow']\nmodelRoles:\n  slow: ${SONNET}\n` });
+		const settings = await projectSettings({ project: `enabledModels: ['@slow']\nmodelRoles:\n  slow: ${HAIKU}\n` });
 		const { session, result } = await applyPreset(settings, { modelRoles: { default: "@slow", slow: OPUS } });
 
 		expect(result.kind).toBe("switched");
@@ -590,11 +590,11 @@ describe("model presets", () => {
 
 	it.each([
 		{ current: GONE, preset: SONNET_46, kind: "switched", slow: SONNET_46, model: "claude-sonnet-4-6" },
-		{ current: SONNET_46, preset: GONE, kind: "unavailable", slow: SONNET_46, model: "claude-sonnet-4-5" },
+		{ current: SONNET_46, preset: GONE, kind: "unavailable", slow: SONNET_46, model: "claude-haiku-4-5" },
 	])(
 		"resolves an alias default against the preset's own roles (current slow $current, preset slow $preset)",
 		async ({ current, preset, kind, slow, model }) => {
-			const settings = isolated({ default: SONNET, slow: current });
+			const settings = isolated({ default: HAIKU, slow: current });
 			const { session, result } = await applyPreset(settings, { modelRoles: { default: "@slow", slow: preset } });
 
 			expect(result.kind).toBe(kind);
@@ -612,12 +612,12 @@ describe("model presets", () => {
 		const { result } = await applyPreset(settings, { modelRoles: {} }, session);
 
 		expect(result.kind).toBe("unavailable");
-		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(settings.getModelRole("default")).toBe(HAIKU);
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 	});
 
 	it("saves only the named entry globally, never deletes project presets, and reports a shadowing project name", async () => {
-		const settings = await projectSettings({ project: teamPreset(SONNET) });
+		const settings = await projectSettings({ project: teamPreset(HAIKU) });
 		settings.setModelRole("default", OPUS);
 
 		saveModelPreset(settings, "mine");
@@ -630,7 +630,7 @@ describe("model presets", () => {
 		expect(modelPresetShadowOwner(settings, "team")).toBe("project");
 		expect(getModelPreset(settings, "team")).toMatchObject({
 			kind: "found",
-			preset: { modelRoles: { default: SONNET } },
+			preset: { modelRoles: { default: HAIKU } },
 		});
 		expect(modelPresetSaveOutcome(settings, "team")).toMatchObject({
 			shadowed: true,
@@ -641,7 +641,7 @@ describe("model presets", () => {
 	});
 
 	it("saving over a preset a project config shadows keeps the session's role edits", async () => {
-		const settings = await projectSettings({ project: teamPreset(SONNET) });
+		const settings = await projectSettings({ project: teamPreset(HAIKU) });
 		const session = createSession(settings);
 		settings.setSessionModelPreset({ preset: "team" });
 		expect(editSessionModelRole(settings, session, "default", OPUS)).toBe(true);
@@ -658,7 +658,7 @@ describe("model presets", () => {
 		settings.setModelRole("slow", SONNET_46);
 
 		const { session, result } = await applyPreset(settings, {
-			modelRoles: { default: SONNET, smol: SONNET_46 },
+			modelRoles: { default: HAIKU, smol: SONNET_46 },
 			defaultThinkingLevel: Effort.High,
 		});
 
@@ -685,7 +685,7 @@ describe("model presets", () => {
 	it("does not list a preset a --config overlay tombstones, but keeps one a project null falls through", async () => {
 		const tombstoned = await projectSettings({ overlay: "modelPresets:\n  deep: null\n" });
 		cfgModelPresets.setEntry(tombstoned, "deep", { modelRoles: { default: OPUS } });
-		cfgModelPresets.setEntry(tombstoned, "fast", { modelRoles: { default: SONNET } });
+		cfgModelPresets.setEntry(tombstoned, "fast", { modelRoles: { default: HAIKU } });
 		expect(getModelPresetNames(tombstoned)).toEqual(["fast"]);
 
 		const fallsThrough = await projectSettings({ project: "modelPresets:\n  deep: null\n" });
@@ -707,8 +707,8 @@ describe("model presets", () => {
 		});
 		// Promise-chaining mutex, no timers: drained microtasks prove both waiters are parked.
 		for (let i = 0; i < 5; i++) await Promise.resolve();
-		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(settings.getModelRole("default")).toBe(HAIKU);
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 		expect(laterAcquired).toBe(false);
 
 		release();
@@ -751,7 +751,7 @@ describe("model presets", () => {
 
 		it("another instance's switch changes the preset new sessions start on, not a running session's roles", async () => {
 			await writeYaml(box.configPath, {
-				modelRoles: { default: SONNET },
+				modelRoles: { default: HAIKU },
 				modelPresets: {
 					opus: { modelRoles: { default: OPUS } },
 					other: { modelRoles: { default: SONNET_46, task: SONNET_46 } },
@@ -769,12 +769,12 @@ describe("model presets", () => {
 			expect({ ...opusSettings.getModelRoles() }).toEqual({ default: OPUS });
 			const fresh = await load();
 			expect(defaultSessionModelPreset(fresh)).toEqual({ preset: "other" });
-			expect(fresh.getModelRole("default")).toBe(SONNET);
+			expect(fresh.getModelRole("default")).toBe(HAIKU);
 		});
 
 		it("SDK sessions created without settings each keep their own preset", async () => {
 			await writeYaml(box.configPath, {
-				modelRoles: { default: SONNET },
+				modelRoles: { default: HAIKU },
 				modelPresets: { opus: { modelRoles: { default: OPUS } }, other: { modelRoles: { default: SONNET_46 } } },
 			});
 			const start = async (modelPreset: string) => {
@@ -803,7 +803,7 @@ describe("model presets", () => {
 
 	describe("config writes the session preset would hide", () => {
 		it("become the session's own preset edits, recorded in its file, and leave config alone", async () => {
-			const settings = isolated({ default: SONNET, slow: SONNET });
+			const settings = isolated({ default: HAIKU, slow: HAIKU });
 			cfgDefaultThinkingLevel.set(settings, Effort.Low);
 			const { session, result } = await applyPreset(settings, {
 				modelRoles: { default: OPUS },
@@ -820,7 +820,7 @@ describe("model presets", () => {
 			expect(settings.getModelRole("default")).toBe(SONNET_46);
 			expect(settings.getModelRole("slow")).toBe(OPUS);
 			expect(settings.getGlobalSettings().defaultThinkingLevel).toBe(Effort.Low);
-			expect(settings.getGlobalModelRole("default")).toBe(SONNET);
+			expect(settings.getGlobalModelRole("default")).toBe(HAIKU);
 			// The preset leaves `slow` to config, so that write reaches config.
 			expect(settings.getGlobalModelRole("slow")).toBe(OPUS);
 
@@ -838,19 +838,19 @@ describe("model presets", () => {
 		});
 
 		it("a whole modelRoles write keeps the preset's roles to the session and writes the rest", async () => {
-			const settings = isolated({ default: SONNET });
+			const settings = isolated({ default: HAIKU });
 			await applyPreset(settings, { modelRoles: { default: OPUS } });
 
 			cfgModelRoles.set(settings, { default: SONNET_46, smol: SONNET_46 });
 
-			expect(settings.getGlobalModelRole("default")).toBe(SONNET);
+			expect(settings.getGlobalModelRole("default")).toBe(HAIKU);
 			expect(settings.getGlobalModelRole("smol")).toBe(SONNET_46);
 			expect(settings.sessionModelPreset).toEqual({ preset: "p", roles: { default: SONNET_46 } });
 			expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET_46, smol: SONNET_46 });
 		});
 
 		it("a whole modelRoles write that leaves a role out removes it from config, not from the session", async () => {
-			const settings = isolated({ default: SONNET });
+			const settings = isolated({ default: HAIKU });
 			await applyPreset(settings, { modelRoles: { default: OPUS } });
 
 			cfgModelRoles.set(settings, { smol: SONNET_46 });
@@ -866,15 +866,15 @@ describe("model presets", () => {
 			settings.setSessionModelPreset({ preset: "p" });
 
 			cfgModelRoles.setEntry(settings, "default", SONNET_46);
-			settings.setProjectModelRole("smol", SONNET);
+			settings.setProjectModelRole("smol", HAIKU);
 
 			expect(settings.getGlobalModelRole("default")).toBeUndefined();
 			expect(settings.getProjectModelRole("smol")).toBeUndefined();
-			expect(settings.sessionModelPreset).toEqual({ preset: "p", roles: { default: SONNET_46, smol: SONNET } });
+			expect(settings.sessionModelPreset).toEqual({ preset: "p", roles: { default: SONNET_46, smol: HAIKU } });
 		});
 
 		it("a write of the value the saved preset supplies keeps or puts the session back on the saved preset", async () => {
-			const settings = isolated({ default: SONNET });
+			const settings = isolated({ default: HAIKU });
 			await applyPreset(settings, { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.High });
 
 			cfgDefaultThinkingLevel.set(settings, Effort.High);
@@ -889,7 +889,7 @@ describe("model presets", () => {
 	});
 
 	it("clearing a session that never recorded a preset records that it is on none", async () => {
-		const settings = isolated({ default: SONNET });
+		const settings = isolated({ default: HAIKU });
 		const session = createSession(settings);
 		expect(session.sessionManager.getModelPreset()).toBeUndefined();
 
@@ -899,7 +899,7 @@ describe("model presets", () => {
 	});
 
 	it("clearing leaves the preset for config roles, for this session, its resume and new sessions", async () => {
-		const settings = isolated({ default: SONNET });
+		const settings = isolated({ default: HAIKU });
 		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS } });
 		expect(session.model?.id).toBe("claude-opus-4-5");
 
@@ -907,7 +907,7 @@ describe("model presets", () => {
 
 		expect(result.kind).toBe("switched");
 		expect(formatModelPresetSwitch(undefined, result)).toStartWith("Left model preset");
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("claude-haiku-4-5");
 		expect(settings.sessionModelPreset).toBeUndefined();
 		expect(cfgModelPreset.get(settings)).toBeUndefined();
 		expect(session.sessionManager.getModelPreset()).toBeNull();
@@ -936,9 +936,9 @@ describe("model presets", () => {
 
 		manager.appendModelPreset({
 			preset: "q",
-			roles: { default: "", smol: SONNET, plan: null, task: 5 },
+			roles: { default: "", smol: HAIKU, plan: null, task: 5 },
 			defaultThinkingLevel: "bogus",
 		} as never);
-		expect(manager.getModelPreset()).toEqual({ preset: "q", roles: { smol: SONNET, plan: null } });
+		expect(manager.getModelPreset()).toEqual({ preset: "q", roles: { smol: HAIKU, plan: null } });
 	});
 });

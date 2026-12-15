@@ -10,7 +10,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgPrewalkEnabled, cfgPrewalkInto } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("prewalk startup degradation (#6064)", () => {
-	const smol = "anthropic/claude-sonnet-4-5";
+	const smol = "anthropic/claude-haiku-4-5";
 	const alternate = "openai/gpt-4o";
 	const candidates = `${smol},${alternate}`;
 	let tempDir: TempDir;
@@ -45,7 +45,7 @@ describe("prewalk startup degradation (#6064)", () => {
 	});
 
 	test.each([
-		["default smol role", smol, undefined, [], false, "anthropic", "claude-sonnet-4-5"],
+		["default smol role", smol, undefined, [], false, "anthropic", "claude-haiku-4-5"],
 		["explicit prewalk.into", smol, alternate, [], false, "openai", "gpt-4o"],
 		["CLI fallback candidates", smol, undefined, ["--prewalk-into", candidates], true, "openai", "gpt-4o"],
 		["configured fallback role", candidates, undefined, [], true, "openai", "gpt-4o"],
@@ -56,7 +56,7 @@ describe("prewalk startup degradation (#6064)", () => {
 			["--continue", "--prewalk"],
 			false,
 			"anthropic",
-			"claude-sonnet-4-5",
+			"claude-haiku-4-5",
 		],
 	] as const)("arms prewalk for %s", async (_name, role, into, argv, disableSmol, provider, id) => {
 		const settings = Settings.isolated(disableSmol ? { disabledProviders: ["anthropic"] } : {});

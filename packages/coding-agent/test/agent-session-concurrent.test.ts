@@ -48,7 +48,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
 // A bundled Harmony-mitigation target, so a leak marker takes the abort_retry path.
 const CODEX = getBundledModel("openai-codex", "gpt-5.6-sol")!;
 const UNWRAP = "let val = result.unwrap(";

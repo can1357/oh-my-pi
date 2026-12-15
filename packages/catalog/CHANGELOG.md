@@ -5,6 +5,7 @@
 ### Fixed
 
 - Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+- Removed Claude Sonnet 4.5 (`claude-sonnet-4-5`, `claude-sonnet-4-5-20250929`), retired on the Claude API on 2026-11-30, from the `anthropic` catalog and GitLab Duo (`duo-chat-sonnet-4-5`), so `--model sonnet` no longer picks a model that returns 404 ([#22981](https://github.com/can1357/oh-my-pi/issues/22981))
 
 ### Added
 

@@ -164,7 +164,7 @@ describe("AgentSession prewalk", () => {
 			modelRegistry?: ModelRegistry;
 		} = {},
 	) {
-		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
+		const primary = options.primary ?? modelOrThrow("claude-haiku-4-5");
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		const effort = options.effort ?? Effort.High;
 		const settings = Settings.isolated({
@@ -497,7 +497,7 @@ describe("AgentSession prewalk", () => {
 
 	it("/new restores planning effort after an effort-only prewalk on the same model", async () => {
 		const created = createSession(twoHandoffs(), {
-			target: modelOrThrow("claude-sonnet-4-5"),
+			target: modelOrThrow("claude-haiku-4-5"),
 		});
 		await created.session.prompt("old task");
 		expect(created.session.thinkingLevel).toBe(Effort.Low);
@@ -760,7 +760,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it.each([
-		{ readOnlyHint: true, thirdTurnModel: "claude-sonnet-4-5" },
+		{ readOnlyHint: true, thirdTurnModel: "claude-haiku-4-5" },
 		{ readOnlyHint: false, thirdTurnModel: "claude-sonnet-4-6" },
 	])(
 		"keeps write approval while honoring MCP readOnlyHint=$readOnlyHint at the prewalk gate",
@@ -987,7 +987,7 @@ describe("AgentSession prewalk", () => {
 	}
 
 	it("prewalk.from and prewalk.into drive every bare /prewalk restart", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
+		const primary = modelOrThrow("claude-haiku-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
 		// Both roles resolve to `target`, so the role defaults would plan on `target` and never hand off.
 		const fixture = createSelectorFixture(target, { default: target, smol: target });
@@ -1008,7 +1008,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("/prewalk arguments override the configured pair for that command only", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
+		const primary = modelOrThrow("claude-haiku-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
 		// Both roles resolve to `primary`, so the configured defaults hand off nowhere.
 		const {
@@ -1047,7 +1047,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("/prewalk accepts ^ model references for into and from", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
+		const primary = modelOrThrow("claude-haiku-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
 		const {
 			session: active,
@@ -1086,12 +1086,12 @@ describe("AgentSession prewalk", () => {
 	// [case, model, session effort, prewalk effort, effort after the run, announced as no-op]
 	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort | undefined, boolean]>([
 		// Regression (#6659): a same-model target at a cheaper effort is a real downgrade, not a no-op.
-		["an effort-only downgrade", "claude-sonnet-4-5", Effort.Medium, Effort.Low, Effort.Low, false],
-		["a genuine no-op", "claude-sonnet-4-5", Effort.Medium, Effort.Medium, Effort.Medium, true],
+		["an effort-only downgrade", "claude-haiku-4-5", Effort.Medium, Effort.Low, Effort.Low, false],
+		["a genuine no-op", "claude-haiku-4-5", Effort.Medium, Effort.Medium, Effort.Medium, true],
 		// claude-sonnet-4-6 caps at high, so an xhigh target resolves back to the active effort.
 		["a target effort clamped to the active one", "claude-sonnet-4-6", Effort.High, Effort.XHigh, Effort.High, true],
 		// `auto` and `:inherit` both resolve to an undefined effort, but `:inherit` clears per-turn classification.
-		["clearing auto mode via :inherit", "claude-sonnet-4-5", AUTO_THINKING, ThinkingLevel.Inherit, undefined, false],
+		["clearing auto mode via :inherit", "claude-haiku-4-5", AUTO_THINKING, ThinkingLevel.Inherit, undefined, false],
 	])("same-model prewalk on %s", async (_case, model, effort, into, after, noop) => {
 		const same = modelOrThrow(model);
 		const created = createSession(run("t", "record", "write"), {
@@ -1126,7 +1126,7 @@ describe("AgentSession prewalk", () => {
 			{ prewalk: "off", plan: false },
 			{ prewalk: "a no-op", plan: false },
 		] as const)("with prewalk $prewalk, the plan nudge replaces the prelude: $plan", async ({ prewalk, plan }) => {
-			const primary = modelOrThrow("claude-sonnet-4-5");
+			const primary = modelOrThrow("claude-haiku-4-5");
 			const tools = [recordTool, writeTool, todoTool];
 			const created = createSession(run("t", "todo", "record", "write"), {
 				armed: prewalk !== "off",

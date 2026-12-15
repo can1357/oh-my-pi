@@ -9,7 +9,7 @@ import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/ses
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, haiku, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -456,7 +456,7 @@ describe("AgentSession retry recovery", () => {
 		expect(sessionManager.buildSessionContext().messages.map(message => message.role)).toEqual(["user"]);
 	});
 
-	const sonnetToGpt = { primary: sonnet(), fallback: getBundledModel("openai", "gpt-5.5")! };
+	const sonnetToGpt = { primary: haiku(), fallback: getBundledModel("openai", "gpt-5.5")! };
 	const codex = {
 		primary: getBundledModel("openai-codex", "gpt-6-astra")!,
 		fallback: getBundledModel("openai-codex", "gpt-6.1-sol")!,
@@ -569,7 +569,7 @@ describe("AgentSession retry recovery", () => {
 			},
 		],
 	])("presentation: %s", (_title, errorMessage, retryRecovery, expected) => {
-		const message = assistantMessage(sonnet(), [], { stopReason: "error", errorMessage, retryRecovery });
+		const message = assistantMessage(haiku(), [], { stopReason: "error", errorMessage, retryRecovery });
 		expect(resolveAssistantErrorPresentation(message)).toMatchObject({
 			kind: "compact-recovered",
 			isError: false,
@@ -578,13 +578,13 @@ describe("AgentSession retry recovery", () => {
 	});
 
 	it("presentation: maps unrecovered errors and silent aborts", () => {
-		const error = assistantMessage(sonnet(), [], { stopReason: "error", errorMessage: "503 service unavailable" });
+		const error = assistantMessage(haiku(), [], { stopReason: "error", errorMessage: "503 service unavailable" });
 		expect(resolveAssistantErrorPresentation(error)).toEqual({
 			kind: "full",
 			text: "503 service unavailable",
 			isError: true,
 		});
-		const abort = assistantMessage(sonnet(), [], { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER });
+		const abort = assistantMessage(haiku(), [], { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER });
 		expect(resolveAssistantErrorPresentation(abort)).toEqual({ kind: "none" });
 	});
 });

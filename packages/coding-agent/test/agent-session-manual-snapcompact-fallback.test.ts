@@ -5,7 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness } from "./helpers/agent-session-9";
 import { rejectionOf } from "./helpers/rejection";
 
 const h = useSessionHarness({});
@@ -107,7 +107,7 @@ describe.each([
 // Snapcompact yields between its preflight (shape resolution, renderability scan) and the render; a
 // model switch in that yield must not pair the shape scanned for one model with frames sized for another.
 it("refuses to render when the active model changed after the preflight", async () => {
-	const { session, agent, compactionEntry } = seeded(sonnet(), {
+	const { session, agent, compactionEntry } = seeded(haiku(), {
 		"compaction.methodOrder": ["snapcompact", "soft"],
 		"compaction.keepRecentTokens": 1,
 	});
@@ -131,7 +131,7 @@ it("refuses to render when the active model changed after the preflight", async 
 // huge archived signature let an inflating frame result through. Both sides must exclude them.
 it("rejects an inflating snapcompact result even when the archived region has a huge opaque signature", async () => {
 	const { session, sessionManager, compactionEntry } = seeded(
-		{ ...sonnet(), contextWindow: 200_000, maxTokens: 64_000 },
+		{ ...haiku(), contextWindow: 200_000, maxTokens: 64_000 },
 		{
 			"compaction.methodOrder": ["snapcompact"],
 			"compaction.autoContinue": false,

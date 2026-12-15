@@ -61,13 +61,13 @@ function bundled(provider: string, id: string): Model {
 	return model;
 }
 
-const SONNET = bundled("anthropic", "claude-sonnet-4-5");
+const HAIKU = bundled("anthropic", "claude-haiku-4-5");
 const GLM47 = bundled("openrouter", "z-ai/glm-4.7");
 
 function assistant(
 	content: AssistantMessage["content"],
 	extra: Partial<AssistantMessage> = {},
-	model: Model = SONNET,
+	model: Model = HAIKU,
 ): AssistantMessage {
 	return {
 		role: "assistant",
@@ -137,7 +137,7 @@ describe("AgentSession shake", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		events = [];
-		const agent = new Agent({ initialState: { model: SONNET, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const agent = new Agent({ initialState: { model: HAIKU, systemPrompt: ["Test"], tools: [], messages: [] } });
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -659,7 +659,7 @@ describe("AgentSession shake", () => {
 		it.each([true, false])(
 			"credits the quote only if replayed, not the demoted copy (eligible: %s)",
 			async eligible => {
-				const model = eligible ? bundled("openai", "gpt-5.2") : SONNET;
+				const model = eligible ? bundled("openai", "gpt-5.2") : HAIKU;
 				session.agent.setModel(model);
 				const reasoning = "my unfinished thought ".repeat(40);
 				sessionManager.appendMessage(
@@ -1199,7 +1199,7 @@ describe("AgentSession shake", () => {
 		releaseTool.resolve();
 		await run;
 
-		const messages = convertToLlm(session.agent.state.messages, SONNET);
+		const messages = convertToLlm(session.agent.state.messages, HAIKU);
 		const blockCall = messages.findIndex(
 			message =>
 				message.role === "assistant" &&

@@ -12,9 +12,9 @@ import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import { haiku, spyComplete, textReply } from "./helpers/tagent2";
 
-const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
+const model = (contextWindow: number): Model => ({ ...haiku(), contextWindow });
 
 /** ~4 chars per cl100k token, so each turn is roughly `tokens` tokens of input. */
 function turn(index: number, tokens: number): AgentMessage[] {
@@ -175,7 +175,7 @@ function compactionEntry(id: string, preserveData?: Record<string, unknown>): Se
 
 const codex = getBundledModel("openai-codex", "gpt-5.6-sol");
 const openai = getBundledModel("openai", "gpt-5.4");
-const claude = sonnet();
+const claude = haiku();
 
 describe("readable compaction boundary", () => {
 	const local = compactionEntry("local");

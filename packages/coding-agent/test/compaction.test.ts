@@ -37,7 +37,7 @@ import { mockFetch } from "./helpers/fetch-mock";
 import { e2eApiKey } from "./utilities";
 
 const tokenizer = new Tokenizer();
-const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const gpt51 = getBundledModel("openai", "gpt-5.1")!;
 const codex: Model = {
 	...gpt51,
@@ -74,7 +74,7 @@ function usage(input: number, output: number, cacheRead = 0, cacheWrite = 0): Us
 
 const user = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: Date.now() });
 
-function assistant(text: string, u = usage(100, 50), model: Model = sonnet): AssistantMessage {
+function assistant(text: string, u = usage(100, 50), model: Model = haiku): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text }],
@@ -311,7 +311,7 @@ describe("compact", () => {
 			msg(assistant("Done", usage(2_000, 100))),
 		];
 		const spy = summarize("summary");
-		const result = await compact(prepare(entries, { keepRecentTokens: 1, remoteEnabled: false }), sonnet, "key");
+		const result = await compact(prepare(entries, { keepRecentTokens: 1, remoteEnabled: false }), haiku, "key");
 		expect(promptText(spy)).toContain('"9007199254740993"');
 		expect(result.summary).toContain("summary");
 	});
@@ -319,7 +319,7 @@ describe("compact", () => {
 	it("forwards an explicit initiator override to local summarization requests", async () => {
 		const preparation = prepare(turns([2000, 5000, 9000]), { keepRecentTokens: 1000, remoteEnabled: false });
 		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
-		await compact(preparation, sonnet, "key", undefined, undefined, { initiatorOverride: "agent" });
+		await compact(preparation, haiku, "key", undefined, undefined, { initiatorOverride: "agent" });
 		expect(spy).toHaveBeenCalledTimes(3);
 		for (const call of spy.mock.calls) expect(call[2]?.initiatorOverride).toBe("agent");
 	});
@@ -468,7 +468,7 @@ describe("compact", () => {
 	])("local compaction drops %s from preserveData", async (_name, carried, expectedPrompt) => {
 		const entries = [...archive("Previous summary", { otherState: "keep-me", ...carried }), ...turns([4000, 9000])];
 		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
-		const result = await compact(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), sonnet, "key");
+		const result = await compact(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), haiku, "key");
 		expect(promptText(spy)).toContain(expectedPrompt);
 		expect(result.preserveData).toEqual({ otherState: "keep-me" });
 	});
@@ -496,7 +496,7 @@ describe("compact", () => {
 		]);
 
 		const spy = summarize("Archived history summary", "Turn prefix summary", "Short summary");
-		const result = await compact(preparation, sonnet, "key");
+		const result = await compact(preparation, haiku, "key");
 		expect(promptText(spy)).toContain("Archived split snapcompact source");
 		expect(result.summary).toContain("Archived history summary");
 		expect(result.summary).toContain("Turn prefix summary");
@@ -545,7 +545,7 @@ describe("prepareCompaction retained history", () => {
 	it("partitions retained history across successive compactions without rewriting the journal", () => {
 		const a = msg(user("Already summarized A"));
 		const b1 = msg(user("Retained B1"));
-		const modelChange = chain<ModelChangeEntry>({ type: "model_change", model: "anthropic/claude-sonnet-4-5" });
+		const modelChange = chain<ModelChangeEntry>({ type: "model_change", model: "anthropic/claude-haiku-4-5" });
 		const b2 = msg(user("Retained B2"));
 		const entries: SessionEntry[] = [a, b1, modelChange, b2];
 		const first = prepare(entries, {
@@ -676,7 +676,7 @@ describe("prepareCompaction retained history", () => {
 		const reused = prepare(entries, { ...settings, remoteEnabled: true, keepRecentTokens: 1 });
 		expect(reused.messagesToSummarize).toEqual([d.message]);
 		expect(reused.recentMessages).toEqual([e.message]);
-		const expanded = prepare(entries, { ...settings, keepRecentTokens: 1 }, sonnet);
+		const expanded = prepare(entries, { ...settings, keepRecentTokens: 1 }, haiku);
 		expect(expanded.previousSummary).toBe("Summary A");
 		expect(expanded.messagesToSummarize).toEqual([b.message, c.message, d.message]);
 		expect(expanded.recentMessages).toEqual([e.message]);
@@ -735,7 +735,7 @@ describe("buildSessionContext", () => {
 		const loaded = buildSessionContext(convo("1", "a", "2", "b"));
 		expect(loaded.messages.length).toBe(4);
 		expect(loaded.thinkingLevel).toBe("off");
-		expect(loaded.models.default).toBe("anthropic/claude-sonnet-4-5");
+		expect(loaded.models.default).toBe("anthropic/claude-haiku-4-5");
 	});
 
 	it("replaces history before the latest compaction's kept entry with its summary", () => {
@@ -854,7 +854,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("LLM summarization", () => {
 	it("should produce valid session after compaction", async () => {
 		const entries = await loadLargeSessionEntries();
 		const loaded = buildSessionContext(entries);
-		const result = await compact(prepare(entries, {}), sonnet, e2eApiKey("ANTHROPIC_API_KEY")!);
+		const result = await compact(prepare(entries, {}), haiku, e2eApiKey("ANTHROPIC_API_KEY")!);
 		const reloaded = buildSessionContext([
 			...entries,
 			{

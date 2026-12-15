@@ -26,8 +26,8 @@ export function interactiveFixture(prefix: string, dimensions?: { columns: numbe
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		auth = await AuthStorage.create(dir.join("testauth.db"));
 		const modelRegistry = new ModelRegistry(auth);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 in registry");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 in registry");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(dir.path(), dir.path()),

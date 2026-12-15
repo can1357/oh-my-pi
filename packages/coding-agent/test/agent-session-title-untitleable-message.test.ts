@@ -34,7 +34,7 @@ function createSession(settings: Record<string, unknown> = {}, responses: MockRe
 		settings: {
 			// One title model, so a failed attempt is one call rather than a chain walk.
 			"retry.modelFallback": false,
-			modelRoles: { tiny: "anthropic/claude-sonnet-4-5" },
+			modelRoles: { tiny: "anthropic/claude-haiku-4-5" },
 			// Plain titles: a card request would double every title-model call and hide the bound under test.
 			"title.icons": "boring",
 			...settings,

@@ -66,7 +66,7 @@ describe("flushCompactionQueue failure", () => {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			convertToLlm,
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			initialState: { model: getBundledModel("anthropic", "claude-haiku-4-5")!, systemPrompt: ["Test"], tools: [] },
 			streamFn: model.stream,
 		});
 		const authStorage = await AuthStorage.create(":memory:");

@@ -129,7 +129,7 @@ async function startRpcServer(): Promise<RpcServer> {
 			"--provider",
 			"anthropic",
 			"--model",
-			"claude-sonnet-4-5",
+			"claude-haiku-4-5",
 		],
 		{
 			cwd: temp.path(),

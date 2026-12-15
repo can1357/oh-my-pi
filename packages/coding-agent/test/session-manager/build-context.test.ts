@@ -274,7 +274,7 @@ describe("buildSessionContext", () => {
 		});
 
 		it("stands on the previous readable boundary for a model that cannot replay the remote payload", () => {
-			const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const claude = getBundledModel("anthropic", "claude-haiku-4-5");
 			const openai = getBundledModel("openai", "gpt-5.4");
 			if (!claude || !openai) throw new Error("Expected bundled models");
 			const item = { type: "compaction", encrypted_content: "enc_123" };

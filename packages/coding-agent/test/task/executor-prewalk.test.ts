@@ -37,7 +37,7 @@ import {
 	yieldingSession,
 } from "../helpers/ucodingagen9";
 
-const primary = bundledModel("anthropic", "claude-sonnet-4-5");
+const primary = bundledModel("anthropic", "claude-haiku-4-5");
 const target = bundledModel("anthropic", "claude-sonnet-4-6");
 const P = selectorOf(primary);
 const T = selectorOf(target);

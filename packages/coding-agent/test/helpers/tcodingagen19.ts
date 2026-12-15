@@ -1,6 +1,6 @@
 /**
  * A real `InteractiveMode` over a real `AgentSession` on an in-memory terminal: temp dir,
- * global settings, auth storage, bundled model registry and `claude-sonnet-4-5`.
+ * global settings, auth storage, bundled model registry and `claude-haiku-4-5`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
 import * as path from "node:path";
@@ -60,8 +60,8 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 	await options.setup?.({ dir, authStorage });
 	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 in the registry");
+	const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected claude-haiku-4-5 in the registry");
 	const sessionManager = options.sessionManager?.(dir) ?? SessionManager.create(dir, dir);
 	const session = new AgentSession({
 		agent: new Agent({

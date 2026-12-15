@@ -60,7 +60,7 @@ describe("InteractiveMode restart", () => {
 	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
 	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("expected bundled model");
 		// The agent holds the journal's history, as a resumed session does: /move announces only moves of non-empty sessions.
 		const messages = sessionManager.buildSessionContext().messages;
@@ -112,7 +112,7 @@ describe("InteractiveMode restart", () => {
 		sessionManager.appendMessage({
 			role: "assistant",
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 			api: "anthropic-messages",
 			content: [{ type: "text", text: "saved answer" }],
 			stopReason: "stop",
@@ -134,7 +134,7 @@ describe("InteractiveMode restart", () => {
 			"--session",
 			journal.file,
 			"--model",
-			"anthropic/claude-sonnet-4-5",
+			"anthropic/claude-haiku-4-5",
 			"--append-system-prompt",
 			"persona prompt",
 			"--skills",
@@ -157,13 +157,13 @@ describe("InteractiveMode restart", () => {
 		sessionManager = SessionManager.create(tempDir.path(), relativeDir);
 		sessionManager.appendMessage({ role: "user", content: "saved request", timestamp: 1 });
 		const journal = await persist();
-		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", `--session-dir=${relativeDir}`]);
+		const parsed = await restart(["--model", "anthropic/claude-haiku-4-5", `--session-dir=${relativeDir}`]);
 		await expectResumes(parsed, journal, [{ role: "user", content: "saved request", timestamp: 1 }]);
 	});
 
 	it("does not resume a journal that has never materialized", async () => {
 		const file = sessionManager.getSessionFile();
-		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", "initial request"]);
+		const parsed = await restart(["--model", "anthropic/claude-haiku-4-5", "initial request"]);
 		expect(parsed.resume).toBeUndefined();
 		expect(parsed.messages).toEqual([]);
 		expect(sessionManager.isSessionOnDisk()).toBe(false);
@@ -177,7 +177,7 @@ describe("InteractiveMode restart", () => {
 		vi.spyOn(os, "homedir").mockReturnValue(homeDir);
 
 		setProjectDir(tempDir.path());
-		const launchArgv = ["--cwd", "home", "--model", "anthropic/claude-sonnet-4-5"];
+		const launchArgv = ["--cwd", "home", "--model", "anthropic/claude-haiku-4-5"];
 		await applyStartupCwd(parseArgs(launchArgv));
 		await sessionManager.close();
 		sessionManager = SessionManager.create(getProjectDir(), path.join(tempDir.path(), "home-sessions"));
@@ -200,7 +200,7 @@ describe("InteractiveMode restart", () => {
 			await fs.mkdir(dirB, { recursive: true });
 
 			setProjectDir(tempDir.path());
-			const launchArgv = [`--cwd=${dirA}`, "--model", "anthropic/claude-sonnet-4-5"];
+			const launchArgv = [`--cwd=${dirA}`, "--model", "anthropic/claude-haiku-4-5"];
 			await applyStartupCwd(parseArgs(launchArgv));
 			await sessionManager.close();
 			sessionManager = SessionManager.create(dirA, SessionManager.getDefaultSessionDir(dirA, agentDir));

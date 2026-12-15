@@ -20,7 +20,7 @@ import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const SILENT: MockResponse = { content: [], stopReason: "stop" };
 
 type Severity = "nit" | "concern" | "blocker";
@@ -128,7 +128,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const mock = createMockModel(opts.mock);
 		const advisorMock = opts.advisor ? createMockModel(opts.advisor) : undefined;
 		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...opts.settings });
-		if (advisorMock) settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		if (advisorMock) settings.setModelRole("advisor", "anthropic/claude-haiku-4-5");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");

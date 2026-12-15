@@ -17,7 +17,7 @@ import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const sharedDir = TempDir.createSync("pi-agent-session-eager-todo-shared-");
 const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");

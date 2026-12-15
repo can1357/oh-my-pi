@@ -25,7 +25,7 @@ import { createTestSession, type TestSessionContext } from "./utilities";
 import { initTheme } from "../src/ui/theme/service";
 
 function scopedModel(id: string): ScopedModel {
-	const base = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const base = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!base) throw new Error("expected bundled Anthropic model");
 	return { model: { ...base, id }, explicitThinkingLevel: false };
 }
@@ -37,7 +37,7 @@ function setSessionModel(session: TestSessionContext["session"], model: Model | 
 
 describe("buildModelScopeNotification", () => {
 	it("does not emit startup model scope chrome while suppressed", () => {
-		expect(buildModelScopeNotification([scopedModel("claude-sonnet-4-5")], true)).toBeNull();
+		expect(buildModelScopeNotification([scopedModel("claude-haiku-4-5")], true)).toBeNull();
 	});
 });
 
@@ -161,9 +161,9 @@ describe("startup model fallback notice after first-run setup", () => {
 
 	it.each([
 		["no model chosen", NO_MODEL_WARNING, undefined, undefined, true],
-		["setup chose the first model", NO_MODEL_WARNING, undefined, "claude-sonnet-4-5", false],
+		["setup chose the first model", NO_MODEL_WARNING, undefined, "claude-haiku-4-5", false],
 		["fallback unchanged", FALLBACK_NOTICE, "claude-3-5-haiku", undefined, true],
-		["setup replaced fallback", FALLBACK_NOTICE, "claude-3-5-haiku", "claude-sonnet-4-5", false],
+		["setup replaced fallback", FALLBACK_NOTICE, "claude-3-5-haiku", "claude-haiku-4-5", false],
 	] as const)("shows only current notices: %s", async (_name, warning, initial, selected, visible) => {
 		if (initial) setSessionModel(testSession.session, scopedModel(initial).model);
 		expect((await startupWarnings(warning, selected)).includes(warning)).toBe(visible);

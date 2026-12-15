@@ -1031,7 +1031,7 @@ modelPresets:
    deep:
       modelRoles:
          default: anthropic/claude-opus-4-5:high
-         smol: anthropic/claude-sonnet-4-5
+         smol: anthropic/claude-sonnet-5-5
          plan: null # unset, even where config assigns it
       defaultThinkingLevel: high
 ```
@@ -1067,7 +1067,7 @@ models stay available for their roles, so entries naming them are accepted but h
 
 ```yaml
 enabledModels:
-   - claude-sonnet-4-5
+   - claude-sonnet-5-5
    - path: ~/work
      models:
         - anthropic/claude-opus-4-5

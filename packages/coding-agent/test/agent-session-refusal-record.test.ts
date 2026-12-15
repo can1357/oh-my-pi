@@ -8,7 +8,7 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { formatRefusalReport, PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, sonnet, useSessionHarness, ZERO_USAGE } from "./helpers/agent-session-9";
+import { assistantMessage, haiku, useSessionHarness, ZERO_USAGE } from "./helpers/agent-session-9";
 
 const REFUSED_THINKING = "Planning entr.rs around the watcher core";
 const DONE: MockResponse = { content: ["Done"] };
@@ -187,7 +187,7 @@ it("writes no refusal report for a turn that fails without a refusal", async () 
 
 it("marks a missing capture without fabricating events or attaching a private path or error body", () => {
 	const report = formatRefusalReport(
-		assistantMessage(sonnet(), [], {
+		assistantMessage(haiku(), [], {
 			stopReason: "error",
 			stopDetails: { type: "refusal", category: "reasoning_extraction", explanation: "Blocked.\nSecond line." },
 			errorMessage: "private-error-body\nraw-http-request=/private/workspace/dump.json",
@@ -202,7 +202,7 @@ it("marks a missing capture without fabricating events or attaching a private pa
 it("reports SDK arrivals, keeping thinking, signature and tool argument lengths separate even at equal timestamps", () => {
 	const report = formatRefusalReport(
 		assistantMessage(
-			sonnet(),
+			haiku(),
 			[
 				{ type: "thinking", thinking: "abcde" },
 				{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "private-file" } },

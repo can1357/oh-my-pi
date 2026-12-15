@@ -91,7 +91,7 @@ function assistant(
 		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason,
 		usage: { input, output, cacheRead, cacheWrite: 0, totalTokens: input + output + cacheRead, cost: ZERO_COST },
 		timestamp,
@@ -241,7 +241,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		sessionManager = SessionManager.inMemory(tempDir.path());
 		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		// Pin the window and output reservation: the threshold/usage math below is
 		// tuned to a 200k/64k context-full budget and must stay stable across

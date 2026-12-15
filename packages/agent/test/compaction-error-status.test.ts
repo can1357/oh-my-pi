@@ -13,7 +13,7 @@ import {
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
-	sonnet,
+	haiku,
 	spyComplete,
 	TURN_PREFIX_TEXT,
 	textReply,
@@ -41,7 +41,7 @@ const lengthReply = (content: AssistantMessage["content"]): AssistantMessage => 
 });
 
 const handoff = () =>
-	generateHandoff([userMessage("begin", 1), textReply("ok")], sonnet(), "stale-key", {
+	generateHandoff([userMessage("begin", 1), textReply("ok")], haiku(), "stale-key", {
 		systemPrompt: ["sp"],
 		tools: [],
 	});
@@ -94,7 +94,7 @@ async function answerWhenAborted(signal: AbortSignal | undefined, release: Promi
 function runSplit(
 	answer: (kind: SummaryRequest, ctx: Context, signal: AbortSignal | undefined) => Promise<AssistantMessage>,
 	{
-		model = sonnet(),
+		model = haiku(),
 		signal,
 		preparation = {},
 	}: { model?: Model; signal?: AbortSignal; preparation?: Partial<CompactionPreparation> } = {},
@@ -129,7 +129,7 @@ describe("compaction error-status propagation", () => {
 
 	test("compact() fan-out carries a 403 status", async () => {
 		spyComplete(errorReply(403, '403 {"error":{"type":"forbidden","message":"Access denied"}}'));
-		const e = (await compact(makePreparation(SPLIT_TURN), sonnet(), "stale-key").catch(err => err)) as StatusError;
+		const e = (await compact(makePreparation(SPLIT_TURN), haiku(), "stale-key").catch(err => err)) as StatusError;
 		expect(e.status).toBe(403);
 		expect(e.message).toMatch(/Summarization failed|Turn prefix summarization failed/);
 	});
@@ -146,7 +146,7 @@ describe("compaction error-status propagation", () => {
 describe("incomplete local summaries", () => {
 	test("compact rejects a full summary that hit the output limit without another call", async () => {
 		const completeImpl = vi.fn(async () => lengthReply([{ type: "text", text: "The remaining work is to" }]));
-		const error = await compact(makePreparation(), sonnet(), "key", undefined, undefined, { completeImpl }).catch(
+		const error = await compact(makePreparation(), haiku(), "key", undefined, undefined, { completeImpl }).catch(
 			(caught: unknown) => caught,
 		);
 		expectIncompleteSummaryError(error, "Summarization failed");
@@ -240,7 +240,7 @@ describe("split-turn summary fan-out", () => {
 				firstWindow ||= JSON.stringify(ctx.messages);
 				return answerWhenAborted(signal, release.promise);
 			},
-			{ model: { ...sonnet(), contextWindow: 40_000 }, preparation: { messagesToSummarize } },
+			{ model: { ...haiku(), contextWindow: 40_000 }, preparation: { messagesToSummarize } },
 		);
 		let compactionSettled = false;
 		const settled = run.then(
@@ -356,7 +356,7 @@ test("generateSummary starts no window on an already-aborted signal", async () =
 
 	const error = await generateSummary(
 		[userMessage(HISTORY_TEXT)],
-		sonnet(),
+		haiku(),
 		16_384,
 		"key",
 		controller.signal,

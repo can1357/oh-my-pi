@@ -35,7 +35,7 @@ Example:
 
 ```yaml
 modelRoles:
-   advisor: anthropic/claude-sonnet-4-5:medium
+   advisor: anthropic/claude-sonnet-5-5:medium
 
 advisor:
    enabled: true
@@ -58,7 +58,7 @@ modelRoles:
 retry:
    fallbackChains:
       advisor:
-         - anthropic/claude-sonnet-4-5:medium
+         - anthropic/claude-sonnet-5-5:medium
          - google-vertex/gemini-3-pro
 ```
 
@@ -342,14 +342,14 @@ instructions: |
 advisors:
    - name: Architecture
      enabled: true
-     model: anthropic/claude-sonnet-4-5:medium
+     model: anthropic/claude-sonnet-5-5:medium
      tools: [read, grep, glob]
      instructions: |
         Watch cross-module coupling and public-API growth.
 
    - name: Fixer
      enabled: false
-     model: anthropic/claude-sonnet-4-5:high
+     model: anthropic/claude-sonnet-5-5:high
      tools: [read, grep, glob, edit, bash]
      instructions: |
         You may edit and run tests to prove a fix locally, then advise.

@@ -44,27 +44,27 @@ describe("disabledProviders takes effect live", () => {
 	}
 
 	it("drops a provider disabled mid-session from the model list and the Ctrl+P cycle", async () => {
-		const [sonnet, gpt, opus] = [
-			getBundledModel("anthropic", "claude-sonnet-4-5")!,
+		const [haiku, gpt, opus] = [
+			getBundledModel("anthropic", "claude-haiku-4-5")!,
 			getBundledModel("openai", "gpt-5")!,
 			getBundledModel("anthropic", "claude-opus-4-5")!,
 		];
-		const { session: live, settings } = startSession([], [sonnet, gpt, opus]);
+		const { session: live, settings } = startSession([], [haiku, gpt, opus]);
 		const hasOpenAI = () => live.getAvailableModels().some(model => model.provider === "openai");
 		expect(hasOpenAI()).toBe(true);
 
 		cfgDisabledProviders.set(settings, ["openai"]);
 
-		expect(live.scopedModels.map(entry => entry.model.id)).toEqual([sonnet.id, opus.id]);
+		expect(live.scopedModels.map(entry => entry.model.id)).toEqual([haiku.id, opus.id]);
 		expect(hasOpenAI()).toBe(false);
 		expect((await live.cycleModel())?.model.id).toBe(opus.id);
-		expect((await live.cycleModel())?.model.id).toBe(sonnet.id);
+		expect((await live.cycleModel())?.model.id).toBe(haiku.id);
 	});
 
 	it("re-seeds implicit discovery for a provider re-enabled mid-session", async () => {
 		const { settings, modelRegistry } = startSession(
 			["lm-studio"],
-			[getBundledModel("anthropic", "claude-sonnet-4-5")!],
+			[getBundledModel("anthropic", "claude-haiku-4-5")!],
 		);
 		expect(modelRegistry.getDiscoverableProviders()).not.toContain("lm-studio");
 		// Only a catalog rebuild re-seeds implicit discovery; await the one the session's

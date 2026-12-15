@@ -17,7 +17,7 @@ class CountingMemorySessionStorage extends MemorySessionStorage {
 	}
 }
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 const assistant = (text: string) => ({
 	role: "assistant" as const,
 	content: [{ type: "text" as const, text }],

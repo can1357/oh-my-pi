@@ -35,7 +35,7 @@ function toolUseTurn(content: AssistantMessage["content"]): AssistantMessage {
 		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-haiku-4-5",
 		stopReason: "toolUse",
 		usage,
 		timestamp: 2,
@@ -228,8 +228,8 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("pi-rebuild-tool-once-");
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+		const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected claude-haiku-4-5 test model");
 
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),

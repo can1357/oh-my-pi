@@ -340,7 +340,7 @@ describe("ACP lazy startup", () => {
 				createAgentSession: async options => acp.fake(workspace, options),
 				runAcpMode: async createSession => {
 					if (!explicit) {
-						const other = await acp.workspace("anthropic/claude-sonnet-4-5");
+						const other = await acp.workspace("anthropic/claude-haiku-4-5");
 						await expect(createSession(other)).rejects.toThrow("bound to openrouter, not anthropic");
 						expect(await acp.authStorage.keys.get("anthropic")).toBe("other-provider-key");
 					}
@@ -412,7 +412,7 @@ describe("ACP lazy startup", () => {
 
 	it("binds --api-key to the launch scope provider without a stored credential", async () => {
 		await using acp = await acpLaunch(OPENROUTER, { anthropic: "own-anthropic-key" });
-		const other = await acp.workspace("anthropic/claude-sonnet-4-5");
+		const other = await acp.workspace("anthropic/claude-haiku-4-5");
 		const match = await acp.workspace(OPENROUTER);
 		await expect(
 			acp.run(["--api-key", "fake-launch-key"], {

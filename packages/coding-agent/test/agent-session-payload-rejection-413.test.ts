@@ -20,7 +20,7 @@ const PAYLOAD_ERROR_MESSAGE =
 	"413 request body exceeds the configured payload limit (type=invalid_request_error param=request_too_large)";
 const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
 const BARE_413 = "413 status code (no body)";
-const PRIMARY = "anthropic/claude-sonnet-4-5";
+const PRIMARY = "anthropic/claude-haiku-4-5";
 const RECOVERED = "recovered on configured fallback";
 const NOTICE_SOURCE = "compaction";
 
@@ -84,7 +84,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			},
 			emitBeforeAgentStart: async () => undefined,
 		};
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		const model = {
 			...bundled,
@@ -162,7 +162,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			content: [{ type: "text", text: "" }],
 			api: "anthropic-messages",
 			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			model: "claude-haiku-4-5",
 			stopReason: "error",
 			...(errorStatus === undefined ? {} : { errorStatus }),
 			errorMessage,
@@ -217,7 +217,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		} = {},
 	) {
 		const requested: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
+		const primaryMock = createMockModel({ id: "claude-haiku-4-5", provider: "anthropic" });
 		const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
 		await createSession(opts.window ?? 200_000, {
 			seed: opts.seed,

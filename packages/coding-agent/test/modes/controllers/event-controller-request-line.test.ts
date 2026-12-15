@@ -13,7 +13,7 @@ import { assistantMessage, useControllerEnv } from "../../helpers/ucodingagen14"
 
 useControllerEnv();
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("anthropic", "claude-haiku-4-5")!;
 
 async function fixture() {
 	const requests = new RequestMonitor();
