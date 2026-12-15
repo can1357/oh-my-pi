@@ -348,6 +348,22 @@
 - Composer predictions, `/btw`, recaps, handoff, and auto-learn now reuse the conversation's prompt cache in Persistent mode without inheriting its deadline, even when extensions rewrite context. Side requests honor the conversation's thinking budgets, Kimi API format, and sampling settings. Handoff keeps the active system prompt and reasoning effort, and auto-learn preserves mid-session reasoning effort changes on GPT-6 Codex. With External Thinking enabled, side requests and native compaction keep native reasoning disabled; native compaction also respects conversation reasoning effort and configured thinking budgets ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
 - In Persistent mode, `/fork`, cut forks, and `/tan` clones preserve the conversation's request settings so their first request can reuse its prompt cache.
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
+- The Eval tool description says that images a nested `tool.<name>()` call returns attach when the call returns, even without printing ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm))
+- A daemon upgrade no longer stalls when an omp process stops reading (for example one suspended with Ctrl-Z); the stalled daemon refused every request, so `/new`, `/fork` and `/wt` failed with `Session lease claim timed out` until it was killed.
+- `/new`, `/fork` and `/wt` no longer fail while the daemon restarts: the session opens at once and takes its lease from the restarted daemon.
+- Open sessions no longer keep the daemon on an old build: it upgrades with sessions open and hands their ownership to the new build, and the daemon log names the reason when an upgrade still has to wait, such as a project move ([#23152](https://github.com/can1357/oh-my-pi/issues/23152)).
+- A session keeps saving and stays owned by its process when the daemon restarts or its daemon connection drops; previously it lost ownership for good, so another omp process resuming it wrote into the same journal ([#23152](https://github.com/can1357/oh-my-pi/issues/23152), [#22857](https://github.com/can1357/oh-my-pi/issues/22857)).
+- A session-lease request the daemon leaves unanswered no longer fails the session or stops it saving: the session continues without the daemon and claims its lease again later, waiting up to a minute between attempts on a silent daemon instead of asking it on every write ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- The session persistence warning no longer grows with every failed repair retry ([#22866](https://github.com/can1357/oh-my-pi/issues/22866)).
+- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
+- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
+- An Eval cell that ends with a commit draft call (`draft`, `only`, `take`, `drop`, `show`, `diff` or `commit`) prints nothing with `silent` and its output once without it ([#23188](https://github.com/can1357/oh-my-pi/pull/23188) by [@alphastorm](https://github.com/alphastorm))
+- Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
+- In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
+- `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
+- `/refresh` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
+- `/reload-plugins` and `/refresh` reload skills and custom commands in print mode; previously they did nothing there.
+- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.7.0] - 2026-12-15
 
@@ -445,28 +461,6 @@
 - Binary bash output no longer produces spurious image attachments ([#22744](https://github.com/can1357/oh-my-pi/issues/22744)).
 - `/precise` checks for changes to sessions, services, user data, and version history before acting on a predicted follow-up.
 - A `/tan` transcript no longer ends with a duplicate card for the tangent itself.
-- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
-
-- `/live` no longer marks the window ready or sends a completion notification after every delegated turn
-- In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
-- In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
-- `/live` no longer plays 120 ms of synthesized noise when the server sends an empty audio packet
-- `/live` speech no longer has short pauses mid-sentence on Wi-Fi: playback buffers more when the network gets jumpy, adjusting only in the pauses between sentences
-- An unavailable `live.voice` (such as `marin`) fails right away with the list of available voices instead of timing out after 20 s
-- Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
-- In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
-- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
-- Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
-- Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held
-- With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
-- A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
-- Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
-- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
-- In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
-- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
-- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
-- `@` completion no longer lists a running session twice, once as a peer and once from history
-- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
 ### Removed
 
