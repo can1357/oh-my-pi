@@ -132,6 +132,7 @@ impl GitRepo {
 		Some(LinkedWorktree {
 			root:         self.info.repo_root.clone(),
 			primary_root: self.primary_root(),
+			registered:   entry_lists_checkout(&self.info.git_dir, &self.info.git_entry_path),
 		})
 	}
 
@@ -295,6 +296,38 @@ fn parse_gitdir_pointer(content: &str) -> Option<&str> {
 	let rest = content.trim().strip_prefix("gitdir:")?;
 	let target = rest.trim();
 	(!target.is_empty()).then_some(target)
+}
+
+/// Whether the worktree entry `admin` (`<common dir>/worktrees/<id>`) lists the
+/// checkout whose `.git` file is `git_entry`: the entry's `gitdir` file records
+/// that file. A relative `gitdir` (git writes one with
+/// `worktree.useRelativePaths`) is joined to the entry's directory, as git
+/// joins it.
+fn entry_lists_checkout(admin: &Path, git_entry: &Path) -> bool {
+	let Ok(recorded) = std::fs::read_to_string(admin.join("gitdir")) else {
+		return false;
+	};
+	let recorded = admin.join(recorded.trim());
+	let real_recorded =
+		std::fs::canonicalize(&recorded).unwrap_or_else(|_| normalize_path(&recorded));
+	let real_entry = std::fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
+	real_recorded == real_entry
+}
+
+/// The worktree entry a checkout's `.git` file points to, when that entry
+/// lists the checkout back.
+fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
+	let text = std::fs::read_to_string(git_entry)?;
+	let Some(target) = parse_gitdir_pointer(&text) else {
+		return Ok(None);
+	};
+	let admin = normalize_path(
+		&git_entry
+			.parent()
+			.unwrap_or_else(|| Path::new("."))
+			.join(target),
+	);
+	Ok(entry_lists_checkout(&admin, git_entry).then_some(admin))
 }
 
 fn resolve_common_dir(git_dir: &Path) -> PathBuf {
@@ -581,6 +614,78 @@ mod tests {
 				.unwrap()
 				.is_linked_worktree()
 		);
+	}
+
+	/// The repository lists a worktree it made, also after `git worktree move`
+	/// and when its entry records a relative `gitdir`. It does not list a copy
+	/// of a worktree, one moved without `git worktree move` (its entry still
+	/// records the old place), nor one whose entry records nothing.
+	/// `registered_admin` agrees with `linked_worktree().registered`.
+	#[test]
+	fn linked_worktree_reports_whether_the_repository_lists_it() {
+		let temp = tempfile::tempdir().unwrap();
+		let main = temp.path().join("main");
+		fs::create_dir_all(&main).unwrap();
+		run_git(&main, &["init", "-q", "-b", "main"]);
+		run_git(&main, &["config", "user.name", "VCS Test"]);
+		run_git(&main, &["config", "user.email", "vcs@example.com"]);
+		run_git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+		let add = |name: &str| {
+			let path = temp.path().join(name);
+			run_git(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
+			path
+		};
+		let registered = |dir: &Path| {
+			GitRepo::discover(dir)
+				.unwrap()
+				.expect("checkout")
+				.linked_worktree()
+				.expect("linked worktree")
+				.registered
+		};
+
+		let listed = add("listed");
+		assert!(registered(&listed));
+		let by_git = temp.path().join("moved-by-git");
+		run_git(&main, &["worktree", "move", listed.to_str().unwrap(), by_git.to_str().unwrap()]);
+		assert!(registered(&by_git));
+
+		// A checkout reached through a symlink is the checkout its entry
+		// records, and so is one the entry records through a symlink.
+		#[cfg(unix)]
+		{
+			let link = temp.path().join("moved-by-git-link");
+			std::os::unix::fs::symlink(&by_git, &link).unwrap();
+			assert!(registered(&link));
+			let record = main.join(".git/worktrees/listed/gitdir");
+			let original = fs::read_to_string(&record).unwrap();
+			fs::write(&record, format!("{}\n", link.join(".git").display())).unwrap();
+			assert!(registered(&by_git));
+			fs::write(&record, original).unwrap();
+		}
+
+		// The entry is `main/.git/worktrees/relative`: four `..` reach the
+		// directory that holds both checkouts.
+		let relative = add("relative");
+		fs::write(main.join(".git/worktrees/relative/gitdir"), "../../../../relative/.git\n")
+			.unwrap();
+		assert!(registered(&relative));
+		assert!(registered_admin(&relative.join(".git")).unwrap().is_some());
+
+		let copy = temp.path().join("copy");
+		fs::create_dir(&copy).unwrap();
+		fs::copy(relative.join(".git"), copy.join(".git")).unwrap();
+		assert!(!registered(&copy));
+		assert!(registered_admin(&copy.join(".git")).unwrap().is_none());
+
+		let moved_from = add("moved-from");
+		let moved = temp.path().join("moved");
+		fs::rename(&moved_from, &moved).unwrap();
+		assert!(!registered(&moved));
+
+		let no_record = add("no-record");
+		fs::remove_file(main.join(".git/worktrees/no-record/gitdir")).unwrap();
+		assert!(!registered(&no_record));
 	}
 
 	#[test]

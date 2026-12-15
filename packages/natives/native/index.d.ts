@@ -6592,6 +6592,11 @@ export declare function vcsJoinPatches(parts: Array<string>): string
 export interface VcsLinkedWorktree {
   root: string
   primaryRoot: string
+  /**
+   * Whether the repository lists this checkout: the `gitdir` file of its
+   * worktree entry records the checkout's own `.git` file.
+   */
+  registered: boolean
 }
 
 /** Commit log entry. */

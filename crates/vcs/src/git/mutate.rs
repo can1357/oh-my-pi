@@ -22,6 +22,7 @@ use super::{
 		status_with_index, write_index_to_lock,
 	},
 	read::literal_pathspec,
+	registered_admin,
 };
 use crate::{
 	error::{Error, Result},
@@ -2889,24 +2890,6 @@ fn copy_named_files(dir: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> 
 	Ok(out)
 }
 
-fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
-	let text = fs::read_to_string(git_entry)?;
-	let Some(raw) = text.trim().strip_prefix("gitdir:") else {
-		return Ok(None);
-	};
-	let admin = normalize_path(
-		&git_entry
-			.parent()
-			.unwrap_or_else(|| Path::new("."))
-			.join(raw.trim()),
-	);
-	let back = fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
-	let real_back =
-		fs::canonicalize(back.trim()).unwrap_or_else(|_| normalize_path(Path::new(back.trim())));
-	let real_entry = fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
-	Ok((real_back == real_entry).then_some(admin))
-}
-
 fn write_loose_ref(git_dir: &Path, name: &str, id: gix::hash::ObjectId) -> Result<()> {
 	let path = git_dir.join(name);
 	if let Some(parent) = path.parent() {
@@ -4853,6 +4836,32 @@ mod tests {
 				.contains(git_metadata_path(&linked).as_ref())
 		);
 		assert!(repo.worktree_prune().is_ok());
+		let _ = fs::remove_dir_all(linked);
+	}
+
+	/// A worktree whose entry records a relative `gitdir` (git writes one with
+	/// `worktree.useRelativePaths`) is still the entry's checkout: detaching it
+	/// removes the entry.
+	#[test]
+	fn detach_git_dir_removes_the_entry_of_a_worktree_with_a_relative_gitdir() {
+		let (temp, repo) = fixture();
+		let linked = temp.path().join("../linked-relative-gitdir");
+		let _ = fs::remove_dir_all(&linked);
+		repo
+			.worktree_add(&linked, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+			})
+			.unwrap();
+		let common = fs::canonicalize(repo.info().common_dir.clone()).unwrap();
+		let entry = registered_admin(&linked.join(".git")).unwrap().unwrap();
+		// The entry is `<temp>/.git/worktrees/linked-relative-gitdir`: four `..`
+		// reach the directory that holds both checkouts.
+		fs::write(entry.join("gitdir"), "../../../../linked-relative-gitdir/.git\n").unwrap();
+
+		assert_eq!(detach_git_dir(&linked, &common).unwrap(), DetachGitDirResult::Detached);
+		assert!(!entry.exists(), "the worktree's entry is left behind");
 		let _ = fs::remove_dir_all(linked);
 	}
 

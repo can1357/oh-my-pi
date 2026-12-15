@@ -114,6 +114,9 @@ pub struct VcsHeadState {
 pub struct VcsLinkedWorktree {
 	pub root:         String,
 	pub primary_root: String,
+	/// Whether the repository lists this checkout: the `gitdir` file of its
+	/// worktree entry records the checkout's own `.git` file.
+	pub registered:   bool,
 }
 /// One worktree listing row.
 #[napi(object)]
@@ -404,7 +407,11 @@ impl From<core::HeadState> for VcsHeadState {
 }
 impl From<core::LinkedWorktree> for VcsLinkedWorktree {
 	fn from(v: core::LinkedWorktree) -> Self {
-		Self { root: path_string(v.root), primary_root: path_string(v.primary_root) }
+		Self {
+			root:         path_string(v.root),
+			primary_root: path_string(v.primary_root),
+			registered:   v.registered,
+		}
 	}
 }
 impl From<core::WorktreeEntry> for VcsWorktreeEntry {

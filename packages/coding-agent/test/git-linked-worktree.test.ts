@@ -13,6 +13,7 @@ function linkWorktree(project: string, worktreeRoot: string): void {
 	fs.writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
 	fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/feature\n", "utf8");
 	fs.writeFileSync(path.join(gitDir, "commondir"), `${path.relative(gitDir, commonDir)}\n`, "utf8");
+	fs.writeFileSync(path.join(gitDir, "gitdir"), `${path.join(worktreeRoot, ".git")}\n`, "utf8");
 	fs.writeFileSync(path.join(worktreeRoot, ".git"), `gitdir: ${path.relative(worktreeRoot, gitDir)}\n`, "utf8");
 }
 
@@ -26,7 +27,7 @@ it("resolves a linked checkout from its root or a child without treating the pri
 	fs.mkdirSync(child, { recursive: true });
 
 	for (const cwd of [linked, child]) {
-		expect(vcs.git(cwd)?.linkedWorktree()).toEqual({ root: linked, primaryRoot });
+		expect(vcs.git(cwd)?.linkedWorktree()).toEqual({ root: linked, primaryRoot, registered: true });
 	}
 	expect(vcs.git(primaryRoot)?.linkedWorktree()).toBeNull();
 	expect(vcs.git(root)?.linkedWorktree() ?? null).toBeNull();

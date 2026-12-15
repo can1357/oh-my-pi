@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `VcsGitRepo.linkedWorktree()` reports `registered`, whether the repository lists the checkout: the `gitdir` file of its worktree entry records the checkout's own `.git` file. A copy of a worktree, a worktree moved without `git worktree move`, and a `.git` pointer written at another checkout's entry are linked worktrees that are not registered ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+
+### Fixed
+
+- `vcs.detachGitDir` finds the worktree entry of a checkout whose entry records a relative `gitdir` (`worktree.useRelativePaths`), as git reads it, and removes it with the `.git` pointer instead of leaving it behind ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed

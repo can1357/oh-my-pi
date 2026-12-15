@@ -88,9 +88,9 @@ function primaryCheckoutPath(cwd: string): string | undefined {
 
 /**
  * One re-rooting step. Discovery accepts any `.git` pointer, so a folder is re-rooted only once the repository confirms
- * it: it lists the worktree, and the same folder of the primary checkout is not another repository's (a submodule
- * checked out there). jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace belongs to
- * its repository.
+ * it: it lists the worktree (`registered`), and the same folder of the primary checkout is not another repository's (a
+ * submodule checked out there). jj workspaces are not re-rooted: the natives expose nothing that confirms a workspace
+ * belongs to its repository.
  */
 function rerootedPath(cwd: string): string | undefined {
 	// Discovery throws on "" (a session file without a header cwd) and reads a relative path against the process cwd.
@@ -98,24 +98,17 @@ function rerootedPath(cwd: string): string | undefined {
 	try {
 		const git = vcs.repo(cwd)?.asGit();
 		const linked = git?.linkedWorktree();
-		if (!git || !linked) return undefined;
+		if (!git || !linked?.registered) return undefined;
 		// No prefix when cwd was reached through a symlink out of the checkout's own path.
 		const prefix = git.prefixOf(cwd);
 		if (prefix === null) return undefined;
 		const scope = path.resolve(linked.primaryRoot, prefix);
-		return isListedWorktree(git) && ownsFolder(git, linked.primaryRoot, scope) ? scope : undefined;
+		return ownsFolder(git, linked.primaryRoot, scope) ? scope : undefined;
 	} catch (error) {
 		// A `.git` pointer that cannot be read (or is not UTF-8) makes discovery throw: the cwd keeps its own scope.
 		logger.debug("Memory scope kept the cwd: its repository could not be confirmed", { cwd, error: String(error) });
 		return undefined;
 	}
-}
-
-/** Whether the repository lists `git`'s checkout: the `gitdir` file of its worktree entry records the checkout's own `.git` file. */
-function isListedWorktree(git: VcsGitRepo): boolean {
-	const { gitDir, gitEntryPath } = git.info();
-	const recorded = fs.readFileSync(path.join(gitDir, "gitdir"), "utf8").replace(/\r?\n$/, "");
-	return sameFile(path.resolve(gitDir, recorded), gitEntryPath);
 }
 
 /** Whether `folder` of the primary checkout belongs to `git`'s repository rather than to one nested in it. */
@@ -124,11 +117,7 @@ function ownsFolder(git: VcsGitRepo, primaryRoot: string, folder: string): boole
 	// A bare repository has no work tree to nest anything in.
 	if (path.resolve(primaryRoot) === path.resolve(commonDir)) return true;
 	const owner = vcs.repo(folder)?.asGit();
-	return owner != null && sameFile(owner.info().commonDir, commonDir);
-}
-
-function sameFile(a: string, b: string): boolean {
-	return fs.realpathSync.native(a) === fs.realpathSync.native(b);
+	return owner != null && path.resolve(owner.info().commonDir) === path.resolve(commonDir);
 }
 
 /**
@@ -445,12 +434,17 @@ WHERE kind = ? AND job_key = ?
  * An extracted output has moved into `cwd`'s scope, so that scope's consolidation has to run again. An idle one is marked
  * dirty the way any new output marks it. One that is running marks success at the watermark it claimed, whatever moved in
  * after it listed its outputs: an older output, which does not raise the input watermark, also steps it past that.
+ * The scope gets a fresh retry budget, as one that gains a newer output does: the output moves once, so nothing notifies
+ * the scope again, and a job that ran out of retries, or waits out the delay of a failed attempt, would never claim it.
  */
 function markMovedOutput(db: Database, cwd: string, sourceUpdatedAt: number): void {
 	enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
-	db.prepare(
-		"UPDATE jobs SET input_watermark = input_watermark + 1 WHERE kind = ? AND job_key = ? AND status = 'running'",
-	).run(GLOBAL_KIND, globalJobKey(cwd));
+	db.prepare(`
+UPDATE jobs
+SET input_watermark = CASE WHEN status = 'running' THEN input_watermark + 1 ELSE input_watermark END,
+	retry_remaining = ?, retry_at = NULL
+WHERE kind = ? AND job_key = ?
+`).run(DEFAULT_RETRY_REMAINING, GLOBAL_KIND, globalJobKey(cwd));
 }
 
 /**

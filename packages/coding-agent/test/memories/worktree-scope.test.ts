@@ -13,6 +13,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	listStage1OutputsForGlobal,
+	markGlobalPhase2Failed,
 	markGlobalPhase2Succeeded,
 	markStage1SucceededWithOutput,
 	normalizeScopeCwd,
@@ -84,6 +85,19 @@ function afterScopeLookup(db: Database, hook: () => void): void {
 			});
 			return statement;
 		},
+	});
+}
+
+/** Claim the consolidation of `cwd` and fail it, as a run does when its model errors: the next attempt waits `delaySec`. */
+function failConsolidation(db: Database, cwd: string, nowSec: number, delaySec: number): void {
+	const result = tryClaimGlobalPhase2Job(db, { workerId: "test", leaseSeconds: 60, nowSec, cwd });
+	if (result.kind !== "claimed") throw new Error(`Expected to claim the consolidation, got ${result.kind}`);
+	markGlobalPhase2Failed(db, {
+		ownershipToken: result.claim.ownershipToken,
+		retryDelaySeconds: delaySec,
+		reason: "model error",
+		nowSec,
+		cwd,
 	});
 }
 
@@ -497,6 +511,42 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 			closeMemoryDb(db);
 		}
 	});
+
+	it.each([
+		["ran out of retries", [6000, 6100, 6200], 10],
+		["is waiting out the delay of a failed attempt", [6000], 3600],
+	] as const)(
+		"consolidates an output that moves into a scope whose consolidation %s",
+		(_label, attempts, delaySec) => {
+			const db = openMemoryDb(":memory:");
+			try {
+				const inMain = { id: "in-main", updatedAt: 2000, rolloutPath: "/m.jsonl", cwd: main, sourceKind: "cli" };
+				upsertThreads(db, [inMain]);
+				db.run("INSERT INTO stage1_outputs VALUES ('in-main', 2000, 'main memory', 'main summary', null, 999)");
+				// The primary checkout consolidated once; a newer output arrived and every attempt to consolidate it failed.
+				enqueueGlobalWatermark(db, 1500, main);
+				consolidate(db, main, 5000);
+				enqueueGlobalWatermark(db, 2000, main);
+				for (const nowSec of attempts) failConsolidation(db, main, nowSec, delaySec);
+				// A thread an earlier version filed under the worktree's own path, extracted before that newer output.
+				db.run("INSERT INTO threads VALUES ('old', 1000, '/old.jsonl', ?, 'cli')", [worktree]);
+				db.run("INSERT INTO stage1_outputs VALUES ('old', 1000, 'worktree memory', 'worktree summary', null, 999)");
+
+				// A startup that finds nothing moved does not give the consolidation another chance.
+				upsertThreads(db, [inMain]);
+				expect(claimKind(db, main, 7000)).toBe("skipped_not_dirty");
+
+				// The next startup in the worktree records its threads again, and the old output moves in.
+				upsertThreads(db, [
+					{ id: "old", updatedAt: 1000, rolloutPath: "/old.jsonl", cwd: worktree, sourceKind: "cli" },
+				]);
+
+				expect(claimKind(db, main, 7001)).toBe("claimed");
+			} finally {
+				closeMemoryDb(db);
+			}
+		},
+	);
 
 	it("records the threads of a startup when another session commits while it looks up their previous scope", () => {
 		const file = temp.join("agent.db");

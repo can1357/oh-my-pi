@@ -92,6 +92,11 @@ pub struct LinkedWorktree {
 	pub root:         PathBuf,
 	/// The shared primary checkout root that names the project.
 	pub primary_root: PathBuf,
+	/// Whether the repository lists this checkout: the `gitdir` file of its
+	/// worktree entry records the checkout's own `.git` file. A copy of a
+	/// worktree, a worktree moved without `git worktree move`, and a `.git`
+	/// pointer written at another checkout's entry are not listed.
+	pub registered:   bool,
 }
 
 /// One row of `worktree list`.
