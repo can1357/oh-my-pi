@@ -1675,6 +1675,17 @@ export class TrayFeed {
 				this.#memory.dismissed.add(item.key);
 				this.refresh();
 				return;
+			case "tray.dismiss_all": {
+				// Every settled card at once; live ones stay.
+				let any = false;
+				for (const card of this.items) {
+					if (card.item === "done" || isActive(card.status)) continue;
+					this.#memory.dismissed.add(card.key);
+					any = true;
+				}
+				if (any) this.refresh();
+				return;
+			}
 			case "jobs.open":
 				this.#host.showJobsSheet();
 				return;
