@@ -1295,6 +1295,13 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
+	/**
+	 * Whether the model accepts developer-role `additional_tools` input items, which make tools
+	 * callable from their position in the conversation. Lets a request add tools mid-conversation
+	 * while top-level `tools` stays byte-stable. Rule-owned: GPT-5.4 and later; used on official
+	 * endpoints only.
+	 */
+	supportsAdditionalTools: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**

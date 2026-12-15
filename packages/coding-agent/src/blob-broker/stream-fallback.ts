@@ -22,11 +22,14 @@ function imageSource(context: Context): ImageSource {
 
 /**
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
- * is consulted per request so live settings changes swap the service.
+ * is consulted per request so live settings changes swap the service;
+ * `evictionStepPercent` (`images.evictionStep`, read per retry) sizes the
+ * byte-budget clamp of a retry, as it does the first request's.
  */
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
 	resolveBroker: () => ImageUrlService | undefined,
+	evictionStepPercent?: () => number,
 ): StreamFn {
 	return (model, context, options) => {
 		if (!contextHasProviderFiles(context) && !contextHasImageUrls(context)) return base(model, context, options);
@@ -64,6 +67,7 @@ export function wrapStreamFnWithBlobUrlFallback(
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,
+							evictionStepPercent?.(),
 						);
 						const fallbackSource = imageSource(fallback);
 						if (source !== "inline" && fallbackSource !== source) {

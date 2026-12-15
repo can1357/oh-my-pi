@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
-	AppendOnlyContextManager,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -1471,7 +1470,6 @@ export class SessionAdvisors {
 				? `${primaryProviderSessionId}-advisor-${slug}`
 				: `${primaryProviderSessionId}-advisor`;
 			const advisorProviderSessionId = this.#advisorProviderSessionId(slug);
-			const appendOnlyContext = new AppendOnlyContextManager();
 
 			// Thread the primary's telemetry into the advisor loop so the advisor
 			// model's GenAI spans + usage/cost hooks fire stamped with the local advisor
@@ -1585,7 +1583,6 @@ export class SessionAdvisors {
 					thinkingLevel: toReasoningEffort(advisorThinkingLevel),
 					tools: advisorLoopTools,
 				},
-				appendOnlyContext,
 				sessionId: advisorProviderSessionId,
 				promptCacheKey: advisorPromptCacheKey,
 				providerSessionState: this.#host.providerSessionState,
@@ -1637,6 +1634,8 @@ export class SessionAdvisors {
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
+			// Pin the advisor's own request head: its tool slate and model are final here.
+			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
@@ -1725,7 +1724,7 @@ export class SessionAdvisors {
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
 					advisorAgent.reset();
-					appendOnlyContext.log.clear();
+					advisorAgent.commitWireTools();
 				},
 				rollbackTo: count => {
 					// Drop the failed user batch + synthetic assistant-error turn
@@ -1742,7 +1741,6 @@ export class SessionAdvisors {
 							summary.advisorUsageAnchorStartIndex = count;
 						}
 					}
-					appendOnlyContext.resetSyncCursor();
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
@@ -2171,7 +2169,7 @@ export class SessionAdvisors {
 		advisor.agent.setModel(model);
 		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
 		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
+		advisor.agent.commitWireTools();
 		advisor.model = model;
 		advisor.thinkingLevel = nextThinkingLevel;
 		return nextThinkingLevel;
