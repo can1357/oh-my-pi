@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { createTestHome, hermeticTestEnv } from "./hermetic-test-env";
 
 type Mode =
 	| "all"
@@ -604,34 +605,6 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 	}
 }
 
-// Self-hosted runners may carry cloud credentials (`AWS_*`) in their
-// environment, GitHub Actions injects `GITHUB_TOKEN`,
-// and a host may carry provider API keys. Any of these make env-sensitive code
-// non-deterministic in tests — e.g. leaked AWS creds make `amazon-bedrock` look
-// authenticated and win the provider startup fallback over `anthropic`. Run the
-// suites in a hermetic environment with all credential / cloud-config variables
-// stripped so resolution depends only on the test's own fixtures.
-const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_"];
-const SCRUBBED_ENV_NAMES = new Set([
-	"GITHUB_TOKEN",
-	"GH_TOKEN",
-	"COPILOT_GITHUB_TOKEN",
-	"GOOGLE_APPLICATION_CREDENTIALS",
-	"ANTHROPIC_OAUTH_TOKEN",
-	"XAI_OAUTH_TOKEN",
-]);
-
-function isScrubbedEnvVar(key: string): boolean {
-	if (SCRUBBED_ENV_NAMES.has(key)) {
-		return true;
-	}
-	if (SCRUBBED_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) {
-		return true;
-	}
-	// Any provider credential, e.g. ANTHROPIC_API_KEY / XAI_OAUTH_TOKEN / bedrock bearer.
-	return /_(API_KEY|OAUTH_TOKEN)$/.test(key) || key.includes("BEARER_TOKEN");
-}
-
 // Print a command's `==> label` / `$ argv` header; returns the rendered argv.
 function printCommandHeader(testCommand: TestCommand): string {
 	const renderedCommand = testCommand.command.map(shellQuote).join(" ");
@@ -672,13 +645,13 @@ async function runTestCommandsSequentially(
 async function runTestCommand(testCommand: TestCommand, junitPath: string, runs: CommandRun[]): Promise<void> {
 	const cwd = path.join(repoRoot, testCommand.cwd);
 	const renderedCommand = printCommandHeader(testCommand);
-	const env = buildChildEnv();
 	const startedAt = performance.now();
 	try {
 		for (let attempt = 1; ; attempt++) {
+			await using home = await createTestHome();
 			const proc = Bun.spawn(spawnArgv(testCommand, junitPath), {
 				cwd,
-				env,
+				env: buildChildEnv(home.path),
 				stdout: "inherit",
 				stderr: "inherit",
 			});
@@ -715,11 +688,11 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 	}
 }
 
-// Child env shared by every spawned test process: the parent env with the
-// private test-runtime marker set, all CI credential / cloud-config variables
-// scrubbed (see SCRUBBED_ENV_* above), and GITHUB_ACTIONS cleared. Clearing it
-// would also clear run-rs-task.ts's "always run in GitHub Actions" rule for the
-// Rust child, so under GitHub Actions OMP_FORCE_RUST_TASKS carries it instead.
+// Child env of one spawned test process: the hermetic test env (see
+// hermetic-test-env.ts: a fresh `home`, no PI_*/OMP_* operator state, no
+// credentials) with GITHUB_ACTIONS cleared. Clearing it would also clear
+// run-rs-task.ts's "always run in GitHub Actions" rule for the Rust child, so
+// OMP_FORCE_RUST_TASKS carries it instead, as it carries an explicit one.
 //
 // GC knobs (both needed — they gate different JSC mechanisms):
 // - `BUN_JSC_useConcurrentGC=0` stops the collector from marking concurrently
@@ -739,21 +712,15 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 // `JSAbortSignal::visitAdditionalChildrenInGCThread` reading a dead `reason`
 // cell), where no marker/concurrency knob applies. That residual crash is
 // handled by retrying crashed chunks in a fresh process (MAX_CHUNK_ATTEMPTS).
-function buildChildEnv(): Record<string, string | undefined> {
-	const env: Record<string, string | undefined> = {
-		...Bun.env,
+function buildChildEnv(home: string): Record<string, string | undefined> {
+	const forceRustTasks = Bun.env.GITHUB_ACTIONS === "true" ? "1" : Bun.env.OMP_FORCE_RUST_TASKS;
+	return {
+		...hermeticTestEnv(Bun.env, home),
 		GITHUB_ACTIONS: "",
-		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}),
-		PI_TEST_RUNTIME: "1",
+		...(forceRustTasks ? { OMP_FORCE_RUST_TASKS: forceRustTasks } : {}),
 		BUN_JSC_useConcurrentGC: "0",
 		BUN_JSC_numberOfGCMarkers: "1",
 	};
-	for (const key of Object.keys(env)) {
-		if (isScrubbedEnvVar(key)) {
-			delete env[key];
-		}
-	}
-	return env;
 }
 
 // Per-chunk watchdog. A bun child that wedges (e.g. the panic handler
@@ -1131,7 +1098,6 @@ async function runTestCommandsInParallel(
 	junitDir: string,
 	runs: CommandRun[],
 ): Promise<void> {
-	const env = buildChildEnv();
 	const queue = [...commands];
 	const failures: ChunkOutcome[] = [];
 	let completed = 0;
@@ -1189,9 +1155,10 @@ async function runTestCommandsInParallel(
 		testCommand: TestCommand,
 		junitPath: string,
 	): Promise<{ exitCode: number; output: string; timedOut: boolean }> {
+		await using home = await createTestHome();
 		const proc = Bun.spawn(spawnArgv(testCommand, junitPath), {
 			cwd: path.join(repoRoot, testCommand.cwd),
-			env,
+			env: buildChildEnv(home.path),
 			stdout: "pipe",
 			stderr: "pipe",
 		});
