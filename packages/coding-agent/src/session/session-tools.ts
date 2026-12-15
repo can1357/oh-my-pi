@@ -41,6 +41,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
+import { resolveSkillListing } from "../task/settings";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
@@ -433,7 +434,7 @@ interface EvalPreludeGuideDetails {
 
 /** Skills one hidden {@link SKILL_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
 interface SkillNoticeDetails {
-	announced: Array<{ name: string; description: string }>;
+	announced: Array<{ name: string; description?: string }>;
 	removed: string[];
 }
 
@@ -2526,7 +2527,7 @@ export class SessionTools {
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
 		const promptHidden = this.#promptSurface.hiddenSkillNames;
-		const known = new Map(
+		const known = new Map<string, string | undefined>(
 			this.#promptSkills
 				.filter(skill => isSkillListed(skill, promptHidden))
 				.map(skill => [skill.name, skill.description]),
@@ -2536,16 +2537,23 @@ export class SessionTools {
 			const details = message.details;
 			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
 			for (const entry of details.announced) {
-				if (isRecord(entry) && typeof entry.name === "string" && typeof entry.description === "string") {
+				if (!isRecord(entry) || typeof entry.name !== "string") continue;
+				if (typeof entry.description === "string") {
 					known.set(entry.name, entry.description);
+				} else if (!known.has(entry.name)) {
+					known.set(entry.name, undefined);
 				}
 			}
 			for (const name of details.removed) if (typeof name === "string") known.delete(name);
 		}
+		const skillListing = resolveSkillListing(this.#host.agentKind(), this.#host.settings);
 		const live = this.#skills.filter(skill => isSkillListed(skill, this.#hiddenSkillNames));
 		const liveNames = new Set(live.map(skill => skill.name));
 		const added = live.filter(skill => !known.has(skill.name));
-		const updated = live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
+		const updated =
+			skillListing === "names-only"
+				? []
+				: live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
 		// A skill an extension hid is still loadable: hiding it never tells the model it is gone.
 		const stillLoadable = new Set(
 			this.#skills.filter(skill => this.#hiddenSkillNames.has(skill.name)).map(skill => skill.name),
@@ -2555,9 +2563,12 @@ export class SessionTools {
 		return {
 			role: "custom",
 			customType: SKILL_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(skillNoticePrompt, { added, updated, removed }),
+			content: prompt.render(skillNoticePrompt, { added, updated, removed, skillListing }),
 			details: {
-				announced: [...added, ...updated].map(({ name, description }) => ({ name, description })),
+				announced:
+					skillListing === "names-only"
+						? added.map(({ name }) => ({ name }))
+						: [...added, ...updated].map(({ name, description }) => ({ name, description })),
 				removed,
 			},
 			attribution: "agent",

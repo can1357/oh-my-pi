@@ -5,6 +5,14 @@
 {{customPrompt}}
 {% if skills %}
 
+{% if skillListing == "names-only" %}
+Skills are specialized knowledge. If a skill applies, you MUST read `skill://<name>` before proceeding.
+<skills>
+{% for skill in skills %}
+- {{ skill.name }}
+{% endfor %}
+</skills>
+{% else %}
 Skills are specialized knowledge. Scan descriptions for your task domain.
 If a skill applies, you MUST read `skill://<name>` before proceeding.
 <skills>
@@ -14,6 +22,7 @@ If a skill applies, you MUST read `skill://<name>` before proceeding.
 </skill>
 {% endfor %}
 </skills>
+{% endif %}
 {% endif %}
 {% if hasSkillUriAccess %}
 {% if not skills %}

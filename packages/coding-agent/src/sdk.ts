@@ -326,6 +326,7 @@ import { closeAllConnections } from "./ssh/connection-manager";
 import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
+	cfgSubagentSystemPromptInputs,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
@@ -535,6 +536,7 @@ import {
 	cfgTaskEager,
 	cfgTaskPendingJobs,
 	ovnfsCommand,
+	resolveSkillListing,
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
@@ -5027,6 +5029,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
+				skillListing: resolveSkillListing(agentKind, settings),
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -6201,7 +6204,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One coalesced prompt rebuild for every prompt input (rule bucketing, the
 		// `tools.format` catalog dialect, personality, …), so a bulk change rebuilds once.
 		// The placeholder rule depends on policy, not on the active registry.
-		cfgSystemPromptInputs.listen(session, async (next, previous) => {
+		const promptInputs = agentKind === "sub" ? cfgSubagentSystemPromptInputs : cfgSystemPromptInputs;
+		promptInputs.listen(session, async (next, previous) => {
 			if (next.secretsEnabled !== previous.secretsEnabled) {
 				try {
 					await secrets.reconfigure();

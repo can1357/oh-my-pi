@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `task.skillListing` (`full` | `names-only`, default `full`) so subagents can list only skill names in their system prompt and skill notices while still reading `skill://<name>` on demand ([#22789](https://github.com/can1357/oh-my-pi/pull/22789) by [@wycocoyu](https://github.com/wycocoyu), refs [#22487](https://github.com/can1357/oh-my-pi/issues/22487)).
+
 ### Changed
 
 - Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again

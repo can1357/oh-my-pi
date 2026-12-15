@@ -64,16 +64,18 @@ import {
 	cfgPersonality,
 	cfgSystemPromptTemplates,
 } from "./session/settings";
-import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
+import {
+	cfgOvnfsPath,
+	cfgTaskBatch,
+	cfgTaskCrossInstance,
+	cfgTaskEager,
+	cfgTaskSkillListing,
+	type SkillListingMode,
+} from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
 
-/**
- * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
- * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
- * roots rebuild through their own reconcile instead.
- */
-export const cfgSystemPromptInputs = combine({
+const COMMON_SYSTEM_PROMPT_INPUTS = {
 	personality: cfgPersonality,
 	systemPromptTemplates: cfgSystemPromptTemplates,
 	includeModelInPrompt: cfgIncludeModelInPrompt,
@@ -104,6 +106,19 @@ export const cfgSystemPromptInputs = combine({
 	ttsrBuiltinRules: cfgTtsrBuiltinRules,
 	ttsrDisabledRules: cfgTtsrDisabledRules,
 	secretsEnabled: cfgSecretsEnabled,
+};
+
+/**
+ * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
+ * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
+ * roots rebuild through their own reconcile instead.
+ */
+export const cfgSystemPromptInputs = combine(COMMON_SYSTEM_PROMPT_INPUTS);
+
+/** System prompt inputs for subagent sessions, adding subagent-only `task.skillListing`. */
+export const cfgSubagentSystemPromptInputs = combine({
+	...COMMON_SYSTEM_PROMPT_INPUTS,
+	taskSkillListing: cfgTaskSkillListing,
 });
 
 /** Bundled personality specs, keyed by the `personality` setting value. */
@@ -563,6 +578,8 @@ export interface BuildSystemPromptOptions {
 	skills?: readonly Skill[];
 	/** Skill names extensions hid from the `<skills>` listing (`ctx.hideSkill`); still loadable. */
 	hiddenSkills?: ReadonlySet<string>;
+	/** How the `<skills>` block renders each listed skill (`full` includes descriptions; `names-only` omits them). */
+	skillListing?: SkillListingMode;
 	/** Pre-loaded rulebook rules (descriptions, excluding TTSR and always-apply). */
 	rules?: Array<{ name: string; description?: string; path: string; globs?: string[] }>;
 	/** Intent field name injected into every tool schema. If set, explains the field in the prompt. */
@@ -747,6 +764,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		excludeAgentsMd = false,
 		skills: providedSkills,
 		hiddenSkills,
+		skillListing = "full",
 		rules,
 		alwaysApplyRules,
 		intentField,
@@ -1147,6 +1165,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		internalUrls: InternalUrlRouter.instance().describe(schemeHost),
 		internalUrlReference: InternalUrlRouter.instance().reference(),
 		skills: filteredSkills,
+		skillListing,
 		rules: rules ?? [],
 		alwaysApplyRules: injectedAlwaysApplyRules,
 		cwd: promptCwd,

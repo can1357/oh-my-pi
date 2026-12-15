@@ -3,7 +3,7 @@ Skills changed this session. Matching skill → MUST read `skill://<name>` first
 {% if added %}
 Now available:
 {% for skill in added %}
-- {{ skill.name }}: {{ skill.description }}
+- {{ skill.name }}{% if skillListing != "names-only" %}: {{ skill.description }}{% endif %}
 {% endfor %}
 {% endif %}
 {% if updated %}

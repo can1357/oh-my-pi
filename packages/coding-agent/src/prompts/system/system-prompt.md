@@ -55,7 +55,7 @@ You are omp's trusted coding assistant.
 Matching skill → MUST read skill://<name> first.
 <skills>
 {% for skill in skills %}
-- {{ skill.name }}: {{ skill.description }}
+- {{ skill.name }}{% if skillListing != "names-only" %}: {{ skill.description }}{% endif %}
 {% endfor %}
 </skills>
 {% endif %}
