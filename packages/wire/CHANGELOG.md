@@ -4,6 +4,7 @@
 
 ### Added
 
+- TSP `live-audio` feature: `audio-endpoints`, `live-levels` and `live-ended` events and `live-offer`/`live-answer`/`live-mute`/`live-close` queries let a terminal's viewer host a program's live voice audio.
 - TSP `change` events take a string `value` for an edited pasted-text chip (`omp.composer.chip`, `kind: "paste"`).
 - TSP `diff` props take `stream` while the diff is still arriving, so Tern keeps an auto layout unified until it is complete.
 - TSP `tool` props take `expired` for a call that ran out its time with nothing to show, so Tern strikes its icon through.

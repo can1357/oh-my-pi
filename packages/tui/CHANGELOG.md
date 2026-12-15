@@ -4,6 +4,7 @@
 
 ### Added
 
+- The native host can add hello features, exposes the terminal's `audio-endpoints` and passes other replies to an `onReply` listener (`nativeTspConnection()`)
 - A `change` `UiEvent`'s `value` can be a string: the text Tern's editor returns for an edited pasted-text chip
 - Commit hashes written as code spans draw as commit chips: the `icon.commit` glyph, then the hash, in link color
 - `SurfaceTemplate.holdDock`: while it reads false, an inline dock rises under content that shrank instead of being held at the screen bottom over blank rows.
