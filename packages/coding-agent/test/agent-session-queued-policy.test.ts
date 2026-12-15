@@ -441,6 +441,20 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recall overflow");
 	});
 
+	it("tells handlers whether a delivery was a direct prompt or a queued batch", async () => {
+		const { events } = setup();
+		await session.prompt("direct task");
+		await session.steer("queued steer");
+		await session.waitForIdle();
+		await session.followUp("queued follow-up");
+		await session.waitForIdle();
+		expect(events.map(event => [event.prompt, event.origin])).toEqual([
+			["direct task", "direct"],
+			["queued steer", "queued"],
+			["queued follow-up", "queued"],
+		]);
+	});
+
 	it("prepares idle steer and follow-up from saved policy, never for synthetic continuations", async () => {
 		const { requests, manager, events, delivered } = setup();
 		await session.steer("first queued task");

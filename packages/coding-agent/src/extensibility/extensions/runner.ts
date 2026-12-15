@@ -3190,6 +3190,7 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		systemPrompt: string[],
 		reason: BeforeAgentStartEvent["reason"] = "prompt",
+		origin?: BeforeAgentStartEvent["origin"],
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
@@ -3205,6 +3206,7 @@ export class ExtensionRunner {
 				const event: BeforeAgentStartEvent = {
 					type: "before_agent_start",
 					reason,
+					...(origin ? { origin } : {}),
 					prompt,
 					images,
 					systemPrompt: currentSystemPrompt,
