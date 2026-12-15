@@ -72,6 +72,7 @@
 
 ### Fixed
 
+- Correction to 19.6.1: `wait.watchdog` did not ship. Use `wait.idleTimeout` to set how long a wait on a background job or service can go without an update ([#22877](https://github.com/can1357/oh-my-pi/issues/22877)).
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
