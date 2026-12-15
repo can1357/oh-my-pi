@@ -1,4 +1,5 @@
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import { tryParseJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { calculateOpenAIUsageAccounting } from "../providers/openai-shared";
 import { jsonBodyError, postSpeechRequest, SpeechApiError } from "./transport";
@@ -54,12 +55,7 @@ function chatAudioUsage(payload: ChatAudioPayload): Usage {
 }
 
 function parsePayload(text: string): ChatAudioPayload | null {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		return null;
-	}
+	const parsed = tryParseJson(text);
 	return typeof parsed === "object" && parsed !== null ? (parsed as ChatAudioPayload) : null;
 }
 
