@@ -30,15 +30,15 @@ pub(super) const fn available(_: Option<&str>) -> bool {
 	true
 }
 
-/// Only a live cursor of this process can overlap a window annotation.
+/// Whether `hwnd` is a live agent cursor overlay of this process.
 pub(in crate::desktop) fn owns_window(hwnd: HWND) -> bool {
 	let windows = super::WINDOWS.lock();
 	if !windows.contains(&(hwnd.expose_provenance() as u32)) {
 		return false;
 	}
-	// SAFETY: Win32 validates the handle; the registry guard keeps the
-	// cursor registered until its owner has been checked.
 	let mut pid = 0;
+	// SAFETY: `pid` is writable. Win32 validates the handle while the
+	// registry lock prevents the cursor thread from unregistering it.
 	unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
 	pid == std::process::id()
 }
