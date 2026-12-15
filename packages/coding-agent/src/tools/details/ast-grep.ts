@@ -24,4 +24,6 @@ export interface AstGrepToolDetails {
 	/** Session cwd at search time. Display header/match paths are cwd-relative, so
 	 * the renderer resolves them against this; `searchPath` is the scope target. */
 	cwd?: string;
+	/** Git revision searched via `rev` parameter, when searching historical tree objects. */
+	rev?: string;
 }

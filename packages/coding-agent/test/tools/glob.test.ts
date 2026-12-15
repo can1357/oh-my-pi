@@ -10,6 +10,8 @@ import type { ToolSession } from "../../src/tools";
 import { GlobTool, type GlobToolInput } from "../../src/tools/glob";
 import { findUniqueWorkspaceSuffixWithGlobForTest } from "../../src/tools/path-utils";
 import { ToolAbortError, ToolError } from "../../src/tools/tool-errors";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createGitRevFixture } from "../helpers/git-rev";
 
 type GlobOptions = ConstructorParameters<typeof GlobTool>[1];
 
@@ -328,5 +330,69 @@ describe("GlobTool custom backend contract", () => {
 		expect(textOf(result)).toContain("file-19.ts");
 		expect(textOf(result)).not.toContain("file-06.ts");
 		expect(result.details?.fileCount).toBe(7);
+	});
+});
+
+describe("GlobTool with rev", () => {
+	test("globs files from another branch while absent on disk and rejects invalid rev/URLs", async () => {
+		using dir = TempDir.createSync("glob-rev-");
+		const repoDir = dir.join("repo");
+		const fixture = await createGitRevFixture(repoDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/unified-selector");
+		await fixture.commit({
+			files: { "feature.ts": "export const feature = 1;\n" },
+			message: "feature",
+		});
+		await fixture.checkout("main");
+
+		const session: ToolSession = {
+			cwd: repoDir,
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		const tool = new GlobTool(session);
+		const res = await tool.execute("glob-rev", { path: "*.ts", rev: "feat/unified-selector" });
+		expect(textOf(res)).toContain("feature.ts");
+		expect(res.details?.rev).toBe("feat/unified-selector");
+
+		await expect(tool.execute("glob-bad-rev", { path: "*.ts", rev: "missing-rev" })).rejects.toThrow(
+			"Git revision not found: missing-rev",
+		);
+		await expect(
+			tool.execute("glob-url-rev", { path: "local://*.md", rev: "feat/unified-selector" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
+	});
+
+	test("globs inside a committed symlink directory and symlink file at rev", async () => {
+		using dir = TempDir.createSync("glob-rev-symlink-");
+		const repoDir = dir.join("repo");
+		const fixture = await createGitRevFixture(repoDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/symlinks");
+		await fixture.commit({
+			files: { "src/target.ts": "export const x = 1;\n" },
+			symlinks: {
+				link_dir: "src",
+				"link_file.ts": "src/target.ts",
+			},
+			message: "symlinks",
+		});
+		await fixture.checkout("main");
+
+		const session: ToolSession = {
+			cwd: repoDir,
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		const tool = new GlobTool(session);
+		const dirRes = await tool.execute("glob-rev-symlink-dir", { path: "link_dir/*.ts", rev: "feat/symlinks" });
+		expect(textOf(dirRes)).toContain("# link_dir/");
+		expect(textOf(dirRes)).toContain("target.ts");
+
+		const fileRes = await tool.execute("glob-rev-symlink-file", { path: "link_file.ts", rev: "feat/symlinks" });
+		expect(textOf(fileRes)).toContain("link_file.ts");
 	});
 });

@@ -27,7 +27,7 @@ use crate::{
 	error::{Error, Result},
 	types::{
 		CleanOptions, CommitAuthor, CommitOptions, DetachGitDirResult, ResetMode, RestoreOptions,
-		WorktreeAddOptions, WorktreeAddResult, WorktreeClone,
+		TreeBuildEntry, WorktreeAddOptions, WorktreeAddResult, WorktreeClone,
 	},
 };
 
@@ -124,6 +124,53 @@ fn commit_head_label(head: Option<gix::ObjectId>) -> String {
 }
 
 impl GitRepo {
+	/// Initialize a Git repository at `dir`, creating missing parent
+	/// directories, and optionally naming the initial symbolic branch.
+	pub fn init(dir: &Path, initial_branch: Option<&str>) -> Result<Self> {
+		fs::create_dir_all(dir)?;
+		gix::init(dir).map_err(|err| Error::backend("git init", err))?;
+		let repo = Self::require(dir)?;
+		if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
+			let full_ref = if branch.starts_with("refs/heads/") {
+				branch.to_owned()
+			} else {
+				format!("refs/heads/{branch}")
+			};
+			fs::write(&repo.info().head_path, format!("ref: {full_ref}\n"))?;
+		}
+		Ok(repo)
+	}
+
+	/// Build and store a single tree object from explicit entries (`git
+	/// mktree`).
+	pub fn build_tree(&self, entries: &[TreeBuildEntry]) -> Result<String> {
+		let repo = self.gix()?;
+		let mut tree_entries = Vec::with_capacity(entries.len());
+		for entry in entries {
+			let kind = match entry.mode {
+				0o040_000 => gix::objs::tree::EntryKind::Tree,
+				0o100_644 => gix::objs::tree::EntryKind::Blob,
+				0o100_755 => gix::objs::tree::EntryKind::BlobExecutable,
+				0o120_000 => gix::objs::tree::EntryKind::Link,
+				0o160_000 => gix::objs::tree::EntryKind::Commit,
+				m => return Err(Error::backend("git mktree", format!("invalid mode {m:o}"))),
+			};
+			let mode = gix::objs::tree::EntryMode::from(kind);
+			let oid = gix::ObjectId::from_hex(entry.oid.as_bytes())
+				.map_err(|err| Error::backend("git mktree", err))?;
+			tree_entries.push(gix::objs::tree::Entry {
+				mode,
+				filename: entry.name.as_str().into(),
+				oid,
+			});
+		}
+		tree_entries.sort();
+		repo
+			.write_object(&gix::objs::Tree { entries: tree_entries })
+			.map(|id| id.detach().to_hex().to_string())
+			.map_err(|err| Error::backend("git mktree", err))
+	}
+
 	/// Stage worktree files, or every change when `files` is empty.
 	///
 	/// Empty `files` matches `git add -A`: refresh tracked paths and add

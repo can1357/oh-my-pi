@@ -3,7 +3,9 @@
  * file reads. Budgets are UTF-8 bytes (what the judge is billed on), so
  * clipping is always done at a code-point boundary.
  */
-import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+export interface ReadTextSource {
+	readPrefix(targetPath: string, maxBytes: number): Promise<Uint8Array>;
+}
 
 /** Split like Rust `str::lines`: `\n`-separated, trailing `\r` stripped, no phantom last line after a final newline. */
 export function lines(text: string): string[] {
@@ -84,7 +86,7 @@ const BINARY_PROBE_BYTES = 8192;
  * trims a truncated read back to the last full line.
  * @throws {ReadTextError} `binary`, `empty`, or `io`.
  */
-export async function readText(filesystem: InternalUrlFilesystem, path: string, maxBytes: number): Promise<ReadText> {
+export async function readText(filesystem: ReadTextSource, path: string, maxBytes: number): Promise<ReadText> {
 	let buf: Uint8Array;
 	try {
 		buf = await filesystem.readPrefix(path, maxBytes + 1);

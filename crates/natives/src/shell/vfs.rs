@@ -36,7 +36,7 @@ use std::{
 
 use async_trait::async_trait;
 use napi::{
-	Env, Status,
+	Env, Error as NapiError, Result as NapiResult, Status,
 	bindgen_prelude::{BigInt, Buffer, Either, Promise, Uint8Array},
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
@@ -48,6 +48,7 @@ use omp_vfs::{
 };
 
 use super::{change_privacy::FileChangePrivacy, changes::FileChangeSink};
+use crate::git_tree_fs::{GitTreeFileSystem, GitTreeTarget};
 
 /// Largest payload moved by one `read`/`write` round trip. Larger requests
 /// are served short, which every `Read`/`Write` caller already handles, and
@@ -1705,6 +1706,21 @@ fn kind_for_code(code: &str) -> io::ErrorKind {
 		"EPIPE" => ErrorKind::BrokenPipe,
 		_ => ErrorKind::Other,
 	}
+}
+
+/// Resolve either a host-injected `ShellFilesystem`, a read-only
+/// [`GitTreeFileSystem`], or the default native filesystem.
+pub fn resolve_search_fs(
+	filesystem: Option<ShellFilesystem>,
+	git_tree: Option<GitTreeTarget>,
+) -> NapiResult<Fs> {
+	if filesystem.is_some() && git_tree.is_some() {
+		return Err(NapiError::from_reason("Cannot supply both `filesystem` and `gitTree`"));
+	}
+	if let Some(target) = git_tree {
+		return Ok(Fs::new(Arc::new(GitTreeFileSystem::open(&target)?)));
+	}
+	Ok(ShellFilesystem::resolve(filesystem))
 }
 
 #[cfg(all(test, unix))]

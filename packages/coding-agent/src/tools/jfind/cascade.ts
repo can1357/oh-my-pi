@@ -19,10 +19,12 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgmentResult, NoulQuestion } from "@oh-my-pi/pi-ai";
+import { VcsTreeNodeKind } from "@oh-my-pi/pi-natives";
 import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } from "../details/find";
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+import { type ResolvedGitRev, toRepoRelPath } from "../git-rev";
 import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
 import { throwIfAborted } from "../tool-errors";
@@ -41,7 +43,7 @@ import {
 	spotlightNameCount,
 	spotlightNames,
 } from "./questions";
-import { lines, readText, ReadTextError, takeChars } from "./text";
+import { lines, readText, ReadTextError, type ReadTextSource, takeChars } from "./text";
 import { type FileEntry, listFiles, type SearchRoot } from "./tree";
 
 /** Requests in flight per dispatched phase. */
@@ -85,6 +87,8 @@ const VERIFY_STATE_BYTES = 24 * 1024;
 const SCAN_TIMEOUT_MS = 30_000;
 /** Distinct failure messages retained for the report. */
 const FAILURES_KEPT = 5;
+/** Maximum git blob size (in bytes) read when searching a historical revision. */
+const MAX_GIT_BLOB_READ_BYTES = 32 * 1024 * 1024;
 
 /** Ranks eligible filenames in one Spotlight request instead of the judge's name batches. */
 export interface CascadeSpotlight {
@@ -106,10 +110,21 @@ export interface CascadeRanking {
 	judgeRequestsSaved: number;
 }
 
-export interface CascadeOptions {
+/** Exclusive backing source for a cascade search: either a live/URL filesystem or a resolved git revision. */
+export type CascadeSource =
+	| {
+			/** Filesystem the root is listed, scanned, and read through: host paths and internal URLs alike. */
+			filesystem: InternalUrlFilesystem;
+			gitRev?: never;
+	  }
+	| {
+			/** Resolved git revision when searching historical tree objects. */
+			gitRev: ResolvedGitRev;
+			filesystem?: never;
+	  };
+
+interface CascadeBaseOptions {
 	root: SearchRoot;
-	/** Filesystem the root is listed, scanned, and read through: host paths and internal URLs alike. */
-	filesystem: InternalUrlFilesystem;
 	query: string;
 	/** Caller-supplied lexical keywords, added to those derived from the query. */
 	extraKeywords: readonly string[];
@@ -133,6 +148,8 @@ export interface CascadeOptions {
 	threshold?: number;
 	onProgress?: (message: string) => void;
 }
+
+export type CascadeOptions = CascadeBaseOptions & CascadeSource;
 
 export interface CascadeResult {
 	/** Files whose verified passages cleared the threshold, strongest first. */
@@ -174,6 +191,28 @@ function chunks<T>(items: readonly T[], size: number): T[][] {
 
 function compareRel(a: FileEntry, b: FileEntry): number {
 	return a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+}
+
+function createGitTextSource(gitRev: ResolvedGitRev, signal?: AbortSignal): ReadTextSource {
+	return {
+		async readPrefix(targetPath: string, maxBytes: number) {
+			const rel = toRepoRelPath(gitRev.repoRoot, targetPath);
+			const resolved = await gitRev.repo.resolveTreePath(gitRev.commitSha, rel, true, signal);
+			if (!resolved) {
+				throw new Error(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
+			}
+			if (resolved.kind !== VcsTreeNodeKind.Blob) {
+				throw new Error(`Path is not a regular file at git revision ${gitRev.rev}: ${rel || "."}`);
+			}
+			if (resolved.size > MAX_GIT_BLOB_READ_BYTES) {
+				throw new Error(
+					`File '${resolved.path}' at revision ${gitRev.rev} is ${resolved.size} bytes, exceeding the ${MAX_GIT_BLOB_READ_BYTES} byte read limit.`,
+				);
+			}
+			const blob = await gitRev.repo.readTreeBlob(gitRev.commitSha, resolved.path, maxBytes, signal);
+			return blob.data;
+		},
+	};
 }
 
 /**
@@ -308,22 +347,28 @@ class Cascade {
 	}
 
 	async run(): Promise<CascadeResult> {
-		const { root, filesystem, query, includeHidden, onProgress } = this.#options;
+		const options = this.#options;
+		const { root, query, includeHidden, onProgress } = options;
 		const signal = this.#signal;
-		const keywords = deriveKeywords(query, this.#options.extraKeywords);
+		const keywords = deriveKeywords(query, options.extraKeywords);
 		const singleFile = root.type === "file";
 
 		if (!singleFile) onProgress?.("lexical scan");
-		const native = filesystem.shellFilesystem();
 		const scanMs = singleFile ? undefined : this.#budgetMs(4);
+		const gitTree = options.gitRev?.gitTree;
+		const native = options.gitRev ? undefined : options.filesystem.shellFilesystem();
+		const textSource: ReadTextSource = options.gitRev
+			? createGitTextSource(options.gitRev, signal)
+			: options.filesystem;
 		const [entries, index] = await Promise.all([
-			listFiles(root, { includeHidden, filesystem: native, signal }),
+			listFiles(root, { includeHidden, filesystem: native, gitTree, signal }),
 			// A named file's lexical rank cannot reject it; scoring needs no index either.
 			singleFile
 				? Promise.resolve(undefined)
 				: grepIndex(root.path, keywords, {
 						includeHidden,
 						filesystem: native,
+						gitTree,
 						signal,
 						timeoutMs: scanMs === undefined ? SCAN_TIMEOUT_MS : undefined,
 						budgetMs: scanMs === undefined ? undefined : Math.min(scanMs, SCAN_TIMEOUT_MS),
@@ -408,7 +453,7 @@ class Cascade {
 			selected.map(async (node): Promise<FilePlan | undefined> => {
 				const entry = entries[node]!;
 				try {
-					const read = await readText(filesystem, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
+					const read = await readText(textSource, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
 					if (singleFile && read.truncated) {
 						throw new ToolError(
 							`find cannot judge the whole explicit file: exceeds the ${formatBytes(FILE_BYTES)} read limit`,
@@ -436,6 +481,8 @@ class Cascade {
 				}
 			}),
 		);
+		if (this.#options.signal?.aborted) throwIfAborted(this.#options.signal);
+		if (signal?.aborted) deadlineHit = true;
 		const files = plans.filter((plan): plan is FilePlan => plan !== undefined);
 
 		// Wave 2: sketch routing over mixed-file cards; a named file verifies every window.

@@ -34,4 +34,6 @@ export interface GrepToolDetails {
 	missingPaths?: string[];
 	/** Files skipped as binary although their content matches (cwd-relative display paths). */
 	binaryMatches?: string[];
+	/** Git revision searched via `rev` parameter, when searching historical tree objects. */
+	rev?: string;
 }

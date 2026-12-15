@@ -14,6 +14,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createGitRevFixture } from "../helpers/git-rev";
 import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
 let tempDir: string;
@@ -244,5 +245,45 @@ describe("ast_grep display output", () => {
 
 		const text = resultText(result);
 		expect(text).toContain("  meta: A={\n  a: 1,\n\n  b: 2,\n}");
+	});
+});
+
+describe("ast_grep with rev", () => {
+	it("matches AST patterns on another branch and rejects invalid rev or URLs", async () => {
+		const fixture = await createGitRevFixture(tempDir, { "README.md": "# Main\n" });
+		await fixture.checkoutNewBranch("feat/unified-selector");
+		await fixture.commit({
+			files: { "feature.ts": "export const feature = 1;\n" },
+			message: "feature",
+		});
+		await fixture.checkout("main");
+
+		const tool = await createGrep();
+		const res = await tool({ pat: "export const $NAME = $VAL", rev: "feat/unified-selector" });
+		expect(resultText(res)).toContain("feature.ts");
+		expect(resultText(res)).toContain("NAME=feature, VAL=1");
+		expect(res.details?.rev).toBe("feat/unified-selector");
+
+		await expect(tool({ pat: "export const $NAME = $VAL", rev: "missing-rev" })).rejects.toThrow(
+			"Git revision not found: missing-rev",
+		);
+		await expect(
+			tool({ pat: "export const $NAME = $VAL", path: "local://*.ts", rev: "feat/unified-selector" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
+	});
+
+	it("rejects delimited internal URLs like src;local://notes.md when rev is set", async () => {
+		const fixture = await createGitRevFixture(tempDir, { "src/index.ts": "export const a = 1;\n" });
+		await fixture.checkoutNewBranch("feat/delimited-url");
+		await fixture.commit({
+			files: { "src/feat.ts": "export const b = 2;\n" },
+			message: "feat",
+		});
+		await fixture.checkout("main");
+
+		const tool = await createGrep();
+		await expect(
+			tool({ pat: "export const $NAME = $VAL", path: "src;local://notes.md", rev: "feat/delimited-url" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
 	});
 });

@@ -218,11 +218,25 @@ pub struct VcsTreeEntryInfo {
 	pub kind: VcsTreeNodeKind,
 	pub size: f64,
 }
+/// Resolved entry inside a git tree after following committed symlinks.
+#[napi(object)]
+pub struct VcsResolvedTreePath {
+	pub path: String,
+	pub kind: VcsTreeNodeKind,
+	pub size: f64,
+}
 /// Immediate child entry of a git tree directory.
 #[napi(object)]
 pub struct VcsTreeDirEntry {
 	pub name: String,
 	pub kind: VcsTreeNodeKind,
+}
+/// Input entry for [`VcsGitRepo::build_tree`].
+#[napi(object)]
+pub struct VcsTreeBuildEntry {
+	pub mode: u32,
+	pub name: String,
+	pub oid:  String,
 }
 /// One same-path change between blobs already stored in the object database.
 #[napi(object)]
@@ -474,9 +488,19 @@ impl From<core::TreeEntryInfo> for VcsTreeEntryInfo {
 		Self { kind: v.kind.into(), size: v.size as f64 }
 	}
 }
+impl From<core::ResolvedTreeEntry> for VcsResolvedTreePath {
+	fn from(v: core::ResolvedTreeEntry) -> Self {
+		Self { path: v.path, kind: v.kind.into(), size: v.size as f64 }
+	}
+}
 impl From<core::TreeDirEntry> for VcsTreeDirEntry {
 	fn from(v: core::TreeDirEntry) -> Self {
 		Self { name: v.name, kind: v.kind.into() }
+	}
+}
+impl From<VcsTreeBuildEntry> for core::TreeBuildEntry {
+	fn from(v: VcsTreeBuildEntry) -> Self {
+		Self { mode: v.mode, name: v.name, oid: v.oid }
 	}
 }
 impl From<core::NumstatEntry> for VcsNumstatEntry {
@@ -923,6 +947,14 @@ pub fn vcs_git_repo_info(env: Env, dir: String) -> Result<Option<VcsGitRepoInfo>
 		.map_err(|err| rich_error(env, err))
 }
 
+/// Initialize a Git repository at `dir`, creating missing parent directories.
+#[napi]
+pub fn vcs_git_init(env: Env, dir: String, initial_branch: Option<String>) -> Result<VcsGitRepo> {
+	omp_vcs::git::GitRepo::init(Path::new(&dir), initial_branch.as_deref())
+		.map(|inner| VcsGitRepo { inner: Arc::new(inner) })
+		.map_err(|err| rich_error(env, err))
+}
+
 #[napi]
 impl VcsGitRepo {
 	/// Repository metadata.
@@ -1280,6 +1312,40 @@ impl VcsGitRepo {
 		})
 	}
 
+	/// Resolve a repo-relative path inside the tree at `rev`, following
+	/// committed symlinks in a single pass.
+	#[napi]
+	pub fn resolve_tree_path(
+		&self,
+		rev: String,
+		path: String,
+		follow_final: Option<bool>,
+		signal: Option<Unknown>,
+	) -> Promise<Option<VcsResolvedTreePath>> {
+		let follow = follow_final.unwrap_or(true);
+		blocking("vcs.resolveTreePath", self.inner.clone(), signal, move |r| {
+			Ok(r.resolve_tree_entry(&rev, &path, follow)?.map(Into::into))
+		})
+	}
+
+	/// Resolve a repo-relative path inside the tree at `rev` synchronously,
+	/// following committed symlinks in a single pass.
+	#[napi]
+	pub fn resolve_tree_path_sync(
+		&self,
+		env: Env,
+		rev: String,
+		path: String,
+		follow_final: Option<bool>,
+	) -> Result<Option<VcsResolvedTreePath>> {
+		let follow = follow_final.unwrap_or(true);
+		self
+			.inner
+			.resolve_tree_entry(&rev, &path, follow)
+			.map(|opt| opt.map(Into::into))
+			.map_err(|err| rich_error(env, err))
+	}
+
 	/// List immediate children of a directory inside the tree at `rev`, sorted
 	/// by name.
 	#[napi]
@@ -1317,6 +1383,17 @@ impl VcsGitRepo {
 		// Copied on this thread: the worker must not read the caller's buffer.
 		let data = data.to_vec();
 		blocking("vcs.writeBlob", self.inner.clone(), signal, move |r| r.write_blob(&data))
+	}
+
+	/// Build and store a tree object from explicit entries (`git mktree`).
+	#[napi]
+	pub fn build_tree(
+		&self,
+		entries: Vec<VcsTreeBuildEntry>,
+		signal: Option<Unknown>,
+	) -> Promise<String> {
+		let entries: Vec<core::TreeBuildEntry> = entries.into_iter().map(Into::into).collect();
+		blocking("vcs.buildTree", self.inner.clone(), signal, move |r| r.build_tree(&entries))
 	}
 
 	/// Convert worktree content to the blob `git add` would store per path

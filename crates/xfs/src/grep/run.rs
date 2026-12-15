@@ -191,8 +191,10 @@ async fn file_root<M: Matcher + Sync>(
 		}
 	}
 	let skipped = GrepResult { skipped_oversized: 1, ..GrepResult::default() };
-	let Ok((mut file, info)) = session.open_file(root).await else {
-		return Ok(GrepResult::default());
+	let (mut file, info) = match session.open_file(root).await {
+		Ok(opened) => opened,
+		Err(err) if err.kind() == io::ErrorKind::FileTooLarge => return Ok(skipped),
+		Err(_) => return Ok(GrepResult::default()),
 	};
 	let mut buf = Vec::new();
 	let haystack = if info.size > MAX_FILE_BYTES {
@@ -348,8 +350,10 @@ async fn search_candidate<M: Matcher + Sync>(
 	} else {
 		Outcome::Skipped
 	};
-	let Ok((mut file, info)) = open_candidate(shared, session, rel).await else {
-		return unreadable;
+	let (mut file, info) = match open_candidate(shared, session, rel).await {
+		Ok(opened) => opened,
+		Err(err) if err.kind() == io::ErrorKind::FileTooLarge => return Outcome::SkippedOversized,
+		Err(_) => return unreadable,
 	};
 	if !prefix && info.size > MAX_FILE_BYTES {
 		return Outcome::Defer;
@@ -827,8 +831,13 @@ async fn search_directory<M: Matcher + Sync>(
 			Some(dir) => session.open_file_at(dir, candidate.name()).await,
 			None => session.open_file(worker.abs_rel(&candidate.rel)).await,
 		};
-		let Ok((mut file, info)) = opened else {
-			continue;
+		let (mut file, info) = match opened {
+			Ok(opened) => opened,
+			Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+				found.oversized += 1;
+				continue;
+			},
+			Err(_) => continue,
 		};
 		let mut oversized = info.size > MAX_FILE_BYTES;
 		let limit = if oversized {

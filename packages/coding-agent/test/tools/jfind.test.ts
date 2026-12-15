@@ -245,7 +245,10 @@ function waveOf(request: JudgmentRequest): "tree" | "files" | "file" {
 const countWave = (judge: FakeJudge, wave: "tree" | "files" | "file") =>
 	judge.requests.filter(request => waveOf(request) === wave).length;
 
-function cascade(dir: string, options: Partial<CascadeOptions> & Pick<CascadeOptions, "judge">) {
+function cascade(
+	dir: string,
+	options: Partial<Omit<CascadeOptions, "filesystem" | "gitRev">> & Pick<CascadeOptions, "judge">,
+) {
 	return runCascade({
 		root: { path: dir, type: "directory" },
 		filesystem: urlFs(dir),
@@ -887,5 +890,100 @@ describe("jfind cascade", () => {
 		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
 		// The judge took over, so the search itself is complete.
 		expect(result.coverage).toBe("complete");
+	});
+
+	function runGit(cwd: string, ...args: string[]): void {
+		const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+		if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+	}
+
+	it("searches another git branch via rev without the file existing on disk", async () => {
+		const repoDir = await tree({ "README.md": "# Main\n" });
+		runGit(repoDir, "init", "-b", "main");
+		runGit(repoDir, "config", "user.name", "Test User");
+		runGit(repoDir, "config", "user.email", "test@example.com");
+		runGit(repoDir, "add", "README.md");
+		runGit(repoDir, "commit", "-m", "initial");
+
+		runGit(repoDir, "checkout", "-b", "feat/unified-selector");
+		await Bun.write(path.join(repoDir, "feature.ts"), "export const feature = 1;\n");
+		runGit(repoDir, "add", "feature.ts");
+		runGit(repoDir, "commit", "-m", "add feature");
+		runGit(repoDir, "checkout", "main");
+
+		const judge = new FakeJudge(request => {
+			if (waveOf(request) === "tree") return 0.9;
+			const state = stateOf(request);
+			if ("files" in state) return 0.9;
+			return state.file === "feature.ts" ? 0.95 : 0.1;
+		});
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		const result = await findTool(repoDir).execute("find-rev", {
+			query: "feature export",
+			grep_keywords: ["feature"],
+			rev: "feat/unified-selector",
+		});
+		const text = firstText(result);
+		expect(text).toContain("feature.ts");
+		expect(result.details?.rev).toBe("feat/unified-selector");
+		expect(result.details?.hits.map(h => h.rel)).toEqual(["feature.ts"]);
+	});
+
+	it("returns approval cache targets for historical-only path with rev and formats Revision detail", async () => {
+		const repoDir = await tree({ "README.md": "# Main\n" });
+		const tool = findTool(repoDir);
+		const args = {
+			query: "historical symbol",
+			path: "does-not-exist-on-disk.ts",
+			rev: "feat/historical",
+		};
+		const targets = tool.approvalCacheTargets(args);
+		expect(targets).toBeDefined();
+		expect(targets!.length).toBeGreaterThan(0);
+		expect(targets![0]).toStartWith("git-rev://feat%2Fhistorical/");
+		expect(tool.approvalCacheTargets({ query: "missing", path: "does-not-exist-on-disk.ts" })).toBeUndefined();
+
+		const details = tool.formatApprovalDetails(args);
+		expect(details.some(line => line.includes("Revision:") && line.includes("feat/historical"))).toBe(true);
+	});
+
+	it("reads through committed file and directory symlinks when searching with rev", async () => {
+		const repoDir = await tree({
+			"real/target.ts": "export const symlinkTarget = 42;\n",
+		});
+		await fs.symlink("real/target.ts", path.join(repoDir, "link-file.ts"));
+		await fs.symlink("real", path.join(repoDir, "link-dir"));
+
+		runGit(repoDir, "init", "-b", "main");
+		runGit(repoDir, "config", "user.name", "Test User");
+		runGit(repoDir, "config", "user.email", "test@example.com");
+		runGit(repoDir, "add", "real/target.ts", "link-file.ts", "link-dir");
+		runGit(repoDir, "commit", "-m", "commit symlinks");
+
+		const judge = new FakeJudge(request => {
+			if (waveOf(request) === "tree") return 0.9;
+			const state = stateOf(request);
+			if ("files" in state) return 0.9;
+			return 0.95;
+		});
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+
+		const fileResult = await findTool(repoDir).execute("find-symlink-file", {
+			query: "symlink target",
+			grep_keywords: ["symlinkTarget"],
+			path: "link-file.ts",
+			rev: "HEAD",
+		});
+		expect(fileResult.details?.hits.length).toBe(1);
+		expect(firstText(fileResult)).toContain("link-file.ts");
+
+		const dirResult = await findTool(repoDir).execute("find-symlink-dir", {
+			query: "symlink target",
+			grep_keywords: ["symlinkTarget"],
+			path: "link-dir/target.ts",
+			rev: "HEAD",
+		});
+		expect(dirResult.details?.hits.length).toBe(1);
+		expect(firstText(dirResult)).toContain("link-dir/target.ts");
 	});
 });

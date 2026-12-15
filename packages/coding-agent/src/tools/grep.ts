@@ -1,5 +1,5 @@
 import type { GrepToolDetails } from "./details/grep";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, fileOrder, OBSERVED_BY } from "./earlier-calls";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -33,6 +33,7 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
+import { rejectNonLocalPathsForRev, resolveGitRev, resolveHistoricalApprovalTargetSync } from "./git-rev";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
@@ -40,6 +41,7 @@ import { formatMatchLine } from "./match-line-format";
 import { findHintVisible } from "./jfind";
 import {
 	expandDelimitedPathEntries,
+	expandPath,
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
@@ -47,11 +49,13 @@ import {
 	parseSearchPath,
 	probeLiteralPathExists,
 	probeLiteralPathExistsSync,
+	probeStatFsLiteralExists,
 	relativeSearchResultPath,
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
 	resolveToCwd,
+	type SearchScopeStatFs,
 	searchPathTier,
 	splitPathAndSelPreferringLiteral,
 	splitPathAndSelPreferringLiteralSync,
@@ -80,6 +84,7 @@ const searchSchema = type({
 	"case?": "boolean",
 	"gitignore?": "boolean",
 	"skip?": type("number").or("null"),
+	"rev?": "string",
 });
 
 export type GrepToolInput = typeof searchSchema.infer;
@@ -197,43 +202,49 @@ function parseExternalUrlSpec(entry: string): { clean: string; ranges?: [LineRan
 	return null;
 }
 
-async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promise<GrepPathSpec[]> {
+async function parsePathSpecs(
+	rawEntries: readonly string[],
+	cwd: string,
+	statFs?: SearchScopeStatFs,
+): Promise<GrepPathSpec[]> {
 	const specs: GrepPathSpec[] = [];
 	const router = InternalUrlRouter.instance();
 	for (const entry of rawEntries) {
-		// Internal URLs (single-slash aliases included) use the router's splitter,
-		// which peels selector-shaped tails only for schemes declaring line
-		// selectors and leaves opaque server-defined URIs intact. Unlike filesystem paths, their
-		// verbatim/index display modes (`raw`, `conflicts`) carry no meaning for
-		// content search, so we accept them — searching the whole resource — and
-		// still honor any embedded line range as a match filter.
-		const internalSplit = router.split(entry);
-		if (internalSplit.sel !== undefined) {
-			// Reject selectors read's parseSel would reject (`:1-1:1-2`, `:conflicts:1-1`)
-			// plus read-only tails (`:-10`) instead of silently widening the search or
-			// dropping a chunk.
-			if (!isReadSelectorGrammar(internalSplit.sel)) {
-				throw new ToolError(
-					`path entry "${entry}" has an invalid selector ":${internalSplit.sel}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
-				);
+		if (!statFs) {
+			// Internal URLs (single-slash aliases included) use the router's splitter,
+			// which peels selector-shaped tails only for schemes declaring line
+			// selectors and leaves opaque server-defined URIs intact. Unlike filesystem paths, their
+			// verbatim/index display modes (`raw`, `conflicts`) carry no meaning for
+			// content search, so we accept them — searching the whole resource — and
+			// still honor any embedded line range as a match filter.
+			const internalSplit = router.split(entry);
+			if (internalSplit.sel !== undefined) {
+				// Reject selectors read's parseSel would reject (`:1-1:1-2`, `:conflicts:1-1`)
+				// plus read-only tails (`:-10`) instead of silently widening the search or
+				// dropping a chunk.
+				if (!isReadSelectorGrammar(internalSplit.sel)) {
+					throw new ToolError(
+						`path entry "${entry}" has an invalid selector ":${internalSplit.sel}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
+					);
+				}
+				const ranges = selectorLineRanges(internalSplit.sel);
+				if (ranges && router.isGlob(internalSplit.path)) {
+					throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
+				}
+				specs.push({ original: entry, clean: internalSplit.path, ranges });
+				continue;
 			}
-			const ranges = selectorLineRanges(internalSplit.sel);
-			if (ranges && router.isGlob(internalSplit.path)) {
-				throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
-			}
-			specs.push({ original: entry, clean: internalSplit.path, ranges });
-			continue;
 		}
-		// Prefer a literal filesystem match when one exists — a real file named
-		// `test:1-2` (or `www.example.com:raw`) outranks the selector
+		// Prefer a literal filesystem/tree match when one exists — a real file
+		// named `test:1-2` (or `www.example.com:raw`) outranks the selector
 		// interpretation (issue #4618).
 		const strictSplit = splitPathAndSel(entry);
-		const split = await splitPathAndSelPreferringLiteral(entry, cwd);
+		const split = await splitPathAndSelPreferringLiteral(entry, cwd, statFs);
 		const literalFilesystemMatch = strictSplit.sel !== undefined && split.sel === undefined;
 		// External URLs are fetched, not opened from disk, so their display
 		// selectors follow the read tool's URL grammar (`:raw` reaches the
 		// fetch) instead of the filesystem line-range grammar.
-		const externalUrlSpec = literalFilesystemMatch ? null : parseExternalUrlSpec(entry);
+		const externalUrlSpec = statFs || literalFilesystemMatch ? null : parseExternalUrlSpec(entry);
 		if (externalUrlSpec) {
 			specs.push({
 				original: entry,
@@ -243,7 +254,7 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 			});
 			continue;
 		}
-		let clean = literalFilesystemMatch ? await resolveReadPath(entry, cwd) : entry;
+		let clean = literalFilesystemMatch ? (statFs ? entry : await resolveReadPath(entry, cwd)) : entry;
 		let ranges: [LineRange, ...LineRange[]] | undefined;
 		if (!literalFilesystemMatch && split.sel) {
 			const parsed = parseLineRanges(split.sel);
@@ -252,7 +263,12 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 					`path entry "${entry}" — only line-range selectors like ":50-100" are supported (no ":raw"/":conflicts")`,
 				);
 			}
-			if (hasGlobPathChars(split.path) && (await probeLiteralPathExists(split.path, cwd)) === "missing") {
+			const globLiteralMissing = hasGlobPathChars(split.path)
+				? (statFs
+						? await probeStatFsLiteralExists(split.path, cwd, statFs)
+						: await probeLiteralPathExists(split.path, cwd)) === "missing"
+				: false;
+			if (globLiteralMissing) {
 				throw new ToolError(`Line-range selector requires a single file, not a glob: ${entry}`);
 			}
 			clean = split.path;
@@ -481,6 +497,13 @@ function isExclusionEntry(entry: string, cwd: string): boolean {
 	return probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(entry, cwd).path, cwd) === "missing";
 }
 
+async function isExclusionEntryForScope(entry: string, cwd: string, statFs?: SearchScopeStatFs): Promise<boolean> {
+	if (!entry.startsWith("!")) return false;
+	if (!statFs) return isExclusionEntry(entry, cwd);
+	const split = await splitPathAndSelPreferringLiteral(entry, cwd, statFs);
+	return (await probeStatFsLiteralExists(split.path, cwd, statFs)) === "missing";
+}
+
 /** One exclusion with Windows separators and trailing separators normalized away. */
 function normalizeExclusion(pattern: string): string {
 	return pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -567,21 +590,35 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	 * {@link searchApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
+		const a = args as { path?: string | string[]; paths?: string | string[]; rev?: string } | null | undefined;
 		const cwd = this.session.cwd;
-		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
 		const roots = toPathList(a?.path ?? a?.paths);
-		const exclusionParts = (list: string) =>
-			approvalRootCandidates(list)
-				.slice(1)
-				.filter(part => isExclusionEntry(part, cwd));
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
+		const splitBase = (entry: string) => {
+			const split = splitPathAndSel(entry);
+			if (
+				rev !== undefined &&
+				split.sel !== undefined &&
+				resolveHistoricalApprovalTargetSync(cwd, rev, entry, { followFinal: true })?.kind !== "unknown"
+			) {
+				return parseSearchPath(entry).basePath;
+			}
+			return parseSearchPath(split.path).basePath;
+		};
+		// At a git revision, a `!`-prefixed entry may not exist in that revision even when a literal
+		// `!`-prefixed file exists in the current worktree; conservatively classify `!`-prefixed entries
+		// as exclusions so the historical cwd fallback is always keyed.
+		const isExclusion = (entry: string) => (rev !== undefined ? entry.startsWith("!") : isExclusionEntry(entry, cwd));
+		const exclusionParts = (list: string) => approvalRootCandidates(list).slice(1).filter(isExclusion);
 		// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
 		// it is a real path (execution then searches it literally); its other parts key as usual.
 		const skipCandidate = (candidate: string, wholeList: boolean) =>
 			wholeList
 				? exclusionParts(candidate).length > 0 &&
-					probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
-				: isExclusionEntry(candidate, cwd);
+					(rev !== undefined ||
+						probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) ===
+							"missing")
+				: isExclusion(candidate);
 		// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
 		// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
 		// any exclusion in a list keys cwd too: over-keying only adds a prompt, under-keying auto-allows a
@@ -589,24 +626,28 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		const hasExclusion = roots.some(root => {
 			const list = normalizePathLikeInput(root);
 			return (
-				isExclusionEntry(list, cwd) ||
-				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
+				isExclusion(list) || list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusion(part))
 			);
 		});
-		return searchApprovalCacheTargets(
-			hasExclusion ? [...roots, "."] : roots,
-			cwd,
-			splitBase,
-			undefined,
+		return searchApprovalCacheTargets(hasExclusion ? [...roots, "."] : roots, cwd, splitBase, {
 			skipCandidate,
-		);
+			rev,
+		});
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
-		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
-			label: "Pattern",
-			value: a?.pattern,
-		});
+		const a = args as
+			| { pattern?: unknown; path?: string | string[]; paths?: string | string[]; rev?: string }
+			| null
+			| undefined;
+		return searchApprovalDetails(
+			this.session.cwd,
+			toPathList(a?.path ?? a?.paths),
+			{
+				label: "Pattern",
+				value: a?.pattern,
+			},
+			a?.rev,
+		);
 	};
 	readonly label = "Grep";
 	readonly loadMode = "discoverable";
@@ -658,9 +699,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
-		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
+		const earlier =
+			params.rev !== undefined
+				? earlierCalls(toolContext, signal, fileOrder("read", []))
+				: earlierCalls(toolContext, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
-		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
+		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip, rev } = params;
 
 		return untilAborted(signal, async () => {
 			// Preserve the pattern verbatim — leading/trailing whitespace is
@@ -677,27 +721,40 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			}
 			const scopedPaths = toPathList(rawPath);
 			const effectivePaths = scopedPaths.length > 0 ? scopedPaths : ["."];
+			const gitRev = rev !== undefined ? await resolveGitRev(this.session, rev, signal) : undefined;
+			if (gitRev) {
+				rejectNonLocalPathsForRev(effectivePaths);
+			}
 			const resolveContext = sessionResolveContext(this.session, { signal });
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
-			const urlFilesystem = new InternalUrlFilesystem({
-				context: resolveContext,
-				tier: resolveToolTier(this, params),
-			});
+			const urlFilesystem = gitRev
+				? undefined
+				: new InternalUrlFilesystem({
+						context: resolveContext,
+						tier: resolveToolTier(this, params),
+					});
+			const scopeFs: SearchScopeStatFs = gitRev ? gitRev.scopeFs : urlFilesystem!;
 			const expandedEntries = await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
 				exclusionParts: true,
 				mixedLocalPaths: urlFilesystem,
+				statFs: gitRev?.scopeFs,
 			});
+			if (gitRev) {
+				rejectNonLocalPathsForRev(expandedEntries);
+			}
 			// `!glob` entries exclude; the rest are what to search (all of cwd when only exclusions were given).
 			// A file or folder whose name really starts with `!` is still searched.
 			const exclusions: string[] = [];
 			const searchEntries: string[] = [];
 			for (const entry of expandedEntries) {
-				if (isExclusionEntry(entry, this.session.cwd)) exclusions.push(entry.slice(1));
+				if (await isExclusionEntryForScope(entry, this.session.cwd, gitRev?.scopeFs))
+					exclusions.push(entry.slice(1));
 				else searchEntries.push(entry);
 			}
 			const rawEntries = searchEntries.length > 0 ? searchEntries : ["."];
-			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd);
-			const filesystem = urlFilesystem.shellFilesystem();
+			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd, gitRev?.scopeFs);
+			const filesystem = gitRev ? undefined : urlFilesystem!.shellFilesystem();
+			const gitTree = gitRev?.gitTree;
 			const materializedExternalPaths = new Map<string, string>();
 			const materializeExternalUrlForSearch = async (rawPath: string) => {
 				const target = parseReadUrlTarget(rawPath);
@@ -721,7 +778,15 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				displaySet: archiveDisplaySet,
 				unreadable: archiveUnreadable,
 				cleanup: cleanupArchiveScratch,
-			} = await resolveArchiveSearchPaths(pathSpecs, this.session.cwd);
+			} = gitRev
+				? {
+						resolvedPaths: pathSpecs.map(spec => spec.clean),
+						displayMap: new Map<string, string>(),
+						displaySet: new Set<string>(),
+						unreadable: [] as string[],
+						cleanup: async () => {},
+					}
+				: await resolveArchiveSearchPaths(pathSpecs, this.session.cwd);
 			try {
 				const rangesByAbsPath = new Map<string, LineRange[]>();
 
@@ -746,8 +811,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					rawPaths: resolvedPaths,
 					cwd: this.session.cwd,
 					internalUrlAction: "search",
-					filesystem: urlFilesystem,
-					resolveExternalUrl: materializeExternalUrlForSearch,
+					filesystem: scopeFs,
+					resolveExternalUrl: gitRev ? undefined : materializeExternalUrlForSearch,
 					trackImmutableSources: true,
 					surfaceExactFilePaths: true,
 					fanOutFileTargets: true,
@@ -771,10 +836,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}
 					if (resolved === spec.clean && !archiveDisplayMap.has(resolved)) {
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
-						const absKey = router.canHandle(resolved)
-							? resolved
-							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
-						const stats = await urlFilesystem.stat(absKey).catch(() => null);
+						const absKey = gitRev
+							? path.resolve(this.session.cwd, expandPath(resolved))
+							: router.canHandle(resolved)
+								? resolved
+								: path.resolve(await resolveReadPath(resolved, this.session.cwd));
+						const stats = await scopeFs.stat(absKey).catch(() => null);
 						if (!stats) {
 							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);
 						}
@@ -801,7 +868,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						`Path not found: ${missingPaths.join(", ")}; list each target in the semicolon-delimited \`path\`${archiveHint}`,
 					);
 				}
-				const baseDisplayMode = resolveFileDisplayMode(this.session);
+				const baseDisplayMode = resolveFileDisplayMode(this.session, { immutable: Boolean(gitRev) });
 
 				const effectiveOutputMode = GrepOutputMode.Content;
 				const isMultiScope = isDirectory || Boolean(exactFilePaths) || Boolean(multiTargets);
@@ -871,6 +938,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 									signal,
 									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
 									filesystem,
+									gitTree,
 								},
 								undefined,
 							);
@@ -926,6 +994,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								signal,
 								timeoutMs: SEARCH_GREP_TIMEOUT_MS,
 								filesystem,
+								gitTree,
 							},
 							undefined,
 						);
@@ -951,7 +1020,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const notebookPaths = new Set(
 					result.matches.map(match => match.path).filter(matchPath => matchPath.toLowerCase().endsWith(".ipynb")),
 				);
-				if (notebookPaths.size > 0) {
+				if (!gitRev && notebookPaths.size > 0) {
 					const scratch = await mkdtemp(path.join(tmpdir(), "omp-grep-ipynb-"));
 					try {
 						const projectedMatches = new Map<string, GrepMatch[]>();
@@ -1157,7 +1226,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					await Promise.all(
 						explicitFileTargets.map(async target => {
 							try {
-								const st = await urlFilesystem.stat(target);
+								const st = await scopeFs.stat(target);
 								if (st.type === "file" && st.size > NATIVE_GREP_MAX_FILE_BYTES) {
 									oversized.push(formatPathRelativeToCwd(target, this.session.cwd));
 								}
@@ -1173,7 +1242,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// even a prefix of (rare mmap failures), but cannot name them.
 				const oversizedScanNote =
 					!oversizedNote && skippedOversizedCount > 0
-						? `Skipped ${skippedOversizedCount} unreadable large file(s); target them directly with \`read\``
+						? gitRev
+							? `Skipped ${skippedOversizedCount} unreadable large file(s) (exceeds 32MB blob limit)`
+							: `Skipped ${skippedOversizedCount} unreadable large file(s); target them directly with \`read\``
 						: undefined;
 				// Binary files are skipped unless named; native lists only those whose content matches.
 				const binaryMatchPaths = binaryMatches.map(filePath =>
@@ -1208,6 +1279,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						truncated: false,
 						binaryMatches: binaryMatchPaths.length > 0 ? binaryMatchPaths : undefined,
 						missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
+						...(gitRev ? { rev: gitRev.rev } : {}),
 					};
 					const skipPastEnd = canPaginate && normalizedSkip > 0 && totalFiles > 0 && skipFiles >= totalFiles;
 					const noMatchText = skipPastEnd
@@ -1239,6 +1311,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								signal,
 								timeoutMs: GITIGNORE_PROBE_TIMEOUT_MS,
 								filesystem,
+								gitTree,
 							},
 							undefined,
 						).catch(error => {
@@ -1482,6 +1555,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					displayContent: displayText,
 					displayTargets,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
+					...(gitRev ? { rev: gitRev.rev } : {}),
 				};
 				if (truncation.truncated) details.truncation = truncation;
 				if (linesTruncated) details.linesTruncated = true;
