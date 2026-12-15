@@ -93,9 +93,14 @@ def _stop_loop(loop: asyncio.AbstractEventLoop, t: threading.Thread) -> None:
 
 
 def _bindings(
-    db: Database, tmp_path: Path, transport: httpx.MockTransport, *, slot_uid: int | None = None
+    db: Database,
+    tmp_path: Path,
+    transport: httpx.MockTransport,
+    *,
+    slot_uid: int | None = None,
+    platform: str = "github",
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
-    github = GitHubClient("token", transport=transport)
+    github = GitHubClient("token", transport=transport, platform=platform)
     loop, thread = _make_loop_in_background()
     bindings = ToolBindings(
         db=db,
@@ -957,14 +962,17 @@ def test_gh_search_issues_rejects_repo_qualifier_and_empty_query(db: Database, t
         _stop_loop(loop, t)
 
 
-def test_gh_search_issues_serves_from_local_index_once_synced(db: Database, tmp_path: Path) -> None:
+@pytest.mark.parametrize("platform, matches_partial", [("github", True), ("forgejo", False)])
+def test_gh_search_issues_serves_from_local_index_once_synced(
+    db: Database, tmp_path: Path, platform: str, matches_partial: bool
+) -> None:
     """With a sync watermark present the tool answers from SQLite: qualifiers
     become filters, merged PRs render as `merged`, and NO GitHub call happens."""
 
     def handler(_request: httpx.Request) -> httpx.Response:
-        raise AssertionError("local-index search must not call GitHub")
+        raise AssertionError("local-index search must not call the forge API")
 
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), platform=platform)
     db.set_issue_index_watermark("octo/widget", "2026-07-01T00:00:00Z")
     db.upsert_issue_index(
         IssueIndexEntry(
@@ -1006,11 +1014,14 @@ def test_gh_search_issues_serves_from_local_index_once_synced(db: Database, tmp_
         tool = next(x for x in build(bindings) if x.name == "gh_search_issues")
         result = tool.execute({"query": "resize crash"}, _ctx())
         pr_only = tool.execute({"query": "resize crash is:merged"}, _ctx())
+        partial = tool.execute({"query": "resize terminals"}, _ctx())
     finally:
         _stop_loop(loop, t)
     assert "#30 (issue, closed (not_planned))" in result
     assert "#31 (PR, merged)" in result
     assert "#31" in pr_only and "#30" not in pr_only
+    assert "#31 (PR, merged)" in partial
+    assert ("#30 (issue, closed (not_planned))" in partial) == matches_partial
 
 
 def _git_repo_with_commits(bindings) -> None:

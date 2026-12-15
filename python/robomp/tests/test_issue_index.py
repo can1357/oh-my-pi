@@ -257,7 +257,7 @@ async def test_sync_forgejo_resumes_created_order_across_capped_ticks(
     calls.clear()
     assert await sync.sync_repo("octo/widget") == 1
     assert calls == [{"state": "all", "page": "1", "limit": "50", "since": "2026-06-30T23:58:00Z"}]
-    updated = db.search_issue_index("octo/widget", keywords=("issue", "205"))
+    updated = db.search_issue_index("octo/widget", keywords=("issue", "205"), match_all=True)
     assert updated[0].updated_at == "2026-07-01T00:01:00Z"
 
 
