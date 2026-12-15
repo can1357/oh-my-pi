@@ -16,8 +16,10 @@ export interface MentionablePrelude {
 	/** Palette row title and mention chip label. */
 	readonly label: string;
 	readonly description: string;
-	/** Native icon name, also its theme glyph (`symbols.icon`). */
+	/** Native icon name. */
 	readonly icon: string;
+	/** Theme symbol key of its glyph, drawn on its terminal palette row and its mention chip. */
+	readonly symbol: string;
 	/** The setting that switches it on; a mention writes a session override, never config. */
 	readonly setting: Setting<boolean>;
 }
@@ -28,6 +30,7 @@ export const COMPUTER_PRELUDE: MentionablePrelude = {
 	label: "Computer use",
 	description: "Screenshots, input and accessibility on this machine",
 	icon: "computer",
+	symbol: "cmd.computer",
 	setting: cfgComputerEnabled,
 };
 
@@ -37,6 +40,7 @@ const BROWSER_PRELUDE: MentionablePrelude = {
 	label: "Browser use",
 	description: "Scripted browser automation",
 	icon: "globe",
+	symbol: "cmd.globe",
 	setting: cfgBrowserEnabled,
 };
 

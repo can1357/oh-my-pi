@@ -232,7 +232,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 			{ id: "models", label: "Models", icon: "cpu", count: 20 },
 			{ id: "chat", label: "Chat", icon: "message", count: 1 },
 			{ id: "git", label: "Git", icon: "git-branch" },
-			{ id: "integrations", label: "Integrations", icon: "mcp" },
+			{ id: "integrations", label: "Integrations", icon: "link" },
 			{ id: "ssh", label: "SSH", icon: "host" },
 			{ id: "secrets", label: "Secrets", icon: "lock" },
 		]);
