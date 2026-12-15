@@ -760,6 +760,15 @@ export class ReadGroup {
 		return this.#usage().get(id);
 	}
 
+	/** A request shared by several reads has one usage anchor, regardless of the group's layout. */
+	readonly requestDuration = (): number | undefined => {
+		let total: number | undefined;
+		for (const row of this.#usage().values()) {
+			if (row.durationMs !== undefined) total = (total ?? 0) + row.durationMs;
+		}
+		return total;
+	};
+
 	/** Whether a read shows its content. */
 	previews(entry: ReadEntry): boolean {
 		return this.showContentPreview && entry.contentText !== undefined;

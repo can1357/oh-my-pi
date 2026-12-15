@@ -59,6 +59,8 @@ interface BlockRepair {
 export interface TranscriptBlock extends ViewEntry {
 	/** A standalone request row, also the end of a native tool step. */
 	readonly usage?: StepUsage;
+	/** Request time in ms for usage attached to the block itself. */
+	readonly requestDuration?: Accessor<number | undefined>;
 	/** Candidate identities for an authoritative focus replay. Presenters validate content separately. */
 	[replayIdentity]?: () => string | readonly string[] | undefined;
 	/** A real user prompt for transcript navigation, not a synthetic message. */
@@ -90,6 +92,8 @@ export function showsAnything(node: UiNode): boolean {
 export interface BlockOptions {
 	/** The request facts and metrics of a standalone usage row. */
 	readonly usage?: StepUsage;
+	/** Request time in ms when the usage is part of a read group. */
+	readonly requestDuration?: Accessor<number | undefined>;
 	readonly prompt?: boolean;
 	/** Pack against compact neighbours (may change over time). */
 	readonly compact?: Accessor<boolean>;
@@ -550,6 +554,12 @@ export class Transcript {
 		return this.#nativeRuns.nodes(shown);
 	};
 
+	/** A fleet thread can open a card that is absent from the folded native tree. */
+	revealStep(block: TranscriptBlock): void {
+		const step = this.#steps?.reveal(block);
+		if (step?.settled) this.#host?.redescribe(step.node);
+	}
+
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
 
@@ -603,6 +613,7 @@ export class Transcript {
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
 			...(options?.usage ? { usage: options.usage } : {}),
+			...(options?.requestDuration ? { requestDuration: options.requestDuration } : {}),
 			native: () => {
 				const nodes = native();
 				if (nodes !== fallen) {

@@ -234,6 +234,55 @@ describe("extension transcript presenters", () => {
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
 
+	it("reveals a folded native step when a fleet thread opens its card again", async () => {
+		mode.shell.transcript.groupSteps.set(true);
+		const card = mode.presentToolCall({
+			name: "bash",
+			args: { command: "echo output" },
+			tool: undefined,
+			id: "job",
+			cwd: "/tmp",
+		});
+		card.updateResult({ content: [{ type: "text", text: "output" }] }, false, "job");
+		card.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		await using ui = await nativeShell(mode.shell);
+		const step = () => ui.surface().main.find(node => node.p.role === "omp.step")!;
+		expect(step().p.collapsed).toBe(true);
+		card.call!.toggle(false);
+		expect(step().p.collapsed).toBe(false);
+		expect(ui.surface().reveals.at(-1)).toEqual([ui.node("tool").id, "nearest"]);
+		ui.send({ ev: "toggle", sf: ui.sf, id: step().id, collapsed: true });
+		expect(step().p.collapsed).toBe(true);
+		card.call!.setThread({ reveal: 1, buttons: [] });
+		const tool = ui.children(step()).find(node => node.k === "tool")!;
+		expect(ui.surface().reveals.at(-1)).toEqual([tool.id, "nearest"]);
+		const count = ui.surface().reveals.length;
+		card.call!.setThread({ reveal: 2, buttons: [] });
+		expect(ui.surface().reveals.slice(count)).toEqual([[tool.id, "nearest"]]);
+	});
+
+	it("times attached requests once each in a folded native read group", async () => {
+		mode.shell.transcript.groupSteps.set(true);
+		const reads = mode.presentReadGroup();
+		for (const id of ["a", "b", "c"]) {
+			reads.updateArgs({ path: `${id}.ts` }, id);
+			reads.updateResult({ content: [{ type: "text", text: "ok" }] }, false, id);
+		}
+		const group = reads.group!;
+		group.attachUsage(["a", "b"], { usage: USAGE, durationMs: 2000, items: new Set(["request.duration"]) });
+		group.attachUsage(["c"], { usage: USAGE, durationMs: 3000, items: new Set(["request.duration"]) });
+		reads.seal();
+		mode.presentAssistant(assistant([{ type: "text", text: "Done." }], "stop", 10));
+		await using ui = await nativeShell(mode.shell);
+		const step = ui.surface().main.find(node => node.p.role === "omp.step")!;
+		expect(step.p.collapsed).toBe(true);
+		const meta = ui.children(ui.children(step)[0]!).find(node => node.p.role === "omp.step.meta")!;
+		expect(ui.children(meta).find(node => node.p.role === "omp.step.duration")?.p).toMatchObject({
+			spans: [{ t: "5.0s" }],
+		});
+	});
+
 	it("restores the pending steer ahead of a draft when the native queue pill’s Edit is clicked", async () => {
 		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer" }];
 		mode.updatePendingMessagesDisplay();

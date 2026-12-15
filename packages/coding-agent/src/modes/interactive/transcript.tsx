@@ -826,6 +826,7 @@ export class TranscriptPresenter {
 			resolveToolCommand: toolCommandResolver(spec.tool),
 			shellVisualization: display.shellVisualization.peek(),
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
+			revealStep: (): void => this.#host.shell.transcript.revealStep(block),
 			mcpMarkdown: display.mcpMarkdown.peek(),
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
@@ -1079,7 +1080,11 @@ export class TranscriptPresenter {
 			};
 			return [ReadGroupBlock({ group }), notices];
 		};
-		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		const block = this.#mount(factory, {
+			before: options?.before,
+			compact: group.compact,
+			requestDuration: group.requestDuration,
+		});
 		const pending: PendingTool = {
 			block,
 			group,

@@ -1,6 +1,16 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** A native view over the transcript. The terminal and replay still own individual blocks. */
-import { computed, isSettled, type JSXNode, settle, Show, type Signal, signal } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	derivedNode,
+	isSettled,
+	type JSXNode,
+	settle,
+	Show,
+	type Signal,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -20,6 +30,7 @@ interface Step {
 	readonly blocks: readonly TranscriptBlock[];
 	readonly usage?: StepUsage;
 	readonly tail: boolean;
+	readonly reveal?: TranscriptBlock;
 }
 
 interface Section extends TranscriptBlock {
@@ -56,6 +67,7 @@ function heading(step: Step) {
 	const counts = new Map<string, number>();
 	let thoughts = 0;
 	let thinkingMs = 0;
+	let attachedMs: number | undefined;
 	let failed = 0;
 	let exit: number | undefined;
 	let live = false;
@@ -67,6 +79,8 @@ function heading(step: Step) {
 	let intent = "";
 	let fallback = "";
 	for (const block of step.blocks) {
+		const duration = block.requestDuration?.();
+		if (duration !== undefined) attachedMs = (attachedMs ?? 0) + duration;
 		const root = block.native()[0]!;
 		if (root.props().role === "omp.assistant") {
 			for (const child of root.children()) {
@@ -117,9 +131,26 @@ function heading(step: Step) {
 	if (added) diff.push({ s: "ins", t: `+${added}` });
 	if (removed) diff.push({ s: "del", t: `${added ? "\u00a0" : ""}−${removed}` });
 	const caption = step.usage?.caption();
-	// The request already includes thinking. Without a request row, keep the time we know.
-	const elapsed = (step.usage?.request.durationMs ?? thinkingMs) + Math.max(longest, latest - earliest);
+	// Both standalone and attached request times already include thinking.
+	const elapsed = (step.usage?.request.durationMs ?? attachedMs ?? thinkingMs) + Math.max(longest, latest - earliest);
 	return { summary: caption || intent || fallback, caption, activity, diff, elapsed, live, failed };
+}
+
+function members(step: Step): JSXNode {
+	return step.blocks.map(block => {
+		const nodes = block.native();
+		if (block !== step.reveal) return nodes;
+		// A newly mounted card needs a plain reveal. A numbered request only scrolls on change.
+		const card = nodes[0]!;
+		const initial = untrack(card.reveal);
+		return derivedNode(card, props => props, {
+			reveal: () => {
+				const next = card.reveal();
+				if (typeof next === "object" && (typeof initial !== "object" || next.n !== initial.n)) return next;
+				return "nearest";
+			},
+		});
+	});
 }
 
 function section(initial: Step, override: Signal<boolean | undefined>): Section {
@@ -134,7 +165,10 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 				collapsed={collapsed}
 				onToggle={(folded, event) => {
 					// A toggle bubbled from a member has a non-empty path below this root.
-					if (!event.key) override.set(folded);
+					if (event.key) return;
+					override.set(folded);
+					const current = step.peek();
+					if (folded && current.reveal) step.set({ ...current, reveal: undefined });
 				}}
 				tone={() => (head().failed ? "error" : undefined)}
 			>
@@ -165,7 +199,7 @@ function section(initial: Step, override: Signal<boolean | undefined>): Section 
 						}
 					</row>
 				</row>
-				{() => !collapsed() && step().blocks.map(block => block.native())}
+				{() => !collapsed() && members(step())}
 				<Show when={() => !collapsed() && step().usage}>{usage => usage.metrics()}</Show>
 			</section>
 		);
@@ -196,6 +230,20 @@ export class NativeSteps {
 	clear(): void {
 		for (const run of this.#shown.values()) run.dispose();
 		this.#shown.clear();
+	}
+
+	/** Look up the member only on an explicit reveal. Leave an already open tail on automatic folding. */
+	reveal(block: TranscriptBlock): Section | undefined {
+		for (const [lead, run] of this.#shown) {
+			if (!run.step.peek().blocks.includes(block)) continue;
+			const props = run.node.props();
+			const folded = "collapsed" in props && props.collapsed;
+			// A settled section is republished in full, even when the card was already visible.
+			if (folded || run.settled) run.step.set({ ...run.step.peek(), reveal: block });
+			if (folded) this.#folds.get(lead)!.set(false);
+			return run;
+		}
+		return undefined;
 	}
 
 	project(blocks: readonly TranscriptBlock[]): readonly TranscriptBlock[] {
