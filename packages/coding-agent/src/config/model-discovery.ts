@@ -210,6 +210,11 @@ export interface DiscoveryProviderConfig {
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	discovery: ProviderDiscovery;
+	/**
+	 * Ids of the `models.yml` rows this provider declares. `discovery.mergeProviderPrefix`
+	 * folds a discovered `<provider>/<id>` onto the seed that names the same model.
+	 */
+	seedModelIds?: readonly string[];
 	/** Explicit endpoint type; otherwise `discovery.type` may imply one. */
 	type?: string;
 	optional?: boolean;
@@ -1227,6 +1232,34 @@ function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effor
 	return effortMap;
 }
 
+/**
+ * Resolve a `/v1/models` row id against the seeds the provider declares.
+ *
+ * A gateway that front-ends one vendor lists `<provider>/<model>` while the seed row that
+ * names the same model is usually written as `<model>`. Left alone the row duplicates the
+ * seed and carries only what discovery could infer. Folding gives the row the seed's local
+ * id — so selection, overrides and cached metadata keep addressing one model — and keeps
+ * the prefixed name as `requestModelId`, which is what the gateway routes on.
+ *
+ * Opt-in per provider (`discovery.mergeProviderPrefix`): the prefixed id is often the only
+ * routable name, so a row is never rewritten unless its seed exists and the provider asked
+ * for the fold.
+ */
+function foldDiscoveredId(
+	providerConfig: DiscoveryProviderConfig,
+	upstreamId: string | undefined,
+): { id: string; requestModelId?: string } | undefined {
+	if (!upstreamId) return undefined;
+	const seeds = providerConfig.seedModelIds;
+	if (providerConfig.discovery.mergeProviderPrefix !== true || seeds === undefined) {
+		return { id: upstreamId };
+	}
+	const prefix = `${providerConfig.provider}/`;
+	if (!upstreamId.startsWith(prefix)) return { id: upstreamId };
+	const bare = upstreamId.slice(prefix.length);
+	return bare.length > 0 && seeds.includes(bare) ? { id: bare, requestModelId: upstreamId } : { id: upstreamId };
+}
+
 export async function discoverOpenAIModelsList(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -1308,10 +1341,11 @@ export async function discoverOpenAIModelsList(
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {
-		const id = item.id;
-		if (!id) continue;
+		const folded = foldDiscoveredId(providerConfig, item.id);
+		if (!folded) continue;
+		const { id, requestModelId } = folded;
 		if (providerConfig.discovery.type === "litellm" && !isSelectableLiteLLMModelMode(item.mode)) continue;
-		const nativeMetadataForModel = nativeMetadata?.get(id);
+		const nativeMetadataForModel = nativeMetadata?.get(item.id);
 		// Thin OpenAI-compatible proxies frequently omit `context_length`/
 		// `max_model_len` on `/v1/models`, leaving discovered models pinned at
 		// the 128K default even when the underlying model is e.g. a proxied
@@ -1366,6 +1400,7 @@ export async function discoverOpenAIModelsList(
 		if (task) {
 			specs.push({
 				id,
+				...(requestModelId ? { requestModelId } : {}),
 				name: advertisedName || reference?.name || id,
 				api: task.api,
 				kind: task.kind,
@@ -1401,6 +1436,7 @@ export async function discoverOpenAIModelsList(
 		const serviceTiers = parseServiceTierIds(metadata?.service_tiers ?? item.service_tiers);
 		const spec = {
 			id,
+			...(requestModelId ? { requestModelId } : {}),
 			name: advertisedName || reference?.name || id,
 			api,
 			kind: runnerApiKind(api),
