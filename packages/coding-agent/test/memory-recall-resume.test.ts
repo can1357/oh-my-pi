@@ -98,7 +98,7 @@ function startProcess(
 		emitNotice: vi.fn(),
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 	};
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,

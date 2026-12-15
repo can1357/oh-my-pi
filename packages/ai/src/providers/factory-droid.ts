@@ -362,6 +362,7 @@ type ForwardedOptions = Pick<
 	| "onResponse"
 	| "onSseEvent"
 	| "onProviderRetry"
+	| "onProviderLatch"
 	| "providerRetryWait"
 	| "acceptEmptyResponse"
 	| "maxRetryDelayMs"
@@ -765,6 +766,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
 					onProviderRetry: options?.onProviderRetry,
+					onProviderLatch: options?.onProviderLatch,
 					providerRetryWait: options?.providerRetryWait,
 					acceptEmptyResponse: options?.acceptEmptyResponse,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
