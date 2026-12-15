@@ -217,13 +217,16 @@ class LeaseBridge {
 		let heartbeat = 0;
 		let heartbeatSeenAt = 0;
 		for (;;) {
+			// Snapshot before checking the queue: a reply posted between the
+			// queue check and a later load would move the counter past `seen`,
+			// so Atomics.wait would sleep a full 500ms on an already-queued reply.
+			const seen = Atomics.load(this.#state, 0);
 			const reply = this.#takeReply(id);
 			if (reply) {
 				if ("error" in reply) throw new Error(reply.error);
 				return reply.result;
 			}
 			if (this.lost) throw new Error("Session lease daemon connection was lost");
-			const seen = Atomics.load(this.#state, 0);
 			const now = Date.now();
 			const live = Atomics.load(this.#state, 2);
 			if (live > 0 && live !== heartbeat) {
@@ -435,7 +438,19 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 			assertProfile(profile);
 		}
 	}
-	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	try {
+		held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	} catch (error) {
+		// A posted updateOwner that timed out (or failed in flight) may still be
+		// applied daemon-side after its late reply is discarded, while the caller
+		// aborts the location change. Fence the lease via the existing
+		// failEnrollment mechanism so assertHeld() fails instead of writing
+		// against owner info this realm no longer matches. The not-posted timeout
+		// path in request() never reaches the daemon; fencing there too is the
+		// conservative choice and matches the caller's aborted change.
+		if (held.client) failEnrollment(held, error);
+		throw error;
+	}
 	held.session = session;
 }
 
