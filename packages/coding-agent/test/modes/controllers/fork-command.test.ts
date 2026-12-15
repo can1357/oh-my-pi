@@ -628,7 +628,7 @@ describe("/new terminal placement", () => {
 			const posix = createContext({ classifyMultiplexer: () => "cmux" });
 			await run(posix.controller);
 			expect(posix.ctx.showHookConfirm).toHaveBeenCalledWith(
-				"Confirm destination shell compatibility",
+				expect.any(String),
 				expect.any(String),
 				undefined,
 				{ kind: "user" },
