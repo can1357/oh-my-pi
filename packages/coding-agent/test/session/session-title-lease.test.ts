@@ -132,6 +132,28 @@ describe("queued session titles across lease loss", () => {
 		}
 	});
 
+	it("acknowledges a full title rewrite sealed after publication", async () => {
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dirs.cwd, undefined, storage);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing session file");
+		await fs.writeFile(file, JSON.stringify(manager.getHeader()) + "\n");
+		await manager.setSessionFile(file);
+		const write = storage.writeLinesAtomic.bind(storage);
+		storage.writeLinesAtomic = async (...args) => {
+			await write(...args);
+			manager.seal();
+		};
+		try {
+			expect(await manager.setSessionName("landed", "user")).toBe(true);
+			await manager.close();
+			expect(parseSessionContent(await Bun.file(file).text()).titleSlot?.title).toBe("landed");
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	});
+
 	it("accepts a sealed title already published in a continuation before acknowledgement", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		const storage = new PausedTitleStorage("after append");

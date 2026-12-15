@@ -2828,6 +2828,10 @@ export class SessionManager {
 		const actual = await this.#storage.readText(sessionFile).catch(() => undefined);
 		if (actual !== undefined && sessionFile === this.#sessionFile && textMatchesLines(actual, body.lines)) {
 			this.#expectedDiskSize = body.bytes;
+			if (this.#released) {
+				const { entryCount, lastEntry } = body.stamp;
+				this.#landedRewrite = { sessionFile, entryCount, lastEntry };
+			}
 		}
 	}
 
