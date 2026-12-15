@@ -1,5 +1,6 @@
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { calculateOpenAIUsageAccounting } from "../providers/openai-shared";
 import { jsonBodyError, postSpeechRequest, SpeechApiError } from "./transport";
 import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
 
@@ -37,19 +38,19 @@ function tokenCount(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-/** Usage from the chat completion, with cached prompt tokens split out of `input`. */
+/** Usage from the chat completion, normalized onto the shared OpenAI accounting. */
 function chatAudioUsage(payload: ChatAudioPayload): Usage {
 	const prompt = tokenCount(payload.usage?.prompt_tokens) ?? 0;
-	const completion = tokenCount(payload.usage?.completion_tokens) ?? 0;
-	const cacheRead = Math.min(tokenCount(payload.usage?.prompt_tokens_details?.cached_tokens) ?? 0, prompt);
-	return {
-		input: prompt - cacheRead,
-		output: completion,
-		cacheRead,
-		cacheWrite: 0,
-		totalTokens: prompt + completion,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
+	const accounting = calculateOpenAIUsageAccounting({
+		promptTokens: prompt,
+		outputTokens: tokenCount(payload.usage?.completion_tokens) ?? 0,
+		cachedTokens: Math.min(tokenCount(payload.usage?.prompt_tokens_details?.cached_tokens) ?? 0, prompt),
+		reasoningTokens: 0,
+		cacheWriteOpenRouter: undefined,
+		cacheWriteDeepSeek: undefined,
+		hasDeepSeekCacheHitAndMiss: false,
+	});
+	return { ...accounting, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
 function parsePayload(text: string): ChatAudioPayload | null {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
-import { SpeechApiError, synthesizeSpeech, type SpeechRequest } from "@oh-my-pi/pi-ai/speech";
+import { SpeechApiError, synthesizeSpeech, type SpeechRequest, type SpeechResult } from "@oh-my-pi/pi-ai/speech";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const MODEL = buildModel({
@@ -50,7 +50,7 @@ async function synthesize(
 	request: SpeechRequest,
 	reply: string = chatReply(),
 	status = 200,
-): Promise<{ result: Awaited<ReturnType<typeof synthesizeSpeech>>; captured: Captured }> {
+): Promise<{ result: SpeechResult; captured: Captured }> {
 	let captured: Captured | undefined;
 	const result = await synthesizeSpeech(MODEL, request, {
 		apiKey: "secret",
@@ -121,12 +121,13 @@ describe("openai-chat-audio transport", () => {
 		expect(error.message).toContain("Unsupported audio format: opus");
 	});
 
-	it.each([
+	const rejectedRequests: { name: string; request: SpeechRequest }[] = [
 		{ name: "an unsupported output format", request: { text: "Hello", format: "opus" } },
 		{ name: "a sampleRate the wire cannot carry", request: { text: "Hello", format: "wav", sampleRate: 24_000 } },
 		{ name: "a bitRate the wire cannot carry", request: { text: "Hello", format: "wav", bitRate: 128_000 } },
 		{ name: "a speed the wire cannot carry", request: { text: "Hello", format: "wav", speed: 1.2 } },
-	] as { name: string; request: SpeechRequest }[])("rejects $name before dispatch", async ({ request }) => {
+	];
+	it.each(rejectedRequests)("rejects $name before dispatch", async ({ request }) => {
 		let called = false;
 		const error = await synthesizeSpeech(MODEL, request, {
 			apiKey: "secret",
