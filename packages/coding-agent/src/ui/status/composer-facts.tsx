@@ -24,11 +24,7 @@ import type {
 	TspText,
 	TspTone,
 } from "@oh-my-pi/pi-wire";
-import {
-	type ComposerBarItem,
-	DEFAULT_COMPOSER_BAR,
-	type StatusLineSegmentId,
-} from "../../config/status-line-schema";
+import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
@@ -188,8 +184,6 @@ export function composerFacts(props: {
 	readonly facts: Accessor<StatusFacts>;
 	/** `composer.bar`: what the bar shows, in order; {@link DEFAULT_COMPOSER_BAR} without it. */
 	readonly items?: Accessor<readonly ComposerBarItem[] | undefined>;
-	/** The compaction queued for the next send, marked on the context meter with the share it cuts hatched. */
-	readonly pendingCompaction?: Accessor<ComposerPendingCompaction | undefined>;
 }): {
 	readonly context: JSXNode;
 	readonly extras: JSXNode;
@@ -276,7 +270,8 @@ export function composerFacts(props: {
 				title: `Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`,
 			});
 		}
-		const pending = props.pendingCompaction?.();
+		// The compaction queued for the next send: marked at its target, the share it cuts hatched.
+		const pending = state.pendingCompaction;
 		const targetAt =
 			pending?.targetTokens !== undefined && window > 0 ? Math.min(1, pending.targetTokens / window) : null;
 		if (pending) marks.push(pendingCompactionMark(pending, targetAt ?? used ?? 0));

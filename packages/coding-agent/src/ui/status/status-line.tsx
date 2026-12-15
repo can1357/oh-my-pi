@@ -13,7 +13,16 @@
  *
  * Terminal look: `src/ui/styles/status/status-line.ts`.
  */
-import { type Accessor, computed, For, Index, type JSXNode, Show, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	computed,
+	For,
+	Index,
+	type JSXNode,
+	nativeRendering,
+	Show,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -22,6 +31,7 @@ import { sanitizeHookStatusText, sanitizeStatusText } from "../../modes/view-mod
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "../../config/status-line-schema";
 import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job-widget";
+import type { ComposerDraftMode } from "../composer/composer";
 import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../styles/composer/shapes";
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import "../styles/status";
@@ -107,7 +117,14 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	}
 	const rightCount = badges.length + right.length;
 	const out: StatusSeg[] = [];
+	// The draft's mode goes right after the brand (first without one) and drops last.
+	const draft =
+		facts.draft && !nativeRendering()
+			? { ...draftSeg(facts.draft), priority: rightCount + left.length + 3 }
+			: undefined;
+	const draftAt = draft ? left.findIndex(seg => seg.id === "pi") + 1 : -1;
 	left.forEach(({ id, view }, index) => {
+		if (draft && index === draftAt) out.push(draft);
 		const elastic = id === "path";
 		out.push({
 			key: id,
@@ -117,6 +134,7 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 			...view,
 		});
 	});
+	if (draft && draftAt === left.length) out.push(draft);
 	badges.forEach((seg, index) => {
 		out.push({ ...seg, priority: rightCount - index });
 	});
@@ -131,6 +149,30 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 		});
 	});
 	return out;
+}
+
+/**
+ * The draft's mode in its color: `bash`, `python`, `btw`, `bash · not sent` (`!!`), a tangent's
+ * branch and id. Terminal-only: Tern buds the composer's mode chip instead.
+ */
+function draftSeg(draft: ComposerDraftMode): Omit<StatusSeg, "priority"> {
+	if (draft.kind === "tangent") {
+		return {
+			key: "draft",
+			side: "left",
+			icon: "branch",
+			spans: [{ t: draft.id, s: "accent" }],
+			look: {
+				pieces: [
+					{ icon: "branch", s: "accent" },
+					{ t: draft.id, s: "accent" },
+				],
+			},
+		};
+	}
+	const label = draft.excluded ? `${draft.kind} · not sent` : draft.kind;
+	const color = `${draft.kind}Mode`;
+	return { key: "draft", side: "left", spans: [{ t: label, s: color }], look: { pieces: [{ t: label, s: color }] } };
 }
 
 /** A segment's terminal-clocked readout as its native child. */
@@ -168,6 +210,11 @@ export type StatusTopLook = {
 	readonly context: StatusFacts["context"];
 	readonly autoCompact: boolean;
 	readonly compaction?: StatusFacts["compaction"];
+	/**
+	 * A compaction is queued for the next send: the gauge marks the tokens it cuts down to (at the
+	 * fill's end without a target) and dots the share it cuts.
+	 */
+	readonly shrink?: { readonly targetTokens?: number };
 	/** Dim it all (the view is proxied at a subagent). */
 	readonly faint: boolean;
 };
@@ -236,6 +283,7 @@ export function createStatusLine(props: StatusLineProps): {
 				context: facts.context,
 				autoCompact: facts.autoCompact,
 				...(facts.compaction ? { compaction: facts.compaction } : {}),
+				...(facts.pendingCompaction ? { shrink: facts.pendingCompaction } : {}),
 				faint: facts.focusedAgentId !== undefined,
 			};
 		};

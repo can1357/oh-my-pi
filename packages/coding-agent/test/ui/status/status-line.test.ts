@@ -4,7 +4,7 @@
  * composer placements, extension statuses and live modes.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createRoot, jsx, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, jsx, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -12,7 +12,7 @@ import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segments";
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
 import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
-import { createStatusLine, StatusLine } from "../../../src/ui/status/status-line";
+import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
@@ -114,6 +114,91 @@ test.each(["high", "persistent"])("compact pinned %s keeps its icon separated fr
 			const bar = preview(undefined);
 			const effort = symbols.symbol(`thinking.${level}`).split(" ")[0];
 			expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${effort} Opus`);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("a queued compaction marks its target on the context gauge, dotting the share it cuts, else the context segment", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const shrink = env.theme().symbols.symbol("context.shrink");
+	const base: StatusFacts = {
+		...corpusStatusFacts(),
+		autoCompact: false,
+		context: { tokens: 150_000, window: 200_000, percent: 75 },
+	};
+	createRoot(dispose => {
+		try {
+			const facts = signal(base);
+			const queue = (pendingCompaction?: StatusFacts["pendingCompaction"]) =>
+				facts.set({ ...base, pendingCompaction });
+			const settings = signal<StatusLineSettings>({
+				preset: "custom",
+				leftSegments: ["model"],
+				rightSegments: ["context_pct"],
+				contextLine: "embedded",
+			});
+			const { preview } = createStatusLine({
+				settings,
+				facts,
+				placement: () => ({ bar: "none", gap: false, autocomplete: false }),
+			});
+			const band = preview("top-band");
+			const gauge = () => Bun.stripANSI(paintNode(env, band, 60).rows[0] ?? "");
+
+			// 150k of 200k used, the target 50k: the mark a quarter in, the used half past it dotted.
+			queue({ method: "spotlight", reason: "idle-timeout", targetTokens: 50_000 });
+			expect(gauge()).toMatch(new RegExp(`─{9}${shrink}┄{18}75%─+200K`));
+			// No target (a summary): the mark ends the fill.
+			queue({ method: "remote" });
+			expect(gauge()).toMatch(new RegExp(`─{27}${shrink}75%─+200K`));
+			// Already under its target: marked there, nothing dotted.
+			queue({ method: "shake", targetTokens: 200_000 });
+			expect(gauge()).toMatch(new RegExp(`─{28}75%─+${shrink}200K`));
+			queue(undefined);
+			expect(gauge()).not.toContain(shrink);
+
+			// Without the gauge carrying the context, its segment takes the mark.
+			settings.set({ ...settings(), contextLine: "percentage" });
+			queue({ method: "spotlight", targetTokens: 50_000 });
+			expect(gauge()).toMatch(new RegExp(`75\\.0%/200K ${shrink}`));
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("the draft's mode is a segment right after the brand (first without one), natively none", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const facts: StatusFacts = { ...corpusStatusFacts(), draft: { kind: "btw" } };
+	const keys = (leftSegments: StatusLineSegmentId[]) =>
+		statusSegs({ preset: "custom", leftSegments, rightSegments: [] }, facts).map(seg => seg.key);
+	expect(keys(["pi", "model", "path"])).toEqual(["pi", "draft", "model", "path"]);
+	expect(keys(["model", "pi"])).toEqual(["model", "pi", "draft"]);
+	expect(keys(["model"])).toEqual(["draft", "model"]);
+	setNativeRenderingForTest(true);
+	try {
+		expect(keys(["pi", "model"])).toEqual(["pi", "model"]);
+	} finally {
+		setNativeRenderingForTest(false);
+	}
+
+	createRoot(dispose => {
+		try {
+			const shown = signal(facts);
+			const { preview } = createStatusLine({
+				settings: () => ({ preset: "custom", leftSegments: ["model"], rightSegments: [] }),
+				facts: shown,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const row = () => Bun.stripANSI(paintNode(env, bar, 60).rows[0] ?? "");
+			expect(row()).toMatch(/^ ?btw\W+Opus/);
+			shown.set({ ...facts, draft: { kind: "bash", excluded: true } });
+			expect(row()).toMatch(/^ ?bash · not sent\W+Opus/);
+			shown.set({ ...facts, draft: { kind: "tangent", id: "a1b2" } });
+			expect(row()).toMatch(/^ ?⑂ a1b2\W+Opus/);
 		} finally {
 			dispose();
 		}

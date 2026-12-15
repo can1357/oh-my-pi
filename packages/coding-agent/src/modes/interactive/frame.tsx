@@ -364,7 +364,18 @@ export class AppFrame {
 			return;
 		}
 		const shown = (this.#barLine = signal(statusLine));
-		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
+		const view: StatusLineView = {
+			settings: () => shown().settings(),
+			// The context line marks the compaction the composer queued for the next send; the terminal
+			// bar names the draft's mode.
+			facts: computed(() => {
+				const facts = shown().facts();
+				const pendingCompaction = this.composer.pendingCompaction();
+				const draft = this.composer.draftMode();
+				if (!pendingCompaction && !draft) return facts;
+				return { ...facts, ...(pendingCompaction ? { pendingCompaction } : {}), ...(draft ? { draft } : {}) };
+			}),
+		};
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
 		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
@@ -374,7 +385,6 @@ export class AppFrame {
 			settings: view.settings,
 			facts: view.facts,
 			items: () => this.#barLive()?.bar?.(),
-			pendingCompaction: () => this.composer.pendingCompaction(),
 		});
 		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.

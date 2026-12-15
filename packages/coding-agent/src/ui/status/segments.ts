@@ -527,6 +527,12 @@ function contextSeg(input: SegInput): SegView {
 		const auto: TspSpan = { t: ` ${glyph(input, "icon.auto")}`, s: lit ? nativeAccent(input, "accent") : color };
 		spans.push(speculation === "running" ? { ...auto, fx: "pulse" } : auto);
 	}
+	if (facts.pendingCompaction) {
+		// A compaction is queued for the next send (the gauge marks its target instead when it carries the context).
+		const shrink = ` ${glyph(input, "context.shrink")}`;
+		spans.push(span(shrink, "accent"));
+		pieces.push({ t: shrink, s: "accent" });
+	}
 	return view(input, spans, pieces, "context", contextTone(level));
 }
 

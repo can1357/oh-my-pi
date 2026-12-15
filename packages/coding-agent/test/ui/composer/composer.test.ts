@@ -617,36 +617,11 @@ describe("btw mode chip", () => {
 	});
 });
 
-describe("pending compaction atom", () => {
+describe("pending compaction", () => {
 	const BACKSPACE = "\x7f";
 	const HOME = "\x01";
 
-	test.each([
-		{ method: "spotlight", reason: "model-switch", label: "🔦 Spotlight <80k" },
-		{ method: "shake", reason: "idle-timeout", label: "🫨 Shake ❄️ <80k" },
-		{ method: "remote", reason: undefined, label: "☁️ Server compaction <80k" },
-	] as const)(
-		"leads the terminal draft with queued $method without changing its text, natively nothing",
-		({ method, reason, label }) => {
-			const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-			const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
-			composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
-			expect(composer.text()).toBe("hello");
-			expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
-
-			// Tern marks it on the context meter instead: the draft's line holds the field alone, unprompted.
-			setNativeRenderingForTest(true);
-			try {
-				const line = composer.node.children().find(node => node.key() === "line");
-				expect(line?.children().map(node => node.key())).toEqual(["input"]);
-				expect(composer.field.props()).not.toHaveProperty("prompt");
-			} finally {
-				setNativeRenderingForTest(false);
-			}
-		},
-	);
-
-	test("Backspace at offset 0 dismisses the pending compaction atom, while Backspace inside text edits normally", () => {
+	test("Backspace at offset 0 cancels the queued compaction, while Backspace inside text edits normally", () => {
 		const cancelled: string[] = [];
 		const { composer, type } = make({ text: "hi" });
 		composer.addActionHandler(act => {
@@ -657,16 +632,15 @@ describe("pending compaction atom", () => {
 		});
 		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
 
-		// Caret at end: Backspace deletes draft text, keeping the compaction atom.
+		// Caret at end: Backspace deletes draft text, keeping the compaction.
 		type(BACKSPACE);
 		expect(composer.text()).toBe("h");
 		expect(cancelled).toEqual([]);
 
-		// Move to start: Backspace deletes the atom (fires compaction.cancel) without deleting `h`.
+		// Move to start: Backspace cancels the compaction without deleting `h`.
 		type(HOME, BACKSPACE);
 		expect(cancelled).toEqual(["compaction.cancel"]);
 		expect(composer.text()).toBe("h");
-		expect(rows(composer).some(line => line.includes("<64k"))).toBe(false);
 
 		// On an empty draft, a single Backspace dismisses it too.
 		composer.setText("");

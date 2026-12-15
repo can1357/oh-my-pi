@@ -85,7 +85,6 @@ import {
 	type ParseTypedRichTextOptions,
 } from "../../atoms";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../styles/composer";
 import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
@@ -140,7 +139,6 @@ import { type Addressee, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
-import { compactionLabel } from "../../session/compaction/labels";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
@@ -154,10 +152,7 @@ export const FOCUS_ACTION = "focus:";
 /** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
-/**
- * Cold-resume or model-switch compaction queued for the next send: terminals lead the draft with
- * it, Tern marks its target on the context meter.
- */
+/** Cold-resume or model-switch compaction queued for the next send: the context line marks its target. */
 export interface ComposerPendingCompaction {
 	readonly method: CompactionMethod;
 	readonly reason?: PendingIdleCompactionReason;
@@ -187,14 +182,21 @@ export interface ComposerState {
 	/** Sending the draft skips the ask waiting above the composer: natively Send reads Skip & send (`omp.composer.skip`). */
 	readonly skipsAsk?: boolean;
 	/**
-	 * Compaction queued for the next user turn: its method and optional target budget lead the
-	 * terminal's draft, and Tern marks it on the context meter ({@link Composer.pendingCompaction}).
+	 * Compaction queued for the next user turn: the context line marks it ({@link Composer.pendingCompaction}).
 	 * Backspace at offset 0, or a click on Tern's mark, cancels it.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
 }
 
-/** The pending compaction's target budget (`<64k`), as the terminal's leading atom and Tern's context mark name it. */
+/**
+ * The draft's mode, as the mode chip names it: a shell or `/btw` sigil's, a `/btw` follow-up's or a
+ * tangent's. The terminal's status line names it right after the brand ({@link Composer.draftMode}).
+ */
+export type ComposerDraftMode =
+	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
+	| { readonly kind: "tangent"; readonly id: string };
+
+/** The pending compaction's target budget (`<64k`), as Tern's context mark names it. */
 export function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
 	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
@@ -412,7 +414,7 @@ function isVisionAtomPart(
 }
 
 const KILL_RING_LIMIT = 60;
-const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+const SHELL_SIGIL = /^(\s*)(!!?|\$\$?|\?)[ \t]?/;
 /** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
 const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
@@ -2808,6 +2810,14 @@ export class Composer {
 		return this.#state().pendingCompaction;
 	}
 
+	/** The draft's mode, if any: the frame names it in the terminal's status line. */
+	draftMode(): ComposerDraftMode | undefined {
+		const { shell, btw, tangent } = this.#state();
+		if (shell) return shell;
+		if (btw) return { kind: "btw" };
+		return tangent !== undefined ? { kind: "tangent", id: tangent } : undefined;
+	}
+
 	/** Its keys are away at an ask above: the terminal dims the composer, Tern folds it. */
 	setFaint(faint: boolean): void {
 		this.#faint.set(faint);
@@ -2967,7 +2977,14 @@ export class Composer {
 			const kind = shell()?.kind;
 			const text = this.#text();
 			const { atoms, extra } = decorations();
-			const out: EditorTermRange[] = atoms.map(atom => {
+			const out: EditorTermRange[] = [];
+			// The mode's sigil in the mode's color, as the status line names it.
+			const sigil = kind ? SHELL_SIGIL.exec(text) : null;
+			if (sigil) {
+				const from = sigil[1]!.length;
+				out.push({ from, to: from + sigil[2]!.length, s: `${kind}Mode` });
+			}
+			for (const atom of atoms) {
 				const { from, to, data } = atom;
 				const chip = formatAtomChip(data, this.#symbols);
 				const href = isVisionAtom(data)
@@ -2975,8 +2992,8 @@ export class Composer {
 					: typeof chip.link === "string"
 						? chip.link
 						: chipHref(chip.link?.path, chip.link?.line);
-				return { from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) };
-			});
+				out.push({ from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) });
+			}
 			if (kind === "bash" || kind === "python") return out;
 			for (const d of extra) {
 				if (d.gradient && d.gradient.stops.length > 0) out.push(...gradientRanges(text, d, d.gradient));
@@ -3336,18 +3353,6 @@ export class Composer {
 			);
 		};
 
-		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern marks the context meter instead.
-		const terminalCompactionPrompt = (): TspText | undefined => {
-			if (nativeRendering()) return undefined;
-			const { shell, btw, tangent, skipsAsk, pendingCompaction: pending } = this.#state();
-			if (shell || btw || tangent !== undefined || skipsAsk || !pending) return undefined;
-			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
-			const symbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
-			const label = compactionLabel(pending.method, "pending", symbols, cold ? "cold-resume" : undefined);
-			const budget = pendingCompactionBudget(pending);
-			return [{ s: "accent strong", t: budget ? `${label} ${budget}` : label }, { t: " " }];
-		};
-
 		const field = (
 			<editor
 				key="input"
@@ -3364,7 +3369,6 @@ export class Composer {
 					return anchor;
 				}}
 				decor={nativeDecor}
-				prompt={terminalCompactionPrompt}
 				placeholder={() =>
 					this.#text() === "" && !this.#shownPrediction()
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)
