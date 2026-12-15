@@ -270,6 +270,10 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 	}
 }
 
+// A wedged endpoint must not freeze the main thread on every retry. Cap the attempts a
+// lost connection costs each lease before it fences the profile like any refused claim.
+const MAX_LOST_ENROLLMENTS = 3;
+
 const bridges = new Map<string, LeaseBridge>();
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
@@ -323,12 +327,14 @@ const offline = new Map<HeldLease, string>();
 // A refused enrollment must also stop that descriptor from writing unlocked.
 const failedProfiles = new Map<string, Set<HeldLease>>();
 let retry: Timer | undefined;
+let lostEnrollments = 0;
 
 function stopEmptyRetry(): void {
 	if (!offline.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
 	}
+	lostEnrollments = 0;
 }
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
@@ -339,6 +345,40 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
+<<<<<<< HEAD
+=======
+function enrollOffline(client: LeaseBridge): void {
+	for (const [lease, endpoint] of offline) {
+		if (endpoint !== client.endpoint) continue;
+		try {
+			const granted = client.request({
+				method: "claim",
+				params: { profile: lease.profile, key: lease.key, session: lease.session },
+			});
+			if (granted === null) return; // Endpoint present but still no running daemon.
+			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+			lease.client = client;
+		} catch (error) {
+			// A lost connection refused nothing, and the daemon dropped any claim it made. The
+			// retry timer enrolls the lease through a new connection.
+			if (client.lost) {
+				if (++lostEnrollments >= MAX_LOST_ENROLLMENTS) {
+					logger.error(
+						`Session lease enrollment lost its daemon connection ${lostEnrollments} times; fencing ${lease.profile}`,
+					);
+					failEnrollment(lease, error);
+					offline.delete(lease);
+				}
+				return;
+			}
+			failEnrollment(lease, error);
+		}
+		offline.delete(lease);
+	}
+	lostEnrollments = 0;
+}
+
+>>>>>>> 639999eb47 (fix(coding-agent): cap lost offline lease enrollments before fencing the profile)
 /**
  * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
  * daemon refused the claim), so it is resolved again for the caller's own request.
@@ -491,7 +531,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	return report;
 }
 
-export function isSessionLeaseHeld(id: string): boolean | null {
+export function isSessionLeaseHeld(id: string): boolean {
 	const { held, unknown } = probeSessionLeases([id]);
 	return unknown.length ? null : held.length !== 0;
 }
