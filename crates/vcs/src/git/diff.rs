@@ -77,12 +77,11 @@ impl GitRepo {
 		let rendered = render_changes(
 			&repo,
 			&changes,
-			options.context.unwrap_or(3),
+			Some(options.context.unwrap_or(3)),
 			options.binary,
 			options.max_bytes,
 			options.max_input_bytes,
 			options.skip_large_files,
-			true,
 		)?;
 		// Reuse the first patch's allocation; single-file requests need no
 		// joining copy. Reserve the remaining bytes once for multi-file patches.
@@ -142,17 +141,15 @@ impl GitRepo {
 		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
-		// `max_bytes` caps patch text, which numstat never returns; drop each
-		// patch as soon as it is counted so peak memory stays at one file.
+		// `max_bytes` caps patch text, which numstat never returns.
 		let rendered = render_changes(
 			&repo,
 			&changes,
-			0,
+			None,
 			false,
 			None,
 			options.max_input_bytes,
 			options.skip_large_files,
-			false,
 		)?;
 		Ok(changes
 			.into_iter()
@@ -317,7 +314,7 @@ impl GitRepo {
 			None
 		};
 		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[])?;
-		for rendered in render_changes(&repo, &changes, 3, false, None, None, false, true)? {
+		for rendered in render_changes(&repo, &changes, Some(3), false, None, None, false)? {
 			text.push_str(&rendered.text);
 		}
 
@@ -383,7 +380,7 @@ fn render_blob_change(repo: &gix::Repository, change: &FileChange, binary: bool)
 	let mut cache = repo
 		.diff_resource_cache_for_tree_diff()
 		.map_err(|err| Error::backend("git diff blobs", err))?;
-	render_change(repo, &mut cache, change, 3, binary, None).map(|rendered| rendered.text)
+	render_change(repo, &mut cache, change, Some(3), binary, None).map(|rendered| rendered.text)
 }
 
 fn collect_changes(repo: &gix::Repository, options: &DiffOptions) -> Result<Vec<FileChange>> {
@@ -894,13 +891,20 @@ fn parse_numstat_z(stdout: &str) -> Vec<NumstatEntry> {
 fn render_changes(
 	repo: &gix::Repository,
 	changes: &[FileChange],
-	context: u32,
+	context: Option<u32>,
 	binary_patch: bool,
 	max_bytes: Option<usize>,
 	max_input_bytes: Option<usize>,
 	skip_large_files: bool,
-	keep_text: bool,
 ) -> Result<Vec<Rendered>> {
+	let keep_text = context.is_some();
+	// A strict input limit charges each patch against the next file's budget.
+	// Even numstat needs the zero-context patch length in that case.
+	let context = if max_input_bytes.is_some() && !skip_large_files {
+		Some(context.unwrap_or(0))
+	} else {
+		context
+	};
 	let roots = if changes.iter().any(|change| change.worktree_new) {
 		gix::diff::blob::pipeline::WorktreeRoots {
 			old_root: None,
@@ -997,7 +1001,7 @@ fn render_change(
 	repo: &gix::Repository,
 	cache: &mut gix::diff::blob::Platform,
 	change: &FileChange,
-	context: u32,
+	context: Option<u32>,
 	binary_patch: bool,
 	budget: Option<RenderBudget>,
 ) -> Result<Rendered> {
@@ -1042,7 +1046,6 @@ fn render_change(
 		.map_err(|err| Error::backend("git diff", err))?;
 
 	let mut text = String::new();
-	push_diff_header(&mut text, &change.old_path, &change.new_path);
 	// Callers receive the patch as a `String`, which cannot hold a text hunk of
 	// bytes that are not UTF-8. An appliable (`binary_patch`) render carries
 	// such content as a binary block instead; `git apply` takes either form.
@@ -1056,12 +1059,15 @@ fn render_change(
 		},
 		Operation::ExternalCommand { .. } => false,
 	};
-	let similarity = if change.similarity == Some(u8::MAX) {
-		compute_similarity(&prepared)
-	} else {
-		change.similarity
-	};
-	append_metadata(&mut text, change, similarity, binary_patch && is_binary);
+	if context.is_some() {
+		push_diff_header(&mut text, &change.old_path, &change.new_path);
+		let similarity = if change.similarity == Some(u8::MAX) {
+			compute_similarity(&prepared)
+		} else {
+			change.similarity
+		};
+		append_metadata(&mut text, change, similarity, binary_patch && is_binary);
+	}
 
 	if is_binary {
 		if binary_patch {
@@ -1070,7 +1076,7 @@ fn render_change(
 			let new = object_bytes(repo, change.new_id)?;
 			append_binary_body(&mut text, &old, &new, budget)?;
 			append_binary_body(&mut text, &new, &old, budget)?;
-		} else {
+		} else if context.is_some() {
 			text.push_str("Binary files ");
 			push_old_path(&mut text, change);
 			text.push_str(" and ");
@@ -1082,6 +1088,18 @@ fn render_change(
 	match prepared.operation {
 		Operation::SourceOrDestinationIsBinary => unreachable!("binary content is rendered above"),
 		Operation::InternalDiff { algorithm } => {
+			let old_data = prepared.old.data.as_slice().unwrap_or_default();
+			let new_data = prepared.new.data.as_slice().unwrap_or_default();
+			// Against an empty side every line changed. Count the same tokens
+			// as the diff without interning them or building a hunk.
+			if context.is_none() && (old_data.is_empty() || new_data.is_empty()) {
+				return Ok(Rendered {
+					text,
+					added: Some(prepared.new.intern_source().count() as u32),
+					removed: Some(prepared.old.intern_source().count() as u32),
+					skipped: false,
+				});
+			}
 			// Tokenize with line terminators kept: git's xdiff treats the
 			// terminator as part of the line, so CRLF content diffs with
 			// literal `\r` bytes and a final line without a newline is a
@@ -1094,14 +1112,15 @@ fn render_change(
 			let diff = gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
 			let added = diff.count_additions();
 			let removed = diff.count_removals();
-			if added != 0 || removed != 0 {
+			if let Some(context) = context
+				&& (added != 0 || removed != 0)
+			{
 				text.push_str("--- ");
 				push_old_path(&mut text, change);
 				text.push('\n');
 				text.push_str("+++ ");
 				push_new_path(&mut text, change);
 				text.push('\n');
-				let old_data = prepared.old.data.as_slice().unwrap_or_default();
 				let sink = GitHunks::new(&mut text, old_data, budget);
 				gix::diff::blob::UnifiedDiff::new(
 					&diff,
@@ -2191,6 +2210,24 @@ mod tests {
 	}
 
 	#[test]
+	fn cached_numstat_matches_git_for_empty_binary_and_unterminated_files() {
+		let dir = fixture();
+		let root = dir.path();
+		git(root, &["config", "core.autocrlf", "false"]);
+		fs::write(root.join("empty"), b"").expect("empty file");
+		fs::write(root.join("added"), b"one\r\n\nlast\xff").expect("unterminated text");
+		fs::write(root.join("binary"), b"one\0two\n").expect("binary file");
+		fs::remove_file(root.join("delete.txt")).expect("delete");
+		fs::write(root.join("file.txt"), b"one\ntwo").expect("edit");
+		git(root, &["add", "-A"]);
+
+		let repo = GitRepo::require(root).expect("repository");
+		let options = DiffOptions { cached: true, ..DiffOptions::default() };
+		let expected = git(root, &["diff", "--no-ext-diff", "--cached", "--numstat", "-z"]);
+		assert_eq!(repo.numstat(&options).expect("numstat"), parse_numstat_z(&expected));
+	}
+
+	#[test]
 	fn cached_rename_add_and_path_filters_match_git() {
 		let dir = fixture();
 		git(dir.path(), &["mv", "file.txt", "renamed.txt"]);
@@ -2530,18 +2567,18 @@ mod tests {
 		// b_inputs.
 		let budget = a_patch.len().max(b_inputs) + 32;
 		assert!(budget < a_patch.len() + b_inputs);
-		let err = repo
-			.diff_text(&DiffOptions {
-				max_bytes: Some(budget),
-				max_input_bytes: Some(budget),
-				skip_large_files: false,
-				..DiffOptions::default()
-			})
-			.unwrap_err();
-		assert!(
-			matches!(err, Error::OutputTooLarge { operation: "diffText", limit } if limit == budget),
-			"{err:?}"
-		);
+		let options = DiffOptions {
+			max_bytes: Some(budget),
+			max_input_bytes: Some(budget),
+			skip_large_files: false,
+			..DiffOptions::default()
+		};
+		for err in [repo.diff_text(&options).unwrap_err(), repo.numstat(&options).unwrap_err()] {
+			assert!(
+				matches!(err, Error::OutputTooLarge { operation: "diffText", limit } if limit == budget),
+				"{err:?}"
+			);
+		}
 	}
 
 	// Regression for the P1 gap: the byte cap used to be checked only after a
