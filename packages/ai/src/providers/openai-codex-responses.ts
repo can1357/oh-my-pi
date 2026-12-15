@@ -965,6 +965,7 @@ class CodexStreamRuntime {
 		itemType: "function_call" | "custom_tool_call",
 		stream: AssistantMessageEventStream,
 		output: AssistantMessage,
+		tools: readonly Tool[] | undefined,
 	): CodexWhitespaceToolCallArgumentsDeltaInterruption | undefined {
 		const delta = (rawEvent as { delta?: string }).delta || "";
 		// Observe BEFORE the item/block guard: degenerate whitespace frames can keep
@@ -981,7 +982,7 @@ class CodexStreamRuntime {
 		if (itemType === "function_call") {
 			accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		} else {
-			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
+			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex, tools);
 		}
 		return undefined;
 	}
@@ -993,11 +994,11 @@ class CodexStreamRuntime {
 		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
 	}
 
-	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
+	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input);
+		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
 	}
 }
 
@@ -2349,7 +2350,7 @@ class CodexStreamProcessor {
 			eventType === "response.custom_tool_call_input.delta"
 		) {
 			const itemType = eventType === "response.function_call_arguments.delta" ? "function_call" : "custom_tool_call";
-			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output);
+			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output, this.tools);
 			if (interruption) {
 				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
 				throw new CodexWhitespaceToolCallLoopError(interruption.message);
@@ -2365,7 +2366,7 @@ class CodexStreamProcessor {
 
 		if (eventType === "response.custom_tool_call_input.done") {
 			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
-			this.runtime.handleCustomToolCallInputDone(rawEvent);
+			this.runtime.handleCustomToolCallInputDone(rawEvent, this.tools);
 			return firstTokenTime;
 		}
 

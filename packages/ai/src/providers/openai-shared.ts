@@ -3985,22 +3985,38 @@ export function finalizeToolCallArgumentsDone(block: ResponsesToolCallBlock, arg
 	clearStreamingPartialJson(block);
 }
 
+/** The input of a custom tool call as `block`'s tool in `tools` reads it ({@link customToolInput}); raw without a declared format. */
+function customToolBlockInput(
+	tools: readonly Tool[] | undefined,
+	block: ResponsesToolCallBlock,
+	input: string,
+): string {
+	const wireName = block.customWireName ?? block.name;
+	const format = tools?.find(tool => (tool.customWireName ?? tool.name) === wireName)?.customFormat;
+	return format ? customToolInput(format, input) : input;
+}
+
 export function accumulateCustomToolCallInputDelta(
 	block: ResponsesToolCallBlock,
 	delta: string,
 	stream: AssistantMessageEventStream,
 	output: AssistantMessage,
 	contentIndex: number,
+	tools: readonly Tool[] | undefined,
 ): void {
 	delta = optionalResponsesText(delta, "custom tool input delta") ?? "";
 	if (!delta) return;
 	block[kStreamingPartialJson] += delta;
-	block.arguments = { input: block[kStreamingPartialJson] };
+	block.arguments = { input: customToolBlockInput(tools, block, block[kStreamingPartialJson]) };
 	stream.push({ type: "toolcall_delta", contentIndex, delta, partial: output });
 }
 
-export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, input: string): void {
-	block.arguments = { input };
+export function finalizeCustomToolCallInputDone(
+	block: ResponsesToolCallBlock,
+	input: string,
+	tools: readonly Tool[] | undefined,
+): void {
+	block.arguments = { input: customToolBlockInput(tools, block, input) };
 }
 
 /**
@@ -4530,13 +4546,20 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
-				accumulateCustomToolCallInputDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
+				accumulateCustomToolCallInputDelta(
+					entry.block,
+					event.delta,
+					stream,
+					output,
+					contentIndexOf(entry.block),
+					options?.tools,
+				);
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
-				finalizeCustomToolCallInputDone(entry.block, input);
+				finalizeCustomToolCallInputDone(entry.block, input, options?.tools);
 				entry.block[kStreamingArgumentsDone] = true;
 			}
 		} else if (event.type === "response.output_item.done") {

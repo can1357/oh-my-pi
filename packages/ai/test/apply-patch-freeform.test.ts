@@ -291,6 +291,24 @@ describe("Responses stream tool-call receive", () => {
 		expect(endCall).toMatchObject({ arguments: { input: read } });
 	});
 
+	test.each([
+		["deltas", [{ type: "response.custom_tool_call_input.delta", delta: "@@:open a.ts\n*** End Patch\n" }]],
+		["the done input", [{ type: "response.custom_tool_call_input.done", input: "@@:open a.ts\n*** End Patch\n" }]],
+	])("keeps the closer out of the streamed preview from %s", async (_, events) => {
+		const sloppyTool: Tool = {
+			name: "sloppy_edit",
+			description: "edit files",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: ROW+\nROW: /[^\\n]*\\n/" },
+		};
+		const item = { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name: "sloppy_edit" };
+		const { block } = await runStream(
+			[{ type: "response.output_item.added", item: { ...item, input: "" } }, ...events],
+			[sloppyTool],
+		);
+		expect(block).toMatchObject({ arguments: { input: "@@:open a.ts\n" } });
+	});
+
 	test("synthesizes a non-empty item id when the custom output item id is absent", async () => {
 		const item = { type: "custom_tool_call", call_id: "call_missing_item", name: "apply_patch" };
 		const { block, endCall } = await runStream([
