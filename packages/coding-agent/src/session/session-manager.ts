@@ -4020,7 +4020,10 @@ export class SessionManager {
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
-		if (sessionPath === this.#sessionFile) this.#unpublishedRefusedRewrite = false;
+		if (sessionPath === this.#sessionFile) {
+			this.#unpublishedRefusedRewrite = false;
+			this.#clearDiskError();
+		}
 	}
 
 	/**

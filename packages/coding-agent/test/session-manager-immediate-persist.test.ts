@@ -248,6 +248,21 @@ describe("SessionManager JSONL software-crash durability", () => {
 		},
 	);
 
+	it("clears a failed journal only after an explicit drop", async () => {
+		const { manager, cwd, sessionDir, sessionFile } = createFileSession();
+		fs.rmSync(sessionDir, { recursive: true });
+		manager.appendMessage(assistant("not saved"));
+		await expect(manager.flush()).rejects.toThrow();
+		await expect(manager.newSession()).rejects.toThrow();
+		await manager.dropSession(sessionFile);
+		const successor = await manager.newSession({ sessionDir: cwd });
+		if (!successor) throw new Error("Missing new journal");
+		manager.appendMessage(user("fresh turn"));
+		await manager.close();
+		expect(fs.readFileSync(successor, "utf8")).toContain("fresh turn");
+		expect(fs.existsSync(sessionDir)).toBe(false);
+	});
+
 	it("alerts once and retries all in-memory entries after a transient write failure", () => {
 		const { manager, sessionFile } = createFileSession();
 		manager.appendMessage(assistant("seed"));
