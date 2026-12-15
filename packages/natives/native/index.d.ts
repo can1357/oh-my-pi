@@ -2858,6 +2858,8 @@ export interface EditFileOutcome {
   text: string
   /** The file parsed before the edit and no longer does. */
   parseRegressed: boolean
+  /** Operations rejected while the payload's others applied. */
+  rejection?: string
 }
 
 /** One file's streamed diff preview. */

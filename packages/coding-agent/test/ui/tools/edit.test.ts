@@ -59,3 +59,22 @@ test("an edit preview's diff streams while its args arrive, so Tern settles its 
 		}
 	});
 });
+
+test("a partly rejected edit is error-styled yet still shows the diff that landed", () => {
+	const state = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
+	const rejected = 'Operation 2 did not match a.ts. Failed fragment: "zzz();" has 0 occurrences.';
+	const view = editToolPresenter.result!(
+		{
+			content: [{ type: "text", text: "[a.ts]\n1:A();" }],
+			details: { diff: "-1|a();\n+1|A();", path: "/tmp/a.ts", rejected },
+			isError: true,
+		},
+		state,
+		{ path: "/tmp/a.ts" },
+	);
+	if (!view) throw new Error("no result view");
+	expect(view.tone).toBe("error");
+	expect(view.term).toMatchObject({
+		edit: { cards: [{ phase: "error", body: [{ k: "diff" }, { k: "error", text: rejected }] }] },
+	});
+});
