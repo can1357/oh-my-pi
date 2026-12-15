@@ -126,6 +126,8 @@ async function call(
 	stampProgress();
 	if (!client) return null;
 	if (id !== undefined && cancelled.has(id)) {
+		// Cancelled before the daemon call was posted: no grant exists yet, so
+		// the offline null is determinate (unlike the post-call paths below).
 		cancelled.delete(id);
 		if (request.method === "claim") return null;
 	}
