@@ -5413,8 +5413,8 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
-   * Filesystem for this run only, replacing the session's; the session's
-   * filesystem applies again to later runs.
+   * Filesystem for this run and the background jobs it leaves, replacing
+   * the session's; later runs see the session's filesystem again.
    */
   filesystem?: ShellFilesystem
   /**
@@ -5423,9 +5423,10 @@ export interface ShellRunOptions {
    */
   speech?: ShellSpeech
   /**
-   * Host-provided commands installed for this run only, resolved after
-   * the shell's builtins, pi's shell tools and in-process utilities, and
-   * before shell functions, aliases and `PATH`.
+   * Host-provided commands installed for this run and the background jobs
+   * it leaves (until the last of them ends), resolved after the shell's
+   * builtins, pi's shell tools and in-process utilities, and before shell
+   * functions, aliases and `PATH`.
    */
   commands?: ShellCommands
   /** Receives a copy of every byte crossing the run's pipeline pipes. */
