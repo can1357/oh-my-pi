@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Fixed clipped images drawing over unrelated rows when the dock exceeds the screen height or a resize temporarily borrows the alternate screen ([#23018](https://github.com/can1357/oh-my-pi/pull/23018) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Markdown file references use language icons for recognized files and keep the generic file icon for unknown types.
 - Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
 - Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.
