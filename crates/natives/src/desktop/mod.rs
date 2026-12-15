@@ -1502,7 +1502,26 @@ impl Worker {
 		let presentation = matches!(&request, Request::PresentCanvas { .. });
 		let activity = request.is_activity();
 		let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.execute(&request, token)))
-			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")));
+			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")))
+			.map_err(|error| {
+				if error.code != ErrorCode::WindowNotFound {
+					return error;
+				}
+				let target = match (request.target(), &request) {
+					(Some(Target::Window(id)), _)
+					| (_, Request::RaiseWindow { id, .. } | Request::BringToCurrentSpace { id, .. }) => {
+						return error.name_missing_window(id);
+					},
+					_ => request
+						.reference()
+						.and_then(|reference| self.registry.target(reference).ok())
+						.map(|key| Target::parse(&key)),
+				};
+				match target {
+					Some(Target::Window(id)) => error.name_missing_window(&id),
+					_ => error,
+				}
+			});
 		let result = if activity {
 			let display = request.target().and_then(Target::display_selector);
 			self.explain_failure(result, display.as_ref())
@@ -7750,18 +7769,28 @@ mod capture_tests {
 		assert_eq!(capture.backend, "wayland");
 	}
 
-	/// Unknown ids still fail — but as `WindowNotFound` from the backend lookup,
-	/// never as an `InvalidTarget` pre-parse rejection of a non-`u64` id.
+	/// Unknown ids still fail as `WindowNotFound`, with the exact id the caller
+	/// needs for recovery.
 	#[test]
 	fn capture_rejects_unknown_window_id_via_backend_lookup() {
 		let mut worker = worker_with(FakeWaylandBackend::new());
-		let Err(err) = worker.process(
-			&capture_request(Target::Window("does-not-exist".to_string())),
+		let (reply, read) = flume::bounded(1);
+		worker.dispatch(
+			Request::Capture {
+				target: Target::Window("does-not-exist".to_string()),
+				caps: CaptureCaps::default(),
+				reply,
+			},
 			&CancellationSource::default().token(),
-		) else {
+		);
+		let Err(err) = read.recv().unwrap() else {
 			panic!("unknown window id should fail");
 		};
 		assert_eq!(err.code, ErrorCode::WindowNotFound);
+		assert!(
+			err.to_string()
+				.starts_with("WindowNotFound: window id \"does-not-exist\": ")
+		);
 	}
 
 	fn click_at(target: Target) -> Request {

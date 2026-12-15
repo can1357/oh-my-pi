@@ -1958,18 +1958,40 @@ describe("computer worker round trips", () => {
 			expect(note).not.toContain("no running app");
 		});
 
-		it("says a retained handle's window is gone and how to pick it again, not a generic miss", async () => {
-			// A prelude handle's call re-resolves by id, as this rendered call does.
+		it("gives retained AX, ref, and screenshot calls the same recovery when their window closes", async () => {
 			const native = new FakeNativeSession();
+			const run = jsWorker(native);
+			await run(
+				"(async () => { globalThis.win = await computer.window(42); globalThis.button = win.ref('e1'); })()",
+			);
 			native.listWindows = async () => desktopWindows.filter(window => window.id !== "42");
-			const code = renderComputerCall([
-				{ method: "window", args: ["42"] },
-				{ method: "screenshot", args: [] },
-			]);
-			const [lead, ...rest] = (await worker(native).error(code)).message.split("\n");
+			native.axSnapshot = async id => {
+				throw new Error(`WindowNotFound: window '${id}' was not found`);
+			};
+			native.axFind = async id => {
+				throw new Error(`WindowNotFound: window id ${JSON.stringify(id)}: target vanished`);
+			};
+			native.axNode = async () => {
+				throw new Error('WindowNotFound: window id "42": the element window is unavailable');
+			};
+
+			const message = async (code: string): Promise<string> => {
+				try {
+					await run(code);
+				} catch (error) {
+					if (error instanceof Error) return error.message;
+					throw error;
+				}
+				throw new Error(`Expected ${code} to reject`);
+			};
+			const screenshotMiss = await message("win.screenshot()");
+			const [lead, ...rest] = screenshotMiss.split("\n");
 			expect(lead).toStartWith("window 42 is not listed: it closed");
 			expect(lead).toContain("computer.windows({ app })");
 			expect(rest).toContain('- Finder: 7 "Downloads"');
+			for (const code of ["win.ax()", "win.find({ role: 'button' })", "button.bounds()"]) {
+				expect(await message(code)).toBe(screenshotMiss);
+			}
 		});
 
 		it("names apps.open on macOS as showing a running app's window, with no window open, and in read-only runs", async () => {

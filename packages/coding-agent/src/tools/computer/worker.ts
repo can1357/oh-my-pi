@@ -395,6 +395,18 @@ function replyError(payload: RunErrorPayload): Error {
 	return error;
 }
 
+/** Reads the exact id supplied by native dispatch or by a native element's window lookup. */
+function missingWindowId(error: unknown): string | undefined {
+	if (!(error instanceof Error)) return undefined;
+	const named = /^WindowNotFound: window id ("(?:[^"\\]|\\.)*"): /.exec(error.message)?.[1];
+	if (named !== undefined) return JSON.parse(named);
+	return /^WindowNotFound: window '([^'\r\n]+)' was not found\b/.exec(error.message)?.[1];
+}
+
+function windowNotListed(id: string): string {
+	return `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
+}
+
 const USER_INTERVENED = "UserIntervened: ";
 /** What to do after the user's activity stopped a call; native refusals that already say how to read again keep theirs. */
 const USER_INTERVENED_NEXT =
@@ -2491,14 +2503,35 @@ export class ComputerWorkerCore {
 							this.#checkEscape(undefined, ESCAPE_AFTER_CALL_MESSAGE);
 							return settled;
 						},
-						error => {
+						async error => {
 							this.#checkEscape(error);
+							const id = missingWindowId(error);
+							if (id !== undefined) throw await this.#describeMissingWindow(session, id);
 							throw error;
 						},
 					);
 				};
 			},
 		});
+	}
+
+	async #describeMissingWindow(session: NativeDesktopSession, id: string): Promise<ToolError> {
+		const { signal } = this.#currentRunContext();
+		throwIfAborted(signal);
+		const lead = windowNotListed(id);
+		let windows: DesktopWindow[];
+		try {
+			windows = await session.listWindows();
+		} catch (error) {
+			this.#checkEscape(error);
+			throwIfAborted(signal);
+			// A diagnostic listing failure must not replace the original window miss.
+			return new ToolError(lead);
+		}
+		this.#checkEscape();
+		throwIfAborted(signal);
+		const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
+		return new ToolError(`${lead}\n${describeWindowMiss(windows, undefined, route)}`);
 	}
 
 	/**
@@ -2907,12 +2940,11 @@ export class ComputerWorkerCore {
 				if (matches.length === 0) {
 					const app = typeof selector === "object" ? selector?.app : undefined;
 					const route = session.capabilities.backend === "quartz" ? "shows-window" : "launches";
-					// A retained handle re-resolves by its id, so this is how a window that closed under it reads.
 					const lead = unfiltered
 						? `${unfiltered}, and none is open`
 						: id === undefined
 							? `no window matches ${describeFilter(selector)}`
-							: `window ${id} is not listed: it closed (or its app quit or hid it), or the id was never listed. A window handle never follows its window to another id; pick the intended window again with computer.windows({ app }) and its id, or computer.window({ app, title })`;
+							: windowNotListed(id);
 					throw new ToolError(`${lead}\n${describeWindowMiss(windows, app, route, appPids, running)}`);
 				}
 				if (matches.length > 1) {

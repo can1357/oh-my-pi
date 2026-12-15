@@ -1195,6 +1195,7 @@ impl AxBackend for MacAx {
 				DesktopError::window_not_found(format!(
 					"AX element's window {wid} is not an available window of process {pid}"
 				))
+				.name_missing_window(&wid.to_string())
 			})
 	}
 
