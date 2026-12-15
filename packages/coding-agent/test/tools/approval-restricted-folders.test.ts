@@ -26,7 +26,9 @@ import {
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { createGitRevFixture } from "../helpers/git-rev";
 
 const executed = async () => ({ content: [{ type: "text" as const, text: "executed" }] });
 
@@ -124,6 +126,32 @@ describe("restricted folder resolution", () => {
 		});
 		expect(yolo(search(approvalTreeSearchKey(approvalDirectoryKey(cwd))), {}).policy).toBe("prompt");
 		expect(yolo(search(approvalDirectoryKey(cwd)), {}).policy).toBe("allow");
+	});
+
+	it("restricts a search at a git revision by the path it names, including slashes in the rev", async () => {
+		using gitTemp = TempDir.createSync("restricted-git-rev-");
+		const repoDir = gitTemp.path();
+		const fixture = await createGitRevFixture(repoDir, {
+			"restricted/secret.txt": "top-secret\n",
+			"plain/open.txt": "public\n",
+		});
+		await fixture.checkoutNewBranch("feat/slash");
+		const grep = new GrepTool({
+			cwd: repoDir,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+		});
+		const restrictedRepo = path.join(repoDir, "restricted");
+		const revRestrictions: ApprovalRestrictions = { restrictedFolders: [restrictedRepo], cwd: repoDir };
+		const atBranch = (p: string) =>
+			resolveApproval(grep, { pattern: "x", path: p, rev: "feat/slash" }, "yolo", {}, undefined, revRestrictions);
+		const restrictedHit = atBranch("restricted");
+		expect(restrictedHit).toMatchObject({ policy: "prompt", source: "restriction", override: true });
+		expect(restrictedHit.reason).toStartWith("Restricted folder: ");
+		expect(atBranch(".").policy).toBe("prompt");
+		expect(atBranch("plain").policy).toBe("allow");
 	});
 
 	it("names a folder through ~, a symlink, or (on Windows) different case", () => {

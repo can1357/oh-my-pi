@@ -216,11 +216,28 @@ pub struct TreeEntryInfo {
 	pub size: u64,
 }
 
+/// Resolved entry inside a git tree after following committed symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTreeEntry {
+	pub path: String,
+	pub kind: TreeNodeKind,
+	/// Blob or symlink byte size (`0` for trees and submodules).
+	pub size: u64,
+}
+
 /// One immediate child entry of a git tree directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeDirEntry {
 	pub name: String,
 	pub kind: TreeNodeKind,
+}
+
+/// Input entry for [`crate::git::GitRepo::build_tree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeBuildEntry {
+	pub mode: u32,
+	pub name: String,
+	pub oid:  String,
 }
 
 /// Per-file added/removed line counts (`diff --numstat`).

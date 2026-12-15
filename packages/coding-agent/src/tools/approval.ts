@@ -46,6 +46,7 @@ import {
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
+	approvalRevPathKey,
 } from "./approval-targets";
 import { expandTilde, resolveToCwd } from "./path-utils";
 
@@ -571,11 +572,22 @@ function restrictionSubjects(
 	if (targets.length > 0) {
 		const subjects: { path: string; recursive: boolean }[] = [];
 		for (const target of targets) {
-			const treeFolder = approvalTreeSearchFolderKey(target);
-			const subject = treeFolder ?? target;
-			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
+			const revTarget = approvalRevPathKey(target);
+			const unwrapped = revTarget ?? target;
+			const treeFolder = approvalTreeSearchFolderKey(unwrapped);
+			const subject = treeFolder ?? unwrapped;
 			if (path.isAbsolute(subject)) {
-				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+				// Historical targets already resolved repo-root aliases and committed symlinks;
+				// do not follow worktree symlinks on the leaf.
+				const normalized =
+					revTarget !== undefined
+						? (() => {
+								const stripped =
+									path.parse(subject).root === subject ? subject : subject.replace(/[\\/]+$/, "");
+								return process.platform === "win32" ? stripped.toLowerCase() : stripped;
+							})()
+						: approvalCacheKeyForPath(subject);
+				subjects.push({ path: normalized, recursive: treeFolder !== undefined });
 			}
 		}
 		return subjects;

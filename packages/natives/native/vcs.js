@@ -38,6 +38,10 @@ export function isEmptyCherryPick(error) {
 export function git(dir, options) {
 	return api().vcsGitDiscover(dir, options);
 }
+/** Initialize a git repository at `dir`, creating missing parent directories. */
+export function gitInit(dir, initialBranch) {
+	return api().vcsGitInit(dir, initialBranch);
+}
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export function repo(dir) {
 	return api().vcsDiscover(dir);

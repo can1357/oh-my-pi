@@ -33,6 +33,7 @@ export interface AstGrepArgs {
 	readonly skip?: number;
 	/** The language the files were parsed as: highlighting follows it. */
 	readonly lang?: string;
+	readonly rev?: string;
 }
 
 /** ast-grep result details. */
@@ -45,6 +46,7 @@ export interface AstGrepDetails {
 	readonly parseErrors?: readonly string[];
 	readonly parseErrorsTotal?: number;
 	readonly scopePath?: string;
+	readonly rev?: string;
 	readonly meta?: OutputMeta;
 	/** The display text (`│` gutters, `*` match marks). */
 	readonly displayContent?: string;
@@ -117,6 +119,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 			label: headSpans(
 				{ s: "code", t: args.pat ?? "?" },
 				scope ? `in ${scope}` : undefined,
+				args.rev ? `rev:${args.rev}` : undefined,
 				skip ? `skip:${skip}` : undefined,
 			),
 			term: {
@@ -141,7 +144,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 		if (result.isError) {
 			const message = resultText(result) || "Unknown error";
 			return {
-				label: headSpans(pattern, scope ? `in ${scope}` : undefined),
+				label: headSpans(pattern, scope ? `in ${scope}` : undefined, args?.rev ? `rev:${args.rev}` : undefined),
 				tone: "error",
 				body: <ErrorText message={message} />,
 				term: { ...base, phase: "error", error: message } satisfies AstGrepTerm,
@@ -167,12 +170,15 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 			...linksOf(details),
 		};
 		const scopeFact = details?.scopePath ? `in ${details.scopePath}` : undefined;
+		const rev = details?.rev ?? args?.rev;
+		const revFact = rev ? `rev:${rev}` : undefined;
 		const issues = <ParseIssues errors={parseErrors} total={details?.parseErrorsTotal} />;
 		if (matchCount === 0) {
 			return {
 				label: headSpans(
 					pattern,
 					scopeFact,
+					revFact,
 					"0 matches",
 					filesSearched > 0 ? `searched ${filesSearched}` : undefined,
 				),
@@ -192,6 +198,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 		const label = headSpans(
 			pattern,
 			scopeFact,
+			revFact,
 			countText(matchCount, "match"),
 			countText(fileCount, "file"),
 			`searched ${filesSearched}`,

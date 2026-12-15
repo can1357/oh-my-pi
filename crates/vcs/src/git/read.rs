@@ -1,8 +1,10 @@
 //! Read-side operations on [`GitRepo`](super::GitRepo).
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	path::{Path, PathBuf},
+	sync::{Arc, RwLock},
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gix::bstr::ByteSlice;
@@ -11,20 +13,364 @@ use tokio_util::sync::CancellationToken;
 use super::{
 	GitRepo,
 	filter::WorktreeFilter,
+	normalize_path,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
 	error::{Error, Result},
 	types::{
-		CommitAuthor, CommitDetails, HeadState, LogEntry, LogOptions, ShowResult, StatusOptions,
-		StatusSummary, TreeDirEntry, TreeEntry, TreeEntryInfo, TreeNodeKind, UntrackedMode,
-		WorktreeEntry,
+		CommitAuthor, CommitDetails, HeadState, LogEntry, LogOptions, ResolvedTreeEntry, ShowResult,
+		StatusOptions, StatusSummary, TreeDirEntry, TreeEntry, TreeEntryInfo, TreeNodeKind,
+		UntrackedMode, WorktreeEntry,
 	},
 };
 
 /// Bytes retained from a porcelain capture that only has to answer "any change
 /// at all?". One status entry is enough; a few KiB leaves room for long paths.
 const DIRTY_PROBE_CAPTURE_LIMIT: usize = 4 * 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
+/// Maximum byte length of a symlink target blob read during tree resolution.
+pub const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
+
+/// Opaque object identifier inside a [`GitTreeSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TreeObjectId(gix::ObjectId);
+
+/// Resolved entry inside a [`GitTreeSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeSnapshotEntry {
+	pub path: String,
+	pub kind: TreeNodeKind,
+	pub size: u64,
+	pub oid:  TreeObjectId,
+}
+
+#[derive(Debug)]
+struct CachedTreeChild {
+	name: String,
+	kind: TreeNodeKind,
+	oid:  gix::ObjectId,
+}
+
+/// Cached read-only view of a single commit's git tree.
+///
+/// Resolves the commit and root tree OID once, then walks path segments and
+/// reads blobs directly by OID while caching parsed directory listings and
+/// object byte sizes across operations.
+#[derive(Debug)]
+struct TreeCache {
+	repo_root:           PathBuf,
+	canonical_repo_root: Option<PathBuf>,
+	root_tree_id:        gix::ObjectId,
+	dirs:                RwLock<HashMap<gix::ObjectId, Arc<Vec<CachedTreeChild>>>>,
+	sizes:               RwLock<HashMap<gix::ObjectId, u64>>,
+}
+
+impl TreeCache {
+	fn new(repo: &GitRepo, root_tree_id: gix::ObjectId) -> Self {
+		let repo_root = normalize_path(repo.root());
+		let canonical_repo_root = std::fs::canonicalize(&repo_root).ok();
+		Self {
+			repo_root,
+			canonical_repo_root,
+			root_tree_id,
+			dirs: RwLock::new(HashMap::new()),
+			sizes: RwLock::new(HashMap::new()),
+		}
+	}
+
+	fn dir_children(
+		&self,
+		gix_repo: &gix::Repository,
+		tree_id: gix::ObjectId,
+	) -> Result<Arc<Vec<CachedTreeChild>>> {
+		if let Ok(guard) = self.dirs.read()
+			&& let Some(cached) = guard.get(&tree_id)
+		{
+			return Ok(Arc::clone(cached));
+		}
+		let tree = gix_repo
+			.find_tree(tree_id)
+			.map_err(|err| Error::backend("git tree", err))?;
+		let mut entries = Vec::new();
+		for item in tree.iter() {
+			let item = item.map_err(|err| Error::backend("git tree", err))?;
+			entries.push(CachedTreeChild {
+				name: item.filename().to_str_lossy().into_owned(),
+				kind: entry_kind(item.mode()),
+				oid:  item.oid().to_owned(),
+			});
+		}
+		entries.sort_by(|a, b| a.name.cmp(&b.name));
+		let arc = Arc::new(entries);
+		if let Ok(mut guard) = self.dirs.write() {
+			return Ok(Arc::clone(guard.entry(tree_id).or_insert_with(|| Arc::clone(&arc))));
+		}
+		Ok(arc)
+	}
+
+	fn object_size(
+		&self,
+		gix_repo: &gix::Repository,
+		oid: gix::ObjectId,
+		spec: &str,
+	) -> Result<u64> {
+		if let Ok(guard) = self.sizes.read()
+			&& let Some(&size) = guard.get(&oid)
+		{
+			return Ok(size);
+		}
+		let size = gix_repo
+			.try_find_header(oid)
+			.map_err(|err| Error::backend("git tree", err))?
+			.ok_or_else(|| Error::ObjectNotFound { spec: spec.to_owned() })?
+			.size();
+		if let Ok(mut guard) = self.sizes.write() {
+			guard.insert(oid, size);
+		}
+		Ok(size)
+	}
+
+	fn resolve_path(
+		&self,
+		gix_repo: &gix::Repository,
+		rel: &str,
+		follow_final: bool,
+	) -> Result<Option<TreeSnapshotEntry>> {
+		let Some(clean) = normalize_tree_path(rel) else {
+			return Ok(None);
+		};
+		if clean.is_empty() {
+			return Ok(Some(TreeSnapshotEntry {
+				path: String::new(),
+				kind: TreeNodeKind::Tree,
+				size: 0,
+				oid:  TreeObjectId(self.root_tree_id),
+			}));
+		}
+		let mut pending: VecDeque<String> = clean
+			.split('/')
+			.filter(|seg| !seg.is_empty())
+			.map(str::to_owned)
+			.collect();
+		let mut cur_parts: Vec<String> = Vec::new();
+		let mut cur_tree_id = self.root_tree_id;
+		let mut hops = 0usize;
+		while let Some(seg) = pending.pop_front() {
+			if seg.is_empty() || seg == "." {
+				continue;
+			}
+			let entries = self.dir_children(gix_repo, cur_tree_id)?;
+			let Ok(idx) = entries.binary_search_by(|entry| entry.name.as_str().cmp(seg.as_str()))
+			else {
+				return Ok(None);
+			};
+			let child = &entries[idx];
+			let is_final = pending.is_empty();
+			if child.kind == TreeNodeKind::Symlink && (!is_final || follow_final) {
+				hops += 1;
+				if hops > MAX_SYMLINK_HOPS {
+					return Err(Error::backend(
+						"git tree",
+						format!("too many symlink hops resolving '{clean}'"),
+					));
+				}
+				let size = self.object_size(gix_repo, child.oid, &clean)?;
+				if size > MAX_SYMLINK_TARGET_BYTES {
+					return Err(Error::backend(
+						"git tree",
+						format!(
+							"symlink target at '{clean}' ({size} bytes) exceeds \
+							 {MAX_SYMLINK_TARGET_BYTES} byte limit"
+						),
+					));
+				}
+				let mut blob = gix_repo
+					.find_object(child.oid)
+					.map_err(|_| Error::ObjectNotFound { spec: clean.clone() })?
+					.try_into_blob()
+					.map_err(|_| Error::ObjectNotFound { spec: clean.clone() })?;
+				let target_bytes = blob.take_data();
+				let target_str = String::from_utf8_lossy(&target_bytes);
+				let Some(rebased) = rebase_symlink_target(
+					&self.repo_root,
+					self.canonical_repo_root.as_deref(),
+					&cur_parts,
+					target_str.as_ref(),
+				) else {
+					return Ok(None);
+				};
+				for part in rebased.into_iter().rev() {
+					pending.push_front(part);
+				}
+				cur_parts.clear();
+				cur_tree_id = self.root_tree_id;
+				continue;
+			}
+			if !is_final {
+				if child.kind != TreeNodeKind::Tree {
+					return Ok(None);
+				}
+				cur_parts.push(seg);
+				cur_tree_id = child.oid;
+				continue;
+			}
+			cur_parts.push(seg);
+			let size = match child.kind {
+				TreeNodeKind::Blob | TreeNodeKind::Symlink => {
+					self.object_size(gix_repo, child.oid, &clean)?
+				},
+				TreeNodeKind::Tree | TreeNodeKind::Submodule => 0,
+			};
+			return Ok(Some(TreeSnapshotEntry {
+				path: cur_parts.join("/"),
+				kind: child.kind,
+				size,
+				oid: TreeObjectId(child.oid),
+			}));
+		}
+		Ok(Some(TreeSnapshotEntry {
+			path: String::new(),
+			kind: TreeNodeKind::Tree,
+			size: 0,
+			oid:  TreeObjectId(self.root_tree_id),
+		}))
+	}
+}
+
+/// Cached read-only view of a single commit's git tree.
+///
+/// Resolves the commit and root tree OID once, then walks path segments and
+/// reads blobs directly by OID while caching parsed directory listings and
+/// object byte sizes across operations.
+#[derive(Debug)]
+pub struct GitTreeSnapshot {
+	repo:        Arc<GitRepo>,
+	cache:       TreeCache,
+	commit_time: Option<SystemTime>,
+}
+
+impl GitTreeSnapshot {
+	/// Open a snapshot for `rev` (commit SHA or any ref expression accepted by
+	/// [`GitRepo::resolve_ref`]).
+	pub fn open(repo: Arc<GitRepo>, rev: &str) -> Result<Self> {
+		let gix_repo = repo.gix_objects()?;
+		let (root_tree_id, commit_time) = resolve_commit_tree_and_time(&repo, rev, &gix_repo)?;
+		let cache = TreeCache::new(&repo, root_tree_id);
+		Ok(Self { repo, cache, commit_time })
+	}
+
+	/// Commit timestamp for stable virtual file/directory mtimes.
+	pub const fn commit_time(&self) -> Option<SystemTime> {
+		self.commit_time
+	}
+
+	/// Resolve `rel` component-by-component in a single pass, following
+	/// committed symlinks up to `MAX_SYMLINK_HOPS` and rejecting targets outside
+	/// the repository as `Ok(None)`.
+	pub fn resolve_path(&self, rel: &str, follow_final: bool) -> Result<Option<TreeSnapshotEntry>> {
+		let gix_repo = self.repo.gix_objects()?;
+		self.cache.resolve_path(&gix_repo, rel, follow_final)
+	}
+
+	/// List immediate sorted children of a resolved tree OID.
+	pub fn read_dir(&self, tree_oid: TreeObjectId) -> Result<Vec<TreeDirEntry>> {
+		let gix_repo = self.repo.gix_objects()?;
+		let entries = self.cache.dir_children(&gix_repo, tree_oid.0)?;
+		Ok(entries
+			.iter()
+			.map(|entry| TreeDirEntry { name: entry.name.clone(), kind: entry.kind })
+			.collect())
+	}
+
+	/// Read blob bytes directly by resolved `blob_oid`.
+	pub fn read_blob(&self, blob_oid: TreeObjectId, max_bytes: Option<usize>) -> Result<ShowResult> {
+		let gix_repo = self.repo.gix_objects()?;
+		let oid_str = blob_oid.0.to_string();
+		let mut blob = gix_repo
+			.find_object(blob_oid.0)
+			.map_err(|_| Error::ObjectNotFound { spec: oid_str.clone() })?
+			.try_into_blob()
+			.map_err(|_| Error::ObjectNotFound { spec: oid_str })?;
+		Ok(cap_bytes(blob.take_data(), max_bytes))
+	}
+}
+
+fn rebase_symlink_target(
+	repo_root: &Path,
+	canonical_repo_root: Option<&Path>,
+	parent_parts: &[String],
+	target: &str,
+) -> Option<Vec<String>> {
+	if Path::new(target).is_absolute() {
+		let abs = normalize_path(Path::new(target));
+		let rel_buf = abs
+			.strip_prefix(repo_root)
+			.ok()
+			.or_else(|| canonical_repo_root.and_then(|canonical| abs.strip_prefix(canonical).ok()))?;
+		let mut parts = Vec::new();
+		for component in rel_buf.components() {
+			match component {
+				std::path::Component::CurDir => {},
+				std::path::Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+				_ => return None,
+			}
+		}
+		return Some(parts);
+	}
+	let mut parts = parent_parts.to_vec();
+	for seg in target.split('/') {
+		match seg {
+			"" | "." => {},
+			".." => {
+				parts.pop()?;
+			},
+			other => parts.push(other.to_owned()),
+		}
+	}
+	Some(parts)
+}
+
+fn resolve_commit_tree_and_time(
+	repo: &GitRepo,
+	rev: &str,
+	gix_repo: &gix::Repository,
+) -> Result<(gix::ObjectId, Option<SystemTime>)> {
+	if rev.is_empty() || rev.starts_with('-') {
+		return Err(Error::ObjectNotFound { spec: rev.to_owned() });
+	}
+	let id = if rev.len() == gix_repo.object_hash().len_in_hex()
+		&& rev.as_bytes().iter().all(u8::is_ascii_hexdigit)
+	{
+		gix::ObjectId::from_hex(rev.as_bytes())
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+	} else {
+		let Some(sha) = repo.resolve_ref(rev)? else {
+			return Err(Error::ObjectNotFound { spec: rev.to_owned() });
+		};
+		gix::ObjectId::from_hex(sha.as_bytes())
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+	};
+	let object = gix_repo
+		.find_object(id)
+		.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?;
+	let commit_time = object
+		.clone()
+		.peel_to_commit()
+		.ok()
+		.and_then(|commit| commit.time().ok())
+		.map(|time| {
+			if time.seconds >= 0 {
+				UNIX_EPOCH + Duration::from_secs(time.seconds as u64)
+			} else {
+				UNIX_EPOCH - Duration::from_secs(time.seconds.unsigned_abs())
+			}
+		});
+	let tree = object
+		.peel_to_tree()
+		.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?;
+	Ok((tree.id, commit_time))
+}
 
 impl GitRepo {
 	/// Resolve the repository HEAD, preserving an unborn symbolic branch.
@@ -1290,6 +1636,25 @@ impl GitRepo {
 				.map_err(|err| Error::backend("git tree", err))?;
 		}
 		Ok(None)
+	}
+
+	/// Resolve a repo-relative path in the tree at `rev` in a single pass,
+	/// following committed symlinks up to `MAX_SYMLINK_HOPS`.
+	pub fn resolve_tree_entry(
+		&self,
+		rev: &str,
+		path: &str,
+		follow_final: bool,
+	) -> Result<Option<ResolvedTreeEntry>> {
+		let Some(clean) = normalize_tree_path(path) else {
+			return Ok(None);
+		};
+		let gix_repo = self.gix_objects()?;
+		let (root_tree_id, _) = resolve_commit_tree_and_time(self, rev, &gix_repo)?;
+		let cache = TreeCache::new(self, root_tree_id);
+		Ok(cache
+			.resolve_path(&gix_repo, &clean, follow_final)?
+			.map(|entry| ResolvedTreeEntry { path: entry.path, kind: entry.kind, size: entry.size }))
 	}
 
 	/// Inspect a single entry in the tree at `rev` without reading blob bytes.

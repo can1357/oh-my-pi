@@ -25,6 +25,7 @@
 
 - Added `VcsGitRepo.logCommits` for structured Git history queries with commit range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` to inspect Git tree entries, list directories, and read file contents without checking out a revision ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+- Added `gitTree` support to native `grep`, `glob`, and `astGrep` to search committed Git trees directly without checking them out ([#22499](https://github.com/can1357/oh-my-pi/pull/22499) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 

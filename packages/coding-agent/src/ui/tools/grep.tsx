@@ -36,6 +36,7 @@ export interface GrepArgs {
 	readonly case?: boolean;
 	readonly gitignore?: boolean;
 	readonly skip?: number;
+	readonly rev?: string;
 }
 
 /** Result details grep reports. */
@@ -54,6 +55,7 @@ export interface GrepDetails {
 	readonly displayTargets?: Readonly<Record<string, string>>;
 	readonly missingPaths?: readonly string[];
 	readonly binaryMatches?: readonly string[];
+	readonly rev?: string;
 	readonly meta?: Pick<OutputMeta, "truncation" | "artifactError" | "source"> & {
 		readonly limits?: { readonly columnTruncated?: unknown };
 	};
@@ -82,6 +84,7 @@ function flagMeta(args: GrepArgs): string[] {
 	if (args.case === false) meta.push("case:insensitive");
 	if (args.gitignore === false) meta.push("gitignore:false");
 	if (args.skip !== undefined && args.skip > 0) meta.push(`skip:${args.skip}`);
+	if (args.rev) meta.push(`rev:${args.rev}`);
 	return meta;
 }
 
@@ -220,9 +223,11 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 		const footNotes = notes(details);
 		const rowNotes = footNotes.filter((note): note is string => note !== undefined);
 		const scope = details?.scopePath ? `in ${details.scopePath}` : undefined;
+		const rev = details?.rev ?? args?.rev;
+		const revFact = rev ? `rev:${rev}` : undefined;
 		if ((!detailed && (!text || text === "No matches found")) || (detailed && matchCount === 0)) {
 			return {
-				head: grepHead(args, [scope, "0 matches"]),
+				head: grepHead(args, [scope, revFact, "0 matches"]),
 				tone: "warning",
 				body: <StatsFoot notes={footNotes} />,
 				term: detailed
@@ -243,7 +248,7 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 			details?.truncated || details?.meta?.truncation || details?.meta?.limits?.columnTruncated,
 		);
 		const hidden = state.expanded ? 0 : Math.max(0, fileCount - COLLAPSED_FILES);
-		const head = grepHead(args, [scope, counts]);
+		const head = grepHead(args, [scope, revFact, counts]);
 		return {
 			head: truncated ? { ...head, badges: [{ text: "truncated", tone: "warning" }] } : head,
 			preview: { lines: PREVIEW_LINES },

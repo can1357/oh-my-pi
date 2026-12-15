@@ -20,7 +20,12 @@ use omp_vfs::Fs;
 use omp_xfs::grep::Engine;
 use tokio::sync::mpsc;
 
-use crate::{shell::vfs::ShellFilesystem, task, utils::clamp_u32};
+use crate::{
+	git_tree_fs::GitTreeTarget,
+	shell::vfs::{ShellFilesystem, resolve_search_fs},
+	task,
+	utils::clamp_u32,
+};
 
 /// Maximum batches queued between the search and the `onMatches` forwarder.
 const GREP_STREAM_QUEUE: usize = 4;
@@ -127,6 +132,9 @@ pub struct GrepOptions<'env> {
 	/// Filesystem every path is stat'ed, walked, and read through (native when
 	/// absent).
 	pub filesystem:         Option<ShellFilesystem>,
+	/// Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+	/// shell filesystems when searching historical revisions.
+	pub git_tree:           Option<GitTreeTarget>,
 	/// Stream results instead of returning them: called on the JS thread with
 	/// batches (at most 1024 entries, files in no particular order) of what
 	/// `matches` would hold, while the search runs. A slow callback pauses the
@@ -551,6 +559,7 @@ pub fn grep<'env>(
 		timeout_ms,
 		signal,
 		filesystem,
+		git_tree,
 		on_matches,
 	} = options;
 
@@ -586,7 +595,7 @@ pub fn grep<'env>(
 	};
 
 	let ct = task::CancelToken::new(timeout_ms, signal);
-	let filesystem = ShellFilesystem::resolve(filesystem);
+	let filesystem = resolve_search_fs(filesystem, git_tree)?;
 	task::filesystem_future(env, "grep", ct, filesystem, move |filesystem| {
 		grep_async(filesystem, request, on_matches, on_match)
 	})
