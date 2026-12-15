@@ -27,6 +27,8 @@ class TestCancelledError extends Error {
 class FakeKernel {
 	alive = true;
 	shutdowns = 0;
+	/** Set by claimingRegistry's slowShutdown fake; resolves the parked shutdown. */
+	releaseShutdown?: () => void;
 
 	constructor(readonly index: number) {}
 
@@ -329,6 +331,8 @@ describe("kernel restart notice claim", () => {
 		unconfirmedShutdown?: boolean;
 		failBeforeStart?: string[];
 		failAfterStart?: string[];
+		/** Park each kernel's shutdown until released (simulates a slow shutdown). */
+		slowShutdown?: boolean;
 	}) {
 		const fake = createFakeRegistry(
 			async (_kernel, code, runOptions) => {
@@ -338,6 +342,15 @@ describe("kernel restart notice claim", () => {
 				return { cancelled: false, value: restarted ? "notice" : "none" };
 			},
 			async kernel => {
+				if (options?.slowShutdown) {
+					const gate = Promise.withResolvers<void>();
+					const real = kernel.shutdown.bind(kernel);
+					kernel.shutdown = async () => {
+						await gate.promise;
+						return await real();
+					};
+					kernel.releaseShutdown = () => gate.resolve();
+				}
 				if (!options?.unconfirmedShutdown) return;
 				kernel.shutdown = async () => {
 					kernel.alive = false;
@@ -483,6 +496,82 @@ describe("kernel restart notice claim", () => {
 		fake.registry.endLiveKernelUse("/tmp", { sessionId: "claimed", ...ttl });
 		await Bun.sleep(80);
 		expect(fake.kernels[0]?.shutdowns).toBe(1);
+	});
+
+	it("a stale owner's cleanup does not delete a newer session's idle watch", async () => {
+		// Kernel 0's start is gated: its startup is in flight when the old owner's disposal
+		// begins. The disposal removes the starting entry and waits for it, meanwhile a fresh
+		// cell under the same key starts kernel 1 and arms its watch. When the gated start
+		// finally resolves, the disposal's late-started cleanup must not delete kernel 1's watch.
+		await using fake = gatedRegistry(async (_kernel, code) => ({ cancelled: false, value: code }), [], [0]);
+		const ttl = { kernelIdleTtlMs: 40 };
+		const slowStart = fake.run("stale", { sessionId: "genkey", kernelOwnerId: "owner-old", ...ttl });
+		await fake.started(0);
+		const disposal = fake.registry.disposeByOwner("owner-old");
+		expect(await fake.run("fresh", { sessionId: "genkey", kernelOwnerId: "owner-new", ...ttl })).toEqual({
+			cancelled: false,
+			value: "fresh",
+		});
+		expect(fake.kernels).toHaveLength(2);
+		fake.release(0);
+		await disposal;
+		// The stale startup's session was superseded by the fresh one; its caller errors cleanly.
+		await expectCancelled(slowStart);
+		// The fresh kernel's watch survived the stale cleanup, so it still expires on its timer.
+		expect(fake.kernels[1]?.alive).toBe(true);
+		await Bun.sleep(120);
+		expect(fake.kernels[1]?.shutdowns).toBe(1);
+		expect(fake.kernels[1]?.alive).toBe(false);
+	});
+
+	it("owner cleanup during expiry shutdown shares one shutdown and cannot restore the session", async () => {
+		const fake = claimingRegistry({ slowShutdown: true, unconfirmedShutdown: false });
+		try {
+			const owned = { kernelOwnerId: "expire-owner", kernelIdleTtlMs: 30 };
+			expect(await fake.cell("arm", owned)).toBe("none");
+			// Let expiry fire; the slow shutdown parks in flight.
+			await Bun.sleep(70);
+			expect(fake.kernels[0]?.shutdowns).toBe(0);
+			const disposal = fake.registry.disposeByOwner("expire-owner");
+			expect(await settlesThisTurn(disposal)).toBe(false);
+			fake.kernels[0]?.releaseShutdown?.();
+			await disposal;
+			// Exactly one shutdown total: the expiry's, awaited by disposeByOwner.
+			expect(fake.kernels[0]?.shutdowns).toBe(1);
+			// The session is gone: the next call starts fresh and reports the loss once.
+			expect(await fake.cell("after", { sessionId: "claimed", ...owned })).toBe("notice");
+			expect(fake.kernels).toHaveLength(2);
+		} finally {
+			for (const kernel of fake.kernels) {
+				kernel.releaseShutdown?.();
+				kernel.shutdown = FakeKernel.prototype.shutdown;
+			}
+			await fake.registry.disposeAll();
+		}
+	});
+
+	it("enabling ttl via beginLiveKernelUse holds a kernel started with ttl 0 until end", async () => {
+		await using fake = claimingRegistry();
+		expect(await fake.cell("no ttl", { kernelIdleTtlMs: 0 })).toBe("none");
+		const ttl = { kernelIdleTtlMs: 40 };
+		fake.registry.beginLiveKernelUse("/tmp", { sessionId: "claimed", ...ttl });
+		await Bun.sleep(90);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+		expect(fake.kernels[0]?.alive).toBe(true);
+		fake.registry.endLiveKernelUse("/tmp", { sessionId: "claimed", ...ttl });
+		await Bun.sleep(90);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
+		expect(fake.kernels[0]?.alive).toBe(false);
+		// Disabling ttl while a hold is in flight keeps the hold's count intact. (The first cell
+		// on the fresh kernel reports the expiry loss once, as after any idle expiry.)
+		expect(await fake.cell("recreate", { kernelIdleTtlMs: 0 })).toBe("notice");
+		expect(await fake.cell("settled", { kernelIdleTtlMs: 0 })).toBe("none");
+		fake.registry.beginLiveKernelUse("/tmp", { sessionId: "claimed", kernelIdleTtlMs: 30 });
+		fake.registry.beginLiveKernelUse("/tmp", { sessionId: "claimed", kernelIdleTtlMs: 0 });
+		await Bun.sleep(80);
+		expect(fake.kernels[1]?.shutdowns).toBe(0);
+		fake.registry.endLiveKernelUse("/tmp", { sessionId: "claimed", kernelIdleTtlMs: 0 });
+		fake.registry.endLiveKernelUse("/tmp", { sessionId: "claimed", kernelIdleTtlMs: 30 });
 	});
 
 	it("gives no notice after disposeAll or an explicit reset", async () => {
