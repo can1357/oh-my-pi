@@ -188,6 +188,47 @@ describe("session lease bridge", () => {
 		}
 	}, 15_000);
 
+	it("enrolls an offline draft after its daemon dropped the first connection", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-dropped-daemon-");
+		const id = Bun.randomUUIDv7();
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
+		expect(release).not.toBeNull();
+		const socket = daemonEndpoint();
+		let attempts = 0;
+		const barrier = Bun.listen({
+			unix: socket,
+			socket: {
+				open(connection) {
+					attempts++;
+					connection.end();
+				},
+				data() {},
+			},
+		});
+		let second: (() => void) | null = null;
+		try {
+			await waitFor(() => attempts >= 1, "dropped daemon connection");
+			barrier.stop(true);
+			fs.rmSync(socket, { force: true });
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"offline draft enrollment after a dropped connection",
+				10_000,
+			);
+			second = storage.claimSession(Bun.randomUUIDv7(), dir.join("second.jsonl"), { draftCwd: dir.path() });
+			expect(second).not.toBeNull();
+		} finally {
+			second?.();
+			release!();
+			barrier.stop(true);
+		}
+	}, 30_000);
+
 	it("exposes draft owners, refuses contention and fenced claims, and reclaims a crashed owner's lease", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-broker-");
