@@ -1005,6 +1005,16 @@ describe("remote compaction input forwarding", () => {
 			[0],
 		],
 		[
+			"keeps tool and effort updates while fitting the tool output immediately before them",
+			[
+				output("call_1", "large tool output".repeat(1_000)),
+				{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			],
+			1_000,
+			[0],
+		],
+		[
 			"scans past a synthetic tool-image attachment to rewrite its output",
 			[
 				output("call_1", "large tool output".repeat(1_000)),

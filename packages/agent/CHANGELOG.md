@@ -12,6 +12,10 @@
 - `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
 - `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
 
+### Fixed
+
+- OpenAI remote compaction can still trim an oversized tool result when a tool or reasoning effort changes immediately afterward.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
