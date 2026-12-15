@@ -20,10 +20,13 @@ const shell = "old shell output\r\npartial> ";
 
 async function session(
 	protocol: "kitty" | "sixel" | "iterm",
-	exitTranscript = true,
-	placeholders = false,
-	screen: "inline" | "fullscreen" = "fullscreen",
+	options: {
+		exitTranscript?: boolean;
+		placeholders?: boolean;
+		screen?: "inline" | "fullscreen";
+	} = {},
 ) {
+	const { exitTranscript = true, placeholders = false, screen = "fullscreen" } = options;
 	const vt = KittyTerminal.createSync({ columns: 16, rows: 6, scrollback: 100 });
 	if (screen === "fullscreen") vt.write(shell);
 	const tail = signal<readonly string[]>([]);
@@ -122,7 +125,7 @@ const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row
 
 describe("inline history with images", () => {
 	it("retires a SIXEL image as a whole as live tool rows push it into history", async () => {
-		await using s = await session("sixel", true, false, "inline");
+		await using s = await session("sixel", { screen: "inline" });
 		s.host.driver.setResizeScrollback("rebuild");
 		await s.host.driver.images.whenEncoded();
 		await s.next(() => {
@@ -180,7 +183,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 	});
 
 	it("keeps Kitty placeholder image and placement IDs on either side of a sheet", async () => {
-		await using s = await session("kitty", true, true);
+		await using s = await session("kitty", { placeholders: true });
 		await s.next(() => s.resize(10, 6));
 		const right = s.vt.cell(7, 0);
 		const left = s.vt.cell(0, 0);
@@ -242,7 +245,7 @@ describe("fullscreen image frames on a real terminal grid", () => {
 
 describe("fullscreen handoff on a real terminal grid", () => {
 	it("suspends onto the original shell cursor, then reuploads in the fresh alternate buffer and can quit without dumping", async () => {
-		await using s = await session("kitty", false);
+		await using s = await session("kitty", { exitTranscript: false });
 		s.host.setMouse("drag");
 		const mark = s.terminal.output.length;
 		await s.host.suspend(async () => {

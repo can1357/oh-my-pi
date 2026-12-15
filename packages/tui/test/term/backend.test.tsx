@@ -522,6 +522,26 @@ describe("TermBackend main surface", () => {
 		expect(driver.frames.at(-1)!.viewport).not.toContain(IMAGE.at(-1)!);
 	});
 
+	it.each([
+		{ after: "rows after the head retire", stable: -3, flush: false, batch: [R, R, "t0", "t1"] },
+		{ after: "flush retires the block", stable: 3, flush: true, batch: [R, R, "t0", "t1", "t2"] },
+	])("still drops a cut anchored draw via carriedEnd when a block's head retired before encoding ($after)", ({ stable, flush, batch }) => {
+		const reply = signal(["h0", "h1", R, R, R, "t0", "t1", "t2"]);
+		const { driver, backend } = mount(() => ({
+			main: <rows key="reply" role="test.image" lines={reply} term={{ stable }} />,
+			dock: <rows key="dock" lines={["dock"]} />,
+		}));
+		expect(driver.frames.at(-1)!.history?.rows).toEqual(["h0", "h1", R]);
+		// Image finishes encoding after its first reserved row already entered history.
+		reply.set(["h0", "h1", ...IMAGE, "t0", "t1", "t2"]);
+		if (flush) backend.flush();
+		else {
+			reply.set([...reply(), "t3", "t4", "t5", "t6"]);
+			backend.renderNow();
+		}
+		expect(driver.frames.at(-1)!.history?.rows).toEqual(batch);
+	});
+
 	it("restores a clipped but unretired image when the live tail becomes shorter", () => {
 		const tail = signal(lines("t", 4));
 		const { driver, backend } = mount(() => ({

@@ -1413,11 +1413,21 @@ export class TermBackend {
 				if (stable !== undefined && stable > skip) {
 					let liveRows = 0;
 					for (let i = live; i < count; i++) liveRows += shownRows(i);
-					// Only the pressure: the separator written with the first rows relieves it too (it may
-					// alone; the block's rows then stay live).
+					// Match row pressure (the separator written with the first rows relieves it too and may
+					// leave the block's rows live). `atomicImageBoundary` can still raise `take` past
+					// `overflow` (by up to `height - 1` rows) to finish a stable anchored image, or drop it
+					// to 0 (letting the live tail clip) when the draw row is not stable or still encoding.
 					const lead = leadAt(live);
 					const overflow = Math.max(0, liveRows - capacity - lead);
 					let take = overflow === 0 ? 0 : rowWise ? Math.min(stable - skip, overflow) : stable - skip;
+					if (take > 0 && this.#options.images?.pending?.()) {
+						for (let r = skip; r < skip + take; r++) {
+							if (holdsImage(block.rows[r]!)) {
+								take = r - skip;
+								break;
+							}
+						}
+					}
 					if (take > 0) take = Math.max(0, atomicImageBoundary(block.rows, skip + take, stable, height) - skip);
 					if (settled && skip + take >= block.rows.length) retireWhole();
 					else if (take > 0 || lead > 0) {
