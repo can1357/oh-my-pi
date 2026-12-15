@@ -3270,6 +3270,13 @@ export interface GlobOptions {
    * mention them.
    */
   includeNodeModules?: boolean
+  /**
+   * Glob patterns of files and directories to leave out, relative to `path`:
+   * one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
+   * `/` anchors it to `path` (`/vendor`); a matched directory is not
+   * entered.
+   */
+  exclude?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
