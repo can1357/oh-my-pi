@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AppendOnlyContextManager` and `InheritedToolDescriptions` have been removed; pin tool specs with `Agent.commitWireTools()` instead.
+
+### Added
+
+- `WireTools`, the committed tool head requests send, with `Agent.commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()` and `adoptWireTools()` to pin, carry, preview, restore and inherit it.
+- `wireToolsHash`, `systemPromptHash`, `wireModelKey` and `sameToolSchemas` helpers for comparing committed heads.
+- `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` report each model request as it is handed to the provider, after the before-model-call gate.
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

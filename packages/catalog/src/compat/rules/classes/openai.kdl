@@ -81,6 +81,19 @@ class "openai" {
 	revision ">=6.2" {
 		uncached-instructions #true
 	}
+	// Developer-role `additional_tools` input items add tools at a point in the conversation,
+	// keeping top-level `tools` (and the cached prefix) unchanged. Documented with tool search,
+	// which the Responses API supports from GPT-5.4.
+	// https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input
+	// verified (2026-12-15): live requests through OpenRouter (gpt-5.4-mini, gpt-5.6-luna) and
+	// OpenCode Go (gpt-5.6-luna, gpt-6-luna) called a tool declared only by such an item and kept
+	// the cached prefix. ChatGPT's backend takes the item already (Responses Lite). Other hosts,
+	// proxies included, are unverified: one could strip the item silently, hiding the tool.
+	on "openai" "openai-codex" "opencode-go" {
+		revision ">=5.4" {
+			supports-additional-tools #true
+		}
+	}
 	// GPT-6.2 drops a reasoning item from a later request when content before it
 	// was inserted or edited; the API reports the drop as `input_transformations`
 	// with `prefix_mismatch`. Prefix-bound models keep already-sent tool results
