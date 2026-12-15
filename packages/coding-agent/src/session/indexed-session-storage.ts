@@ -291,27 +291,33 @@ export class IndexedSessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	async readText(path: string): Promise<string> {
-		if (!this.#index.has(path)) throw enoent(path);
-		await this.#awaitPath(path);
+	async #settledTitle(path: string): Promise<SessionTitleUpdate | undefined> {
+		let pending = this.#pathPending.get(path);
+		while (pending) {
+			await pending;
+			pending = this.#pathPending.get(path);
+		}
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
+		return titleUpdateForIndex(entry);
+	}
+
+	async readText(path: string): Promise<string> {
+		const title = await this.#settledTitle(path);
 		const content = await this.#backend.readFull(path);
 		if (content === null) throw enoent(path);
-		const title = titleUpdateForIndex(entry);
 		return title ? overlayTitleSlotContent(content, title) : content;
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		if (!this.#index.has(path)) throw enoent(path);
 		const prefixLimit = normalizeByteLimit(prefixBytes);
 		const suffixLimit = normalizeByteLimit(suffixBytes);
-		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
-		await this.#awaitPath(path);
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (prefixLimit === 0 && suffixLimit === 0) {
+			if (!this.#index.has(path)) throw enoent(path);
+			return ["", ""];
+		}
+		const title = await this.#settledTitle(path);
 		const [prefix, suffix] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
-		const title = titleUpdateForIndex(entry);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
 	}
 

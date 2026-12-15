@@ -355,49 +355,50 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
-	it("does not expose a revoked optimistic title through indexed reads", async () => {
-		const backend = new FakeBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		await manager.ensureOnDisk();
-		await storage.drain();
-		const file = manager.getSessionFile()!;
-		const backendTitle = () => parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title;
-		const indexTitle = async () => parseSessionContent(await storage.readText(file)).titleSlot?.title;
-		let allowed = true;
-		const commitGuard = () => allowed;
-		await storage.updateSessionTitle(
-			file,
-			{ title: "Before", source: "user", updatedAt: "t2" },
-			{
-				commitGuard: () => true,
-			},
-		);
-		await storage.drain();
-		expect(backendTitle()).toBe("Before");
-		const revoked = storage.updateSessionTitle(
-			file,
-			{ title: "Revoked", source: "user", updatedAt: "t3" },
-			{ commitGuard },
-		);
-		let fullRead!: ReturnType<IndexedSessionStorage["readText"]>;
-		let slicesRead!: ReturnType<IndexedSessionStorage["readTextSlices"]>;
-		let zeroRead!: ReturnType<IndexedSessionStorage["readTextSlices"]>;
-		queueMicrotask(() => {
-			fullRead = storage.readText(file);
-			slicesRead = storage.readTextSlices(file, 512, 8);
-			zeroRead = storage.readTextSlices(file, 0, 0);
-			allowed = false;
-		});
-		await revoked;
-		expect(await zeroRead).toEqual(["", ""]);
-		expect(parseSessionContent(await fullRead).titleSlot?.title).toBe("Before");
-		const [prefix] = await slicesRead;
-		expect(parseSessionContent(prefix).titleSlot?.title).toBe("Before");
-		await storage.drain();
-		expect(backendTitle()).toBe("Before");
-		expect(await indexTitle()).toBe("Before");
-		await manager.close();
-	});
+	it.each(["before admission", "during publication"])(
+		"does not expose a revoked optimistic title through indexed reads: %s",
+		async timing => {
+			const backend = new FakeBackend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+			await manager.ensureOnDisk();
+			await storage.drain();
+			const file = manager.getSessionFile()!;
+			const backendTitle = () => parseSessionContent(backend.files.get(file) ?? "").titleSlot?.title;
+			const indexTitle = async () => parseSessionContent(await storage.readText(file)).titleSlot?.title;
+			let allowed = true;
+			const commitGuard = () => allowed;
+			await storage.updateSessionTitle(
+				file,
+				{ title: "Before", source: "user", updatedAt: "t2" },
+				{
+					commitGuard: () => true,
+				},
+			);
+			await storage.drain();
+			expect(backendTitle()).toBe("Before");
+			const revoked = storage.updateSessionTitle(
+				file,
+				{ title: "Revoked", source: "user", updatedAt: "t3" },
+				{ commitGuard },
+			);
+			if (timing === "during publication") await Promise.resolve();
+			const fullRead = storage.readText(file);
+			const slicesRead = storage.readTextSlices(file, 512, 8);
+			const zeroRead = storage.readTextSlices(file, 0, 0);
+			queueMicrotask(() => {
+				allowed = false;
+			});
+			await revoked;
+			expect(await zeroRead).toEqual(["", ""]);
+			expect(parseSessionContent(await fullRead).titleSlot?.title).toBe("Before");
+			const [prefix] = await slicesRead;
+			expect(parseSessionContent(prefix).titleSlot?.title).toBe("Before");
+			await storage.drain();
+			expect(backendTitle()).toBe("Before");
+			expect(await indexTitle()).toBe("Before");
+			await manager.close();
+		},
+	);
 });
