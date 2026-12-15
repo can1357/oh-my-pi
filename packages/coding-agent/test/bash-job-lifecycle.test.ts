@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AsyncJobManager, holdsOwnerRun } from "../src/async";
+import { AsyncJobManager } from "../src/async";
 import { buildJobResult } from "../src/async/job-control";
-import { computeOwnerWake } from "../src/session/owner-wake";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
@@ -185,47 +184,6 @@ it("in an external host, a strict-scope `&` child holds the run only when the ho
 	const heldChild = waiting.details?.backgroundJobs?.[0];
 	if (!heldChild) throw new Error("expected a published child");
 	expect(manager.getJob(heldChild.id)?.holdsRun).toBe(true);
-});
-
-it("external host with --wait-async opt-in: finite child holds and wakes (#22872)", async () => {
-	const command = "(echo done > marker; sleep 1) & sleep 0.3";
-	const tool = new BashTool({
-		...session(),
-		backgroundLifecycle: "externalHost",
-		timedPromotion: false,
-		waitShellJobs: true,
-	});
-	const result = await tool.execute("wait-async-child", { command, timeout: 2 });
-	const child = result.details?.backgroundJobs?.[0];
-	if (!child) throw new Error("expected a published child");
-	const job = manager.getJob(child.id);
-	if (!job) throw new Error("expected a registered job");
-	expect(job.holdsRun).toBe(true);
-	expect(holdsOwnerRun(job)).toBe(true);
-	expect(computeOwnerWake(manager, undefined, job.ownerId).jobs).toContain(job.id);
-	await job.promise;
-	expect(job.status).toBe("completed");
-	// `holdsRun: true` is what routes the completion through the session's
-	// "async-result" sink instead of "passive-job-result", which an external
-	// host drops at idle/run-close. This in-process assertion does not observe
-	// a wake; the observed model wake is covered end-to-end by
-	// test/modes/rpc-wait-async.test.ts through the launch guard.
-	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
-});
-
-it("external host without --wait-async: finite child stays passive and does not wake (#22872)", async () => {
-	const command = "(echo done > marker; sleep 1) & sleep 0.3";
-	const tool = new BashTool({ ...session(), backgroundLifecycle: "externalHost", timedPromotion: false });
-	const result = await tool.execute("passive-child", { command, timeout: 2 });
-	const child = result.details?.backgroundJobs?.[0];
-	if (!child) throw new Error("expected a published child");
-	const job = manager.getJob(child.id);
-	if (!job) throw new Error("expected a registered job");
-	expect(job.holdsRun).toBe(false);
-	expect(holdsOwnerRun(job)).toBe(false);
-	expect(computeOwnerWake(manager, undefined, job.ownerId).jobs).not.toContain(job.id);
-	manager.cancel(child.id);
-	await job.promise;
 });
 
 it("publishes children of eval sh without substituting their status for the root's", async () => {
