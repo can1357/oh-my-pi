@@ -9,7 +9,8 @@ import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { defer, hostContext, joinRawGuest, runDeferred, startHost } from "../helpers/tcodingagen21";
-import { type FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { unthrottle } from "../helpers/ucodingagen12";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { HIGH_WATER_MARK, instrumentRelay, waitFor } from "./helpers/throttled-host";
 
 const MiB = 1024 * 1024;
@@ -23,16 +24,6 @@ afterEach(async () => {
 		uninstallInMemoryRelay();
 	}
 });
-
-/** Lift a throttled host socket's backpressure for good: every write drains at once. */
-function unthrottle(ws: FakeWebSocket): void {
-	const send = ws.send.bind(ws);
-	ws.send = data => {
-		send(data);
-		ws.bufferedAmount = 0;
-	};
-	ws.bufferedAmount = 0;
-}
 
 it("resends the state a backpressured send queue displaced, so an idle guest sees the queue empty", async () => {
 	const probe = instrumentRelay(installInMemoryRelay(), { throttle: true });
