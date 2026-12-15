@@ -285,6 +285,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		oldText: file.oldText,
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
+		...(file.rejection ? { rejected: file.rejection } : {}),
 		meta: outputMeta()
 			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
 			.get(),
@@ -304,9 +305,17 @@ function aggregateDetails(
 	const perFileResults = files.map(file =>
 		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
+	const rejections = files.filter(file => file.rejection);
+	const rejected =
+		rejections.length === 0
+			? undefined
+			: files.length === 1
+				? rejections[0].rejection
+				: rejections.map(file => `${file.displayPath}: ${file.rejection}`).join("\n\n");
 	if (perFileResults.length === 1) {
 		const [file] = perFileResults;
 		return {
+			...(rejected ? { rejected } : {}),
 			diff: file.diff,
 			firstChangedLine: file.firstChangedLine,
 			diagnostics: file.diagnostics,
@@ -322,6 +331,7 @@ function aggregateDetails(
 		};
 	}
 	return {
+		...(rejected ? { rejected } : {}),
 		diff: perFileResults
 			.map(file => file.diff)
 			.filter(Boolean)
@@ -875,9 +885,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		// Rejected operations beside applied ones: the result is an error,
+		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
+			...(details?.rejected ? { isError: true } : {}),
 		};
 		const record = createEditBlackboxRecorder(this.session, this.mode, params);
 		const notes: string[] = [];

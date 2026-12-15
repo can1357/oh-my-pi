@@ -222,10 +222,13 @@ async function resizeAnthropicImageMessage(
  * Clamp every image a Claude reader would receive to the host's contract.
  * Limits the model's policy leaves unset fall back to the canonical Anthropic
  * API. Returns `context` itself when nothing needed resizing.
+ * `onTightCapResize` fires when the many-image cap, tighter than the host's
+ * per-image limit, applied and re-encoded at least one image.
  */
 export async function prepareAnthropicImageContext(
 	context: Context,
 	model: Model<"anthropic-messages">,
+	onTightCapResize?: () => void,
 ): Promise<Context> {
 	if (!model.input.includes("image")) return context;
 	const imageCount = countAnthropicImageBlocks(context.messages);
@@ -254,6 +257,7 @@ export async function prepareAnthropicImageContext(
 		}),
 	);
 	if (!changed) return context;
+	if (maxDimension < hostMaxDimension) onTightCapResize?.();
 	logger.debug("anthropic: resized oversized images", {
 		imageCount,
 		resized: state.resized,

@@ -240,16 +240,18 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 	const role = field.multi ? "omp.ask.check" : "omp.ask.option";
 	// The highlight: the row the keys are on; a dropdown's is its current option, when it has one.
 	const chosen = dropdown ? [...answer.checked][0] : row;
+	const note = model.note();
+	const noting = note && note.field === index ? note : undefined;
 	const items = field.options.map((option, i) => {
 		const checked = answer.checked.has(i);
-		// A note counts once its option is chosen; until then it is a draft.
-		const note = answer.notes.get(i);
+		// Any option takes a note, chosen or not: a remark on what it proposes. The one being written shows in its editor.
+		const saved = noting?.option === i ? undefined : answer.notes.get(i);
 		const detail: TspSpan[] | undefined =
-			note === undefined
+			saved === undefined
 				? undefined
 				: [
-						{ s: "dim", t: checked ? "  ✎ " : "  ✎ draft · " },
-						...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: note }]),
+						{ s: "dim", t: "  ✎ " },
+						...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: saved }]),
 					];
 		return (
 			<item
@@ -282,17 +284,45 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			/>,
 		);
 	}
+	// The note being written opens right under its option: the list splits there, the rest after the editor.
+	const split = noting && !dropdown ? noting.option + 1 : items.length;
+	const list = {
+		role: "omp.ask.options",
+		selected: chosen === undefined ? undefined : chosen === OTHER_ROW ? "other" : `o${chosen}`,
+		onSelect: (item: string) => model.select(index, item, false),
+		onActivate: (item: string) => model.select(index, item, true),
+	};
 	const out: JSXNode[] = [
-		<list
-			key={`f${index}`}
-			role="omp.ask.options"
-			selected={chosen === undefined ? undefined : chosen === OTHER_ROW ? "other" : `o${chosen}`}
-			onSelect={item => model.select(index, item, false)}
-			onActivate={item => model.select(index, item, true)}
-		>
-			{items}
+		<list key={`f${index}`} {...list}>
+			{items.slice(0, split)}
 		</list>,
 	];
+	if (noting)
+		out.push(
+			<text
+				role="omp.ask.note"
+				wrap="word"
+				text={`Note for ${flattenLine(spansText(field.options[noting.option]!.label))}`}
+			/>,
+			<col role="omp.field">
+				<editor
+					key="input"
+					sendable={false}
+					maxLines={4}
+					text={noting.line.text}
+					cursor={noting.line.cursor}
+					decor={editorDecor(noting.document)}
+					onEdit={edit => model.edit({ kind: "note" }, edit)}
+					{...vimProps(model, { kind: "note" }, noting.line.cursor)}
+				/>
+			</col>,
+		);
+	if (split < items.length)
+		out.push(
+			<list key={`f${index}.rest`} {...list}>
+				{items.slice(split)}
+			</list>,
+		);
 	if (!dropdown && row === OTHER_ROW)
 		out.push(
 			<input
@@ -305,28 +335,6 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
 			/>,
 		);
-	const note = model.note();
-	if (note && note.field === index) {
-		out.push(
-			<text
-				role="omp.ask.note"
-				wrap="word"
-				text={`Note for ${flattenLine(spansText(field.options[note.option]!.label))}`}
-			/>,
-			<col role="omp.field">
-				<editor
-					key="input"
-					sendable={false}
-					maxLines={dropdown ? 3 : 1}
-					text={note.line.text}
-					cursor={note.line.cursor}
-					decor={editorDecor(note.document)}
-					onEdit={edit => model.edit({ kind: "note" }, edit)}
-					{...vimProps(model, { kind: "note" }, note.line.cursor)}
-				/>
-			</col>,
-		);
-	}
 	return out;
 }
 
@@ -473,7 +481,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 	if (model.note())
 		return (
 			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
-				<text role="omp.ask.note" text={noteEditHint(model)} />
+				<text role="omp.ask.note" text={noteEditHint()} />
 				<ActionButton
 					id="cancel"
 					label="Keep"

@@ -6,13 +6,18 @@
  * type-to-search once the options outgrow the visible rows.
  *
  * A plain list is a `picker` sheet. Inline selectors (shown in the dock so
- * content above stays visible), selectors with a slider (a left/right choice
- * alongside the option, as `tabs`) and timed ones (a countdown in the head)
- * are a `card` holding a `list`.
+ * content above stays visible; every selector in Tern, over its composer),
+ * selectors with a slider (a left/right choice alongside the option, as
+ * `tabs`) and timed ones (a countdown in the head) are a dock card
+ * (`omp.overlay.hook-select`: the title and its detail over a `list` and an
+ * action bar, Cancel and Select). A confirm card (`omp.overlay.hook-confirm`)
+ * holds no list: its options are the bar's buttons, the highlighted one the
+ * default.
  *
- * Keys are the selector's own (↑/↓ skip disabled rows and stop at the ends);
- * a pointer pick on the list or Enter selects. A countdown restarts on every
- * key or pick and selects the highlighted option when it runs out.
+ * Keys are the selector's own (↑/↓ skip disabled rows and stop at the ends;
+ * ←/→ move between a confirm's buttons); a pointer pick on the list or a
+ * button, or Enter, selects. A countdown restarts on every key or pick and
+ * selects the highlighted option when it runs out.
  */
 import {
 	batch,
@@ -25,7 +30,6 @@ import {
 	read,
 	type Reactive,
 	signal,
-	type UiEvent,
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -40,7 +44,10 @@ import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
 import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
-import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
+import { cancelKbd, confirmKbd } from "../../keys/hints";
+import { keyTitle } from "../../styles/panels/common";
+import { ActionButton } from "../panels/common";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
 export interface HookSelectorOption {
@@ -79,6 +86,8 @@ export interface HookSelectorProps {
 	readonly markableCount?: number;
 	/** A dock card instead of a picker sheet. */
 	readonly inline?: boolean;
+	/** A yes/no question: the card asks it with its options as the action bar's buttons, no list. */
+	readonly confirm?: boolean;
 	/** Milliseconds until the highlighted option is selected (restarted by every key). */
 	readonly timeout?: number;
 	onTimeout?(): void;
@@ -94,18 +103,6 @@ function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 	if (typeof option === "string") return { label: option };
 	const description = option.description?.trim();
 	return description ? { label: option.label, description } : { label: option.label };
-}
-
-/** A key hint: keys (each its keycaps, TSP key names) and what they do. */
-function hint(keys: readonly string[][], label: string): JSXNode {
-	return (
-		<row align="center" gap="xs">
-			{keys.map(key => (
-				<kbd keys={key} />
-			))}
-			<text spans={[{ t: label, s: "muted" }]} />
-		</row>
-	);
 }
 
 export function HookSelector(props: HookSelectorProps): JSXNode {
@@ -260,12 +257,15 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			case "enter":
 				pick();
 				return true;
+			// A confirm's buttons run right to left in option order (the first, the default, rightmost).
 			case "left":
-				if (slider) moveSlider(-1);
+				if (props.confirm) cursor.set(menuMove(visible().length, cursor(), 1, isDisabled, true));
+				else if (slider) moveSlider(-1);
 				else props.onLeft?.();
 				return true;
 			case "right":
-				if (slider) moveSlider(1);
+				if (props.confirm) cursor.set(menuMove(visible().length, cursor(), -1, isDisabled, true));
+				else if (slider) moveSlider(1);
 				else props.onRight?.();
 				return true;
 		}
@@ -287,6 +287,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		if (act === "close" || act === "cancel") props.onCancel();
 		else if (act === "clear") clearSearch();
 		else if (act === "confirm") pick();
+		else if (act.startsWith("pick:")) focus(act.slice("pick:".length), true);
 	};
 
 	const term = (): HookLookTerm => {
@@ -356,28 +357,49 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		);
 	}
 
-	const onEvent = (event: UiEvent): void => {
-		if (event.type === "action") onAction(event.act);
-	};
 	const listSelected = (): string | null => {
 		const index = selectedIndex();
 		return index === undefined || disabled.has(index) ? null : String(index);
 	};
+	const confirmKey = getKeybindings().keysFor("tui.select.confirm")[0] ?? "enter";
+	const cancelKey = getKeybindings().keysFor("tui.select.cancel")[0] ?? "escape";
+	/** A confirm's options as buttons, the first (the default) rightmost; the highlighted one is primary. */
+	const optionButtons = (): JSXNode =>
+		options
+			.map((option, index) => {
+				const label = plainInlineMarkdown(option.label);
+				const highlighted = (): boolean => selectedIndex() === index;
+				return (
+					<ActionButton
+						id={`pick:${index}`}
+						label={label}
+						title={() => (highlighted() ? `${label}  ${keyTitle(confirmKey)}` : label)}
+						tone={() => (highlighted() ? "accent" : undefined)}
+						disabled={disabled.has(index) ? "Not available" : undefined}
+					/>
+				);
+			})
+			.reverse();
 	return (
-		<card
-			role="omp.overlay.hook-select"
-			head={timed ? undefined : plainTitle}
+		<col
+			role={props.confirm ? "omp.overlay.hook-confirm" : "omp.overlay.hook-select"}
 			term={term}
 			onKey={onKey}
-			onEvent={onEvent}
+			onAction={onAction}
 		>
-			{timed && (
-				<row key="head" gap="sm" align="baseline">
-					<text text={plainTitle} />
-					<elapsed age={-(props.timeout ?? 0)} format="short" />
+			<col key="head" role="omp.hook-select.head" gap="xs">
+				<row key="line" align="baseline" gap="md">
+					<text key="title" role="omp.hook-select.title" grow={1} wrap="word" spans={[{ t: plainTitle }]} />
+					{timed && (
+						<row key="timer" role="omp.hook-select.timer">
+							<elapsed age={-(props.timeout ?? 0)} format="short" />
+						</row>
+					)}
 				</row>
-			)}
-			{details.length > 0 && <text key="detail" spans={[{ t: details.join("\n"), s: "accent" }]} wrap="word" />}
+				{details.length > 0 && (
+					<text key="detail" role="omp.hook-select.detail" spans={[{ t: details.join("\n") }]} wrap="word" />
+				)}
+			</col>
 			{slider?.caption && <text key="slider-caption" spans={[{ t: stripEscapes(slider.caption), s: "dim" }]} />}
 			{slider && (
 				<tabs
@@ -405,33 +427,50 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					/>
 				) : null;
 			}}
-			<list
-				key="list"
-				selected={listSelected}
-				filter={() => search().text.trim() || undefined}
-				empty="No matching options"
-				max={{ lines: maxVisible }}
-				// A pointer pick on the card's list does what highlighting the option and pressing Enter does.
-				onSelect={id => focus(id, true)}
-				onActivate={id => focus(id, true)}
-			>
-				<For each={visible}>{index => <OptionItem index={index} />}</For>
-			</list>
+			{!props.confirm && (
+				<list
+					key="list"
+					role="omp.hook-select.options"
+					selected={listSelected}
+					filter={() => search().text.trim() || undefined}
+					empty="No matching options"
+					max={{ lines: maxVisible }}
+					// A pointer pick on the card's list does what highlighting the option and pressing Enter does.
+					onSelect={id => focus(id, true)}
+					onActivate={id => focus(id, true)}
+				>
+					<For each={visible}>{index => <OptionItem index={index} />}</For>
+				</list>
+			)}
 			{() =>
 				search().text ? (
 					<text key="search" spans={[{ t: "Search: ", s: "dim" }, { t: search().text }]} wrap="none" />
 				) : null
 			}
-			{props.helpText !== undefined ? (
-				<text key="hints" spans={[{ t: stripEscapes(props.helpText), s: "dim" }]} wrap="word" />
-			) : (
-				<row key="hints" role="omp.overlay.hints" gap="md" wrap={true}>
-					{hint([actionKbd("tui.select.up", "up"), actionKbd("tui.select.down", "down")], "navigate")}
-					{hint([confirmKbd()], "select")}
-					{hint([cancelKbd()], "cancel")}
-				</row>
-			)}
-		</card>
+			<row key="actions" role="omp.actions" align="center" gap="sm">
+				{props.helpText !== undefined && (
+					<text key="help" spans={[{ t: stripEscapes(props.helpText), s: "muted" }]} truncate="end" lines={1} />
+				)}
+				<spacer grow={1} />
+				{props.confirm
+					? optionButtons()
+					: [
+							<ActionButton
+								id="cancel"
+								label="Cancel"
+								title={`Cancel  ${keyTitle(cancelKey)}`}
+								keys={cancelKbd()}
+							/>,
+							<ActionButton
+								id="confirm"
+								label="Select"
+								title={`Select  ${keyTitle(confirmKey)}`}
+								tone="accent"
+								keys={confirmKbd()}
+							/>,
+						]}
+			</row>
+		</col>
 	);
 
 	function OptionItem(itemProps: { index: number }): JSXNode {

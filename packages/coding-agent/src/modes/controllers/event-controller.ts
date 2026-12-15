@@ -337,10 +337,15 @@ function mergeRules(rules: readonly NotificationRule[], added: readonly Notifica
  * throttle; the raw text stays in the transcript message and logs.
  */
 function usageLimitLabel(errorMessage: string, provider?: string, baseUrl?: string): string {
-	const subject = provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)} account` : "Account";
 	const resetMs = extractProviderRetryHint(provider, errorMessage, baseUrl);
 	const reset = resetMs !== undefined && resetMs > 0 ? `; resets in ${formatDuration(resetMs)}` : "";
-	return `${subject} usage limit reached${reset}`;
+	return `${usageLimitSubject(provider)}${reset}`;
+}
+
+/** {@link usageLimitLabel} without its reset time: `Anthropic account usage limit reached`. */
+function usageLimitSubject(provider?: string): string {
+	const subject = provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)} account` : "Account";
+	return `${subject} usage limit reached`;
 }
 
 export class EventController {
@@ -644,7 +649,7 @@ export class EventController {
 				this.ctx.statusLine.refresh();
 			},
 			retry_fallback_applied: e => this.#handleRetryFallbackApplied(e),
-			retry_fallback_succeeded: e => this.#handleRetryFallbackSucceeded(e),
+			retry_fallback_succeeded: async () => {},
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
@@ -3617,28 +3622,30 @@ export class EventController {
 			event.errorId !== undefined
 				? AIError.is(event.errorId, AIError.Flag.UsageLimit)
 				: AIError.isUsageLimit(event.errorMessage);
+		const startedAt = Date.now();
+		// A usage limit's reset counts down with the row instead of freezing at its first reading.
+		const resetMs = usageLimit
+			? extractProviderRetryHint(
+					provider,
+					event.errorMessage,
+					model?.provider === provider ? model?.baseUrl : undefined,
+				)
+			: undefined;
 		const reason = previewLine(
-			sanitizeText(
-				usageLimit
-					? usageLimitLabel(
-							event.errorMessage,
-							provider,
-							model?.provider === provider ? model?.baseUrl : undefined,
-						)
-					: event.errorMessage,
-			),
+			sanitizeText(usageLimit ? usageLimitSubject(provider) : event.errorMessage),
 			TRUNCATE_LENGTHS.CONTENT,
 		);
 		// Replaces the turn's row with the countdown.
 		this.ctx.showWorking("retry", {
 			label: `Retrying (${event.attempt}/${event.maxAttempts})`,
-			startedAt: Date.now(),
+			startedAt,
 			variant: {
 				kind: "retry",
 				attempt: event.attempt,
 				max: event.maxAttempts,
 				delayMs: event.delayMs,
 				reason: reason || undefined,
+				...(resetMs !== undefined && resetMs > 0 ? { resetAt: startedAt + resetMs } : {}),
 			},
 			interruptKey: this.ctx.maintenanceInterruptKey(),
 		});
@@ -3733,12 +3740,6 @@ export class EventController {
 			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 			: "";
 		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
-	}
-
-	async #handleRetryFallbackSucceeded(
-		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
-	): Promise<void> {
-		this.ctx.showStatus(`Fallback succeeded on ${event.model}`, feedback.hint);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

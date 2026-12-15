@@ -2153,7 +2153,7 @@ export async function compact(
 				}
 				const codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt, messages, tools: requestTools },
+					{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
 						forceReasoningOff:
@@ -2192,7 +2192,7 @@ export async function compact(
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
-				{ systemPrompt, messages, tools: requestTools },
+				{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
 				turnOptions,
 				summaryOptions.providerSessionState,
 			);

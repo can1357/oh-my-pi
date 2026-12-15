@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- TSP `diff` props take `stream` while the diff is still arriving, so Tern keeps an auto layout unified until it is complete.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

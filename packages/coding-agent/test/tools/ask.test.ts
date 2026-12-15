@@ -199,6 +199,15 @@ describe("AskTool form dialog", () => {
 		expect(result.details?.notes).toEqual(notes);
 	});
 
+	it("tells the model a note sits on an unchosen option, keeping the note's lines", async () => {
+		const notes = [
+			{ name: "store", question: "Session store", option: "Postgres", unchosen: true, text: "too heavy\n\tfor now" },
+		];
+		const result = await ask({ formDialog: async () => ({ data: { store: "sqlite" }, notes }) });
+
+		expect(text(result)).toEndWith("- Session store: Postgres [store] (not chosen) — too heavy\n  for now");
+	});
+
 	it("gives no answer when a timeout leaves a required field empty", async () => {
 		const result = await ask(
 			{ formDialog: async () => ({ data: { transport: "" }, timedOut: true }) },
