@@ -35,6 +35,9 @@ use super::{
 	release_guard, route, skylight,
 };
 
+#[path = "../gesture/macos.rs"]
+mod gesture_route;
+
 pub(super) struct MacInput {
 	source:          CFRetained<CGEventSource>,
 	/// iPhone Mirroring windows (pid, window id) a takeover pointer call
