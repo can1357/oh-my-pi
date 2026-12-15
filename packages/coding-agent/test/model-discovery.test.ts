@@ -4027,4 +4027,205 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("github-copilot", cachedAlias.id)).toBeUndefined();
 		expect(registry.find("github-copilot", base.id)?.headers).toEqual(base.headers);
 	});
+	describe("extension discovery ownership", () => {
+		const URL = "https://runtime.example/v1";
+		const runtime = (fetchDynamicModels: () => Promise<readonly ReturnType<typeof row>[]>, apiKey = "key-a") => ({
+			baseUrl: URL,
+			api: "anthropic-messages" as const,
+			apiKey,
+			fetchDynamicModels,
+		});
+		const row = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+
+		test("a superseded in-flight extension fetch does not write its cache row", async () => {
+			const started = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				"anthropic",
+				runtime(async () => {
+					started.resolve();
+					await held.promise;
+					return [row("extension-stale-4172")];
+				}),
+				"ext://owner",
+			);
+			const inFlight = registry.refreshProvider("anthropic", "online");
+			await started.promise;
+			// The source and key own this cache row; the fetch below completes after they go.
+			const namespace = `anthropic:runtime-v3:${Bun.hash(`ext://owner\0${URL}\0key-a`).toString(36)}`;
+			registry.unregisterProvider("anthropic");
+			held.resolve();
+			await inFlight;
+			expect(readModelCache(namespace, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toBeNull();
+		});
+
+		test("a changed extension key cannot reuse the prior key's warm list", async () => {
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				"anthropic",
+				runtime(async () => [row("key-a-4172")]),
+				"ext://owner",
+			);
+			await registry.refreshProvider("anthropic", "online");
+			let calls = 0;
+			const second = runtime(async () => {
+				calls++;
+				return [row("key-b-4172")];
+			}, "key-b");
+			registry.registerProvider("anthropic", second, "ext://owner");
+			await registry.refreshProvider("anthropic", "online-if-uncached");
+			expect(calls).toBe(1);
+			expect(registry.find("anthropic", "key-a-4172")).toBeUndefined();
+			expect(registry.find("anthropic", "key-b-4172")).toBeDefined();
+		});
+	});
+
+	describe("a vendor-protocol entry an extension lists itself", () => {
+		const ROOT = "https://gateway.example/team/v1";
+		const NAME = "claude-team";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const runtimeRow = {
+			id: "runtime-anthropic-4172",
+			name: "Runtime model",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		};
+
+		test("the extension list takes precedence over inferred discovery, including periodic refresh", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const fetch = routes({ [`${ROOT}*`]: { data: [{ id: "claude-old-endpoint-4172" }] } });
+			let runtimeCalls = 0;
+			vi.useFakeTimers();
+			try {
+				const registry = newRegistry(fetch);
+				registry.registerProvider(
+					NAME,
+					{
+						baseUrl: ROOT,
+						api: "anthropic-messages",
+						fetchDynamicModels: async () => {
+							runtimeCalls++;
+							return [{ ...runtimeRow }];
+						},
+					},
+					"ext://roster-test",
+				);
+				await registry.refreshProvider(NAME, "online");
+				expect(fetch.to(ROOT)).toHaveLength(0);
+				expect(runtimeCalls).toBe(1);
+				expect(registry.find(NAME, runtimeRow.id)).toBeDefined();
+				expect(registry.find(NAME, "claude-old-endpoint-4172")).toBeUndefined();
+				vi.advanceTimersByTime(30 * 60 * 1000);
+				await registry.awaitBackgroundRefresh();
+				expect(fetch.to(ROOT)).toHaveLength(0);
+				expect(runtimeCalls).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		test("a warm inferred roster leaves when an extension takes discovery, even if its fetch fails", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const fetch = routes({ [`${ROOT}*`]: { data: [{ id: "claude-inferred-4172" }] } });
+			await newRegistry(fetch).refreshProvider(NAME, "online");
+			const registry = newRegistry(offline);
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeDefined();
+			registry.registerProvider(
+				NAME,
+				{
+					baseUrl: ROOT,
+					api: "anthropic-messages",
+					fetchDynamicModels: async () => {
+						throw new Error("extension offline");
+					},
+				},
+				"ext://roster-test",
+			);
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+			await registry.refreshProvider(NAME, "online");
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+		});
+
+		test("a forced reload does not hydrate the inferred list over the extension", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const fetch = routes({ [`${ROOT}*`]: { data: [{ id: "claude-old-endpoint-4172" }] } });
+			await newRegistry(fetch).refreshProvider(NAME, "online");
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				NAME,
+				{
+					baseUrl: ROOT,
+					api: "anthropic-messages",
+					fetchDynamicModels: async () => {
+						throw new Error("extension offline");
+					},
+				},
+				"ext://roster-test",
+			);
+			await registry.refreshProvider(NAME, "online", { refreshCommandCredentials: true });
+			expect(registry.find(NAME, "claude-old-endpoint-4172")).toBeUndefined();
+		});
+
+		test("re-registering the same extension fetcher keeps its listed models without a refresh", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const registry = newRegistry(routes({ [`${ROOT}*`]: { data: [{ id: "claude-inferred-4172" }] } }));
+			const extension = () => ({
+				baseUrl: ROOT,
+				api: "anthropic-messages" as const,
+				fetchDynamicModels: async () => [{ ...runtimeRow }],
+			});
+			const rows = () =>
+				registry
+					.getAll()
+					.filter(model => model.provider === NAME)
+					.map(model => model.id);
+			registry.registerProvider(NAME, extension(), "ext://same-source");
+			await registry.refreshProvider(NAME, "online");
+			expect(rows()).toEqual([runtimeRow.id]);
+			registry.registerProvider(NAME, extension(), "ext://same-source");
+			expect(rows()).toEqual([runtimeRow.id]);
+		});
+
+		test("a handoff to another extension source does not bring the warm inferred roster back", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			await newRegistry(routes({ [`${ROOT}*`]: { data: [{ id: "claude-inferred-4172" }] } })).refreshProvider(
+				NAME,
+				"online",
+			);
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				NAME,
+				{ baseUrl: ROOT, api: "anthropic-messages", fetchDynamicModels: async () => [{ ...runtimeRow }] },
+				"ext://owner-a",
+			);
+			await registry.refreshProvider(NAME, "online");
+			expect(registry.find(NAME, runtimeRow.id)).toBeDefined();
+			registry.registerProvider(
+				NAME,
+				{
+					baseUrl: ROOT,
+					api: "anthropic-messages",
+					fetchDynamicModels: async () => {
+						throw new Error("extension b offline");
+					},
+				},
+				"ext://owner-b",
+			);
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+			await registry.refreshProvider(NAME, "online");
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+		});
+	});
 });

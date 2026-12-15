@@ -2821,6 +2821,13 @@ export class ModelRegistry {
 		};
 	}
 
+	/** Explicit discovery wins over extensions; inferred vendor discovery does not. */
+	#activeConfiguredDiscoveries(): DiscoveryProviderConfig[] {
+		return this.#discoverableProviders.filter(
+			provider => !provider.vendorProtocol || !this.#runtimeModelManagers.has(provider.provider),
+		);
+	}
+
 	/**
 	 * Providers whose roster is their endpoint's list: built-in providers at
 	 * another endpoint, and models.yml entries that name a vendor protocol and an
@@ -2829,7 +2836,7 @@ export class ModelRegistry {
 	#endpointRosterProviders(): string[] {
 		const providers = new Set([...this.#providerOverrides.keys(), ...this.#runtimeProviderOverrides.keys()]);
 		const rosters = [...providers].filter(providerId => this.#takesRosterFromEndpoint(providerId));
-		for (const discovery of this.#discoverableProviders) {
+		for (const discovery of this.#activeConfiguredDiscoveries()) {
 			if (discovery.vendorProtocol) rosters.push(discovery.provider);
 		}
 		return rosters;
@@ -3161,9 +3168,10 @@ export class ModelRegistry {
 	#loadCachedDiscoverableModels(): Model<Api>[] {
 		const cachedModels: Model<Api>[] = [];
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
-		const namespaces = this.#discoverableProviders.map(config => this.#configuredDiscoveryCacheProviderId(config));
+		const providers = this.#activeConfiguredDiscoveries();
+		const namespaces = providers.map(config => this.#configuredDiscoveryCacheProviderId(config));
 		const caches = readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
-		for (const [index, providerConfig] of this.#discoverableProviders.entries()) {
+		for (const [index, providerConfig] of providers.entries()) {
 			const cache = caches.get(namespaces[index]);
 			if (!cache) {
 				this.#providerDiscoveryStates.set(providerConfig.provider, {
@@ -3668,11 +3676,10 @@ export class ModelRegistry {
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
-		const selectedDiscoverableProviders = (
-			providerFilter
-				? this.#discoverableProviders.filter(provider => providerFilter.has(provider.provider))
-				: this.#discoverableProviders
-		).filter(provider => !disabledProviders.has(provider.provider));
+		const selectedDiscoverableProviders = this.#activeConfiguredDiscoveries().filter(
+			provider =>
+				(!providerFilter || providerFilter.has(provider.provider)) && !disabledProviders.has(provider.provider),
+		);
 		const configuredDiscoveriesPromise =
 			selectedDiscoverableProviders.length === 0
 				? Promise.resolve<Array<ConfiguredModelDiscoveryResult & { provider: DiscoveryProviderConfig }>>([])
@@ -3765,7 +3772,7 @@ export class ModelRegistry {
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
 	): RuntimeDiscoveryLanding {
-		const currentDiscoverableProviders = new Set(this.#discoverableProviders);
+		const currentDiscoverableProviders = new Set(this.#activeConfiguredDiscoveries());
 		const currentConfiguredDiscoveryResults = configuredDiscoveryResults.filter(result =>
 			currentDiscoverableProviders.has(result.provider),
 		);
@@ -4336,7 +4343,7 @@ export class ModelRegistry {
 		generations: ReadonlyMap<string, number>,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
-		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
+		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
 		const managerOptions = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
@@ -6280,12 +6287,20 @@ export class ModelRegistry {
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
 		const endpoint = this.#endpointRosterIdentity(providerName);
 		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
+		const previousSource = this.#runtimeModelManagers.get(providerName)?.sourceId;
 		this.#applyProviderRegistration(providerName, config, sourceId);
 		// Another source took the provider without a list of its own: its endpoint roster is refreshed again.
 		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		// An endpoint's list never answers for another endpoint or key: offer the
 		// catalog until the new one answers.
-		if (this.#endpointRosterIdentity(providerName) === endpoint) return;
+		// A new extension source takes over an inferred roster, including one reloaded during handoff.
+		// Re-registering the same source retains its last list until the next refresh.
+		const inferredReplaced =
+			previousSource !== this.#runtimeModelManagers.get(providerName)?.sourceId &&
+			this.#runtimeModelManagers.has(providerName) &&
+			this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol) &&
+			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
+		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced) return;
 		this.#endpointGenerations.set(providerName, (this.#endpointGenerations.get(providerName) ?? 0) + 1);
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
@@ -6313,6 +6328,11 @@ export class ModelRegistry {
 
 	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */
 	#dropDiscoveredRoster(providerName: string): void {
+		if (this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol)) {
+			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(
+				model => model.provider !== providerName,
+			);
+		}
 		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 		this.#runtimeAuthoritativeProviders.delete(providerName);
 		this.#cachedStandardModelsByProvider.delete(providerName);
@@ -6531,10 +6551,18 @@ export class ModelRegistry {
 			const providerBaseUrl = config.baseUrl ?? "";
 			const providerApi = resolveProviderApi(config);
 			const providerCompat = config.compat;
+			const keyConfig =
+				config.apiKey ??
+				this.#runtimeProviderApiKeys.get(providerName)?.keyConfig ??
+				this.#providerOverrides.get(providerName)?.apiKey ??
+				"";
 			const managerOptions: ModelManagerOptions<Api> = {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
+				// A runtime discovery owns its cache by extension source, endpoint and configured key.
+				cacheProviderId: `${providerName}:runtime-v3:${Bun.hash(`${sourceId ?? ""}\0${providerBaseUrl.trim().replace(/\/+$/, "")}\0${keyConfig}`).toString(36)}`,
+				shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === managerOptions,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
