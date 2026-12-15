@@ -5,6 +5,10 @@
 ### Fixed
 
 - Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+- Bedrock Mantle models now work: Claude uses Mantle's Anthropic Messages endpoint, Grok, Gemma 4 and the OpenAI GPT-5/6 models use Responses, and every other model uses Chat Completions. Before this fix, most models sent requests to an endpoint that rejected them
+- Bedrock Mantle models now show their names, prices and context limits instead of raw ids marked free. Models whose price isn't known are shown as unpriced, not free, and models the account can't use are hidden
+- Amazon Bedrock cross-region models now all use the same name format, `Claude Opus 4.6 (AU)`, in place of mixed forms like `AU Anthropic Claude Opus 4.6` and `(CA)` beside `(Canada)`. Global and US profiles now show their region too
+- GLM, DeepSeek, and MiniMax are now capitalized the same way in every model name, so you no longer see `Glm`, `deepseek`, or `minimax` depending on the provider
 
 ### Added
 

@@ -331,6 +331,14 @@ behavior {
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
 	}
+	// Bedrock Mantle serves each model on one wire (probed per model in
+	// us-east-1, 2026-12): Claude only at /anthropic/v1/messages; the OpenAI
+	// frontier GPTs, Grok, and Gemma 4 only at /openai/v1/responses; every other
+	// model (gpt-oss included) at /v1/chat/completions.
+	api-routes provider="bedrock-mantle" default="openai-completions" {
+		route "anthropic-messages" prefix="anthropic."
+		route "openai-responses" prefix="openai.gpt-5" prefix="openai.gpt-6" prefix="xai." prefix="google.gemma-4"
+	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
 	api-routes provider="zai" default="anthropic-messages" {
