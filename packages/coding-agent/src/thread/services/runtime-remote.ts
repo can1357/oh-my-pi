@@ -6,6 +6,7 @@
  */
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { ChangeInput } from "../../commit/selective/journal";
 import { type ArtifactManagerApi, type SpillAllocation, writeArtifact } from "../../session/artifacts";
 import { type ProjectPathMove, remapMovePath } from "../../session/move-control";
 import { ProjectMoveWriter } from "../../session/project-move-writer";
@@ -50,6 +51,7 @@ export type ArtifactManagerProtocol = {
 	dir: RpcMethod<[], string>;
 	sessionDir: RpcMethod<[], string | null>;
 	waitForReady: RpcMethod<[], void>;
+	recordChange: RpcMethod<[input: ChangeInput], void>;
 	allocatePath: RpcMethod<[], SpillAllocation>;
 	exists: RpcMethod<[id: string], boolean>;
 	getPath: RpcMethod<[id: string], string | null>;
@@ -252,6 +254,10 @@ export class RemoteArtifactManager
 
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
 		this.#projectPaths = paths;
+	}
+
+	recordChange(input: ChangeInput): void {
+		this.#remote.callSync("recordChange", input);
 	}
 
 	async allocatePath(): Promise<SpillAllocation> {

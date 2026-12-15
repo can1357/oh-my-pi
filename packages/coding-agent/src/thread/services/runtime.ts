@@ -104,6 +104,7 @@ const serveArtifactManager: RpcServe<ArtifactManager, ArtifactManagerProtocol> =
 	dir: manager => manager.dir,
 	sessionDir: manager => manager.sessionDir,
 	waitForReady: manager => manager.waitForReady(),
+	recordChange: (manager, input) => manager.recordChange(input),
 	allocatePath: manager => manager.allocatePath(),
 	exists: (manager, id) => manager.exists(id),
 	getPath: (manager, id) => manager.getPath(id),

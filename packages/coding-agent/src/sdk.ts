@@ -3126,22 +3126,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
 			recordFileChange: change => {
-				const journal = changeJournal();
-				// Session artifacts (local:// plans, outputs) are never commit material.
-				if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
 				const owner = change.agent ?? journalAgent;
+				const input = {
+					agent: owner.agent,
+					parent: owner.parent,
+					tool: change.tool,
+					path: change.path,
+					before: change.before,
+					after: change.after,
+				};
 				const artifacts = sessionManager.getArtifactManager();
-				journal.recordChange(
-					{
-						agent: owner.agent,
-						parent: owner.parent,
-						tool: change.tool,
-						path: change.path,
-						before: change.before,
-						after: change.after,
-					},
-					() => artifacts.waitForReady?.(),
-				);
+				if (artifacts.recordChange) return artifacts.recordChange(input);
+				const journal = changeJournal();
+				if (journal && !change.path.startsWith(journal.dir + path.sep)) {
+					journal.recordChange(input, () => artifacts.waitForReady?.());
+				}
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),

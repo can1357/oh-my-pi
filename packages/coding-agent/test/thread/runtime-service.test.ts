@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
+import { ChangeJournal } from "../../src/commit/selective/journal";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
@@ -322,6 +323,30 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		bus.emit("to-worker", 7);
 		await probe("noop");
 		expect(await probe("events")).toEqual([7]);
+	});
+
+	it("queues a worker change behind the inherited journal on the owner", async () => {
+		const dir = path.join(tmp, "continued");
+		const gate = Promise.withResolvers<void>();
+		const artifacts = new ArtifactManager(path.join(dir, "local"), dir, gate.promise);
+		const worker = await startWorker();
+		const file = path.join(tmp, "work.ts");
+		try {
+			await worker("record-change", artifacts, file);
+			const inherited = new ChangeJournal(dir);
+			inherited.recordChange({
+				agent: "parent",
+				tool: "write",
+				path: path.join(tmp, "parent.ts"),
+				before: null,
+				after: "parent change",
+			});
+			await inherited.flush();
+		} finally {
+			gate.resolve();
+		}
+		const records = await ChangeJournal.at(dir).read();
+		expect(records.map(row => row.agent)).toEqual(["parent", "child"]);
 	});
 
 	it.each(["roots", "payload"])("follows a continuation during worker save: %s", async check => {

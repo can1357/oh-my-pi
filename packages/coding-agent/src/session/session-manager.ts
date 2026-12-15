@@ -1,3 +1,4 @@
+import { ChangeJournal } from "../commit/selective/journal";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
@@ -2008,7 +2009,10 @@ export class SessionManager {
 		queue.sessionFile = to;
 		const entry: ArtifactCopyHop = { from };
 		queue.hops.set(to, entry);
-		queue.done = queue.done.then(async () => {
+		const source = artifactsDirectoryFor(from);
+		const changes = source && ChangeJournal.pending(source);
+		const previous = changes ? Promise.all([queue.done, changes]) : queue.done;
+		queue.done = previous.then(async () => {
 			if (queue.hops.get(to) !== entry) return;
 			try {
 				await stageSessionArtifacts(from, to, () => queue.hops.get(to) === entry, entry);

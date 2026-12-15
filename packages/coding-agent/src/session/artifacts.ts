@@ -5,6 +5,7 @@
  * `local://<N>.log` (see `spillUrl` in `@oh-my-pi/pi-utils`).
  */
 import * as fs from "node:fs/promises";
+import { ChangeJournal, type ChangeInput } from "../commit/selective/journal";
 import * as path from "node:path";
 import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
@@ -74,6 +75,7 @@ export interface ArtifactManagerApi {
 	 */
 	readonly sessionDir: string | null;
 	waitForReady?(): Promise<void>;
+	recordChange?(input: ChangeInput): void;
 	/** Claim the next spill id and its file without writing content. */
 	allocatePath(): Promise<{ id: string; path: string; finishSpill?(): Promise<string> }>;
 	/** Save `content` as a new spill; returns its id. */
@@ -144,6 +146,13 @@ export class ArtifactManager implements ArtifactManagerApi {
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
 		this.#initPromise = null;
+	}
+
+	recordChange(input: ChangeInput): void {
+		const dir = this.#sessionDir;
+		if (!dir || input.path.startsWith(dir + path.sep)) return;
+		const ready = this.#ready;
+		ChangeJournal.at(dir).recordChange(input, () => ready);
 	}
 
 	async waitForReady(): Promise<void> {

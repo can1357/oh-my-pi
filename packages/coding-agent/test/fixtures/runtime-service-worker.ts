@@ -231,6 +231,18 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			return true;
 		case "events":
 			return events.splice(0);
+		case "record-change": {
+			const artifacts = artifactManager(args[0]);
+			if (!artifacts.recordChange) throw new Error("Missing artifact journal");
+			artifacts.recordChange({
+				agent: "child",
+				tool: "write",
+				path: String(args[1]),
+				before: null,
+				after: "child change",
+			});
+			return true;
+		}
 		case "allocate": {
 			const artifacts = artifactManager(args[0]);
 			const ids: string[] = [];

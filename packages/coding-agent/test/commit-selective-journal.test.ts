@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cleanupTempDirs, tempDir as artifactsDir } from "./helpers/tcodingagen38";
 
 const FILE = "/repo/src/a.ts";
@@ -28,6 +30,42 @@ async function bytesUnder(dir: string): Promise<number> {
 }
 
 describe("change journal", () => {
+	it("copies edits queued between successive artifact handoffs", async () => {
+		const dir = await artifactsDir();
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir, dir, storage);
+		const owns = storage.hasSessionClaim.bind(storage);
+		let contested = "";
+		storage.hasSessionClaim = (id, file) => id !== contested && owns(id, file);
+		await manager.ensureOnDisk();
+		manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+		const first = manager.getArtifactsDir();
+		if (!first) throw new Error("Missing original directory");
+		const source = ChangeJournal.at(first);
+		record(source, null, "first");
+		await source.flush();
+		try {
+			contested = manager.getSessionId();
+			manager.appendCustomEntry("first-hop");
+			const middle = manager.getArtifactsDir();
+			if (!middle) throw new Error("Missing middle directory");
+			const journal = ChangeJournal.at(middle);
+			const artifacts = manager.getArtifactManager();
+			if (!artifacts.recordChange) throw new Error("Missing artifact journal");
+			artifacts.recordChange({ agent: "child", tool: "edit", path: FILE, before: "first", after: "second" });
+			contested = manager.getSessionId();
+			manager.appendCustomEntry("second-hop");
+			await Promise.all([journal.flush(), manager.flush()]);
+			const final = manager.getArtifactsDir();
+			if (!final) throw new Error("Missing destination directory");
+			expect(await replay(ChangeJournal.at(final))).toEqual([
+				[null, "first"],
+				["first", "second"],
+			]);
+		} finally {
+			await manager.close();
+		}
+	});
 	it("replays every write with the content around it, through changes nobody recorded", async () => {
 		const journal = new ChangeJournal(await artifactsDir());
 		const old = `${Array.from({ length: 3000 }, (_, line) => `old ${line}`).join("\n")}\n`;

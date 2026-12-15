@@ -195,6 +195,10 @@ export class ChangeJournal {
 		return journal;
 	}
 
+	static pending(dir: string): Promise<void> | undefined {
+		return journals.get(dir)?.flush();
+	}
+
 	/**
 	 * Record a file write. Appends in call order; failures are logged, never thrown, so a full
 	 * disk cannot fail the edit that triggered the record.
@@ -202,8 +206,9 @@ export class ChangeJournal {
 	recordChange(input: ChangeInput, waitForHistory?: () => Promise<void> | undefined): void {
 		if (input.before === input.after) return;
 		const at = Date.now();
+		const history = waitForHistory?.();
+		if (history) this.#queue = Promise.all([this.#queue, history]).then(() => undefined);
 		this.#enqueue(async () => {
-			if (waitForHistory) await waitForHistory();
 			const record: ChangeRecord = {
 				type: "change",
 				at,
