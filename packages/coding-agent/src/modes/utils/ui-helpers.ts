@@ -117,7 +117,10 @@ export type ReplayTarget = Pick<
 };
 
 /** What a history replay reads of a session context. */
-export type ReplayContext = Pick<SessionContext, "messages" | "cacheMissExplainedAt" | "nextCacheMissExplained"> & {
+export type ReplayContext = Pick<
+	SessionContext,
+	"messages" | "cacheMissExplainedAt" | "nextCacheMissExplained" | "terminalPinCount"
+> & {
 	/**
 	 * The messages are a later part of the session (a branch's tail, a sibling branch below its
 	 * fork): the run they open in may have started above them.
@@ -726,6 +729,8 @@ export class UiHelpers {
 				}
 			}
 		}
+		const beforePins =
+			!resume && !replica && sessionContext.terminalPinCount ? new Set(transcript.blocks()) : undefined;
 		for (let i = from; i < count; i++) {
 			// Yield BEFORE each message (except the first) rather than after: the
 			// per-message body has several early `continue` paths (preserved live
@@ -736,6 +741,18 @@ export class UiHelpers {
 			const message = messages[i]!;
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
+			if (beforePins && i === sessionContext.terminalPinCount) {
+				// Include usage rows, but never the divider, welcome block or retained live tools.
+				const prompts = new Set<TranscriptBlock>();
+				for (const pin of messages.slice(0, i)) {
+					const block = ctx.transcriptBlocks.get(pin);
+					if (block && pin.role !== "assistant") prompts.add(block);
+				}
+				ctx.eventController?.inheritTerminalPins(
+					new Set(transcript.blocks().filter(block => !beforePins.has(block))),
+					prompts,
+				);
+			}
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {

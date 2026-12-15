@@ -16,6 +16,7 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
+import { transcriptTurn } from "../../session/session-context";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
@@ -356,6 +357,14 @@ export class EventController {
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
 	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
 	#turnUsage = new TurnUsageTally();
+	// Each parked or staged view has its own message-to-block index.
+	readonly #terminalPins = new WeakMap<
+		InteractiveModeContext["transcriptBlocks"],
+		{
+			all: ReadonlySet<TranscriptBlock>;
+			prompts: ReadonlySet<TranscriptBlock>;
+		}
+	>();
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -1917,7 +1926,28 @@ export class EventController {
 		reportProgramResume();
 	}
 
+	inheritTerminalPins(all: ReadonlySet<TranscriptBlock>, prompts: ReadonlySet<TranscriptBlock>): void {
+		this.#terminalPins.set(this.ctx.transcriptBlocks, { all, prompts });
+	}
+
+	#reconcileTerminalPins(message: AgentMessage): void {
+		const { transcriptBlocks, shell } = this.ctx;
+		const pins = this.#terminalPins.get(transcriptBlocks);
+		if (!pins) return;
+		const turn = transcriptTurn(message);
+		if (!turn) return;
+		this.#terminalPins.delete(transcriptBlocks);
+		// A continuation still needs its initiating prompt and steers, just as on replay.
+		const keep = shell.transcript
+			.blocks()
+			.filter(block => !pins.all.has(block) || (turn === "continuation" && pins.prompts.has(block)));
+		shell.transcript.retain(new Set(keep));
+	}
+
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
+		// Commit on the canonical event, including an already painted optimistic prompt.
+		// A cancelled preview never gets here and must leave the previous exchange intact.
+		this.#reconcileTerminalPins(event.message);
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {

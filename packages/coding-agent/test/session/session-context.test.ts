@@ -188,6 +188,24 @@ describe("live compaction history window", () => {
 		}
 	});
 
+	it("keeps the final text without reviving completed calls in the same row", () => {
+		const answer = { type: "text" as const, text: "Done" };
+		const entries = chain(
+			user("request"),
+			assistant("stop", [toolCall("old"), answer]),
+			syntheticResult("old"),
+			compact("e1"),
+		);
+		const view = buildSessionContext(entries, undefined, undefined, {
+			...limited(1),
+			inFlightToolCallIds: new Set(["old"]),
+		});
+		expect(view.messages[1]).toMatchObject({ role: "assistant", content: [answer] });
+		expect(buildSessionContext(entries, undefined, undefined, transcript).messages[1]).toMatchObject({
+			content: [toolCall("old"), answer],
+		});
+	});
+
 	it("keeps an in-flight call and its request when compacting before any result arrives", () => {
 		const entries = chain(user("old"), user("request"), assistant("toolUse", [toolCall("pending")]), compact("e2"));
 		const { messages } = buildSessionContext(entries, undefined, undefined, {
@@ -241,18 +259,23 @@ describe("live compaction history window", () => {
 		expect(run(entries, limited(1))).toEqual(["user:fresh", "compactionSummary", "toolResult"]);
 	});
 
-	it.each([17, 100])("bounds a single autonomous turn across %i compactions without losing its request", count => {
+	it("keeps only unresolved run calls and visible result pairs across a long streaming turn", () => {
+		const count = 100;
+		const runIds = new Set(["pending", ...Array.from({ length: count }, (_, i) => "t" + i)]);
 		const entries = chain(
 			user("request"),
 			steer("clarify"),
+			assistant("toolUse", [toolCall("pending")]),
 			...Array.from({ length: count }, (_, i) => [
 				assistant("toolUse", [toolCall("t" + i)]),
 				compact("e0"),
 				syntheticResult("t" + i),
 			]).flat(),
-			done(),
 		);
-		const { messages } = buildSessionContext(entries, undefined, undefined, limited(3));
+		const { messages } = buildSessionContext(entries, undefined, undefined, {
+			...limited(3),
+			inFlightToolCallIds: runIds,
+		});
 		expect(messages.filter(m => m.role === "compactionSummary")).toHaveLength(3);
 		expect(shape(messages).slice(0, 2)).toEqual(["user:request", "user:clarify"]);
 		const ids = [count - 3, count - 2, count - 1].map(n => "t" + n);
@@ -261,8 +284,8 @@ describe("live compaction history window", () => {
 			messages.flatMap(m =>
 				m.role === "assistant" ? m.content.flatMap(b => (b.type === "toolCall" ? [b.id] : [])) : [],
 			),
-		).toEqual(ids);
-		expect(shape(messages).at(-1)).toBe("assistant:stop");
+		).toEqual(["pending", ...ids]);
+		expect(runIds.size).toBe(count + 1);
 		expect(run(entries, transcript).filter(role => role === "compactionSummary")).toHaveLength(count);
 	});
 

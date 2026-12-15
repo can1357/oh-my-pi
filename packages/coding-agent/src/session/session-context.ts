@@ -24,6 +24,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserAuthoredMessage,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -67,16 +68,33 @@ function isRolloverRequestEntry(entry: SessionEntry): boolean {
 }
 
 function isRolloverInterjection(entry: SessionEntry): boolean {
-	if (entry.type === "message" && entry.message.role === "user") {
+	return entry.type === "message"
+		? isInterjection(entry.message)
+		: entry.type === "custom_message" && isInterjection(entry);
+}
+
+function isInterjection(message: AgentMessage | CustomMessageEntry): boolean {
+	if ("role" in message && message.role === "user") {
 		// Parent-agent steers can be standalone assignments, not edits to a human request.
-		return entry.message.steering === true && entry.message.attribution !== "agent";
+		return message.steering === true && message.attribution !== "agent";
 	}
 	// A user-invoked skill can also be queued as a steer. Unmarked custom
 	// requests (including idle parent IRC and collab) still open a turn.
-	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
-	return (
-		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
-	);
+	return "details" in message && isRecord(message.details) && message.details.steering === true;
+}
+
+/** The first conversational row after a cut decides whether the previous request still belongs. */
+export function transcriptTurn(message: AgentMessage): "request" | "continuation" | undefined {
+	if (
+		isUserAuthoredMessage(message) ||
+		(message.role === "custom" &&
+			message.customType === "irc:incoming" &&
+			isRecord(message.details) &&
+			message.details.fromParent === true)
+	) {
+		return isInterjection(message) ? "continuation" : "request";
+	}
+	if (message.role === "assistant" || message.role === "toolResult") return "continuation";
 }
 
 /**
@@ -171,6 +189,8 @@ export function snapcompactHistoryBlockOptions(
 
 export interface SessionContext {
 	messages: AgentMessage[];
+	/** Temporary display rows above a terminal divider, until a fresh request starts. */
+	terminalPinCount?: number;
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
@@ -451,7 +471,7 @@ function transcriptWindow(
 	path: readonly SessionEntry[],
 	options: BuildSessionContextOptions,
 	reset: number,
-): { start: number; pinned: Map<number, SessionEntry> } {
+): { start: number; pinned: Map<number, SessionEntry>; terminal?: boolean } {
 	let remaining = options.compactionHistoryLimit ?? 0;
 	const pinned = new Map<number, SessionEntry>();
 	if (!Number.isSafeInteger(remaining) || remaining <= 0) return { start: 0, pinned };
@@ -467,27 +487,32 @@ function transcriptWindow(
 	}
 	if (start === floor) return { start, pinned };
 
-	// Only results in the visible suffix and calls still in flight can pull in an older call.
+	// Run IDs include completed calls. Discard hidden pairs before adding dependencies
+	// of visible results, without mutating the session's run-wide set.
 	const needed = new Set(options.inFlightToolCallIds);
+	for (let i = start - 1; i >= floor && needed.size; i--) {
+		const entry = path[i];
+		if (entry.type === "message" && entry.message.role === "toolResult") needed.delete(entry.message.toolCallId);
+	}
 	let first: "request" | "continuation" | undefined;
 	for (let i = path.length - 1; i >= start; i--) {
 		const entry = path[i];
-		if (isRolloverRequestEntry(entry)) {
+		if (entry.type === "custom_message" && isRolloverRequestEntry(entry)) {
 			first = isRolloverInterjection(entry) ? "continuation" : "request";
 		} else if (entry.type === "message") {
 			const message = entry.message;
+			first = transcriptTurn(message) ?? first;
 			if (message.role === "toolResult") {
-				first = "continuation";
 				needed.add(message.toolCallId);
 			} else if (message.role === "assistant") {
-				first = "continuation";
 				for (const block of message.content) if (block.type === "toolCall") needed.delete(block.id);
 			}
 		}
 	}
 
 	let needRequest = first !== "request";
-	let keepLastAnswer = first === undefined;
+	let terminal = first === undefined;
+	let keepLastAnswer = terminal;
 	for (let i = start - 1; i >= floor && (needRequest || needed.size); i--) {
 		const entry = path[i];
 		if (isRolloverRequestEntry(entry)) {
@@ -498,11 +523,20 @@ function transcriptWindow(
 			keepLastAnswer = false;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			const message = entry.message;
-			if (keepLastAnswer && message.stopReason === "stop") pinned.set(i, entry);
+			if (keepLastAnswer && message.stopReason === "stop") {
+				// A final answer can share its row with calls whose results are now hidden.
+				const content = message.content.filter(block => block.type !== "toolCall");
+				if (content.length)
+					pinned.set(
+						i,
+						content.length === message.content.length ? entry : { ...entry, message: { ...message, content } },
+					);
+			}
 			keepLastAnswer = false;
 			if (!needed.size) continue;
 			const calls = message.content.filter(block => block.type === "toolCall" && needed.delete(block.id));
 			if (!calls.length) continue;
+			terminal = false; // The pinned request still owns a live call.
 			// A single assistant row can contain unrelated calls and long prose. Project only
 			// the required blocks, leaving the underlying session entry intact.
 			pinned.set(
@@ -512,7 +546,7 @@ function transcriptWindow(
 			needRequest = true;
 		}
 	}
-	return { start, pinned };
+	return { start, pinned, terminal };
 }
 
 export function buildSessionContext(
@@ -673,6 +707,7 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	let terminalPinCount: number | undefined;
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -783,7 +818,7 @@ export function buildBranchContext(
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Emit pinned rows and then the visible suffix in journal order. Full exports
 		// omit the live limit and retain all history, including entries before /clear.
-		const { start, pinned } = transcriptWindow(path, options, resetBoundaryIdx);
+		const { start, pinned, terminal } = transcriptWindow(path, options, resetBoundaryIdx);
 		// Hidden entries still determine whether the next assistant row reports a cache reset.
 		for (let i = 0; i < start; i++) {
 			const entry = path[i];
@@ -795,6 +830,7 @@ export function buildBranchContext(
 			handleEntryResetTracking(entry);
 			if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
+		if (terminal && messages.length) terminalPinCount = messages.length;
 		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
@@ -1166,6 +1202,7 @@ export function buildBranchContext(
 		messages:
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
+		...(terminalPinCount && { terminalPinCount }),
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
