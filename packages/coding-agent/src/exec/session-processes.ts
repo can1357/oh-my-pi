@@ -12,7 +12,8 @@
  * pass to the process resuming the session. Only roots are reported: a member whose parent is
  * not a member. Their descendants belong to them. A process that detached itself into a session
  * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
- * alone.
+ * alone. A service's processes carry {@link serviceSessionTag}, so those that leave its process
+ * tree (a double fork, as Chrome's crashpad handler does) stay the service's while it runs.
  */
 import {
 	type HeldProcess,
@@ -33,6 +34,32 @@ export function bashSessionTag(sessionId: string): string {
 	return sessionId ? `${sessionId}@${process.pid}` : "";
 }
 
+/**
+ * {@link BASH_SESSION_ENV} value for the processes of the service `service` (an id unique among
+ * registered services) started by a bash call tagged `tag`.
+ */
+export function serviceSessionTag(tag: string, service: string): string {
+	return `${tag}/${service}`;
+}
+
+/** Owner pid and service of a {@link BASH_SESSION_ENV} value under `prefix` (`<session id>@`). */
+function parseTag(prefix: string, value: string | undefined): { owner: number; service?: string } | undefined {
+	if (!value?.startsWith(prefix)) return undefined;
+	const rest = value.slice(prefix.length);
+	const slash = rest.indexOf("/");
+	const owner = slash < 0 ? rest : rest.slice(0, slash);
+	if (!/^[1-9]\d*$/.test(owner)) return undefined;
+	return slash < 0 ? { owner: Number(owner) } : { owner: Number(owner), service: rest.slice(slash + 1) };
+}
+
+/** What keeps a tagged process out of the leftovers. */
+export interface LeftoverExclusions {
+	/** Running bash calls, service units: they and the roots above them are not leftovers. */
+	pids: Iterable<number>;
+	/** Ids ({@link serviceSessionTag}) of the registered, running services: their processes are not leftovers. */
+	services: ReadonlySet<string>;
+}
+
 /** A leftover root: `nohup` when it ignores SIGHUP, else `&`. */
 export interface LeftoverProcess {
 	pid: number;
@@ -46,18 +73,18 @@ export interface LeftoverProcess {
  * Leftover roots of the processes tagged with `sessionId` that this omp process owns
  * ({@link ownedTagged}) plus `held` (externals the session's
  * shells hold: macOS hides the env of platform binaries, so the tag scan misses
- * `/bin/sleep 9 &`), minus the roots holding one of `excludedPids` (running bash calls,
- * service units) or a process that detached itself in their tree. A held process the shell's
+ * `/bin/sleep 9 &`), minus the roots holding one of `exclusions.pids`, a process of one of
+ * `exclusions.services`, or a process that detached itself in their tree. A held process the shell's
  * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked.
  *
- * `excludedAfterScan` is read once the process table is collected and joins `excludedPids`
+ * `excludedAfterScan` is read once the process table is collected and joins `exclusions.pids`
  * before any root is chosen: pids that keep changing (a running job's externals) and were
  * started during the scan go through the same ancestry checks as the rest.
  */
 export function listLeftoverProcesses(
 	sessionId: string,
 	held: readonly HeldProcess[],
-	excludedPids: Iterable<number>,
+	exclusions: LeftoverExclusions,
 	excludedAfterScan: () => Iterable<number>,
 ): LeftoverProcess[] {
 	if (!sessionId) return [];
@@ -66,10 +93,14 @@ export function listLeftoverProcesses(
 	const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
 	if (unseen.length > 0) procs.push(...processInfo(unseen));
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
-	const excluded = new Set(excludedPids);
+	const excluded = new Set(exclusions.pids);
 	for (const pid of excludedAfterScan()) excluded.add(pid);
-	const ownTag = bashSessionTag(sessionId);
-	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
+	const prefix = `${sessionId}@`;
+	for (const proc of procs) {
+		const tag = parseTag(prefix, proc.envValue);
+		if (tag && (detachedItself(proc, tag.owner) || (tag.service && exclusions.services.has(tag.service))))
+			excluded.add(proc.pid);
+	}
 	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),
 	// resolved in batched snapshots so the walk costs a couple of scans, not one per ancestor.
 	const realPpids = new Map<number, number>();
@@ -92,14 +123,14 @@ export function listLeftoverProcesses(
 }
 
 /**
- * Whether `proc`, tagged `ownTag` by this omp process, detached itself from the bash call that
+ * Whether `proc`, tagged by the omp process `owner`, detached itself from the bash call that
  * started it (`setsid`: a daemon such as `ovnfs serve`, `setsid cmd`). The shell makes each
  * external it spawns a session leader that stays this process's child until it exits, so a
  * session leader with another parent started its session itself. Undecidable for the orphans of
  * a gone omp: the shell's own externals lost their parent too, so those stay leftovers.
  */
-function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
-	return proc.envValue === ownTag && proc.sid === proc.pid && proc.ppid !== process.pid;
+function detachedItself(proc: TaggedProcess, owner: number): boolean {
+	return owner === process.pid && proc.sid === proc.pid && proc.ppid !== process.pid;
 }
 
 /**
@@ -114,18 +145,14 @@ export function ownedTagged(
 	lookup: (pids: number[]) => TaggedProcess[] = processInfo,
 ): TaggedProcess[] {
 	const prefix = `${sessionId}@`;
-	const ownerOf = (proc: TaggedProcess): number | undefined => {
-		const owner = proc.envValue?.startsWith(prefix) ? proc.envValue.slice(prefix.length) : "";
-		return /^[1-9]\d*$/.test(owner) ? Number(owner) : undefined;
-	};
 	const foreign = new Set<number>();
 	for (const proc of tagged) {
-		const owner = ownerOf(proc);
+		const owner = parseTag(prefix, proc.envValue)?.owner;
 		if (owner !== undefined && owner !== process.pid) foreign.add(owner);
 	}
 	const holders = new Map(foreign.size > 0 ? lookup([...foreign]).map(proc => [proc.pid, proc]) : []);
 	return tagged.filter(proc => {
-		const owner = ownerOf(proc);
+		const owner = parseTag(prefix, proc.envValue)?.owner;
 		if (owner === undefined) return false;
 		if (owner === process.pid) return true;
 		const holder = holders.get(owner);

@@ -4,7 +4,7 @@ import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
-import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
+import { BASH_SESSION_ENV, bashSessionTag, serviceSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
@@ -79,7 +79,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 		};
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+		vi.spyOn(services, "listRegisteredServices").mockResolvedValue({ pids: [], services: new Set() });
 		const created = harness.create({
 			sessionManager: manager,
 			config: {
@@ -95,13 +95,12 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		return created.session;
 	}
 
-	/** Runs `script` as a bash tool call of the session would: on its shell, tagged with its id. */
-	async function runTagged(script: string): Promise<void> {
-		const sessionId = sessionManager.getSessionId();
+	/** Runs `script` as a bash tool call of the session would: on its shell, tagged with its id (or `tag`). */
+	async function runTagged(script: string, tag = bashSessionTag(sessionManager.getSessionId())): Promise<void> {
 		const result = await executeBash(script, {
 			cwd: harness.cwd,
-			sessionKey: sessionId,
-			env: { [BASH_SESSION_ENV]: bashSessionTag(sessionId) },
+			sessionKey: sessionManager.getSessionId(),
+			env: { [BASH_SESSION_ENV]: tag },
 			timeout: 10_000,
 		});
 		expect(result.exitCode).toBe(0);
@@ -112,7 +111,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const sessionId = sessionManager.getSessionId();
 		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
 		const tag = bashSessionTag(sessionId);
-		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
+		const tagged = natives
+			.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag)
+			.filter(proc => proc.envValue === tag || proc.envValue?.startsWith(`${tag}/`));
 		return [...tagged, ...natives.processInfo(held)];
 	}
 
@@ -224,7 +225,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	it("leaves service processes out of the reminder and the session-end kill", async () => {
 		const session = createSession();
 		const { plain, sub, subChild } = await spawnLeftovers();
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([sub]);
+		vi.spyOn(services, "listRegisteredServices").mockResolvedValue({ pids: [sub], services: new Set() });
 
 		const [reminder] = await stopTurn(session);
 		expect(reminder).not.toContain(`pid ${sub} `);
@@ -242,7 +243,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const adopted = await pidOf("/bin/sleep 312");
 		const [reminder] = await stopTurn(session);
 		expect(reminder).toContain(`pid ${adopted} `);
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([adopted]);
+		vi.spyOn(services, "listRegisteredServices").mockResolvedValue({ pids: [adopted], services: new Set() });
 
 		expect(await session.newSession()).toBe(true);
 		await waitFor(() => !alive(unregistered), "the previous session's nohup leftover to die");
@@ -257,11 +258,49 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
 		spawned.push(wrapper);
 		expect(wrapper).not.toBe(service);
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service]);
+		vi.spyOn(services, "listRegisteredServices").mockResolvedValue({ pids: [service], services: new Set() });
 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(leaf)).toBe(true);
+	});
+
+	/**
+	 * Starts a service's program and a helper that leaves its tree, tagged as `startService` tags them: the helper's
+	 * parent `sh` exits at once, so init adopts it (a double fork, as Chrome's crashpad handler does).
+	 */
+	async function spawnServiceWithHelper() {
+		const bun = `'${process.execPath}'`;
+		await runTagged(
+			`${bun} sleeper.ts svc-main >/dev/null 2>&1 & sh -c "${bun} sleeper.ts svc-helper >/dev/null 2>&1 &"`,
+			serviceSessionTag(bashSessionTag(sessionManager.getSessionId()), "scope:svc"),
+		);
+		return { main: await pidOf("sleeper.ts svc-main"), helper: await pidOf("sleeper.ts svc-helper") };
+	}
+
+	it("leaves a helper that left a running service's tree out of the reminder and the session-end kill", async () => {
+		const session = createSession();
+		const { main, helper } = await spawnServiceWithHelper();
+		vi.spyOn(services, "listRegisteredServices").mockResolvedValue({
+			pids: [main],
+			services: new Set(["scope:svc"]),
+		});
+
+		expect(await stopTurn(session)).toEqual([]);
+		await session.dispose();
+		expect([alive(main), alive(helper)]).toEqual([true, true]);
+	});
+
+	it("reports and reaps a service's helper once the service is gone", async () => {
+		const session = createSession();
+		const { main, helper } = await spawnServiceWithHelper();
+		process.kill(main, "SIGKILL");
+		await waitFor(() => !alive(main), "the service to stop");
+
+		const [reminder] = await stopTurn(session);
+		expect(reminder).toContain(`pid ${helper} (&,`);
+		await session.dispose();
+		await waitFor(() => !alive(helper), "the stopped service's helper to die");
 	});
 
 	it("leaves a daemon that detached itself out of the reminder and the session-end kill", async () => {
@@ -370,10 +409,10 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		let jobPids = [old.pid];
 		const endJob = registerJob(jobs, () => jobPids);
 		// The watcher's child turns over while the daemon answers: the old one is gone and its replacement runs on.
-		const listing = vi.spyOn(services, "listRegisteredServicePids").mockImplementation(async () => {
+		const listing = vi.spyOn(services, "listRegisteredServices").mockImplementation(async () => {
 			table = [replacement, leftover];
 			jobPids = [replacement.pid];
-			return [];
+			return { pids: [], services: new Set() };
 		});
 		await withStubbedTable(
 			jobs,
