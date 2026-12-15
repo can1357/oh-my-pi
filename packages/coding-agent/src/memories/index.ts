@@ -42,6 +42,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	heartbeatGlobalJob,
+	listRecentThreads,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
 	markGlobalPhase2Failed,
@@ -445,6 +446,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
+		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
+		if (!isMemoryStartupActive(options)) return;
+		upsertThreads(db, restated);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -809,6 +813,27 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 		});
 	}
 	return threads;
+}
+
+/**
+ * Threads whose session file's mtime differs from their row, carrying the new mtime.
+ *
+ * `collectThreads` only scans the starting session's own folder, so a session
+ * resumed since its folder was last scanned keeps a stale `updated_at` and would
+ * look idle to a startup in another project. Missing files keep their row.
+ */
+async function restatThreads(threads: MemoryThread[]): Promise<MemoryThread[]> {
+	const restated = await Promise.all(
+		threads.map(async thread => {
+			try {
+				const updatedAt = Math.floor((await fs.stat(thread.rolloutPath)).mtimeMs / 1000);
+				return updatedAt === thread.updatedAt ? undefined : { ...thread, updatedAt };
+			} catch {
+				return undefined;
+			}
+		}),
+	);
+	return restated.filter(thread => thread !== undefined);
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
