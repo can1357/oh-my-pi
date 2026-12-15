@@ -81,12 +81,18 @@ export interface OutputSummary {
 	artifactError?: OutputArtifactError;
 }
 
+interface OutputAllocation {
+	id?: string;
+	path?: string;
+	finishSpill?(): Promise<string>;
+}
+
 /**
  * Claims a spill file (`local://<id>.log`). An empty result means no spill can
  * be saved (e.g. the owning session was released); the sink then keeps only
  * its inline view.
  */
-export type ArtifactAllocator = () => Promise<{ id?: string; path?: string }>;
+export type ArtifactAllocator = () => Promise<OutputAllocation>;
 
 /** Inline capture, artifact storage, and streaming callback options. */
 export interface OutputSinkOptions {
@@ -961,6 +967,7 @@ export class OutputSink {
 	#columnCutLinesUnmapped = false;
 	#file?: {
 		artifactId: string;
+		allocation: OutputAllocation;
 		sink: Bun.FileSink;
 	};
 
@@ -1445,7 +1452,8 @@ export class OutputSink {
 	/** Claim and open the spill file, then drain the bytes queued meanwhile. An empty claim stops mirroring. */
 	async #createFileSink(allocate: ArtifactAllocator): Promise<void> {
 		try {
-			const { id, path } = await allocate();
+			const allocation = await allocate();
+			const { id, path } = allocation;
 			if (!id || !path) {
 				this.#allocateArtifact = undefined;
 				this.#pendingFileWrites = undefined;
@@ -1456,7 +1464,7 @@ export class OutputSink {
 			// directory) only fails on the first write, misreported as a write
 			// failure. Probe the open eagerly so it stays classified — and terminal.
 			if (process.platform === "win32") fs.closeSync(fs.openSync(path, "w"));
-			this.#file = { artifactId: id, sink: Bun.file(path).writer() };
+			this.#file = { artifactId: id, allocation, sink: Bun.file(path).writer() };
 			const queued = this.#pendingFileWrites ?? [];
 			this.#pendingFileWrites = undefined;
 			for (const chunk of queued) this.#writeArtifact(chunk);
@@ -1740,6 +1748,8 @@ export class OutputSink {
 		} finally {
 			try {
 				await file.sink.end();
+				if (!this.#artifactError && file.allocation.finishSpill)
+					file.artifactId = await file.allocation.finishSpill();
 			} catch {
 				this.#recordArtifactError("end");
 			}

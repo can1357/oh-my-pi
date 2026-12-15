@@ -5,6 +5,7 @@ import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { openJournal } from "../fixtures/open-journal";
@@ -144,6 +145,45 @@ describe("continuation artifacts", () => {
 			await manager.close().catch(() => undefined);
 		}
 	}, 30_000);
+
+	it.each(["flush", "flushSync"] as const)(
+		"keeps both halves of an open spill across %s",
+		async drain => {
+			using dir = TempDir.createSync("omp-open-spill-");
+			const { manager } = await openContested(dir);
+			const allocated = Promise.withResolvers<string>();
+			const sink = new OutputSink({
+				spillThreshold: 4,
+				artifactMaxBytes: 0,
+				allocateArtifact: async () => {
+					const allocation = await manager.allocateArtifactPath();
+					if (!allocation.path) throw new Error("Missing spill path");
+					allocated.resolve(allocation.path);
+					return allocation;
+				},
+			});
+			try {
+				const prefix = "p".repeat(128 * 1024);
+				sink.push(prefix);
+				const previous = await allocated.promise;
+				await waitFor(() => fs.statSync(previous).size > 0, "prefix to reach disk");
+				await manager.rewriteEntries();
+				await manager[drain]();
+				sink.push("suffix");
+				const result = await sink.dump();
+				if (!result.artifactId) throw new Error("Missing output ID");
+				await manager.close();
+				const saved = await manager.getArtifactPath(result.artifactId);
+				if (!saved) throw new Error("Missing completed spill");
+				expect(saved).not.toBe(previous);
+				expect(await Bun.file(saved).text()).toBe(`${prefix}suffix`);
+			} finally {
+				await sink.dispose();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
 
 	it.each(["during copy", "after flush"])(
 		"keeps adopted child spills distinct %s",

@@ -142,7 +142,17 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 	}
 
-	async allocatePath(): Promise<{ id: string; path: string }> {
+	async #finishSpill(id: string, source: string): Promise<string> {
+		if (source === path.join(this.#dir, spillFileName(id))) return id;
+		using _writer = this.projectMoveWriter.enter();
+		for (;;) {
+			const target = await this.allocatePath();
+			await fs.copyFile(source, target.path);
+			if (target.path === path.join(this.#dir, spillFileName(target.id))) return target.id;
+		}
+	}
+
+	async allocatePath(): Promise<{ id: string; path: string; finishSpill: () => Promise<string> }> {
 		using _writer = this.projectMoveWriter.enter();
 		for (;;) {
 			const dir = this.#dir;
@@ -161,7 +171,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 			try {
 				const handle = await fs.open(filePath, "wx");
 				await handle.close();
-				if (dir === this.#dir) return { id, path: filePath };
+				if (dir === this.#dir) return { id, path: filePath, finishSpill: () => this.#finishSpill(id, filePath) };
 			} catch (err) {
 				if (dir === this.#dir && !isEexist(err)) throw err;
 			}
