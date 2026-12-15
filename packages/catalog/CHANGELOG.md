@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Updated DeepSeek's Flash aliases and OpenCode Go's `deepseek-v4.1-flash` to identify the 1214 snapshot instead of inheriting 1017 scores. Vercel AI Gateway also lists the dated `deepseek/deepseek-v4.1-flash-1214` model ([#22948](https://github.com/can1357/oh-my-pi/pull/22948) by [@xiyihan0](https://github.com/xiyihan0)).
 - Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
 
 ### Added

@@ -46,6 +46,7 @@ describe("CatalogMetricsIndex", () => {
 	describe("provider aliases of a scored model", () => {
 		const served = new CatalogMetricsIndex([
 			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+			model("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash-1214", { int: 35 }),
 			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
 			// Other hosts' `deepseek-v4-flash` is still V4 Flash and must not shadow DeepSeek's own row.
 			model("fireworks", "deepseek-v4-flash", { tps: 159.3 }),
@@ -54,9 +55,10 @@ describe("CatalogMetricsIndex", () => {
 		]);
 
 		test.each([
-			["DeepSeek's bare Flash alias", "deepseek", "deepseek-flash", 32.4],
-			["DeepSeek's retired V4 Flash name", "deepseek", "deepseek-v4-flash", 32.4],
-			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 32.4],
+			["DeepSeek's bare Flash alias", "deepseek", "deepseek-flash", 35],
+			["DeepSeek's retired V4 Flash name", "deepseek", "deepseek-v4-flash", 35],
+			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 35],
+			["OpenCode Go's rolling V4.1 Flash", "opencode-go", "deepseek-v4.1-flash", 35],
 			["another host's V4 Flash", "opencode-go", "deepseek-v4-flash", undefined],
 			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
 			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
@@ -128,7 +130,9 @@ describe("CatalogMetricsIndex", () => {
 			model("openai", "gpt-5.5-0423", { int: 50 }),
 			model("openai", "gpt-5.5-0813", { int: 56 }),
 		]);
-		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
+		expect(index.resolve(model("custom", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
+		// Go's wire id is undated, but its reviewed deployment is newer than the only scored snapshot.
+		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ tps: 204.3 });
 		expect(index.resolve(model("openrouter", "openai/gpt-5.5"))).toBeUndefined();
 		// A different revision never borrows the snapshot.
 		expect(index.resolve(model("deepinfra", "deepseek-ai/DeepSeek-V4-Flash"))).toBeUndefined();
