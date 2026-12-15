@@ -16,21 +16,64 @@ export function parseToolCallArguments(json: string | undefined): ToolCall["argu
 export const REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH = 1_048_576;
 
 /**
+ * Drop JSON whitespace outside string literals, preserving every other byte verbatim.
+ *
+ * Re-serializing (parse + `JSON.stringify`) would rewrite number literals (`1.50`, `1e400` ->
+ * `Infinity` -> `null`), key order, and duplicate keys; a lexical scan keeps the exact text the
+ * model emitted minus insignificant whitespace, which is all that trips the replay cap.
+ */
+export function compactJsonWhitespaceOutsideStrings(json: string): string {
+	let result = "";
+	let segmentStart = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < json.length; i++) {
+		const ch = json.charAt(i);
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+			result += json.slice(segmentStart, i);
+			let next = i + 1;
+			while (next < json.length) {
+				const ws = json.charAt(next);
+				if (ws !== " " && ws !== "\t" && ws !== "\n" && ws !== "\r") break;
+				next++;
+			}
+			segmentStart = next;
+			i = next - 1;
+		}
+	}
+	return result + json.slice(segmentStart);
+}
+
+/**
  * Native Responses `function_call.arguments` to persist for replay.
  *
  * {@link parseToolCallArguments} repairs some invalid JSON (e.g. `"name": ,`) and the tool runs with the
  * repaired value; replay must carry what was executed (#14155), not the {@link invalidToolCallArguments}
  * diagnostic it substitutes for stored arguments that do not parse (#15568).
  * Returns `raw` when it already parses within the replay cap or the arguments were unrepairable, the
- * compacted executed arguments when valid `raw` exceeds the cap, else the executed arguments.
+ * lexically compacted `raw` when valid `raw` exceeds the cap, else the executed arguments.
  */
 
 export function replayableToolCallArguments(raw: string, executed: ToolCall["arguments"]): string {
 	try {
 		JSON.parse(raw);
-		// Replaying >1MiB of insignificant whitespace trips `string_above_max_length` (#22900);
-		// stringifying the executed arguments strips it while preserving string values verbatim.
-		return raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? JSON.stringify(executed) : raw;
+		// Replaying >1MiB of insignificant whitespace trips `string_above_max_length` (#22900).
+		// Compact lexically, never by re-serializing `executed`: re-serialization rewrites number
+		// literals, key order, and duplicate keys. Content still over the cap after compaction is
+		// returned as-is (no truncation), matching the previous over-cap behaviour.
+		return raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH
+			? compactJsonWhitespaceOutsideStrings(raw)
+			: raw;
 	} catch {
 		return executed && typeof executed === "object" && "__parseError" in executed ? raw : JSON.stringify(executed);
 	}
