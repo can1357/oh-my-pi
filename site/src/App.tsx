@@ -41,7 +41,7 @@ export function App() {
 			}
 		}
 		window.scrollTo({ top: 0 });
-	}, [hash]);
+	}, [hash, pathname]);
 
 	if (ogArtboard) {
 		return (
