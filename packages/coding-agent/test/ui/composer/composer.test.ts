@@ -621,53 +621,30 @@ describe("pending compaction atom", () => {
 	const BACKSPACE = "\x7f";
 	const HOME = "\x01";
 
-	const modeLine = (composer: Composer) => {
-		const line = composer.node.children().find(node => node.key() === "line");
-		const [chip, field] = line?.children() ?? [];
-		return { line, chip, field };
-	};
-
 	test.each([
-		{
-			method: "spotlight",
-			reason: "model-switch",
-			label: "🔦 Spotlight <80k",
-			title: "Spotlight to <80k tokens on send (model switch)",
-		},
-		{
-			method: "shake",
-			reason: "idle-timeout",
-			label: "🫨 Shake ❄️ <80k",
-			title: "Shake to <80k tokens on send (cold resume)",
-		},
-		{
-			method: "remote",
-			reason: undefined,
-			label: "☁️ Server compaction <80k",
-			title: "Server compaction to <80k tokens on send",
-		},
-	] as const)("shows queued $method without changing draft text", ({ method, reason, label, title }) => {
-		const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-		const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
-		composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
-		expect(composer.text()).toBe("hello");
-		expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
+		{ method: "spotlight", reason: "model-switch", label: "🔦 Spotlight <80k" },
+		{ method: "shake", reason: "idle-timeout", label: "🫨 Shake ❄️ <80k" },
+		{ method: "remote", reason: undefined, label: "☁️ Server compaction <80k" },
+	] as const)(
+		"leads the terminal draft with queued $method without changing its text, natively nothing",
+		({ method, reason, label }) => {
+			const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
+			const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
+			composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
+			expect(composer.text()).toBe("hello");
+			expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
 
-		setNativeRenderingForTest(true);
-		try {
-			const { chip, field } = modeLine(composer);
-			expect(chip?.props()).toMatchObject({
-				role: "omp.composer.mode",
-				tone: "accent",
-				title: `${title} · ⌫ at start or click to cancel`,
-				actions: { click: "compaction.cancel" },
-			});
-			expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent strong", t: label }] });
-			expect(field?.props()).not.toHaveProperty("prompt");
-		} finally {
-			setNativeRenderingForTest(false);
-		}
-	});
+			// Tern marks it on the context meter instead: the draft's line holds the field alone, unprompted.
+			setNativeRenderingForTest(true);
+			try {
+				const line = composer.node.children().find(node => node.key() === "line");
+				expect(line?.children().map(node => node.key())).toEqual(["input"]);
+				expect(composer.field.props()).not.toHaveProperty("prompt");
+			} finally {
+				setNativeRenderingForTest(false);
+			}
+		},
+	);
 
 	test("Backspace at offset 0 dismisses the pending compaction atom, while Backspace inside text edits normally", () => {
 		const cancelled: string[] = [];
@@ -696,28 +673,6 @@ describe("pending compaction atom", () => {
 		composer.setState({ pendingCompaction: { method: "shake", targetTokens: 80_000 } });
 		type(BACKSPACE);
 		expect(cancelled).toEqual(["compaction.cancel", "compaction.cancel"]);
-	});
-
-	test("clicking the native chip cancels pending compaction", () => {
-		const cancelled: string[] = [];
-		const { composer } = make();
-		composer.addActionHandler(act => {
-			if (act !== "compaction.cancel") return false;
-			cancelled.push(act);
-			composer.setState({});
-			return true;
-		});
-		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
-		const line = composer.node.children().find(node => node.key() === "line")!;
-		const chip = line.children()[0]!;
-		bubbleEvent(pathTo([composer.node], chip)!, {
-			type: "action",
-			key: "line/mode",
-			act: "compaction.cancel",
-			mods: [],
-		});
-		expect(cancelled).toEqual(["compaction.cancel"]);
-		expect(line.children()).toHaveLength(1);
 	});
 });
 

@@ -151,10 +151,13 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
-/** Action fired when the user dismisses the pending compaction atom (Backspace at offset 0 or click). */
+/** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
-/** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
+/**
+ * Cold-resume or model-switch compaction queued for the next send: terminals lead the draft with
+ * it, Tern marks its target on the context meter.
+ */
 export interface ComposerPendingCompaction {
 	readonly method: CompactionMethod;
 	readonly reason?: PendingIdleCompactionReason;
@@ -181,20 +184,18 @@ export interface ComposerState {
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
 	 */
 	readonly viewing?: readonly string[];
-	/**
-	 * Sending the draft skips the ask waiting above the composer: natively a `skips ask` chip leads
-	 * the input and Send reads Skip & send (`omp.composer.skip`).
-	 */
+	/** Sending the draft skips the ask waiting above the composer: natively Send reads Skip & send (`omp.composer.skip`). */
 	readonly skipsAsk?: boolean;
 	/**
-	 * Compaction queued for the next user turn: a leading method and optional target budget
-	 * that Backspace at offset 0 (or clicking the chip) cancels.
+	 * Compaction queued for the next user turn: its method and optional target budget lead the
+	 * terminal's draft, and Tern marks it on the context meter ({@link Composer.pendingCompaction}).
+	 * Backspace at offset 0, or a click on Tern's mark, cancels it.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
 }
 
-/** Compact target budget shared by the leading chip and its tooltip. */
-function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
+/** The pending compaction's target budget (`<64k`), as the terminal's leading atom and Tern's context mark name it. */
+export function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
 	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
@@ -2802,6 +2803,11 @@ export class Composer {
 		this.#state.set(state);
 	}
 
+	/** The compaction queued for the next send, if any: the frame draws it on Tern's context meter. */
+	pendingCompaction(): ComposerPendingCompaction | undefined {
+		return this.#state().pendingCompaction;
+	}
+
 	/** Its keys are away at an ask above: the terminal dims the composer, Tern folds it. */
 	setFaint(faint: boolean): void {
 		this.#faint.set(faint);
@@ -3025,13 +3031,6 @@ export class Composer {
 			...(this.#faint() ? { faint: true } : {}),
 		}));
 
-		const chipSymbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
-		const pendingChipLabel = (pending: ComposerPendingCompaction, budget: string | undefined): string => {
-			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
-			const label = compactionLabel(pending.method, "pending", chipSymbols, cold ? "cold-resume" : undefined);
-			return budget ? `${label} ${budget}` : label;
-		};
-
 		const modeChip = (): JSXNode => {
 			const s = shell();
 			if (!s && this.#state().btw) {
@@ -3065,49 +3064,6 @@ export class Composer {
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
-					</row>
-				);
-			}
-			if (!s && this.#state().skipsAsk) {
-				return (
-					<row
-						key="mode"
-						role="omp.composer.mode"
-						tone="warning"
-						align="center"
-						gap="xs"
-						title="Sending this message skips the questions above"
-					>
-						<text key="label" spans={[{ s: "warning", t: "skips ask" }]} wrap="none" />
-					</row>
-				);
-			}
-			const pendingCompaction = this.#state().pendingCompaction;
-			if (!s && pendingCompaction) {
-				const budget = pendingCompactionBudget(pendingCompaction);
-				const target = budget ? ` to ${budget} tokens` : "";
-				const trigger =
-					pendingCompaction.reason === "model-switch"
-						? " (model switch)"
-						: pendingCompaction.reason
-							? " (cold resume)"
-							: "";
-				const method = compactionLabel(pendingCompaction.method, "pending");
-				return (
-					<row
-						key="mode"
-						role="omp.composer.mode"
-						tone="accent"
-						align="center"
-						gap="xs"
-						title={`${method}${target} on send${trigger} · ⌫ at start or click to cancel`}
-						actions={{ click: CANCEL_COMPACTION_ACTION }}
-					>
-						<text
-							key="label"
-							spans={[{ s: "accent strong", t: pendingChipLabel(pendingCompaction, budget) }]}
-							wrap="none"
-						/>
 					</row>
 				);
 			}
@@ -3380,15 +3336,16 @@ export class Composer {
 			);
 		};
 
-		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern draws `modeChip` instead.
+		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern marks the context meter instead.
 		const terminalCompactionPrompt = (): TspText | undefined => {
 			if (nativeRendering()) return undefined;
-			const state = this.#state();
-			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
-				return undefined;
-			}
-			const label = pendingChipLabel(state.pendingCompaction, pendingCompactionBudget(state.pendingCompaction));
-			return [{ s: "accent strong", t: label }, { t: " " }];
+			const { shell, btw, tangent, skipsAsk, pendingCompaction: pending } = this.#state();
+			if (shell || btw || tangent !== undefined || skipsAsk || !pending) return undefined;
+			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
+			const symbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
+			const label = compactionLabel(pending.method, "pending", symbols, cold ? "cold-resume" : undefined);
+			const budget = pendingCompactionBudget(pending);
+			return [{ s: "accent strong", t: budget ? `${label} ${budget}` : label }, { t: " " }];
 		};
 
 		const field = (
