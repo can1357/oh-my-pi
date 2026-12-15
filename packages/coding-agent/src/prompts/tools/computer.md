@@ -86,6 +86,15 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   hold input for 0–100 seconds and release it on every exit.
   `drag(points, {keys?, modifiers?, takeover?})` supports Space-drag and other held-key gestures. Do not invent cross-call key-down/button-down state.
 {% endif %}
+- `await computer.features()` reports observation-bound native features; availability is not permission.
+  - Drawing from scratch: use `const {basisId:id,width,height} = await win.canvasBasis()` on an exact window. Dimensions are window-local units; no screenshot or capture approval is involved. The ID is for canvas methods only.
+  - When pixels are needed, `captureScoped({purpose})` asks locally for one exact window or named display and returns an `observationId`. Never invent an ID, widen to the whole screen, or retry a refusal.
+  - `win.frames(id,{purpose,count})` samples that target (metadata by default). `win.axDelta(previousGeneration?, options?)` reads AX changes; Python: `win.ax_delta`.
+  - `const {ids:[canvas]} = await win.canvas(id,{op:"create"})`; then `await win.canvas(id,{op:"add",canvas,mark:{kind:"box",x,y,width,height}})`. `win.renderCanvas(id,canvas)` shows annotations only, never the raw app or proof of an edit. `await win.presentCanvas(id,canvas,{durationMs?})` shows that scene live over the window (click-through, no control or prompt) and returns at once; later `win.canvas` edits on it animate in, so draw progressively (`preview` with growing points, then `commit`). It closes after `durationMs` (≤600000), `computer.dismissCanvas()`, a new presentation, or run end; any local confirmation (including a capture's) closes it first, so render it with `renderCanvas` instead of capturing it.
+  - `win.gesture(id,{purpose,steps:[{op:"startDrag",x,y},{op:"advance",x:endX,y:endY}]})` submits the approved sequence then releases. To inspect during a hold, `const {handle}=await win.startGesture(id,{purpose,steps})`; `win.advanceGesture(handle)` sends only the next approved step, `win.refreshGesture(handle)` reads/rebinds on the same window, and `win.finishGesture(handle)` releases. A native receipt is not effect verification.
+  - `win.paste(id,{purpose,reference,format,content})` needs the exact AX field and complete payload; `format` is `text`, rendered `markdown`, or `html`, subject to `pasteFormats` and target support. Paste and gesture each require control and separate local confirmation.
+  - `win.viewerScreenshot(id,{purpose})` is a separately approved read of an already-connected viewer; never use it to authorize remote input.
+  - `computer.systemAudio.record({purpose,durationMs,maxBytes,saveTo?})` captures all machine output, not a single app or microphone. It always needs exec and a new local confirmation. No WAV is saved without an approved destination. Never pass approval as an argument.
 - `computer.control.acquire({reason})` requires live human confirmation for task-scoped control;
   window input needs no grant (it runs in the background with or without acquired control).
   - It returns `{active: true}` or `{active: false, reason}`:
