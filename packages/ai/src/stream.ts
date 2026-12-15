@@ -1569,6 +1569,7 @@ function mapOptionsForApi<TApi extends Api>(
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
+		onProviderLatch: options?.onProviderLatch,
 		stallSignal: options?.stallSignal,
 		execHandlers: options?.execHandlers,
 		fetch: options?.fetch,
