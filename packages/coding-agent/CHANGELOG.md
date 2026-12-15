@@ -29,8 +29,10 @@
 
 ### Changed
 
-- Shorter read, grep and Hashline instructions reduce repeated input. Hashline accepts `PUT N:` and `CUT N` even with constrained decoding. JSON examples omit the patch wrapper. Replies skip already-seen, unshifted context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+- `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
+- Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
 - Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
+- Shorter read, grep and Hashline instructions reduce repeated input. Hashline accepts `PUT N:` and `CUT N` even with constrained decoding. JSON examples omit the patch wrapper. Replies skip already-seen, unshifted context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
 - In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
@@ -78,10 +80,10 @@
 
 ### Fixed
 
-- Hashline previews no longer mark lines as read before the model sees them. Retrying a range through the final newline no longer requires reading a nonexistent extra line. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 - Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
 - Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
 - Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held
+- Hashline previews no longer mark lines as read before the model sees them. Retrying a range through the final newline no longer requires reading a nonexistent extra line. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
 - With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
 - A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
 - Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in

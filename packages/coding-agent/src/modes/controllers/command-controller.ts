@@ -1493,7 +1493,7 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(options?: NewSessionOptions, label?: string): Promise<void> {
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1513,7 +1513,7 @@ export class CommandController {
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
-		this.ctx.present(() => successLineView(label));
+		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
 		// The old session's rows leave terminal scrollback too.
 		this.ctx.shell.host?.replayHistory();
