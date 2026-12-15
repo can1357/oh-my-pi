@@ -16,9 +16,12 @@
 
 ## Inputs
 
-| Field  | Type     | Required | Description                                                                    |
-| ------ | -------- | -------- | ------------------------------------------------------------------------------ |
-| `html` | `string` | Yes      | One HTML `<form>`. Content outside the first `<form>` is ignored when present. |
+| Field     | Type      | Required | Description                                                                                |
+| --------- | --------- | -------- | ------------------------------------------------------------------------------------------ |
+| `html`    | `string`  | Yes      | One HTML `<form>`. Content outside the first `<form>` is ignored when present.             |
+| `async`   | `boolean` | No       | Dispatch without blocking and deliver answers later via background job result (`proc://`). |
+| `timeout` | `number`  | No       | Auto-submit timeout in seconds (in `async` mode, disabled unless explicitly provided).     |
+| `title`   | `string`  | No       | Short heading shown on the form card.                                                      |
 
 The form is plain semantic HTML. Controls: `<input type="radio">` (one-of), `type="checkbox"` (many-of when several share a name, a yes/no flag alone), `<select>` / `<select multiple>`, text-like inputs (`text`, `number`, `range`, `date`, `email`, `url`, …), `<textarea>`, and `type="hidden"`. `checked`, `selected` and `value` preselect answers; `required`, `min`/`max`, `minlength`/`maxlength` and `pattern` are enforced. Context renders from `<p>`, headings, lists, `<pre>`, `<table>`, and `<fieldset>`/`<legend>` groups. Pictures render from `<img src>` (an http(s) URL, a `data:` URI, a `file:` URL, or a path resolved against the session's working directory) and inline `<svg>`; an image inside a `<label>` contributes only its `alt` text. `<pre class="mermaid">` (or `<pre><code class="language-mermaid">`) draws as a Mermaid diagram (terminal art in the TUI). `<script>`, `<style>` and buttons are dropped.
 
@@ -26,16 +29,17 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
 
 ## Outputs
 
-- Single-shot result.
+- Single-shot result (or immediate background-job dispatch when `async: true`, with the submitted form data delivered asynchronously on completion).
 - `content[0].text`:
+   - async dispatch: `Async ask dispatched as background job <id> (proc://<id>). …`
    - submit: `User answers:` followed by the form data as indented JSON
    - timeout: `No answer before the timeout; submitted the form's current values:` followed by the JSON
 - Form data (`HtmlFormData`): keyed by control `name`. A `<booldeck>` card gives `true` (swiped right / yes) or `false` (left / no) and is omitted when skipped. A radio group or single `<select>` gives the chosen `value` (omitted when none); a checkbox group or `<select multiple>` gives an array; a lone checkbox gives its `value` when checked, else is omitted; `number`/`range` inputs give a number when the text parses; other text fields give their text; hidden inputs pass through. Disabled options and unnamed controls never appear.
 - "Other" answers: every radio group and checkbox group of two or more options (not `<select>`) whose options include none labelled "Other…" gets a UI-supplied free-text "Other" answer (`ChoiceField.other`). The trimmed text is a radio group's value (`"db": "MySQL 8"`) or is appended to a checkbox group's array (`["ci", "terraform"]`); blank text is no answer. The fallback adds an `Other (type your own)` row that opens `input`; collab guests get the same row with an editor; ACP adds an optional `<name>_other` string property.
 - Option notes: in the interactive form, `n` (`app.ask.note`) adds a note to an option, and in a swipe deck `↑` adds one to a card; notes on chosen options and on cards follow the JSON under `Option notes:` and are in `details.notes` (`{ name, question, option, value?, text }[]`). A card's note carries its side label and `true`/`false`, or `Skip` and no value when skipped. The fallback, collab guests and ACP collect no notes.
 - Pasted images: paste from the clipboard or paste an image-file path into a text field, an Other answer or an option note. Password fields do not accept images. Tern and the TUI display each attachment as the composer’s colored image icon and number. Arrow keys move across the whole chip; deleting it removes the image. Escape discards unsaved changes to an option note. On submission the tool writes `[Image #N, WxH]` references into the answer text and sends the corresponding images as separate content blocks. Text-only models also receive descriptions when `images.describeForTextModels` is enabled.
-- `details: AskToolDetails`: `{ answers: { name, question, answer }[]; notes?; timedOut? }`, one answer per named field in form order, then one per named card (`answer` is the card's side label, `""` when skipped). `question` is the field's label, else the text block right before it, else its section legend, else its name; `answer` shows option labels instead of values.
-- Cancellation and headless cases throw instead of returning a structured success result. The tool does not stream updates.
+- `details: AskToolDetails`: `{ answers: { name, question, answer }[]; notes?; timedOut?; asyncJobId?; cancelled? }`, one answer per named field in form order, then one per named card (`answer` is the card's side label, `""` when skipped). `question` is the field's label, else the text block right before it, else its section legend, else its name; `answer` shows option labels instead of values. `asyncJobId` is set on `async: true` dispatch; `cancelled` is set when dismissed without aborting the turn.
+- Sync cancellation and headless cases throw instead of returning a structured success result. The tool does not stream updates.
 
 ## Flow
 

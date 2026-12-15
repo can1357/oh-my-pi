@@ -6,6 +6,7 @@
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 
 import {
 	type AsyncJob,
@@ -444,6 +445,8 @@ export function buildJobResult(
 	const completed = jobResults.filter(j => j.status !== "running");
 	const running = jobResults.filter(j => j.status === "running");
 
+	const jobById = new Map(uniqueJobs.map(u => [u.id, manager.getJob(u.id) ?? u]));
+	const images: ImageContent[] = [];
 	const lines: string[] = [];
 
 	if (cancelOutcomes.length > 0) {
@@ -455,6 +458,8 @@ export function buildJobResult(
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
 		for (const j of completed) {
+			const jobImages = !alreadyConsumed.has(j.id) ? jobById.get(j.id)?.latestDetails?.images : undefined;
+			if (jobImages?.length) images.push(...jobImages);
 			lines.push(`### ${j.id} [${j.type}] — ${j.status}`);
 			if (j.intent) lines.push(`Intent: ${j.intent}`);
 			lines.push(`Label: ${j.label}`);
@@ -563,7 +568,7 @@ export function buildJobResult(
 		...(agents.length ? { agents } : {}),
 	};
 	return {
-		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
+		content: [{ type: "text", text: lines.join("\n").trimEnd() }, ...images],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
