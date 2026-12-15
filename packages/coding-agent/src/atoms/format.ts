@@ -10,6 +10,7 @@ import {
 	type TspTrayStatus,
 } from "@oh-my-pi/pi-wire";
 import { mentionStyle } from "../autocomplete/mentions/style";
+import { mentionedPrelude } from "../eval/mentionable-preludes";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { splitCardTitle } from "../utils/title-card";
@@ -48,12 +49,14 @@ function mentionAppearance(atom: Extract<RichTextAtom, { type: "mention" }>): { 
 		if (atom.agent) return { glyph: "mention.agent", color: "statusLineSubagents" };
 		return { glyph: splitCardTitle(atom.label) ? "" : "mention.peer", color: "customMessageLabel" };
 	}
-	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const style = mentionStyle(atom.category);
+	const color = style?.color ?? "accent";
+	const prelude = mentionedPrelude(atom.url);
+	if (prelude) return { glyph: prelude.symbol, color };
+	if (atom.url.startsWith("session://") && splitCardTitle(atom.label)) return { glyph: "", color };
+	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const subkind = kind?.[1] ?? kind?.[2];
-	if (atom.url.startsWith("session://") && splitCardTitle(atom.label))
-		return { glyph: "", color: style?.color ?? "accent" };
-	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color: style?.color ?? "accent" };
+	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color };
 }
 
 /** Put the icon before the `#` label; a chip without a label is just its icon. */

@@ -30,10 +30,10 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
 const MCP_TOOL_NAME = "mcp__instr_do_thing";
 /** Route line for the fixture's backtick-named tool: mount path first, escaped MCP name in parentheses. */
-const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP name: "do\\u0060thing")';
+const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP tool "do\\u0060thing")';
 const MCP_ROUTE_SECTION = "## MCP Tool Commands";
 const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
-const CONTEXT_MODE_ROUTE = '- `mcp__context_mode_ctx_execute` (MCP name: "ctx_execute")';
+const CONTEXT_MODE_ROUTE = '- `mcp__context_mode_ctx_execute` (MCP tool "ctx_execute")';
 const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
 
@@ -194,15 +194,13 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
 			);
 			const lines = prompt.split("\n");
-			const renderedMappings = lines.filter(
-				line => line.startsWith("- `mcp__instr_row_") && line.includes("(MCP name:"),
-			);
+			const renderedMappings = lines.filter(line => line.includes('(MCP tool "row_'));
 			expect(renderedMappings).toHaveLength(64);
 			expect(renderedMappings[0]).toBe(
-				'- `mcp__instr_row_aa` (MCP name: "row_aa") — Bounded guidance fixture tool aa.',
+				'- `mcp__instr_row_aa` (MCP tool "row_aa") — Bounded guidance fixture tool aa.',
 			);
 			expect(renderedMappings[63]).toBe(
-				'- `mcp__instr_row_cl` (MCP name: "row_cl") — Bounded guidance fixture tool cl.',
+				'- `mcp__instr_row_cl` (MCP tool "row_cl") — Bounded guidance fixture tool cl.',
 			);
 			const mountedRows = session
 				.getToolCommandEntries()
@@ -214,15 +212,17 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			// A raw-name-first row yields no `- \`...\`` first token, so this fails that layout.
 			for (const line of renderedMappings) {
 				const firstCommand = line.match(/^- `([^`]+)`/)?.[1];
-				const rawName = line.match(/\(MCP name: "([^"]+)"\)/)?.[1];
+				const rawName = line.match(/\(MCP tool "([^"]+)"\)/)?.[1];
 				expect(firstCommand).toBeDefined();
 				expect(mountedNames.has(firstCommand ?? "")).toBe(true);
 				expect(rawName).toBeDefined();
 				expect(mountedNames.has(rawName ?? "")).toBe(false);
 			}
 			expect(prompt).toContain("omitted");
-			expect(prompt).toContain("`mcp__<server>_<tool-name>`");
-			expect(prompt).not.toContain("`mcp__<server>_<tool>`");
+			// Omitted hint shape: safe `<tool-name>` placeholder, never the bare `<tool>`
+			// form OpenRouter's role_tag_injection guardrail 403s (#18756), nor `__` form.
+			expect(prompt).toMatch(/`mcp__<server>_<tool-name>`/);
+			expect(prompt).not.toMatch(/`mcp__<server>_<tool>(?![-\w])`/);
 			expect(prompt).not.toContain("`mcp__<server>__<tool-name>`");
 			// The tool the bound omits still appears once, on its catalog line, never as a route row.
 			const omittedLine = lines.find(
