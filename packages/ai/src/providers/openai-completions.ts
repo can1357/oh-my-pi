@@ -90,6 +90,7 @@ import {
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
+import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	ChatCompletionAssistantMessageParam,
@@ -1228,7 +1229,9 @@ const streamOpenAICompletionsOnce = (
 					!disableStrictTools &&
 					isCompiledGrammarTooLargeStrictError(error, capturedErrorResponse)
 				) {
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
+					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
+						reportProviderLatch(options, model, "strict-tools");
+					}
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream("none");
 				} else {
@@ -1243,7 +1246,9 @@ const streamOpenAICompletionsOnce = (
 					}
 					// Remember the rejection for the rest of the session so every
 					// subsequent request doesn't pay a strict-400 + retry round-trip.
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
+					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
+						reportProviderLatch(options, model, "strict-tools");
+					}
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream("none");
 				}

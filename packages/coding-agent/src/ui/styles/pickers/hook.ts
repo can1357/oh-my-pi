@@ -4,7 +4,8 @@
  * (markers, inline markdown, descriptions; the cursor option on the
  * selection band), a search/count line once the list scrolls or filters,
  * and the key hints. Drawn for the `picker` sheet (`term.look = "omp.hook"`)
- * and for the card variant (role `omp.overlay.hook-select`).
+ * and for the card variants (roles `omp.overlay.hook-select` and
+ * `omp.overlay.hook-confirm`, whose options the terminal lists all the same).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -257,4 +258,5 @@ function paintHook(node: UiNode, cx: PaintContext): Block {
 }
 
 definePickerLook("omp.hook", paintHook);
-defineRolePainter("card", "omp.overlay.hook-select", paintHook);
+defineRolePainter("col", "omp.overlay.hook-select", paintHook);
+defineRolePainter("col", "omp.overlay.hook-confirm", paintHook);

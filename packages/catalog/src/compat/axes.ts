@@ -28,6 +28,7 @@ export type CompatRecordName =
 	| "bedrock"
 	| "devin"
 	| "google"
+	| "google-interactions"
 	| "request"
 	| "ollama";
 
@@ -201,6 +202,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-configuration-update": wire("supportsConfigurationUpdate", ["openai-responses"]),
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
+	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
 	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
 	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
@@ -322,6 +324,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"base64-skip-thought-signature": wire("base64SkipThoughtSignature", ["google"]),
 	"supports-function-part-id": wire("supportsFunctionPartId", ["google"]),
+	"stream-function-call-arguments": wire("streamFunctionCallArguments", ["google", "google-interactions"]),
 
 	// ── wire: shared across surfaces ──
 	/**
@@ -395,6 +398,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["ascii", "google"],
 	},
 	"tool-call-name-max-length": { key: "toolCallNameMaxLength", set: "catalog", shape: "scalar" },
+	/** Replay drops tool calls whose arguments never parsed (`__parseError`), together with their results. */
+	"drop-unparsed-tool-calls": {
+		key: "dropUnparsedToolCalls",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"preserves-max-output-tokens": {
 		key: "preservesMaxOutputTokens",
 		set: "catalog",
@@ -830,6 +840,7 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
+	"google-interactions": ["google-interactions"],
 };
 
 /** Axis assignments of one rule block, split by namespace and keyed by resolved field. */

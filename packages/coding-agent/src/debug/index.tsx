@@ -503,10 +503,7 @@ export class DebugTools {
 			"Clear Artifact Cache",
 			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
 		);
-		if (!confirmed) {
-			this.#host.showStatus("Cache clear cancelled.");
-			return;
-		}
+		if (!confirmed) return;
 		try {
 			const result = await this.#working("Clearing artifact cache…", () =>
 				clearArtifactCache(sessionsDir, ARTIFACT_CACHE_MAX_AGE_DAYS),
