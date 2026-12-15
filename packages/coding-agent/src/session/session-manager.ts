@@ -42,7 +42,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
-import { ArtifactManager, type ArtifactManagerApi, type SpillAllocation } from "./artifacts";
+import { ArtifactManager, type ArtifactManagerApi, ProjectLocation, type SpillAllocation } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -1613,9 +1613,10 @@ export class SessionManager {
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerLocalRoot: string | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
-	readonly #artifactSnapshots = new WeakMap<
+	#projectLocation = new ProjectLocation();
+	readonly #snapshotResources = new WeakMap<
 		SessionManagerStateSnapshot,
-		{ owned: ArtifactManager | null; adopted: ArtifactManagerApi | null }
+		{ owned: ArtifactManager | null; adopted: ArtifactManagerApi | null; location: ProjectLocation }
 	>();
 
 	#suppressBreadcrumb = false;
@@ -1738,6 +1739,7 @@ export class SessionManager {
 
 	/** Called only after verification, with all writers parked. The coordinator already moved the bytes. */
 	adoptProjectJournal(paths: readonly ProjectPathMove[]): void {
+		this.#projectLocation = this.#projectLocation.advance(paths);
 		const map = (value: string): string => remapMovePath(value, paths);
 		if (this.#sessionFile) {
 			this.#sessionFile = map(this.#sessionFile);
@@ -3579,9 +3581,11 @@ export class SessionManager {
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
 		};
-		if (this.#artifactManager || this.#adoptedArtifactManager) {
-			this.#artifactSnapshots.set(snapshot, { owned: this.#artifactManager, adopted: this.#adoptedArtifactManager });
-		}
+		this.#snapshotResources.set(snapshot, {
+			owned: this.#artifactManager,
+			adopted: this.#adoptedArtifactManager,
+			location: this.#projectLocation,
+		});
 		return snapshot;
 	}
 
@@ -3635,7 +3639,7 @@ export class SessionManager {
 		this.#titleSource = snapshot.titleSource;
 		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
 		this.#hasTitleSlot = snapshot.hasTitleSlot;
-		const artifacts = this.#artifactSnapshots.get(snapshot);
+		const artifacts = this.#snapshotResources.get(snapshot);
 		this.#artifactManager = artifacts?.owned ?? null;
 		const sessionDir = artifactsDirectoryFor(snapshot.sessionFile);
 		if (this.#artifactManager && this.#artifactManager.sessionDir !== sessionDir) {
@@ -3798,6 +3802,25 @@ export class SessionManager {
 	 */
 	async rollbackMove(snapshot: SessionManagerStateSnapshot): Promise<void> {
 		using _writer = this.#moveWriter.enter();
+		const resources = this.#snapshotResources.get(snapshot);
+		if (resources && resources.location !== this.#projectLocation) {
+			const map = (file: string) => resources.location.resolve(file);
+			const { header } = snapshot;
+			snapshot = {
+				...snapshot,
+				cwd: map(snapshot.cwd),
+				sessionDir: map(snapshot.sessionDir),
+				sessionStorageDirs: snapshot.sessionStorageDirs.map(map),
+				sessionFile: snapshot.sessionFile && map(snapshot.sessionFile),
+				header: {
+					...header,
+					cwd: map(header.cwd),
+					parentSession: header.parentSession && map(header.parentSession),
+					additionalDirectories: header.additionalDirectories?.map(map),
+				},
+			};
+			this.#snapshotResources.set(snapshot, { ...resources, location: this.#projectLocation });
+		}
 		try {
 			const targetSessionDir = snapshot.sessionFile ? path.dirname(snapshot.sessionFile) : snapshot.sessionDir;
 			await this.moveTo(snapshot.cwd, targetSessionDir);

@@ -85,9 +85,20 @@ export interface ArtifactManagerApi {
 	getPath(id: string): Promise<string | null>;
 }
 
-/** Forward links let open spills follow later renames without retaining move history on the manager. */
-interface SpillLocation {
-	moved?: { paths: readonly ProjectPathMove[]; next: SpillLocation };
+/** Outstanding snapshots and spills hold old locations; the live manager retains only the latest one. */
+export class ProjectLocation {
+	#move?: { paths: readonly ProjectPathMove[]; next: ProjectLocation };
+
+	advance(paths: readonly ProjectPathMove[]): ProjectLocation {
+		const next = new ProjectLocation();
+		this.#move = { paths, next };
+		return next;
+	}
+
+	resolve(file: string): string {
+		for (let move = this.#move; move; move = move.next.#move) file = remapMovePath(file, move.paths);
+		return file;
+	}
 }
 
 /**
@@ -104,7 +115,7 @@ interface SpillLocation {
  */
 export class ArtifactManager implements ArtifactManagerApi {
 	#nextId = 0;
-	#spillLocation: SpillLocation = {};
+	#spillLocation = new ProjectLocation();
 	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string;
 	#sessionDir: string | null;
@@ -136,9 +147,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
 		this.#dir = remapMovePath(this.#dir, paths);
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
-		const next: SpillLocation = {};
-		this.#spillLocation.moved = { paths, next };
-		this.#spillLocation = next;
+		this.#spillLocation = this.#spillLocation.advance(paths);
 	}
 
 	adoptContinuation(dir: string, sessionDir: string | null, ready: Promise<void>): void {
@@ -175,9 +184,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 	}
 
-	async #finishSpill(id: string, source: string, location: SpillLocation): Promise<string> {
+	async #finishSpill(id: string, source: string, location: ProjectLocation): Promise<string> {
 		// Renames move the open file itself. A continuation only copied its prefix.
-		for (let move = location.moved; move; move = move.next.moved) source = remapMovePath(source, move.paths);
+		source = location.resolve(source);
 		if (source === path.join(this.#dir, spillFileName(id))) return id;
 		using _writer = this.projectMoveWriter.enter();
 		for (;;) {

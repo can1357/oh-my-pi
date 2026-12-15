@@ -640,6 +640,35 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("rolls a session back inside the new project after a project rename", async () => {
+		const project = path.join(testAgentDir, "workspace");
+		const renamed = path.join(testAgentDir, "renamed");
+		for (const name of ["a", "b"]) fs.mkdirSync(path.join(project, name), { recursive: true });
+		const session = SessionManager.create(path.join(project, "a"), path.join(project, "original"));
+		await session.ensureOnDisk();
+		const snapshot = session.captureState();
+		const id = session.getSessionId();
+		const token = crypto.randomUUID();
+		try {
+			await session.moveTo(path.join(project, "b"), path.join(project, "moved"));
+			await applyMoveControl({ phase: "freeze", token, ids: [id] });
+			try {
+				await fsp.rename(project, renamed);
+				await applyMoveControl({ phase: "moved", token, paths: [{ from: project, to: renamed }] });
+			} finally {
+				await applyMoveControl({ phase: "thaw", token });
+			}
+			await session.rollbackMove(snapshot);
+			expect(fs.existsSync(project)).toBe(false);
+			expect(session.getCwd()).toBe(path.join(renamed, "a"));
+			const restored = path.join(renamed, "original", path.basename(snapshot.sessionFile!));
+			expect(session.getSessionFile()).toBe(restored);
+			expect((await headerOf(restored))?.cwd).toBe(path.join(renamed, "a"));
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("persists the captured header and workspace roots after a rollback relocation", async () => {
 		const session = await persistedSession();
 		await session.addWorkspaceDirectory(cwdB);
