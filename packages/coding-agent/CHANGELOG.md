@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Protocol (RPC/ACP) sessions launched with `--wait-async` now hold the run for finite-timeout shell jobs and wake with their async-result, instead of dropping them as passive jobs ([#22872](https://github.com/can1357/oh-my-pi/issues/22872)).
+- Protocol (RPC/ACP) sessions launched with `--wait-async` now hold the run for finite-timeout shell jobs and wake with their async-result, instead of dropping them as passive jobs ([#22872](https://github.com/can1357/oh-my-pi/issues/22872), [#22919](https://github.com/can1357/oh-my-pi/pull/22919) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
