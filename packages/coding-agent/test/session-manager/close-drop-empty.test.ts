@@ -3,6 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
@@ -62,6 +65,37 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		await mutate(session, file);
 		await session.close();
 		expect(fs.existsSync(file)).toBe(kept);
+	});
+
+	it("keeps a peer journal replaced after lease loss during close-time draft cleanup", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using tempDir = TempDir.createSync("pi-session-close-peer-");
+		const { session, file } = await materialized(tempDir.path());
+		const id = session.getSessionId();
+		const artifactsDir = file.slice(0, -6);
+		fs.mkdirSync(artifactsDir, { recursive: true });
+		fs.writeFileSync(path.join(artifactsDir, "PLAN.md"), "peer plan");
+		const foreign = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
+		foreign.appendModelChange(MODEL);
+		await foreign.saveDraft("foreign");
+		await foreign.saveDraft("");
+		const foreignFile = foreign.getSessionFile();
+		if (!foreignFile) throw new Error("Expected a foreign session journal");
+		const peer = await daemon.restart(() => fs.promises.rename(foreignFile, file));
+		const granted = await peer.call(SESSION_LEASES_KIND, "claim", {
+			profile: getSessionsDir(),
+			key: `session:${id}`,
+			session: { id, file },
+		});
+		expect(granted).toBe(true);
+		await foreign.close().catch(() => undefined);
+
+		await session.close();
+		expect(fs.existsSync(file)).toBe(true);
+		expect(fs.readFileSync(path.join(artifactsDir, "PLAN.md"), "utf8")).toBe("peer plan");
+		expect(parseSessionContent(fs.readFileSync(file, "utf8")).entries[0]).toMatchObject({
+			id: foreign.getSessionId(),
+		});
 	});
 
 	it("keeps the file and sidecar while a draft is still present", async () => {

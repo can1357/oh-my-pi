@@ -4437,10 +4437,17 @@ export class SessionManager {
 		try {
 			const artifactsDir = this.getArtifactsDir();
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
+				// The predicate runs under the publish lock: a lost lease or a
+				// replaced journal (foreign header) must skip cleanup even when
+				// this descriptor still holds its old publish binding.
+				if (this.#continuationReason()) return false;
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
 				const onDisk = parseSessionContent(content);
+				const header = onDisk.entries[0];
 				return (
+					header?.type === "session" &&
+					header.id === this.#header.id &&
 					!onDisk.invalidHeader &&
 					onDisk.malformedRecords === 0 &&
 					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
