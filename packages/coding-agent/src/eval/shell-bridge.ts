@@ -18,7 +18,7 @@ import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { quotePosixArgument, quotePosixArgv } from "../utils/shell-quote";
+import { quotePosixArgv } from "../utils/shell-quote";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -58,17 +58,22 @@ export interface EvalShellResult {
 	timedOut?: boolean;
 }
 
-/** A program word the shell reads literally even unquoted, so interception rules anchored on a bare name match it. */
-const PLAIN_PROGRAM = /^[\w./+-]+$/;
+/** The command line an `sh` call runs, and the text `bashInterception` checks. */
+interface EvalShellCommand {
+	command: string;
+	/** Equal to `command` for the string form; the argv elements joined by spaces for the list form. */
+	intercepted: string;
+}
 
 /**
  * The command line an `sh` call runs. A `command` string goes to the shell as written; an `argv`
  * list runs its first element with the rest as literal arguments, every element single-quoted so
- * the shell expands, substitutes, and splits none of them. A plain program word stays bare, so
- * `bashInterception` sees `rg 'foo'` just as it sees the string form `rg foo`.
+ * the shell expands, substitutes, and splits none of them, and reads no keyword such as `time`.
+ * `bashInterception` checks the unquoted elements joined by spaces, so `sh(["sed", "-i", …])`
+ * matches the same rules as the string form `sed -i …`.
  */
-function evalShellCommand(args: Record<string, unknown>): string {
-	if (typeof args.command === "string") return args.command;
+function evalShellCommand(args: Record<string, unknown>): EvalShellCommand {
+	if (typeof args.command === "string") return { command: args.command, intercepted: args.command };
 	const { argv } = args;
 	if (!Array.isArray(argv)) throw new ToolError("sh() expects a command string or an argv list");
 	if (argv.length === 0) throw new ToolError("sh() argv list must name a program");
@@ -79,9 +84,7 @@ function evalShellCommand(args: Record<string, unknown>): string {
 		words.push(word);
 	}
 	if (words[0] === "") throw new ToolError("sh() argv list must name a program");
-	const [program, ...rest] = words;
-	const head = PLAIN_PROGRAM.test(program) ? program : quotePosixArgument(program);
-	return rest.length === 0 ? head : `${head} ${quotePosixArgv(rest)}`;
+	return { command: quotePosixArgv(words), intercepted: words.join(" ") };
 }
 
 /**
@@ -92,7 +95,7 @@ function evalShellCommand(args: Record<string, unknown>): string {
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
 	if (!isRecord(args)) throw new ToolError("sh() expects a command string or an argv list");
-	const command = evalShellCommand(args);
+	const { command, intercepted } = evalShellCommand(args);
 	const { timeout } = args;
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
@@ -110,8 +113,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
 	const interception = bashInterception(
 		session.settings,
-		command,
-		extractLeadingCdTarget(command)?.rest ?? command,
+		intercepted,
+		extractLeadingCdTarget(intercepted)?.rest ?? intercepted,
 		undefined,
 		toolContext?.toolNames ?? [],
 		new Set(names),

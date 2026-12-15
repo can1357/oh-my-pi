@@ -549,8 +549,24 @@ describe("eval sh() bash interceptor (#20033)", () => {
 		const result = await runEvalShell({ argv: ["cat", "f.txt"] }, { session: interceptedSession(true) });
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toStartWith("Blocked:");
-		expect(result.output).toContain("Original command: cat 'f.txt'");
+		expect(result.output).toContain("Original command: cat f.txt");
 		expect(result.output).not.toContain("content");
+	});
+
+	it("refuses an argv list whose quoted flag matches a rule", async () => {
+		const session = bashSession([], {
+			settings: Settings.isolated({ "bashInterceptor.enabled": true }),
+			getToolContext: () => ({ toolNames: ["bash", "read", "edit"] }) as unknown as AgentToolContext,
+		});
+		const result = await runEvalShell({ argv: ["sed", "-i", "s/content/changed/", "f.txt"] }, { session });
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toStartWith("Blocked:");
+		expect(await Bun.file(path.join(cwd, "f.txt")).text()).toBe("content");
+	});
+
+	it("runs an argv program named like a shell keyword as a command", async () => {
+		const result = await runEvalShell({ argv: ["if", "x"] }, { session: interceptedSession(false) });
+		expect(result.exitCode).toBe(127);
 	});
 
 	it("runs non-matching commands, and everything when disabled", async () => {
