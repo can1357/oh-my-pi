@@ -62,7 +62,13 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 
 	it("neither publishes the superseded payload nor reports it as the turn's result", async () => {
 		const artifactsDir = tempDir.path();
-		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		// `block` keeps the job with the child: under `handoff` the parent would take it at the yield,
+		// so its result could never reach the child and supersede anything.
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"todo.enabled": false,
+			"task.pendingJobs": "block",
+		});
 		settings.setModelRole("default", "openai/gpt-test");
 		manager = new AsyncJobManager({});
 		const jobManager = manager;

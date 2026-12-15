@@ -3075,6 +3075,18 @@ function pendingJobsPolicy(
 	return parentId === undefined || isolated ? undefined : { mode, parentId };
 }
 
+/**
+ * Whether a run hands its bash jobs to the parent now: under `handoff`, once its result is in
+ * (a yield, or without `yield` any turn end). Driven runs and wake turns share this gate.
+ */
+function handsOffJobs(
+	policy: PendingJobsPolicy | undefined,
+	structured: boolean,
+	yielded: boolean,
+): policy is Extract<PendingJobsPolicy, { mode: "handoff" }> {
+	return policy?.mode === "handoff" && (yielded || !structured);
+}
+
 class PromptDispatchError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
@@ -3342,7 +3354,7 @@ async function driveSessionToResult(
 						continue;
 					}
 				}
-				if (pendingJobs?.mode === "handoff" && (yielded || !structured)) {
+				if (handsOffJobs(pendingJobs, structured, yielded)) {
 					const jobs = session.handOffBashJobs?.(pendingJobs.parentId) ?? [];
 					if (jobs.length > 0) {
 						handedOffJobs.push(...jobs);
@@ -3824,6 +3836,8 @@ export interface IrcWakeTurnMonitorOptions {
 	parentToolCallId?: string;
 	/** Fallback session file when the registry ref carries none. */
 	sessionFile?: string;
+	/** The agent runs in an isolated workspace: its jobs stay with it (see {@link pendingJobsPolicy}). */
+	isolated?: boolean;
 	maxRuntimeMs?: number;
 	/**
 	 * Whether a turn the owner's own message woke asks for completion estimates
@@ -4311,9 +4325,19 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const userPrompted = records.some(record =>
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
+		// `task.pendingJobs: handoff`, as in a driven run: once the turn has its result for the wake job's
+		// owner and the run waits only on outside work, its bash jobs pass to the owner and the run ends.
+		const handedOffJobs: HandedOffJob[] = [];
+		const unsubscribePause = session.subscribe(event => {
+			if (event.type !== "agent_pause" || !event.awaiting || !wakeJob) return;
+			const policy = pendingJobsPolicy(session.settings, wakeJob.ownerId, options.isolated === true);
+			if (!handsOffJobs(policy, usesYield(options.outputSchema), turnMonitor.yieldCalled())) return;
+			handedOffJobs.push(...session.handOffBashJobs(policy.parentId));
+		});
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
+			unsubscribePause();
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4372,6 +4396,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						aborted,
 						abortReason,
 						durationMs: Date.now() - turnStartTime,
+						...(handedOffJobs.length > 0 ? { handedOffJobs } : {}),
 					},
 					index,
 					id,
@@ -4428,7 +4453,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
 				let notifiedOwnerId = wakeJob?.ownerId;
-				if (wakeJob && (yielded || messageResult) && result) {
+				// Only the `<task-result>` envelope names the jobs the owner now holds. Without a result (finalization
+				// threw), the failures below do not name them; each job's own result still reaches the owner.
+				if (wakeJob && (yielded || messageResult || handedOffJobs.length > 0) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
@@ -5657,6 +5684,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		parentToolCallId: options.parentToolCallId,
 		onWakeJob: options.onWakeJob,
 		sessionFile: subtaskSessionFile,
+		isolated: worktree !== undefined,
 		maxRuntimeMs,
 		softRequestBudget,
 		softRequestBudgetNotice,
